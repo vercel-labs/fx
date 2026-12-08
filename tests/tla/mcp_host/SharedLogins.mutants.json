@@ -62,8 +62,14 @@
   },
   {
     "description": "A drop records why even when another process saved a newer login",
-    "old": "    /\\ dropped' = (dropped \\/ store' = 0)",
+    "old": "    /\\ dropped' = (dropped \\/ (store # 0 /\\ store = tried[p]))",
     "new": "    /\\ dropped' = TRUE",
     "invariant": "DroppedOnlyWhileNoLogin"
+  },
+  {
+    "description": "A refused refresh records a drop when its login was gone already, as after a logout (the code before)",
+    "old": "    /\\ dropped' = (dropped \\/ (store # 0 /\\ store = tried[p]))",
+    "new": "    /\\ dropped' = (dropped \\/ store' = 0)",
+    "invariant": "LogoutLeavesNoRecord"
   }
 ]

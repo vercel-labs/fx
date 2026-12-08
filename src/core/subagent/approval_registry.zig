@@ -506,9 +506,9 @@ pub const Registry = struct {
     /// (`tests/tla/subagent/ParentApproval.tla` StopEnd).
     /// Takes only the registry's mutex, and releases it before answering a
     /// worker (`resolveIndexLocked`), so a caller that holds no other lock
-    /// cannot deadlock with the note path (worker mutex, then registry) or with
-    /// a stopper (admission, then owner, then worker). Logs the ids and counts,
-    /// never the content (RULES.md R3.8).
+    /// cannot deadlock with a stopper (admission, then owner, then worker).
+    /// The note path holds no worker lock (`WorkerRuntime.requestPermissionWhen`).
+    /// Logs the ids and counts, never the content (RULES.md R3.8).
     pub fn refuseChild(self: *Registry, child_id: []const u8, feedback: []const u8) RefusedCounts {
         var counts: RefusedCounts = .{};
         var ids: [192]u8 = undefined;

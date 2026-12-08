@@ -160,7 +160,7 @@ class PgsoCorpusTests(unittest.TestCase):
             ("direct-help", ("help",)),
             ("direct-version", ("--version",)),
             ("direct-status", ("status", "--json")),
-            ("direct-doctor", ("doctor", "--json")),
+            ("direct-doctor", ("doctor", "--all", "--json")),
             ("direct-sessions", ("sessions", "--json")),
         )
         return [

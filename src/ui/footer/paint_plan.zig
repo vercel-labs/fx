@@ -1,6 +1,7 @@
 const std = @import("std");
 const question_state = @import("../../core/agent/question_prompt.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const doctor_areas = @import("../../core/cli/doctor_areas.zig");
 const permission_request = @import("../../core/permissions/permission_request.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
@@ -1080,7 +1081,7 @@ fn composeTranscriptViewerFooterFrame(
             // fx doctor names the session and the command that copies its
             // good turns; the scroll hint goes, as for a failed read, so it
             // fits 80 columns.
-            "part of older history couldn't be read · fx doctor · esc close"
+            "part of older history couldn't be read · " ++ doctor_areas.Area.command(.sessions) ++ " · esc close"
         else
             "esc close · pgup/pgdn scroll",
         .inline_mode => unreachable,
@@ -1432,7 +1433,7 @@ test "transcript viewer footer says when older history could not load or is dama
         .{ .failed = true, .damaged = false, .text = "  couldn't load older history · pgup to retry · esc close" },
         // A failed read says to retry even when an earlier read hit damage.
         .{ .failed = true, .damaged = true, .text = "  couldn't load older history · pgup to retry · esc close" },
-        .{ .failed = false, .damaged = true, .text = "  part of older history couldn't be read · fx doctor · esc close" },
+        .{ .failed = false, .damaged = true, .text = "  part of older history couldn't be read · fx doctor sessions · esc close" },
         .{ .failed = false, .damaged = false, .text = "  esc close · pgup/pgdn scroll" },
     }) |case| {
         shell.transcript_archive_failed = case.failed;

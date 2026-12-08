@@ -149,7 +149,7 @@ describe("fx doctor provider", () => {
   test("a refused key fails even when the public model list loads", async () => {
     const r = makeRoot();
     const g = gateway((req) => req.headers.get("authorization") ? new Response("unauthorized", { status: 401 }) : models([MODEL]));
-    const result = await doctor(r, env(r, { ...g, AI_GATEWAY_API_KEY: "doctor-refused-key" }));
+    const result = await doctor(r, env(r, { ...g, AI_GATEWAY_API_KEY: "doctor-refused-key" }), ["auth"]);
     expect(result.stdout).toMatch(/^  ✗ auth +/m);
     expect(result.stdout).toContain("fx login");
     expect(result.stdout).not.toContain("doctor-refused-key");
@@ -158,13 +158,13 @@ describe("fx doctor provider", () => {
 
   test("a gateway error, a rate limit, and an unreadable answer each say what happened", async () => {
     const cases: Array<[() => Response, number, RegExp, string]> = [
-      [() => new Response("boom", { status: 500 }), 1, /^  ✗ provider +AI Gateway answered the check with an error$/m, "run fx doctor again later"],
-      [() => new Response("slow down", { status: 429 }), 0, /^  ! provider +AI Gateway rate-limited the check/m, "run fx doctor again in a minute"],
-      [() => new Response("not json", { status: 200, headers: { "content-type": "application/json" } }), 1, /^  ✗ provider +AI Gateway sent a model list fx cannot read$/m, "run fx doctor again later"],
+      [() => new Response("boom", { status: 500 }), 1, /^  ✗ provider +AI Gateway answered the check with an error$/m, "run fx doctor auth again later"],
+      [() => new Response("slow down", { status: 429 }), 0, /^  ! provider +AI Gateway rate-limited the check/m, "run fx doctor auth again in a minute"],
+      [() => new Response("not json", { status: 200, headers: { "content-type": "application/json" } }), 1, /^  ✗ provider +AI Gateway sent a model list fx cannot read$/m, "run fx doctor auth again later"],
     ];
     for (const [answer, code, line, fix] of cases) {
       const r = makeRoot();
-      const result = await doctor(r, env(r, { ...gateway(answer), AI_GATEWAY_API_KEY: "doctor-key" }));
+      const result = await doctor(r, env(r, { ...gateway(answer), AI_GATEWAY_API_KEY: "doctor-key" }), ["auth"]);
       expect(result.code).toBe(code);
       expect(result.stdout).toMatch(line);
       expect(result.stdout).toContain(`${FIX}${fix}`);
@@ -189,7 +189,7 @@ describe("fx doctor provider", () => {
         const r = makeRoot();
         p.login(r.home);
         const base = gateway(answer).FX_GATEWAY_BASE_URL;
-        const result = await doctor(r, env(r, { FX_PROVIDER: p.id, FX_MODEL: p.model, ...p.urls(base) }));
+        const result = await doctor(r, env(r, { FX_PROVIDER: p.id, FX_MODEL: p.model, ...p.urls(base) }), ["auth"]);
         expect(result.stdout).toMatch(line);
         expect(result.stdout).not.toMatch(/^  ✗ (provider|startup) /m);
         expect(result.code).toBe(code);
@@ -199,7 +199,7 @@ describe("fx doctor provider", () => {
 
   test("a model the provider does not list fails", async () => {
     const r = makeRoot();
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_MODEL: "nope/missing" }));
+    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_MODEL: "nope/missing" }), ["auth"]);
     expect(result.stdout).toMatch(/^  ✓ auth +/m);
     expect(result.stdout).toMatch(/^  ✗ model +.*nope\/missing/m);
     expect(result.stdout).toContain("fx models");
@@ -209,7 +209,7 @@ describe("fx doctor provider", () => {
   test("a gateway that never answers fails inside the time limit", async () => {
     const r = makeRoot();
     const g = gateway(() => new Promise<Response>(() => {}));
-    const result = await doctor(r, env(r, { ...g, AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "1000" }));
+    const result = await doctor(r, env(r, { ...g, AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "1000" }), ["auth"]);
     expect(result.ms).toBeLessThan(4_000);
     expect(result.stdout).toMatch(/^  ✗ provider +could not reach AI Gateway in 1 s$/m);
     expect(result.code).toBe(1);
@@ -221,7 +221,7 @@ describe("fx doctor provider", () => {
       await Bun.sleep(200);
       return models([MODEL]);
     });
-    const inside = await doctor(early, env(early, { ...fast, AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "1500" }));
+    const inside = await doctor(early, env(early, { ...fast, AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "1500" }), ["auth"]);
     expect(inside.stdout).toMatch(/^  ✓ auth +/m);
     expect(inside.stdout).toMatch(/^  ✓ model +/m);
 
@@ -230,7 +230,7 @@ describe("fx doctor provider", () => {
       await Bun.sleep(2_500);
       return models([MODEL]);
     });
-    const past = await doctor(late, env(late, { ...slow, AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "1000" }));
+    const past = await doctor(late, env(late, { ...slow, AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "1000" }), ["auth"]);
     expect(past.stdout).toMatch(/^  ✗ provider +.*could not reach/m);
     expect(past.stdout).not.toMatch(/^  ✓ auth +/m);
   }, TIMEOUT);
@@ -245,7 +245,7 @@ describe("fx doctor provider", () => {
       else anonymous += 1;
       return models([MODEL]);
     });
-    const result = await doctor(r, env(r, g));
+    const result = await doctor(r, env(r, g), ["auth"]);
     expect(authorized).toBe(0);
     expect(anonymous).toBe(1);
     expect(result.stdout).not.toContain("accepted the credential");
@@ -260,7 +260,7 @@ describe("fx doctor provider", () => {
     f.save();
     const r: Root = { root: f.home, home: f.home, workspace: f.workspace, bin: join(f.home, "bin") };
     mkdirSync(r.bin, { mode: 0o700 });
-    const result = await doctor(r, env(r, { FX_MODEL: undefined, FX_TEST_PROVIDER_TOKEN: "wrong-token" }));
+    const result = await doctor(r, env(r, { FX_MODEL: undefined, FX_TEST_PROVIDER_TOKEN: "wrong-token" }), ["auth"]);
     expect(f.requests).toEqual([]);
     expect(result.stdout).not.toContain("accepted the credential");
     expect(result.stdout).not.toMatch(/^  [✓!✗] (provider|model) +/m);
@@ -274,7 +274,7 @@ describe("fx doctor provider", () => {
       hits += 1;
       return models([MODEL]);
     });
-    const result = await doctor(r, env(r, { ...g }));
+    const result = await doctor(r, env(r, { ...g }), ["auth"]);
     expect(result.stdout).toMatch(/^  ✗ auth +/m);
     expect(result.stdout).toContain("fx login");
     expect(hits).toBe(0);
@@ -282,10 +282,148 @@ describe("fx doctor provider", () => {
   }, TIMEOUT);
 });
 
+const AREAS = ["install", "config", "auth", "mcp", "sessions", "git", "skills", "themes"];
+/** The report's heading for each area, in the same order. */
+const HEADINGS = ["Install", "Config", "Auth and model", "MCP servers", "Sessions", "Git", "Skills", "Themes"];
+
+/** A workspace where each outside check leaves a mark: the gateway counts
+ * its requests, the approved MCP server writes a file when it starts, and gh
+ * writes a file when it runs. */
+function markedSetup(gatewayAnswer: (req: Request) => Response | Promise<Response> = () => models([MODEL])) {
+  const r = makeRoot();
+  let requests = 0;
+  const gw = gateway((req) => {
+    requests++;
+    return gatewayAnswer(req);
+  });
+  const serverMark = join(r.root, "server-started");
+  writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({
+    mcp: { ready1: { command: ["/bin/sh", "-c", `: > '${serverMark}'; exec '${process.execPath}' '${MODERN_FIXTURE}'`] } },
+  }));
+  gitRepo(r);
+  const ghMark = join(r.root, "gh-ran");
+  writeScript(join(r.bin, "gh"), `: > '${ghMark}'\nexit 0`);
+  return {
+    r,
+    environment: env(r, { ...gw, AI_GATEWAY_API_KEY: "doctor-key" }),
+    requests: () => requests,
+    serverStarted: () => existsSync(serverMark),
+    ghRan: () => existsSync(ghMark),
+  };
+}
+
+describe("fx doctor areas", () => {
+  test("a bare fx doctor checks nothing, starts nothing, and lists every area, in text and JSON", async () => {
+    const s = markedSetup();
+    const bare = await doctor(s.r, s.environment);
+    expect(bare.code).toBe(2);
+    expect(bare.stdout).toBe("");
+    expect(bare.stderr).toStartWith("fx doctor: name what to check, or use --all\n\n");
+    for (const area of AREAS) expect(bare.stderr).toMatch(new RegExp(`^  ${area} +\\S.* (local|network|starts servers)$`, "m"));
+    expect(bare.stderr).toEndWith("\nExample: fx doctor mcp sessions\n");
+
+    const json = await doctor(s.r, s.environment, ["--json"]);
+    expect(json.code).toBe(2);
+    expect(json.stderr).toBe("");
+    const failure = JSON.parse(json.stdout);
+    expect(failure).toMatchObject({ kind: "doctor", code: "DoctorAreaMissing", error: "name what to check, or use --all" });
+    expect(failure.areas.map((area: any) => area.name)).toEqual(AREAS);
+    expect(failure.areas.find((area: any) => area.name === "mcp").reaches).toBe("servers");
+    expect(s.requests()).toBe(0);
+    expect(s.serverStarted()).toBe(false);
+    expect(s.ghRan()).toBe(false);
+
+    // The same setup does start each of them when asked, so their absence
+    // above is doctor's doing.
+    const all = await doctor(s.r, s.environment, ["--all"]);
+    expect(all.code).toBe(0);
+    expect(s.requests()).toBeGreaterThan(0);
+    expect(s.serverStarted()).toBe(true);
+    expect(s.ghRan()).toBe(true);
+  }, TIMEOUT);
+
+  test("each area starts only its own outside checks", async () => {
+    const s = markedSetup();
+    const only = async (area: string) => {
+      const result = await doctor(s.r, s.environment, [area, "--json"]);
+      const json = JSON.parse(result.stdout);
+      expect(json.areas).toEqual([area]);
+      expect(json.checks.length).toBeGreaterThan(0);
+      for (const check of json.checks) expect(check.area).toBe(area);
+      return json;
+    };
+    for (const area of ["install", "config", "sessions", "skills", "themes"]) await only(area);
+    expect([s.requests(), s.serverStarted(), s.ghRan()]).toEqual([0, false, false]);
+
+    const auth = await only("auth");
+    expect(auth.checks.find((check: any) => check.name === "auth").status).toBe("ok");
+    const asked = s.requests();
+    expect(asked).toBeGreaterThan(0);
+    expect([s.serverStarted(), s.ghRan()]).toEqual([false, false]);
+
+    await only("git");
+    expect(s.ghRan()).toBe(true);
+    expect([s.requests(), s.serverStarted()]).toEqual([asked, false]);
+
+    const mcp = await only("mcp");
+    expect(mcp.checks.find((check: any) => check.name === "mcp").detail).toContain("ready1");
+    expect(s.serverStarted()).toBe(true);
+    expect(s.requests()).toBe(asked);
+  }, TIMEOUT);
+
+  test("a gateway and an MCP server that never answer cost nothing to a run that names neither", async () => {
+    const s = markedSetup(() => new Promise<Response>(() => {}));
+    const local = ["install", "config", "sessions", "git", "skills", "themes"];
+    const quick = await doctor(s.r, { ...s.environment, FX_TEST_DOCTOR_DEADLINE_MS: "3000" }, local);
+    expect(quick.ms).toBeLessThan(2_500);
+    expect(s.requests()).toBe(0);
+    expect(s.serverStarted()).toBe(false);
+    // Named, the gateway holds the run to doctor's limit.
+    const slow = await doctor(s.r, { ...s.environment, FX_TEST_DOCTOR_DEADLINE_MS: "3000" }, ["auth"]);
+    expect(slow.ms).toBeGreaterThanOrEqual(3_000);
+    expect(slow.code).toBe(1);
+  }, TIMEOUT);
+
+  test("--all checks every area, and a named area shows only its own heading", async () => {
+    const r = makeRoot();
+    gitRepo(r);
+    writeScript(join(r.bin, "gh"), "exit 0");
+    const environment = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
+    const all = JSON.parse((await doctor(r, environment, ["--all", "--json"])).stdout);
+    expect(all.areas).toEqual(AREAS);
+    expect([...new Set(all.checks.map((check: any) => check.area))].sort()).toEqual([...AREAS].sort());
+    const skills = await doctor(r, environment, ["skills"]);
+    expect(skills.stdout.split("\n").filter((line) => /^[A-Z]/.test(line))).toEqual(["Skills"]);
+    expect(skills.stdout).toContain("  ✓ skills     every skill file loads\n");
+  }, TIMEOUT);
+
+  test("--fix and --deep check sessions alone, unless other areas are named", async () => {
+    const r = makeRoot();
+    const environment = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
+    for (const flag of ["--fix", "--deep"]) {
+      expect(JSON.parse((await doctor(r, environment, [flag, "--json"])).stdout).areas).toEqual(["sessions"]);
+      expect(JSON.parse((await doctor(r, environment, [flag, "git", "--json"])).stdout).areas).toEqual(["sessions", "git"]);
+    }
+  }, TIMEOUT);
+
+  test("an unknown area exits 2, names the word, suggests the closest area, and checks nothing", async () => {
+    const s = markedSetup();
+    const typo = await doctor(s.r, s.environment, ["mpc", "sessions"]);
+    expect(typo.code).toBe(2);
+    expect(typo.stdout).toBe("");
+    expect(typo.stderr).toStartWith("fx doctor: unknown area mpc (did you mean mcp?)\n\n");
+    const json = await doctor(s.r, s.environment, ["--all", "nothing-like-it", "--json"]);
+    expect(json.code).toBe(2);
+    expect(json.stderr).toBe("");
+    expect(JSON.parse(json.stdout)).toMatchObject({ kind: "doctor", code: "DoctorAreaUnknown", error: "unknown area nothing-like-it" });
+    expect([s.requests(), s.serverStarted(), s.ghRan()]).toEqual([0, false, false]);
+  }, TIMEOUT);
+});
+
 describe("fx doctor exit code and output", () => {
   test("warnings alone exit 0", async () => {
     const r = makeRoot();
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
+    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["--all"]);
     expect(result.stdout).not.toMatch(/^  ✗ /m);
     expect(result.stdout).toMatch(/^  ! /m);
     expect(result.code).toBe(0);
@@ -293,7 +431,7 @@ describe("fx doctor exit code and output", () => {
 
   test("--json carries the version, each fix, and the same exit code", async () => {
     const r = makeRoot();
-    const result = await doctor(r, env(r, { ...acceptingGateway() }), ["--json"]);
+    const result = await doctor(r, env(r, { ...acceptingGateway() }), ["--all", "--json"]);
     const json = JSON.parse(result.stdout);
     expect(typeof json.version).toBe("string");
     const auth = json.checks.find((check: any) => check.name === "auth");
@@ -313,7 +451,7 @@ describe("fx doctor exit code and output", () => {
     const r = makeRoot();
     gitRepo(r);
     writeScript(join(r.bin, "gh"), "exit 4");
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
+    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["--all"]);
     const out = result.stdout;
     expect(out).toMatch(/^fx doctor  fx \S+\n\n/);
     expect(out).toContain(`  Workspace    ${realpathSync(r.workspace)}\n`);
@@ -323,7 +461,7 @@ describe("fx doctor exit code and output", () => {
     expect(out).toMatch(/^  Step limit   \S+$/m);
     // Groups come in a fixed order, each under its own heading.
     const headings = out.split("\n").filter((line) => /^[A-Z]/.test(line));
-    expect(headings).toEqual(["Install", "Config", "Auth and model", "Sessions", "Git"]);
+    expect(headings).toEqual(HEADINGS);
     const git = out.slice(out.indexOf("\nGit\n"));
     expect(git).toContain(`  ! gh         gh is not signed in for this repository\n${FIX}gh auth login\n`);
     expect(out).toMatch(/\n\n\d+ ok \u00b7 \d+ warnings? \u00b7 0 failures\n$/);
@@ -336,7 +474,7 @@ describe("fx doctor exit code and output", () => {
     const r = makeRoot();
     // Another fx on PATH gives a long install warning and fix.
     writeScript(join(r.bin, "fx"), "exit 0");
-    const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor; echo DOCTOR-ENDED`)}`;
+    const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor --all; echo DOCTOR-ENDED`)}`;
     const session = await TmuxSession.create({ cmd, cwd: r.workspace, env: env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), remainOnExit: true, width: 60 });
     try {
       await session.waitForText("DOCTOR-ENDED", 15_000);
@@ -344,7 +482,7 @@ describe("fx doctor exit code and output", () => {
       const report = screen.slice(screen.indexOf("fx doctor"), screen.indexOf("DOCTOR-ENDED")).trimEnd().split("\n").map((line) => line.trimEnd());
       // Every line is a heading, a blank line, an indented line, or the
       // totals; none goes on at the left edge.
-      const loose = report.filter((line) => line !== "" && !/^ {2}/.test(line) && !/^(fx doctor|[A-Z][a-z]+( [a-z]+)*$|\d+ ok )/.test(line));
+      const loose = report.filter((line) => line !== "" && !/^ {2}/.test(line) && !HEADINGS.includes(line) && !/^(fx doctor|\d+ ok )/.test(line));
       expect(loose).toEqual([]);
       const warning = report.findIndex((line) => line.startsWith("  ! install    another fx at"));
       expect(warning).toBeGreaterThan(-1);
@@ -356,9 +494,12 @@ describe("fx doctor exit code and output", () => {
     }
   }, TIMEOUT);
 
-  test("--help names --fix and --deep, and a bad flag still exits 2, named as the flag that is wrong", async () => {
+  test("--help names every area, --all, --fix, and --deep, and a bad flag still exits 2, named as the flag that is wrong", async () => {
     const r = makeRoot();
     const help = await doctor(r, env(r), ["--help"]);
+    expect(help.stdout).toContain("fx doctor <area...|--all> [--json] [--fix] [--deep]");
+    for (const area of AREAS) expect(help.stdout).toMatch(new RegExp(`^  ${area} +[A-Z]`, "m"));
+    expect(help.stdout).toContain("--all");
     expect(help.stdout).toContain("--fix");
     expect(help.stdout).toContain("--deep");
     const bad = await doctor(r, env(r), ["--nope"]);
@@ -377,7 +518,7 @@ describe("fx doctor local checks", () => {
   test("a malformed settings file fails with its path, and a refused env value fails with its rule", async () => {
     const r = makeRoot();
     writeFileSync(join(r.home, ".fx", "settings.json"), "{not json");
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_PERMISSION_MODE: "garbage", FX_MAX_AGENT_STEPS: "abc" }));
+    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_PERMISSION_MODE: "garbage", FX_MAX_AGENT_STEPS: "abc" }), ["config"]);
     expect(result.stdout).toMatch(/^  ✗ config +.*settings\.json/m);
     expect(result.stdout).not.toMatch(/no config files found/);
     expect(result.stdout).toMatch(/^  ✗ env +FX_PERMISSION_MODE accepts ask, auto, or full-access/m);
@@ -392,11 +533,11 @@ describe("fx doctor local checks", () => {
   test("a refused FX_ULTRAFAST or FX_PERMISSION_MODE fails an env check and leaves settings.json in use", async () => {
     const r = makeRoot();
     writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "full-access", yolo_acknowledged: true }));
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_ULTRAFAST: "maybe", FX_PERMISSION_MODE: "ful-access" }));
+    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_ULTRAFAST: "maybe", FX_PERMISSION_MODE: "ful-access" }), ["config"]);
     expect(result.stdout).toMatch(/^  ✗ env +FX_ULTRAFAST accepts 1, true, on, yes, 0, false, off, or no/m);
     expect(result.stdout).toMatch(/^  ✗ env +FX_PERMISSION_MODE accepts ask, auto, or full-access/m);
-    expect(result.stdout).toContain("fix or unset FX_ULTRAFAST, then run fx doctor again");
-    expect(result.stdout).toContain("fix or unset FX_PERMISSION_MODE, then run fx doctor again");
+    expect(result.stdout).toContain("fix or unset FX_ULTRAFAST, then run fx doctor config again");
+    expect(result.stdout).toContain("fix or unset FX_PERMISSION_MODE, then run fx doctor config again");
     expect(result.stdout).not.toContain("is ignored");
     expect(result.stdout).toMatch(/^  ✓ config +/m);
     expect(result.code).toBe(1);
@@ -407,22 +548,22 @@ describe("fx doctor local checks", () => {
     expect(spawnSync("/usr/bin/git", ["init", "-q", r.workspace]).status).toBe(0);
     const sub = join(r.workspace, "src", "deep");
     mkdirSync(sub, { recursive: true });
-    const inside = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), [], sub);
+    const inside = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["git"], sub);
     expect(inside.stdout).toMatch(/^  ✓ git +/m);
 
     const outside = makeRoot();
-    const away = await doctor(outside, env(outside, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
+    const away = await doctor(outside, env(outside, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["git"]);
     expect(away.stdout).toMatch(/^  ! git +/m);
   }, TIMEOUT);
 
   test("gh repo view's exit code says whether gh can use the repository, and gh runs only inside one", async () => {
     const outside = makeRoot();
-    const away = await doctor(outside, env(outside, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
+    const away = await doctor(outside, env(outside, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["git"]);
     expect(away.stdout).not.toMatch(/^  [✓!✗] gh +/m);
 
     const missing = makeRoot();
     gitRepo(missing);
-    const none = await doctor(missing, env(missing, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
+    const none = await doctor(missing, env(missing, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["git"]);
     expect(none.stdout).toContain("  ! gh         GitHub CLI not found on PATH; fx pr --create and fx issue --create need it\n               fix: install gh from https://cli.github.com\n");
 
     // gh's own exit codes (gh help exit-codes): 4 when the command needs a sign-in.
@@ -435,7 +576,7 @@ describe("fx doctor local checks", () => {
       const r = makeRoot();
       gitRepo(r);
       writeScript(join(r.bin, "gh"), `exit ${code}`);
-      const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
+      const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["git"]);
       expect(result.stdout).toContain(line);
       expect(result.code).toBe(0);
     }
@@ -446,7 +587,7 @@ describe("fx doctor local checks", () => {
     const marker = "sleep 57.6543";
     writeScript(join(hanging.bin, "gh"), `/bin/${marker}\nexit 0`);
     const hungTrace = join(hanging.root, "trace.log");
-    const hung = await doctor(hanging, env(hanging, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "1000", FX_TRACE_LOG: hungTrace, FX_TRACE_SCOPES: "doctor" }));
+    const hung = await doctor(hanging, env(hanging, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "1000", FX_TRACE_LOG: hungTrace, FX_TRACE_SCOPES: "doctor" }), ["git"]);
     const ended = Date.now();
     // Doctor's own time, from its first trace line to its exit, stays near
     // its 1 s limit. The startup before that line varies with the machine's
@@ -474,9 +615,9 @@ describe("fx doctor local checks", () => {
       ].join("\n"));
       const trace = join(r.root, "trace.log");
       const e = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", GH_HOST: "ghe.example.com", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" });
-      const text = await doctor(r, e);
+      const text = await doctor(r, e, ["git"]);
       expect(text.stdout).toContain("  ! gh         gh could not use this repository\n");
-      const json = await doctor(r, e, ["--json"]);
+      const json = await doctor(r, e, ["git", "--json"]);
       for (const out of [text.stdout, text.stderr, json.stdout, json.stderr, readFileSync(trace, "utf8")]) expect(out).not.toContain(secret);
       const workspace = realpathSync(r.workspace);
       expect(readFileSync(log, "utf8")).toBe(`args=repo view --json url\ncwd=${workspace}\nprompt=1\nnotifier=1\nhost=ghe.example.com\n`);
@@ -490,7 +631,7 @@ describe("fx doctor local checks", () => {
       gitRepo(r);
       const marker = markers[signal];
       writeScript(join(r.bin, "gh"), `/bin/${marker}\nexit 0`);
-      const proc = bunSpawnFx(["doctor"], { env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "20000" }), cwd: r.workspace, stdout: "ignore", stderr: "ignore" });
+      const proc = bunSpawnFx(["doctor", "git"], { env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "20000" }), cwd: r.workspace, stdout: "ignore", stderr: "ignore" });
       const started = performance.now();
       while (running(marker) === "" && performance.now() - started < 10_000) await Bun.sleep(50);
       expect(running(marker)).not.toBe("");
@@ -506,7 +647,7 @@ describe("fx doctor local checks", () => {
   test("install shows the version and warns about another fx on PATH", async () => {
     const r = makeRoot();
     writeScript(join(r.bin, "fx"), "exit 0");
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
+    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["install"]);
     expect(result.stdout).toMatch(/^  ✓ install +fx \S+ at /m);
     expect(result.stdout).toMatch(new RegExp(`${rowStart("warn", "install")}.*${r.bin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/fx`, "m"));
   }, TIMEOUT);
@@ -516,7 +657,7 @@ describe("fx doctor local checks", () => {
     const skill = join(r.workspace, ".agents", "skills", "broken");
     mkdirSync(skill, { recursive: true });
     writeFileSync(join(skill, "SKILL.md"), "---\nname: not a safe name/../x\n---\nbody\n");
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
+    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["skills"]);
     expect(result.stdout).toMatch(/^  ! skills +.*broken/m);
   }, TIMEOUT);
 });
@@ -536,7 +677,7 @@ describe("fx doctor MCP", () => {
       mcpServers: { project: { command: "/bin/sh", args: ["-c", `: > '${marker}'; /bin/sleep 30`] } },
     }));
     const trace = join(r.root, "trace.log");
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "3000", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }));
+    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "3000", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }), ["mcp"]);
     expect(result.ms).toBeLessThan(6_000);
     // Doctor itself starts a check only for an approved server.
     const started = readFileSync(trace, "utf8");
@@ -559,7 +700,7 @@ describe("fx doctor MCP", () => {
       },
     }));
     writeFileSync(join(r.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { project: { command: "/bin/sh", args: ["-c", "exit 0"] } } }));
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "3000" }), ["--json"]);
+    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "3000" }), ["mcp", "--json"]);
     const report = JSON.parse(result.stdout);
     expect(report.mcp.connection_check).toBe("checked");
     const row = (name: string) => report.mcp.servers.find((s: any) => s.name === name);
@@ -585,7 +726,7 @@ describe("fx doctor MCP", () => {
     // A project server waits for approval, which `fx mcp approve -w` cannot give.
     writeFileSync(join(r.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { "-w": { command: "/bin/sh", args: ["-c", "exit 0"] } } }));
     const trace = join(r.root, "trace.log");
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "3000", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }));
+    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "3000", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }), ["mcp"]);
     for (const name of ["--help", "-x"]) {
       expect(result.stdout).toContain(`  ! mcp        ${name} was not checked: fx mcp show reads a name that starts with "-" as an option\n               fix: rename the server in ~/.fx/mcp.json so its name does not start with "-"\n`);
       expect(readFileSync(trace, "utf8")).not.toContain(`starting check ${name}`);
@@ -606,7 +747,7 @@ describe("fx doctor MCP", () => {
     writeFileSync(join(r.workspace, ".mcp.json"), JSON.stringify({
       mcpServers: Object.fromEntries(names.map((name) => [name, { command: "/bin/sh", args: ["-c", "exit 0"] }])),
     }));
-    const result = await doctor(r, env(r));
+    const result = await doctor(r, env(r), ["mcp"]);
     const fixes = result.stdout.split("\n").filter((line) => line.startsWith(`${FIX}fx mcp approve `)).map((line) => line.slice(FIX.length));
     expect(fixes).toHaveLength(names.length);
     // A stand-in fx records the words a shell hands it.
@@ -627,7 +768,7 @@ describe("fx doctor MCP", () => {
       expect(spawnSync("/bin/sh", ["-c", fix], { cwd: r.workspace, env: env(r, { PATH: `${real}:/usr/bin:/bin` }) }).status).toBe(0);
     }
     expect(existsSync(marker) || existsSync(`${marker}2`)).toBe(false);
-    const after = await doctor(r, env(r));
+    const after = await doctor(r, env(r), ["mcp"]);
     expect(after.stdout).not.toContain("is waiting for approval");
   }, TIMEOUT);
 
@@ -649,7 +790,7 @@ describe("fx doctor MCP", () => {
     });
     for (const signal of ["SIGINT", "SIGTERM"] as const) {
       for (const delay of [0, 10, 40]) {
-        const proc = bunSpawnFx(["doctor"], { env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "30000" }), cwd: r.workspace, stdout: "ignore", stderr: "ignore" });
+        const proc = bunSpawnFx(["doctor", "mcp"], { env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "30000" }), cwd: r.workspace, stdout: "ignore", stderr: "ignore" });
         const started = performance.now();
         while (running(check) === "" && performance.now() - started < 10_000) await Bun.sleep(1);
         if (delay > 0) await Bun.sleep(delay);
@@ -672,7 +813,7 @@ describe("fx doctor MCP", () => {
     for (const [args, width] of [["", 120], ["", 30], [" --json", 120]] as const) {
       // The word after doctor ends marks the end of its output, which a
       // narrow pane can wrap.
-      const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor${args}; echo DOCTOR-ENDED`)}`;
+      const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor mcp${args}; echo DOCTOR-ENDED`)}`;
       const session = await TmuxSession.create({ cmd, cwd: r.workspace, env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "2000" }), remainOnExit: true, width });
       try {
         // The slow server holds doctor for its whole 2 s limit.
@@ -691,14 +832,14 @@ describe("fx doctor MCP", () => {
   test("a project .mcp.json that skips servers fails with a fix, as ~/.fx/mcp.json does", async () => {
     const unreadable = makeRoot();
     writeFileSync(join(unreadable.workspace, ".mcp.json"), "{not json\n");
-    const whole = await doctor(unreadable, env(unreadable, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
-    expect(whole.stdout).toContain("  ✗ mcp_config .mcp.json server 'unknown' was skipped: invalid_json.\n               fix: fix .mcp.json, then run fx doctor again\n");
+    const whole = await doctor(unreadable, env(unreadable, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
+    expect(whole.stdout).toContain("  ✗ mcp_config .mcp.json server 'unknown' was skipped: invalid_json.\n               fix: fix .mcp.json, then run fx doctor mcp again\n");
     expect(whole.code).toBe(1);
 
     const oneBad = makeRoot();
     writeFileSync(join(oneBad.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { odd: { type: "weird", url: "x" }, docs: { command: "/bin/sh", args: ["-c", "exit 0"] } } }));
-    const entry = await doctor(oneBad, env(oneBad, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
-    expect(entry.stdout).toContain("  ✗ mcp_config .mcp.json server 'odd' was skipped: its \"type\" isn't valid.\n               fix: fix .mcp.json, then run fx doctor again\n");
+    const entry = await doctor(oneBad, env(oneBad, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
+    expect(entry.stdout).toContain("  ✗ mcp_config .mcp.json server 'odd' was skipped: its \"type\" isn't valid.\n               fix: fix .mcp.json, then run fx doctor mcp again\n");
     expect(entry.stdout).toMatch(/^  ! mcp +docs is waiting for approval$/m);
     expect(entry.code).toBe(1);
   }, TIMEOUT);
@@ -715,7 +856,7 @@ describe("fx doctor MCP", () => {
     for (const name of names) mcp[name] = { command: "/bin/sh", args: ["-c", `: > '${join(r.root, name)}'; /bin/sleep 30`] };
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
     const trace = join(r.root, "trace.log");
-    const result = await doctor(r, env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "1", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }));
+    const result = await doctor(r, env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "1", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }), ["mcp"]);
     expect(result.code).toBe(1);
     const cutoff = "was not checked: too little of doctor's 1 s limit was left to start it";
     const atLimit = "was not checked: doctor reached its 1 s limit before it could start the check";
@@ -740,7 +881,7 @@ describe("fx doctor MCP", () => {
     const mcp: Record<string, unknown> = {};
     for (let i = 0; i < 24; i++) mcp[`queued${i}`] = { command: [process.execPath, MODERN_FIXTURE] };
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "30000" }));
+    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "30000" }), ["mcp"]);
     expect((result.stdout.match(/^  ✓ mcp +queued\d+ ready · 1 tool$/gm) ?? []).length).toBe(24);
     expect(result.code).toBe(0);
   }, TIMEOUT);
@@ -763,14 +904,15 @@ describe("fx doctor MCP", () => {
     const shown = spawnFxSync(["mcp", "show", "many", "--json"], { env: e, cwd: r.workspace });
     expect(shown.status).toBe(0);
     expect(shown.stdout.length).toBeGreaterThan(64 * 1024);
-    const result = await doctor(r, e);
+    const result = await doctor(r, e, ["mcp"]);
     expect(result.stdout).toMatch(/^  ✓ mcp +many ready · 3000 tools$/m);
   }, TIMEOUT);
 
-  test("no MCP servers configured adds no MCP line", async () => {
+  test("with no MCP server configured, the mcp area says so in one line and has no server line", async () => {
     const r = makeRoot();
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
+    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
     expect(result.stdout).not.toMatch(/^  [✓!✗] mcp +/m);
+    expect(result.stdout).toContain("\nMCP servers\n  ✓ mcp_config no MCP server is configured\n");
   }, TIMEOUT);
 });
 
@@ -785,8 +927,8 @@ describe("fx doctor cleanup", () => {
     utimesSync(old, twoDaysAgo, twoDaysAgo);
     const e = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
 
-    const look = await doctor(r, e);
-    expect(look.stdout).toContain("fx doctor --fix");
+    const look = await doctor(r, e, ["sessions"]);
+    expect(look.stdout).toContain("fx doctor sessions --fix");
     expect(existsSync(old)).toBe(true);
 
     const fix = await doctor(r, e, ["--fix"]);

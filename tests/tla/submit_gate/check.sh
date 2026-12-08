@@ -15,16 +15,22 @@
 # a held prompt that takes the place of one whose sign-in the person
 # cancelled asks for that sign-in again; and a session switch whose notice
 # counts the agent's dropped prompts but not its hidden subagent's drops
-# those silently.
+# those silently. current-foreign-credential.cfg shows fx before the change
+# queuing a prompt with the credential another agent's check chose while it
+# was hidden. Three mutants send a prompt with such a credential: one never
+# clears a passed check, one clears it only in a hidden tick and not at the
+# switch, and one is fx before the clear-first fix, which also clears it only
+# after the return of a prompt that waits for a hook check.
 #
 # The E2E tests "/trace runs while a prompt waits for a skill refresh that mod
 # pin locks hold back", "/new while a prompt waits for a skill refresh says
 # the prompt was not sent", "a prompt sent while another waits for a skill
-# refresh shows as queued and reaches the model after it", "Ctrl+C on a
-# prompt that waits for a skill refresh lets the prompt held behind it go", and
-# "/close on an instance whose prompts wait for a skill refresh says on the
-# instance left that they were not sent" in tests/e2e/mods.test.ts run the
-# real binary through the adopted phase.
+# refresh shows as queued and reaches the model after it", "a prompt that
+# waits for a skill refresh reaches the model while another instance is on
+# screen", "Ctrl+C on a prompt that waits for a skill refresh lets the prompt
+# held behind it go", and "/close on an instance whose prompts wait for a skill
+# refresh says on the instance left that they were not sent" in
+# tests/e2e/mods.test.ts run the real binary through the adopted phase.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
@@ -49,4 +55,8 @@ SubmitGate mutant-no-cap HeldCapped
 SubmitGate mutant-close-silently NoSilentDrop
 SubmitGate mutant-promote-on-sign-in-cancel NoWaitOnCancelledSignIn
 SubmitGate mutant-switch-misses-child-prompts NoSilentDrop
+SubmitGate current-foreign-credential NoForeignCredential
+SubmitGate mutant-no-clear NoForeignCredential
+SubmitGate mutant-clear-after-hook-return NoForeignCredential
+SubmitGate mutant-clear-only-on-tick NoForeignCredential
 CHECKS
