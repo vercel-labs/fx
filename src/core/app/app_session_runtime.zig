@@ -831,9 +831,8 @@ pub fn Runtime(comptime App: type) type {
             v2.setPreferences(saved.withRunChoices(.{ .pair = pair })) catch |err| warnPreferenceSaveFailed(app, agent, err);
         }
 
-        /// Saves `agent`'s session preferences into its open session.
-        fn saveSessionPreferences(app: *App, agent: *AppAgent) void {
-            const preferences = agent.session_persistence.session_preferences orelse return;
+        /// Saves `preferences` into `agent`'s open session.
+        fn savePreferences(app: *App, agent: *AppAgent, preferences: session_codec.DurableSessionPreferences) void {
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = agent.session_persistence.v2 orelse return;
@@ -1401,12 +1400,15 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.next_session_preferences = null;
             defer if (carried) |*value| value.deinit(app.alloc);
             const keeps_process_model = runsProcessModel(app, agent);
+            const run_model = try laterInstanceRunModel(app, agent);
+            defer if (run_model) |model| app.alloc.free(model);
             try beginFresh(app, agent, .later, carried);
             enableSessionStores(app, agent);
             // An instance launched after the first runs its session's model,
             // so the --model or FX_MODEL it ran is laid over it again; the
             // first keeps the app's selection across sessions.
             if (keeps_process_model) try applyProcessModelOverride(app, agent);
+            if (run_model) |model| try keepRunModel(app, agent, model);
             try finishLiveSessionTransition(app);
             try noteStoppedSubagentTasks(app, agent);
             noteDroppedUnstartedPrompt(app, agent);
@@ -1503,14 +1505,39 @@ pub fn Runtime(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = body }, true);
         }
 
+        /// Whether `agent` is an instance launched after the first, which runs
+        /// its own session's preferences, not the app's selection, with this
+        /// run's choices laid over them.
+        fn isLaterInstance(app: *App, agent: *AppAgent) bool {
+            if (comptime !agents.hasAgentField(App, "role")) return false;
+            if (agent == &app.main_agent or agent.role != .instance) return false;
+            return agent.session_persistence.session_preferences != null;
+        }
+
         /// Whether `agent`, an instance launched after the first, runs the
         /// model `--model` or `FX_MODEL` chose, not one picked since with
         /// `/model`.
         fn runsProcessModel(app: *App, agent: *AppAgent) bool {
-            if (comptime !agents.hasAgentField(App, "role")) return false;
-            if (agent == &app.main_agent or agent.role != .instance) return false;
-            if (agent.session_persistence.session_preferences == null) return false;
+            if (!isLaterInstance(app, agent)) return false;
             return provider_runtime.runsProcessModel(app, agent);
+        }
+
+        /// The model a later instance runs, copied, for a fresh session that
+        /// saved no model (`keepRunModel`); null for the first. Caller owns it.
+        fn laterInstanceRunModel(app: *App, agent: *AppAgent) !?[]u8 {
+            if (!isLaterInstance(app, agent)) return null;
+            return try app.alloc.dupe(u8, provider_runtime.modelOf(app, agent));
+        }
+
+        /// A later instance's fresh session that saved no model
+        /// (`session_codec.no_model`) runs `model`, the one the instance ran,
+        /// as the first instance keeps the app's selection across sessions.
+        fn keepRunModel(app: *App, agent: *AppAgent, model: []const u8) !void {
+            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            if (!session_codec.isNoModel(preferences.model)) return;
+            const owned = try app.alloc.dupe(u8, model);
+            app.alloc.free(preferences.model);
+            preferences.model = owned;
         }
 
         fn releaseLiveSessionTransitionHold(app: *App, agent: *AppAgent) void {
@@ -3056,7 +3083,9 @@ pub fn Runtime(comptime App: type) type {
                 preferences,
             );
             try restoreRuntimePreferences(app, agent, preferences, resume_model);
-            if (choices.any()) saveSessionPreferences(app, agent);
+            // The session's pair with the launch's flags, never the run's
+            // model `restoreRuntimePreferences` laid over a later instance's.
+            if (choices.any()) savePreferences(app, agent, preferences);
 
             agents.storeTotal(&agent.total_input_tokens, state.total_input_tokens);
             agents.storeTotal(&agent.total_output_tokens, state.total_output_tokens);
@@ -4057,12 +4086,13 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.v2) |v2| {
                 if (result.session_error != null) return result;
                 const preferences = agent.session_persistence.session_preferences orelse return result;
-                // An instance launched after the first runs the --model or
-                // FX_MODEL model in its preferences; the session keeps its own
-                // unless this change picked one.
+                // An instance launched after the first runs this run's model
+                // in its preferences: the --model or FX_MODEL one, or the one
+                // it takes for a session that saved no model. The session
+                // keeps its own pair unless this change picked a model.
                 var without_run_model: ?session_codec.DurableSessionPreferences = null;
                 defer if (without_run_model) |*value| value.deinit(app.alloc);
-                if (patch.model == null and runsProcessModel(app, agent)) {
+                if (patch.model == null and isLaterInstance(app, agent)) {
                     without_run_model = withSavedModel(app.alloc, v2, preferences) catch |err| {
                         result.session_error = err;
                         warnDegraded(app, agent, err) catch {};
