@@ -24,22 +24,36 @@ pub const Steps = struct {
     /// Reads the files and runs `ps` and git into the snapshot and returns the finished report, whose bytes the
     /// caller owns. Returns error.Canceled once `cancel` is set.
     finish_fn: *const fn (context: ?*anyopaque, alloc: std.mem.Allocator, taken: *const trace_report.Snapshot, cancel: *std.atomic.Value(bool)) anyerror!trace_report.BuiltTrace,
-    /// Writes the report and returns its path, which the caller owns.
-    write_fn: *const fn (context: ?*anyopaque, alloc: std.mem.Allocator, report: []const u8) anyerror![]u8,
+    /// Writes the report under a temporary name and returns it with the name it takes once published. The caller
+    /// owns both paths.
+    write_fn: *const fn (context: ?*anyopaque, alloc: std.mem.Allocator, report: []const u8) anyerror!trace_report.WrittenTrace,
+    /// Gives the written report its final name in one rename, so a reader finds no file there or a whole one.
+    publish_fn: *const fn (context: ?*anyopaque, written: *const trace_report.WrittenTrace) anyerror!void,
+    /// Removes a written report that the job does not publish.
+    discard_fn: *const fn (context: ?*anyopaque, written: *const trace_report.WrittenTrace) void,
     clipboard: host.Clipboard,
 };
 
-/// The steps of a `/trace` job: `trace_report.finish`, `trace_report.writeFile`, and `clipboard`'s file copy.
+/// The steps of a `/trace` job: `trace_report.finish`, `trace_report.writeTrace` and its publish or discard, and
+/// `clipboard`'s file copy.
 pub fn traceSteps(clipboard: host.Clipboard) Steps {
-    return .{ .finish_fn = finishReport, .write_fn = writeReport, .clipboard = clipboard };
+    return .{ .finish_fn = finishReport, .write_fn = writeReport, .publish_fn = publishReport, .discard_fn = discardReport, .clipboard = clipboard };
 }
 
 fn finishReport(_: ?*anyopaque, alloc: std.mem.Allocator, taken: *const trace_report.Snapshot, cancel: *std.atomic.Value(bool)) anyerror!trace_report.BuiltTrace {
     return trace_report.finish(alloc, taken, cancel);
 }
 
-fn writeReport(_: ?*anyopaque, alloc: std.mem.Allocator, report: []const u8) anyerror![]u8 {
-    return trace_report.writeFile(alloc, report);
+fn writeReport(_: ?*anyopaque, alloc: std.mem.Allocator, report: []const u8) anyerror!trace_report.WrittenTrace {
+    return trace_report.writeTrace(alloc, report);
+}
+
+fn publishReport(_: ?*anyopaque, written: *const trace_report.WrittenTrace) anyerror!void {
+    return trace_report.publishTrace(written);
+}
+
+fn discardReport(_: ?*anyopaque, written: *const trace_report.WrittenTrace) void {
+    trace_report.discardTrace(written);
 }
 
 /// How a job ended.
@@ -93,27 +107,31 @@ const Job = struct {
         // Once a close began, the job holds here until fx ends, so it writes no trace after the close
         // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
         close_latch.holdWhileClosing("trace_write");
-        const path = self.steps.write_fn(self.steps.context, self.alloc, built.bytes) catch |err| {
+        // The file is written under a temporary name, so a close whose exit ends fx during the write leaves no
+        // file under the final name, only the temporary one, which a later trace removes.
+        var written = self.steps.write_fn(self.steps.context, self.alloc, built.bytes) catch |err| {
             debug_trace.logf("core", "trace job could not write the trace err={s}", .{@errorName(err)});
             return .write_failed;
         };
-        // A cancel or a close that came while the file was written, after the checks above: the file goes again,
-        // so a cancelled job leaves no trace, and none is left from after a close began. One that comes after this
-        // check came after the file was whole.
+        defer self.alloc.free(written.temp_path);
+        // A cancel or a close that came while the file was written: it is never published, so a cancelled job
+        // leaves no trace, and none is left from a write that a close interrupted.
         if (self.cancelled() or close_latch.isClosing()) {
-            removeWritten(path);
-            self.alloc.free(path);
+            self.steps.discard_fn(self.steps.context, &written);
+            self.alloc.free(written.final_path);
             close_latch.holdWhileClosing("trace_write");
             return .cancelled;
         }
+        // The last step: the whole file takes its final name at once.
+        self.steps.publish_fn(self.steps.context, &written) catch |err| {
+            debug_trace.logf("core", "trace job could not publish the trace err={s}", .{@errorName(err)});
+            self.steps.discard_fn(self.steps.context, &written);
+            self.alloc.free(written.final_path);
+            return .write_failed;
+        };
+        const path = written.final_path;
         const copied = self.steps.clipboard.copy_file(self.alloc, path) catch false;
         return .{ .written = .{ .path = path, .copied = copied } };
-    }
-
-    fn removeWritten(path: []const u8) void {
-        std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), path) catch |err| {
-            debug_trace.logf("core", "trace job could not remove the cancelled trace err={s}", .{@errorName(err)});
-        };
     }
 
     fn cancelled(self: *const Job) bool {
@@ -214,6 +232,8 @@ const HeldSteps = struct {
     write_dir: ?[]const u8 = null,
     /// What comes while `write` writes the file, after the job's checks: a cancel of `state`'s job, or a close.
     during_write: enum { nothing, cancel, close } = .nothing,
+    /// Set when the real write left a file under the final name before the job's last check.
+    final_seen_before_check: std.atomic.Value(bool) = .init(false),
     state: ?*State = null,
 
     fn steps(self: *HeldSteps) Steps {
@@ -221,6 +241,8 @@ const HeldSteps = struct {
             .context = self,
             .finish_fn = finish,
             .write_fn = write,
+            .publish_fn = publish,
+            .discard_fn = discard,
             .clipboard = .{ .context = self, .copy_fn = copyText, .copy_file_fn = copyFile },
         };
     }
@@ -238,22 +260,40 @@ const HeldSteps = struct {
         return .{ .bytes = try alloc.dupe(u8, "{\"type\":\"end\",\"records\":0}\n"), .crash = null };
     }
 
-    fn write(context: ?*anyopaque, alloc: std.mem.Allocator, _: []const u8) anyerror![]u8 {
+    /// With `write_dir`, the real write; without it, paths that name no file.
+    fn write(context: ?*anyopaque, alloc: std.mem.Allocator, report: []const u8) anyerror!trace_report.WrittenTrace {
         const self: *HeldSteps = @ptrCast(@alignCast(context.?));
         _ = self.write_calls.fetchAdd(1, .acq_rel);
         if (self.write_fails) return error.InjectedWriteFailure;
-        const path = if (self.write_dir) |dir| blk: {
-            const written = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.jsonl" });
-            errdefer alloc.free(written);
-            try std.Io.Dir.cwd().writeFile(io_mod.getIo(), .{ .sub_path = written, .data = "{}\n" });
-            break :blk written;
-        } else try alloc.dupe(u8, "/tmp/fx-trace-test.jsonl");
+        const written: trace_report.WrittenTrace = if (self.write_dir) |dir|
+            try trace_report.writeTraceIn(alloc, dir, report)
+        else blk: {
+            const final_path = try alloc.dupe(u8, "/tmp/fx-trace-test.jsonl");
+            errdefer alloc.free(final_path);
+            break :blk .{ .temp_path = try alloc.dupe(u8, "/tmp/fx-trace-test.jsonl.partial"), .final_path = final_path };
+        };
+        // An fx that ends here, before the job's last check, must leave nothing under the final name.
+        if (self.write_dir != null) {
+            if (std.Io.Dir.cwd().access(io_mod.getIo(), written.final_path, .{})) |_| {
+                self.final_seen_before_check.store(true, .release);
+            } else |_| {}
+        }
         switch (self.during_write) {
             .nothing => {},
             .cancel => self.state.?.cancel(),
             .close => close_latch.close(),
         }
-        return path;
+        return written;
+    }
+
+    fn publish(context: ?*anyopaque, written: *const trace_report.WrittenTrace) anyerror!void {
+        const self: *HeldSteps = @ptrCast(@alignCast(context.?));
+        if (self.write_dir != null) try trace_report.publishTrace(written);
+    }
+
+    fn discard(context: ?*anyopaque, written: *const trace_report.WrittenTrace) void {
+        const self: *HeldSteps = @ptrCast(@alignCast(context.?));
+        if (self.write_dir != null) trace_report.discardTrace(written);
     }
 
     fn copyText(_: ?*anyopaque, _: []const u8) host.ClipboardError!bool {
@@ -274,6 +314,17 @@ const HeldSteps = struct {
 
 fn emptySnapshot(alloc: std.mem.Allocator) !trace_report.Snapshot {
     return trace_report.Snapshot.initForTest(alloc, "{\"type\":\"end\",\"records\":0}\n");
+}
+
+/// Fails unless `dir` holds no file: no trace under its final name and no temporary one.
+fn expectNoFiles(dir: std.Io.Dir) !void {
+    var opened = try dir.openDir(testing.io, ".", .{ .iterate = true });
+    defer opened.close(testing.io);
+    var entries = opened.iterate();
+    while (try entries.next(testing.io)) |entry| {
+        std.debug.print("left: {s}\n", .{entry.name});
+        return error.TestFileLeft;
+    }
 }
 
 fn waitDone(state: *State) !Result {
@@ -374,7 +425,8 @@ test "a cancel that comes while the trace file is written leaves no file" {
 
     try testing.expectEqual(Outcome.cancelled, (try waitDone(&state)).outcome);
     try testing.expectEqual(@as(u32, 1), held.write_calls.load(.acquire));
-    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "trace.jsonl", .{}));
+    try expectNoFiles(tmp.dir);
+    try testing.expect(!held.final_seen_before_check.load(.acquire));
     try testing.expectEqual(@as(u32, 0), held.copy_calls.load(.acquire));
 }
 
@@ -399,8 +451,34 @@ test "a close that begins while the trace file is written leaves no file, and th
         // A failed yield only makes this wait look again sooner.
         std.Thread.yield() catch {};
     }
-    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "trace.jsonl", .{}));
+    try expectNoFiles(tmp.dir);
+    try testing.expect(!held.final_seen_before_check.load(.acquire));
     close_latch.resetForTest();
     try testing.expectEqual(Outcome.cancelled, (try waitDone(&state)).outcome);
     try testing.expectEqual(@as(u32, 0), held.copy_calls.load(.acquire));
+}
+
+test "a finished trace job publishes the whole file under its final name, and its result names only that name" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var state: State = .{};
+    defer state.deinit();
+    var held: HeldSteps = .{ .write_dir = dir };
+    try state.start(alloc, try emptySnapshot(alloc), held.steps());
+    held.letGo();
+
+    const result = try waitDone(&state);
+    const path = result.outcome.written.path;
+    try testing.expect(std.mem.endsWith(u8, path, ".jsonl"));
+    try testing.expect(!held.final_seen_before_check.load(.acquire));
+    var file = try std.Io.Dir.openFileAbsolute(testing.io, path, .{});
+    defer file.close(testing.io);
+    try testing.expectEqual(@as(u64, "{\"type\":\"end\",\"records\":0}\n".len), (try file.stat(testing.io)).size);
+    const temp = try std.mem.concat(alloc, u8, &.{ path, ".partial" });
+    defer alloc.free(temp);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, temp, .{}));
 }

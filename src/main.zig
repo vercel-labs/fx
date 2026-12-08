@@ -11411,7 +11411,7 @@ const HeldTraceSteps = struct {
     release: std.atomic.Value(u32) = .init(0),
 
     fn steps(self: *HeldTraceSteps) app_trace_job_runtime.Steps {
-        return .{ .context = self, .finish_fn = finish, .write_fn = write, .clipboard = host.unavailable_clipboard };
+        return .{ .context = self, .finish_fn = finish, .write_fn = write, .publish_fn = publish, .discard_fn = discard, .clipboard = host.unavailable_clipboard };
     }
 
     fn finish(context: ?*anyopaque, alloc: Allocator, _: *const trace_report.Snapshot, cancel: *std.atomic.Value(bool)) anyerror!trace_report.BuiltTrace {
@@ -11424,9 +11424,15 @@ const HeldTraceSteps = struct {
         return .{ .bytes = try alloc.dupe(u8, ""), .crash = null };
     }
 
-    fn write(_: ?*anyopaque, _: Allocator, _: []const u8) anyerror![]u8 {
+    fn write(_: ?*anyopaque, _: Allocator, _: []const u8) anyerror!trace_report.WrittenTrace {
         return error.TestWritesNoTrace;
     }
+
+    fn publish(_: ?*anyopaque, _: *const trace_report.WrittenTrace) anyerror!void {
+        return error.TestWritesNoTrace;
+    }
+
+    fn discard(_: ?*anyopaque, _: *const trace_report.WrittenTrace) void {}
 
     fn letGo(self: *HeldTraceSteps) void {
         self.release.store(1, .release);

@@ -3879,12 +3879,39 @@ fn traceFilePermissions() std.Io.File.Permissions {
     };
 }
 
-/// Writes `contents` to a new private `fx-trace-<UTC time>-<random>.jsonl`
-/// in the temp folder and returns its path, which the caller owns.
-pub fn writeFile(alloc: std.mem.Allocator, contents: []const u8) ![]u8 {
+/// A trace written under a temporary name, `<final>.partial`, in the folder its final name is in. Nothing is under
+/// `final_path` until `publishTrace` renames the whole, synced file there, so a reader finds no file there or a
+/// whole one, even when fx ends in the middle of the write. The caller owns both paths.
+pub const WrittenTrace = struct {
+    temp_path: []u8,
+    final_path: []u8,
+
+    pub fn deinit(self: *WrittenTrace, alloc: std.mem.Allocator) void {
+        alloc.free(self.temp_path);
+        alloc.free(self.final_path);
+        self.* = undefined;
+    }
+};
+
+/// The name a trace has while it is written. Only `removeStalePartialTraces` and the job that wrote it remove one.
+const partial_trace_suffix = ".partial";
+
+/// How old a `.partial` trace must be before a later trace removes it: older than any trace that another fx still
+/// writes, so a trace that a closed fx left is removed, and one that runs now is not.
+const stale_partial_trace_age_ms: i64 = 10 * 60 * 1000;
+
+/// Writes `contents` to a new private `fx-trace-<UTC time>-<random>.jsonl.partial` in the temp folder. The caller
+/// publishes it with `publishTrace` or removes it with `discardTrace`.
+pub fn writeTrace(alloc: std.mem.Allocator, contents: []const u8) !WrittenTrace {
     const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
-    const trimmed = std.mem.trimEnd(u8, tmp_dir, "/");
+    return writeTraceIn(alloc, std.mem.trimEnd(u8, tmp_dir, "/"), contents);
+}
+
+/// `writeTrace` in folder `dir`, an absolute path with no trailing slash. It first removes the `.partial` traces in
+/// `dir` that a closed fx left, which never fails the write.
+pub fn writeTraceIn(alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) !WrittenTrace {
     const now_ms = io_mod.milliTimestamp();
+    removeStalePartialTraces(dir, now_ms);
     const now_secs: i64 = std.math.clamp(@divFloor(now_ms, 1000), 0, @divFloor(local_time.max_timestamp_ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = @intCast(now_secs) };
     const day_seconds = epoch_secs.getDaySeconds();
@@ -3895,8 +3922,8 @@ pub fn writeFile(alloc: std.mem.Allocator, contents: []const u8) ![]u8 {
         var random_bytes: [6]u8 = undefined;
         io_mod.getIo().random(&random_bytes);
         const random_hex = std.fmt.bytesToHex(random_bytes, .lower);
-        const path = try alloc.print("{s}/fx-trace-{d}-{d:0>2}-{d:0>2}-{d:0>2}{d:0>2}{d:0>2}-{s}.jsonl", .{
-            trimmed,
+        const final_path = try alloc.print("{s}/fx-trace-{d}-{d:0>2}-{d:0>2}-{d:0>2}{d:0>2}{d:0>2}-{s}.jsonl", .{
+            dir,
             year_day.year,
             month_day.month.numeric(),
             month_day.day_index + 1,
@@ -3905,30 +3932,75 @@ pub fn writeFile(alloc: std.mem.Allocator, contents: []const u8) ![]u8 {
             day_seconds.getSecondsIntoMinute(),
             random_hex,
         });
-        errdefer alloc.free(path);
+        errdefer alloc.free(final_path);
+        const temp_path = try std.mem.concat(alloc, u8, &.{ final_path, partial_trace_suffix });
+        errdefer alloc.free(temp_path);
+        // The rename would replace a trace that already has the name.
+        if (std.Io.Dir.cwd().access(io_mod.getIo(), final_path, .{})) |_| {
+            alloc.free(temp_path);
+            alloc.free(final_path);
+            continue;
+        } else |_| {}
 
-        var file = std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{
+        var file = std.Io.Dir.createFileAbsolute(io_mod.getIo(), temp_path, .{
             .truncate = false,
             .exclusive = true,
             .permissions = traceFilePermissions(),
         }) catch |err| switch (err) {
             error.PathAlreadyExists => {
-                alloc.free(path);
+                alloc.free(temp_path);
+                alloc.free(final_path);
                 continue;
             },
             else => return err,
         };
         defer file.close(io_mod.getIo());
-        // A write that fails, or that a cancelled job's task stops, leaves no
-        // part of a trace behind.
-        errdefer std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), path) catch |delete_err|
+        // A write that fails, or that a cancelled job's task stops, leaves no part of a trace behind.
+        errdefer std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), temp_path) catch |delete_err|
             debug_trace.logf("core", "partial trace file left err={s}", .{@errorName(delete_err)});
         try file.writeStreamingAll(io_mod.getIo(), contents);
         try file.sync(io_mod.getIo());
-
-        return path;
+        return .{ .temp_path = temp_path, .final_path = final_path };
     }
     return error.PathAlreadyExists;
+}
+
+/// Gives `written` its final name, whole: a rename in one folder, which a reader sees all at once.
+pub fn publishTrace(written: *const WrittenTrace) !void {
+    try std.Io.Dir.renameAbsolute(written.temp_path, written.final_path, io_mod.getIo());
+}
+
+/// Removes `written`, which a cancelled or closing job did not publish.
+pub fn discardTrace(written: *const WrittenTrace) void {
+    std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), written.temp_path) catch |err|
+        debug_trace.logf("core", "unpublished trace file left err={s}", .{@errorName(err)});
+}
+
+/// Removes the `fx-trace-*.jsonl.partial` files in `dir` older than `stale_partial_trace_age_ms`: traces that an fx
+/// which ended in the middle of the write left. It runs in the trace job, never on the terminal's thread, and a
+/// failure leaves the files and a trace line.
+fn removeStalePartialTraces(dir_path: []const u8, now_ms: i64) void {
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{ .iterate = true }) catch |err| {
+        debug_trace.logf("core", "stale trace files not checked err={s}", .{@errorName(err)});
+        return;
+    };
+    defer dir.close(io_mod.getIo());
+    var entries = dir.iterate();
+    while (entries.next(io_mod.getIo()) catch |err| {
+        debug_trace.logf("core", "stale trace files not checked err={s}", .{@errorName(err)});
+        return;
+    }) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.startsWith(u8, entry.name, "fx-trace-") or !std.mem.endsWith(u8, entry.name, ".jsonl" ++ partial_trace_suffix)) continue;
+        const stat = dir.statFile(io_mod.getIo(), entry.name, .{}) catch continue;
+        const modified_ms: i64 = @intCast(@divFloor(stat.mtime.nanoseconds, std.time.ns_per_ms));
+        if (now_ms - modified_ms < stale_partial_trace_age_ms) continue;
+        dir.deleteFile(io_mod.getIo(), entry.name) catch |err| {
+            debug_trace.logf("core", "stale trace file left err={s}", .{@errorName(err)});
+            continue;
+        };
+        debug_trace.logf("core", "stale trace file removed", .{});
+    }
 }
 
 /// A saved crash report: its absolute path, which the caller owns and frees with
@@ -5996,25 +6068,60 @@ test "trace model catalog keeps a failed load after later events fill the window
     try std.testing.expectEqualStrings("outcome=failed category=transport status=503", try testString(problem, "detail"));
 }
 
-test "trace report file uses a private randomized jsonl path" {
+test "a trace has its final name only once it is whole and published, and a private randomized jsonl path" {
     const alloc = std.testing.allocator;
-    const path = try writeFile(alloc, "{\"type\":\"end\",\"records\":0}\n");
-    defer alloc.free(path);
-    defer std.Io.Dir.deleteFileAbsolute(std.testing.io, path) catch {};
-    const second = try writeFile(alloc, "x\n");
-    defer alloc.free(second);
-    defer std.Io.Dir.deleteFileAbsolute(std.testing.io, second) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var written = try writeTraceIn(alloc, dir, "{\"type\":\"end\",\"records\":0}\n");
+    defer written.deinit(alloc);
+    var second = try writeTraceIn(alloc, dir, "x\n");
+    defer second.deinit(alloc);
 
-    try std.testing.expect(std.mem.find(u8, path, "fx-trace-") != null);
-    try expectEndsWith(path, ".jsonl");
-    try std.testing.expect(!std.mem.eql(u8, path, second));
-    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, path, .{});
+    // Written, but not published: nothing is under the final name, so an fx that ends now leaves no trace there.
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, written.final_path, .{}));
+    try std.Io.Dir.cwd().access(std.testing.io, written.temp_path, .{});
+    try publishTrace(&written);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, written.temp_path, .{}));
+    discardTrace(&second);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, second.temp_path, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, second.final_path, .{}));
+
+    try std.testing.expect(std.mem.find(u8, written.final_path, "fx-trace-") != null);
+    try expectEndsWith(written.final_path, ".jsonl");
+    try expectEndsWith(written.temp_path, ".jsonl.partial");
+    try std.testing.expect(!std.mem.eql(u8, written.final_path, second.final_path));
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, written.final_path, .{});
     defer file.close(std.testing.io);
     const stat = try file.stat(std.testing.io);
     try std.testing.expectEqual(@as(u64, 27), stat.size);
     if (builtin.target.os.tag != .windows) {
         try std.testing.expectEqual(@as(std.posix.mode_t, 0), stat.permissions.toMode() & 0o077);
     }
+}
+
+test "a trace removes the partial traces a closed fx left, and keeps new ones and other files" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const names = [_][]const u8{ "fx-trace-old.jsonl.partial", "fx-trace-new.jsonl.partial", "fx-trace-old.jsonl", "other-old.jsonl.partial" };
+    for (names) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "{" });
+    const old: std.Io.Timestamp = .{ .nanoseconds = @as(i96, io_mod.milliTimestamp() - stale_partial_trace_age_ms - 60_000) * std.time.ns_per_ms };
+    for ([_][]const u8{ names[0], names[2], names[3] }) |name| {
+        var file = try tmp.dir.openFile(std.testing.io, name, .{ .mode = .read_write });
+        defer file.close(std.testing.io);
+        try file.setTimestamps(std.testing.io, .{ .access_timestamp = .{ .new = old }, .modify_timestamp = .{ .new = old } });
+    }
+
+    var written = try writeTraceIn(alloc, dir, "{}\n");
+    defer written.deinit(alloc);
+    discardTrace(&written);
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, names[0], .{}));
+    for (names[1..]) |name| try tmp.dir.access(std.testing.io, name, .{});
 }
 
 test "trace auth state keeps missing and loaded status text" {
