@@ -1745,11 +1745,27 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
 
     @staticmethod
     def alive(pid: int) -> bool:
+        """Whether `pid` still runs. A zombie does not: under a subreaper,
+        such as a container's init or a tool that runs this test, a stopped
+        tmux server stays a zombie until the test command ends, and
+        os.kill(pid, 0) still succeeds for it (the deep review of #4971)."""
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
-        return True
+        return not PgsoTmuxCleanupTests.is_zombie(pid)
+
+    @staticmethod
+    def is_zombie(pid: int) -> bool:
+        """Whether `pid` has exited and waits to be reaped: state Z in
+        /proc/<pid>/stat on Linux, or in `ps` where there is no /proc."""
+        try:
+            # The state follows the last ")", since the name can hold one.
+            return pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+        except OSError:
+            pass
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+        return state.stdout.strip().startswith("Z")
 
     def stop_own_server(self, socket_path: pathlib.Path, pid: int) -> None:
         """Stops this test's own server if the cleanup left it, by its own
@@ -1760,8 +1776,10 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
 
         if not self.alive(pid):
             return
+        # Only this test's own folders: for a socket directly in tmux_dir,
+        # the parent's parent is /tmp itself (the deep review of #4971).
         for folder in (socket_path.parent.parent, socket_path.parent):
-            if folder.exists():
+            if folder.exists() and any(part.startswith("fxp-tmux-") for part in folder.parts):
                 folder.chmod(0o700)
         if not socket_path.exists():
             socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1770,6 +1788,45 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
             while not socket_path.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
         self.own_tmux(socket_path, "kill-server")
+
+    def test_an_exited_process_that_is_not_reaped_is_not_alive(self) -> None:
+        # The deep review of #4971: alive() took a zombie for a running
+        # server, so the cleanup test failed under a Linux subreaper.
+        import time
+
+        child = subprocess.Popen(["true"])
+        try:
+            deadline = time.monotonic() + 10
+            while not self.is_zombie(child.pid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(self.is_zombie(child.pid), "the child did not become a zombie")
+            self.assertFalse(self.alive(child.pid))
+        finally:
+            child.wait()
+        self.assertTrue(self.alive(os.getpid()))
+
+    def test_stopping_an_own_server_never_changes_a_folder_outside_the_tmux_folder(self) -> None:
+        # The deep review of #4971: for a socket directly in tmux_dir, the
+        # helper changed the mode of the parent's parent, which is /tmp.
+        from scripts.pgso import corpus
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(shutil.rmtree, tmux_dir, True)
+        socket_path = tmux_dir / "server"
+        socket_path.write_text("", encoding="utf-8")
+        changed: list[pathlib.Path] = []
+        real_chmod = pathlib.Path.chmod
+
+        def chmod(path, mode, *args, **kwargs):
+            changed.append(pathlib.Path(path))
+            if pathlib.Path(path) == tmux_dir:
+                return real_chmod(path, mode, *args, **kwargs)
+            return None
+
+        with mock.patch.object(pathlib.Path, "chmod", chmod), mock.patch.object(self, "own_tmux"):
+            self.stop_own_server(socket_path, os.getpid())
+        self.assertNotIn(tmux_dir.parent, changed)
+        self.assertEqual([tmux_dir], changed)
 
     @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
     def test_the_cleanup_stops_servers_under_locked_and_other_folders(self) -> None:
