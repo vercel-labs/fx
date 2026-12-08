@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, present, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, copy_executable, path_error, present, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
 from scripts.zig_imports import display
 from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_checked, show, show_result
@@ -431,19 +431,6 @@ def load_corpus(
     )
 
 
-def _training_copy_error(binary: pathlib.Path, canonical: pathlib.Path, error: OSError) -> str:
-    """Why the copy of the training binary failed. Opening the binary fails
-    with the binary's name. A failure while the data is copied names both
-    files (shutil's fast copy sets filename and filename2), and it cannot say
-    which side failed, so the message names both. Any other failure is on
-    the side of the copy in zig-out."""
-    if error.filename2 is not None:
-        return f"could not copy training binary: {display(str(binary))} to {display(str(canonical))}: {error.strerror or error}"
-    if error.filename is not None and pathlib.Path(os.fsdecode(error.filename)) == binary:
-        return f"could not read training binary: {path_error(binary, error)}"
-    return f"could not install training binary: {path_error(canonical, error)}"
-
-
 @contextlib.contextmanager
 def _installed_training_binary(
     corpus: Corpus,
@@ -493,10 +480,14 @@ def _installed_training_binary(
         _install_training_binary(binary, canonical)
         yield canonical
     except BaseException as error:
-        # The first error stays the one raised; a failed restore is noted on it.
+        # The first error stays the one raised; a failed restore is noted on
+        # it. Only a GeneratorExit, from close() or garbage collection,
+        # gives way: close() drops it, and its note with it.
         try:
             _restore_canonical_binary(canonical, backup, original_hash)
         except PgsoError as restore_error:
+            if isinstance(error, GeneratorExit):
+                raise
             error.add_note(str(restore_error))
         raise
     _restore_canonical_binary(canonical, backup, original_hash)
@@ -516,10 +507,7 @@ def _install_training_binary(binary: pathlib.Path, canonical: pathlib.Path) -> N
     except OSError as error:
         raise PgsoError(f"could not install training binary: {path_error(canonical, error)}") from error
     try:
-        try:
-            shutil.copy2(binary, temporary)
-        except OSError as error:
-            raise PgsoError(_training_copy_error(binary, canonical, error)) from error
+        copy_executable(binary, temporary, "training binary", "canonical training binary")
         try:
             os.replace(temporary, canonical)
         except OSError as error:

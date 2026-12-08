@@ -26,14 +26,13 @@ import pathlib
 import platform
 import re
 import shlex
-import shutil
 import statistics
 import struct
 import sys
 from collections.abc import Mapping, Sequence
 
 from scripts.pgso import linux, macos
-from scripts.pgso.model import PgsoError, checked_is_file, path_error, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_file, copy_file, path_error, sha256_file
 from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
 # The fx candidate's gate reads its p50 and p95 the same way (scripts/pgso/README.md).
 from scripts.pgso.qualify import percentile
@@ -363,7 +362,7 @@ def build_control(tools: Tools, paths: AddonPaths, target_flags: Sequence[str], 
         raise PgsoError("zig build output was truncated before the addon compile")
     compile_argv = addon_compile_argv(result.stdout + "\n" + result.stderr)
     paths.control.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(paths.root / "control-prefix" / "lib" / "libfx.node", paths.control)
+    copy_file(paths.root / "control-prefix" / "lib" / "libfx.node", paths.control, "control addon", "control addon copy")
     return compile_argv
 
 
