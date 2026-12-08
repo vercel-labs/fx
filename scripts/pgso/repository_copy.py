@@ -30,7 +30,7 @@ import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, copy_file, path_error
 from scripts.pgso.runner import display_text, emit_progress
 from scripts.zig_imports import display
 
@@ -212,7 +212,10 @@ def _place(folder: pathlib.Path, parts: tuple[str, ...], source: pathlib.Path) -
         destination.unlink()
     elif os.path.lexists(destination):
         raise PgsoError(f"{'/'.join(parts)} is a folder in the snapshot")
-    shutil.copyfile(source, destination)
+    # The file was checked before (`repository_copy`), but one that cannot be
+    # read, such as one at mode 000, fails only here (`copy_file`).
+    name = "/".join(parts)
+    copy_file(source, destination, f"the file to place at {name}", f"the snapshot's {name}")
 
 
 @contextlib.contextmanager

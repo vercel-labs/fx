@@ -209,26 +209,32 @@ pub fn composeHostConfigs(
         removed.deinit(alloc);
     }
     try project_config.expandProfileConfigs(alloc, &loaded.configs, &loaded.diagnostics, inherited);
-    try skipUnprintableNames(alloc, loaded);
+    try skipUnprintableNames(alloc, &loaded.configs, &loaded.diagnostics);
 }
 
 /// A server name a terminal can't show as is, such as one with an escape
 /// sequence in a repository's `.mcp.json`, never reaches a terminal or the
-/// model: the server is skipped with a note, which escapes the name.
-fn skipUnprintableNames(alloc: Allocator, loaded: *NativeConfigs) Allocator.Error!void {
+/// model: the server is skipped with a note, which escapes the name. The
+/// host and the local inspection that `fx status` and `fx doctor` read both
+/// skip them here, so the two count the same servers.
+fn skipUnprintableNames(
+    alloc: Allocator,
+    configs: *std.ArrayList(McpServerConfig),
+    diagnostics: *std.ArrayList(project_config.WorkspaceDiagnostic),
+) Allocator.Error!void {
     var i: usize = 0;
-    while (i < loaded.configs.items.len) {
-        const c = &loaded.configs.items[i];
+    while (i < configs.items.len) {
+        const c = &configs.items[i];
         if (text_utils.isTerminalSafe(c.name)) {
             i += 1;
             continue;
         }
-        try loaded.diagnostics.ensureUnusedCapacity(alloc, 1);
+        try diagnostics.ensureUnusedCapacity(alloc, 1);
         const name = try alloc.dupe(u8, c.name);
         errdefer alloc.free(name);
         const mod_name = if (c.mod_name) |m| try alloc.dupe(u8, m) else null;
-        loaded.diagnostics.appendAssumeCapacity(.{ .profile = c.source != .workspace, .mod_name = mod_name, .server_name = name, .cause = .invalid_entry, .problem = .name });
-        var removed = loaded.configs.orderedRemove(i);
+        diagnostics.appendAssumeCapacity(.{ .profile = c.source != .workspace, .mod_name = mod_name, .server_name = name, .cause = .invalid_entry, .problem = .name });
+        var removed = configs.orderedRemove(i);
         removed.deinit(alloc);
     }
 }
@@ -431,6 +437,7 @@ pub fn inspectLocalConfig(
         var empty_workspace: std.ArrayList(McpServerConfig) = .empty;
         var fallback = project_config.mergeNativeWithMods(alloc, &profile, &mod_configs, &empty_workspace) catch return error.OutOfMemory;
         defer freeConfigs(alloc, &fallback);
+        try skipUnprintableNames(alloc, &fallback, &profile_notes);
         return localInspectionFromConfigs(
             alloc,
             fallback.items,
@@ -461,11 +468,15 @@ pub fn inspectLocalConfig(
         &workspace.configs,
     ) catch return error.OutOfMemory;
     defer freeConfigs(alloc, &configs);
-    // Shallow copies: `profile_notes` and `workspace` still own the text and free it.
-    const notes = try alloc.alloc(project_config.WorkspaceDiagnostic, profile_notes.items.len + workspace.diagnostics.items.len);
+    var unprintable: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
+    defer freeDiagnostics(alloc, &unprintable);
+    try skipUnprintableNames(alloc, &configs, &unprintable);
+    // Shallow copies: `profile_notes`, `workspace`, and `unprintable` still own the text and free it.
+    const notes = try alloc.alloc(project_config.WorkspaceDiagnostic, profile_notes.items.len + workspace.diagnostics.items.len + unprintable.items.len);
     defer alloc.free(notes);
     @memcpy(notes[0..profile_notes.items.len], profile_notes.items);
-    @memcpy(notes[profile_notes.items.len..], workspace.diagnostics.items);
+    @memcpy(notes[profile_notes.items.len..][0..workspace.diagnostics.items.len], workspace.diagnostics.items);
+    @memcpy(notes[profile_notes.items.len + workspace.diagnostics.items.len ..], unprintable.items);
     return localInspectionFromConfigs(
         alloc,
         configs.items,
@@ -700,7 +711,7 @@ test "a server whose name a terminal can't show is skipped with a note that esca
     alloc.free(loaded.configs.items[0].name);
     loaded.configs.items[0].name = try alloc.dupe(u8, "bad\xff");
 
-    try skipUnprintableNames(alloc, &loaded);
+    try skipUnprintableNames(alloc, &loaded.configs, &loaded.diagnostics);
     try std.testing.expectEqual(@as(usize, 1), loaded.configs.items.len);
     try std.testing.expectEqualStrings("caf\u{e9} two", loaded.configs.items[0].name);
     try std.testing.expectEqual(@as(usize, 3), loaded.diagnostics.items.len);
