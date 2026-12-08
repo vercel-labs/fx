@@ -266,6 +266,24 @@ class TransformedUnitTestsTests(unittest.TestCase):
         for raw in ("\x1b", "\u202e"):
             self.assertNotIn(raw, stdout.getvalue())
 
+    def test_a_test_run_that_fails_twice_keeps_both_runs_notes(self) -> None:
+        # FXC-3525: the error made from both runs' text dropped their notes.
+        from unittest import mock
+
+        runs = []
+        for message, note in (("first run ended", "first note"), ("retry ended", "retry note")):
+            error = PgsoError(message)
+            error.add_note(note)
+            runs.append(error)
+
+        def run_once(*_args: object) -> dict[str, int]:
+            raise runs.pop(0)
+
+        with mock.patch.object(unit_tests, "_run_once", run_once), self.assertRaises(PgsoError) as raised:
+            unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+        self.assertIn("unit tests failed twice: first run ended", str(raised.exception))
+        self.assertEqual(["first note", "retry note"], raised.exception.__notes__)
+
     def test_the_first_run_log_keeps_every_test_of_a_long_run(self) -> None:
         marker = self.root / "first-run-done"
         binary = self.write_executable(

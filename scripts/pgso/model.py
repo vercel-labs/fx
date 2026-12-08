@@ -18,6 +18,15 @@ class PgsoError(RuntimeError):
     pass
 
 
+def copy_notes(source: BaseException, target: BaseException) -> BaseException:
+    """Adds each note on `source` (BaseException.add_note) to `target`, and
+    returns `target`. An error made from `str(source)` keeps only its
+    message, and runner.error_with_notes reads only an error's own notes."""
+    for note in getattr(source, "__notes__", ()):
+        target.add_note(note)
+    return target
+
+
 @dataclasses.dataclass(frozen=True)
 class BuildIdentity:
     source_sha: str
@@ -212,14 +221,14 @@ def resolve_executable(command: str, kind: str, label: str) -> pathlib.Path:
             except OSError as error:
                 raise PgsoError(f"could not read {kind}: {label}: {path_error(given, error)}") from error
         raise PgsoError(f"missing {kind}: {label}")
-    resolved = pathlib.Path(found).resolve()
+    executable = resolved(pathlib.Path(found), f"{kind}: {label}")
     try:
-        usable = checked_is_file(resolved) and os.access(resolved, os.X_OK)
+        usable = checked_is_file(executable) and os.access(executable, os.X_OK)
     except OSError as error:
-        raise PgsoError(f"could not read {kind}: {label}: {path_error(resolved, error)}") from error
+        raise PgsoError(f"could not read {kind}: {label}: {path_error(executable, error)}") from error
     if not usable:
-        raise PgsoError(f"{kind} is not usable: {label}: {resolved}")
-    return resolved
+        raise PgsoError(f"{kind} is not usable: {label}: {executable}")
+    return executable
 
 
 COPY_CHUNK_BYTES = 1 << 20
@@ -277,9 +286,9 @@ def copy_file(
             # An interrupt stays as it is; only a copy error gets the note.
             if _remove_partial_copy(writer, destination) or not isinstance(error, PgsoError):
                 raise
-            raise PgsoError(
+            raise copy_notes(error, PgsoError(
                 f"{error}; the partial copy {display(str(destination))} could not be removed"
-            ) from error.__cause__
+            )) from error.__cause__
     finally:
         _close_quietly(reader)
 

@@ -14,7 +14,7 @@ import posixpath
 import re
 from collections.abc import Mapping, Sequence
 
-from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, resolved, sha256_file
 from scripts.pgso.pipeline import (
     _OUTLINED_IR_CALL,
     PipelinePaths,
@@ -84,7 +84,7 @@ def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
         raise PgsoError("invalid Zig library directory") from error
     if not lib_dir.is_absolute():
         raise PgsoError("Zig library directory must be absolute")
-    sdk = (lib_dir / "libc" / "darwin").resolve()
+    sdk = resolved(lib_dir / "libc" / "darwin", "Zig macOS libc folder")
     stub = sdk / "libSystem.tbd"
     try:
         missing = not checked_is_file(stub) or stub.stat().st_size == 0
@@ -133,7 +133,7 @@ def discover_tools(zig_path: pathlib.Path, clang: pathlib.Path) -> tuple[Tools, 
         (str(xcrun), "--sdk", "macosx", "--show-sdk-path"),
         "macOS SDK path",
     )
-    sdk = pathlib.Path(sdk_output).expanduser().resolve()
+    sdk = resolved(pathlib.Path(sdk_output).expanduser(), "macOS SDK")
     try:
         found = checked_is_dir(sdk)
     except OSError as error:
