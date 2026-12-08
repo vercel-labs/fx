@@ -1066,8 +1066,31 @@ print('{{}}')""",
         for log in ("outline-drops-round-2", "dropped-outputs-drops-round-2", "no-outline-drops-round-1"):
             self.assertTrue((self.paths.logs / f"{log}.json").is_file(), log)
 
+    def test_outlining_stops_immediately_when_first_round_is_clean(self) -> None:
+        lines, _widened = self.outline_with_drops([[]])
+
+        self.assertEqual(1, sum(line.startswith("opt ") for line in lines))
+        self.assertEqual(0, sum(" no-outline " in line for line in lines))
+        self.assertTrue(lines[-1].endswith(f"check-outlined {self.paths.outlined_bitcode}"))
+        rounds = json.loads((self.paths.logs / "outline-rounds-drops.json").read_text())
+        self.assertEqual([], rounds["excluded"])
+        self.assertEqual([1], [entry["round"] for entry in rounds["rounds"]])
+
+    def test_outlining_converges_in_five_rounds_and_stops_at_once(self) -> None:
+        drops = [[f"caller.{number}"] for number in range(4)] + [[]]
+        lines, _widened = self.outline_with_drops(drops)
+
+        self.assertEqual(5, sum(line.startswith("opt ") for line in lines))
+        self.assertEqual(4, sum(" no-outline " in line for line in lines))
+        self.assertTrue(lines[-1].endswith(f"check-outlined {self.paths.outlined_bitcode}"))
+        rounds = json.loads((self.paths.logs / "outline-rounds-drops.json").read_text())
+        self.assertEqual(["caller.0", "caller.1", "caller.2", "caller.3"], rounds["excluded"])
+        self.assertEqual([1, 2, 3, 4, 5], [entry["round"] for entry in rounds["rounds"]])
+        self.assertEqual([], rounds["rounds"][-1]["dropped_outputs"])
+
     def test_outlining_fails_closed_when_outputs_are_still_dropped_after_the_last_round(self) -> None:
-        drops = [[f"caller.{number}"] for number in range(IR_OUTLINER_ROUNDS)]
+        self.assertEqual(8, IR_OUTLINER_ROUNDS)
+        drops = [[f"caller.{number}"] for number in range(9)]
 
         with self.assertRaisesRegex(PgsoError, "failed with exit code 1"):
             self.outline_with_drops(drops)
@@ -1079,7 +1102,7 @@ print('{{}}')""",
         rounds = json.loads((self.paths.logs / "outline-rounds-drops.json").read_text())
         self.assertEqual([f"caller.{number}" for number in range(IR_OUTLINER_ROUNDS - 1)], rounds["excluded"])
         self.assertEqual([], rounds["rounds"][-1]["excluded"])
-        self.assertEqual(["caller.3"], rounds["rounds"][-1]["dropped_outputs"][0]["callers"])
+        self.assertEqual([f"caller.{IR_OUTLINER_ROUNDS - 1}"], rounds["rounds"][-1]["dropped_outputs"][0]["callers"])
 
     def test_outlining_rejects_a_dropped_outputs_result_it_cannot_read(self) -> None:
         opt = self.write_executable(
