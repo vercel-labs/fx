@@ -88,6 +88,7 @@ fn streamForRoute(
 
     var reader: host_stream.HostStreamReader = undefined;
     reader.init(transport, opened.handle, request.cancel_flag, request.deadline, request.cooperative_pulse);
+    defer reader.deinit();
     const result = gemini_interactions_protocol.consume_stream(
         alloc,
         &reader.interface,

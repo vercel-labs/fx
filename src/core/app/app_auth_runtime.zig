@@ -10,6 +10,7 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const credentials = @import("../auth/credentials.zig");
+const submission_state = @import("../session/submission_state.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const login_flow = @import("../auth/login_flow.zig");
@@ -34,6 +35,7 @@ const provider_runtime = @import("provider_runtime.zig");
 const picker_state = @import("../input/picker_state.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const types = @import("../shared/types.zig");
+const wait = @import("../wait/wait.zig");
 
 fn oauthAuthEnabled(comptime App: type) bool {
     return runtime_profile.allows(App, .native_auth) or
@@ -396,17 +398,46 @@ test "a loaded team list says when no team can serve and no sign-in can help" {
     try std.testing.expectEqual(@as(?[]u8, null), try noUsableTeamText(alloc, &.{}));
 }
 
-pub const PendingPromptCredentialReadiness = enum {
-    pending,
+pub const PendingPromptCredentialReadiness = union(enum) {
+    /// Not ready yet: the prompt waits, and the activity row says for what.
+    pending: wait.Name,
     current,
     rejected,
 };
+
+/// Whether a waiting prompt's passed credential check still holds while `app.auth` holds a credential from
+/// `source`. The worker gets that credential when the prompt is queued, and another agent's check can have chosen
+/// one for another provider since, so it must still serve the prompt's own `provider` (R4.8). A configured
+/// connection's credential does not say which connection it is for, so that check holds only on screen, and a
+/// tick off screen clears it.
+fn credentialCheckHolds(provider: model_provider.ProviderId, source: ?credentials.Source, view: submission_state.PromptView) bool {
+    if (provider == .configured) return view == .on_screen;
+    return model_provider.authorizesCredential(provider, source);
+}
+
+test "a waiting prompt's credential check holds only while the credential serves its provider" {
+    try std.testing.expect(credentialCheckHolds(.gateway, .fx_login, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.gateway, .ai_gateway_api_key, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.gateway, .chatgpt_subscription, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.gateway, null, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.codex, .chatgpt_subscription, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.codex, .ai_gateway_api_key, .on_screen));
+    const connection: model_provider.ProviderId = .{ .configured = .{ .len = 0 } };
+    try std.testing.expect(credentialCheckHolds(connection, .configured, .on_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .configured, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .host_managed, .off_screen));
+}
 
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         fn compactionOwnsCredentialFeedback(_: *const App, agent: *const AppAgent) bool {
             return if (comptime agents.hasAgentField(App, "submission")) agent.submission.compaction_pending else false;
+        }
+
+        /// `credentialCheckHolds` for `agent`'s waiting prompt and the credential `app.auth` holds now.
+        pub fn waitingPromptCredentialHolds(app: *App, agent: *AppAgent, view: submission_state.PromptView) bool {
+            return credentialCheckHolds(provider_runtime.providerOf(app, agent), app.auth.credentialSource(), view);
         }
 
         fn ensurePromptCredential(app: *App, agent: *AppAgent) !bool {
@@ -1130,7 +1161,7 @@ pub fn Runtime(comptime App: type) type {
                         debug_trace.logf("auth", "provider picker publication dropped destination={t} reason=work_in_progress", .{action.destination});
                         if (comptime @hasField(App, "input_runtime")) {
                             if (app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null) {
-                                app.input_runtime.picker.dismissInlinePicker(.provider);
+                                app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
                             }
                         }
                         return;
@@ -1155,7 +1186,7 @@ pub fn Runtime(comptime App: type) type {
                         if (action.destination != .auth_picker and
                             app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null)
                         {
-                            app.input_runtime.picker.dismissInlinePicker(.provider);
+                            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
                         }
                     }
                     try writeAuthNotice(app, .{
@@ -1599,7 +1630,7 @@ pub fn Runtime(comptime App: type) type {
                     rememberCredentialSource(app, .stored_key);
                     const body = try app.alloc.print(
                         "Saved the API key to {s} and made it active.",
-                        .{credentials.stored_key_backend_label},
+                        .{credentials.storedKeyBackendLabel()},
                     );
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
@@ -1632,7 +1663,7 @@ pub fn Runtime(comptime App: type) type {
                 .store_failed => {
                     const body = try app.alloc.print(
                         "Could not save the API key to {s}. Nothing was stored.",
-                        .{credentials.stored_key_backend_label},
+                        .{credentials.storedKeyBackendLabel()},
                     );
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
@@ -1644,7 +1675,7 @@ pub fn Runtime(comptime App: type) type {
                 .reload_failed => {
                     const body = try app.alloc.print(
                         "Saved the API key to {s}, but could not make it active.",
-                        .{credentials.stored_key_backend_label},
+                        .{credentials.storedKeyBackendLabel()},
                     );
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
@@ -1853,10 +1884,11 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn beginCodexSignInForProviderSwitch(app: *App) !void {
+        fn beginCodexSignInForProviderSwitch(app: *App, agent: *AppAgent) !void {
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openChatGptSignInPickerForProviderSwitch(app.alloc);
             if (started catch |err| {
+                cancelPromptRetryAfterAuth(app, agent);
                 debug_trace.logf("auth", "Codex login failed err={s}", .{@errorName(err)});
                 try writeLoginError(app, .chatgpt_subscription, err);
                 return;
@@ -1866,10 +1898,11 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn beginGrokSignInForProviderSwitch(app: *App) !void {
+        fn beginGrokSignInForProviderSwitch(app: *App, agent: *AppAgent) !void {
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openGrokSignInPickerForProviderSwitch(app.alloc);
             if (started catch |err| {
+                cancelPromptRetryAfterAuth(app, agent);
                 debug_trace.logf("auth", "Grok login failed err={s}", .{@errorName(err)});
                 try writeLoginError(app, .grok_subscription, err);
                 return;
@@ -2355,8 +2388,8 @@ pub fn Runtime(comptime App: type) type {
             if (task.credential == null and !hostManagesAuth(app)) {
                 if (request.allow_login) {
                     switch (target) {
-                        .codex => try beginCodexSignInForProviderSwitch(app),
-                        .grok => try beginGrokSignInForProviderSwitch(app),
+                        .codex => try beginCodexSignInForProviderSwitch(app, agent),
+                        .grok => try beginGrokSignInForProviderSwitch(app, agent),
                         .google => {
                             prepareApiKeyInputBoundary(app);
                             app.auth.openGoogleApiKeyPicker(app.alloc);
@@ -3125,14 +3158,23 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
+        /// What a prompt waits for while a switch the person started
+        /// prepares its sign-in: a provider switch or a team switch, read
+        /// from the preparation's own intent. Null with none.
+        fn preparationWait(app: *App) ?wait.Name {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationKind")) return null;
+            return switch (app.auth.providerPreparationKind() orelse return null) {
+                .provider => .switching_provider,
+                .team => .switching_team,
+            };
+        }
+
         pub fn collectPendingPromptCredential(
             app: *App,
             agent: *AppAgent,
         ) !PendingPromptCredentialReadiness {
-            if (startupCredentialPending(app)) return .pending;
-            if (comptime @hasDecl(@TypeOf(app.auth), "providerPreparationPending")) {
-                if (app.auth.providerPreparationPending()) return .pending;
-            }
+            if (startupCredentialPending(app)) return .{ .pending = .reading_keychain };
+            if (preparationWait(app)) |name| return .{ .pending = name };
             if (comptime host_target.is_wasm) {
                 return if (try admitPromptCredential(app, agent)) .current else .rejected;
             }
@@ -3147,12 +3189,12 @@ pub fn Runtime(comptime App: type) type {
             switch (refresh) {
                 .idle => {
                     return switch (app.auth.beginPromptCredentialRefresh()) {
-                        .started, .pending => .pending,
+                        .started, .pending => .{ .pending = .refreshing_sign_in },
                         .not_needed => if (app.auth.gatewayCredential() != null) .current else .rejected,
                         .failed => return refreshTaskUnavailable(app, agent),
                     };
                 },
-                .pending => return .pending,
+                .pending => return .{ .pending = .refreshing_sign_in },
                 .failed => |failure| {
                     _ = try recoverCredentialFailure(app, agent, failure.source, failure.err);
                     return .rejected;
@@ -3162,7 +3204,7 @@ pub fn Runtime(comptime App: type) type {
                     defer owned.deinit(app.alloc);
                     const change = app.auth.adoptPreparedCredential(app.alloc, &owned);
                     applyCredentialRefreshChange(app, change);
-                    return if (app.auth.gatewayCredential() != null) .current else .pending;
+                    return if (app.auth.gatewayCredential() != null) .current else .{ .pending = .refreshing_sign_in };
                 },
             }
         }
@@ -3171,10 +3213,8 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
         ) !PendingPromptCredentialReadiness {
-            if (startupCredentialPending(app)) return .pending;
-            if (comptime @hasDecl(@TypeOf(app.auth), "providerPreparationPending")) {
-                if (app.auth.providerPreparationPending()) return .pending;
-            }
+            if (startupCredentialPending(app)) return .{ .pending = .reading_keychain };
+            if (preparationWait(app)) |name| return .{ .pending = name };
             if (comptime host_target.is_wasm) {
                 return if (try admitPromptCredential(app, agent)) .current else .rejected;
             }
@@ -3194,7 +3234,7 @@ pub fn Runtime(comptime App: type) type {
             }
             app.auth.cancelPromptCredentialRefresh();
             return switch (app.auth.beginPromptCredentialRefresh()) {
-                .started, .pending => .pending,
+                .started, .pending => .{ .pending = .refreshing_sign_in },
                 .not_needed => if (app.auth.gatewayCredential() != null) .current else .rejected,
                 .failed => refreshTaskUnavailable(app, agent),
             };
@@ -3734,20 +3774,37 @@ const TestModelCache = struct {
 
 const BusySignInAuth = struct {
     start_count: usize = 0,
+    /// Each sign-in fails to start, as when its callback port is taken.
+    fail_start: bool = false,
+
+    fn start(self: *BusySignInAuth) !bool {
+        self.start_count += 1;
+        if (self.fail_start) return error.AddressInUse;
+        return true;
+    }
 
     fn openChatGptSignInPickerFromRoot(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
-        self.start_count += 1;
-        return true;
+        return self.start();
     }
 
     fn openGrokSignInPickerFromRoot(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
-        self.start_count += 1;
-        return true;
+        return self.start();
     }
 
     fn openGoogleSignInPickerFromRoot(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
-        self.start_count += 1;
-        return true;
+        return self.start();
+    }
+
+    fn openChatGptSignInPickerForProviderSwitch(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
+        return self.start();
+    }
+
+    fn openGrokSignInPickerForProviderSwitch(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
+        return self.start();
+    }
+
+    fn openGoogleSignInPickerForProviderSwitch(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
+        return self.start();
     }
 
     fn signInBrowserUrlAlloc(_: *BusySignInAuth, _: std.mem.Allocator) !?[]u8 {
@@ -3775,9 +3832,14 @@ const BusySignInApp = struct {
     shell: struct { render_requests: TestRenderRequests = .{} } = .{},
     notice_count: usize = 0,
     flush_count: usize = 0,
+    retry_cancel_count: usize = 0,
 
     fn deinit(self: *BusySignInApp) void {
         self.selected_model.deinit(self.alloc);
+    }
+
+    pub fn cancelPromptRetryAfterAuth(self: *BusySignInApp, _: anytype) void {
+        self.retry_cancel_count += 1;
     }
 
     fn writeDomainNotice(self: *BusySignInApp, _: types.SemanticNotice, _: bool) !void {
@@ -3824,6 +3886,30 @@ test "interactive subscription sign-in rejects active and queued work before OAu
             try std.testing.expectEqual(@as(usize, 0), app.flush_count);
             try std.testing.expectEqual(@as(usize, 1), app.notice_count);
         }
+    }
+}
+
+test "every sign-in that fails to start lets the prompts waiting for it go, a provider switch's too" {
+    const Start = enum { codex, grok, google, google_picker, codex_switch, grok_switch };
+    for (std.enums.values(Start)) |start| {
+        var app: BusySignInApp = .{};
+        defer app.deinit();
+        app.auth.fail_start = true;
+
+        switch (start) {
+            .codex => try Runtime(BusySignInApp).beginChatGptSignIn(&app, (&app).agent()),
+            .grok => try Runtime(BusySignInApp).beginGrokSignIn(&app, (&app).agent()),
+            .google => try Runtime(BusySignInApp).beginGoogleSignIn(&app, (&app).agent()),
+            .google_picker => try Runtime(BusySignInApp).beginGoogleSignInForProviderPicker(&app, (&app).agent()),
+            .codex_switch => try Runtime(BusySignInApp).beginCodexSignInForProviderSwitch(&app, (&app).agent()),
+            .grok_switch => try Runtime(BusySignInApp).beginGrokSignInForProviderSwitch(&app, (&app).agent()),
+        }
+
+        try std.testing.expectEqual(@as(usize, 1), app.auth.start_count);
+        // The waiting prompt and the prompts held behind it leave, with one counted notice.
+        try std.testing.expectEqual(@as(usize, 1), app.retry_cancel_count);
+        // The sign-in's own error.
+        try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     }
 }
 
@@ -3915,6 +4001,15 @@ const TestAuth = struct {
     inventory_refresh_fails: bool = false,
     prompt_refresh_start: auth_runtime.PromptCredentialRefreshStart = .not_needed,
     prompt_refresh_start_count: usize = 0,
+    provider_preparation: ?auth_runtime.ProviderPreparationKind = null,
+
+    pub fn providerPreparationPending(self: *const TestAuth) bool {
+        return self.provider_preparation != null;
+    }
+
+    pub fn providerPreparationKind(self: *const TestAuth) ?auth_runtime.ProviderPreparationKind {
+        return self.provider_preparation;
+    }
 
     fn takeRemoteRevocation(self: *TestAuth) ?auth_runtime.RemoteRevocationOutcome {
         for (&self.revocation_outcomes) |*slot| {
@@ -4428,13 +4523,13 @@ test "provider picker preserves type-ahead cursor undo and dismissal through inv
         try std.testing.expectEqualStrings(prefix, app.input_runtime.edit_state.input.items);
         try app.input_runtime.insertionState().insertSlice(app.alloc, "codex");
         _ = app.input_runtime.edit_state.setCursor(prefix.len + 2);
-        app.input_runtime.picker.dismissInlinePicker(.provider);
+        app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
 
         try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
 
         try std.testing.expectEqualStrings(if (login) "/login codex" else "/provider codex", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(prefix.len + 2, app.input_runtime.edit_state.cursor);
-        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.provider));
+        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
         try std.testing.expect(try app.input_runtime.undoState().undo(app.alloc));
         try std.testing.expectEqualStrings(prefix, app.input_runtime.edit_state.input.items);
     }
@@ -4453,7 +4548,7 @@ test "provider inventory completion does not reclaim a changed composer" {
 
         try std.testing.expectEqualStrings("/model other", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 8), app.input_runtime.edit_state.cursor);
-        try std.testing.expect(!app.input_runtime.picker.isInlinePickerSuppressed(.provider));
+        try std.testing.expect(!app.input_runtime.picker.isInlinePickerHidden(&app.input_runtime.edit_state));
     }
 }
 
@@ -4493,7 +4588,7 @@ test "provider picker stays dismissed when work starts during inventory refresh"
         try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
 
         try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
-        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.provider));
+        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
         try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
     }
 }
@@ -4582,7 +4677,7 @@ test "login inventory failure leaves the picker closed and reports one error" {
 
     try std.testing.expect(!app.auth.picker_opened);
     try std.testing.expectEqualStrings("/login codex", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.provider));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
     try std.testing.expect(std.mem.find(
         u8,
@@ -5474,7 +5569,7 @@ test "retrying a refreshable source after a non-retryable failure refreshes in t
         app.auth.prompt_refresh_start = .started;
 
         try std.testing.expectEqual(
-            PendingPromptCredentialReadiness.pending,
+            PendingPromptCredentialReadiness{ .pending = .refreshing_sign_in },
             try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()),
         );
         try std.testing.expectEqual(@as(usize, 0), app.auth.refresh_count);
@@ -5588,14 +5683,34 @@ const StartupCredentialApp = struct {
     }
 };
 
+test "a prompt waits while a provider or team switch the person started prepares its sign-in, and says which" {
+    const cases = [_]struct { kind: auth_runtime.ProviderPreparationKind, name: wait.Name }{
+        .{ .kind = .provider, .name = .switching_provider },
+        .{ .kind = .team, .name = .switching_team },
+    };
+    for (cases) |case| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.active_source = null;
+        app.auth.provider_preparation = case.kind;
+
+        const switching: PendingPromptCredentialReadiness = .{ .pending = case.name };
+        try std.testing.expectEqual(switching, try Runtime(TestApp).collectPendingPromptCredential(&app, (&app).agent()));
+        try std.testing.expectEqual(switching, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
+        try std.testing.expect(!app.auth.picker_opened);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+    }
+}
+
 test "prompts wait while the launch credential is still loading" {
     var app: TestApp = .{};
     defer app.deinit();
     app.auth.active_source = null;
     app.auth.startup_pending = true;
 
-    try std.testing.expectEqual(PendingPromptCredentialReadiness.pending, try Runtime(TestApp).collectPendingPromptCredential(&app, (&app).agent()));
-    try std.testing.expectEqual(PendingPromptCredentialReadiness.pending, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
+    const reading: PendingPromptCredentialReadiness = .{ .pending = .reading_keychain };
+    try std.testing.expectEqual(reading, try Runtime(TestApp).collectPendingPromptCredential(&app, (&app).agent()));
+    try std.testing.expectEqual(reading, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
     try std.testing.expect(!app.auth.picker_opened);
     try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
 }

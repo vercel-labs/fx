@@ -211,6 +211,7 @@ pub const ConfigSources = struct {
     notification_turn_end: ConfigSource = .compiled_default,
     notification_attention_required: ConfigSource = .compiled_default,
     notification_max: ConfigSource = .compiled_default,
+    theme: ConfigSource = .compiled_default,
 };
 
 pub const ProviderModelSources = struct {
@@ -1445,12 +1446,14 @@ fn hasLegacyWorkspacePreferences(root: std.json.Value) bool {
         if (workspace.get("prompt_history")) |value| {
             if (value == .object and value.object.contains("enabled")) return true;
         }
-        if (workspace.get("status_line")) |value| {
-            if (value == .object and
-                (value.object.contains("context") or
-                    value.object.contains("session")))
-            {
-                return true;
+        for ([_][]const u8{ comptime settings_keys.olderName("status_line").?, "status_line" }) |name| {
+            if (workspace.get(name)) |value| {
+                if (value == .object and
+                    (value.object.contains("context") or
+                        value.object.contains("session")))
+                {
+                    return true;
+                }
             }
         }
     }
@@ -1538,6 +1541,7 @@ fn updateConfigSources(sources: *ConfigSources, settings: Settings, source: Conf
     if (settings.notification_turn_end != null) sources.notification_turn_end = source;
     if (settings.notification_attention_required != null) sources.notification_attention_required = source;
     if (settings.notification_max != null) sources.notification_max = source;
+    if (settings.theme != null) sources.theme = source;
 }
 
 const DetailedPermissionSource = enum {
@@ -2411,6 +2415,23 @@ fn parseSettingsValueForLayer(
     return settings;
 }
 
+/// The switch `child` of a group saved under its older name, such as
+/// `context` in `statusLine`, or null when fx skips it. A child the current
+/// group sets is skipped, since the current one wins, and a value that isn't
+/// true or false is ignored, so an older group never makes fx refuse the file
+/// (`settings_keys.badOlderSwitch`; `fx doctor` reports it).
+fn olderSwitch(older: std.json.ObjectMap, current: ?std.json.Value, child: []const u8) ?bool {
+    const value = older.get(child) orelse return null;
+    if (current) |group| {
+        if (group == .object and group.object.contains(child)) return null;
+    }
+    if (value != .bool) {
+        debug_trace.logf("config", "ignoring an older group's {s}: not true or false", .{child});
+        return null;
+    }
+    return value.bool;
+}
+
 fn parseProfileOnlyFields(
     settings: *Settings,
     alloc: Allocator,
@@ -2626,9 +2647,24 @@ fn parseProfileOnlyFields(
         }
     }
 
-    // `status_line` and `sound` are read as they are saved. A value that isn't
-    // an object is ignored, as fx ignores any key it doesn't use.
-    if (root.object.get("status_line")) |value| {
+    // `status_line` and `sound` were `statusLine` and `notifications`, and fx
+    // reads the older names forever. An older group never makes fx refuse the
+    // file: see `olderSwitch`. A group that isn't an object is ignored, as fx
+    // ignores any key it doesn't use.
+    const status_line = root.object.get("status_line");
+    const older_status_line = comptime settings_keys.olderName("status_line").?;
+    if (root.object.get(older_status_line)) |value| {
+        if (value != .object) {
+            debug_trace.logf("config", "ignoring " ++ older_status_line ++ ": not an object", .{});
+        } else {
+            if (olderSwitch(value.object, status_line, "context")) |on| settings.statusline_context = on;
+            if (olderSwitch(value.object, status_line, "session")) |on| settings.statusline_session = on;
+            if (parse_workspace_statusline) {
+                if (olderSwitch(value.object, status_line, "workspace")) |on| settings.statusline_workspace = on;
+            }
+        }
+    }
+    if (status_line) |value| {
         if (value != .object) {
             debug_trace.logf("config", "ignoring status_line: not an object", .{});
         } else {
@@ -2649,7 +2685,18 @@ fn parseProfileOnlyFields(
         }
     }
 
-    if (root.object.get("sound")) |sound_value| {
+    const sound = root.object.get("sound");
+    const older_sound = comptime settings_keys.olderName("sound").?;
+    if (root.object.get(older_sound)) |value| {
+        if (value != .object) {
+            debug_trace.logf("config", "ignoring " ++ older_sound ++ ": not an object", .{});
+        } else {
+            if (olderSwitch(value.object, sound, "turn_end")) |on| settings.notification_turn_end = on;
+            if (olderSwitch(value.object, sound, "attention_required")) |on| settings.notification_attention_required = on;
+            if (olderSwitch(value.object, sound, "max")) |on| settings.notification_max = on;
+        }
+    }
+    if (sound) |sound_value| {
         if (sound_value != .object) {
             debug_trace.logf("config", "ignoring sound: not an object", .{});
         } else {
@@ -3949,23 +3996,84 @@ test "loadProfileSettings reads the sandbox keys when the profile's provider com
     try std.testing.expectEqualStrings("acme", settings.sandbox_team.?);
 }
 
-test "old renamed groups are not read; status_line and sound are" {
+test "renamed groups read either spelling forever and the current one wins" {
     const alloc = std.testing.allocator;
     var both = try parseSettingsJson(alloc,
         \\{"status_line":{"context":true},"statusLine":{"context":false,"session":true},
         \\ "sound":{"max":true},"notifications":{"max":false,"turn_end":true}}
     );
     defer both.deinit(alloc);
-    try std.testing.expect(both.statusline_context.?);
-    try std.testing.expect(both.statusline_session == null);
-    try std.testing.expect(both.notification_max.?);
-    try std.testing.expect(both.notification_turn_end == null);
+    try std.testing.expect(both.statusline_context.? and both.statusline_session.?);
+    try std.testing.expect(both.notification_max.? and both.notification_turn_end.?);
 
-    // A current group that isn't an object is ignored, as any unused value is.
-    var stray = try parseSettingsJson(alloc, "{\"sound\":false,\"status_line\":7,\"notifications\":{\"max\":true}}");
+    var older = try parseSettingsJson(alloc, "{\"statusLine\":{\"session\":true,\"workspace\":true},\"notifications\":{\"attention_required\":false}}");
+    defer older.deinit(alloc);
+    try std.testing.expect(older.statusline_session.? and older.statusline_workspace.?);
+    try std.testing.expect(!older.notification_attention_required.?);
+
+    // A group of either spelling that isn't an object is ignored, as any
+    // unused value is, and the other spelling still applies.
+    var stray = try parseSettingsJson(alloc, "{\"sound\":false,\"status_line\":7,\"notifications\":{\"max\":true},\"statusLine\":\"on\"}");
     defer stray.deinit(alloc);
-    try std.testing.expect(stray.notification_max == null);
+    try std.testing.expect(stray.notification_max.?);
     try std.testing.expect(stray.statusline_context == null);
+}
+
+test "an older group never makes fx refuse the file, and a bad current value still does" {
+    const alloc = std.testing.allocator;
+    // The current group sets the child, so the older one is not read at all.
+    var shadowed = try parseSettingsJson(alloc,
+        \\{"status_line":{"context":true},"statusLine":{"context":1},
+        \\ "sound":{"max":true},"notifications":{"max":"yes"}}
+    );
+    defer shadowed.deinit(alloc);
+    try std.testing.expect(shadowed.statusline_context.? and shadowed.notification_max.?);
+
+    // A bad child of the older group alone is ignored, and the rest of the
+    // file, its other children included, still applies.
+    var alone = try parseSettingsJson(alloc,
+        \\{"statusLine":{"context":"yes","session":true,"workspace":[]},"notifications":{"turn_end":7,"max":true},"fast_mode":true}
+    );
+    defer alone.deinit(alloc);
+    try std.testing.expect(alone.fast_mode.?);
+    try std.testing.expect(alone.statusline_context == null and alone.statusline_workspace == null);
+    try std.testing.expect(alone.statusline_session.?);
+    try std.testing.expect(alone.notification_turn_end == null and alone.notification_max.?);
+
+    try std.testing.expectError(error.InvalidStatusLineContextType, parseSettingsJson(alloc, "{\"status_line\":{\"context\":\"yes\"},\"statusLine\":{\"context\":true}}"));
+    try std.testing.expectError(error.InvalidNotificationMaxType, parseSettingsJson(alloc, "{\"sound\":{\"max\":1}}"));
+}
+
+test "a workspace override reads a renamed group under its older name" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+    const user_settings = try std.testing.allocator.print(
+        "{{\"notifications\":{{\"turn_end\":true}},\"workspaces\":{{\"{s}\":{{\"notifications\":{{\"attention_required\":true}},\"statusLine\":{{\"session\":true}}}}}}}}\n",
+        .{workspace_root},
+    );
+    defer std.testing.allocator.free(user_settings);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
+
+    var ordinary = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    defer ordinary.deinit(std.testing.allocator);
+    try std.testing.expect(ordinary.notification_turn_end.?);
+    try std.testing.expect(ordinary.notification_attention_required.?);
+
+    var detailed = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer detailed.deinit(std.testing.allocator);
+    try std.testing.expect(detailed.settings.notification_attention_required.?);
+    try std.testing.expectEqual(ConfigSource.user_workspace, detailed.sources.notification_attention_required);
+    // A status line choice in a workspace entry is a legacy preference under
+    // either spelling.
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, user_settings, .{});
+    defer parsed.deinit();
+    try std.testing.expect(hasLegacyWorkspacePreferences(parsed.value));
 }
 
 test "an FX_* override beats a setting override for one run" {
@@ -6250,7 +6358,9 @@ test "the settings list gives the types, values, and bounds the settings parser 
             else => try alloc.dupe(u8, "\"wrong\""),
         };
         defer alloc.free(wrong);
-        try expectSettingForTest(layer, key.name, wrong, false);
+        // A group saved under its older name never makes fx refuse the file:
+        // fx ignores its bad switch, and fx doctor reports it.
+        try expectSettingForTest(layer, key.name, wrong, key.renamedTo() != null);
         // And a value of the listed kind is accepted, so a key listed as the
         // wrong kind fails one of the two.
         if (key.kind != .refused) {

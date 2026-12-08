@@ -2049,6 +2049,10 @@ pub const Persistence = struct {
     /// How many prompts that had not started the last switch dropped, which
     /// no session log keeps, for its notice in the opened session.
     switch_dropped_unstarted_prompts: usize = 0,
+    /// How many prompts the last switch's stopped subagents' workers had
+    /// queued and not started, for the same notice. A subagent's session does
+    /// not come back, so they are lost.
+    switch_dropped_queued_prompts: usize = 0,
     /// Deferred save-failure notice preserved across `beginLiveSessionCancellation`
     /// and `clearTranscript` until the switched session is ready on screen.
     switch_deferred_save_failure: ?anyerror = null,
@@ -2098,7 +2102,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 50) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 51) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2132,6 +2136,7 @@ pub const Persistence = struct {
         storage.switch_stopped_tasks = 0;
         storage.switch_kept_queued_prompts = 0;
         storage.switch_dropped_unstarted_prompts = 0;
+        storage.switch_dropped_queued_prompts = 0;
         storage.switch_deferred_save_failure = null;
         storage.written_save_failure = null;
         storage.title_generation = .{};
