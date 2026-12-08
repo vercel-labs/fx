@@ -1088,6 +1088,11 @@ pub fn Runtime(comptime App: type) type {
                     .now_ms = now_ms,
                     .selection_failure = agent.session_persistence.session_picker.selection_failure,
                     .opening_id = agent.session_persistence.session_picker_open.openingId(),
+                    .folder_question = if (agent.session_persistence.session_picker_open.question) |question| .{
+                        .folder = question.folder,
+                        .session_id = question.request.session_id,
+                        .refused = question.refused,
+                    } else null,
                     .rest_loading = agent.session_persistence.pickerListingRest(),
                     .marker_phase = shimmer_pos,
                 } else .{},
