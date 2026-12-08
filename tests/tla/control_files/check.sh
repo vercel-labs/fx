@@ -51,8 +51,15 @@
 #                              like any narrowing in the agent's window,
 #                              by the full check and the load check      NoAgentGuardOff
 #   record-is-authority        the agent overwrites accepted.json, and
-#                              the start serves the record while its
-#                              question is open, not the meet            NoAgentGrantHonored
+#                              the uncertain start serves the record     NoAgentGrantHonored
+#   uncertain-loads-hook       the uncertain start (after an unclean
+#                              exit, folder trust differs from the
+#                              record and is not accepted) serves the
+#                              disk, so its hooks load                   NoAgentGrantHonored
+#   not-now-writes-meet        "Not now" puts back the state fx serves,
+#                              which has no hooks                        NeverWritesMeet
+#   uncertain-no-action-hold   the uncertain start serves no hooks but
+#                              holds no action                           HooksWithheldHoldsActions
 #
 # design-record-forge lets the agent's shell, its child, or an escaped
 # process overwrite accepted.json with a grant, while its file writes to
@@ -63,9 +70,8 @@
 # read-checked rule: a loader reads the files after checkBeforeLoad and
 # mayLoad, instead of the guard's accepted state, so a write between them is
 # loaded. gap-record-forged lets the agent write any value into accepted.json
-# and widen the file too: when it makes both wide before an unclean exit (the
-# same version, or two), their meet is wide. All three must break
-# NoAgentGrantHonored.
+# and widen the file too: a record it makes equal to the disk before an
+# unclean exit looks accepted. All three must break NoAgentGrantHonored.
 # simulate-ideal (no crash, no escaped process) and simulate-nonideal run
 # random behaviors with bigger bounds; SIM_RUNS sets how many (default 20000).
 #
@@ -118,6 +124,9 @@ ControlGuard mutant-no-reapply AppliedNeverWider
 ControlGuard mutant-guard-removal-as-narrowing NoAgentGuardOff
 ControlGuard design-record-forge -
 ControlGuard mutant-record-is-authority NoAgentGrantHonored
+ControlGuard mutant-uncertain-loads-hook NoAgentGrantHonored
+ControlGuard mutant-not-now-writes-meet NeverWritesMeet
+ControlGuard mutant-uncertain-no-action-hold HooksWithheldHoldsActions
 ControlGuard gap-escape-after-exit NoAgentGrantHonored
 ControlGuard gap-record-forged NoAgentGrantHonored
 ControlGuard gap-load-reads-after-check NoAgentGrantHonored

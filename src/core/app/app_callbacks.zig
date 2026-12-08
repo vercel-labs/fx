@@ -1504,7 +1504,8 @@ pub fn Bindings(comptime App: type) type {
             });
         }
 
-        /// Asks the person on the agent's own permission prompt: allowing keeps the change, denying puts it back.
+        /// Asks the person on the agent's own permission prompt: allowing keeps the change, denying puts it back, or, for a
+        /// change a start could not attribute, keeps what both versions allow for this run and writes nothing.
         fn agentAskControlFile(ctx: *anyopaque, alloc: std.mem.Allocator, question: control_files.Question) !bool {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             // A test app's fake worker has no prompt, so no one keeps the change.
@@ -1512,7 +1513,7 @@ pub fn Bindings(comptime App: type) type {
             const call_id = try alloc.print("control-file-{d}", .{question.id});
             var response = try tool_admission.workerPrompter(&agent.worker).request(
                 alloc,
-                .{ .label = question.label, .amendment_allowed = false, .confirmation_only = true, .choice_words = .keep_or_put_back },
+                .{ .label = question.label, .amendment_allowed = false, .confirmation_only = true, .choice_words = if (question.uncertain) .keep_or_not_now else .keep_or_put_back },
                 .{ .id = call_id, .name = control_files.question_tool_name, .arguments_json = "{}" },
                 null,
                 null,

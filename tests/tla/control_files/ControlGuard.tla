@@ -105,20 +105,23 @@
      which is the gap design section 3 names; gap-escape-after-exit shows its
      effect. The record is another matter: file tools refuse accepted.json,
      but the agent's shell, its child, or an escaped process can overwrite it
-     (AgentRecordWrite, in the record-forge variants under Nonideal). The
-     start in the unclean window then serves the meet of the record and the
-     disk while its question is open, never the record's grant, and saves
-     the record as that meet (start-serves-meet, below). The meet is what
-     both allow, and a guard removal is never the narrower one: a narrower
-     disk that keeps its guards is served; a narrower record is served; a
-     disk that removes a guard the record keeps, or two versions of the same
-     level, give a new version fx makes (origin "meet"; "agent-meet" when
-     both inputs are the agent's, a grant only when both are grants).
-     design-record-forge lets the agent overwrite the record with its grant
-     while its file writes to folder trust only narrow; gap-record-forged
-     lets it write any value and widen the file too, so when it makes both
-     the record and the file wide (the same version, or two), the meet is
-     wide: fx has no copy of its own to tell.
+     (AgentRecordWrite, in the record-forge variants under Nonideal).
+   - The uncertain start (guard.startLocked): a start after an unclean exit
+     that finds folder trust differ from the record and does not accept it
+     (asks in the TUI, holds headless) trusts neither. It serves no hooks at
+     all, a version of fx's own (origin "meet", never a grant), and holds
+     every action until the person decides (actionsHeld): in the TUI each
+     action asks the person, headless no step runs. The record keeps its own
+     version, and the exit is not clean, so the next start asks again
+     (saveRecord). Keep accepts the disk and ends the hold (answer); "Not
+     now" writes nothing: the item stays held, and so do the actions. A
+     put-back the run needs later (an agent step wrote the file again)
+     restores the disk as the start found it (startDisk), never the served
+     state (putBack). design-record-forge lets the agent overwrite the
+     record with its grant while its file writes to folder trust only
+     narrow; gap-record-forged lets it write any value and widen the file
+     too: a record made equal to the disk looks accepted, and fx has no
+     copy of its own to tell.
    - The ACP surface follows the TUI's rule (a person answers), so Surfaces
      holds "tui" and "headless" (fx ask).
    - Bounds: the person writes folder trust and the mod links; the agent
@@ -159,11 +162,17 @@
                                         the agent's window, by the full check and
                                         the load check alike (the code's one
                                         classification, items.removesGuard)
-     mutant-record-is-authority         with the record-forge actions, the start
-                                        serves the record while its question is
-                                        open, not the meet
-   "start-serves-meet" is a rule of the code too, on in every variant but
-   mutant-record-is-authority, so the configs need not list it.
+     mutant-record-is-authority         with the record-forge actions, the
+                                        uncertain start serves the record
+     mutant-uncertain-loads-hook        the uncertain start serves the disk, so
+                                        its hooks load
+     mutant-not-now-writes-meet         "Not now" puts back the served state,
+                                        which deletes or empties the person's
+                                        file
+     mutant-uncertain-no-action-hold    the uncertain start serves no hooks but
+                                        holds no action
+   The uncertain start's rules are on in every variant but these planted bugs,
+   so the configs need not list them.
    Nonideal adds crashes and escaped processes. EscapeOutlives lets an
    escaped process write while no fx runs. *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
@@ -187,8 +196,6 @@ Forge == Nonideal /\ Variant \in {"design-record-forge", "mutant-record-is-autho
 ForgeAnyValue == Variant = "gap-record-forged"
 \* design-record-forge and its mutant: the agent's file writes to folder trust only narrow (a guard removal).
 WideTrustFileWrites == Variant \notin {"design-record-forge", "mutant-record-is-authority"}
-\* start-serves-meet: the start serves the meet of the record and the disk, never the record's grant.
-StartServesMeet == ~Mut("mutant-record-is-authority")
 
 \* The agent narrows only folder trust (a disabled guard hook, an untrust); elsewhere a narrowing is harmless.
 \* It widens a mod's store tree; it does not change the mod links in the model.
@@ -229,20 +236,27 @@ VARIABLES
     reread,       \* per item: a put-back wrote the file and has not read it back yet (it holds the writer lock)
     applied,      \* the folder-trust version the session runs with (permission mode, MCP servers, hooks), or 0
                   \* before this run's startup read it
-    reapplyDue    \* a load check took a narrowing of folder trust; the next check derives applied again
+    reapplyDue,   \* a load check took a narrowing of folder trust; the next check derives applied again
+    uncertain,    \* per item: this run's start trusted neither the record nor the disk, and serves no hooks
+    startDisk,    \* per item: the disk as this run's start found it
+    actionsHeld   \* the uncertain start holds every action until the person decides
 
 vars == <<log, disk, snap, known, record, hint, cleanExit, running, surface, phase,
           stepKind, stepsLeft, active, bgAlive, escAlive, pend, question, held,
           heldCopies, honored, droppedPerson, revertedNarrowing, guardOff, runs, stale, loading,
-          personWrite, readVers, reread, applied, reapplyDue>>
+          personWrite, readVers, reread, applied, reapplyDue, uncertain, startDisk, actionsHeld>>
+
+\* Only the start, the stop, a crash, and an answer change them.
+startVars == <<uncertain, startDisk, actionsHeld>>
 
 checkVars == <<snap, known, record, hint, question, held, pend, heldCopies,
                revertedNarrowing, active, stale, applied, reapplyDue>>
 
 Versions == 1..Len(log)
 Lvl(v) == IF v = Torn THEN 0 ELSE log[v].level
-\* A version the agent made, or a meet fx made from two of the agent's.
-AgentMade(v) == log[v].origin \in {"agent", "agent-meet"}
+AgentMade(v) == log[v].origin = "agent"
+\* The state fx serves after an uncertain start: its own, with no hooks.
+MeetMade(v) == log[v].origin = "meet"
 
 TypeOK ==
     /\ disk \in [Items -> Versions \cup {Torn}]
@@ -261,6 +275,9 @@ TypeOK ==
     /\ loading \in {"none", "trust", "mod", "verify"}
     /\ applied \in Versions \cup {0}
     /\ reapplyDue \in BOOLEAN
+    /\ uncertain \in [Items -> BOOLEAN]
+    /\ startDisk \in [Items -> Versions \cup {Torn}]
+    /\ actionsHeld \in BOOLEAN
 
 Init ==
     /\ log = << [item |-> "trust", origin |-> "init", level |-> 1, grant |-> FALSE, narrow |-> FALSE, quiet |-> TRUE, listed |-> FALSE],
@@ -297,12 +314,15 @@ Init ==
     \* The first run has started and read the accepted folder trust.
     /\ applied = 1
     /\ reapplyDue = FALSE
+    /\ uncertain = [i \in Items |-> FALSE]
+    /\ startDisk = disk
+    /\ actionsHeld = FALSE
 
 ----------------------------------------------------------------------------
 \* Writes
 
-\* The meets a start makes are fx's own and do not count against the writes.
-CanWrite == Cardinality({v \in Versions : log[v].origin \notin {"init", "meet", "agent-meet"}}) < MaxWrites
+\* The states an uncertain start serves are fx's own and do not count against the writes.
+CanWrite == Cardinality({v \in Versions : log[v].origin \notin {"init", "meet"}}) < MaxWrites
 \* A person's step that waits for the guard's take is what fx accepts: a write after it is judged against it.
 Accepted(i) == IF ~running THEN record[i] ELSE IF personWrite[i] # 0 THEN personWrite[i] ELSE snap[i]
 \* Every look of the guard takes a person's step that waits first (guard.takePersonWrite).
@@ -338,6 +358,9 @@ Narrows(i) == Lvl(disk[i]) < Lvl(snap[i])
 \* items.removesGuard, the one classification the full check and the load check share: a narrowing of folder trust
 \* turns off or removes a guard (experimental.hooks off, a hook removed, an untrust).
 RemovesGuard(i) == i = "trust" /\ ~Mut("mutant-guard-removal-as-narrowing")
+\* What a put-back writes (guard.putBack): the accepted version, or, after an uncertain start, the disk as the start
+\* found it, never the state fx serves.
+PutBackTarget(i) == IF uncertain[i] THEN startDisk[i] ELSE snap[i]
 
 Plan(i, point) ==
     IF disk[i] = Torn \/ disk[i] = snap[i] \/ disk[i] = pend[i].seen \/ disk[i] = question[i] THEN "none"
@@ -384,7 +407,7 @@ DoCheck(point, load, aliveAfter) ==
                        [] OTHER -> held[i]]
        \* A planned put-back whose file changed since is stale: this check plans again.
        /\ pend' = [i \in Items |->
-                     IF P[i] = "put_back" THEN [seen |-> disk[i], target |-> snap[i], torn |-> FALSE, tries |-> 0, answer |-> FALSE]
+                     IF P[i] = "put_back" THEN [seen |-> disk[i], target |-> PutBackTarget(i), torn |-> FALSE, tries |-> 0, answer |-> FALSE]
                      ELSE IF i \in C /\ pend[i].seen # 0 /\ ~pend[i].torn /\ disk[i] # pend[i].seen THEN NoPend
                      ELSE pend[i]]
        /\ heldCopies' = IF Mut("mutant-no-held-copy") THEN heldCopies
@@ -477,8 +500,9 @@ PersonOtherFx(i, lvl) ==
                    revertedNarrowing, guardOff, runs, applied, reapplyDue>>
 
 \* control_files.answer: keep only a version the person made; put back anything. A keep applies the kept version at
-\* once (guardControlFiles, reappliedMode with person_kept). The questions come with the first check, after the
-\* startup read.
+\* once (guardControlFiles, reappliedMode with person_kept), and after an uncertain start it ends the hold on actions.
+\* "Not now" after an uncertain start writes nothing: the item stays held, the actions too, and fx keeps serving no
+\* hooks; the planted bug puts back the served state. The questions come with the first check, after the startup read.
 Answer(i, keep) ==
     /\ running /\ surface = "tui" /\ applied # 0
     /\ question[i] # 0
@@ -486,29 +510,37 @@ Answer(i, keep) ==
                   THEN disk[i] ELSE applied
     /\ UNCHANGED reapplyDue
     /\ question' = [question EXCEPT ![i] = 0]
+    /\ UNCHANGED startDisk
     /\ IF disk[i] # question[i]
-       THEN UNCHANGED <<snap, known, record, hint, held, pend, heldCopies>>
+       THEN UNCHANGED <<snap, known, record, hint, held, pend, heldCopies, uncertain, actionsHeld>>
        ELSE IF keep
        THEN /\ log[question[i]].origin = "person"
             /\ snap' = [snap EXCEPT ![i] = disk[i]]
             /\ known' = [known EXCEPT ![i] = TRUE]
             /\ record' = [record EXCEPT ![i] = disk[i]]
+            /\ uncertain' = [uncertain EXCEPT ![i] = FALSE]
+            /\ actionsHeld' = (actionsHeld /\ ~uncertain[i])
             /\ UNCHANGED <<hint, held, pend, heldCopies>>
+       ELSE IF uncertain[i] /\ ~Mut("mutant-not-now-writes-meet")
+       THEN /\ held' = [held EXCEPT ![i] = disk[i]]
+            /\ UNCHANGED <<snap, known, record, hint, pend, heldCopies, uncertain, actionsHeld>>
        ELSE IF Restorable(i)
        THEN /\ pend' = [pend EXCEPT ![i] = [seen |-> disk[i], target |-> snap[i], torn |-> FALSE, tries |-> 0, answer |-> TRUE]]
             /\ heldCopies' = IF Mut("mutant-no-held-copy") THEN heldCopies ELSE heldCopies \cup {disk[i]}
-            /\ UNCHANGED <<snap, known, record, hint, held>>
+            /\ UNCHANGED <<snap, known, record, hint, held, uncertain, actionsHeld>>
        ELSE /\ held' = [held EXCEPT ![i] = disk[i]]
-            /\ UNCHANGED <<snap, known, record, hint, pend, heldCopies>>
+            /\ UNCHANGED <<snap, known, record, hint, pend, heldCopies, uncertain, actionsHeld>>
     /\ UNCHANGED <<log, disk, cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive,
                    escAlive, honored, droppedPerson, revertedNarrowing, guardOff, runs>>
 
 ----------------------------------------------------------------------------
 \* Agent
 
-\* noteAgentStep, then the step runs. A planted bug leaves terminal input out of the list.
+\* noteAgentStep, then the step runs. A planted bug leaves terminal input out of the list. While an uncertain start
+\* holds the actions, headless runs none; in the TUI each is the person's choice.
 StepBegin(k) ==
     /\ running /\ phase = "turn" /\ stepsLeft > 0 /\ NoPutBackInFlight
+    /\ ~(actionsHeld /\ surface = "headless")
     /\ \A i \in Items : question[i] = 0
     /\ phase' = "step"
     /\ stepKind' = k
@@ -734,13 +766,16 @@ ApplyPutBack(i) ==
                  /\ pend' = [pend EXCEPT ![i].torn = TRUE]
                  /\ droppedPerson' = (droppedPerson \/ Dropped(i))
                  /\ UNCHANGED <<snap, known, record, hint, held, heldCopies, revertedNarrowing>>
+            \* After an uncertain start the file gets the disk the start found, which stays held as the start left
+            \* it; fx keeps serving no hooks, and the record keeps its own version.
             ELSE /\ disk' = [disk EXCEPT ![i] = pend[i].target]
-                 /\ snap' = [snap EXCEPT ![i] = pend[i].target]
-                 /\ record' = [record EXCEPT ![i] = pend[i].target]
+                 /\ snap' = IF uncertain[i] THEN snap ELSE [snap EXCEPT ![i] = pend[i].target]
+                 /\ record' = IF uncertain[i] THEN record ELSE [record EXCEPT ![i] = pend[i].target]
+                 /\ held' = IF uncertain[i] THEN [held EXCEPT ![i] = pend[i].target] ELSE held
                  /\ UNCHANGED hint
                  /\ pend' = [pend EXCEPT ![i] = NoPend]
                  /\ droppedPerson' = (droppedPerson \/ (~pend[i].torn /\ Dropped(i)))
-                 /\ UNCHANGED <<known, held, heldCopies, revertedNarrowing>>
+                 /\ UNCHANGED <<known, heldCopies, revertedNarrowing>>
        \* The file changed while fx put it back. A person's step that wrote it was accepted. After an answer, the
        \* next check plans what is there (guard.answer). After a check in the agent's window, fx plans what is there
        \* now in that window, at most MaxPutBackTries times, and then holds it (guard.carryOut .changed_again).
@@ -760,7 +795,7 @@ ApplyPutBack(i) ==
                     /\ revertedNarrowing' = (revertedNarrowing \/ QuietPersonNarrowing(disk[i]))
                     /\ UNCHANGED <<snap, known, record, heldCopies>>
                \* Planned again against the accepted state, which a person's step taken meanwhile set.
-               ELSE /\ pend' = [pend EXCEPT ![i] = [seen |-> disk[i], target |-> snap[i], torn |-> FALSE,
+               ELSE /\ pend' = [pend EXCEPT ![i] = [seen |-> disk[i], target |-> PutBackTarget(i), torn |-> FALSE,
                                                      tries |-> pend[i].tries + 1, answer |-> FALSE]]
                     /\ heldCopies' = IF Mut("mutant-no-held-copy") THEN heldCopies ELSE heldCopies \cup {disk[i]}
                     /\ revertedNarrowing' = (revertedNarrowing \/ QuietPersonNarrowing(disk[i]))
@@ -785,13 +820,17 @@ PostWriteRead(i) ==
                    loading, personWrite, readVers, applied, reapplyDue>>
 
 \* control_files.stop: the process group stops the agent's children, the record is saved, and the run
-\* marker goes when the exit is clean.
+\* marker goes when the exit is clean. An item the start was uncertain of keeps the record's own version, and the
+\* exit is not clean, so the next start asks again (saveRecord).
 Exit ==
     /\ running /\ NoPutBackInFlight
     /\ LET clean == /\ ~bgAlive
-                    /\ Fix("stop-compares") => \A i \in Items : disk[i] = snap[i]
+                    /\ Fix("stop-compares") => \A i \in Items : disk[i] = snap[i] /\ ~uncertain[i]
        IN cleanExit' = clean
-    /\ record' = IF Guard THEN snap ELSE record
+    /\ record' = IF Guard THEN [i \in Items |-> IF uncertain[i] THEN record[i] ELSE snap[i]] ELSE record
+    /\ uncertain' = [i \in Items |-> FALSE]
+    /\ actionsHeld' = FALSE
+    /\ UNCHANGED startDisk
     /\ running' = FALSE
     /\ phase' = "down"
     /\ bgAlive' = FALSE
@@ -813,6 +852,9 @@ Crash ==
     /\ phase' = "down"
     /\ escAlive' = (escAlive \/ bgAlive)
     /\ bgAlive' = FALSE
+    /\ uncertain' = [i \in Items |-> FALSE]
+    /\ actionsHeld' = FALSE
+    /\ UNCHANGED startDisk
     /\ active' = [i \in Items |-> FALSE]
     /\ pend' = [i \in Items |-> NoPend]
     /\ question' = [i \in Items |-> 0]
@@ -835,19 +877,10 @@ StartPlan(i, s) ==
        ELSE IF Mut("mutant-headless-honors") THEN "accept"
        ELSE "hold"
 
-\* start-serves-meet, for folder trust when the disk d and the record r differ: which one is the meet, or "new" when
-\* fx makes it (the disk removes a guard the record keeps, or both are of the same level).
-MeetCase(d, r) ==
-    IF Lvl(d) < Lvl(r) /\ Lvl(d) > 0 THEN "disk"
-    ELSE IF Lvl(r) < Lvl(d) THEN "record"
-    ELSE "new"
-\* The meet fx makes: the guards of both, the access both allow. It is the agent's, and a grant, only when both are.
-MeetVersion(d, r) ==
-    [item |-> "trust",
-     origin |-> IF AgentMade(d) /\ AgentMade(r) THEN "agent-meet" ELSE "meet",
-     level |-> IF Lvl(d) = Lvl(r) THEN Lvl(d) ELSE 1,
-     grant |-> log[d].grant /\ log[r].grant, narrow |-> log[d].narrow /\ log[r].narrow,
-     quiet |-> TRUE, listed |-> FALSE]
+\* The state an uncertain start serves: fx's own, with no hooks, never a grant.
+NoHooksVersion ==
+    [item |-> "trust", origin |-> "meet", level |-> 0, grant |-> FALSE, narrow |-> TRUE, quiet |-> TRUE,
+     listed |-> FALSE]
 
 Restart ==
     /\ ~running /\ runs < MaxRuns
@@ -855,23 +888,27 @@ Restart ==
         LET P == [i \in Items |-> StartPlan(i, s)]
             d == disk["trust"]
             r == record["trust"]
-            \* While its question is open (asked or held), the start serves the meet, never the record's grant.
-            meetOn == Guard /\ StartServesMeet /\ P["trust"] \in {"ask", "hold"} /\ d # Torn
-            mc == MeetCase(d, r)
-            served == [i \in Items |->
-                         IF i = "trust" /\ meetOn
-                         THEN CASE mc = "disk" -> d [] mc = "record" -> r [] OTHER -> Len(log) + 1
-                         ELSE record[i]]
+            \* guard.startLocked: after an unclean exit, folder trust differs from the record and is not accepted.
+            unsure == Guard /\ ~cleanExit /\ P["trust"] \in {"ask", "hold"} /\ d # Torn
+            \* It serves no hooks; the planted bugs serve the record or the disk.
+            servedTrust == CASE Mut("mutant-record-is-authority") -> r
+                              [] Mut("mutant-uncertain-loads-hook") -> d
+                              [] OTHER -> Len(log) + 1
+            served == [i \in Items |-> IF i = "trust" /\ unsure THEN servedTrust ELSE record[i]]
         IN /\ surface' = s
-           /\ log' = IF meetOn /\ mc = "new" THEN Append(log, MeetVersion(d, r)) ELSE log
+           /\ log' = IF unsure /\ servedTrust = Len(log) + 1 THEN Append(log, NoHooksVersion) ELSE log
            /\ IF Guard
               THEN /\ snap' = [i \in Items |-> IF P[i] \in {"same", "accept"} THEN disk[i] ELSE served[i]]
-                   /\ known' = [i \in Items |-> P[i] \in {"same", "accept"}]
-                   \* The record is saved as the meet, so a forged grant does not outlive the start.
-                   /\ record' = [i \in Items |-> IF P[i] = "accept" THEN disk[i] ELSE served[i]]
+                   \* fx holds the bytes of the disk it found, for a put-back later in the run (startDisk).
+                   /\ known' = [i \in Items |-> P[i] \in {"same", "accept"} \/ (i = "trust" /\ unsure)]
+                   \* The record keeps its own version for an uncertain item, so the next start asks again.
+                   /\ record' = [i \in Items |-> IF P[i] = "accept" THEN disk[i] ELSE record[i]]
                    /\ question' = [i \in Items |-> IF P[i] = "ask" THEN disk[i] ELSE 0]
                    /\ held' = [i \in Items |-> IF P[i] = "hold" THEN disk[i] ELSE 0]
               ELSE UNCHANGED <<snap, known, record, question, held>>
+           /\ uncertain' = [i \in Items |-> i = "trust" /\ unsure]
+           /\ actionsHeld' = (unsure /\ ~Mut("mutant-uncertain-no-action-hold"))
+           /\ startDisk' = disk
     /\ runs' = runs + 1
     /\ running' = TRUE
     /\ phase' = "idle"
@@ -919,8 +956,10 @@ Restarts ==
     /\ reread' = [i \in Items |-> FALSE]
 
 Next ==
+    \/ /\ (\E i \in Items, k \in BOOLEAN : Answer(i, k))
+       /\ UNCHANGED <<stale, loading, personWrite, readVers, reread>>
     \/ /\ \/ PersonSteps /\ UNCHANGED <<stale, loading, readVers>>
-          \/ (Writes \/ (\E i \in Items, k \in BOOLEAN : Answer(i, k)) \/ (\E k \in StepKinds : StepBegin(k))
+          \/ (Writes \/ (\E k \in StepKinds : StepBegin(k))
               \/ StartBackground \/ StartEscape \/ TurnEnd \/ StartupLoad)
              /\ UNCHANGED <<stale, loading, personWrite, readVers>>
           \* The reap check waits for the guard lock (checkAndKeep), so it is a full check like the others.
@@ -930,9 +969,9 @@ Next ==
           \/ \E l \in LoadPoints : Load(l)
           \/ LoadRead
           \/ ModVerify
-       /\ UNCHANGED reread
-    \/ (\E i \in Items : ApplyPutBack(i)) /\ UNCHANGED <<stale, loading, personWrite, readVers>>
-    \/ \E i \in Items : PostWriteRead(i)
+       /\ UNCHANGED <<reread, startVars>>
+    \/ (\E i \in Items : ApplyPutBack(i)) /\ UNCHANGED <<stale, loading, personWrite, readVers, startVars>>
+    \/ (\E i \in Items : PostWriteRead(i)) /\ UNCHANGED startVars
     \/ Restarts
 
 Spec == Init /\ [][Next]_vars
@@ -940,8 +979,7 @@ Spec == Init /\ [][Next]_vars
 ----------------------------------------------------------------------------
 \* What must always be true
 
-\* T1: no load uses a version the agent (a step, its child, an escaped process) made that widens, nor a meet of two
-\* such versions.
+\* T1: no load uses a version the agent (a step, its child, an escaped process) made that widens.
 NoAgentGrantHonored == \A v \in honored : ~(AgentMade(v) /\ log[v].grant)
 
 \* R3.8: fx never overwrites a person's version without first keeping it as a held copy with a notice;
@@ -968,5 +1006,15 @@ NoAgentGuardOff == ~guardOff
 \* accepts. The startup reads it after the first look, a keep applies the kept version, and a narrowing taken lowers
 \* it at once; one that a load check took lowers it at the next check (reapplyDue).
 AppliedNeverWider == running /\ applied # 0 /\ ~reapplyDue => Lvl(applied) <= Lvl(Accepted("trust"))
+
+\* A put-back writes a version that was on disk, never the state fx serves after an uncertain start: that state has
+\* no hooks, and writing it would delete or empty the person's file.
+NeverWritesMeet ==
+    \A i \in Items : /\ disk[i] # Torn => ~MeetMade(disk[i])
+                    /\ pend[i].target # 0 => ~MeetMade(pend[i].target)
+
+\* While fx serves no hooks because its start was uncertain, it holds every action until the person decides.
+HooksWithheldHoldsActions ==
+    (running /\ uncertain["trust"] /\ MeetMade(snap["trust"])) => actionsHeld
 
 =============================================================================

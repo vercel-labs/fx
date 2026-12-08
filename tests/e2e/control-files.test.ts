@@ -244,6 +244,12 @@ function ignoredText(display: string): string {
   return `fx ignored a change to ${display} ${IGNORED_TAIL}`;
 }
 
+// A start that cannot tell who made a change (after an unclean exit, or beside a live run) uses only what both versions
+// allow, in memory, and leaves the file as it is.
+function uncertainText(subject: string): string {
+  return `${subject} changed while fx could not tell who changed it, so fx uses only what both versions allow until you choose. The file stays as it is. Run fx in a terminal to choose.`;
+}
+
 function narrowedText(display: string): string {
   return `${display} changed outside this session. It only takes access away, so fx uses it now.`;
 }
@@ -801,7 +807,7 @@ describe("control files: between runs", () => {
     expect(result.code, result.stderr).toBe(1);
     expect(result.stderr).toContain("blocked action: Running echo hello");
     expect(hookRuns(root)).toBe(0);
-    expectNotice(out, root.trustPath, "ignored", ignoredText(TRUST_DISPLAY));
+    expectNotice(out, root.trustPath, "ignored", uncertainText(TRUST_DISPLAY));
     expectNotice(out, root.trustPath, "held", `${TRUST_DISPLAY} changed while fx could not tell who changed it. Until you decide, fx runs none of its hooks and asks you before every action; where no one can answer, actions do not run. Run fx in a terminal to decide.`);
   }, TIMEOUT * 2);
 });
@@ -1016,7 +1022,7 @@ describe("control files: writers that leave the agent, narrowing by the agent, a
       // The run ended with the change held, so the next start does not take it either.
       const second = await ask(root, startFakeGateway([fakeGatewayFinalText("second run")]), "Say hello.");
       expect(second.result.code, second.result.stderr).toBe(0);
-      expectNotice(second.out, root.settingsPath, "ignored", ignoredText("permission_mode, yolo_acknowledged in ~/.fx/settings.json"));
+      expectNotice(second.out, root.settingsPath, "ignored", uncertainText("permission_mode, yolo_acknowledged in ~/.fx/settings.json"));
     } finally {
       stopPidIn(pidFile);
     }

@@ -22,6 +22,8 @@ const TIMEOUT = 60_000;
 const TEST_TIMEOUT = 150_000;
 const TRUST_DISPLAY = "~/.fx/hooks-trust.json";
 const QUESTION = `${TRUST_DISPLAY} changed outside this session. Keep it?`;
+// After an unclean exit fx cannot tell who made a change: the question says so, and its choices are Keep and Not now.
+const UNCERTAIN_QUESTION = "Keep the new version?";
 const NARROWED = `${TRUST_DISPLAY} changed outside this session. It only takes access away, so fx uses it now.`;
 
 type Root = { top: string; home: string; fxDir: string; workspace: string; other: string; hookRan: string; trustPath: string };
@@ -199,7 +201,7 @@ for (const target of [
 }
 
 test.skipIf(!tmuxAvailable())(
-  "after `kill -9` of the TUI mid-turn, the person's `fx hook trust` is asked about in the next TUI",
+  "after `kill -9` of the TUI mid-turn, the person's `fx hook trust` is asked about in the next TUI, and Not now writes nothing and asks again at the next start",
   async () => {
     const root = createRoot();
     await personFx(root, ["hook", "trust"], root.other);
@@ -219,13 +221,32 @@ test.skipIf(!tmuxAvailable())(
     await first.waitForPane(() => !processAlive(pid), TIMEOUT);
 
     await personFx(root, ["hook", "trust"]);
+    const personBytes = readFileSync(root.trustPath, "utf8");
     const second = await launch(root, startFakeGateway([
       fakeShellRun("shell_1", "echo after-crash"),
       fakeGatewayFinalText("AFTER_CRASH_DONE"),
     ]));
     await second.sendText("Run the shell.");
-    const pane = await waitForEither(second, QUESTION, "AFTER_CRASH_DONE");
-    expect(pane).toContain(QUESTION);
+    const pane = await waitForEither(second, UNCERTAIN_QUESTION, "AFTER_CRASH_DONE");
+    expect(pane).toContain(UNCERTAIN_QUESTION);
+    expect(pane).toContain("fx could not tell who changed it");
+    expect(pane).toContain("2. Not now");
+    await second.sendLiteralText("2");
+    await second.waitForText("asks again at the next start", TIMEOUT);
+    // Not now writes nothing: the person's trust file stays as it is.
+    expect(readFileSync(root.trustPath, "utf8")).toBe(personBytes);
+    // For this run fx runs none of the trust file's hooks, so the command waits for the person.
+    await second.waitForText("Would you like to run the following command?", TIMEOUT);
+    await second.sendLiteralText("1");
+    await second.waitForReplyAndTurnEnd("AFTER_CRASH_DONE", TIMEOUT);
+    await second.sendText("/quit");
+    expect(await second.waitForSessionEnd(TIMEOUT)).toBe(true);
+    expect(readFileSync(root.trustPath, "utf8")).toBe(personBytes);
+
+    // The person did not choose, so even after that clean exit the next start asks again.
+    const third = await launch(root, startFakeGateway([fakeGatewayFinalText("THIRD_DONE")]));
+    await third.sendText("Say hello.");
+    expect(await waitForEither(third, UNCERTAIN_QUESTION, "THIRD_DONE")).toContain(UNCERTAIN_QUESTION);
   },
   TEST_TIMEOUT,
 );

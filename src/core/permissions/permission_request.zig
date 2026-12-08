@@ -31,6 +31,9 @@ pub const ChoiceWords = enum {
     confirm_or_cancel,
     /// A control file that changed outside the session: keep the change, or put the file back.
     keep_or_put_back,
+    /// A control file a start could not tell who changed: keep the new version, or not now, which writes nothing and
+    /// asks again at the next start.
+    keep_or_not_now,
 };
 
 pub const PermissionRequest = struct {

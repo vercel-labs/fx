@@ -1825,6 +1825,11 @@ fn requestChoiceLabel(request: permission_request.PermissionRequest, choice: u8)
             1 => "2. Put back",
             else => "",
         },
+        .keep_or_not_now => switch (choice) {
+            0 => "1. Keep",
+            1 => "2. Not now",
+            else => "",
+        },
     };
     if (request.tool_arguments_preview != null) {
         return switch (choice) {

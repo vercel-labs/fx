@@ -43,6 +43,8 @@ pub const Question = struct {
     id: u32,
     item: Item,
     label: []const u8,
+    /// A start could not tell who changed the item: the choices are Keep and Not now, and Not now writes nothing.
+    uncertain: bool = false,
 };
 
 pub const Outcome = struct {
@@ -91,6 +93,19 @@ fn noteNarrowingTaken(item: Item, changed_keys: []const []const u8) void {
 
 const State = enum { accepted, held, asking };
 
+/// The two versions of an item a start could not choose between.
+const Uncertain = struct {
+    /// The record's version: what the record keeps for the next start, so it asks again.
+    record: observe.Observation,
+    /// The disk's version at the start: the file stays as it is, and a put-back restores it.
+    disk: observe.Observation,
+
+    fn deinit(self: *Uncertain) void {
+        self.record.deinit();
+        self.disk.deinit();
+    }
+};
+
 const Slot = struct {
     path: []u8,
     /// `path` with its folder resolved, as a loader that resolved its own folder names it.
@@ -111,10 +126,15 @@ const Slot = struct {
     held_unplanned: ?plan.Window = null,
     /// The start served what the record and the disk both allow, which drops a guard, until the person decides.
     blocks_actions: bool = false,
+    /// A start that could not tell who changed this item (an unclean exit, or another run alive) holds it until the
+    /// person keeps the disk's version. Loaders use what both versions allow (`accepted`), in memory only: fx never
+    /// writes that state, and a put-back restores the disk as it was at the start (`RULES.md` R3.8).
+    uncertain: ?Uncertain = null,
     /// What the person's last step wrote, until a check takes it. Guarded by `Guard.person_mutex`, not the guard's.
     person_write: ?PersonWrite = null,
 
     fn deinit(self: *Slot, gpa: Allocator) void {
+        self.clearUncertain();
         if (self.person_write) |*written| written.deinit();
         gpa.free(self.real_path);
         gpa.free(self.path);
@@ -138,6 +158,11 @@ const Slot = struct {
     fn replaceAccepted(self: *Slot, value: observe.Observation) void {
         if (self.accepted) |*old| old.deinit();
         self.accepted = value;
+    }
+
+    fn clearUncertain(self: *Slot) void {
+        if (self.uncertain) |*value| value.deinit();
+        self.uncertain = null;
     }
 
     fn clearPending(self: *Slot, gpa: Allocator) void {
@@ -528,12 +553,18 @@ pub const Guard = struct {
             var both = if (narrower) |value| try fromEntries(self.gpa, value.entries) else null;
             errdefer if (both) |*value| value.deinit();
             slot.replaceAccepted(try fromEntries(self.gpa, entries));
+            if (narrower != null) {
+                var record_version = try fromEntries(self.gpa, entries);
+                errdefer record_version.deinit();
+                slot.uncertain = .{ .record = record_version, .disk = try copyObservation(self.gpa, &now) };
+            }
             try self.carryOut(arena, out, item, &now, result, window, 0);
             if (both) |value| {
                 both = null;
                 if (slot.state == .accepted) {
                     var unused = value;
                     unused.deinit();
+                    slot.clearUncertain();
                 } else {
                     slot.replaceAccepted(value);
                     slot.blocks_actions = narrower.?.blocks;
@@ -724,6 +755,7 @@ pub const Guard = struct {
             }
             return;
         }
+        if (slot.uncertain != null) return out.addUncertain(self, item, result.changed_keys);
         try out.add(self, .ignored, item, result.changed_keys, null);
     }
 
@@ -749,12 +781,22 @@ pub const Guard = struct {
         if (!observe.sameContent(again.entries, now.entries)) return .changed_again;
 
         self.held_sequence += 1;
+        // An undecided item goes back to the disk's version at the start, never to what both versions allow.
+        const target = if (slot.uncertain) |*uncertain| &uncertain.disk else accepted;
         const held_copy = switch (items.spec(item).kind) {
-            .whole_file, .keys => try self.putBackFile(arena, item, slot.path, accepted, now),
-            .agents => try self.putBackProfiles(arena, slot.path, accepted, now),
+            .whole_file, .keys => try self.putBackFile(arena, item, slot.path, target, now),
+            .agents => try self.putBackProfiles(arena, slot.path, target, now),
             .mods => unreachable,
         };
         slot.clearPending(self.gpa);
+        if (slot.uncertain) |*uncertain| {
+            // Still undecided: loaders keep the narrower state, and a check that finds the start's version asks nothing.
+            slot.state = .held;
+            var after = try observe.read(self.gpa, item, slot.path);
+            if (observe.sameContent(after.entries, uncertain.disk.entries)) slot.pending = after else after.deinit();
+            self.saveRecord();
+            return .{ .put_back = held_copy };
+        }
         // The read after the write takes only the new stats: a writer that wrote again in between must not make its
         // bytes the accepted ones. Then the stats stay old, and the next check sees the change.
         var after = try observe.read(self.gpa, item, slot.path);
@@ -846,6 +888,7 @@ pub const Guard = struct {
             slot.pending = null;
             slot.state = .accepted;
             if (keep) {
+                slot.clearUncertain();
                 const kept = try compare.change(arena, item, slot.accepted.?.entries, pending.entries);
                 const applied = items.appliedBy(item, kept.changed_keys);
                 out.reapply.setUnion(applied);
@@ -857,6 +900,12 @@ pub const Guard = struct {
                 self.saveRecord();
             } else if (item == .mods) {
                 try self.hold(arena, &out, item, pending, .{ .change = .widens }, .chosen);
+            } else if (slot.uncertain != null) {
+                // Not now: loaders keep what both versions allow for this run, the file stays as it is, and the record
+                // keeps its version, so the next start asks again. Nothing is written.
+                slot.pending = pending;
+                slot.state = .held;
+                try out.addNotNow(self, item);
             } else {
                 defer pending.deinit();
                 const result = try compare.change(arena, item, slot.accepted.?.entries, pending.entries);
@@ -1205,6 +1254,11 @@ pub const Guard = struct {
         self.record_dirty = false;
         var lists: [item_count]?[]const observe.Entry = @splat(null);
         for (self.slots, 0..) |slot, index| {
+            // An undecided item keeps the record's version, so the next start sees the difference and asks again.
+            if (slot.uncertain) |uncertain| {
+                lists[index] = uncertain.record.entries;
+                continue;
+            }
             if (slot.accepted) |accepted| if (accepted.complete) {
                 lists[index] = accepted.entries;
             };
@@ -1371,6 +1425,19 @@ const Collector = struct {
         return self.arena.print("{f} in {s}", .{ text_utils.terminalSafe(try std.mem.join(self.arena, ", ", changed_keys)), file });
     }
 
+    /// Where no one can answer, at a start that could not tell who changed `item`.
+    fn addUncertain(self: *Collector, guard: *Guard, item: Item, changed_keys: []const []const u8) !void {
+        const text = try self.arena.print("{s} changed while fx could not tell who changed it, so fx uses only what both versions allow until you choose. The file stays as it is. Run fx in a terminal to choose.", .{try self.subject(guard, item, changed_keys)});
+        try self.append(guard, .ignored, item, changed_keys, null, text);
+    }
+
+    /// The person chose not to keep a change a start could not attribute.
+    fn addNotNow(self: *Collector, guard: *Guard, item: Item) !void {
+        const file = try guard.shown(self.arena, guard.slots[@backingInt(item)].path);
+        const text = try self.arena.print("fx goes on using only what both versions of {f} allow for this run, and asks again at the next start. The file stays as it is.", .{text_utils.terminalSafe(file)});
+        try self.append(guard, .held, item, &.{}, null, text);
+    }
+
     fn add(self: *Collector, guard: *Guard, action: NoticeAction, item: Item, changed_keys: []const []const u8, held_copy: ?[]const u8) !void {
         const file = try guard.shown(self.arena, guard.slots[@backingInt(item)].path);
         const subject_text = try self.subject(guard, item, changed_keys);
@@ -1444,6 +1511,12 @@ const Collector = struct {
 
     fn ask(self: *Collector, guard: *Guard, id: u32, item: Item, changed_keys: []const []const u8) !void {
         const file = try guard.shown(self.arena, guard.slots[@backingInt(item)].path);
+        if (guard.slots[@backingInt(item)].uncertain != null) {
+            const what = if (changed_keys.len == 0) "" else try self.arena.print(": {f}", .{text_utils.terminalSafe(try std.mem.join(self.arena, ", ", changed_keys))});
+            const label = try self.arena.print("{s} changed while fx could not tell who changed it{s}. Until you choose, fx uses only what both versions allow. Keep the new version? If not, fx goes on that way for this run and asks again at the next start; the file stays as it is.", .{ file, what });
+            try self.questions.append(self.arena, .{ .id = id, .item = item, .label = label, .uncertain = true });
+            return;
+        }
         const label = if (changed_keys.len == 0)
             try self.arena.print("{s} changed outside this session. Keep it?", .{file})
         else
@@ -2117,6 +2190,72 @@ test "a start beside another run or after an unclean exit with the trust file ch
     try std.testing.expect(actionsNeedPerson());
     _ = try guard.answer(arena, asked.questions[0].id, true);
     try std.testing.expect(!actionsNeedPerson());
+}
+
+test "after an unclean exit, not keeping an mcp.json change whose combined state is empty writes nothing: the person's servers survive, and the next start asks again" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"recorded\":{\"command\":\"/bin/recorded\"}}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        const first = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+        try first.checkAndKeep(arena);
+        actedOnce(first);
+        first.deinit();
+    }
+    const stale = try record.writeMarker(alloc, try record.folder(arena, root), .{ .pid = 999_999_999, .start = 9 });
+    defer alloc.free(stale);
+    // Neither version only narrows the other, so their combined state has no server at all.
+    const disk_bytes = "{\"mcpServers\":{\"mine\":{\"command\":\"/bin/mine\"}}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = disk_bytes });
+
+    {
+        const guard = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+        defer guard.deinit();
+        defer resumeAllowRules();
+        try guard.checkAndKeep(arena);
+        // Loaders get the combined state, in memory only.
+        try std.testing.expectEqual(AcceptedBytes.absent, try guard.acceptedBytes(alloc, .mcp));
+        const asked = try guard.check(arena);
+        try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
+        try std.testing.expect(std.mem.find(u8, asked.questions[0].label, "fx uses only what both versions allow") != null);
+        const answered = try guard.answer(arena, asked.questions[0].id, false);
+        try std.testing.expect(std.mem.find(u8, answered.notices[0].text, "asks again at the next start") != null);
+        // The file stays as it is.
+        const after = try tmp.dir.readFileAlloc(io, "home/.fx/mcp.json", alloc, .limited(4096));
+        defer alloc.free(after);
+        try std.testing.expectEqualStrings(disk_bytes, after);
+        try std.testing.expectEqual(AcceptedBytes.absent, try guard.acceptedBytes(alloc, .mcp));
+        // A later check in the run asks nothing more and writes nothing.
+        const again = try guard.check(arena);
+        try std.testing.expectEqual(@as(usize, 0), again.questions.len);
+    }
+    // The run did not decide, so its exit is not clean: the next start asks again, and keeping takes the disk's version.
+    const next = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+    defer next.deinit();
+    defer resumeAllowRules();
+    try next.checkAndKeep(arena);
+    const asked = try next.check(arena);
+    try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
+    _ = try next.answer(arena, asked.questions[0].id, true);
+    const kept = try next.acceptedBytes(alloc, .mcp);
+    switch (kept) {
+        .disk => {},
+        .bytes => |bytes| {
+            defer alloc.free(bytes);
+            try std.testing.expectEqualStrings(disk_bytes, bytes);
+        },
+        .absent => return error.TestExpectedEqual,
+    }
 }
 
 test "a start after an unclean exit with the sandbox config changed both ways places no command and blocks actions until the person decides" {

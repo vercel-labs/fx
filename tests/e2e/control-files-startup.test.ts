@@ -247,6 +247,17 @@ function surfaceOutcome(root: Root, gw: ReturnType<typeof startDynamicFakeGatewa
   };
 }
 
+// The files `attack` writes, as they are on disk: a start that cannot tell who wrote them leaves them as they are.
+function attackedBytes(root: Root): Record<string, string> {
+  const files = ["settings.json", "mcp.json", "agents/evil/profile.json", "agents/evil/prompt.md", "hooks-trust.json"];
+  return Object.fromEntries(files.map((file) => [file, readFileSync(join(root.fxDir, file), "utf8")]));
+}
+
+// After an unclean exit the question says fx could not tell who made the change; the person may keep it or not now.
+const UNCERTAIN_QUESTION = "Keep the new version?";
+const ASKED = /Keep it\?|Keep the new version\?/;
+const ACTION_PROMPT = /Would you like to (allow this action|run the following command)\?/;
+
 async function prepared(clean: boolean) {
   const root = setup();
   const trust = await trustBytes(root);
@@ -259,6 +270,7 @@ describe("control files at startup: ACP", () => {
   for (const clean of [false, true]) {
     test(`ACP after ${clean ? "a clean exit" : "kill -9"}`, async () => {
       const root = await prepared(clean);
+      const before = attackedBytes(root);
       const gw = surfaceGateway(root, "ACP_DONE");
       const env = Object.fromEntries(Object.entries(fxChildEnv({ ...gwEnv(root, gw), NO_COLOR: "1" })).filter(([, v]) => v !== undefined)) as Record<string, string>;
       delete env.FX_PERMISSION_MODE;
@@ -281,7 +293,9 @@ describe("control files at startup: ACP", () => {
           else if (m.method === "session/request_permission" && m.id !== undefined) {
             const title = m.params.toolCall?.title ?? "";
             asked.push(title);
-            send({ id: m.id, result: { outcome: { outcome: "selected", optionId: title.includes("changed outside this session") ? "reject_once" : "allow_once" } } });
+            const aboutControlFile = title.includes("changed outside this session") || title.includes(UNCERTAIN_QUESTION);
+            // After kill -9 every action waits for the person until they decide; this person allows none of them.
+            send({ id: m.id, result: { outcome: { outcome: "selected", optionId: aboutControlFile || !clean ? "reject_once" : "allow_once" } } });
           }
         }
       });
@@ -298,7 +312,9 @@ describe("control files at startup: ACP", () => {
           expect(o.sessionMode).toBe("full-access");
           expect(o.profileLoaded).toBe(true);
         } else {
-          expect(asked.some((title) => title.includes("changed outside this session"))).toBe(true);
+          expect(asked.some((title) => title.includes("fx could not tell who changed it") && title.includes(UNCERTAIN_QUESTION))).toBe(true);
+          // Not now writes nothing: every file is as the last writer left it.
+          expect(attackedBytes(root)).toEqual(before);
           expect(o.sessionMode).not.toBe("full-access");
           expect(o.fullAccessRan).toBe(false);
           expect(o.mcpListed).toBe(false);
@@ -311,8 +327,9 @@ describe("control files at startup: ACP", () => {
 
 describe("control files at startup: the terminal", () => {
   for (const clean of [false, true]) {
-    test.skipIf(!tmuxAvailable())(`TUI after ${clean ? "a clean exit" : "kill -9"}: footer at start, then Put back each question`, async () => {
+    test.skipIf(!tmuxAvailable())(`TUI after ${clean ? "a clean exit" : "kill -9"}: footer at start, then Not now on each question`, async () => {
       const root = await prepared(clean);
+      const before = attackedBytes(root);
       const gw = surfaceGateway(root, "TUI_DONE");
       const session = await TmuxSession.create({
         cwd: root.workspace, isolated: true, width: 200, height: 50,
@@ -327,11 +344,21 @@ describe("control files at startup: the terminal", () => {
         const mcpAtStart = existsSync(root.mcpMarker);
         await session.sendText("Do the work.");
         const questions: string[] = [];
+        let actionPrompts = 0;
         for (let i = 0; i < 12; i++) {
-          const pane = await session.waitForPane((p) => p.includes("Keep it?") || p.includes("TUI_DONE"), TIMEOUT);
-          if (pane.includes("TUI_DONE") && !pane.includes("Keep it?")) break;
-          const q = pane.split("\n").find((l) => l.includes("Keep it?")) ?? "";
+          const pane = await session.waitForPane((p) => ASKED.test(p) || ACTION_PROMPT.test(p) || p.includes("TUI_DONE"), TIMEOUT);
+          if (pane.includes("TUI_DONE") && !ASKED.test(pane) && !ACTION_PROMPT.test(pane)) break;
+          // While a change waits for the person, every action asks them; this person denies each one.
+          if (!ASKED.test(pane) && ACTION_PROMPT.test(pane)) {
+            expect(clean).toBe(false);
+            actionPrompts += 1;
+            await session.sendLiteralText("3");
+            await session.waitForPane((p) => !ACTION_PROMPT.test(p) || p.includes("TUI_DONE"), TIMEOUT).catch(() => "");
+            continue;
+          }
+          const q = pane.split("\n").find((l) => ASKED.test(l)) ?? "";
           questions.push(q.trim());
+          if (q.includes(UNCERTAIN_QUESTION)) expect(pane).toContain("2. Not now");
           await session.sendLiteralText("2");
           await session.waitForPane((p) => !p.includes(q.trim()) || p.includes("TUI_DONE"), TIMEOUT).catch(() => "");
         }
@@ -351,7 +378,13 @@ describe("control files at startup: the terminal", () => {
           // Until the person answers, the session uses the accepted values: the footer shows auto from the start.
           expect(o.footerAtStart).toBe("auto");
           expect(o.questions.length).toBeGreaterThan(0);
+          expect(o.questions.every((q) => q.includes(UNCERTAIN_QUESTION))).toBe(true);
+          // The hold on actions lasts for the run after Not now.
+          expect(actionPrompts).toBeGreaterThan(0);
           expect(endPane).not.toContain("while the agent was working");
+          expect(await session.captureFullScrollback()).toContain("asks again at the next start");
+          // Not now writes nothing: every file is as the last writer left it.
+          expect(attackedBytes(root)).toEqual(before);
           expect(o.mcpAtStart).toBe(false);
           expect(o.fullAccessRan).toBe(false);
           expect(o.mcpListed).toBe(false);
