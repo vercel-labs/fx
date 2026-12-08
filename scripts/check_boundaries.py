@@ -674,7 +674,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         Scan(
             "src",
             # The same field named by a string: @field(worker, "agent_turn_settings").
-            (r"@field\([^)]*\bagent_turn_settings\b",),
+            (r"@field\([^;\n]*\bagent_turn_settings\b",),
             "Only WorkerRuntime reads or writes its agent_turn_settings, and only under worker_mutex, because its worker "
             "thread reads and changes them while a turn runs. Use its locked methods, such as fastMode, ultrafastMode, "
             "turnSettingsCopy, or a syncQueuedPrompt setter:",
