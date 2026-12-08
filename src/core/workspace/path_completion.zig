@@ -71,14 +71,14 @@ pub fn completeCancellable(
         home_dir,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.NoSpaceLeft,
-        error.FileNotFound, error.NotDir => return missingFolderError(query),
+        error.FileNotFound, error.NotDir, error.NameTooLong => return missingFolderError(query),
         else => return error.PathUnavailable,
     };
 
     const io = io_mod.getIo();
     try checkCancellation(cancel);
     var dir = std.Io.Dir.openDirAbsolute(io, resolved, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return missingFolderError(query),
+        error.FileNotFound, error.NotDir, error.NameTooLong => return missingFolderError(query),
         else => return error.PathUnavailable,
     };
     defer dir.close(io);
@@ -504,7 +504,18 @@ test "path completion reports a missing relative folder apart from an anchored o
     for ([_][]const u8{ "./core/fi", "../fx-missing-folder/fi", "~/fx-missing-folder/fi", "/fx-missing-folder/fi", "./README.md/x" }) |query| {
         try std.testing.expectError(error.PathUnavailable, complete(root, query, &results, &spans, &paths));
     }
+
+    // A folder name longer than the file system allows cannot exist either.
+    var long_query: [2 + max_name_test_bytes + 2]u8 = undefined;
+    @memcpy(long_query[0..2], "./");
+    @memset(long_query[2 .. 2 + max_name_test_bytes], 'q');
+    @memcpy(long_query[2 + max_name_test_bytes ..], "/x");
+    try std.testing.expectError(error.FolderMissing, complete(root, long_query[2..], &results, &spans, &paths));
+    try std.testing.expectError(error.PathUnavailable, complete(root, &long_query, &results, &spans, &paths));
 }
+
+/// One byte past the longest file name Linux and macOS allow.
+const max_name_test_bytes = 256;
 
 test "path completion fuzzy names stay within the exact parent and highlight suffixes" {
     const alloc = std.testing.allocator;

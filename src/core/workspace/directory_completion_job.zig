@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const completion = @import("../input/file_completion_state.zig");
 const file_index = @import("file_index.zig");
@@ -184,6 +185,15 @@ pub const Job = struct {
 
     fn spawn(task: *Task) !std.Thread {
         return std.Thread.spawn(.{}, Task.run, .{task});
+    }
+
+    /// Tests only: blocks until the running lookup has published its result,
+    /// so a test waits on the lookup itself instead of polling a clock.
+    pub fn waitForPublished(self: *Job) void {
+        if (!builtin.is_test) @compileError("waitForPublished blocks; only tests may wait on a lookup");
+        const task = self.task orelse return;
+        if (task.thread) |thread| thread.join();
+        task.thread = null;
     }
 
     /// Reaps only published tasks. Copies bounded output to the picker allocator,

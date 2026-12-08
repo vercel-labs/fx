@@ -1078,17 +1078,17 @@ pub fn CompletionRuntime(comptime App: type) type {
             const picker = &app.input_runtime.picker;
             const state = &picker.file_completion;
             if (!state.active or !filePickerEligible(app, agent)) return;
-            if (state.refresh_requested) {
+            // A folder lookup leaves the request pending, so an index search
+            // that follows a missing folder refreshes as an index query does.
+            if (state.refresh_requested and state.searchesIndex()) {
                 state.refresh_requested = false;
-                if (state.indexed) {
-                    var refresh = true;
-                    if (!picker.file_picker_episode_seen) {
-                        picker.file_picker_episode_seen = true;
-                        if (comptime @hasDecl(App, "isFileIndexLoading")) refresh = !app.isFileIndexLoading();
-                    }
-                    if (refresh) {
-                        if (comptime @hasDecl(App, "refreshFileIndex")) app.refreshFileIndex();
-                    }
+                var refresh = true;
+                if (!picker.file_picker_episode_seen) {
+                    picker.file_picker_episode_seen = true;
+                    if (comptime @hasDecl(App, "isFileIndexLoading")) refresh = !app.isFileIndexLoading();
+                }
+                if (refresh) {
+                    if (comptime @hasDecl(App, "refreshFileIndex")) app.refreshFileIndex();
                 }
             }
             var source: file_index.ReadableRevision = .{ .scope_epoch = fileScopeEpoch(app), .state = .ready };
@@ -2241,6 +2241,11 @@ const FilesystemFilePickerTestApp = struct {
     main_agent: struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
     } = .{},
+    file_index_refreshes: usize = 0,
+
+    pub fn refreshFileIndex(self: *FilesystemFilePickerTestApp) void {
+        self.file_index_refreshes += 1;
+    }
 
     pub fn reconcileDirectoryCompletion(self: *FilesystemFilePickerTestApp, eligible: bool) void {
         app_workspace_runtime.Runtime(FilesystemFilePickerTestApp).reconcileDirectoryCompletion(self, eligible);
@@ -3398,16 +3403,34 @@ test "filesystem file picker releases a held missing-folder frame with index row
 
     try app.input_runtime.textReplacementState().replace(alloc, "@core/workspace/file");
     rt.prepareFilePicker(&app, (&app).agent());
-    // The clock stands still, so the wait can end only because the rows arrived.
-    const now_ms: i64 = 1_000;
-    var polls: usize = 0;
-    while (rt.holdFrameForFileListing(&app, (&app).agent(), now_ms)) : (polls += 1) {
-        if (polls == 5_000) return error.TestUnexpectedResult;
-        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch unreachable;
-    }
+    // The lookup ends before the frame asks, so the frame harvests the missing
+    // folder itself and must paint the index rows, not hold or show loading.
+    app.workspace.directory_completion.waitForPublished();
+    try std.testing.expect(!rt.holdFrameForFileListing(&app, (&app).agent(), 1_000));
     const view = rt.filePickerView(&app);
     try std.testing.expectEqual(file_completion_state.Status.ready, view.status);
     try std.testing.expectEqualStrings("src/core/workspace/file_index.zig", view.items[0].path);
+}
+
+test "filesystem file picker refreshes the index for a missing folder as for an index query" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const candidates = [_]file_index.Candidate{.{ .path = "src/core/workspace/file_index.zig", .kind = .file }};
+    const workspace_root = try indexedTestWorkspace(alloc, &tmp, &candidates);
+    defer alloc.free(workspace_root);
+    for ([_][]const u8{ "@file_ind", "@core/workspace/fil" }) |query| {
+        var app = FilesystemFilePickerTestApp{ .alloc = alloc, .workspace_root = workspace_root };
+        defer app.deinit();
+        try indexTestCandidates(&app, &candidates);
+        try app.input_runtime.textReplacementState().replace(alloc, query);
+        try presentFilePickerForTest(&app);
+        // A picker that opens refreshes its index once, so a moved folder's
+        // old rows go away.
+        try std.testing.expectEqual(@as(usize, 1), app.file_index_refreshes);
+        try presentFilePickerForTest(&app);
+        try std.testing.expectEqual(@as(usize, 1), app.file_index_refreshes);
+    }
 }
 
 test "filesystem file picker drops a missing-folder index search when the query names a real folder" {
