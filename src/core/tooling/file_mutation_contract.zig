@@ -491,6 +491,25 @@ pub fn isToolName(tool_name: []const u8) bool {
         std.mem.eql(u8, tool_name, "edit_file");
 }
 
+/// A file tool's failure after the label its tool puts first, such as
+/// "write_file failed: ", which is for the model. Null for another tool or a
+/// failure with no such label.
+pub fn failureWithoutLabel(tool_name: []const u8, failure: []const u8) ?[]const u8 {
+    if (!isToolName(tool_name) or !std.mem.startsWith(u8, failure, tool_name)) return null;
+    const label = " failed: ";
+    const rest = failure[tool_name.len..];
+    if (!std.mem.startsWith(u8, rest, label)) return null;
+    return rest[label.len..];
+}
+
+test "a file tool's failure reads without its tool's label" {
+    try std.testing.expectEqualStrings("content exceeds the 4 MiB preparation limit", failureWithoutLabel("write_file", "write_file failed: content exceeds the 4 MiB preparation limit").?);
+    try std.testing.expectEqualStrings("old_string not found in file", failureWithoutLabel("edit_file", "edit_file failed: old_string not found in file").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), failureWithoutLabel("edit_file", "write_file failed: x"));
+    try std.testing.expectEqual(@as(?[]const u8, null), failureWithoutLabel("shell", "shell failed: x"));
+    try std.testing.expectEqual(@as(?[]const u8, null), failureWithoutLabel("write_file", "write_file: x"));
+}
+
 pub fn resultIsNoop(tool_name: []const u8, output: []const u8) bool {
     return isToolName(tool_name) and
         std.mem.startsWith(u8, output, "No changes to ");
