@@ -1125,9 +1125,12 @@ fn refreshFxSessionSteps(
     defer refreshed.deinit(alloc);
     progress.step = .save;
 
+    // The issuer always rotates the refresh token, so a reply without one is
+    // not a usable reply. A later invalid_grant deletes the login if the
+    // issuer spent the saved token.
     const rotated_refresh_token = refreshed.refresh_token orelse {
-        _ = try settleFailedFxRefresh(alloc, mutation, session, progress, .saved_login_unusable, null);
-        return error.NoRefreshToken;
+        _ = try settleFailedFxRefresh(alloc, mutation, session, progress, .malformed_reply, null);
+        return error.InvalidOAuthResponse;
     };
     const expires_at_ms = oauth.expiryTimestampMs(
         io_mod.milliTimestamp(),
