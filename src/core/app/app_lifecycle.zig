@@ -35,15 +35,15 @@ pub const ResizeHandler = shell_runtime.ResizeHandler;
 pub const default_permission_mode = config_runtime.default_permission_mode;
 
 /// Compile-time terminal restoration for one async-signal-safe `write(2)` call.
-/// Resets terminal modes and the default text color a theme may have set,
+/// Resets terminal modes and the text color and background a theme may have set,
 /// clears fx's terminal title and program status (plus OSC 9;4 progress when
 /// the terminal supports it), and ends with a newline before the next shell
 /// prompt.
-const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_render.terminal_title_clear_sequence ++ program_status.clear_sequence;
+const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ ui_render.terminal_title_clear_sequence ++ program_status.clear_sequence;
 const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const progress_abnormal_exit_restore = abnormal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n";
-const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ program_status.clear_sequence;
+const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ program_status.clear_sequence;
 const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const progress_normal_exit_restore = normal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
@@ -1941,6 +1941,46 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
     std.posix.sigaction(std.posix.SIG.HUP, null, &hup_end);
     try std.testing.expectEqual(saved_term.handler.handler, term_end.handler.handler);
     try std.testing.expectEqual(saved_hup.handler.handler, hup_end.handler.handler);
+}
+
+test "every exit and suspend gives the terminal its own background back" {
+    for ([_][]const u8{
+        normal_exit_restore,
+        progress_normal_exit_restore,
+        tmux_normal_exit_restore,
+        abnormal_exit_restore,
+        progress_abnormal_exit_restore,
+        tmux_abnormal_exit_restore,
+    }) |restore| {
+        try std.testing.expect(std.mem.find(u8, restore, ui_terminal.background_reset_sequence) != null);
+    }
+}
+
+test "a suspend gives the terminal its own colors back and the shadow forgets them, so resume sets them again" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "suspend.out", .{ .truncate = true, .read = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{ .rows = 4, .cols = 16, .content_bottom = 1, .divider_top_row = 1, .input_row = 2, .divider_bottom_row = 3, .hint_row = 4 },
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+    // What a committed frame of a theme with both colors gave the terminal.
+    try shell.shadow_vt.?.feed("\x1b]10;#c80df5\x1b\\\x1b]11;#0b3d0b\x1b\\");
+    var terminal = TerminalState{};
+    var metrics = Metrics{};
+
+    suspendTerminalForJobControl(&terminal, &shell, &metrics);
+
+    var bytes: [4096]u8 = undefined;
+    const written = bytes[0..try out_file.readPositionalAll(io_mod.getIo(), &bytes, 0)];
+    try std.testing.expect(std.mem.find(u8, written, ui_terminal.foreground_reset_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, written, ui_terminal.background_reset_sequence) != null);
+    try std.testing.expectEqual(@as(?u24, null), shell.shadow_vt.?.default_foreground);
+    try std.testing.expectEqual(@as(?u24, null), shell.shadow_vt.?.default_background);
 }
 
 test "exit and suspend restoration clear the program status record" {

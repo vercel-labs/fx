@@ -308,7 +308,11 @@ fn showSnapshot(
         }
     }
     switch (resolved) {
-        .theme => {
+        .theme => |theme| {
+            // A theme with its own background shows in its own mode in a
+            // terminal of either.
+            snapshot.mode = themes.modeText(theme.light);
+            if (theme.background) |rgb| snapshot.background = try arena.print("#{x:0>2}{x:0>2}{x:0>2}", .{ rgb.r, rgb.g, rgb.b });
             // The loader says where the theme is, so a theme past the
             // list's cap of files in one folder is named right too.
             snapshot.source = @tagName(found.source);

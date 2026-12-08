@@ -538,8 +538,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyThemeUpdate(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !void {
+            const needs_update = ui_render.themeNeedsUpdate(light, rgb);
             ui_render.noteTerminalMode(light);
-            if (!ui_render.themeNeedsUpdate(light, rgb)) return;
+            if (!needs_update) return;
             _ = try redrawInTheme(app, light, rgb);
         }
 
