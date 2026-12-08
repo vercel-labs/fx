@@ -19,6 +19,7 @@ from scripts.pgso.model import (
     checked_is_dir,
     checked_is_file,
     path_error,
+    present,
     sha256_file,
     size_gate,
 )
@@ -1220,7 +1221,12 @@ def keep_startup_profile(
     """
     if not raw_profiles:
         raise PgsoError("startup scenario produced no raw profile")
-    if output.exists():
+    try:
+        # exists() is False on Python 3.14 for a path it cannot check.
+        kept = present(output)
+    except OSError as error:
+        raise PgsoError(f"could not read startup profile: {path_error(output, error)}") from error
+    if kept:
         raise PgsoError(f"startup profile already exists: {output}")
     for raw_profile in raw_profiles:
         _require_nonempty_file(raw_profile, "raw profile")

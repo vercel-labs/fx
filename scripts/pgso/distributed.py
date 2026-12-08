@@ -30,6 +30,7 @@ from scripts.pgso.model import (
     checked_is_file,
     copy_file,
     path_error,
+    resolve_executable,
     sha256_file,
     verify_identity,
 )
@@ -583,10 +584,7 @@ def _require_version(
     label: str,
     log: pathlib.Path,
 ) -> pathlib.Path:
-    resolved = shutil.which(command)
-    if resolved is None:
-        raise PgsoError(f"missing runtime executable: {label}")
-    executable = pathlib.Path(resolved).resolve()
+    executable = resolve_executable(command, "runtime executable", label)
     result = run_checked(
         (str(executable), "--version") if label != "tmux" else (str(executable), "-V"),
         cwd=REPO_ROOT,

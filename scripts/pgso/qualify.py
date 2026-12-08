@@ -11,7 +11,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import PgsoError, copy_file, path_error, sha256_file
 from scripts.pgso.pipeline import (
     ArtifactSpec,
     PipelinePaths,
@@ -1074,8 +1074,12 @@ def _fresh_copy(binary: pathlib.Path, directory: pathlib.Path) -> pathlib.Path:
     """
     directory.mkdir(parents=True, exist_ok=True)
     copy = directory / binary.name
-    shutil.copyfile(binary, copy)
-    shutil.copymode(binary, copy)
+    # copy_file writes every byte now, also over a copy from an earlier run.
+    copy_file(binary, copy, "startup binary", "startup copy")
+    try:
+        shutil.copymode(binary, copy)
+    except OSError as error:
+        raise PgsoError(f"could not write startup copy: {path_error(copy, error)}") from error
     if sha256_file(copy) != sha256_file(binary):
         raise PgsoError(f"startup copy of {binary} does not match it")
     return copy

@@ -5,13 +5,12 @@ import dataclasses
 import json
 import os
 import pathlib
-import shutil
 import sys
 from collections.abc import Mapping, Sequence
 
 from scripts import child_process
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
-from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, path_error, present, profile_evidence, sha256_file
+from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, present, profile_evidence, resolve_executable, sha256_file
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     ArtifactSpec,
@@ -218,25 +217,7 @@ def _configuration(arguments: argparse.Namespace) -> dict[str, object]:
 
 
 def _resolve_runtime_executable(command: str, label: str) -> pathlib.Path:
-    candidate = shutil.which(command)
-    if candidate is None:
-        # which() gives nothing for a path it cannot check, such as one in a
-        # folder without search permission; such a path is not missing.
-        if os.path.dirname(command):
-            given = pathlib.Path(command)
-            try:
-                present(given)
-            except OSError as error:
-                raise PgsoError(f"could not read runtime executable: {label}: {path_error(given, error)}") from error
-        raise PgsoError(f"missing runtime executable: {label}")
-    resolved = pathlib.Path(candidate).resolve()
-    try:
-        usable = checked_is_file(resolved) and os.access(resolved, os.X_OK)
-    except OSError as error:
-        raise PgsoError(f"could not read runtime executable: {label}: {path_error(resolved, error)}") from error
-    if not usable:
-        raise PgsoError(f"runtime executable is not usable: {label}: {resolved}")
-    return resolved
+    return resolve_executable(command, "runtime executable", label)
 
 
 def _runtime_versions(
