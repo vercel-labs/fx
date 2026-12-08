@@ -6669,8 +6669,9 @@ test "an open that leaves out more children than its notice lines names the firs
     const alloc = std.testing.allocator;
     const digest = "abababababababababababababababababababababababababababababababab";
     // How many children fx can't read, beside a writer it can: as many as
-    // the lines hold, and two more.
-    for ([_]usize{ max_unread_notices, max_unread_notices + 2 }) |count| {
+    // the lines hold, one more, the first count that needs the count line,
+    // and two more.
+    for ([_]usize{ max_unread_notices, max_unread_notices + 1, max_unread_notices + 2 }) |count| {
         var parent: child_state.TestParent = undefined;
         try parent.init(alloc);
         defer parent.deinit();
@@ -6727,8 +6728,11 @@ test "an open that leaves out more children than its notice lines names the firs
         const trace = try readTraceFile(alloc, trace_path);
         defer alloc.free(trace);
         if (named < count) {
-            try std.testing.expectEqualStrings("fx can't read what this session's log saved for 3 more of its subagents, so it left them out too. Their own logs are still saved.", told.texts.items[named]);
-            try std.testing.expect(std.mem.find(u8, trace, "unread notice counted children=3") != null);
+            const rest = count - named;
+            const counted = try arena.print("fx can't read what this session's log saved for {d} more of its subagents, so it left them out too. Their own logs are still saved.", .{rest});
+            try std.testing.expectEqualStrings(counted, told.texts.items[named]);
+            const traced = try arena.print("unread notice counted children={d}", .{rest});
+            try std.testing.expect(std.mem.find(u8, trace, traced) != null);
         } else try std.testing.expect(std.mem.find(u8, trace, "unread notice counted") == null);
         // The trace still names each child the load left out.
         for (0..count) |i| {
