@@ -546,7 +546,9 @@ def _restore_canonical_binary(
     training binary."""
     if backup is None:
         try:
-            if checked_is_file(canonical) or canonical.is_symlink():
+            # A link goes first: checked_is_file follows it to its target,
+            # which this step need not read.
+            if canonical.is_symlink() or checked_is_file(canonical):
                 canonical.unlink(missing_ok=True)
         except OSError as error:
             raise PgsoError(f"could not remove training binary: {path_error(canonical, error)}") from error
