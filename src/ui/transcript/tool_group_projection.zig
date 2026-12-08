@@ -6938,6 +6938,10 @@ const StoryRowText = struct {
     /// The phrase with fewer of its command's steps named, each one narrower
     /// than the one before, which a failed row tries so its reason fits.
     fewer_steps: []const []const u8 = &.{},
+    /// Whether the phrase clips before the reason does: a failed change's
+    /// reason is a few plain words that say why nothing changed, and its
+    /// file's name can still end in the ellipsis.
+    keeps_reason: bool = false,
 };
 
 /// One row's phrase: the recorded status of its latest call, then how many
@@ -7080,6 +7084,7 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
         .suffix = tail,
         .reason = reason,
         .fewer_steps = fewer_steps,
+        .keeps_reason = failed_change,
         // A web search's body is its phrase, since a search row neither
         // fails nor names folders.
         .word_cut = if (search_text) |search| search.words_start else null,
@@ -8018,6 +8023,11 @@ fn clipStoryRow(scratch: std.mem.Allocator, lead: []const u8, row: *const StoryR
     const separator = " · ";
     const separator_width = display_width.visibleWidthIgnoringAnsi(separator);
     const reason_width = display_width.visibleWidthIgnoringAnsi(text.reason);
+    const reason_room = @as(usize, cols) -| (mark_width + separator_width + reason_width);
+    if (text.keeps_reason and reason_room >= story_reason_min_cols) {
+        const phrase = try clipStoryPhrase(scratch, lead, row, text, "", @intCast(reason_room), style);
+        return std.mem.concat(scratch, u8, &.{ phrase, style.text_style, separator, try inFailureStyle(scratch, text.reason, style), mark });
+    }
     const all_steps = try clipStoryPhrase(scratch, lead, row, text, "", phrase_cols, style);
     var phrase = all_steps;
     var fewer = text.*;
@@ -11199,6 +11209,30 @@ test "a failed change names its file and says why in a few words, also mid-turn"
         const rows = std.mem.trimEnd(u8, text, "\n");
         try std.testing.expectEqualStrings(case.row, rows[std.mem.findScalarLast(u8, rows, '\n').? + 1 ..]);
     }
+}
+
+test "a failed change keeps its reason when its file's name is too long for the row" {
+    const alloc = std.testing.allocator;
+    const name = "release-notes-for-the-winter-update-with-every-change-listed-by-area.md";
+    const edit_args = "{\"path\":\"/w/docs/" ++ name ++ "\",\"old_string\":\"a\",\"new_string\":\"b\"}";
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Read /w/docs/notes.md\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Failed docs/" ++ name ++ "\n", .class = .tool_status } },
+    };
+    const details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"/w/docs/notes.md\"}"), .outcome = .completed },
+        .{ .entry_id = 2, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(edit_args), .result = @constCast("edit_file failed: old_string not found in file"), .outcome = .failed },
+    };
+    const cols: u16 = 60;
+    var projection = try build(alloc, &entries, &details, cols);
+    defer projection.deinit(alloc);
+    const bytes = projection.entry_actions.items[0].override.bytes;
+    errdefer std.debug.print("group:\n{s}\n", .{bytes});
+    const row = bytes[std.mem.findScalarLast(u8, bytes, '\n').? + 1 ..];
+    // The name ends in the ellipsis, so the reason stays whole.
+    try std.testing.expect(std.mem.find(u8, row, "… · ") != null);
+    try std.testing.expect(std.mem.endsWith(u8, row, " · text not found"));
+    try std.testing.expect(try widthWithoutTestMarkersForTest(alloc, row) <= cols);
 }
 
 test "a failed change folds into its file's row once a later change of the file completes" {
