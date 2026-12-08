@@ -1073,11 +1073,14 @@ class ErrorTextTests(unittest.TestCase):
     def test_the_addon_command_prints_an_error_escaped(self) -> None:
         from scripts.pgso import addon
 
+        stderr = io.StringIO()
         stdout = io.StringIO()
-        with mock.patch.object(addon, "_parser") as parser, mock.patch.object(addon, "_run_command", side_effect=PgsoError(HOSTILE)), contextlib.redirect_stdout(stdout):
+        with mock.patch.object(addon, "_parser") as parser, mock.patch.object(addon, "_run_command", side_effect=PgsoError(HOSTILE)), \
+                contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
             parser.return_value.parse_args.return_value = mock.Mock()
             self.assertEqual(1, addon.main([]))
-        self.assertEqual(f"[pgso] error: {GUTTERED}\n", stdout.getvalue())
+        self.assertEqual(f"[pgso] error: {GUTTERED}\n", stderr.getvalue())
+        self.assertEqual("", stdout.getvalue())
 
 
 if __name__ == "__main__":
