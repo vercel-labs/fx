@@ -863,6 +863,10 @@ pub const Runtime = struct {
         relisting: bool = false,
         /// Why the server needs a login, while `needs_login`.
         login: login_words.Held = .{},
+        /// `login` is a drop's reason read from another fx's record, and the server's newest
+        /// sign-in event names it already (`sayDropReason`). A refusal that names no reason of
+        /// its own then adds no event, so `/trace` names the drop once.
+        reason_recorded: bool = false,
         /// When a new login of this server was refused, so the saved login the host takes back
         /// next is the one it had before, not a sign-in. Only the moments after the refusal count:
         /// see `refusalRecent`.
@@ -2172,6 +2176,7 @@ pub const Runtime = struct {
                         // Why the server refused is kept for when the store reads: the status
                         // says the store can't be read until then.
                         r.flags[i].login.set(reasonOf(required, io_mod.milliTimestamp()));
+                        r.flags[i].reason_recorded = false;
                         sign_in_events.record(name, .needs_login, .{ .host = .store_unreadable });
                         debug_trace.logf("mcp", "MCP login not asked for server={s} reason=saved logins not read err={s}", .{ name, @errorName(err) });
                         return r.endToolWaiters(i, .failed);
@@ -2186,8 +2191,11 @@ pub const Runtime = struct {
                 // otherwise the saved one, if any, doesn't sign anything in.
                 if (!required.step_up) r.flags[i].signed_in = false;
                 // A 401 to a request that carried no login says nothing new: the reason this process
-                // saw, or the record of the fx that dropped the login (`restoreCredentials`), stays.
-                if (seen.kind != .none or r.flags[i].login.kind == .none) r.flags[i].login.set(seen);
+                // saw, or the record of the fx that dropped the login (`sayDropReason`), stays.
+                if (seen.kind != .none or r.flags[i].login.kind == .none) {
+                    r.flags[i].login.set(seen);
+                    r.flags[i].reason_recorded = false;
+                }
                 const reason = r.flags[i].login.view();
                 if (required.refused) |refused| {
                     // `resent`: the refused refresh token went out before in a refresh that got no answer.
@@ -2197,7 +2205,8 @@ pub const Runtime = struct {
                 } else {
                     debug_trace.logf("mcp", "MCP login needed server={s} reason={s}", .{ name, if (required.step_up) "more scopes" else "sign-in required" });
                 }
-                r.signInEnded(.{ .needs_login = name }, .{ .login = reason.kind });
+                // The record's reason that stays is in `/trace` already.
+                if (r.flags[i].reason_recorded) r.notify(.{ .needs_login = name }) else r.signInEnded(.{ .needs_login = name }, .{ .login = reason.kind });
                 if (dropped) r.notify(.{ .login_dropped = .{ .server = name, .reason = reason } });
                 // Nothing comes until someone logs in.
                 r.endToolWaiters(i, .needs_login);
@@ -2809,8 +2818,7 @@ pub const Runtime = struct {
         r.store_unread = null;
         const saved = found orelse {
             const record = r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey()) orelse return;
-            r.flags[i].needs_login = true;
-            r.flags[i].login.set(record.reason());
+            r.sayDropReason(i, record.reason());
             return;
         };
         defer secret.zeroAndFree(r.gpa, saved);
@@ -3041,6 +3049,20 @@ pub const Runtime = struct {
     fn signInEnded(r: *Runtime, notice: Notice, reason: sign_in_events.Reason) void {
         if (signInEvent(notice)) |event| sign_in_events.record(event.server, event.kind, reason);
         r.notify(notice);
+    }
+
+    /// Server `i` needs a login, and says why another fx dropped the last one, as
+    /// its record of the drop gives (`dropped_logins`). Every path that reads a
+    /// record into the server's flags comes here, so `/trace` names that reason
+    /// as the server's newest sign-in event, once, whether or not a request
+    /// follows (`reason_recorded`).
+    fn sayDropReason(r: *Runtime, i: usize, why: login_words.Reason) void {
+        const said = r.flags[i].reason_recorded and r.flags[i].login.kind == why.kind;
+        r.flags[i].needs_login = true;
+        r.flags[i].login.set(why);
+        if (said) return;
+        sign_in_events.record(r.resolved.servers[i].name, .needs_login, .{ .login = why.kind });
+        r.flags[i].reason_recorded = true;
     }
 
     fn serverIndex(r: *const Runtime, name: []const u8) ?usize {
@@ -3300,10 +3322,14 @@ pub const Runtime = struct {
         // transport decides first, so this is never an assert.
         if (s.transport != .http or s.held != null or r.loginFor(i) != null) return false;
         const taken = try r.takeSaved(i);
+        if (lostHeldLogin(taken, r.flags[i])) {
+            try r.signOutAfterLoginGone(i);
+            return false;
+        }
         if (taken != .taken) {
             // No login to take. With none saved, one another fx dropped says why, when this fx doesn't know yet.
             if (whyFromRecord(taken, r.flags[i].login.kind)) {
-                if (r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey())) |record| r.flags[i].login.set(record.reason());
+                if (r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey())) |record| r.sayDropReason(i, record.reason());
             }
             return false;
         }
@@ -3314,6 +3340,7 @@ pub const Runtime = struct {
         const after_refusal = refusalRecent(r.flags[i].refused_new_ms, r.nowMs());
         r.flags[i].needs_login = false;
         r.flags[i].login.clear();
+        r.flags[i].reason_recorded = false;
         r.flags[i].signed_in = true;
         r.flags[i].refused_new_ms = null;
         if (after_refusal) {
@@ -3361,25 +3388,33 @@ pub const Runtime = struct {
             defer secret.zeroAndFree(r.gpa, c);
             if (try r.take(f.server, c)) debug_trace.logf("mcp", "MCP refresh replaced server={s} reason=another fx refreshed", .{s.name});
         } else if (r.flags[f.server].tried != null) {
-            // This fx's login was saved and is gone: another fx logged out of
-            // it, or removed the server. Refreshing would save it back and
-            // undo that, so this fx signs out too
-            // (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays).
-            const record = store.droppedRecord(r.gpa, s.credentialKey());
-            if (record) |gone| {
-                debug_trace.logf("mcp", "MCP login ended server={s} reason=another fx dropped it kind={s}", .{ s.name, @tagName(gone.kind) });
-            } else debug_trace.logf("mcp", "MCP login ended server={s} reason=signed out in another fx", .{s.name});
+            // This fx's saved login is gone. Refreshing would save it back and
+            // undo that (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays).
             if (f.lock) |*l| l.release();
             f.lock = null;
-            try r.engine.signOut(s.name);
-            const was_working = !r.flags[f.server].login.kind.dropped();
-            r.flags[f.server] = flagsAfterLoginGone(record);
-            const now = r.flags[f.server].login.view();
-            if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });
-            return;
+            return r.signOutAfterLoginGone(f.server);
         }
         // Nothing goes out once a saved login replaced the refresh.
         try r.sendRefresh(f);
+    }
+
+    /// Server `i`'s login was saved and is gone: another fx logged out of it,
+    /// removed the server, or dropped it. This fx signs out too. A login that
+    /// still worked, even only for what it had before a step-up, says once
+    /// that it dropped, for the reason the record gives. No request may follow,
+    /// so the record's reason reaches `/trace` here (`sayDropReason`).
+    fn signOutAfterLoginGone(r: *Runtime, i: usize) !void {
+        const s = r.resolved.servers[i];
+        const record = r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey());
+        if (record) |gone| {
+            debug_trace.logf("mcp", "MCP login ended server={s} reason=another fx dropped it kind={s}", .{ s.name, @tagName(gone.kind) });
+        } else debug_trace.logf("mcp", "MCP login ended server={s} reason=signed out in another fx", .{s.name});
+        try r.engine.signOut(s.name);
+        const was_working = !r.flags[i].login.kind.dropped();
+        r.flags[i] = flagsAfterLoginGone(record);
+        if (record) |gone| r.sayDropReason(i, gone.reason());
+        const now = r.flags[i].login.view();
+        if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });
     }
 
     /// The flags of a server whose saved login another fx removed: signed out
@@ -3493,6 +3528,14 @@ pub const Runtime = struct {
         return taken == .none_saved and known == .none;
     }
 
+    /// Whether a server that needs a login still holds one whose saved copy
+    /// is gone: it asked for more scopes and kept its login for what it had,
+    /// and another fx then logged out of it or dropped it. It signs out as a
+    /// refresh does (`signOutAfterLoginGone`), not only at its next refresh.
+    fn lostHeldLogin(taken: Taken, flags: Flags) bool {
+        return taken == .none_saved and flags.signed_in and flags.tried != null;
+    }
+
     /// `saved` given to server `i`, as `takeSaved` does.
     fn take(r: *Runtime, i: usize, saved: []const u8) !bool {
         const s = r.resolved.servers[i];
@@ -3546,8 +3589,7 @@ pub const Runtime = struct {
             // No login, and a record of why the last one was dropped: the server needs one, and says why,
             // without asking a server that would refuse.
             if (saved.droppedReason(s.credentialKey())) |why| {
-                r.flags[i].needs_login = true;
-                r.flags[i].login.set(why);
+                r.sayDropReason(i, why);
                 continue;
             }
             const credential = saved.get(s.credentialKey()) orelse continue;
@@ -3737,6 +3779,39 @@ test "a login the host ended at its browser deadline has that one end, whatever 
     try testing.expectEqual(sign_in_events.Kind.sign_in_failed, snap.events[0].kind);
     try testing.expectEqualStrings("browser_timeout", snap.latestWhy("fake").?.reason.name());
     try testing.expectEqual(@as(usize, 1), counts.failed);
+}
+
+test "a drop's reason read from a record is the server's newest sign-in event once, and a refusal that names no reason adds none" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const why: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_045_200_000 };
+    // Read from the record, then read again, then a 401 to a request with no login: one event.
+    r.sayDropReason(0, why);
+    r.sayDropReason(0, why);
+    try r.onServer(0, "fake", .{ .auth_required = .{ .step_up = false } });
+    var snap = try sign_in_events.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), snap.events.len);
+    try testing.expectEqualStrings("refresh_refused", snap.latestWhy("fake").?.reason.name());
+    try testing.expect(r.flags[0].needs_login);
+    try testing.expectEqual(login_words.Reason.Kind.refresh_refused, r.flags[0].login.kind);
+    // A refusal with a reason of its own is news, and the next record's reason is again.
+    try r.onServer(0, "fake", .{ .auth_required = .{ .step_up = false, .rejected = .{ .status = 401, .code = "invalid_token" } } });
+    snap = try sign_in_events.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 2), snap.events.len);
+    try testing.expectEqualStrings("login_refused", snap.latestWhy("fake").?.reason.name());
+    r.sayDropReason(0, why);
+    snap = try sign_in_events.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 3), snap.events.len);
+    try testing.expectEqualStrings("refresh_refused", snap.latestWhy("fake").?.reason.name());
 }
 
 test "a failed sign-in says why in words, with the server's own" {
@@ -5639,6 +5714,19 @@ test "only a server with no saved login takes the reason from the record of a dr
     try testing.expect(!Runtime.whyFromRecord(.taken, .none));
     // A reason this fx saw itself stays.
     try testing.expect(!Runtime.whyFromRecord(.none_saved, .login_refused));
+}
+
+test "a server that still holds its login signs out when the saved copy is gone, and only then" {
+    const digest: [32]u8 = @splat(7);
+    // A step-up keeps the login for what it had, so the server needs a login and still holds one.
+    const stepped_up: Runtime.Flags = .{ .needs_login = true, .signed_in = true, .tried = digest };
+    try testing.expect(Runtime.lostHeldLogin(.none_saved, stepped_up));
+    // A saved login it holds, or one it can't use, or a store it can't read, says nothing of its own being gone.
+    try testing.expect(!Runtime.lostHeldLogin(.kept_out, stepped_up));
+    try testing.expect(!Runtime.lostHeldLogin(.unread, stepped_up));
+    // A login this fx dropped itself is gone from it already; one it never saved isn't its own.
+    try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .tried = digest }));
+    try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .signed_in = true }));
 }
 
 test "a login another fx logged out of leaves a server signed out, and one it dropped needs a login and says why" {

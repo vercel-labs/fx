@@ -288,7 +288,7 @@ class PgsoQualificationTests(unittest.TestCase):
             pathlib.Path(destination).write_bytes(b"exec")
 
         with (
-            mock.patch("scripts.pgso.qualify.copy_file", side_effect=truncated_copy),
+            mock.patch("scripts.pgso.qualify.copy_executable", side_effect=truncated_copy),
             mock.patch("scripts.pgso.qualify.run_checked") as run,
             self.assertRaisesRegex(PgsoError, "does not match"),
         ):

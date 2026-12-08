@@ -23,6 +23,18 @@ def _resolve_executable(command: str, display_name: str) -> pathlib.Path:
     return resolve_executable(command, "executable", display_name)
 
 
+def _require_pass_script(script: pathlib.Path, what: str) -> None:
+    """`script`, one of the LLVM passes beside this file, must be a file. It
+    sits in the folder Python imported this module from, so that folder can
+    be searched, but a script that cannot be checked is still named as one."""
+    try:
+        found = checked_is_file(script)
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(script, error)}") from error
+    if not found:
+        raise PgsoError(f"missing {what}: {script}")
+
+
 def _capture(argv: tuple[str, ...], stage: str) -> str:
     try:
         result = child_process.run(
@@ -169,10 +181,8 @@ class Toolchain:
             raise PgsoError(f"could not read LLVM C library: {path_error(libllvm, error)}") from error
         if missing:
             raise PgsoError(f"missing LLVM C library: {libllvm}")
-        if not IR_SIZE_SCRIPT.is_file():
-            raise PgsoError(f"missing IR size passes: {IR_SIZE_SCRIPT}")
-        if not IR_MERGE_SIMILAR_SCRIPT.is_file():
-            raise PgsoError(f"missing IR merge-similar pass: {IR_MERGE_SIMILAR_SCRIPT}")
+        _require_pass_script(IR_SIZE_SCRIPT, "IR size passes")
+        _require_pass_script(IR_MERGE_SIMILAR_SCRIPT, "IR merge-similar pass")
 
         tools, profile_runtime = host.discover_tools(zig_path, llvm_tools["clang"])
 

@@ -2969,6 +2969,7 @@ const App = struct {
                 "interactive_refresh",
                 self.skills.diagnostics,
             );
+            self.skills.menuTextChanged(self.input_runtime.edit_state.input.items);
         }
         return completion;
     }
@@ -4100,6 +4101,8 @@ const App = struct {
         {
             return;
         }
+        const own_background = if (self.shell.shadow_vt) |shadow| shadow.default_background != null else false;
+        self.terminal_input_runtime.terminal_theme_monitor.noteOwnBackground(own_background);
         if (self.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now_ms)) |request| {
             debug_trace.logf("theme", "theme_query_requested kind={s}", .{@tagName(request)});
             const query_result = switch (request) {
@@ -4182,7 +4185,7 @@ const App = struct {
         );
         InstancesAppRuntime.syncRecord(self);
 
-        if (try self.model_cache.pollLoadTransition()) {
+        if (try self.model_cache.pollLoadTransition(self.input_runtime.edit_state.input.items)) {
             TokenPassCheckRuntime.observeCatalog(self);
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }

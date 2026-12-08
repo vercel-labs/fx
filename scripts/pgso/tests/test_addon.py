@@ -228,6 +228,70 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual("/o/home", environment["HOME"])
         self.assertEqual("1", environment["LIBFX_TEST_HOOKS"])
 
+    def run_training(self, root: pathlib.Path) -> list[tuple[str, ...]]:
+        """addon.train with each scenario's run faked to write one raw
+        profile into its folder. Returns the profiles each merge got."""
+        import contextlib
+
+        paths = addon.AddonPaths(root)
+        merges: list[tuple[str, ...]] = []
+
+        def run_scenario(argv, **kwargs):
+            folder = pathlib.Path(kwargs["env"]["LLVM_PROFILE_FILE"]).parent
+            (folder / "1.profraw").write_bytes(b"profile")
+            return mock.Mock(elapsed_seconds=0.1)
+
+        def run_llvm(_tools, argv, _paths, name, **_kwargs):
+            if name == "merge-profiles":
+                merges.append(tuple(argv[5:]))
+            return mock.Mock(stdout="Total functions: 3\nMaximum function count: 9\n")
+
+        tools = addon.Tools("zig", pathlib.Path("/llvm/bin"), pathlib.Path("/llvm/lib/libLLVM.so"))
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(mock.patch.object(addon, "repository_copy", lambda *_args, **_kwargs: contextlib.nullcontext(root)))
+            patches.enter_context(mock.patch.object(addon, "run_checked", run_scenario))
+            patches.enter_context(mock.patch.object(addon, "_run", run_llvm))
+            patches.enter_context(mock.patch.object(addon, "sha256_file", return_value="s" * 64))
+            addon.train(tools, paths)
+        return merges
+
+    def test_a_training_profile_folder_that_cannot_be_listed_is_named(self) -> None:
+        # The deep review of #4965: Path.glob said a scenario wrote no
+        # profile when its folder could not be listed, and rglob left out
+        # each folder under the raw profiles that it could not list.
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds, unlistable_folder
+
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-addon-train-") as temporary:
+            root = pathlib.Path(temporary).resolve()
+            raw = root / "raw-profiles"
+            first = raw / addon.TRAINING[0].name
+            nested = raw / "children" / ".hidden"
+            nested.mkdir(parents=True)
+            (nested / "child.profraw").write_bytes(b"profile")
+            (raw / "children" / "linked").symlink_to(root, target_is_directory=True)
+            with self.subTest(case="a scenario folder"):
+                with unlistable_folder(first), self.assertRaises(PgsoError) as raised:
+                    self.run_training(root)
+                self.assertEqual(f"could not read raw profile folder: {first}: Permission denied", str(raised.exception))
+            message = f"could not read raw profile folder: {raw}: {nested}: Permission denied"
+            with self.subTest(case="a folder under the raw profiles"):
+                with unlistable_folder(nested), self.assertRaises(PgsoError) as raised:
+                    self.run_training(root)
+                self.assertEqual(message, str(raised.exception))
+            nested.chmod(0)
+            try:
+                if mode_holds(lambda: os.listdir(nested)):
+                    with self.subTest(case="a real mode 000 folder under the raw profiles"):
+                        with self.assertRaises(PgsoError) as raised:
+                            self.run_training(root)
+                        self.assertEqual(message, str(raised.exception))
+            finally:
+                nested.chmod(0o755)
+            with self.subTest(case="the profiles rglob found"):
+                (merged,) = self.run_training(root)
+                self.assertEqual(tuple(sorted(raw.rglob("*.profraw"))), merged)
+                self.assertEqual(len(addon.TRAINING) + 1, len(merged))
+
     def test_reads_the_profile_summary(self) -> None:
         show = "Instrumentation level: IR  entry_first = 0\nTotal functions: 4776\nMaximum function count: 109485379\nMaximum internal block count: 123740570\n"
         self.assertEqual({"functions": 4776, "maximum_count": 109485379}, addon.profile_summary(show))

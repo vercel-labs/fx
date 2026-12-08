@@ -1,6 +1,6 @@
 //! The frozen prefix: the renderer's state after the entries that belong to
-//! finished turns, kept so the next preparation renders only the entries
-//! after them.
+//! finished turns and to the running turn's finished steps, kept so the next
+//! preparation renders only the entries after them.
 //!
 //! Every reuse is checked by content. A slot holds the key its entries had
 //! when it was captured: a hash of those entries, the render action each one
@@ -23,9 +23,10 @@ const TranscriptEntry = transcript_blocks.TranscriptEntry;
 const EntryRenderAction = transcript_blocks.EntryRenderAction;
 const PreparationResume = transcript_blocks.PreparationResume;
 
-/// The two renders that walk every entry: the prepared flow the painter
-/// uses, and the plain transcript bytes the store keeps.
-pub const Mode = enum { prepared, plain };
+/// The renders that walk every entry: the prepared flow the painter uses,
+/// the plain transcript bytes the store keeps, and the compact bytes, with
+/// tool groups, the store keeps when a command's output changes.
+pub const Mode = enum { prepared, plain, compact };
 
 pub const Slot = struct {
     key: u64,
@@ -45,7 +46,7 @@ pub const Lines = struct {
 };
 
 pub const FrozenPrefix = struct {
-    slots: [2]?Slot = .{ null, null },
+    slots: [@typeInfo(Mode).@"enum".field_names.len]?Slot = @splat(null),
     /// Preparations that resumed, that found no valid slot, and captures,
     /// for tests and traces.
     hits: u64 = 0,
@@ -136,10 +137,25 @@ pub const FrozenPrefix = struct {
     }
 };
 
-/// The entries before this index belong to finished turns: it is just after
-/// the last turn summary, which closes a turn. No tool group spans it, since
-/// a group belongs to one step of one turn.
+/// The entries before this index belong to finished turns or to finished
+/// steps of the running turn: it is the start of the running turn's newest
+/// reply, or just after the last turn summary when the turn has none yet. A
+/// long turn then renders only its newest step. No tool group spans it, since
+/// a group belongs to one step of one turn. An older step's row can still
+/// change, such as a tool row the turn's end marks cancelled; the key then
+/// differs, and that preparation renders every entry once.
 pub fn boundary(entries: []const TranscriptEntry) usize {
+    const turn_start = lastTurnEnd(entries);
+    var index = entries.len;
+    while (index > turn_start) {
+        index -= 1;
+        if (entries[index] == .assistant_turn) return index;
+    }
+    return turn_start;
+}
+
+/// Just after the last turn summary, which closes a turn; 0 when none has come.
+fn lastTurnEnd(entries: []const TranscriptEntry) usize {
     var index = entries.len;
     while (index > 0) {
         index -= 1;

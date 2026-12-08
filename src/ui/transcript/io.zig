@@ -91,8 +91,12 @@ pub const OwedBytes = struct {
     /// A frame write took some but not all of its bytes, and no cleanup is
     /// owed after them yet (`oweCleanup`).
     frame_cut_open: bool = false,
-    /// The last write stopped because the terminal would block.
+    /// The last write stopped because the terminal would block. Only
+    /// `setWouldBlock` changes it, so `noteState` traces every change.
     would_block: bool = false,
+    /// What `noteState` last traced, so it traces only a change.
+    traced_owed: usize = 0,
+    traced_blocked: bool = false,
     /// Unsent tail of the one in-flight frame whose first bytes already went
     /// out on a non-blocking terminal. Always drains before `buf` (control
     /// bytes that arrived after the frame started) and before any later frame.
@@ -106,6 +110,27 @@ pub const OwedBytes = struct {
             debug_trace.logf("terminal", "owed frame bytes dropped bytes={d} reason=deinit", .{remaining});
         }
         self.clearFrame();
+    }
+
+    /// Marks whether the last write stopped because the terminal would
+    /// block: the one way `would_block` changes.
+    pub fn setWouldBlock(self: *OwedBytes, blocked: bool) void {
+        self.would_block = blocked;
+        self.noteState();
+    }
+
+    /// Traces what fx owes the terminal and whether it is blocked on it,
+    /// each time either changes: a cut frame's tail, a cleanup, a control
+    /// report, or a write that took no byte. Every change to the queue, the
+    /// frame tail, and `would_block` ends here, so this one line tells a test
+    /// whether fx may write to the terminal now
+    /// (`tests/e2e/busy-terminal.ts` `owesTerminal`).
+    fn noteState(self: *OwedBytes) void {
+        const owed = self.totalOwed();
+        if (owed == self.traced_owed and self.would_block == self.traced_blocked) return;
+        self.traced_owed = owed;
+        self.traced_blocked = self.would_block;
+        debug_trace.logf("terminal", "terminal_state owed_bytes={d} blocked={s}", .{ owed, if (self.would_block) "true" else "false" });
     }
 
     pub fn framePending(self: *const OwedBytes) []const u8 {
@@ -138,6 +163,7 @@ pub const OwedBytes = struct {
         self.frame_offset = 0;
         self.frame_cut_open = false;
         debug_trace.logf("terminal", "frame owed bytes={d}", .{bytes.len});
+        self.noteState();
         return true;
     }
 
@@ -146,6 +172,7 @@ pub const OwedBytes = struct {
         if (self.frame_buf) |frame| {
             if (self.frame_offset >= frame.len) self.clearFrame();
         }
+        self.noteState();
     }
 
     pub fn clearFrame(self: *OwedBytes) void {
@@ -155,6 +182,7 @@ pub const OwedBytes = struct {
         self.frame_buf = null;
         self.frame_alloc = null;
         self.frame_offset = 0;
+        self.noteState();
     }
 
     /// Queues `bytes` after everything owed. A state report first takes the
@@ -181,6 +209,7 @@ pub const OwedBytes = struct {
         self.len += bytes.len;
         self.segments[self.segment_count] = .{ .kind = kind, .len = bytes.len, .started = started };
         self.segment_count += 1;
+        self.noteState();
         return true;
     }
 
@@ -225,6 +254,7 @@ pub const OwedBytes = struct {
     }
 
     fn consume(self: *OwedBytes, written: usize) void {
+        defer self.noteState();
         @memmove(self.buf[0 .. self.len - written], self.buf[written..self.len]);
         self.len -= written;
         var left = written;
@@ -316,7 +346,7 @@ pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) ter
     }
     if (owed_sent_total > 0) logOwedBytesSent(shell, owed_sent_total);
     if (comptime @hasField(Shell, "terminal_owed")) {
-        shell.terminal_owed.would_block = false;
+        shell.terminal_owed.setWouldBlock(false);
         if (bytes.len > 0) shell.terminal_owed.frame_cut_open = false;
     }
     return recordCompleteFrame(metrics, bytes);
@@ -437,7 +467,7 @@ pub fn owedOutputHandle(shell: anytype) ?std.posix.fd_t {
 /// because the terminal would block (`terminalTakesBytes`).
 fn notePartialFrame(shell: anytype, metrics: *Metrics, accepted: []const u8, err: anyerror) terminal_diff.FrameSinkWriteResult {
     if (comptime @hasField(@TypeOf(shell.*), "terminal_owed")) {
-        shell.terminal_owed.would_block = err == error.WouldBlock;
+        shell.terminal_owed.setWouldBlock(err == error.WouldBlock);
         // Some of a frame went out: it needs its cleanup unless its tail is owed.
         if (accepted.len > 0) shell.terminal_owed.frame_cut_open = true;
     }
@@ -479,7 +509,7 @@ pub fn terminalTakesBytes(shell: anytype) bool {
     var fds = [_]std.posix.pollfd{.{ .fd = shell.stdout_file.handle, .events = std.posix.POLL.OUT, .revents = 0 }};
     const ready = std.posix.poll(&fds, 0) catch return true;
     if (ready == 0) return false;
-    shell.terminal_owed.would_block = false;
+    shell.terminal_owed.setWouldBlock(false);
     return true;
 }
 
@@ -665,7 +695,8 @@ test "a terminal that went away while busy counts as ready, so its write ends fx
     const fds = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
     const writer: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = true } };
     defer writer.close(io_mod.getIo());
-    var shell = FakeShell{ .stdout_file = writer, .terminal_owed = .{ .would_block = true } };
+    var shell = FakeShell{ .stdout_file = writer };
+    shell.terminal_owed.setWouldBlock(true);
     (std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = true } }).close(io_mod.getIo());
     try std.testing.expect(terminalTakesBytes(&shell));
 }
@@ -1177,7 +1208,155 @@ test "drainOwedBytes drops owed frame tail and returns TerminalHungUp when the t
     var metrics: Metrics = .{};
 
     try std.testing.expect(shell.terminal_owed.oweFrameTail(alloc, "unsent frame bytes"));
-    shell.terminal_owed.would_block = true;
+    shell.terminal_owed.setWouldBlock(true);
     try std.testing.expectError(error.TerminalHungUp, drainOwedBytes(&shell, &metrics));
     try std.testing.expect(!shell.terminal_owed.hasOwedFrame());
+}
+
+/// The state `noteState` last traced is the state `OwedBytes` holds.
+fn expectTracedState(owed: *const OwedBytes) !void {
+    try std.testing.expectEqual(owed.totalOwed(), owed.traced_owed);
+    try std.testing.expectEqual(owed.would_block, owed.traced_blocked);
+}
+
+test "the traced terminal state follows a control write the queue holds" {
+    var owed: OwedBytes = .{};
+    try std.testing.expect(owed.append(.event, "\x1b]7501;state=working\x07"));
+    try expectTracedState(&owed);
+    try std.testing.expectEqual(@as(usize, 21), owed.traced_owed);
+    // A newer progress report takes the place of the one waiting whole.
+    try std.testing.expect(owed.append(.terminal_progress, "\x1b]9;4;3\x07"));
+    try std.testing.expect(owed.append(.terminal_progress, "\x1b]9;4;1\x07"));
+    try expectTracedState(&owed);
+    try std.testing.expect(owed.oweCleanup("unused") and owed.traced_owed == owed.totalOwed());
+    owed.frame_cut_open = true;
+    try std.testing.expect(owed.oweCleanup("\x18\x1b[0m"));
+    try expectTracedState(&owed);
+}
+
+test "the traced terminal state follows a frame tail, a partial drain, and a full drain" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .budget = 4 };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    defer shell.terminal_owed.deinit();
+    var metrics: Metrics = .{};
+
+    const frame = "FRAME_HEAD_AND_TAIL!";
+    try std.testing.expect(writeFrameBytes(&shell, &metrics, frame) == .partial);
+    try std.testing.expect(shell.terminal_owed.oweFrameTail(alloc, frame[4..]));
+    try std.testing.expect(shell.terminal_owed.append(.event, "\x1b]7501;state=working\x07"));
+    try expectTracedState(&shell.terminal_owed);
+    try std.testing.expect(shell.terminal_owed.traced_blocked);
+
+    // The terminal takes part of what is owed: of the frame tail, then of
+    // the queue.
+    tty.budget = 10;
+    try drainOwedBytes(&shell, &metrics);
+    try expectTracedState(&shell.terminal_owed);
+    tty.budget = 10;
+    try drainOwedBytes(&shell, &metrics);
+    try expectTracedState(&shell.terminal_owed);
+    try std.testing.expect(shell.terminal_owed.traced_owed > 0);
+
+    tty.budget = 1024;
+    try drainOwedBytes(&shell, &metrics);
+    try expectTracedState(&shell.terminal_owed);
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.traced_owed);
+    try std.testing.expect(!shell.terminal_owed.traced_blocked);
+}
+
+test "the traced terminal state follows the would-block setter and a write that took no byte" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .budget = 0 };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    defer shell.terminal_owed.deinit();
+    var metrics: Metrics = .{};
+
+    try std.testing.expect(writeFrameBytes(&shell, &metrics, "frame") == .partial);
+    try expectTracedState(&shell.terminal_owed);
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.traced_owed);
+    try std.testing.expect(shell.terminal_owed.traced_blocked);
+    // A poll that finds room clears it.
+    try std.testing.expect(terminalTakesBytes(&shell));
+    try expectTracedState(&shell.terminal_owed);
+    shell.terminal_owed.setWouldBlock(true);
+    try expectTracedState(&shell.terminal_owed);
+    shell.terminal_owed.setWouldBlock(false);
+    try expectTracedState(&shell.terminal_owed);
+}
+
+test "the traced terminal state follows a reset of the frame tail" {
+    const alloc = std.testing.allocator;
+    var owed: OwedBytes = .{};
+    defer owed.deinit();
+    try std.testing.expect(owed.oweFrameTail(alloc, "unsent frame bytes"));
+    try expectTracedState(&owed);
+    owed.clearFrame();
+    try expectTracedState(&owed);
+    try std.testing.expectEqual(@as(usize, 0), owed.traced_owed);
+}
+
+test "fx traces one terminal_state line for a write that took no byte and for an owed status report" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "terminal-state.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
+
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .budget = 0 };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    defer shell.terminal_owed.deinit();
+    var metrics: Metrics = .{};
+
+    // A frame the full terminal took no byte of: nothing is owed, but fx is
+    // blocked and writes no frame until a poll finds room.
+    try std.testing.expect(writeFrameBytes(&shell, &metrics, "frame") == .partial);
+    // A program status report (OSC 7501) the full terminal could not take.
+    try std.testing.expectEqual(ControlWrite.owed, try writeControlBytes(&shell, &metrics, .event, "\x1b]7501;state=working\x07"));
+    tty.budget = 1024;
+    try drainOwedBytes(&shell, &metrics);
+    debug_trace.shutdown();
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    const blocked = std.mem.find(u8, trace, "terminal_state owed_bytes=0 blocked=true") orelse return error.TestUnexpectedResult;
+    const report = std.mem.find(u8, trace, "terminal_state owed_bytes=21 blocked=true") orelse return error.TestUnexpectedResult;
+    const free = std.mem.find(u8, trace, "terminal_state owed_bytes=0 blocked=false") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(blocked < report and report < free);
+}
+
+test "the traced terminal state follows each partial and full drain of the queue and the frame tail" {
+    const alloc = std.testing.allocator;
+    var owed: OwedBytes = .{};
+    defer owed.deinit();
+    try std.testing.expect(owed.append(.event, "0123456789"));
+    owed.consume(4);
+    try expectTracedState(&owed);
+    try std.testing.expectEqual(@as(usize, 6), owed.traced_owed);
+    owed.consume(6);
+    try expectTracedState(&owed);
+    try std.testing.expectEqual(@as(usize, 0), owed.traced_owed);
+    try std.testing.expect(owed.oweFrameTail(alloc, "abcdef"));
+    owed.consumeFrame(2);
+    try expectTracedState(&owed);
+    try std.testing.expectEqual(@as(usize, 4), owed.traced_owed);
+    owed.consumeFrame(4);
+    try expectTracedState(&owed);
+    try std.testing.expectEqual(@as(usize, 0), owed.traced_owed);
 }

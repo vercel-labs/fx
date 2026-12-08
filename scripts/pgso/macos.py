@@ -352,6 +352,11 @@ def map_temporal_symbols(
     addresses: set[int] = set()
     bindings: list[dict[str, object]] = []
     unmapped: list[str] = []
+    # Apple ld matches an order file line to a symbol only when the name is
+    # printable ASCII; it lays out any other ordered name last, after every
+    # ordered function, and the order check then fails. Such a name, like a
+    # cold_blob instance that holds raw blob bytes, keeps its normal place.
+    unorderable: list[str] = []
     for name in names:
         candidates = tuple(
             value for value in ("_" + name, "l_" + name) if value in symbols
@@ -365,6 +370,9 @@ def map_temporal_symbols(
         selected = candidates[0]
         if any(character in selected for character in ("\r", "\n", "\0")):
             raise PgsoError("unrepresentable temporal symbol")
+        if not (selected.isascii() and selected.isprintable()):
+            unorderable.append(selected)
+            continue
         address = symbols[selected]
         bindings.append({
             "profile_name": name,
@@ -381,6 +389,7 @@ def map_temporal_symbols(
         "profile_functions": len(names),
         "bindings": bindings,
         "unmapped_symbols": unmapped,
+        "unorderable_symbols": unorderable,
     }
 
 

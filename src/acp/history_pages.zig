@@ -342,19 +342,21 @@ fn findSources(ctx: Context, alloc: Allocator, before: ?LogCursor, misses: []con
     var missing = misses.len;
     var above = before orelse return labels;
     while (missing > 0) {
-        const start: ?Session.PageTurn = switch (try ctx.sink.historyPageStart(alloc, above)) {
+        // Each step back in its own arena: the read back to the region's
+        // start and its replay. Only the labels found outlive it, so a scan
+        // to line 1 holds one region at a time.
+        var scratch = std.heap.ArenaAllocator.init(ctx.state.alloc);
+        defer scratch.deinit();
+        const start: ?Session.PageTurn = switch (try ctx.sink.historyPageStart(scratch.allocator(), above)) {
             .start => null,
             .at => |turn| turn,
             .damaged => break,
         };
-        // Each region in its own arena: only the labels found outlive it.
-        var scratch = std.heap.ArenaAllocator.init(ctx.state.alloc);
-        defer scratch.deinit();
         var region: Region = .{ .start = start, .updates = .{ .alloc = scratch.allocator() } };
         if (try replayRegion(ctx, scratch.allocator(), &region, above.offset, null)) break;
         for (misses, labels) |miss, *label| {
             if (label.* != null) continue;
-            if (try region.sources.find(alloc, miss.handle)) |found| {
+            if (try region.sources.find(scratch.allocator(), miss.handle)) |found| {
                 label.* = try alloc.dupe(u8, found);
                 missing -= 1;
             }
@@ -376,9 +378,17 @@ fn sendNewestPageWithLimit(state: *server.ServerState, alloc: Allocator, session
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const end = (try sink.historyEnd(arena)) orelse {
-        try sendNewestEnd(state, alloc, session_id);
-        return .{ .damaged = true };
+    const end = switch (try sink.historyEnd(arena)) {
+        .at => |cursor| cursor,
+        // A new session no turn has written holds no history: nothing above.
+        .empty => {
+            try sendNewestEnd(state, alloc, session_id);
+            return .{};
+        },
+        .damaged => {
+            try sendNewestEnd(state, alloc, session_id);
+            return .{ .damaged = true };
+        },
     };
     const page = try buildPage(ctx, arena, .{ .newest = end });
     for (page.updates) |params| try state.writer.writeNotification(alloc, "session/update", params);
@@ -524,6 +534,7 @@ fn writeHistoryResult(w: *std.Io.Writer, page: Page) !void {
 
 const testing = std.testing;
 const io_mod = @import("../core/shared/io.zig");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const host_target = @import("../core/hosts/target.zig");
 
 /// A shell step whose output fx saved as command replay `number`, which a
@@ -927,7 +938,7 @@ test "a history cursor keeps naming the same page while the chat grows" {
     var chat = try loadChat(&tmp, a, first, 5, 20);
     defer chat.state.deinit();
     const ctx: Context = .{ .state = &chat.state, .session_id = chat.state.active_session.?.session_id, .sink = chat.state.active_session.?.sink, .limit = 4 };
-    const end = (try ctx.sink.historyEnd(a)).?;
+    const end = (try ctx.sink.historyEnd(a)).at;
     const newest = try buildPage(ctx, a, .{ .newest = end });
     const above = newest.above.?;
     const before = try buildPage(ctx, a, .{ .older = above });
@@ -957,7 +968,7 @@ test "a history cursor on a log rewritten since answers damaged, never other lin
     var chat = try loadChat(&tmp, a, first, 9, 20);
     defer chat.state.deinit();
     const ctx: Context = .{ .state = &chat.state, .session_id = chat.state.active_session.?.session_id, .sink = chat.state.active_session.?.sink, .limit = 4 };
-    const end = (try ctx.sink.historyEnd(a)).?;
+    const end = (try ctx.sink.historyEnd(a)).at;
     const newest = try buildPage(ctx, a, .{ .newest = end });
     const above = newest.above.?;
 
@@ -987,6 +998,114 @@ fn normalizedText(a: Allocator, updates: []const []const u8) ![]const []const u8
     const values = try a.alloc(std.json.Value, updates.len);
     for (updates, values) |text, *value| value.* = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
     return normalized(a, values);
+}
+
+/// A state with an open session store under `tmp`, for the tests that
+/// write their own chat. Its memory is `a`'s.
+fn storeState(tmp: *testing.TmpDir, a: Allocator, first: std.Io.File) !struct { state: server.ServerState, workspace: []const u8 } {
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const home = try io_mod.dirRealpathAlloc(a, tmp.dir, "home");
+    const workspace = try io_mod.dirRealpathAlloc(a, tmp.dir, "workspace");
+    var state = try sessions.initAcpSessionTestState(a, workspace, first);
+    errdefer state.deinit();
+    state.cfg.auth_mode = .host_managed;
+    state.credential_source = .host_managed;
+    state.cfg.allow_acp_mcp = false;
+    state.cfg.home_override = home;
+    state.sessions_v2 = try session_adapter.Store.open(a, home);
+    return .{ .state = state, .workspace = workspace };
+}
+
+fn newSession(state: *server.ServerState, workspace: []const u8) !*Session {
+    var model = "m".*;
+    return Session.create(testing.allocator, &state.sessions_v2.?, workspace, .acp, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+}
+
+test "a paged load of a new session no turn has written sends the marker and says nothing is damaged" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var first = try tmp.dir.createFile(io_mod.getIo(), "first.jsonl", .{ .read = true });
+    defer first.close(io_mod.getIo());
+    var opened = try storeState(&tmp, a, first);
+    defer opened.state.deinit();
+    const s = try newSession(&opened.state, opened.workspace);
+    defer s.close();
+    const Newest = struct {
+        s: *Session,
+        pages: LoadPages = .{ .damaged = true },
+        fn call(self: *@This(), state: *server.ServerState, alloc: Allocator) !void {
+            self.pages = try sendNewestPageWithLimit(state, alloc, self.s.id(), .{ .v2 = self.s }, page_updates);
+        }
+    };
+    var newest: Newest = .{ .s = s };
+    const bytes = try capture(&opened.state, a, tmp.dir, "newest.jsonl", &newest);
+    try testing.expect(std.mem.find(u8, bytes, "\"historyNewestEnd\":true") != null);
+    try testing.expect(!newest.pages.damaged);
+    try testing.expect(newest.pages.cursor == null);
+    var meta: std.Io.Writer.Allocating = .init(a);
+    try newest.pages.writeMetaFields(&meta.writer, false);
+    try testing.expectEqualStrings("", meta.written());
+}
+
+/// The most bytes a scan back to line 1 for a read row's saving call holds
+/// at once, over a chat of `turns` turns, each a page start, where no turn
+/// saved the output the row reads.
+fn sourceScanPeak(turns: usize) !usize {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var first = try tmp.dir.createFile(io_mod.getIo(), "first.jsonl", .{ .read = true });
+    defer first.close(io_mod.getIo());
+    var opened = try storeState(&tmp, a, first);
+    defer opened.state.deinit();
+    const s = try newSession(&opened.state, opened.workspace);
+    defer s.close();
+    const language = types.ConversationLanguage.default();
+    for (0..turns) |index| {
+        try s.commitTurn(.{ .assistant = .{ .user = .{ .text = try a.print("prompt {d}", .{index}) }, .assistant = @constCast("reply") } }, language);
+    }
+    const end = (try s.historyEnd(a)).at;
+    var handle = "fx-command-replay-never-saved.bin".*;
+    const misses = [_]Updates.Miss{.{
+        .index = 0,
+        .handle = &handle,
+        .call = .{ .id = @constCast("read_last"), .name = @constCast("read_tool_result"), .arguments_json = @constCast("{}") },
+    }};
+    // Every byte the scan takes, from the state and from the caller's arena.
+    var live: testing_allocator.LiveBytes = .{ .child = testing.allocator };
+    const kept = opened.state.alloc;
+    opened.state.alloc = live.allocator();
+    defer opened.state.alloc = kept;
+    var outer = std.heap.ArenaAllocator.init(live.allocator());
+    defer outer.deinit();
+    const ctx: Context = .{ .state = &opened.state, .session_id = s.id(), .sink = .{ .v2 = s }, .limit = page_updates };
+    const labels = try findSources(ctx, outer.allocator(), end, &misses);
+    try testing.expectEqual(@as(?[]const u8, null), labels[0]);
+    return live.peak;
+}
+
+test "a scan back for a read row's saving call holds one region at a time, however long the chat" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    // Both chats fill a whole page of the backward read, so what one step
+    // holds is the same; four times the regions must not add to it.
+    const short = try sourceScanPeak(300);
+    const long = try sourceScanPeak(1200);
+    if (long >= short * 2) {
+        std.debug.print("source scan peak: {d} bytes over 300 turns, {d} over 1200\n", .{ short, long });
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "a page cut from a stopped turn stays as the load saw it when a later turn continues that turn" {
@@ -1034,7 +1153,7 @@ test "a page cut from a stopped turn stays as the load saw it when a later turn 
     try sessions.handleLoadSession(&state, a, &load_msg);
     const v2 = state.active_session.?.sink.v2;
     const ctx: Context = .{ .state = &state, .session_id = state.active_session.?.session_id, .sink = state.active_session.?.sink, .limit = 2 };
-    const newest = try buildPage(ctx, a, .{ .newest = (try v2.historyEnd(a)).? });
+    const newest = try buildPage(ctx, a, .{ .newest = (try v2.historyEnd(a)).at });
     const above = newest.above.?;
     try testing.expect(above.part > 0);
     const before = try normalizedText(a, (try olderPage(ctx, a, above)).updates);

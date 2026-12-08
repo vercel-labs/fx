@@ -6,7 +6,7 @@
 const std = @import("std");
 const shared_theme = @import("../shared/theme.zig");
 
-pub const url = "https://fx.sh/schemas/theme.json";
+const url = "https://fx.sh/schemas/theme.json";
 
 const SlotDoc = struct { name: []const u8, about: []const u8 };
 
@@ -107,7 +107,7 @@ test "the build names the theme slot whose schema line is missing, empty, double
 }
 
 fn isSingleColor(name: []const u8) bool {
-    for ([_][]const u8{ "diff_added_marker", "diff_removed_marker", "foreground" }) |single| {
+    for (shared_theme.single_color_slots) |single| {
         if (std.mem.eql(u8, name, single)) return true;
     }
     return false;
@@ -141,6 +141,11 @@ pub fn write(writer: *std.Io.Writer) !void {
     try field(&jw, "type", "string");
     try jw.objectField("minLength");
     try jw.write(1);
+    try jw.endObject();
+    try jw.objectField("background");
+    try jw.beginObject();
+    try field(&jw, "description", "The terminal's background while the theme shows. fx gives the terminal its own back when it quits, suspends, or switches to a theme without one. A theme with a background shows in a terminal of either mode, and its type is the mode fx and its programs use.");
+    try field(&jw, "$ref", "#/$defs/color");
     try jw.endObject();
     try jw.objectField("colors");
     try slotObject(&jw, "Colors for fx's own text, by slot.", &color_slot_docs);
@@ -292,6 +297,12 @@ test "the theme schema names every slot the parser reads, and no other" {
     for (shared_theme.color_slot_names) |name| try std.testing.expect(colors.get(name) != null);
     try std.testing.expectEqualStrings("#/$defs/single", colors.get("foreground").?.object.get("$ref").?.string);
     try std.testing.expectEqualStrings("#/$defs/style", colors.get("statusline").?.object.get("$ref").?.string);
+    try std.testing.expectEqualStrings("#/$defs/color", properties.get("background").?.object.get("$ref").?.string);
     const syntax = properties.get("syntax").?.object.get("oneOf").?.array.items[0].object.get("properties").?.object;
     try std.testing.expectEqual(shared_theme.syntax_slot_names.len, syntax.count());
+}
+
+test "the schema's single-color slots are the parser's" {
+    for (shared_theme.single_color_slots) |name| try std.testing.expect(isSingleColor(name));
+    try std.testing.expect(!isSingleColor("hint"));
 }

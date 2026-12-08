@@ -512,6 +512,14 @@ fn startV2Session(
     // its log keeps the settings' pair with `fx acp`'s flags over it
     // (`nativeRunSources`).
     const run_sources = nativeRunSources(state);
+    // A `--provider` the settings name no model for is not kept in the log
+    // (`session_codec.runChoices`).
+    const durable_provider_model: ?[]u8 = if (state.cfg.provider_override) |provider|
+        server.settingsModelFor(state, alloc, provider) catch |err|
+            if (config_runtime.modelNotSelectedMessage(err) != null) null else return err
+    else
+        null;
+    defer if (durable_provider_model) |model| alloc.free(model);
     const seed_preferences = (session_codec.DurableSessionPreferences{
         .provider = state.seed_provider,
         .model = state.seed_model,
@@ -521,7 +529,7 @@ fn startV2Session(
     }).withRunChoices(session_codec.runChoices(.{
         .provider = .{ .value = state.provider, .source = run_sources.provider },
         .model = .{ .value = state.selected_model, .source = run_sources.model },
-        .durable_provider_model = if (state.cfg.provider_override) |provider| server.settingsModelFor(state, provider) catch null else null,
+        .durable_provider_model = durable_provider_model,
     }));
     const sink = session_sink.SessionSink.createLog(alloc, v2_store, workspace_root, .acp, .{
         .preferences = seed_preferences,
@@ -666,9 +674,14 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
             .message = "Subscription models are unavailable in this WASM runtime",
         });
     }
+    const resume_model = server.resumeModel(state, alloc, saved.preferences) catch |err| {
+        const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
+    };
+    defer if (resume_model) |model| alloc.free(model);
     // The process's provider and model apply to the run, over the pair the
     // session saved, as on every host.
-    const run_pair = session_codec.resumedRunPair(.{ .provider = saved.preferences.provider, .model = saved.preferences.model }, .{
+    const run_pair = session_codec.resumedRunPair(.{ .provider = saved.preferences.provider, .model = resume_model orelse saved.preferences.model }, .{
         .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
         .model = if (state.process_model_override) state.selected_model else null,
     });
@@ -908,22 +921,17 @@ fn handleRestoreSession(
     const sid_copy = try alloc.dupe(u8, durable.id);
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
-    // A session saved with no model (`session_codec.no_model`) keeps its
-    // provider and takes the model a new session takes for it: a flag or
-    // FX_MODEL, else the settings' model for it, else the not-selected
-    // refusal, before the session loads.
-    const saved_model = if (!state.process_model_override and !state.process_provider_override and session_codec.isNoModel(durable.preferences.model))
-        server.settingsModelFor(state, durable.preferences.provider) catch |missing| {
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_request,
-                .message = config_runtime.modelNotSelectedMessage(missing).?,
-            });
-        }
-    else
-        durable.preferences.model;
+    // A session saved with no model keeps its provider and takes the model a
+    // new session takes for it, else the not-selected refusal, before the
+    // session loads.
+    const resume_model = server.resumeModel(state, alloc, durable.preferences) catch |err| {
+        const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
+    };
+    defer if (resume_model) |model| alloc.free(model);
     // The process's provider and model apply to the run, over the pair the
     // session saved, as on every host.
-    const run_pair = session_codec.resumedRunPair(.{ .provider = durable.preferences.provider, .model = saved_model }, .{
+    const run_pair = session_codec.resumedRunPair(.{ .provider = durable.preferences.provider, .model = resume_model orelse durable.preferences.model }, .{
         .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
         .model = if (state.process_model_override) state.selected_model else null,
     });
@@ -2080,9 +2088,9 @@ pub fn planToolCallFrame(
     // MCP identity comes from the live catalog, or from the identity recorded
     // when the session made the call; it is never guessed from the exposed
     // name.
-    const mcp_identity = if (registry.lookup(shown.name) == null)
-        (if (session_host) |h| try h.catalog.toolIdentity(arena, shown.name) else null) orelse
-            if (identities) |record| try record.lookup(arena, shown.name) else null
+    const mcp_identity = if (try tool_call_presentation.mcpTarget(registry, arena, shown)) |target|
+        (if (session_host) |h| try h.catalog.toolIdentity(arena, target) else null) orelse
+            if (identities) |record| try record.lookup(arena, target) else null
     else
         null;
     const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
