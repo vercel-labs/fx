@@ -241,8 +241,9 @@ test "a name fx may not know is guessed only when it reads, and kept as typed ot
     try std.testing.expectEqualStrings("Fixture to nosuch", (try guess(a, "mcp_fixture_nosuch", "")).?);
     try std.testing.expectEqualStrings(unnamed, (try guess(a, "mcp_my_srv_echo", "")).?);
     // A name that spells no server and tool, as another program's does,
-    // gives no guess, so its caller shows it as the model typed it.
-    for ([_][]const u8{ "mcp__filesystem__read_text_file", "mcp__x__y", "mcp_custom", "mcp___n___echo", "mcp_" }) |name| {
+    // gives no guess, so its caller shows it as the model typed it. A
+    // built-in tool's name is no alias at all and gives none either.
+    for ([_][]const u8{ "mcp__filesystem__read_text_file", "mcp__x__y", "mcp_custom", "mcp___n___echo", "mcp_", "read_file" }) |name| {
         errdefer std.debug.print("name: {s}\n", .{name});
         try std.testing.expect(try guess(a, name, "") == null);
     }
