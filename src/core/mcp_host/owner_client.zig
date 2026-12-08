@@ -430,24 +430,29 @@ pub const Client = struct {
         // after a write that never lands.
         if (c.isConnecting() or c.isClosed()) return error.Closed;
         const stream = c.stream orelse return error.Closed;
-        return c.sendOn(stream, message);
+        return c.sendOn(stream, message) catch |err| switch (err) {
+            // The runtime's thread sends, and no task of it is cancelled; a
+            // cancel here could only mean the connection is going.
+            error.Canceled => error.Closed,
+            else => |e| e,
+        };
     }
 
-    fn sendOn(c: *Client, stream: std.Io.net.Stream, message: wire.ClientMessage) Error!void {
+    /// Writes one message on `stream`. A cancel of the connect task that
+    /// lands in the write, its hello, stays a cancel, so the task ends at
+    /// once; a write that failed otherwise closes the connection.
+    fn sendOn(c: *Client, stream: std.Io.net.Stream, message: wire.ClientMessage) (Error || std.Io.Cancelable)!void {
         const frame = wire.encode(c.gpa, message) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TooLarge => return error.SharingUnavailable,
         };
         defer c.gpa.free(frame);
-        var buffer: [4096]u8 = undefined;
-        var writer = stream.writer(c.io, &buffer);
-        writer.interface.writeAll(frame) catch {
-            c.markClosed();
-            return error.Closed;
-        };
-        writer.interface.flush() catch {
-            c.markClosed();
-            return error.Closed;
+        writeFrame(c.io, stream, frame) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Closed => {
+                c.markClosed();
+                return error.Closed;
+            },
         };
     }
 
@@ -612,15 +617,33 @@ pub fn peek(io: std.Io, arena: Allocator, fx_home: []const u8, keys: []const sha
     return answers;
 }
 
-fn sendMessage(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, message: wire.ClientMessage) Error!void {
+fn sendMessage(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, message: wire.ClientMessage) (Error || std.Io.Cancelable)!void {
     const frame = wire.encode(arena, message) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooLarge => return error.SharingUnavailable,
     };
-    var buffer: [1024]u8 = undefined;
+    writeFrame(io, stream, frame) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Closed => return error.SharingUnavailable,
+    };
+}
+
+/// Writes one encoded frame, the one way this file writes to the owner. A
+/// cancel stays a cancel; any other failed write means the connection is
+/// gone. The writer keeps the cause of a failed write in `err`.
+fn writeFrame(io: std.Io, stream: std.Io.net.Stream, frame: []const u8) (error{Closed} || std.Io.Cancelable)!void {
+    var buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &buffer);
-    writer.interface.writeAll(frame) catch return error.SharingUnavailable;
-    writer.interface.flush() catch return error.SharingUnavailable;
+    writer.interface.writeAll(frame) catch return writeFailure(&writer);
+    writer.interface.flush() catch return writeFailure(&writer);
+}
+
+fn writeFailure(writer: *const std.Io.net.Stream.Writer) (error{Closed} || std.Io.Cancelable) {
+    const cause = writer.err orelse return error.Closed;
+    return switch (cause) {
+        error.Canceled => error.Canceled,
+        else => error.Closed,
+    };
 }
 
 /// One small owner frame, the only way this file reads one before a reader
@@ -628,13 +651,11 @@ fn sendMessage(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, message:
 /// Each read waits as `waitReadable` does. The message lives in `arena`.
 fn readOwnerFrame(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, deadline: i64) (Error || std.Io.Cancelable)!wire.OwnerMessage {
     var header: [wire.header_bytes]u8 = undefined;
-    try waitReadable(io, stream, deadline);
-    try readReply(io, stream, &header);
+    try readReply(io, stream, &header, deadline);
     const length = wire.readLength(&header) catch return error.SharingUnavailable;
     if (length > max_reply_frame_bytes) return error.SharingUnavailable;
     const payload = try arena.alloc(u8, length);
-    try waitReadable(io, stream, deadline);
-    try readReply(io, stream, payload);
+    try readReply(io, stream, payload, deadline);
     const message = wire.decode(arena, payload) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.SharingUnavailable,
@@ -645,10 +666,20 @@ fn readOwnerFrame(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, deadl
     };
 }
 
-/// `readExact` for a reply: a cancel stays a cancel, and any other end of
-/// the read means the peer is no owner to talk to.
-fn readReply(io: std.Io, stream: std.Io.net.Stream, buffer: []u8) (Error || std.Io.Cancelable)!void {
-    readExact(io, stream, buffer) catch |err| return if (err == error.Canceled) error.Canceled else error.SharingUnavailable;
+/// Fills `buffer` from an owner's reply. Each chunk waits first, as
+/// `waitReadable` does, so a peer that sends part of a frame and stalls ends
+/// at `deadline` like one that sends nothing (`RULES.md` R2.3). A cancel
+/// stays a cancel, and any other end of the read means the peer is no owner
+/// to talk to.
+fn readReply(io: std.Io, stream: std.Io.net.Stream, buffer: []u8, deadline: i64) (Error || std.Io.Cancelable)!void {
+    var read: usize = 0;
+    while (read < buffer.len) {
+        try waitReadable(io, stream, deadline);
+        var data = [_][]u8{buffer[read..]};
+        const result = stream.readWithControl(io, &data, &.{}) catch |err| return if (err == error.Canceled) error.Canceled else error.SharingUnavailable;
+        if (result.data_len == 0) return error.SharingUnavailable;
+        read += result.data_len;
+    }
 }
 
 /// Waits until `stream` has bytes to read or `deadline` passes, the one wait
@@ -1222,6 +1253,237 @@ test "closing a client whose connect task waits for a welcome that never comes r
     };
     try testing.expect(!client.isConnecting());
     try testing.expect(client.stream == null);
+}
+
+/// How long a stalling peer holds its connection: far past each deadline
+/// below, so a read that waits for the peer, not its deadline, shows as one
+/// of seconds and still ends.
+const stall_hold_ms = 5_000;
+
+/// How far past its deadline a read may end on a loaded runner.
+const past_deadline_ms = 1_000;
+
+/// A peer that takes the client's hello, sends the first part of a welcome
+/// frame and stalls: one byte of its header, or the header and half its
+/// payload. It sets `listening` once its socket is open and `stalled` once it
+/// sent its part (or failed, with `sent` false), then holds the connection
+/// until the client closes it or `stall_hold_ms` pass.
+const StallingPeer = struct {
+    part: Part,
+    listening: std.Io.Event = .unset,
+    stalled: std.Io.Event = .unset,
+    sent: std.atomic.Value(bool) = .init(false),
+
+    const Part = enum { header_byte, half_payload };
+
+    fn run(p: *StallingPeer, io: std.Io, path: []const u8) void {
+        defer {
+            p.listening.set(io);
+            p.stalled.set(io);
+        }
+        const address = std.Io.net.UnixAddress.init(path) catch return;
+        var server = address.listen(io, .{}) catch return;
+        defer server.deinit(io);
+        p.listening.set(io);
+        const stream = server.accept(io) catch return;
+        defer stream.close(io);
+        // The client's hello first: from then on the client reads, so a
+        // stall below is one in its read of the welcome.
+        var hello: [wire.header_bytes]u8 = undefined;
+        readExact(io, stream, &hello) catch return;
+        var storage: [256]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&storage);
+        const frame = wire.encode(fixed.allocator(), @as(wire.OwnerMessage, .{ .welcome = .{ .owner = 1 } })) catch return;
+        const bytes = switch (p.part) {
+            .header_byte => 1,
+            .half_payload => wire.header_bytes + (frame.len - wire.header_bytes) / 2,
+        };
+        writeRaw(io, stream.socket.handle, frame[0..bytes]);
+        p.sent.store(true, .release);
+        p.stalled.set(io);
+        // Holds the connection until the client closes it, taking in what
+        // the client sends meanwhile, such as its hello.
+        const until_ms = io_mod.milliTimestamp() + stall_hold_ms;
+        var sink: [256]u8 = undefined;
+        while (true) {
+            const left_ms = until_ms - io_mod.milliTimestamp();
+            if (left_ms <= 0) return;
+            var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            const outcome = poll_once.pollOnce(&fds, left_ms) catch return;
+            if (outcome != .ready) continue;
+            if (std.c.read(stream.socket.handle, &sink, sink.len) <= 0) return;
+        }
+    }
+};
+
+/// A short fx home with its run folder, for a peer at the owner's socket.
+fn homeWithRunDir(alloc: Allocator, tag: []const u8) ![]u8 {
+    const home = try shortHome(alloc, tag);
+    errdefer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
+    defer alloc.free(run);
+    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    return home;
+}
+
+fn expectEndedBy(started_ms: i64, deadline_ms: i64, what: []const u8) !void {
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    testing.expect(elapsed_ms < deadline_ms + past_deadline_ms) catch |err| {
+        std.debug.print("the {s} read took {d} ms against its {d} ms deadline\n", .{ what, elapsed_ms, deadline_ms });
+        return err;
+    };
+}
+
+test "a peek whose owner sends part of a frame and stalls gives up at its deadline" {
+    const alloc = testing.allocator;
+    for ([_]StallingPeer.Part{ .header_byte, .half_payload }) |part| {
+        const home = try homeWithRunDir(alloc, "peek-stall");
+        defer {
+            removeTestDir(home);
+            alloc.free(home);
+        }
+        const path = try owner.socketPathForTest(alloc, home);
+        defer alloc.free(path);
+        var peer: StallingPeer = .{ .part = part };
+        const peer_thread = try std.Thread.spawn(.{}, StallingPeer.run, .{ &peer, testing.io, path });
+        defer peer_thread.join();
+        peer.listening.waitUncancelable(testing.io);
+
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        const key: share_key.Key = "00112233445566778899aabbccddeeff".*;
+        const started_ms = io_mod.milliTimestamp();
+        try testing.expectError(error.SharingUnavailable, peek(testing.io, arena.allocator(), home, &.{key}, 500));
+        try expectEndedBy(started_ms, 500, @tagName(part));
+        try testing.expect(peer.sent.load(.acquire));
+    }
+}
+
+test "a connect whose owner sends part of its welcome and stalls ends at the startup deadline" {
+    const alloc = testing.allocator;
+    for ([_]StallingPeer.Part{ .header_byte, .half_payload }) |part| {
+        const home = try homeWithRunDir(alloc, "connect-stall");
+        defer {
+            removeTestDir(home);
+            alloc.free(home);
+        }
+        const path = try owner.socketPathForTest(alloc, home);
+        defer alloc.free(path);
+        var peer: StallingPeer = .{ .part = part };
+        const peer_thread = try std.Thread.spawn(.{}, StallingPeer.run, .{ &peer, testing.io, path });
+        defer peer_thread.join();
+        peer.listening.waitUncancelable(testing.io);
+
+        var woken = std.atomic.Value(u32).init(0);
+        var client = try Client.init(testing.io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+        defer client.deinit();
+        const started_ms = io_mod.milliTimestamp();
+        try testing.expectError(error.SharingUnavailable, client.ensureReady(300));
+        try expectEndedBy(started_ms, 300, @tagName(part));
+        try testing.expect(peer.sent.load(.acquire));
+        try testing.expect(client.stream == null);
+    }
+}
+
+test "closing a client whose connect task reads a stalled partial welcome returns within a cancel check" {
+    const alloc = testing.allocator;
+    for ([_]StallingPeer.Part{ .header_byte, .half_payload }) |part| {
+        const home = try homeWithRunDir(alloc, "close-stall");
+        defer {
+            removeTestDir(home);
+            alloc.free(home);
+        }
+        const path = try owner.socketPathForTest(alloc, home);
+        defer alloc.free(path);
+        var peer: StallingPeer = .{ .part = part };
+        const peer_thread = try std.Thread.spawn(.{}, StallingPeer.run, .{ &peer, testing.io, path });
+        defer peer_thread.join();
+        peer.listening.waitUncancelable(testing.io);
+
+        var woken = std.atomic.Value(u32).init(0);
+        var client = try Client.init(testing.io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+        defer client.deinit();
+        client.startConnect(3_000);
+        peer.stalled.waitUncancelable(testing.io);
+        try testing.expect(peer.sent.load(.acquire));
+        const started_ms = io_mod.milliTimestamp();
+        client.close();
+        const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+        testing.expect(elapsed_ms < close_budget_ms) catch |err| {
+            std.debug.print("the close ({s}) took {d} ms against its {d} ms budget\n", .{ @tagName(part), elapsed_ms, close_budget_ms });
+            return err;
+        };
+        try testing.expect(!client.isConnecting());
+    }
+}
+
+/// A peer that accepts one connection and never reads it, so a large write
+/// to it blocks once the socket's buffers are full. It sets `listening` once
+/// its socket is open and holds the connection until the client closes it or
+/// `stall_hold_ms` pass.
+fn deafPeer(io: std.Io, path: []const u8, listening: *std.Io.Event) void {
+    defer listening.set(io);
+    const address = std.Io.net.UnixAddress.init(path) catch return;
+    var server = address.listen(io, .{}) catch return;
+    defer server.deinit(io);
+    listening.set(io);
+    const stream = server.accept(io) catch return;
+    defer stream.close(io);
+    // No events asked: poll wakes only when the client hangs up.
+    const until_ms = io_mod.milliTimestamp() + stall_hold_ms;
+    while (true) {
+        const left_ms = until_ms - io_mod.milliTimestamp();
+        if (left_ms <= 0) return;
+        var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = 0, .revents = 0 }};
+        const outcome = poll_once.pollOnce(&fds, left_ms) catch return;
+        if (outcome == .ready) return;
+    }
+}
+
+test "a cancel that lands in a write to the owner stays a cancel, so the connect task that writes ends at once" {
+    const alloc = testing.allocator;
+    const home = try homeWithRunDir(alloc, "deaf");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    const path = try owner.socketPathForTest(alloc, home);
+    defer alloc.free(path);
+    var listening: std.Io.Event = .unset;
+    const peer = try std.Thread.spawn(.{}, deafPeer, .{ testing.io, path, &listening });
+    defer peer.join();
+    listening.waitUncancelable(testing.io);
+
+    var woken = std.atomic.Value(u32).init(0);
+    var client = try Client.init(testing.io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+    defer client.deinit();
+    const address = try std.Io.net.UnixAddress.init(path);
+    const stream = try address.connect(testing.io);
+    defer stream.close(testing.io);
+    // A hello is a few bytes, which no test can make a socket hold back. A
+    // frame of 4 MiB, far past a local socket's buffers on Linux and macOS,
+    // blocks the same write until the cancel ends it.
+    const arguments = try alloc.alloc(u8, 4 * 1024 * 1024);
+    defer alloc.free(arguments);
+    @memset(arguments, 'x');
+    const Write = struct {
+        fn run(c: *Client, s: std.Io.net.Stream, args: []const u8) (Error || std.Io.Cancelable)!void {
+            return c.sendOn(s, .{ .call = .{ .key = "00112233445566778899aabbccddeeff".*, .id = 1, .tool = "echo", .arguments = args } });
+        }
+    };
+    var write = try testing.io.concurrent(Write.run, .{ &client, stream, arguments });
+    const started_ms = io_mod.milliTimestamp();
+    try testing.expectError(error.Canceled, write.cancel(testing.io));
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    testing.expect(elapsed_ms < close_budget_ms) catch |err| {
+        std.debug.print("the cancelled write took {d} ms against its {d} ms budget\n", .{ elapsed_ms, close_budget_ms });
+        return err;
+    };
+    // A cancel is the task's end, not the connection's.
+    try testing.expect(!client.isClosed());
 }
 
 /// Welcomes the first client and holds its connection until the client
