@@ -2306,8 +2306,8 @@ fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 
 }
 
 /// Reports pending accepted prompts on load/resume through `agent_message_chunk`
-/// (same channel as `interruptedTurnNotice` and `ConversionNotice`), then marks
-/// them withdrawn so they are never sent to the model or re-reported.
+/// (same channel as `interruptedTurnNotice`), then marks them withdrawn so they
+/// are never sent to the model or re-reported.
 fn notifyPendingAcceptedInputs(
     state: *server.ServerState,
     alloc: Allocator,

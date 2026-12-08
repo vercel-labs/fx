@@ -338,8 +338,8 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertEqual(2, len(runner.calls))
 
     def test_a_build_whose_test_ran_nothing_is_missing_test(self) -> None:
-        # A test that returns before it fuzzes exits 0 with an empty report
-        # and leaves the run counts as they were, here one an earlier run left.
+        # A test that skips in fuzz mode (`error.SkipZigTest`) and never runs
+        # leaves the run counts as they were, here one an earlier run left.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             add_runs(root / ".zig-cache", 5)
