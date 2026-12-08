@@ -250,7 +250,7 @@ function startAuthFixture(
      * `revokeOnReplay` the newest login of the chain stops working too.
      */
     singleUseRefresh?: { graceMs: number; revokeOnReplay?: boolean };
-    /** With `singleUseRefresh`, answer each refresh this late, after retiring the token it sent; with `refreshAnswer`, give that answer this late. */
+    /** With `singleUseRefresh`, answer each refresh this late, after retiring the token it sent. */
     refreshDelayMs?: number;
     /** The code exchange waits for this file, after writing the other. */
     codeBarrierStartedPath?: string;
@@ -290,6 +290,7 @@ function startAuthFixture(
   const validTokens = new Set([ACCESS_INITIAL, ACCESS_REFRESHED]);
   // A scope the server asks for on top of a valid token: a step-up.
   let moreScopes: string | null = null;
+  let refreshHold: { arrived: () => void; released: Promise<void> } | null = null;
   let authorizationRequests = 0;
   let tokenExchanges = 0;
   let refreshes = 0;
@@ -473,6 +474,12 @@ function startAuthFixture(
         expect(form.get("resource")).toBe(new URL(resource).href);
         if (form.get("grant_type") === "refresh_token") {
           refreshes += 1;
+          if (refreshHold) {
+            const hold = refreshHold;
+            refreshHold = null;
+            hold.arrived();
+            await hold.released;
+          }
           const rule = options.singleUseRefresh;
           if (rule) {
             const sent = form.get("refresh_token") ?? "";
@@ -516,10 +523,7 @@ function startAuthFixture(
               { status: 400 },
             );
           }
-          if (options.refreshAnswer) {
-            if (options.refreshDelayMs) await Bun.sleep(options.refreshDelayMs);
-            return configured(options.refreshAnswer);
-          }
+          if (options.refreshAnswer) return configured(options.refreshAnswer);
           return tokenAnswer({
             access_token: ACCESS_REFRESHED,
             refresh_token: REFRESH_ROTATED,
@@ -592,6 +596,15 @@ function startAuthFixture(
     requests,
     /** The access tokens the server takes; a test may withdraw them. */
     validTokens,
+    /** Holds the answer to the next refresh: `arrived` resolves once it comes in, and the answer goes out at `release()`. */
+    holdNextRefresh() {
+      let arrived = () => {};
+      let release = () => {};
+      const came = new Promise<void>((resolve) => { arrived = resolve; });
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      refreshHold = { arrived, released };
+      return { arrived: came, release };
+    },
     /** From now on, a valid token gets a 403 asking for `scope` too; null stops it. */
     askForMoreScopes(scope: string | null) {
       moreScopes = scope;
@@ -1863,15 +1876,20 @@ describe("MCP login", () => {
   // it would renew is gone already: the logout stays a logout, with no record of a drop.
   test("a refresh refused after a logout in another fx records no drop", async () => {
     upstream = startModernMcpHttpFixture("json");
-    auth = startAuthFixture(upstream.url, { refreshAnswer: { status: 400, body: { error: "invalid_grant" } }, refreshDelayMs: 4_000 });
+    auth = startAuthFixture(upstream.url, { refreshAnswer: { status: 400, body: { error: "invalid_grant" } } });
     const root = createRoot(auth);
     seedV2Credential(root, auth, { expires_at_ms: 0 });
     const env = v2Env(root);
+    // The refresh's refusal waits for the logout to end, so the logout always comes first.
+    const hold = auth.holdNextRefresh();
     const showing = runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 30_000 });
-    const deadline = Date.now() + 15_000;
-    while (auth.refreshes === 0 && Date.now() < deadline) await Bun.sleep(25);
-    expect(auth.refreshes).toBe(1);
-    expectExit0(await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    try {
+      await hold.arrived;
+      expect(auth.refreshes).toBe(1);
+      expectExit0(await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    } finally {
+      hold.release();
+    }
     await showing;
     expect(existsSync(DROPPED(root)) ? readFileSync(DROPPED(root), "utf8") : "").not.toContain("refresh_refused");
     const listed = JSON.parse((await runFx(["mcp", "list", "--json"], { cwd: root.workspace, env })).stdout).servers[0];
@@ -2535,6 +2553,29 @@ describe("MCP login", () => {
     expect(problem?.issue).toBe("needs_login");
     expect(problem?.reason).toBe(problemReason);
   };
+
+  // A shell that needed a login for no known reason learns why when another fx leaves the record of a drop:
+  // its `/mcp list` takes the reason, and `/trace` names that reason, not the older event with none.
+  test.skipIf(!tmuxAvailable())("/trace names the reason a record of a drop gives a server that needed a login for none known", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const report = await traceOfSignIn(root, async (session) => {
+      await session.waitForText("fixture needs login · /mcp", 15_000);
+      // Another fx's refresh of the login was refused, and it left the record of why.
+      const key = createHash("sha256").update(`fixture\0${auth.url}\0\0`).digest("hex");
+      const dir = join(root.home, ".fx", "mcp-credentials");
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const record = { key, kind: "refresh_refused", code: "invalid_grant", status: 400, at_ms: 1_765_045_200_000 };
+      writeFileSync(join(dir, "dropped-v1.json"), JSON.stringify({ version: 1, dropped: [record] }), { mode: 0o600 });
+      await session.sendText("/mcp list");
+      await session.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused/, 10_000);
+      await session.waitForComposer(10_000);
+    });
+    expect(problemOf(report)?.issue).toBe("needs_login");
+    expect(problemOf(report)?.reason).toBe("refresh_refused");
+    expect(signInEvents(report).at(-1)).toEqual({ server: "fixture", kind: "needs_login", reason: "refresh_refused" });
+  }, 90_000);
 
   for (const [what, notice, reason, setup] of [
     ["the server publishes no sign-in metadata", "Couldn't sign in to fixture: fx couldn't find how to sign in to it", "discovery",
