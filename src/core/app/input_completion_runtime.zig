@@ -3406,6 +3406,8 @@ test "filesystem file picker releases a held missing-folder frame with index row
     // The lookup ends before the frame asks, so the frame harvests the missing
     // folder itself and must paint the index rows, not hold or show loading.
     app.workspace.directory_completion.waitForPublished();
+    // The thread is joined, so the job's own cleanup must not join it again.
+    try std.testing.expect(app.workspace.directory_completion.task.?.thread == null);
     try std.testing.expect(!rt.holdFrameForFileListing(&app, (&app).agent(), 1_000));
     const view = rt.filePickerView(&app);
     try std.testing.expectEqual(file_completion_state.Status.ready, view.status);
