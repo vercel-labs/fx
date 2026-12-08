@@ -3,7 +3,7 @@
 // numbered history, resumes it with a live turn, and reads what each frame
 // showed from fx's own terminal tape (`FX_RECORD`).
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
@@ -131,16 +131,14 @@ function cpuSeconds(pid: number): number {
 /// Sets `O_NONBLOCK` on the terminal fx writes to, then runs fx.
 const NONBLOCKING_TTY = "use Fcntl; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
 
-/// Frames a busy terminal took only part of, from fx's trace.
+/// Frames a busy terminal could not take in one write, from fx's trace.
 export function partialFrames(trace: string) {
-  const recoveries = [...trace.matchAll(/transcript_transition_plan source_state=recovering .*?attempt_total_visual_rows=(\d+) target_total_visual_rows=(\d+)/g)];
   return {
-    cut: trace.split("transcript_transition_commit state=recovering").length - 1,
-    inside_append: trace.split("append_interrupted=true").length - 1,
-    /// Cuts whose cleanup the terminal refused too, so fx owes it.
-    cleanup_owed: trace.split("cleanup=owed").length - 1,
-    /// Recoveries that found rows which landed after the frame they recover from.
-    live_while_recovering: recoveries.filter((match) => Number(match[2]) > Number(match[1])).length,
+    would_block: (trace.match(/wire_frame bytes=\d+ accepted_bytes=\d+ .*err=WouldBlock/g) ?? []).length,
+    owed_frames: trace.split("[terminal] frame owed bytes=").length - 1,
+    owed_bytes_sent: trace.split("[terminal] owed bytes sent ").length - 1,
+    owed_drained: trace.split("[terminal] owed bytes drained").length - 1,
+    recovering_commits: trace.split("transcript_transition_commit state=recovering").length - 1,
   };
 }
 
@@ -185,15 +183,15 @@ export function historyWritten(trace: string): boolean {
   return lastOwed === -1 || lastOwed < trace.lastIndexOf("owed bytes drained");
 }
 
-/// Where the commit of the frame a stopped terminal cut begins in `trace`:
-/// the last `recovering` commit after a refused write (`err=WouldBlock`),
-/// both traced after `stoppedAt`, or null while there is none. A refused
-/// write or a commit from before the stop never counts.
+/// Where the commit of the frame a stopped terminal refused begins in `trace`:
+/// the last `transcript_transition_commit` after a refused write
+/// (`err=WouldBlock`), both traced after `stoppedAt`, or null while there is
+/// none. A refused write or a commit from before the stop never counts.
 export function refusalAfterStop(trace: string, stoppedAt: number): number | null {
   const sinceStop = trace.slice(stoppedAt);
   const refused = sinceStop.indexOf("err=WouldBlock");
   if (refused === -1) return null;
-  const commit = sinceStop.lastIndexOf("transcript_transition_commit state=recovering");
+  const commit = sinceStop.lastIndexOf("transcript_transition_commit state=");
   if (commit < refused) return null;
   return stoppedAt + commit;
 }
@@ -417,7 +415,12 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       const serverPid = Number(tmux(["display-message", "-p", "#{pid}"]));
       const fxPid = Number(tmux(["display-message", "-p", "-t", terminal.name, "#{pane_pid}"]));
       const fxTty = tmux(["display-message", "-p", "-t", terminal.name, "#{pane_tty}"]);
-      if (scenario.stopReader === "after_turn_starts") {
+      if (scenario.stopReader === "at_start") {
+        // Wait until fx has started (past tmux's wait-for launcher) before
+        // stopping the tmux server, so the pane wrapper does not stall in
+        // `tmux wait-for` waiting on the stopped server.
+        await waitFor(() => existsSync(tapePath), "fx to start", TIMEOUT);
+      } else if (scenario.stopReader === "after_turn_starts") {
         await waitFor(() => trace().includes("event=pending_prompt_adopted"), "the turn to start", TIMEOUT);
       }
       if (scenario.replyWhileStopped !== undefined) {
@@ -441,7 +444,15 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         if (scenario.toolWhileStopped) await waitFor(() => held, "the turn's tool rows while the terminal is stopped", TIMEOUT);
         if (scenario.resizeWhileStopped) {
           const { cols, rows } = scenario.resizeWhileStopped;
-          execFileSync("sh", ["-c", `stty cols ${cols} rows ${rows} < ${shellQuote(fxTty)}`]);
+          // Set the window size directly via TIOCSWINSZ on an O_NONBLOCK fd:
+          // `stty` can block waiting for the stopped pty output buffer to drain.
+          execFileSync("python3", [
+            "-c",
+            "import fcntl, os, struct, sys, termios; fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK); fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', int(sys.argv[2]), int(sys.argv[3]), 0, 0)); os.close(fd)",
+            fxTty,
+            String(rows),
+            String(cols),
+          ]);
         }
         if (scenario.textWhileStopped !== undefined) {
           hold.send(scenario.textWhileStopped);
@@ -470,6 +481,11 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       } finally {
         resumedAt = Date.now();
         process.kill(serverPid, "SIGCONT");
+      }
+      if (scenario.resizeWhileStopped) {
+        // Sync tmux's own pane dimensions with the TIOCSWINSZ size applied
+        // while tmux was stopped so tmux renders and scrolls at the same size.
+        await terminal.resizeWindow(scenario.resizeWhileStopped.cols, scenario.resizeWhileStopped.rows);
       }
       if (scenario.progressWhileStopped) {
         const sinceResume = () => trace().slice(stoppedTraceEnd);
@@ -528,7 +544,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       hold.release(DONE);
       await terminal.waitForReplyAndTurnEnd(DONE, TIMEOUT * 2);
     }
-    let nativeClear: { cuts_before_clear: number; recovering_at_clear: boolean; checks_after_clear: string[]; recovery_requested: boolean; key_shown: boolean } | undefined;
+    let nativeClear: { owed_before_clear: number; recovering_at_clear: boolean; checks_after_clear: string[]; recovery_requested: boolean; key_shown: boolean } | undefined;
     if (scenario.clearAfterRecovery) {
       // Once the turn has ended no frame moves the cursor, so the next key's
       // cursor check sees where the clear left it.
@@ -540,7 +556,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       const checks = () => [...after().matchAll(/native_clear_probe (match|mismatch|ignored_after_cut) /g)].map((m) => m[1]!);
       await waitFor(() => checks().length > 0, "fx's cursor check after the clear", TIMEOUT);
       nativeClear = {
-        cuts_before_clear: partialFrames(before).cut,
+        owed_before_clear: partialFrames(before).owed_frames,
         recovering_at_clear: before.lastIndexOf("transcript_transition_commit state=recovering") > before.lastIndexOf("transcript_transition_commit state=stable"),
         checks_after_clear: checks(),
         recovery_requested: after().includes("native_clear_recovery_requested"),
@@ -563,6 +579,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     passed = true;
     return {
       scrollback: scrollbackFacts(scrollback, scenario.lines),
+      scrollback_text: scrollback,
       reply: scenario.replyWhileStopped === undefined ? undefined : scrollbackFacts(scrollback, scenario.replyWhileStopped, REPLY_ROW),
       reply_damaged: scenario.replyWhileStopped === undefined ? undefined : damagedReplyRows(scrollback, scenario.replyWhileStopped, scenario.replyRowText),
       prompt_rows: scrollback.split("\n").filter((row) => row.trimEnd() === `┃ ${prompt}`).length,
@@ -572,6 +589,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       second_rows: scrollback.split("\n").filter((row) => row.trimEnd() === `┃ ${SECOND}`).length,
       frames,
       partial_frames: partialFrames(trace()),
+      reset_frames: resetFrames(trace()),
       key_shown: keyShown,
       stop,
       native_clear: nativeClear,
