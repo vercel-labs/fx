@@ -284,11 +284,11 @@ class PgsoQualificationTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"executable")
 
-        def truncated_copy(source, destination):
+        def truncated_copy(source, destination, read_what, write_what):
             pathlib.Path(destination).write_bytes(b"exec")
 
         with (
-            mock.patch("scripts.pgso.qualify.shutil.copyfile", side_effect=truncated_copy),
+            mock.patch("scripts.pgso.qualify.copy_file", side_effect=truncated_copy),
             mock.patch("scripts.pgso.qualify.run_checked") as run,
             self.assertRaisesRegex(PgsoError, "does not match"),
         ):

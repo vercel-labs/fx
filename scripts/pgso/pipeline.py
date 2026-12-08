@@ -19,6 +19,7 @@ from scripts.pgso.model import (
     checked_is_dir,
     checked_is_file,
     path_error,
+    present,
     sha256_file,
     size_gate,
 )
@@ -942,6 +943,21 @@ def rewrite_sparse_constants(
         _require_nonempty_file(merged_similar, "merge-similar-cold bitcode")
         cleanup_input.unlink()
         cleanup_input = merged_similar
+    if toolchain.target == "aarch64-linux" and paths.selector in ("fx", "unit_tests"):
+        cold_sched = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".cold-sched"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "cold-arm64-scheduling", cleanup_input, cold_sched),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "cold-arm64-scheduling.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(cold_sched, "cold-arm64-scheduling bitcode")
+        cleanup_input.unlink()
+        cleanup_input = cold_sched
     run_checked(
         (
             str(toolchain.opt),
@@ -1221,7 +1237,12 @@ def keep_startup_profile(
     """
     if not raw_profiles:
         raise PgsoError("startup scenario produced no raw profile")
-    if output.exists():
+    try:
+        # exists() is False on Python 3.14 for a path it cannot check.
+        kept = present(output)
+    except OSError as error:
+        raise PgsoError(f"could not read startup profile: {path_error(output, error)}") from error
+    if kept:
         raise PgsoError(f"startup profile already exists: {output}")
     for raw_profile in raw_profiles:
         _require_nonempty_file(raw_profile, "raw profile")
