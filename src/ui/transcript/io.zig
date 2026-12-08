@@ -114,7 +114,7 @@ pub const OwedBytes = struct {
 
     /// Marks whether the last write stopped because the terminal would
     /// block: the one way `would_block` changes.
-    pub fn setWouldBlock(self: *OwedBytes, blocked: bool) void {
+    fn setWouldBlock(self: *OwedBytes, blocked: bool) void {
         self.would_block = blocked;
         self.noteState();
     }
