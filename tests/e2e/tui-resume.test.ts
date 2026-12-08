@@ -9226,6 +9226,69 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// The launch's --fast is a choice the resumed session keeps, so its resume
+// saves it, with the pair the session saved, not the instance's run model.
+test.skipIf(!tmuxAvailable())(
+  "a later instance launched with --fast that resumes a session that saved no model saves the fast choice with no model",
+  async () => {
+    const f = createConfiguredProviderFixture();
+    const stderrPath = join(f.home, "stderr.log");
+    let active: TmuxSession | null = null;
+    try {
+      f.settings.provider = "remote";
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const made = await runFx(["ask", "--auto", "NOMODEL_FAST_SESSION"], { cwd: f.workspace, env: { ...f.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+      expect(made.code).toBe(0);
+      const [target] = rootSessionIds(f.home);
+      const savedPrefs = () => {
+        try {
+          return endedLogLines(f.home, target!).filter((line: any) => line.kind === "set" && line.key === "prefs").map((line: any) => line.value);
+        } catch {
+          return [];
+        }
+      };
+      const savedBefore = savedPrefs().length;
+      (f.settings.models as Record<string, string>).remote = "remote-model";
+      f.settings.provider = "local";
+      f.save();
+
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --fast`, cwd: f.workspace, env: f.env, stderrPath, width: 120, height: 32 });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/launch");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/resume");
+      await waitForSessionPicker(active);
+      await active.sendLiteralText("NOMODEL_FAST");
+      await active.waitForPane((pane) => {
+        const plain = stripAnsi(pane);
+        return /Sessions 1\b/.test(plain) && plain.includes("NOMODEL_FAST_SESSION");
+      }, TIMEOUT);
+      await active.sendKeys("Enter");
+      await waitForSessionPickerClosed(active);
+      await active.sendText("RESUMED_FAST");
+      await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+      const resumedTurn = f.requests.at(-1)!;
+      expect({ model: resumedTurn.body.model, authorization: resumedTurn.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      const saved = savedPrefs();
+      expect(saved.length).toBeGreaterThan(savedBefore);
+      expect(saved.at(-1)).toMatchObject({ model: "(no model selected)", fast_mode: true });
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      if (active) await active.kill();
+      f.close();
+    }
+  },
+  TIMEOUT * 3,
+);
+
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g waits while a subagent works, then upgrades once it is done",
   async () => {
