@@ -5039,7 +5039,11 @@ test.skipIf(!tmuxAvailable())(
       const contenderStdout = Buffer.concat(
         contenderFrames.filter((frame) => frame.kind === 1).map((frame) => frame.payload),
       ).toString("binary");
-      expect(contenderStdout).not.toContain("\x1b[?2026h");
+      // The launch cursor query (`cursor_probe.queryBytes(.ansi_tagged)`)
+      // wraps itself in a synchronized update, and it is no frame.
+      const launchCursorQuery = "\x1b[?2026h\x1b7\x1b[1G\x1b[6n\x1b[2G\x1b[6n\x1b8\x1b[?2026l";
+      expect(contenderStdout.split(launchCursorQuery).length).toBeLessThanOrEqual(2);
+      expect(contenderStdout.replace(launchCursorQuery, "")).not.toContain("\x1b[?2026h");
       expect(contenderFrames.filter((frame) => frame.kind === 2)).toHaveLength(0);
 
       await owner.sendText("/quit");

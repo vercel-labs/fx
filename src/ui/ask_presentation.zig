@@ -669,7 +669,7 @@ fn probeTerminal(
     defer terminal.disableRawMode();
 
     if (sets_theme and !no_color and !theme_locked) {
-        const theme = ui_render.detectTheme(std.heap.c_allocator, terminal);
+        const theme = ui_render.detectTheme(std.heap.c_allocator, terminal, null);
         if (shared_theme.sourceName()) |name| {
             // Custom themes resolve after detection picks the variant, same
             // rule as the interactive shell.
