@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import pathlib
 import posixpath
 import subprocess
@@ -477,6 +478,19 @@ class DebugFuzzCheckTests(unittest.TestCase):
             [["zig", "build", "fuzz", f"-Dfuzz-target={TARGET.name}", "--fuzz=1000"]],
             calls,
         )
+
+    def test_reads_the_run_counts_from_the_zig_local_cache_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other:
+            root = pathlib.Path(tmp)
+            for folder, cache in ((other, pathlib.Path(other)), ("cache", root / "cache")):
+                with self.subTest(folder=folder), mock.patch.dict(os.environ, {"ZIG_LOCAL_CACHE_DIR": folder}):
+
+                    def runner(command, cwd, timeout, cache=cache):
+                        add_runs(cache, 1000)
+                        return Outcome(self.GOOD_DEBUG_ROUND, 0)
+
+                    status, _ = check_debug_fuzz(TARGET, root, iterations=1000, runner=runner)
+                    self.assertEqual("ok", status)
 
     def test_rejects_failing_input_even_when_zig_exits_zero(self) -> None:
         outcome = Outcome(FAILED_ROUND + "Coverage: 0/25057 -> 904/25057 (3.61%)\n", 0)
