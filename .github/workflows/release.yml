@@ -15,8 +15,9 @@ permissions:
   contents: read
 
 # Only a push to main that changes src/version.zig starts Release, and
-# check-version still skips one that leaves the version as it was. queue: max keeps up to 100 waiting runs in order,
-# so a later push can never replace a waiting version-bump run.
+# check-version still skips one that leaves the version as it was. queue: max
+# keeps up to 100 waiting runs in order, so a later push can never replace a
+# waiting version-bump run.
 concurrency:
   group: stable-release
   cancel-in-progress: false
@@ -55,7 +56,8 @@ jobs:
           # same version; run this workflow by hand to retry a release.
           PREVIOUS=""
           if [[ "$EVENT_NAME" == push ]]; then
-            PREVIOUS=$(git show "${BEFORE_SHA}:src/version.zig" 2>/dev/null | grep 'pub const version' | head -1 | sed 's/.*"\(.*\)".*/\1/' || true)
+            # A push from before src/version.zig existed kept it in src/main.zig.
+            PREVIOUS=$({ git show "${BEFORE_SHA}:src/version.zig" 2>/dev/null || git show "${BEFORE_SHA}:src/main.zig" 2>/dev/null; } | grep 'pub const version' | head -1 | sed 's/.*"\(.*\)".*/\1/' || true)
           fi
           if [[ "$VALIDATE_ONLY" == true ]]; then
             echo "needed=true" >> "$GITHUB_OUTPUT"

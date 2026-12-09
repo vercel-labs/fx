@@ -33,6 +33,10 @@ class VersionFileTests(unittest.TestCase):
         self.assertIn('@import("version.zig").version', main)
 
     def test_no_reader_takes_the_version_from_main_zig(self) -> None:
+        # A reader that can run on a tree from before src/version.zig, such as
+        # a publish from an old tag, may fall back to src/main.zig, but only on
+        # the line that tries src/version.zig first. The fixtures under
+        # scripts/tests/ build such old trees on purpose.
         listed = subprocess.run(
             ["git", "ls-files", "-z", "--", *READER_PATHS],
             cwd=REPO_ROOT,
@@ -42,14 +46,15 @@ class VersionFileTests(unittest.TestCase):
         this_file = pathlib.Path(__file__).resolve().relative_to(REPO_ROOT).as_posix()
         offenders = []
         for rel in filter(None, listed):
-            if rel == this_file:
+            if rel == this_file or rel.startswith("scripts/tests/"):
                 continue
             try:
                 lines = (REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()
             except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError):
                 continue
             for number, line in enumerate(lines, 1):
-                if "main.zig" in line and "version" in line.lower():
+                tries_version_file_first = 0 <= line.find("src/version.zig") < line.find("src/main.zig")
+                if "main.zig" in line and "version" in line.lower() and not tries_version_file_first:
                     offenders.append(f"{rel}:{number}: {line.strip()}")
         self.assertEqual([], offenders, "read fx's version from src/version.zig:\n" + "\n".join(offenders))
 

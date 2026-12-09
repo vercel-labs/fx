@@ -425,6 +425,8 @@ class StableTagDispatchTests(unittest.TestCase):
     """A stable publish can run by hand from a release tag that is no longer
     main's newest commit, as when main moves on before libfx is published."""
 
+    source_file = ("src", "version.zig")
+
     def setUp(self) -> None:
         self.job = workflow_job(WORKFLOW_PATH.read_text(encoding="utf-8"), "metadata")
         self.script = step_script(self.job, "Resolve channel and version")
@@ -434,7 +436,7 @@ class StableTagDispatchTests(unittest.TestCase):
         git = lambda *args: subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
         git("init", "-q")
         (self.repo / "src").mkdir()
-        (self.repo / "src" / "version.zig").write_text(f'pub const version = "{VERSION}";\n')
+        self.repo.joinpath(*self.source_file).write_text(f'pub const version = "{VERSION}";\n')
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "release")
         git("add", ".")
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "version")
@@ -471,3 +473,10 @@ class StableTagDispatchTests(unittest.TestCase):
         result = self.run_script("stable", "v9.9.9")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not match", result.stdout + result.stderr)
+
+
+class StableTagBeforeVersionFileTests(StableTagDispatchTests):
+    """A tag made before src/version.zig existed, such as v0.0.19, keeps the
+    version in src/main.zig, and a manual stable publish from it still runs."""
+
+    source_file = ("src", "main.zig")
