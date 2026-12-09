@@ -255,6 +255,7 @@ pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
 // Explicit theme overrides skip OSC 11, leaving `rgb` null for fallback shading.
 pub const explicitThemeOverride = theme_detection.explicitThemeOverride;
 pub const detectTheme = theme_detection.detectTheme;
+pub const environmentTerminalMode = theme_detection.environmentMode;
 pub const parseOsc11Response = theme_protocol.parseOsc11Response;
 pub const truecolorSupportedForValues = theme_protocol.truecolorSupportedForValues;
 

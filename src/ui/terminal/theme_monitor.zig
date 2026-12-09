@@ -130,6 +130,16 @@ pub const Monitor = struct {
         self.own_background = owned;
     }
 
+    /// Reads the terminal's background again (fence, then OSC 11), as after
+    /// fx gives its own back: a switch out of a pinned theme, which followed
+    /// no report, asks it (`app_render_runtime.zig` `watchTerminalMode`).
+    /// The reply settles as an update; a terminal that never answers leaves
+    /// none, and while it shows fx's background fx asks nothing.
+    pub fn readBackground(self: *Monitor) void {
+        if (!self.enabled) return;
+        self.theme_dirty = true;
+    }
+
     fn reportIsOwnEcho(self: *const Monitor) bool {
         return self.own_background and self.report_follows_background;
     }
@@ -556,6 +566,35 @@ test "when fx gives its background back it reads the terminal's own mode again" 
     // Holding it again, or never having held it, asks nothing.
     monitor.noteOwnBackground(false);
     try std.testing.expect(monitor.takeQueryRequest(6) == null);
+}
+
+test "a background read asks the fence, then OSC 11, and nothing before start or while fx holds its background" {
+    // Before start the monitor reads no replies, so a query would type its
+    // reply into the composer.
+    var stopped = Monitor{};
+    stopped.readBackground();
+    try std.testing.expect(stopped.takeQueryRequest(0) == null);
+
+    var owned = Monitor{};
+    owned.start();
+    owned.noteOwnBackground(true);
+    owned.readBackground();
+    try std.testing.expect(owned.takeQueryRequest(0) == null);
+    try std.testing.expect(owned.takeSettledUpdate() == null);
+
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.readBackground();
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(1).?);
+    for (response_fence) |byte| _ = monitor.feed(byte, 2);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(3).?);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 4);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+    // A terminal that never answers leaves no update at the deadline.
+    monitor.readBackground();
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(5).?);
+    monitor.poll(5 + background_response_timeout_ms);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
 }
 
 test "a fence answered after fx set its own background sends no OSC 11 query" {
