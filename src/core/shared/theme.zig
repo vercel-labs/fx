@@ -718,38 +718,60 @@ fn writeColorParam(writer: *std.Io.Writer, prefix: []const u8, rgb: Rgb, truecol
 
 /// True when an SGR open sets the given parameter ("1" bold, "3" italic, "48"
 /// background), parsed from the parameter list rather than substring matched.
-/// An empty parameter, as in `ESC[m`, is "". The arguments of a foreground,
-/// background, or underline color are not parameters of their own. Handles
-/// slots built from multiple concatenated SGR escapes.
+/// Parameters are read by value, as the terminal engine reads them
+/// (`vt_emulator.Grid.applySgr`): `01` is bold, and an empty parameter, as in
+/// `ESC[m`, is 0, so "0" finds it too; "" finds only an empty parameter. A
+/// colon form such as `38:5:1` is a 38. The operands of a foreground,
+/// background, or underline color are not parameters of their own, but a 38
+/// takes them only after a `5` or a `2` that as many follow, so the 1 of
+/// `38;1` is bold. Handles slots built from multiple concatenated SGR
+/// escapes.
 pub fn sgrHasParam(open: []const u8, param: []const u8) bool {
+    const wanted: ?u16 = if (param.len == 0) null else sgrParameterValue(param) orelse return false;
     var rest = open;
     while (std.mem.find(u8, rest, "\x1b[")) |start| {
         const after = rest[start + 2 ..];
         const end = std.mem.findScalar(u8, after, 'm') orelse return false;
-        var it = std.mem.splitScalar(u8, after[0..end], ';');
-        var skip: usize = 0;
-        while (it.next()) |part| {
-            if (skip > 0) {
-                skip -= 1;
-                continue;
-            }
-            if (std.mem.eql(u8, part, "38") or std.mem.eql(u8, part, "48") or std.mem.eql(u8, part, "58")) {
-                if (std.mem.eql(u8, part, param)) return true;
-                // Color introducer: 5;n consumes one parameter, 2;r;g;b three.
-                // Skipping keeps RGB triples from reading as bold/italic.
-                const mode = it.next() orelse break;
-                if (std.mem.eql(u8, mode, "2")) {
-                    skip = 3;
-                } else if (std.mem.eql(u8, mode, "5")) {
-                    skip = 1;
-                }
-                continue;
-            }
-            if (std.mem.eql(u8, part, param)) return true;
+        var parts = std.mem.splitScalar(u8, after[0..end], ';');
+        while (parts.next()) |part| {
+            const value = sgrParameterValue(part) orelse continue;
+            if (if (wanted) |number| value == number else part.len == 0) return true;
+            const color = value == 38 or value == 48 or value == 58;
+            if (!color or std.mem.findScalar(u8, part, ':') != null) continue;
+            // Skipping the operands keeps RGB triples from reading as bold
+            // or italic.
+            for (0..semicolonColorOperands(parts.rest())) |_| _ = parts.next();
         }
         rest = after[end + 1 ..];
     }
     return false;
+}
+
+/// The value of an SGR parameter, before any colon: an empty one is 0, and
+/// null for one that is not a number fx can read.
+fn sgrParameterValue(part: []const u8) ?u16 {
+    const head = part[0 .. std.mem.findScalar(u8, part, ':') orelse part.len];
+    if (head.len == 0) return 0;
+    return std.fmt.parseUnsigned(u16, head, 10) catch null;
+}
+
+/// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
+/// no colon, belong to its color: 2 for `5;N` and 4 for `2;R;G;B` when that
+/// many are there, and none otherwise, as `vt_emulator.Grid.extendedColorAt`
+/// reads them. A mode with a colon, such as the `5:1` of `38;5:1;0`, is no
+/// semicolon mode. It reads at most 4 parameters, however long `rest` is.
+fn semicolonColorOperands(rest: []const u8) usize {
+    var parts = std.mem.splitScalar(u8, rest, ';');
+    const mode = parts.next() orelse return 0;
+    if (std.mem.findScalar(u8, mode, ':') != null) return 0;
+    const operands: usize = switch (sgrParameterValue(mode) orelse return 0) {
+        5 => 2,
+        2 => 4,
+        else => return 0,
+    };
+    var present: usize = 1;
+    while (present < operands and parts.next() != null) present += 1;
+    return if (present == operands) operands else 0;
 }
 
 /// The closing sequence that fully neutralizes an SGR open: always resets the
@@ -2107,6 +2129,31 @@ test "sgrHasParam parses the parameter list exactly" {
     try std.testing.expect(!sgrHasParam("\x1b[2K", "2"));
     try std.testing.expect(!sgrHasParam("plain", "38"));
     try std.testing.expect(!sgrHasParam("\x1b[38;5;245", "38"));
+}
+
+test "sgrHasParam reads parameters by value, as the terminal engine does" {
+    // From #4786's and #4810's reviews: parameters were compared as text, and
+    // the parameter after a 38, 48, or 58 was always taken as its mode.
+    // A leading zero names the same parameter, and an empty one is 0.
+    try std.testing.expect(sgrHasParam("\x1b[01m", "1"));
+    try std.testing.expect(sgrHasParam("\x1b[00m", "0"));
+    try std.testing.expect(sgrHasParam("\x1b[m", "0"));
+    // A mode with a leading zero still takes the color's operands.
+    try std.testing.expect(!sgrHasParam("\x1b[38;05;1m", "1"));
+    try std.testing.expect(!sgrHasParam("\x1b[48;02;1;2;3m", "3"));
+    try std.testing.expect(!sgrHasParam("\x1b[38;05;0m", "0"));
+    try std.testing.expect(sgrHasParam("\x1b[48;02;1;2;3m", "48"));
+    // A 38 with no `5` or `2` after it, or with too few operands, is the
+    // introducer alone, and the parameters after it count on their own.
+    try std.testing.expect(sgrHasParam("\x1b[38;1m", "1"));
+    try std.testing.expect(sgrHasParam("\x1b[48;0m", "0"));
+    try std.testing.expect(sgrHasParam("\x1b[38;2;1m", "1"));
+    // A mode with a colon takes no operands, so the 0 after it is a reset.
+    try std.testing.expect(sgrHasParam("\x1b[38;5:1;0m", "0"));
+    // The colon form is the color it names, and holds its own operands.
+    try std.testing.expect(sgrHasParam("\x1b[38:5:1m", "38"));
+    try std.testing.expect(sgrHasParam("\x1b[38:2::1:2:3;1m", "1"));
+    try std.testing.expect(!sgrHasParam("\x1b[38:2::1:2:3m", "1"));
 }
 
 test "native themes set the markdown, diff word, agent, accent, and new syntax slots" {
