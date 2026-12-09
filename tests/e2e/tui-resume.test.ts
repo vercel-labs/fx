@@ -16103,6 +16103,61 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   );
 }
 
+// A parent that starts fx with a close signal ignored, as `nohup` does SIGHUP, expects fx not to take it. An ignored
+// signal never arrives, so fx keeps the terminal and gives it back at its own end
+// (`src/core/shared/signal_disposition.zig`).
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `an outside ${signal} that the parent ignored leaves fx running, and the reply in flight finishes`,
+    async () => {
+      const fixture = resumeFixture(`fx-ignored-${signal.toLowerCase()}-`);
+      const prompt = `Keep running through ${signal}.`;
+      const reply = `KEPT_RUNNING_${signal}`;
+      let reached: () => void = () => {};
+      const requested = new Promise<void>((resolve) => (reached = resolve));
+      let release: () => void = () => {};
+      const released = new Promise<void>((resolve) => (release = resolve));
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(prompt)) return fakeGatewayFinalText("UNRELATED");
+        reached();
+        await released;
+        return fakeGatewayFinalText(reply);
+      });
+      const pidPath = join(fixture.root, "fx.pid");
+      const stderrPath = join(fixture.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      let session: TmuxSession | null = null;
+      try {
+        // `exec` keeps the pid the shell writes: it is fx's own.
+        const launch = `trap '' ${signal.slice("SIG".length)}; echo $$ > ${shellQuote(pidPath)}; exec ${shellQuote(FX_BIN)}`;
+        session = await TmuxSession.create({
+          cmd: `/bin/sh -c ${shellQuote(launch)}`,
+          cwd: fixture.workspace,
+          env: gatewayEnv(fixture.home, gateway),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText(prompt);
+        // The request proves the gateway's address reached fx itself.
+        await requested;
+        const pid = Number(readFileSync(pidPath, "utf8").trim());
+        process.kill(pid, signal);
+        release();
+        await session.waitForText(reply, TIMEOUT);
+        expect(processAlive(pid)).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        await session?.kill();
+        gateway.stop();
+        rmSync(fixture.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+}
+
 for (const [signal, expectedStatus] of [
   ["SIGTERM", 143],
   ["SIGHUP", 129],

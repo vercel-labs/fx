@@ -15298,6 +15298,78 @@ describe("cli: ask stream events", () => {
     TIMEOUT,
   );
 
+  // A shell starts a background job with SIGINT ignored, and `nohup` and `trap '' <signal>` start a program with
+  // the signal ignored; that parent expects fx not to take it (`src/core/shared/signal_disposition.zig`).
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    test(
+      `fx ask started with ${signal} ignored keeps running through a ${signal} and finishes its reply`,
+      async () => {
+        const home = createIsolatedTestHome();
+        const workspace = join(home, "workspace");
+        mkdirSync(workspace, { recursive: true });
+        let reached: () => void = () => {};
+        const requested = new Promise<void>((resolve) => (reached = resolve));
+        let release: () => void = () => {};
+        const released = new Promise<void>((resolve) => (release = resolve));
+        const reply = `KEPT_THROUGH_${signal}`;
+        const gateway = startDynamicFakeGateway(async () => {
+          reached();
+          await released;
+          return fakeGatewayFinalText(reply);
+        });
+        // `exec` keeps the pid: the signal goes to fx itself, which starts with it ignored.
+        const proc = Bun.spawn(
+          [
+            "/bin/sh",
+            "-c",
+            `trap '' ${signal.slice("SIG".length)}; exec "$0" "$@"`,
+            FX_BIN,
+            "ask",
+            "--no-save",
+            "--full-access",
+            "--model",
+            FAKE_GATEWAY_MODEL,
+            "Answer once.",
+          ],
+          {
+            cwd: workspace,
+            env: fxChildEnv({
+              AI_GATEWAY_API_KEY: "fake-ask-ignored-signal-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              HOME: home,
+              FX_MODEL: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            }),
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+        try {
+          // The request proves the gateway's address reached fx itself.
+          await requested;
+          proc.kill(signal);
+          release();
+          const [exitCode, stdout, stderr] = await Promise.all([
+            proc.exited,
+            new Response(proc.stdout).text(),
+            new Response(proc.stderr).text(),
+          ]);
+          expect(proc.signalCode, stderr).toBeNull();
+          expect(exitCode, stderr).toBe(0);
+          expect(stdout).toContain(reply);
+        } finally {
+          proc.kill("SIGKILL");
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "fx ask --stream-events emits result line on error exits with diagnostics on stderr",
     async () => {

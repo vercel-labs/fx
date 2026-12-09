@@ -18,6 +18,7 @@ const tooling_presentation = @import("../core/tooling/tool_presentation.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
+const signal_disposition = @import("../core/shared/signal_disposition.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -64,11 +65,8 @@ const giveback = struct {
         if (suspend_installed) return;
         // A parent that starts fx with SIGTSTP ignored, as `trap '' TSTP`
         // does, expects fx not to stop.
-        var inherited: std.posix.Sigaction = undefined;
-        std.posix.sigaction(std.posix.SIG.TSTP, null, &inherited);
-        if (inherited.handler.handler == std.posix.SIG.IGN) return;
         const action = actionOf(suspendHandler);
-        std.posix.sigaction(std.posix.SIG.TSTP, &action, &old_suspend_action);
+        old_suspend_action = signal_disposition.installUnlessIgnored(std.posix.SIG.TSTP, &action) orelse return;
         suspend_installed = true;
     }
 

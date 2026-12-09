@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const process_group = @import("../shared/process_group.zig");
+const signal_disposition = @import("../shared/signal_disposition.zig");
 
 /// The signals a CLI surface that runs hooks handles: a terminal's Ctrl-C, a `kill`, and a hang-up. Callers
 /// pass a subset of this list to `installExitSignals` and `restoreExitSignals`, so the list is defined once.
@@ -37,28 +38,15 @@ pub fn exitBySignal(sig: std.posix.SIG) callconv(.c) void {
 }
 
 /// Installs `exitBySignal` for each signal in `signals`, and keeps the previous dispositions. A signal that starts
-/// ignored stays ignored: a parent can start fx with a signal ignored (`nohup` ignores SIGHUP, and a shell's
-/// background job ignores SIGINT), and that parent expects fx not to take it, so the install leaves it alone.
-/// Call it once, on the main thread, before the surface starts a hook. Pair it with `restoreExitSignals` on
-/// the same list.
+/// ignored stays ignored (`signal_disposition.zig`). Call it once, on the main thread, before the surface starts a
+/// hook. Pair it with `restoreExitSignals` on the same list.
 pub fn installExitSignals(signals: []const std.posix.SIG) void {
     const action: std.posix.Sigaction = .{
         .handler = .{ .handler = exitBySignal },
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    for (signals) |sig| {
-        const slot = slotOf(sig);
-        var current: std.posix.Sigaction = undefined;
-        std.posix.sigaction(sig, null, &current);
-        if (current.handler.handler == std.posix.SIG.IGN) {
-            previous[slot] = null;
-            continue;
-        }
-        var old: std.posix.Sigaction = undefined;
-        std.posix.sigaction(sig, &action, &old);
-        previous[slot] = old;
-    }
+    for (signals) |sig| previous[slotOf(sig)] = signal_disposition.installUnlessIgnored(sig, &action);
 }
 
 /// Gives back the dispositions that `installExitSignals` replaced, for the same list. A signal the install
