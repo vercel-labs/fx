@@ -3961,7 +3961,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("xAI");
       expect(pane).not.toContain("Z.AI");
       expect(pane).toContain(currentModel);
-      expect(pane).toContain("1M context   32K output   Fast mode");
+      expect(pane).toContain("1M context   32K output   ⚡︎");
+      expect(pane).not.toContain("Fast mode");
       expect(pane).toContain("Note: Gateway catalog is authenticated with an API key");
       const headerRow = grid.findIndex((line) => /^models\s/.test(line));
       const firstModelRow = grid.findIndex((line) => line.includes("openai/gpt-5.4"));
@@ -4453,7 +4454,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const grid = await waitForModelsMenu(session, 3);
       const rows = grid.filter((line) => line.includes(" context"));
       expect(rows.map((line) => line.trim().split(/\s+/)[0])).toEqual([baseModel, plainModel, keptModel]);
-      expect(rows[0]).toContain("Fast mode");
+      expect(rows[0]).toMatch(/⚡︎$/);
       expect(rows[2]).toMatch(/\bFast$/);
       await session.sendKeys("Escape");
       await session.waitForPane(
@@ -4787,14 +4788,14 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForReplyAndTurnEnd("PLAIN_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["google/gemini-4-neon"]);
 
-      // The catalog's order, no headings, no tags, and Fast mode.
+      // The catalog's order, no headings, no tags, and the Fast mode ⚡︎.
       await session.sendKeys("C-p");
       const menu = await waitForModelsMenu(session, 4);
       const row = (model: string) => menu.find((line) => !isComposerLine(line) && line.includes(model)) ?? "";
       expect(menu.join("\n")).not.toContain("Token Pass");
       expect(menu.join("\n")).not.toContain("All Models");
-      expect(row("zai/glm-5.3")).toContain("200K context   Fast mode");
-      expect(row("deepseek/deepseek-v4.1-flash")).toContain("128K context   Fast mode");
+      expect(row("zai/glm-5.3")).toContain("200K context   ⚡︎");
+      expect(row("deepseek/deepseek-v4.1-flash")).toContain("128K context   ⚡︎");
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
 
@@ -4879,9 +4880,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(menu.some((line) => /^\s*Token Pass\s*$/.test(line))).toBe(true);
       expect(menu.some((line) => /^\s*All Models\s*$/.test(line))).toBe(true);
       expect(row("zai/glm-5.3")).toContain("200K context");
-      expect(row("zai/glm-5.3")).not.toContain("Fast");
-      expect(row("deepseek/deepseek-v4.1-flash")).not.toContain("Fast");
-      expect(row("provider/fast-model")).toContain("128K context   Fast mode");
+      expect(row("zai/glm-5.3")).not.toContain("⚡︎");
+      expect(row("deepseek/deepseek-v4.1-flash")).not.toContain("⚡︎");
+      expect(row("provider/fast-model")).toContain("128K context   ⚡︎");
       expect(row("zai/glm-5.3").indexOf(" context")).toBe(row("provider/plain-model").indexOf(" context"));
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
@@ -4917,7 +4918,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(plain.join("\n")).not.toContain("All Models");
       // The transcript's Token Pass default line also names the model; read
       // the picker's row.
-      expect(plain.find((line) => !isComposerLine(line) && !line.includes("Token Pass is active") && line.includes("deepseek/deepseek-v4.1-flash"))).toContain("Fast mode");
+      expect(plain.find((line) => !isComposerLine(line) && !line.includes("Token Pass is active") && line.includes("deepseek/deepseek-v4.1-flash"))).toContain("⚡︎");
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
 
@@ -5481,8 +5482,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // DeepSeek is not marked, so it sits with the other models and keeps
       // Fast mode.
       expect(index("deepseek/deepseek-v4.1-flash")).toBeGreaterThan(allModelsHeading);
-      expect(menu[index("deepseek/deepseek-v4.1-flash")]).toContain("Fast mode");
-      expect(menu[index("zai/glm-5.3")]).not.toContain("Fast");
+      expect(menu[index("deepseek/deepseek-v4.1-flash")]).toContain("⚡︎");
+      expect(menu[index("zai/glm-5.3")]).not.toContain("⚡︎");
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
@@ -5824,19 +5825,19 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(menu.some((line) => /^\s*All Models\s*$/.test(line))).toBe(true);
       // A Token Pass model leaves Fast mode out for a team with Token Pass.
       expect(row(menu, "kimi-k3")).toContain("   1M context   128K output");
-      expect(row(menu, "kimi-k3")).not.toContain("Fast");
+      expect(row(menu, "kimi-k3")).not.toContain("⚡︎");
       expect(row(menu, "kimi-k3")).not.toContain("Token Pass");
-      expect(row(menu, "gpt-6.1-terra")).toContain("1.05M context   128K output   Fast mode");
+      expect(row(menu, "gpt-6.1-terra")).toContain("1.05M context   128K output   ⚡︎");
       expect(row(menu, "nova-pro")).toContain("300K context     8K output");
       expect(row(menu, "5.5-fast")).toContain("1M context   128K output   Fast");
       expectOneColumn(menu, " context");
       expectOneColumn(menu, " output");
-      expect(new Set([row(menu, "gpt-6.1-terra").indexOf("Fast mode"), row(menu, "5.5-fast").indexOf("Fast", row(menu, "5.5-fast").indexOf(" output"))]).size).toBe(1);
+      expect(new Set([row(menu, "gpt-6.1-terra").indexOf("⚡︎"), row(menu, "5.5-fast").indexOf("Fast", row(menu, "5.5-fast").indexOf(" output"))]).size).toBe(1);
 
       // Narrow: the speed column goes first, then the output column, and the
       // columns that stay still line up.
       await session.resizeWindow(56, 32);
-      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 5 && pane.includes(" output") && !pane.includes("Fast mode"), 5_000);
+      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 5 && pane.includes(" output") && !row(pane.split("\n"), "gpt-6.1-terra").includes("⚡︎"), 5_000);
       menu = await session.capturePaneGrid();
       expectOneColumn(menu, " context");
       expectOneColumn(menu, " output");
