@@ -187,6 +187,11 @@ async function waitForWaitJson(ctrl: Controller, sessionId: string, dir: string)
   });
 }
 
+/// fx acks a refused command before it moves the file to rejected/.
+async function waitForRejected(dir: string, id: string) {
+  await waitFor(`${id} kept in rejected/`, () => (existsSync(join(dir, "rejected", `${id}.json`)) ? true : null));
+}
+
 function modeOf(path: string): number {
   return statSync(path).mode & 0o777;
 }
@@ -319,7 +324,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       const symAck = await waitForAck(ctrl, sessionId, dir, "cmd-sym");
       expect(symAck.status).toBe("rejected");
       expect(symAck.reason).toBe("not_a_file");
-      expect(existsSync(join(dir, "rejected", "cmd-sym.json"))).toBe(true);
+      await waitForRejected(dir, "cmd-sym");
 
       // An option label and custom text answer both questions without typing.
       dropCommand(ctrl, sessionId, dir, "cmd-answer", {
@@ -417,7 +422,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       const noIdAck = await waitForAck(ctrl, sessionId, dir, "cmd-allow-no-id");
       expect(noIdAck.status).toBe("rejected");
       expect(noIdAck.reason).toBe("invalid_command");
-      expect(existsSync(join(dir, "rejected", "cmd-allow-no-id.json"))).toBe(true);
+      await waitForRejected(dir, "cmd-allow-no-id");
 
       // A command over the size cap and one whose id is not its file name are
       // refused under the file's name and kept in rejected/.
@@ -425,13 +430,13 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       const bigAck = await waitForAck(ctrl, sessionId, dir, "cmd-too-big");
       expect(bigAck.status).toBe("rejected");
       expect(bigAck.reason).toBe("command_too_large");
-      expect(existsSync(join(dir, "rejected", "cmd-too-big.json"))).toBe(true);
+      await waitForRejected(dir, "cmd-too-big");
       writeFileSync(join(dir, "inbox", ".cmd-renamed.tmp"), ctrl.seal("command", sessionId, JSON.stringify({ id: "cmd-other-name", op: "quit" })));
       renameSync(join(dir, "inbox", ".cmd-renamed.tmp"), join(dir, "inbox", "cmd-renamed.json"));
       const renamedAck = await waitForAck(ctrl, sessionId, dir, "cmd-renamed");
       expect(renamedAck.status).toBe("rejected");
       expect(renamedAck.reason).toBe("id_not_file_name");
-      expect(existsSync(join(dir, "rejected", "cmd-renamed.json"))).toBe(true);
+      await waitForRejected(dir, "cmd-renamed");
       expect(existsSync(join(dir, "wait.json"))).toBe(true);
 
       dropCommand(ctrl, sessionId, dir, "cmd-deny", { op: "answer_approval", request_id: waitState.request_id, decision: "deny" });
@@ -516,7 +521,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       const forgedAck = await waitForAck(ctrl, sessionId, dir, "cmd-forged-shell");
       expect(forgedAck.status).toBe("rejected");
       expect(forgedAck.reason).toBe("bad_signature");
-      expect(existsSync(join(dir, "rejected", "cmd-forged-shell.json"))).toBe(true);
+      await waitForRejected(dir, "cmd-forged-shell");
       expect(gateway.requests.some((request) => request.body.includes(forgedMarker))).toBe(false);
 
       // A command signed with the launch's key applies.
