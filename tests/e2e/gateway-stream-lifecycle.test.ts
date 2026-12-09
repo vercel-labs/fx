@@ -6421,6 +6421,10 @@ describe("gateway stream lifecycle", () => {
     );
     lines[300] = needle;
     writeFileSync(join(root.workspace, "large-result.txt"), `${lines.join("\n")}\n`);
+    writeFileSync(
+      join(root.workspace, ".fx.json"),
+      JSON.stringify({ max_tool_result_bytes: 16 * 1024 }),
+    );
 
     let step = 0;
     let canonicalHandle = "";
@@ -6531,6 +6535,107 @@ describe("gateway stream lifecycle", () => {
       expect(result.stderr).not.toContain("ResultHandleNotFound");
     } finally {
       gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("results over 16 KiB stay inline up to max_tool_result_bytes and over-cap previews keep head and tail across saved and unsaved runs", async () => {
+    const root = createFixtureRoot("result-cap-parity");
+    const tracePath = join(root.root, "trace.log");
+    const underLines = Array.from(
+      { length: 280 },
+      (_, index) => `line ${index.toString().padStart(3, "0")}: ${"u".repeat(76)}`,
+    );
+    underLines[0] = "UNDER_CAP_HEAD_MARKER";
+    underLines[underLines.length - 1] = "UNDER_CAP_TAIL_MARKER";
+    writeFileSync(join(root.workspace, "medium-24k.txt"), `${underLines.join("\n")}\n`);
+
+    const overLines = Array.from(
+      { length: 320 },
+      (_, index) => `line ${index.toString().padStart(3, "0")}: ${"v".repeat(76)}`,
+    );
+    overLines[0] = "OVER_CAP_HEAD_MARKER";
+    overLines[160] = "OVER_CAP_MIDDLE_NEEDLE";
+    overLines[overLines.length - 1] = "OVER_CAP_TAIL_MARKER";
+    writeFileSync(join(root.workspace, "over-cap.txt"), `${overLines.join("\n")}\n`);
+
+    const readOnce = async (file: string, extraArgs: string[]): Promise<{ output: string; queried?: string }> => {
+      let step = 0;
+      let capturedOutput = "";
+      let queriedOutput: string | undefined;
+      const gateway = startGateway((body) => {
+        switch (step++) {
+          case 0:
+            return fakeGatewayToolCall("read_cap_1", "read_file", { path: file });
+          case 1: {
+            capturedOutput = toolResultOutput(body, "read_cap_1");
+            const handle = /<tool_result_handle>([^<]+)<\/tool_result_handle>/.exec(capturedOutput)?.[1];
+            if (handle && file === "over-cap.txt") {
+              return fakeGatewayToolCall("read_mid_1", "read_tool_result", {
+                handle,
+                query: "OVER_CAP_MIDDLE_NEEDLE",
+              });
+            }
+            return fakeGatewayFinalText("RESULT_CAP_OK");
+          }
+          case 2:
+            queriedOutput = toolResultOutput(body, "read_mid_1");
+            return fakeGatewayFinalText("RESULT_CAP_OK");
+          default:
+            return new Response("unexpected request", { status: 500 });
+        }
+      });
+      try {
+        const result = await runFx(
+          ["ask", "--quiet", "--json", ...extraArgs, `Read ${file}`],
+          {
+            cwd: root.workspace,
+            env: fixtureEnv(root, gateway, tracePath),
+            timeoutMs: 15_000,
+          },
+        );
+        expect(result.code).toBe(0);
+        expect(result.stderr).not.toContain("error");
+        expect(result.stderr).not.toContain("ResultHandleNotFound");
+        expect(parseAskJson(result.stdout).output).toContain("RESULT_CAP_OK");
+        return { output: capturedOutput, queried: queriedOutput };
+      } finally {
+        gateway.stop();
+      }
+    };
+
+    try {
+      // >16 KiB and <=64 KiB default cap: inline in full, identical in saved and unsaved runs.
+      const savedUnder = await readOnce("medium-24k.txt", []);
+      const unsavedUnder = await readOnce("medium-24k.txt", ["--no-save"]);
+      expect(savedUnder.output.length).toBeGreaterThan(20 * 1024);
+      expect(savedUnder.output).not.toContain("<tool_result_preview");
+      expect(savedUnder.output).toContain("UNDER_CAP_HEAD_MARKER");
+      expect(savedUnder.output).toContain("UNDER_CAP_TAIL_MARKER");
+      expect(savedUnder.output).toBe(unsavedUnder.output);
+
+      // Over cap (8 KiB): both saved and unsaved fit within cap and preserve head + tail;
+      // saved run also exposes the handle so read_tool_result reaches the omitted middle.
+      writeFileSync(
+        join(root.workspace, ".fx.json"),
+        JSON.stringify({ max_tool_result_bytes: 8 * 1024 }),
+      );
+      const savedOver = await readOnce("over-cap.txt", []);
+      const unsavedOver = await readOnce("over-cap.txt", ["--no-save"]);
+      expect(savedOver.output.length).toBeLessThanOrEqual(8 * 1024);
+      expect(savedOver.output).toContain("<tool_result_preview");
+      expect(savedOver.output).toContain("<tool_result_handle>");
+      expect(savedOver.output).toContain("OVER_CAP_HEAD_MARKER");
+      expect(savedOver.output).toContain("OVER_CAP_TAIL_MARKER");
+      expect(savedOver.output).toContain("omitted ");
+      expect(savedOver.queried).toContain("OVER_CAP_MIDDLE_NEEDLE");
+
+      expect(unsavedOver.output.length).toBeLessThanOrEqual(8 * 1024);
+      expect(unsavedOver.output).not.toContain("<tool_result_handle>");
+      expect(unsavedOver.output).toContain("OVER_CAP_HEAD_MARKER");
+      expect(unsavedOver.output).toContain("OVER_CAP_TAIL_MARKER");
+      expect(unsavedOver.output).toContain("omitted ");
+    } finally {
       rmSync(root.root, { recursive: true, force: true });
     }
   });

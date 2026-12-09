@@ -1117,6 +1117,7 @@ pub fn prepareCapturedToolModelOutput(
             .memory = memory,
         };
     }
+    const effective_cap = tool_result_limits.effectiveInlineCapForTool(tool_call.name, max_tool_result_bytes);
     const required_command_replay = if (capture) |candidate|
         candidate.policy() == .required
     else
@@ -1130,7 +1131,7 @@ pub fn prepareCapturedToolModelOutput(
                 tool_call.name,
                 raw_output.len,
                 try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
-                max_tool_result_bytes,
+                effective_cap,
             );
         }
         if (config.tool_result_dir) |dir| {
@@ -1141,15 +1142,15 @@ pub fn prepareCapturedToolModelOutput(
                 tool_call.name,
                 raw_output.len,
                 try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
-                max_tool_result_bytes,
+                effective_cap,
             );
         }
     }
     const model_output_budget = if (required_command_replay)
-        max_tool_result_bytes -| command_replay_store.model_handle_notice_reserve_bytes
+        effective_cap -| command_replay_store.model_handle_notice_reserve_bytes
     else
-        max_tool_result_bytes;
-    const prepared = try tool_result_limits.prepareModelOutputWithTruncation(
+        effective_cap;
+    const prepared = try tool_result_limits.prepareModelOutputHeadTailWithTruncation(
         arena,
         tool_call.name,
         raw_output,
@@ -2069,7 +2070,7 @@ test "required terminal exec stores large output only as replay" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var cancel = std.atomic.Value(bool).init(false);
-    const body = try arena.alloc(u8, result_store.large_result_threshold_bytes + 1024);
+    const body = try arena.alloc(u8, tool_result_limits.min_configured_tool_result_bytes + 1024);
     @memset(body, 'x');
     const raw_output = try arena.print(
         "exit_code=0\n<stdout>\n{s}\n</stdout>\n",
@@ -2409,7 +2410,7 @@ test "common execution memory does not mark stored read previews as full" {
     try raw.appendNTimes(
         alloc,
         'x',
-        result_store.large_result_threshold_bytes + 128,
+        tool_result_limits.default_max_tool_result_bytes + 128,
     );
     var cancel_flag = std.atomic.Value(bool).init(false);
     const prepared = try prepareToolModelOutput(
@@ -2520,7 +2521,7 @@ test "large result storage persists secret-bearing output verbatim in preview an
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(alloc);
     try raw.appendSlice(alloc, "api_key=super-secret-value" ++ "\n");
-    try raw.appendNTimes(alloc, 'x', result_store.large_result_threshold_bytes + 64);
+    try raw.appendNTimes(alloc, 'x', tool_result_limits.default_max_tool_result_bytes + 64);
 
     var cancel_flag = std.atomic.Value(bool).init(false);
     const prepared = try prepareToolModelOutput(arena, .{
@@ -2540,6 +2541,109 @@ test "large result storage persists secret-bearing output verbatim in preview an
     defer alloc.free(stored);
     try std.testing.expect(std.mem.find(u8, stored, "api_key=super-secret-value") != null);
     try std.testing.expect(std.mem.find(u8, stored, "[redacted]") == null);
+}
+
+test "saved and unsaved sessions give the same view for results under and over the cap" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const saved_cfg: Config = .{
+        .system_prompt = "",
+        .gateway_retry_count = 0,
+        .gateway_chat_url = "",
+        .agent_step_limit = 1,
+        .cancel_flag = &cancel_flag,
+        .tool_result_dir = dir,
+    };
+    const unsaved_cfg: Config = .{
+        .system_prompt = "",
+        .gateway_retry_count = 0,
+        .gateway_chat_url = "",
+        .agent_step_limit = 1,
+        .cancel_flag = &cancel_flag,
+    };
+    const cap = tool_result_limits.default_max_tool_result_bytes;
+
+    // 20 KiB result under 64 KiB cap: saved and unsaved produce the exact same inline view.
+    const under_cap = "UNDER_HEAD\n" ++ text_utils.repeat("u", 20 * 1024) ++ "\nUNDER_TAIL";
+    const saved_under = try prepareToolModelOutput(arena, saved_cfg, cap, toolCall("call_under", "read_file", "{}"), under_cap);
+    const unsaved_under = try prepareToolModelOutput(arena, unsaved_cfg, cap, toolCall("call_under", "read_file", "{}"), under_cap);
+    try std.testing.expect(!saved_under.memory.truncated);
+    try std.testing.expect(!unsaved_under.memory.truncated);
+    try std.testing.expectEqualStrings(unsaved_under.model_output, saved_under.model_output);
+    try std.testing.expectEqualStrings(under_cap, saved_under.model_output);
+    try std.testing.expect(saved_under.memory.output_handle != null);
+
+    // 90 KiB result over 64 KiB cap: both saved and unsaved fit within cap and keep head + tail.
+    const over_cap = "OVER_HEAD_SENTINEL\n" ++ text_utils.repeat("v", 90 * 1024) ++ "\nOVER_TAIL_SENTINEL";
+    const saved_over = try prepareToolModelOutput(arena, saved_cfg, cap, toolCall("call_over", "read_file", "{}"), over_cap);
+    const unsaved_over = try prepareToolModelOutput(arena, unsaved_cfg, cap, toolCall("call_over", "read_file", "{}"), over_cap);
+    try std.testing.expect(saved_over.memory.truncated);
+    try std.testing.expect(unsaved_over.memory.truncated);
+    try std.testing.expect(saved_over.model_output.len <= cap);
+    try std.testing.expect(unsaved_over.model_output.len <= cap);
+    try std.testing.expect(std.mem.find(u8, saved_over.model_output, "OVER_HEAD_SENTINEL") != null);
+    try std.testing.expect(std.mem.find(u8, saved_over.model_output, "OVER_TAIL_SENTINEL") != null);
+    try std.testing.expect(std.mem.find(u8, unsaved_over.model_output, "OVER_HEAD_SENTINEL") != null);
+    try std.testing.expect(std.mem.find(u8, unsaved_over.model_output, "OVER_TAIL_SENTINEL") != null);
+    try std.testing.expect(saved_over.memory.output_handle != null);
+    try std.testing.expect(unsaved_over.memory.output_handle == null);
+}
+
+test "per-tool views keep 24 KiB read_file inline whole and cap large MCP and shell results at 16 KiB head+tail with handle" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const saved_cfg: Config = .{
+        .system_prompt = "",
+        .gateway_retry_count = 0,
+        .gateway_chat_url = "",
+        .agent_step_limit = 1,
+        .cancel_flag = &cancel_flag,
+        .tool_result_dir = dir,
+    };
+    const cap = tool_result_limits.default_max_tool_result_bytes;
+
+    // 24 KiB read_file: model chose the size, so it stays inline whole under 64 KiB cap.
+    const read_body = "READ_24K_HEAD\n" ++ text_utils.repeat("r", 24 * 1024) ++ "\nREAD_24K_TAIL";
+    const read_prepared = try prepareToolModelOutput(arena, saved_cfg, cap, toolCall("call_read_24k", "read_file", "{}"), read_body);
+    try std.testing.expect(!read_prepared.memory.truncated);
+    try std.testing.expectEqualStrings(read_body, read_prepared.model_output);
+    try std.testing.expect(read_prepared.memory.output_handle != null);
+
+    // 100 KiB direct MCP result: unsized external output, capped at 16 KiB head+tail with handle.
+    const mcp_body = "MCP_100K_HEAD\n" ++ text_utils.repeat("m", 100 * 1024) ++ "\nMCP_100K_TAIL";
+    const mcp_prepared = try prepareToolModelOutput(arena, saved_cfg, cap, toolCall("call_mcp_100k", "mcp_fixture_dump", "{}"), mcp_body);
+    try std.testing.expect(mcp_prepared.memory.truncated);
+    try std.testing.expect(mcp_prepared.model_output.len <= 16 * 1024);
+    try std.testing.expect(std.mem.find(u8, mcp_prepared.model_output, "MCP_100K_HEAD") != null);
+    try std.testing.expect(std.mem.find(u8, mcp_prepared.model_output, "MCP_100K_TAIL") != null);
+    try std.testing.expect(std.mem.find(u8, mcp_prepared.model_output, "<tool_result_handle>") != null);
+    try std.testing.expect(mcp_prepared.memory.preview.?.len <= 4 * 1024);
+
+    // 100 KiB shell output: unsized external output, capped at 16 KiB head+tail with handle.
+    const shell_body = "SHELL_100K_HEAD\n" ++ text_utils.repeat("s", 100 * 1024) ++ "\nSHELL_100K_TAIL";
+    const shell_prepared = try prepareToolModelOutput(arena, saved_cfg, cap, toolCall("call_shell_100k", "shell", "{}"), shell_body);
+    try std.testing.expect(shell_prepared.memory.truncated);
+    try std.testing.expect(shell_prepared.model_output.len <= 16 * 1024);
+    try std.testing.expect(std.mem.find(u8, shell_prepared.model_output, "SHELL_100K_HEAD") != null);
+    try std.testing.expect(std.mem.find(u8, shell_prepared.model_output, "SHELL_100K_TAIL") != null);
+    try std.testing.expect(std.mem.find(u8, shell_prepared.model_output, "<tool_result_handle>") != null);
+    try std.testing.expect(shell_prepared.memory.preview.?.len <= 4 * 1024);
 }
 
 test "execution memory persists consumed steering without protocol wrappers" {

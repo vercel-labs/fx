@@ -2,6 +2,7 @@ const std = @import("std");
 const core_types = @import("../shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
+const tool_result_limits = @import("tool_result_limits.zig");
 const result_store = @import("../session/result_store.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const mcp_tool_words = @import("../mcp/tool_words.zig");
@@ -108,7 +109,7 @@ fn call(
 /// without one is it cut to the model's limit here.
 fn resultBytes(ctx: tool_dispatch.DispatchContext) usize {
     if (ctx.session_child_capability != null or ctx.tool_result_dir != null) return result_store.stored_text_max_bytes;
-    return ctx.max_tool_result_bytes;
+    return tool_result_limits.effectiveInlineCap(ctx.max_tool_result_bytes, .unsized_external);
 }
 
 /// What a call of an MCP tool fx can't run says. A toolbox run (`carried_by`

@@ -58,6 +58,7 @@ const image_data = @import("../images/image_data.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const session_event = @import("session_event.zig");
 const result_store = @import("result_store.zig");
+const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const session_log = @import("session_log.zig");
 const session_codec = @import("session_codec.zig");
 const session_layout = @import("session_layout.zig");
@@ -4429,7 +4430,7 @@ pub const Session = struct {
             for (step.tool_results) |*result| {
                 // A result its tool already stored, such as a clipped
                 // read_tool_result page, still gets the commit's preview.
-                if (result.preview == null) result.preview = try result_store.previewText(a, result.output, result_store.preview_bytes);
+                if (result.preview == null) result.preview = try result_store.previewText(a, result.output, result_store.summary_preview_bytes);
                 if (result.output_handle != null) continue;
                 const handle = self.stored_results.get(result.tool_call_id) orelse blk: {
                     const stored = try result_store.storeLargeResultManaged(self.alloc, try self.capabilityLocked(), result.tool_call_id, result.tool_name, result.output);
@@ -8459,7 +8460,7 @@ fn presentStoredResults(src: Source, alloc: Allocator, turn: types.HistoryTurn) 
         const handle = result.output_handle orelse continue;
         if (!result.truncated and result.output.len == result.stored_output_bytes) continue;
         const body = if (result.truncated)
-            try result_store.formatStoredResultOutput(alloc, handle, result.preview orelse "", result.stored_output_bytes)
+            try restoredTruncatedBody(src, alloc, handle, result.*)
         else
             (storedBody(src, alloc, handle, result.stored_output_bytes) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -8473,6 +8474,29 @@ fn presentStoredResults(src: Source, alloc: Allocator, turn: types.HistoryTurn) 
         result.output = body;
     };
     return shown;
+}
+
+/// Rebuilds the model-facing head+tail preview from the stored blob when a
+/// truncated v2 result exceeded the default model cap; falls back to the saved
+/// 4 KiB event preview when the blob is absent or for legacy/small-cap results.
+fn restoredTruncatedBody(src: Source, alloc: Allocator, handle: []const u8, result: types.PersistedToolResult) ![]u8 {
+    const restore_cap = tool_result_limits.effectiveInlineCapForTool(result.tool_name, tool_result_limits.default_max_tool_result_bytes);
+    if (artifact_digest.blobHash(handle) != null and
+        result.stored_output_bytes > restore_cap and
+        result.stored_output_bytes <= result_store.stored_text_max_bytes)
+    {
+        if (storedBody(src, alloc, handle, result.stored_output_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        }) |bytes| {
+            defer alloc.free(bytes);
+            const budget = result_store.storedPreviewBudget(handle, bytes.len, restore_cap);
+            const preview = try result_store.previewHeadTailText(alloc, bytes, budget);
+            defer alloc.free(preview);
+            return result_store.formatStoredResultOutput(alloc, handle, preview, bytes.len);
+        }
+    }
+    return result_store.formatStoredResultOutput(alloc, handle, result.preview orelse "", result.stored_output_bytes);
 }
 
 /// A stored result's whole body, from the blob its handle names, or the
@@ -22979,6 +23003,49 @@ test "a stored result that kept only its preview replays as v1 shows it: wrapped
     const shown = try result_store.formatStoredResultOutput(alloc, "result-shell-0.txt", "the first part", 9000);
     defer alloc.free(shown);
     try testing.expectEqualStrings(shown, restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output);
+}
+
+test "a truncated v2 result saves a 4 KiB preview for older fx and rebuilds its full head+tail preview from the blob on restore" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    try s.beginTurn();
+
+    const body = "HEAD_RESTORE\n" ++ @import("../shared/text_utils.zig").repeat("r", 90 * 1024) ++ "\nTAIL_RESTORE";
+    const cap = tool_result_limits.effectiveInlineCapForTool("shell", tool_result_limits.default_max_tool_result_bytes);
+    const prepared = try result_store.prepareManaged(alloc, try s.childCapability(), "call-1", "shell", body.len, body, cap);
+    defer alloc.free(prepared.model_output);
+    defer alloc.free(@constCast(prepared.memory.output_handle.?));
+    defer alloc.free(@constCast(prepared.memory.preview.?));
+
+    try testing.expectEqual(@as(usize, 4 * 1024), session_event.max_conversation_preview_bytes);
+    try testing.expect(prepared.memory.preview.?.len <= 4 * 1024);
+
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call-1"),
+        .tool_name = @constCast("shell"),
+        .status = .success,
+        .output = @constCast(prepared.model_output),
+        .output_bytes = body.len,
+        .output_handle = @constCast(prepared.memory.output_handle.?),
+        .preview = @constCast(prepared.memory.preview.?),
+        .stored_output_bytes = body.len,
+        .truncated = true,
+    }};
+    var steps: [1]types.ToolExecutionStep = undefined;
+    try s.commitTurn(toolTurn("read big", &results, &steps), types.ConversationLanguage.default());
+
+    var restored = try s.restore(alloc);
+    defer restored.deinit(alloc);
+    const out = restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output;
+    try testing.expectEqualStrings(prepared.model_output, out);
+    try testing.expect(out.len > 4 * 1024 and out.len <= cap);
+    try testing.expect(std.mem.find(u8, out, "HEAD_RESTORE") != null);
+    try testing.expect(std.mem.find(u8, out, "TAIL_RESTORE") != null);
 }
 
 test "an older format's inline result converts as v1's migration stores it: under v1's handle, truncated (D61)" {

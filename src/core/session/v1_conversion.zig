@@ -1286,7 +1286,7 @@ fn storeInline(a: Allocator, execution: *types.ExecutionMemory, stored: *collect
             result.truncated = true;
             result.stored_output_bytes = result.output.len;
         }
-        if (result.preview == null) result.preview = try result_store.previewText(a, result.output, result_store.preview_bytes);
+        if (result.preview == null) result.preview = try result_store.previewText(a, result.output, result_store.summary_preview_bytes);
     };
 }
 

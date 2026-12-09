@@ -10,11 +10,13 @@ const session_child_store = @import("session_child_store.zig");
 const session_codec = @import("session_codec.zig");
 const compactor = @import("../compactor/compactor.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const tool_result_cut_marker = @import("../shared/tool_result_cut_marker.zig");
+const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const large_result_threshold_bytes: usize = 16 * 1024;
-pub const preview_bytes: usize = 4 * 1024;
+pub const summary_preview_bytes: usize = 4 * 1024;
+pub const max_stored_preview_bytes: usize = 64 * 1024;
 pub const read_default_bytes: usize = 8 * 1024;
 pub const read_max_bytes: usize = 64 * 1024;
 pub const full_read_chunk_bytes: usize = 64 * 1024;
@@ -89,8 +91,9 @@ pub fn prepareManaged(
     return prepareAt(alloc, .{ .managed = capability }, tool_call_id, tool_name, output_bytes, durable_output, inline_cap);
 }
 
-/// A large result is stored and the model gets its preview and handle; a small one is kept inline, with the same
-/// handle beside it.
+/// Results at or under `inline_cap` stay inline with a handle to their stored
+/// copy; larger results return a bounded head+tail preview within `inline_cap`
+/// and the handle.
 fn prepareAt(
     alloc: Allocator,
     target: StorageTarget,
@@ -100,8 +103,8 @@ fn prepareAt(
     durable_output: []const u8,
     inline_cap: usize,
 ) !PreparedResult {
-    if (output_bytes > large_result_threshold_bytes or durable_output.len > inline_cap) {
-        return prepareStoredResult(alloc, target, tool_call_id, tool_name, output_bytes, durable_output);
+    if (durable_output.len > inline_cap) {
+        return prepareStoredResult(alloc, target, tool_call_id, tool_name, output_bytes, durable_output, inline_cap);
     }
     return prepareExternallyBackedInlineResult(alloc, target, tool_call_id, tool_name, output_bytes, durable_output);
 }
@@ -118,7 +121,7 @@ fn prepareExternallyBackedInlineResult(
     errdefer alloc.free(handle);
     const model_output = try alloc.dupe(u8, durable_output);
     errdefer alloc.free(model_output);
-    const preview = try previewText(alloc, durable_output, preview_bytes);
+    const preview = try previewText(alloc, durable_output, summary_preview_bytes);
     errdefer alloc.free(preview);
     switch (target) {
         .legacy_dir => |dir| try storeLargeResultAtHandle(
@@ -153,18 +156,26 @@ fn prepareStoredResult(
     tool_name: []const u8,
     output_bytes: usize,
     durable_output: []const u8,
+    inline_cap: usize,
 ) !PreparedResult {
     const handle = try targetHandle(alloc, target, tool_call_id, tool_name, durable_output);
     errdefer alloc.free(handle);
-    const preview = try previewText(alloc, durable_output, preview_bytes);
-    errdefer alloc.free(preview);
+    const preview_budget = storedPreviewBudget(handle, durable_output.len, inline_cap);
+    const model_preview = try previewHeadTailText(alloc, durable_output, preview_budget);
+    defer alloc.free(model_preview);
     const model_output = try formatStoredResultOutput(
         alloc,
         handle,
-        preview,
+        model_preview,
         durable_output.len,
     );
     errdefer alloc.free(model_output);
+    // Keep the persisted event preview within the released 4 KiB session_event limit (R3.5).
+    const saved_preview = if (model_preview.len <= summary_preview_bytes)
+        try alloc.dupe(u8, model_preview)
+    else
+        try previewHeadTailText(alloc, durable_output, summary_preview_bytes);
+    errdefer alloc.free(saved_preview);
     switch (target) {
         .legacy_dir => |dir| try storeLargeResultAtHandle(
             alloc,
@@ -183,7 +194,7 @@ fn prepareStoredResult(
         .model_output = model_output,
         .memory = .{
             .output_handle = handle,
-            .preview = preview,
+            .preview = saved_preview,
             .output_bytes = output_bytes,
             .stored_output_bytes = durable_output.len,
             .truncated = true,
@@ -416,28 +427,43 @@ fn storeLargeResultAtHandleManaged(
     entry.deinit(alloc);
 }
 
+const preview_prefix_head = "<tool_result_preview handle=\"";
+const preview_prefix_mid = "\" stored_bytes=\"";
+const preview_prefix_tail = "\">\n";
 /// What follows the preview in `formatStoredResultOutput`'s block. The handle and the notice after it are
 /// fx's own words, so the last occurrence of this is the one that ends the preview, whatever the preview holds.
 const preview_end = "\n</tool_result_preview>\n<tool_result_handle>";
+const preview_footer = "</tool_result_handle>\n" ++
+    "Full result is stored outside session JSON. Use read_tool_result with this handle to inspect a byte range or literal query.";
+
+pub fn storedResultWrapperBytes(handle: []const u8, stored_bytes: usize) usize {
+    return preview_prefix_head.len + handle.len + preview_prefix_mid.len +
+        tool_result_limits.decimalDigitCount(stored_bytes) + preview_prefix_tail.len +
+        preview_end.len + handle.len + preview_footer.len;
+}
+
+pub fn storedPreviewBudget(handle: []const u8, stored_bytes: usize, inline_cap: usize) usize {
+    const wrapper_bytes = storedResultWrapperBytes(handle, stored_bytes);
+    return @min(inline_cap -| wrapper_bytes, max_stored_preview_bytes);
+}
 
 pub fn formatStoredResultOutput(alloc: Allocator, handle: []const u8, preview: []const u8, stored_bytes: usize) ![]u8 {
     return fmt_rt.allocPrint(
         alloc,
-        "<tool_result_preview handle=\"{s}\" stored_bytes=\"{d}\">\n{s}" ++ preview_end ++ "{s}</tool_result_handle>\n" ++
-            "Full result is stored outside session JSON. Use read_tool_result with this handle to inspect a byte range or literal query.",
+        preview_prefix_head ++ "{s}" ++ preview_prefix_mid ++ "{d}" ++ preview_prefix_tail ++
+            "{s}" ++ preview_end ++ "{s}" ++ preview_footer,
         .{ handle, stored_bytes, preview, handle },
     );
 }
 
-/// The preview that `formatStoredResultOutput` put in `output`: the first `preview_bytes` of the stored
-/// result. Null when `output` is not that block, such as a result kept in the session.
+/// The preview that `formatStoredResultOutput` put in `output`. Null when
+/// `output` is not that block, such as a result kept inline in the session.
 /// (`tests/e2e/mcp-stdio.test.ts` "a project that sets max_tool_result_bytes below a refused call's error
 /// text still sees the cause")
 pub fn storedPreview(output: []const u8) ?[]const u8 {
-    const start_tag = "<tool_result_preview handle=\"";
-    if (!std.mem.startsWith(u8, output, start_tag)) return null;
-    const tag_end = std.mem.find(u8, output, "\">\n") orelse return null;
-    const start = tag_end + "\">\n".len;
+    if (!std.mem.startsWith(u8, output, preview_prefix_head)) return null;
+    const tag_end = std.mem.find(u8, output, preview_prefix_tail) orelse return null;
+    const start = tag_end + preview_prefix_tail.len;
     const end = std.mem.findLast(u8, output, preview_end) orelse return null;
     if (end < start) return null;
     return output[start..end];
@@ -635,6 +661,24 @@ pub fn deleteManaged(
 
 pub fn previewText(alloc: Allocator, text: []const u8, max_bytes: usize) ![]u8 {
     return try alloc.dupe(u8, text_utils.utf8PrefixByBytes(text, max_bytes));
+}
+
+/// Returns an owned head+tail preview fitting within `max_bytes`, with an
+/// omission marker showing exact omitted and total byte counts.
+pub fn previewHeadTailText(alloc: Allocator, text: []const u8, max_bytes: usize) ![]u8 {
+    if (text.len <= max_bytes) return alloc.dupe(u8, text);
+    const digits = tool_result_limits.decimalDigitCount(text.len);
+    const marker_max_bytes = tool_result_cut_marker.omission_marker_start.len +
+        digits + tool_result_cut_marker.omission_marker_mid.len +
+        digits + tool_result_cut_marker.omission_marker_end.len;
+    const split = tool_result_limits.planHeadTailSplit(text, max_bytes, marker_max_bytes) orelse {
+        return alloc.dupe(u8, text_utils.utf8PrefixByBytes(text, max_bytes));
+    };
+    return fmt_rt.allocPrint(
+        alloc,
+        "{s}" ++ tool_result_cut_marker.omission_marker_format ++ "{s}",
+        .{ text[0..split.head_end], split.omitted_bytes, text.len, text[split.tail_start..] },
+    );
 }
 
 /// The handle `storeLargeResultManaged` gives `text`: the name holds the call
@@ -855,14 +899,15 @@ test "large result storage creates stable handle and bounded preview" {
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
 
-    var bytes: [large_result_threshold_bytes + 128]u8 = @splat('x');
+    var bytes: [tool_result_limits.default_max_tool_result_bytes + 128]u8 = @splat('x');
     const prepared = try prepare(alloc, dir, "call/1", "run_command", bytes.len, bytes[0..], 64 * 1024);
     defer alloc.free(prepared.model_output);
     defer alloc.free(@constCast(prepared.memory.output_handle.?));
     defer alloc.free(@constCast(prepared.memory.preview.?));
 
     try std.testing.expect(prepared.memory.truncated);
-    try std.testing.expect(prepared.memory.preview.?.len <= preview_bytes);
+    try std.testing.expect(prepared.model_output.len <= 64 * 1024);
+    try std.testing.expect(prepared.memory.preview.?.len <= max_stored_preview_bytes);
     try std.testing.expect(std.mem.find(u8, prepared.model_output, prepared.memory.output_handle.?) != null);
 
     const again = try prepare(alloc, dir, "call/1", "run_command", bytes.len, bytes[0..], 64 * 1024);
@@ -879,7 +924,7 @@ test "a v2 session stores results and images as blobs named by their hash (D44)"
     var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
     defer capability.deinit();
 
-    var bytes: [large_result_threshold_bytes + 128]u8 = @splat('x');
+    var bytes: [tool_result_limits.default_max_tool_result_bytes + 128]u8 = @splat('x');
     bytes[3] = '\n';
     const prepared = try prepareManaged(alloc, &capability, "call/1", "run_command", bytes.len, bytes[0..], 64 * 1024);
     defer alloc.free(prepared.model_output);
@@ -1054,11 +1099,13 @@ test "a stored preview keeps complete codepoints" {
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
     const stored_text = "x" ++ text_utils.repeat("\xc3\xa9", 8200);
-    const stored = try prepare(alloc, dir, "call/3", "run_command", stored_text.len, stored_text, 64 * 1024);
+    const stored = try prepare(alloc, dir, "call/3", "run_command", stored_text.len, stored_text, 4 * 1024);
     defer alloc.free(stored.model_output);
     defer alloc.free(@constCast(stored.memory.output_handle.?));
     defer alloc.free(@constCast(stored.memory.preview.?));
-    try std.testing.expectEqual(@as(usize, preview_bytes - 1), stored.memory.preview.?.len);
+    try std.testing.expect(stored.memory.truncated);
+    try std.testing.expect(stored.model_output.len <= 4 * 1024);
+    try std.testing.expect(std.mem.startsWith(u8, stored.memory.preview.?, "x\xc3\xa9"));
     try std.testing.expect(std.mem.endsWith(u8, stored.memory.preview.?, "\xc3\xa9"));
     try std.testing.expect(std.unicode.utf8ValidateSlice(stored.memory.preview.?));
 }
@@ -1070,7 +1117,7 @@ test "large result handles never expose token-shaped call ids" {
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
 
-    var bytes: [large_result_threshold_bytes + 1]u8 = @splat('x');
+    var bytes: [2 * 1024]u8 = @splat('x');
     const secret_id = "sk-abcdefghijklmnop";
     const prepared = try prepare(
         alloc,
@@ -1079,7 +1126,7 @@ test "large result handles never expose token-shaped call ids" {
         "read_file",
         bytes.len,
         bytes[0..],
-        bytes.len,
+        1024,
     );
     defer alloc.free(prepared.model_output);
     defer alloc.free(@constCast(prepared.memory.output_handle.?));
@@ -1113,7 +1160,7 @@ fn expectLargeResultPreparationLeavesNoOrphan(route: PrepareRoute) !void {
     );
     defer capability.deinit();
 
-    var bytes: [large_result_threshold_bytes + 128]u8 = @splat('x');
+    var bytes: [2 * 1024]u8 = @splat('x');
     var reached_success = false;
     var fail_index: usize = 0;
     while (fail_index < 128) : (fail_index += 1) {
@@ -1130,7 +1177,7 @@ fn expectLargeResultPreparationLeavesNoOrphan(route: PrepareRoute) !void {
                 "read_file",
                 bytes.len,
                 bytes[0..],
-                bytes.len,
+                1024,
             ),
             .managed => prepareManaged(
                 alloc,
@@ -1139,7 +1186,7 @@ fn expectLargeResultPreparationLeavesNoOrphan(route: PrepareRoute) !void {
                 "read_file",
                 bytes.len,
                 bytes[0..],
-                bytes.len,
+                1024,
             ),
         };
         if (prepared_result) |prepared| {
@@ -1189,7 +1236,7 @@ fn expectExistingLargeResultSurvivesPreparationFailure(
     );
     defer capability.deinit();
 
-    var bytes: [large_result_threshold_bytes + 128]u8 = @splat('x');
+    var bytes: [2 * 1024]u8 = @splat('x');
     const seeded_handle = try storeLargeResultManaged(
         base,
         &capability,
@@ -1216,7 +1263,7 @@ fn expectExistingLargeResultSurvivesPreparationFailure(
                 "read_file",
                 bytes.len,
                 bytes[0..],
-                bytes.len,
+                1024,
             ),
             .managed => prepareManaged(
                 alloc,
@@ -1225,7 +1272,7 @@ fn expectExistingLargeResultSurvivesPreparationFailure(
                 "read_file",
                 bytes.len,
                 bytes[0..],
-                bytes.len,
+                1024,
             ),
         };
         if (prepared_result) |prepared| {
@@ -1667,4 +1714,102 @@ test "stored tool images round trip and reject changed artifacts" {
     entry.deinit(alloc);
     try std.testing.expectError(error.ImageArtifactChanged, loadToolImages(alloc, &capability, handle));
     try std.testing.expectError(error.InvalidHandle, loadToolImages(alloc, &capability, "image-result-../../elsewhere"));
+}
+
+test "result under inline cap stays inline with a handle for 20 KiB output" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    const body = "HEAD_20K\n" ++ text_utils.repeat("a", 20 * 1024) ++ "\nTAIL_20K";
+    const prepared = try prepare(alloc, dir, "call-20k", "read_file", body.len, body, 64 * 1024);
+    defer alloc.free(prepared.model_output);
+    defer if (prepared.memory.output_handle) |handle| alloc.free(@constCast(handle));
+    defer if (prepared.memory.preview) |preview| alloc.free(@constCast(preview));
+
+    try std.testing.expect(!prepared.memory.truncated);
+    try std.testing.expectEqualStrings(body, prepared.model_output);
+    const handle = prepared.memory.output_handle orelse return error.TestExpectedResultHandle;
+    const whole = try readWhole(alloc, dir, handle);
+    defer alloc.free(whole);
+    try std.testing.expectEqualStrings(body, whole);
+}
+
+test "result over inline cap shows head and tail with byte counts and handle within cap" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    const body = "HEAD_LOG_LINE\n" ++ text_utils.repeat("x", 90 * 1024) ++ "\nTAIL_LOG_LINE";
+    for ([_]usize{ 64 * 1024, 2000 }) |cap| {
+        const prepared = try prepare(alloc, dir, "call-over-cap", "read_file", body.len, body, cap);
+        defer alloc.free(prepared.model_output);
+        defer alloc.free(@constCast(prepared.memory.output_handle.?));
+        defer alloc.free(@constCast(prepared.memory.preview.?));
+
+        try std.testing.expect(prepared.memory.truncated);
+        try std.testing.expect(prepared.model_output.len <= cap);
+        try std.testing.expect(std.mem.find(u8, prepared.model_output, "HEAD_LOG_LINE") != null);
+        try std.testing.expect(std.mem.find(u8, prepared.model_output, "TAIL_LOG_LINE") != null);
+        try std.testing.expect(std.mem.find(u8, prepared.model_output, "omitted ") != null);
+        try std.testing.expect(std.mem.find(u8, prepared.model_output, "<tool_result_handle>") != null);
+        try std.testing.expect(std.mem.find(u8, prepared.model_output, prepared.memory.output_handle.?) != null);
+        const extracted = storedPreview(prepared.model_output) orelse return error.TestExpectedStoredPreview;
+        try std.testing.expect(std.mem.find(u8, extracted, "HEAD_LOG_LINE") != null);
+        try std.testing.expect(std.mem.find(u8, extracted, "TAIL_LOG_LINE") != null);
+        try std.testing.expect(prepared.memory.preview.?.len <= summary_preview_bytes);
+        if (cap <= summary_preview_bytes) {
+            try std.testing.expectEqualStrings(prepared.memory.preview.?, extracted);
+        } else {
+            try std.testing.expect(extracted.len > summary_preview_bytes);
+        }
+    }
+}
+
+test "head and tail preview stays valid utf8 on multi-byte boundaries" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    const body = "H" ++ text_utils.repeat("\xc3\xa9", 5000) ++ "T";
+    for ([_]usize{ 1024, 1025, 2048, 2049 }) |cap| {
+        const prepared = try prepare(alloc, dir, "call-utf8", "read_file", body.len, body, cap);
+        defer alloc.free(prepared.model_output);
+        defer alloc.free(@constCast(prepared.memory.output_handle.?));
+        defer alloc.free(@constCast(prepared.memory.preview.?));
+
+        try std.testing.expect(prepared.memory.truncated);
+        try std.testing.expect(prepared.model_output.len <= cap);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(prepared.memory.preview.?));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(prepared.model_output));
+        try std.testing.expect(std.mem.startsWith(u8, prepared.memory.preview.?, "H\xc3\xa9"));
+        try std.testing.expect(std.mem.endsWith(u8, prepared.memory.preview.?, "\xc3\xa9T"));
+    }
+}
+
+test "saved event preview stays within released 4 KiB limit while model output uses inline cap" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    const body = "HEAD_COMPAT\n" ++ text_utils.repeat("z", 90 * 1024) ++ "\nTAIL_COMPAT";
+    const prepared = try prepare(alloc, dir, "call-compat", "read_file", body.len, body, 64 * 1024);
+    defer alloc.free(prepared.model_output);
+    defer alloc.free(@constCast(prepared.memory.output_handle.?));
+    defer alloc.free(@constCast(prepared.memory.preview.?));
+
+    try std.testing.expect(prepared.memory.truncated);
+    try std.testing.expect(prepared.model_output.len > 4 * 1024);
+    try std.testing.expect(prepared.model_output.len <= 64 * 1024);
+    try std.testing.expect(prepared.memory.preview.?.len <= 4 * 1024);
+    try std.testing.expect(std.mem.find(u8, prepared.memory.preview.?, "HEAD_COMPAT") != null);
+    try std.testing.expect(std.mem.find(u8, prepared.memory.preview.?, "TAIL_COMPAT") != null);
 }

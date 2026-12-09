@@ -651,10 +651,38 @@ fn withoutDataIn(scratch: Allocator, text: []const u8) Allocator.Error![]const u
     var from: usize = 0;
     while (std.mem.find(u8, body[from..], data_label)) |found| {
         const at = from + found;
-        if (try isJsonOrPrefixIn(scratch, body[at + data_label.len ..])) return text[0..at];
+        const rest = body[at + data_label.len ..];
+        if (try isJsonOrPrefixIn(scratch, rest)) return text[0..at];
+        if (beforeInlineMarker(rest)) |head_rest| {
+            if (try isJsonOrPrefixIn(scratch, head_rest)) return text[0..at];
+        }
         from = at + 1;
     }
     return text;
+}
+
+const MarkerSpan = struct {
+    start: usize,
+    end: usize,
+};
+
+fn findSingleLineMarker(text: []const u8, start_prefix: []const u8, end_suffix: []const u8) ?MarkerSpan {
+    const start = std.mem.findLast(u8, text, start_prefix) orelse return null;
+    const after_start = start + start_prefix.len;
+    const end_rel = std.mem.find(u8, text[after_start..], end_suffix) orelse return null;
+    const end = after_start + end_rel + end_suffix.len;
+    if (std.mem.findScalar(u8, text[after_start .. after_start + end_rel], '\n') != null) return null;
+    return .{ .start = start, .end = end };
+}
+
+fn beforeInlineMarker(text: []const u8) ?[]const u8 {
+    if (findSingleLineMarker(text, tool_result_cut_marker.omission_marker_start, tool_result_cut_marker.omission_marker_end)) |span| {
+        return text[0..span.start];
+    }
+    if (findSingleLineMarker(text, tool_result_cut_marker.cut_marker_start, tool_result_cut_marker.cut_marker_end)) |span| {
+        return text[0..span.start];
+    }
+    return null;
 }
 
 /// `text` without the one-line marker `truncateText` ends a cut text with.
@@ -719,13 +747,30 @@ fn wantedType(after_want: []const u8) ?[]const u8 {
     return if (want.len == 0) null else want;
 }
 
+fn isSingleTruncatedIssueObject(head: []const u8, tail: []const u8) bool {
+    return std.mem.count(u8, head, "{") == 1 and
+        std.mem.count(u8, head, "}") == 0 and
+        std.mem.count(u8, tail, "{") == 0 and
+        std.mem.count(u8, tail, "}") == 1;
+}
+
 /// The TypeScript SDK sends zod's issues as a JSON array:
 /// `[{"code":"invalid_type","expected":"number","received":"string","path":["limit"]}]`.
 fn writeZodRejectionsIn(scratch: Allocator, writer: *std.Io.Writer, message: []const u8) Allocator.Error!bool {
     const open = std.mem.findScalar(u8, message, '[') orelse return false;
     const close = std.mem.findScalarLast(u8, message, ']') orelse return false;
     if (close <= open) return false;
-    const issues_json = message[open .. close + 1];
+    const raw_issues_json = message[open .. close + 1];
+    const collapsed = if (findSingleLineMarker(raw_issues_json, tool_result_cut_marker.omission_marker_start, tool_result_cut_marker.omission_marker_end) orelse
+        findSingleLineMarker(raw_issues_json, tool_result_cut_marker.cut_marker_start, tool_result_cut_marker.cut_marker_end)) |span|
+    blk: {
+        const head = raw_issues_json[0..span.start];
+        const tail = raw_issues_json[span.end..];
+        if (!isSingleTruncatedIssueObject(head, tail)) break :blk null;
+        break :blk try std.mem.concat(scratch, u8, &.{ head, " ... ", tail });
+    } else null;
+    defer if (collapsed) |buf| scratch.free(buf);
+    const issues_json = collapsed orelse raw_issues_json;
     // The list is text in the message, which `server_json_depth.require` never saw, and a deep parse costs many times its bytes.
     if (json_depth.exceedsDepth(issues_json, server_json_depth.max_server_json_depth)) return false;
     // The issues are only read here, and their text is copied into `writer`, so the parse stays in the scratch allocator.

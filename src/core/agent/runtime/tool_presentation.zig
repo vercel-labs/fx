@@ -4587,11 +4587,13 @@ test "cancelled shell wait names the observation instead of the process" {
 const zod_limit_issue = "{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"]}";
 const limit_cause = "arguments rejected: limit is a string, the schema wants a number";
 
-/// The text a refused MCP call gives the model, as the result cap's store gives it back: the first
-/// `preview_bytes` of `text` in a preview block, because `text` is over the cap.
+/// The text a refused MCP call gives the model when over the cap: a head+tail
+/// preview within `cap` wrapped in a preview block.
 fn storedFailureText(arena: Allocator, text: []const u8) ![]const u8 {
-    const head = try result_store.previewText(arena, text, result_store.preview_bytes);
-    return result_store.formatStoredResultOutput(arena, "result-mcp-aaaa-bbbb.txt", head, text.len);
+    const handle = "result-mcp-aaaa-bbbb.txt";
+    const budget = result_store.storedPreviewBudget(handle, text.len, 2000);
+    const preview = try result_store.previewHeadTailText(arena, text, budget);
+    return result_store.formatStoredResultOutput(arena, handle, preview, text.len);
 }
 
 fn mcpFailureDetail(arena: Allocator, safe_result: []const u8) !?[]const u8 {
@@ -4636,7 +4638,7 @@ test "failure status detail names the cause of a zod message that alone is over 
         "MCP protocol error -32602: Invalid arguments: [{{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"message\":\"{s}\"}}]",
         .{filler},
     );
-    try std.testing.expect(text.len > 2000 and text.len < result_store.preview_bytes);
+    try std.testing.expect(text.len > 2000);
     try std.testing.expectEqualStrings(limit_cause, (try mcpFailureDetail(arena, try storedFailureText(arena, text))).?);
 }
 
@@ -4648,7 +4650,7 @@ test "failure status detail never shows the preview block of a stored refusal" {
     var list: std.Io.Writer.Allocating = .init(arena);
     for (0..60) |_| try list.writer.print("{s},", .{zod_limit_issue});
     const cut = try arena.print("MCP protocol error -32602: Invalid arguments: [{s}{{}}]", .{list.written()});
-    try std.testing.expect(cut.len > result_store.preview_bytes);
+    try std.testing.expect(cut.len > 2000);
     try std.testing.expectEqualStrings(
         "the server rejected the call's parameters (-32602)",
         (try mcpFailureDetail(arena, try storedFailureText(arena, cut))).?,

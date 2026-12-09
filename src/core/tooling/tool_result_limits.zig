@@ -7,7 +7,36 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;
 
 pub const default_max_tool_result_bytes: usize = 64 * 1024;
+pub const unsized_tool_view_max_bytes: usize = 16 * 1024;
 pub const min_configured_tool_result_bytes: usize = 1024;
+
+pub const ToolOutputSizing = enum {
+    /// Tools whose output size the model chose or requested directly (`read_file`,
+    /// `web_fetch`, `read_tool_result`, etc.): shown whole up to `max_tool_result_bytes`.
+    model_sized,
+    /// Tools whose output size the model did not choose in advance (`shell` snapshots
+    /// and direct MCP tool calls): bounded to `unsized_tool_view_max_bytes` of
+    /// head+tail with a handle when stored.
+    unsized_external,
+};
+
+pub fn toolOutputSizing(tool_name: []const u8) ToolOutputSizing {
+    if (std.mem.eql(u8, tool_name, "shell") or types.isMcpToolName(tool_name)) {
+        return .unsized_external;
+    }
+    return .model_sized;
+}
+
+pub fn effectiveInlineCap(max_tool_result_bytes: usize, sizing: ToolOutputSizing) usize {
+    return switch (sizing) {
+        .model_sized => max_tool_result_bytes,
+        .unsized_external => @min(max_tool_result_bytes, unsized_tool_view_max_bytes),
+    };
+}
+
+pub fn effectiveInlineCapForTool(tool_name: []const u8, max_tool_result_bytes: usize) usize {
+    return effectiveInlineCap(max_tool_result_bytes, toolOutputSizing(tool_name));
+}
 
 pub fn resolveMaxToolResultBytes(setting: ?usize, default_value: usize) usize {
     return setting orelse default_value;
@@ -73,6 +102,97 @@ pub fn prepareModelOutputWithTruncation(
     return .{
         .model_output = try alloc.dupe(u8, capped),
         .truncated = true,
+    };
+}
+
+/// Sanitizes `raw` and, when it exceeds `max_bytes`, keeps head + tail with a
+/// middle truncation marker naming the omitted and total byte counts.
+/// The caller owns `model_output`.
+pub fn prepareModelOutputHeadTailWithTruncation(
+    alloc: Allocator,
+    tool_name: []const u8,
+    raw: []const u8,
+    max_bytes: usize,
+) error{OutOfMemory}!PreparedModelOutput {
+    var scratch_impl = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_impl.deinit();
+    const scratch = scratch_impl.allocator();
+
+    const sanitized = try text_utils.sanitizeModelText(scratch, raw);
+    if (sanitized.len <= max_bytes) return .{
+        .model_output = try alloc.dupe(u8, sanitized),
+        .truncated = false,
+    };
+    const total_digits = decimalDigitCount(sanitized.len);
+    const cap_digits = decimalDigitCount(max_bytes);
+    const marker_max_bytes = tool_result_cut_marker.cut_marker_start.len +
+        tool_name.len + ": omitted ".len + total_digits + " of ".len +
+        total_digits + " bytes; cap is ".len + cap_digits +
+        tool_result_cut_marker.cut_marker_end.len;
+    const split = planHeadTailSplit(sanitized, max_bytes, marker_max_bytes) orelse {
+        const capped = try truncateText(scratch, .{
+            .text = sanitized,
+            .max_bytes = max_bytes,
+            .marker = try scratch.print(
+                tool_result_cut_marker.cut_marker_format,
+                .{ tool_name, sanitized.len, max_bytes },
+            ),
+            .trace_scope = "tool",
+            .trace_label = tool_name,
+        });
+        return .{
+            .model_output = try alloc.dupe(u8, capped),
+            .truncated = true,
+        };
+    };
+    debug_trace.logfDynamic(
+        "tool",
+        "model-facing tool result truncated label={s} original_bytes={d} cap_bytes={d}",
+        .{ tool_name, sanitized.len, max_bytes },
+    );
+    const marker = try scratch.print(
+        tool_result_cut_marker.head_tail_cut_marker_format,
+        .{ tool_name, split.omitted_bytes, sanitized.len, max_bytes },
+    );
+    return .{
+        .model_output = try std.mem.concat(alloc, u8, &.{
+            sanitized[0..split.head_end],
+            marker,
+            sanitized[split.tail_start..],
+        }),
+        .truncated = true,
+    };
+}
+
+pub fn decimalDigitCount(value: usize) usize {
+    var count: usize = 1;
+    var remaining = value;
+    while (remaining >= 10) : (remaining /= 10) {
+        count += 1;
+    }
+    return count;
+}
+
+pub const HeadTailSplit = struct {
+    head_end: usize,
+    tail_start: usize,
+    omitted_bytes: usize,
+};
+
+/// Splits `text` into rune-safe head and tail slices leaving room for a middle
+/// marker of at most `marker_max_bytes` bytes. Returns null when `max_bytes`
+/// cannot fit the marker alongside any content.
+pub fn planHeadTailSplit(text: []const u8, max_bytes: usize, marker_max_bytes: usize) ?HeadTailSplit {
+    if (text.len <= max_bytes or max_bytes <= marker_max_bytes) return null;
+    const retained_bytes = max_bytes - marker_max_bytes;
+    const head_bytes = (retained_bytes + 1) / 2;
+    const tail_bytes = retained_bytes - head_bytes;
+    const head_end = text_utils.utf8BackwardBoundary(text, head_bytes);
+    const tail_start = text_utils.utf8ForwardBoundary(text, text.len - tail_bytes);
+    return .{
+        .head_end = head_end,
+        .tail_start = tail_start,
+        .omitted_bytes = tail_start - head_end,
     };
 }
 
@@ -229,5 +349,20 @@ test "prepareModelOutput keeps complete codepoints at the cap" {
         const prefix = output[0..marker_start];
         try std.testing.expect(std.unicode.utf8ValidateSlice(prefix));
         try std.testing.expect(std.mem.endsWith(u8, prefix, "\xc3\xa9"));
+    }
+}
+
+test "prepareModelOutputHeadTailWithTruncation keeps head, tail, and valid utf8 within cap" {
+    const alloc = std.testing.allocator;
+    const text = "HEAD_" ++ text_utils.repeat("\xc3\xa9", 1000) ++ "_TAIL";
+    for ([_]usize{ 512, 513, 1024, 1025 }) |cap| {
+        const prepared = try prepareModelOutputHeadTailWithTruncation(alloc, "read_file", text, cap);
+        defer alloc.free(prepared.model_output);
+        try std.testing.expect(prepared.truncated);
+        try std.testing.expect(prepared.model_output.len <= cap);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(prepared.model_output));
+        try std.testing.expect(std.mem.startsWith(u8, prepared.model_output, "HEAD_\xc3\xa9"));
+        try std.testing.expect(std.mem.endsWith(u8, prepared.model_output, "\xc3\xa9_TAIL"));
+        try std.testing.expect(std.mem.find(u8, prepared.model_output, "omitted ") != null);
     }
 }

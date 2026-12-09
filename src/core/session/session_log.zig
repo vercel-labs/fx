@@ -2299,7 +2299,7 @@ fn externalizeExecutionResults(
                 result.preview = try result_store.previewText(
                     alloc,
                     result.output,
-                    result_store.preview_bytes,
+                    result_store.summary_preview_bytes,
                 );
             }
         }

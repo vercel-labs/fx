@@ -822,7 +822,7 @@ test "large web_search result is previewed and available through read_tool_resul
     var output: std.ArrayList(u8) = .empty;
     defer output.deinit(alloc);
     try output.appendSlice(alloc, "search preview\nneedle from full search result\n");
-    try output.appendNTimes(alloc, 'x', result_store.large_result_threshold_bytes + 64);
+    try output.appendNTimes(alloc, 'x', 2 * 1024);
 
     const prepared = try result_store.prepare(alloc, dir, "call_search", "web_search", output.items.len, output.items, 1024);
     defer alloc.free(@constCast(prepared.model_output));
