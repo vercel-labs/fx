@@ -10447,6 +10447,9 @@ fn processQueuedPromptLoop(
         selected_fast_mode;
     var fast_unavailable_notified = false;
     var ultrafast_unconfirmed_notified = false;
+    // The notice waits until the reply it is about has shown.
+    var ultrafast_notice_pending = false;
+    defer if (ultrafast_notice_pending) debug_trace.logf("agent", "dropped the unconfirmed Ultrafast notice: its reply never showed", .{});
     // Attachment pixel sizes probed during this turn, so each step does not
     // reread every attachment snapshot. Entries live in the turn arena.
     var attachment_dimensions: image_attachments.AttachmentDimensionCache = .empty;
@@ -11773,6 +11776,7 @@ fn processQueuedPromptLoop(
                 }
                 if (reconciliation_tool_violation) {
                     try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+                    try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
                     try finishUncertainToolReview(
                         deps,
                         &request_recovery,
@@ -11794,6 +11798,7 @@ fn processQueuedPromptLoop(
                     restorePromptAfterTerminalFailure(deps, job, config);
                 }
                 try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+                try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
                 const failed_assistant_source = stream_ctx.interruption_source_or("");
                 if (stop_state.retained_candidate != null) {
                     try copyLatestStopPartial(
@@ -11883,7 +11888,7 @@ fn processQueuedPromptLoop(
                     debug_trace.eventf("gateway", "ultrafast_served_tier", step_ctx, "requested=ultrafast served={s}", .{if (completion.service_tier) |tier| @tagName(tier) else "unconfirmed"});
                     if (completion.service_tier != .ultrafast and !ultrafast_unconfirmed_notified) {
                         ultrafast_unconfirmed_notified = true;
-                        try deps.push_text(deps.ctx, .{ .operational = "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n" });
+                        ultrafast_notice_pending = true;
                     }
                 }
                 agent.observeUsage(completion.usage);
@@ -11966,6 +11971,7 @@ fn processQueuedPromptLoop(
                     .keep,
                 );
                 try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+                try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
                 try finishUncertainToolReview(
                     deps,
                     &request_recovery,
@@ -12422,6 +12428,7 @@ fn processQueuedPromptLoop(
 
             try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
             try runtime_assistant_stream.finishAssistantTail(&stream_ctx);
+            try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
 
             const partial_assistant = if (attempt_disposition == .completed)
                 stream_ctx.accepted_source_or(attempt_completion.content orelse "")
@@ -12546,6 +12553,7 @@ fn processQueuedPromptLoop(
                         });
                         // The streamed rows settle as calls that never ran.
                         if (stream_ctx.saw_tool_start) recovery_has_unexecuted_tool_start = true;
+                        try breakOpenStreamLine(deps, &stream_ctx);
                         if (!feedback) {
                             try finishFailedTurnWithNotice(
                                 deps,
@@ -13135,6 +13143,7 @@ fn processQueuedPromptLoop(
             try stream_ctx.accept_staged_response_language();
             try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
             try runtime_assistant_stream.finishAssistantTail(&stream_ctx);
+            try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
         }
         if (output_limit_action) |action| if (action != .end_turn) {
             const calls = cut_reply.?;
@@ -13204,7 +13213,7 @@ fn processQueuedPromptLoop(
             // dropped, text after a cut call's start, or text before a start
             // that shows no row. A tool row or a newline at the text's end
             // already ended the line, so no blank line follows them.
-            if (stream_ctx.saw_visible_text and !stream_ctx.last_byte_was_newline) try deps.push_text(deps.ctx, .{ .operational = "\n" });
+            try breakOpenStreamLine(deps, &stream_ctx);
             try deps.push_text(deps.ctx, .{ .operational = notice });
             try deps.push_text(deps.ctx, .{ .operational = "\n" });
             // Tool activity ends an answer the model was continuing: its text
@@ -16545,6 +16554,31 @@ fn processQueuedPromptLoop(
         "step_limit",
         .step_limited,
     );
+}
+
+/// Ends the line the stream's last shown byte left open, so the notice that
+/// follows starts a line of its own: cut text, or text before a call the
+/// provider dropped or could not read. A tool row or a newline at the
+/// text's end already ended the line, so no blank line follows them. The
+/// break is recorded, so a second notice in the same reply adds none.
+fn breakOpenStreamLine(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assistant_stream.StreamChunkContext) !void {
+    if (!stream_ctx.saw_visible_text or stream_ctx.last_byte_was_newline) return;
+    try deps.push_text(deps.ctx, .{ .operational = "\n" });
+    stream_ctx.last_byte_was_newline = true;
+}
+
+const ultrafast_unconfirmed_notice = "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n";
+
+/// Shows the notice that Gateway did not confirm Ultrafast once the reply it
+/// is about has shown: after each flush of the stream, and not while the
+/// reply's text is still held for the language check.
+fn showPendingUltrafastNotice(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assistant_stream.StreamChunkContext, pending: *bool) !void {
+    if (!pending.* or stream_ctx.response_language_staging()) return;
+    pending.* = false;
+    try breakOpenStreamLine(deps, stream_ctx);
+    try deps.push_text(deps.ctx, .{ .operational = ultrafast_unconfirmed_notice });
+    // The notice ends its own line.
+    if (stream_ctx.saw_visible_text) stream_ctx.last_byte_was_newline = true;
 }
 
 fn finishFailedTurnWithNotice(

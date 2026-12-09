@@ -381,7 +381,8 @@ pub const StreamChunkContext = struct {
         };
     }
 
-    fn response_language_staging(self: *const StreamChunkContext) bool {
+    /// Text of the reply is held for the language check and has not shown yet.
+    pub fn response_language_staging(self: *const StreamChunkContext) bool {
         return self.response_language_expected != null and
             !self.response_language_accepted;
     }

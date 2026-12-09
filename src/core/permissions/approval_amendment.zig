@@ -127,7 +127,7 @@ pub const State = struct {
 
     pub fn deleteWordRight(self: *State) void {
         const slot = self.activeSlot() orelse return;
-        const end = text_boundaries.nextWordDeleteEnd(slot.draft.items, slot.cursor.*);
+        const end = text_boundaries.nextWordEnd(slot.draft.items, slot.cursor.*);
         _ = edit_contract.deleteRange(slot.draft, slot.cursor, slot.cursor.*, end);
     }
 
@@ -297,6 +297,9 @@ test "approval amendment edits terminal characters and navigation keys" {
     amendment.begin(2);
     try amendment.insertSlice(alloc, "alpha beta 👨‍👩‍👧‍👦");
     amendment.cursorWordLeft();
+    try std.testing.expectEqual(@as(usize, "alpha ".len), amendment.cursorForChoice(2));
+    amendment.cursorEnd();
+    amendment.cursorLeft();
     try std.testing.expectEqual(@as(usize, "alpha beta ".len), amendment.cursorForChoice(2));
     amendment.deleteNext();
     try std.testing.expectEqualStrings("alpha beta ", amendment.draftForChoice(2));
@@ -327,16 +330,16 @@ test "approval amendment applies word and logical line deletions to either draft
         try amendment.insertSlice(alloc, "one two\nthree four");
         amendment.cursorHome();
         amendment.deleteWordRight();
-        try std.testing.expectEqualStrings("two\nthree four", amendment.draftForChoice(choice));
+        try std.testing.expectEqualStrings(" two\nthree four", amendment.draftForChoice(choice));
 
         amendment.cursorEnd();
         amendment.cursorWordLeft();
         amendment.deleteToLineStart();
-        try std.testing.expectEqualStrings("two\nfour", amendment.draftForChoice(choice));
-        try std.testing.expectEqual(@as(usize, "two\n".len), amendment.cursorForChoice(choice));
+        try std.testing.expectEqualStrings(" two\nfour", amendment.draftForChoice(choice));
+        try std.testing.expectEqual(@as(usize, " two\n".len), amendment.cursorForChoice(choice));
 
         amendment.deleteToLineEnd();
-        try std.testing.expectEqualStrings("two\n", amendment.draftForChoice(choice));
+        try std.testing.expectEqualStrings(" two\n", amendment.draftForChoice(choice));
     }
 
     amendment.discard(alloc, "test_reset");
@@ -364,9 +367,10 @@ test "approval amendment deletion keeps terminal characters intact" {
     defer amendment.deinit(alloc);
 
     amendment.begin(0);
-    try amendment.insertSlice(alloc, "one e\u{301}lan 🙂");
+    try amendment.insertSlice(alloc, "one e\u{301}lan");
     amendment.deleteWordLeft();
-    try std.testing.expectEqualStrings("one e\u{301}lan ", amendment.draftForChoice(0));
+    try std.testing.expectEqualStrings("one ", amendment.draftForChoice(0));
+    try amendment.insertSlice(alloc, "e\u{301}lan 🙂");
     amendment.deleteWordLeft();
     try std.testing.expectEqualStrings("one ", amendment.draftForChoice(0));
 }

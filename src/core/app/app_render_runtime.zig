@@ -6,7 +6,6 @@ const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const composer_menu = @import("composer_menu.zig");
-const ComposerMenu = composer_menu.ComposerMenu;
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -891,10 +890,7 @@ pub fn Runtime(comptime App: type) type {
             const file_anchor = if (file_query) |fq| fq.at_offset else 0;
             const file_selection = if (file_view.receipt) |receipt| receipt.selected else null;
             const file_status: ?[]const u8 = switch (file_view.status) {
-                .unavailable => if (app.input_runtime.picker.file_completion.indexed)
-                    "Files unavailable. tab to retry; esc to dismiss."
-                else
-                    "Directory unavailable. tab to retry; esc to dismiss.",
+                .unavailable => app.input_runtime.picker.file_completion.unavailableNotice(),
                 .stale => "Selection unavailable. navigate to choose; tab to retry.",
                 .loading, .ready, .empty => null,
             };
@@ -2427,11 +2423,6 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn modelMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "model_cache")) return app.model_cache.menu.active;
-            return false;
-        }
-
         fn agentsMenuActive(app: *const App) bool {
             if (comptime !@hasField(App, "instances")) return false;
             return app.instances.agents_menu.open;
@@ -2464,35 +2455,13 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        fn settingsMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "input_runtime")) return app.input_runtime.settings_menu.active;
-            return false;
-        }
-
-        fn catalogMenuActive(app: *const App) bool {
-            return modelMenuActive(app) and !settingsMenuActive(app);
-        }
-
         /// Whether the footer shows a menu that a frame redraws after an
-        /// approval's screen and that closes the full transcript: a menu
-        /// that holds the composer (`menuTakesFrame`), a `$` skill list on
-        /// screen, or the fork menu.
+        /// approval's screen and that closes the full transcript: any menu
+        /// that holds the composer, a `$` skill list on screen, or the fork
+        /// menu.
         pub fn footerMenuTakesFrame(app: *const App, agent: *const AppAgent) bool {
-            if (composer_menu.Menus(App).active(app, agent)) |menu| {
-                if (menuTakesFrame(menu)) return true;
-            }
+            if (composer_menu.Menus(App).active(app, agent) != null) return true;
             return skillsMenuActive(app) or forkMenuActive(app, agent);
-        }
-
-        /// The menus that hold the composer and take the frame from the full
-        /// transcript. `/usage` and `/mcp` were never in this list, so the
-        /// full transcript stays open over them and the footer is not redrawn
-        /// for them after an approval's screen; they keep that here.
-        pub fn menuTakesFrame(menu: ComposerMenu) bool {
-            return switch (menu) {
-                .agents, .settings, .model, .help, .effort, .skills, .sessions => true,
-                .usage, .mcp => false,
-            };
         }
 
         /// Whether a menu, panel, or picker is open, so an auto-restart waits:

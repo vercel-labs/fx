@@ -256,6 +256,7 @@ const Generation = struct {
             else
                 start;
             if (contains_non_ascii) mask |= non_ascii_mask;
+            if (contains_non_ascii and holdsAsciiFoldingScalar(path)) mask |= ascii_folding_mask;
             self.char_masks[candidate_index] = mask;
             self.kinds[candidate_index] = accepted.kind;
             buffer_position += len;
@@ -1225,6 +1226,32 @@ fn alphaMask(bytes: []const u8) u32 {
 }
 
 const non_ascii_mask: u32 = @as(u32, 1) << 31;
+/// The path holds a non-ASCII character that folds to an ASCII letter.
+const ascii_folding_mask: u32 = @as(u32, 1) << 30;
+
+/// The only non-ASCII characters whose simple case fold is ASCII: the long s
+/// (U+017F, to `s`) and the Kelvin sign (U+212A, to `k`), UTF-8 encoded.
+/// The test "only the long s and the Kelvin sign fold from non-ASCII to
+/// ASCII" checks this list against the fold table.
+const ascii_folding_scalars = [_][]const u8{ "\u{17F}", "\u{212A}" };
+
+fn holdsAsciiFoldingScalar(path: []const u8) bool {
+    for (ascii_folding_scalars) |encoded| {
+        if (std.mem.find(u8, path, encoded) != null) return true;
+    }
+    return false;
+}
+
+/// Pure: whether a path with non-ASCII bytes can match a query whose ASCII
+/// characters are `ascii_part`. Without an ASCII-folding character, only the
+/// path's ASCII bytes can match them, and `lower` holds those folded, so
+/// `ascii_part` must be a byte subsequence of `lower`. A false answer is
+/// exact: the full search finds no match either.
+fn nonAsciiPathMayMatch(path_mask: u32, lower: []const u8, ascii_part: []const u8, ascii_part_mask: u32) bool {
+    if ((path_mask & ascii_folding_mask) != 0 or ascii_part.len == 0) return true;
+    if ((path_mask & ascii_part_mask) != ascii_part_mask) return false;
+    return isSubsequence(u8, lower, ascii_part);
+}
 pub const max_search_results: usize = 64;
 /// How many sorted runs of paths a generation records: one for each root a
 /// workspace can have, so a recent path is always found by binary search.
@@ -1266,16 +1293,29 @@ const QueryScratch = struct {
 
 const PreparedQuery = struct {
     folded: []const u21,
+    /// The folded query as bytes, when every character of it is ASCII.
     ascii: ?[]const u8,
+    /// The folded query's ASCII characters, in order. Every match holds them
+    /// in this order.
+    ascii_part: []const u8,
+    ascii_part_mask: u32,
 };
 
 fn prepareQuery(query: []const u8, scratch: *QueryScratch) ?PreparedQuery {
     const folded = foldUtf8Into(query, &scratch.folded) orelse return null;
-    for (folded, 0..) |scalar, index| {
-        if (scalar > 0x7f) return .{ .folded = folded, .ascii = null };
-        scratch.ascii[index] = @intCast(scalar);
+    var ascii_len: usize = 0;
+    for (folded) |scalar| {
+        if (scalar > 0x7f) continue;
+        scratch.ascii[ascii_len] = @intCast(scalar);
+        ascii_len += 1;
     }
-    return .{ .folded = folded, .ascii = scratch.ascii[0..folded.len] };
+    const ascii_part = scratch.ascii[0..ascii_len];
+    return .{
+        .folded = folded,
+        .ascii = if (ascii_len == folded.len) ascii_part else null,
+        .ascii_part = ascii_part,
+        .ascii_part_mask = alphaMask(ascii_part),
+    };
 }
 
 const FoldedPathScratch = struct {
@@ -1453,7 +1493,7 @@ fn rankTopN(generation: *const Generation, total: usize, query: PreparedQuery, o
                 ascii,
                 needed,
             );
-        } else scoreFoldedMatchWith(align_scratch, generation.pathAt(candidate_index), base_start, query.folded, &scalar_scratch, needed);
+        } else scoreNonAsciiCandidate(generation, candidate_index, base_start, &query, align_scratch, &scalar_scratch, needed);
         const match_score = score orelse continue;
         const candidate: RankedCandidate = .{ .score = match_score, .index = candidate_index };
 
@@ -2065,6 +2105,23 @@ fn choosePlacement(
     if (!needed.folder) return null;
     const anywhere = alignBest(T, text, path, byte_offsets, 0, 0, query, scratch) orelse return null;
     return .{ .name_fit = false, .alignment = anywhere, .range_start = 0, .end_min = 0 };
+}
+
+/// A path with non-ASCII bytes is decoded and scored only when the cheap
+/// byte check cannot rule it out. It stays out of line: inlined into the
+/// ranking loop, it made the loop's ASCII paths 3 to 10% slower in the file
+/// index benchmark.
+noinline fn scoreNonAsciiCandidate(
+    generation: *const Generation,
+    candidate_index: u32,
+    base_start: u32,
+    query: *const PreparedQuery,
+    align_scratch: *AlignScratch,
+    scalar_scratch: *FoldedPathScratch,
+    needed: Needed,
+) ?MatchScore {
+    if (!nonAsciiPathMayMatch(generation.char_masks[candidate_index], generation.lowerPathAt(candidate_index), query.ascii_part, query.ascii_part_mask)) return null;
+    return scoreFoldedMatchWith(align_scratch, generation.pathAt(candidate_index), base_start, query.folded, scalar_scratch, needed);
 }
 
 fn isSubsequence(comptime T: type, text: []const T, query: []const T) bool {
@@ -3224,6 +3281,85 @@ test "search uses Unicode 17 simple folding and preserves raw spelling" {
         if (std.mem.eql(u8, result.path, "docs/kettle.txt")) saw_ascii_k = true;
     }
     try std.testing.expect(saw_ascii_k);
+}
+
+test "search folds the long s in a non-ASCII path to s" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, "lib/\u{17F}tate.md\x00lib/caf\u{E9}/\u{17F}ort.txt\x00lib/plain.md\x00");
+
+    // The long s is each path's only s, so only its fold can match `s`.
+    var search: TestSearchBuffer(4) = .{};
+    for ([_][2][]const u8{
+        .{ "state", "lib/\u{17F}tate.md" },
+        .{ "STATE", "lib/\u{17F}tate.md" },
+        .{ "\u{17F}tate", "lib/\u{17F}tate.md" },
+        .{ "sort", "lib/caf\u{E9}/\u{17F}ort.txt" },
+    }) |case| {
+        const results = try search.run(&index, case[0]);
+        try std.testing.expectEqual(@as(usize, 1), results.len);
+        try std.testing.expectEqualStrings(case[1], results[0].path);
+    }
+}
+
+test "only the long s and the Kelvin sign fold from non-ASCII to ASCII" {
+    var found: [ascii_folding_scalars.len]u21 = undefined;
+    var count: usize = 0;
+    var codepoint: u21 = 0x80;
+    while (codepoint <= 0x10FFFF) : (codepoint += 1) {
+        if (codepoint >= 0xD800 and codepoint <= 0xDFFF) continue;
+        if (unicode_simple_fold.fold(codepoint) >= 0x80) continue;
+        try std.testing.expect(count < found.len);
+        found[count] = codepoint;
+        count += 1;
+    }
+    try std.testing.expectEqual(found.len, count);
+    for (ascii_folding_scalars, found) |encoded, scalar| {
+        try std.testing.expectEqual(scalar, try display_width.decodeUtf8Sequence(encoded));
+    }
+}
+
+test "a non-ASCII path the prefilter rejects never matches" {
+    const alloc = std.testing.allocator;
+    const pieces = [_][]const u8{ "a", "b", "k", "s", "K", "S", "/", "-", "\u{E9}", "\u{17F}", "\u{212A}", "\u{65E5}", "e\u{301}" };
+    const query_pieces = [_][]const u8{ "a", "b", "k", "s", "K", "S", "-", "/", "\u{E9}", "\u{C9}", "\u{17F}", "\u{212A}", "\u{65E5}" };
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    for (0..400) |_| {
+        for (0..random.intRangeAtMost(usize, 1, 12)) |_| try raw.appendSlice(alloc, pieces[random.uintLessThan(usize, pieces.len)]);
+        try raw.appendSlice(alloc, "\u{E9}\x00");
+    }
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, raw.items);
+    const generation = index.searchableGeneration().?;
+
+    var align_scratch: AlignScratch = undefined;
+    var path_scratch: FoldedPathScratch = undefined;
+    var query_storage: std.ArrayList(u8) = .empty;
+    defer query_storage.deinit(alloc);
+    var query_scratch: QueryScratch = undefined;
+    var rejected: usize = 0;
+    var matched: usize = 0;
+    for (0..400) |_| {
+        query_storage.clearRetainingCapacity();
+        for (0..random.intRangeAtMost(usize, 1, 4)) |_| try query_storage.appendSlice(alloc, query_pieces[random.uintLessThan(usize, query_pieces.len)]);
+        const prepared = prepareQuery(query_storage.items, &query_scratch).?;
+        for (0..generation.count()) |path_index| {
+            const index_u32: u32 = @intCast(path_index);
+            const path = generation.pathAt(path_index);
+            const base_start = generation.basename_starts[path_index] - generation.offsets[path_index];
+            const matches = scoreFoldedMatchWith(&align_scratch, path, base_start, prepared.folded, &path_scratch, .{}) != null;
+            const may_match = nonAsciiPathMayMatch(generation.char_masks[path_index], generation.lowerPathAt(index_u32), prepared.ascii_part, prepared.ascii_part_mask);
+            try std.testing.expect(may_match or !matches);
+            rejected += @intFromBool(!may_match);
+            matched += @intFromBool(matches);
+        }
+    }
+    try std.testing.expect(rejected > 0 and matched > 0);
 }
 
 test "Unicode search keeps normalization and full folding out of scope" {
