@@ -194,11 +194,12 @@ pub fn terminalHungUp(fd: std.posix.fd_t) bool {
     return is_terminal and (pollGoneFlags(fd) catch false);
 }
 
-/// Sets the attributes of terminal `fd`, and reports a terminal that hung up
-/// between reading and setting them as `TerminalHungUp` instead of the errno's
-/// own error (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-pub fn tcsetattrOrHangUp(fd: std.posix.fd_t, action: std.posix.TCSA, term: std.posix.termios) !void {
-    io_mod.tcsetattr(fd, action, term) catch |err| {
+/// Sets the mode of terminal `fd` (`io_mod.setTerminalMode`), and reports a
+/// terminal that hung up between reading and setting it as `TerminalHungUp`
+/// instead of the errno's own error (`tests/tla/cli_hangup/CliHangup.tla`
+/// `GoneIsQuiet`).
+pub fn tcsetattrOrHangUp(fd: std.posix.fd_t, term: std.posix.termios) !void {
+    io_mod.setTerminalMode(fd, term) catch |err| {
         if (terminalInputGone(fd)) return error.TerminalHungUp;
         return err;
     };
