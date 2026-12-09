@@ -3909,10 +3909,10 @@ pub fn writeTrace(alloc: std.mem.Allocator, contents: []const u8) !WrittenTrace 
 }
 
 /// `writeTrace` in folder `dir`, an absolute path with no trailing slash. It first removes the `.partial` traces in
-/// `dir` that a closed fx left, which never fails the write.
+/// `dir` that a closed fx left, which fails the write only when shutdown cancelled the job: then it writes nothing.
 pub fn writeTraceIn(alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) !WrittenTrace {
     const now_ms = io_mod.milliTimestamp();
-    removeStalePartialTraces(dir, now_ms);
+    try removeStalePartialTraces(dir, now_ms);
     const now_secs: i64 = std.math.clamp(@divFloor(now_ms, 1000), 0, @divFloor(local_time.max_timestamp_ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = @intCast(now_secs) };
     const day_seconds = epoch_secs.getDaySeconds();
@@ -3957,8 +3957,7 @@ pub fn writeTraceIn(alloc: std.mem.Allocator, dir: []const u8, contents: []const
         };
         defer file.close(io_mod.getIo());
         // A write that fails, or that a cancelled job's task stops, leaves no part of a trace behind.
-        errdefer std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), temp_path) catch |delete_err|
-            debug_trace.logf("core", "partial trace file left err={s}", .{@errorName(delete_err)});
+        errdefer deleteTraceFile(temp_path, "partial trace file left");
         try file.writeStreamingAll(io_mod.getIo(), contents);
         try file.sync(io_mod.getIo());
         return .{ .temp_path = temp_path, .final_path = final_path };
@@ -3974,32 +3973,45 @@ pub fn publishTrace(written: *const WrittenTrace) !void {
 /// Removes `written`, which a cancelled or closing job did not publish. The delete is blocked from a cancel, so
 /// the shutdown that cancels the job's task cannot leave the temporary file behind.
 pub fn discardTrace(written: *const WrittenTrace) void {
+    deleteTraceFile(written.temp_path, "unpublished trace file left");
+}
+
+/// Deletes the trace file at `path`, blocked from a cancel: shutdown cancels the job's task, and a cancel still
+/// pending must not stop the delete and leave the file. A failure leaves the file and the trace line `left_line`.
+fn deleteTraceFile(path: []const u8, comptime left_line: []const u8) void {
     const io = io_mod.getIo();
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    std.Io.Dir.deleteFileAbsolute(io, written.temp_path) catch |err|
-        debug_trace.logf("core", "unpublished trace file left err={s}", .{@errorName(err)});
+    std.Io.Dir.deleteFileAbsolute(io, path) catch |err|
+        debug_trace.logf("core", left_line ++ " err={s}", .{@errorName(err)});
 }
 
 /// Removes the `fx-trace-*.jsonl.partial` files in `dir` older than `stale_partial_trace_age_ms`: traces that an fx
 /// which ended in the middle of the write left. It runs in the trace job, never on the terminal's thread, and a
-/// failure leaves the files and a trace line.
-fn removeStalePartialTraces(dir_path: []const u8, now_ms: i64) void {
+/// failure leaves the files and a trace line. It returns only shutdown's cancel of the job, so the job stops before
+/// it writes a trace no one will read.
+fn removeStalePartialTraces(dir_path: []const u8, now_ms: i64) error{Canceled}!void {
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{ .iterate = true }) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
         debug_trace.logf("core", "stale trace files not checked err={s}", .{@errorName(err)});
         return;
     };
     defer dir.close(io_mod.getIo());
     var entries = dir.iterate();
     while (entries.next(io_mod.getIo()) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
         debug_trace.logf("core", "stale trace files not checked err={s}", .{@errorName(err)});
         return;
     }) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.startsWith(u8, entry.name, "fx-trace-") or !std.mem.endsWith(u8, entry.name, ".jsonl" ++ partial_trace_suffix)) continue;
-        const stat = dir.statFile(io_mod.getIo(), entry.name, .{}) catch continue;
+        const stat = dir.statFile(io_mod.getIo(), entry.name, .{}) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
+            continue;
+        };
         if (!partialTraceIsStale(stat.mtime.nanoseconds, now_ms)) continue;
         dir.deleteFile(io_mod.getIo(), entry.name) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
             debug_trace.logf("core", "stale trace file left err={s}", .{@errorName(err)});
             continue;
         };
@@ -9689,7 +9701,7 @@ test "a partial trace with a far future, far past, or future mtime is left, and 
         if ((try file.stat(io)).mtime.nanoseconds != case.mtime_ns) return error.SkipZigTest;
     }
 
-    removeStalePartialTraces(dir_path, now_ms);
+    try removeStalePartialTraces(dir_path, now_ms);
 
     for (cases) |case| {
         const left = if (dir.access(io, case.name, .{})) |_| true else |_| false;
@@ -9714,4 +9726,57 @@ test "a partial trace is stale only between 1970 and the cutoff, for any time th
     // A clock at either end of its type holds the cutoff instead of overflowing.
     try std.testing.expect(!partialTraceIsStale(0, std.math.minInt(i64)));
     try std.testing.expect(partialTraceIsStale(std.math.maxInt(i64), std.math.maxInt(i64)));
+}
+
+fn writeTraceInTask(alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) anyerror!WrittenTrace {
+    return writeTraceIn(alloc, dir, contents);
+}
+
+test "a trace write that shutdown cancels before it starts writes no partial trace" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    var task = try io.concurrent(writeTraceInTask, .{ alloc, dir, "{\"type\":\"end\",\"records\":0}\n" });
+    // A task that has not started yet meets the cancel at its first wait: the scan for stale partial traces.
+    if (task.cancel(io)) |written| {
+        var left = written;
+        discardTrace(&left);
+        left.deinit(alloc);
+        return error.TestExpectedCanceled;
+    } else |err| try std.testing.expectEqual(error.Canceled, err);
+
+    var entries = tmp.dir.iterate();
+    try std.testing.expectEqual(@as(?std.Io.Dir.Entry, null), try entries.next(std.testing.io));
+}
+
+fn deleteWhileCancelRequested(io: std.Io, path: []const u8) error{Canceled}!void {
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            deleteTraceFile(path, "test trace file left");
+            return io.checkCancel();
+        },
+    };
+    unreachable; // nothing sets `never_set`
+}
+
+test "a trace file's delete runs though a cancel is pending, for the failed write and the discard alike" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "fx-trace-x.jsonl.partial", .data = "{" });
+    const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fx-trace-x.jsonl.partial");
+    defer alloc.free(path);
+
+    var task = try io.concurrent(deleteWhileCancelRequested, .{ io, path });
+    try std.testing.expectError(error.Canceled, task.cancel(io));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "fx-trace-x.jsonl.partial", .{}));
 }

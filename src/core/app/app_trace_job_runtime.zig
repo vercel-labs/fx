@@ -110,6 +110,8 @@ const Job = struct {
         // The file is written under a temporary name, so a close whose exit ends fx during the write leaves no
         // file under the final name, only the temporary one, which a later trace removes.
         var written = self.steps.write_fn(self.steps.context, self.alloc, built.bytes) catch |err| {
+            // Shutdown cancelled the job before the write: it wrote nothing.
+            if (err == error.Canceled) return .cancelled;
             debug_trace.logf("core", "trace job could not write the trace err={s}", .{@errorName(err)});
             return .write_failed;
         };
@@ -225,6 +227,8 @@ const HeldSteps = struct {
     finish_started: std.atomic.Value(bool) = .init(false),
     finish_fails: bool = false,
     write_fails: bool = false,
+    /// When set, `write` returns shutdown's cancel, as the real write does when the job's task is cancelled first.
+    write_cancels: bool = false,
     copies: bool = true,
     write_calls: std.atomic.Value(u32) = .init(0),
     copy_calls: std.atomic.Value(u32) = .init(0),
@@ -265,6 +269,7 @@ const HeldSteps = struct {
         const self: *HeldSteps = @ptrCast(@alignCast(context.?));
         _ = self.write_calls.fetchAdd(1, .acq_rel);
         if (self.write_fails) return error.InjectedWriteFailure;
+        if (self.write_cancels) return error.Canceled;
         const written: trace_report.WrittenTrace = if (self.write_dir) |dir|
             try trace_report.writeTraceIn(alloc, dir, report)
         else blk: {
@@ -394,6 +399,16 @@ test "a trace job says when the trace could not be built or written, and when th
         defer state.deinit();
         try state.start(alloc, try emptySnapshot(alloc), held.steps());
         try testing.expectEqual(Outcome.write_failed, (try waitDone(&state)).outcome);
+        try testing.expectEqual(@as(u32, 0), held.copy_calls.load(.acquire));
+    }
+    {
+        // A write that shutdown's cancel stopped is a cancelled job, not a failed write.
+        var held: HeldSteps = .{ .write_cancels = true };
+        held.letGo();
+        var state: State = .{};
+        defer state.deinit();
+        try state.start(alloc, try emptySnapshot(alloc), held.steps());
+        try testing.expectEqual(Outcome.cancelled, (try waitDone(&state)).outcome);
         try testing.expectEqual(@as(u32, 0), held.copy_calls.load(.acquire));
     }
     {
