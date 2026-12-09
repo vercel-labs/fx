@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const session_notices = @import("../session/session.zig");
 const agents = @import("../agents/agents.zig");
+const wait_mod = @import("../wait/wait.zig");
 const question_ui = @import("../../ui/footer/question_ui.zig");
 const credentials = @import("../auth/credentials.zig");
 const activity_status = @import("../output/activity_status.zig");
@@ -1331,10 +1332,15 @@ pub fn Runtime(comptime App: type) type {
         /// its wait changes, and on its beat, so the row shows once the wait
         /// lasts, its seconds count, and its bullet blinks, with no frame in
         /// between (`requestWaitRowDue`). Reads the same waits as the row
-        /// (`agents.waitsOf`).
+        /// (`agents.waitsOf`): the agent's own, else, while no turn runs,
+        /// fx's own background wait, such as MCP servers connecting
+        /// (`app_render_runtime.Runtime.backgroundWait`).
         fn advanceWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
             if (offScreen(app, agent)) return false;
-            return app.shell.render_requests.requestWaitRowDue(&agents.waitsOf(agent), now_ms);
+            const waits = agents.waitsOf(agent);
+            if (wait_mod.oldest(&waits) != null or agent.stream.active) return app.shell.render_requests.requestWaitRowDue(&waits, now_ms);
+            const background: [1]?wait_mod.Wait = .{if (comptime @hasField(App, "mcp") and @hasDecl(@FieldType(App, "mcp"), "connectingWait")) app.mcp.connectingWait() else null};
+            return app.shell.render_requests.requestWaitRowDue(&background, now_ms);
         }
 
         /// Keeps frames coming while the idle agent on screen shows "waiting

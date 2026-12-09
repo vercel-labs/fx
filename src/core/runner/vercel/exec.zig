@@ -123,12 +123,12 @@ pub fn parseLine(arena: Allocator, bytes: []const u8) reply.ParseError!Line {
     return reply.parseWiped(Line, arena, bytes, lineOf);
 }
 
-fn lineOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!Line {
+fn lineOf(scratch: Allocator, bytes: []const u8) reply.ParseError!Line {
     const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     if (object.get("command")) |command_value| {
         const command = try reply.objectOf(command_value);
         var ignored: reply.Problem = .{};
-        const id = try api.idField(arena, command.get("id"), "command.id", max_id_bytes, &ignored);
+        const id = try api.idField(scratch, command.get("id"), "command.id", max_id_bytes, &ignored);
         return switch (command.get("exitCode") orelse .null) {
             .integer => |code| .{ .exited = .{ .id = id, .code = code } },
             .null => .{ .started = id },
@@ -150,7 +150,7 @@ fn lineOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseEr
         else => return error.BadReply,
     };
     if (data.len > stream.max_log_line_bytes) return error.BadReply;
-    return .{ .output = .{ .stream = stream_name, .data = try arena.dupe(u8, data) } };
+    return .{ .output = .{ .stream = stream_name, .data = data } };
 }
 
 /// The bytes of each stream that this run has written (V8 skips them on reattach).
@@ -593,7 +593,7 @@ fn exitCodeOf(arena: Allocator, bytes: []const u8) reply.ParseError!?i64 {
     return reply.parseWiped(?i64, arena, bytes, exitCodeIn);
 }
 
-fn exitCodeIn(_: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!?i64 {
+fn exitCodeIn(scratch: Allocator, bytes: []const u8) reply.ParseError!?i64 {
     const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     const command = try reply.objectOf(object.get("command") orelse return error.BadReply);
     return switch (command.get("exitCode") orelse .null) {
@@ -1394,6 +1394,20 @@ test "exec, logs and wait answers that quote the token leave no decoded copy in 
     try testing.expect(exited_zero);
     try testing.expect(kept_output);
     try scan.expectWiped();
+}
+
+test "a command line refused for its exit code leaves no copy of its id in the arena (V8, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    inline for (.{ transport.test_token, escaped_token }) |token| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+        var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+        const line = parseLine(arena_state.allocator(), "{\"command\":{\"id\":\"invalid token " ++ token ++ "\",\"exitCode\":\"0\"}}");
+        const refused = if (line) |_| false else |err| err == error.BadReply;
+        arena_state.deinit();
+
+        try scan.expectWiped();
+        try testing.expect(refused);
+    }
 }
 
 test "every field a command line or a wait answer gives stays readable after its parse is wiped (R4.8)" {
