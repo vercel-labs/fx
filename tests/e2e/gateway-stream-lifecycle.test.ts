@@ -6763,6 +6763,40 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
+  test("reordered invalid shell requests stop after three identical corrections", async () => {
+    const root = createFixtureRoot("shell-correction-streak");
+    const marker = join(root.workspace, "must-not-run.txt");
+    let step = 0;
+    const gateway = startGateway(() => {
+      const batch = ++step;
+      if (batch > 3) throw new Error("unbounded shell validation retry");
+      return fakeGatewaySse([
+        { type: "tool-call", toolCallId: `invalid_${batch}`, toolName: "shell", input: {
+          request: {
+            command: "printf unexpected > must-not-run.txt",
+            tty: true,
+            shell: batch % 2
+              ? { kind: "executable", path: "/bin/bash" }
+              : { path: "/bin/bash", kind: "executable" },
+          },
+          yield_time_ms: "1000",
+        } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    });
+    try {
+      const result = await runFx(["ask", "--json", "--yolo", "Run the requested shell command."], {
+        cwd: root.workspace, env: fixtureEnv(root, gateway, join(root.root, "trace.log")), timeoutMs: 15_000,
+      });
+      expect(gateway.requestCount()).toBe(3);
+      expect(result.stdout).toContain("Repeated identical shell failures stopped the tool loop.");
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   // The repeated shell failure guard (`ShellExecutionFailureRetryState` in
   // src/core/agent/runtime/tool_admission.zig) ends a turn only when the same
   // command fails in three steps in a row with no file change in between.

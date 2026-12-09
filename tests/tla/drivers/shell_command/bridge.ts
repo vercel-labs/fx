@@ -59,7 +59,7 @@ export interface RuntimeResult {
 
 /** Design properties that the runtime trace can decide. AdmissionConsistency needs
  * what permission admission saw, which the runtime does not expose. */
-export const RUNTIME_PROPERTIES = ["Exactness", "Completeness", "HistoryFidelity", "ZshForgiving"] as const;
+export const RUNTIME_PROPERTIES = ["Exactness", "Completeness", "HistoryFidelity", "ZshForgiving", "BoundedRepeatedValidation"] as const;
 
 const tlaDir = join(TLA_ROOT, "shell_command");
 const MODULES = ["ShellContract.tla", "ShellTrace.tla", "ShellOracle.tla"];
@@ -145,6 +145,7 @@ function config(design: Design, body: string): string {
     `  Design = "${design}"`,
     '  AdmissionReads = "normalized"',
     "  GuessAmbiguous = FALSE",
+    "  RetryPastLimit = FALSE",
     "  MaxCalls = 4",
     "",
   ].join("\n");

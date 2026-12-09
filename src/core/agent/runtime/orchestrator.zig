@@ -14719,6 +14719,9 @@ fn processQueuedPromptLoop(
                                 );
                             },
                             .validation_failure, .availability_failure => {
+                                if (terminal.kind == .validation_failure) {
+                                    try shell_execution_failure_retry.observeValidation(arena, tool_call, model_output);
+                                }
                                 const execution: ToolExecutionResult = .{
                                     .status = .failure,
                                     .model_output = safe_output,
@@ -14893,6 +14896,7 @@ fn processQueuedPromptLoop(
                 if (validation_failure) |execution| {
                     const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, job.agent_settings.max_tool_result_bytes, tool_call, execution, null);
                     const safe_tool_output = prepared.model_output;
+                    try shell_execution_failure_retry.observeValidation(arena, tool_call, execution.model_output);
                     _ = try stream_ctx.provisional_statuses.finishExecutedCall(
                         deps,
                         stream_ctx.alloc,

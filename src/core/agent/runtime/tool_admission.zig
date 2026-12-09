@@ -229,6 +229,25 @@ pub const ShellExecutionFailureRetryState = struct {
         try self.current.append(alloc, .{ .digest = digest, .steps = 0 });
     }
 
+    /// Validation failures did not execute, but an unchanged correction across
+    /// steps is still a bounded retry. Hash the correction rather than argument
+    /// bytes so reordered JSON cannot evade the cap.
+    pub fn observeValidation(
+        self: *ShellExecutionFailureRetryState,
+        alloc: Allocator,
+        call: ToolCall,
+        model_output: []const u8,
+    ) Allocator.Error!void {
+        if (!std.mem.eql(u8, call.name, "shell")) return;
+        if (try tool_result_errors.inspectTerminalActionFieldCorrection(model_output) == null) return;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("fx.shell-validation-failure.v1\x00");
+        hash.update(model_output);
+        const digest = hash.finalResult();
+        if (findStreak(self.current.items, digest) != null) return;
+        try self.current.append(alloc, .{ .digest = digest, .steps = 0 });
+    }
+
     /// Ends the step and returns whether the turn should end. `files_changed`
     /// is whether the step wrote or edited a file successfully.
     pub fn finishBatch(self: *ShellExecutionFailureRetryState, files_changed: bool) bool {
@@ -470,6 +489,31 @@ test "shell execution failures end the turn on the third unchanged step" {
     try std.testing.expectEqual(@as(usize, 2), state.previous.items.len);
     try std.testing.expectEqual(@as(u32, 4), state.previous.items[0].steps);
     try std.testing.expectEqual(@as(u32, 2), state.previous.items[1].steps);
+}
+
+test "shell validation correction bounds reordered arguments but permits recovery" {
+    const alloc = std.testing.allocator;
+    const correction = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"yield_time_ms must be an integer\"]}}";
+    const first: ToolCall = .{ .id = "1", .name = "shell", .arguments_json = "{\"command\":\"echo hi\",\"yield_time_ms\":\"1000\"}" };
+    const reordered: ToolCall = .{ .id = "2", .name = "shell", .arguments_json = "{\"yield_time_ms\":\"1000\",\"command\":\"echo hi\"}" };
+    var state: ShellExecutionFailureRetryState = .{};
+    defer state.deinit(alloc);
+    state.beginBatch();
+    try state.observeValidation(alloc, first, correction);
+    try std.testing.expect(!state.finishBatch(false));
+    state.beginBatch();
+    try state.observeValidation(alloc, reordered, correction);
+    try std.testing.expect(!state.finishBatch(false));
+    state.beginBatch();
+    try state.observeValidation(alloc, first, correction);
+    try std.testing.expect(state.finishBatch(false));
+
+    state.beginBatch();
+    try state.observeValidation(alloc, first, "ok");
+    try std.testing.expect(!state.finishBatch(false));
+    state.beginBatch();
+    try state.observeValidation(alloc, first, correction);
+    try std.testing.expect(!state.finishBatch(false));
 }
 
 test "identical failure escalation counts exact repeats within one turn" {

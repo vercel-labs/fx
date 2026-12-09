@@ -23,8 +23,8 @@ const TIMEOUT = 900_000;
 
 // Property verdicts from run-all.sh's exhaustive check of each design.
 const EXPECTED_PROPERTIES: Record<Design, Record<string, string>> = {
-  current: { Exactness: "HOLDS", Completeness: "VIOLATED", HistoryFidelity: "VIOLATED", ZshForgiving: "VIOLATED" },
-  proposed: { Exactness: "HOLDS", Completeness: "HOLDS", HistoryFidelity: "HOLDS", ZshForgiving: "HOLDS" },
+  current: { Exactness: "HOLDS", Completeness: "VIOLATED", HistoryFidelity: "VIOLATED", ZshForgiving: "VIOLATED", BoundedRepeatedValidation: "HOLDS" },
+  proposed: { Exactness: "HOLDS", Completeness: "HOLDS", HistoryFidelity: "HOLDS", ZshForgiving: "HOLDS", BoundedRepeatedValidation: "HOLDS" },
 };
 
 let observed: Promise<ObservedTurn[]> | undefined;

@@ -26,11 +26,13 @@ CONSTANTS
   Design,          \* "current" | "proposed"
   AdmissionReads,  \* "normalized" | "raw": what permission admission parses
   GuessAmbiguous,  \* TRUE makes the decoder guess on ambiguous calls (mutation)
+  RetryPastLimit,  \* TRUE ignores the repeated correction cap (mutation)
   MaxCalls         \* bound on shell calls per turn
 
 ASSUME Design \in {"current", "proposed"}
 ASSUME AdmissionReads \in {"normalized", "raw"}
 ASSUME GuessAmbiguous \in BOOLEAN
+ASSUME RetryPastLimit \in BOOLEAN
 ASSUME MaxCalls \in Nat /\ MaxCalls >= 1
 
 (* What the model meant.                                                    *)
@@ -155,6 +157,15 @@ Init ==
   /\ pending = NoCall
   /\ calls = << >>
 
+CorrectionLimit == 3
+
+(* A shape abstracts the correction returned for a rejected request; raw
+   argument ordering is not modeled. Only equal corrections share a streak. *)
+RepeatedCorrection(seq, n) ==
+  /\ n >= CorrectionLimit
+  /\ \A j \in (n - CorrectionLimit + 1)..n :
+       ~seq[j].accepted /\ seq[j].e.shape = seq[n].e.shape
+
 ModelEmit ==
   /\ phase = "model"
   /\ Len(calls) < MaxCalls
@@ -172,7 +183,8 @@ Process ==
   /\ LET e == pending
      IN /\ calls' = Append(calls, Record(e))
         /\ pending' = NoCall
-        /\ phase' = IF Len(calls) + 1 = MaxCalls THEN "done" ELSE "model"
+        /\ phase' = IF Len(calls') = MaxCalls \/ (~RetryPastLimit /\ RepeatedCorrection(calls', Len(calls')))
+                    THEN "done" ELSE "model"
 
 Finished == phase = "done" /\ UNCHANGED vars
 
@@ -189,6 +201,11 @@ TypeOK ==
   /\ Len(calls) <= MaxCalls
 
 Calls == 1..Len(calls)
+
+(* Three equivalent rejected calls end the turn even when MaxCalls is larger. *)
+BoundedRepeatedValidation ==
+  \A i \in CorrectionLimit..Len(calls) :
+    RepeatedCorrection(calls, i) => (phase = "done" /\ i = Len(calls))
 
 (* Never run a guessed intent.                                              *)
 Exactness == \A k \in Calls : calls[k].accepted => calls[k].decoded = calls[k].e.intent
