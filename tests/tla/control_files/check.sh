@@ -109,6 +109,8 @@
 #   unsure-uses-disk   a start that could not ask uses the disk               NoForgedGrantWhileWriterLives
 #   no-start-recheck   the chosen run's start time is not checked again after
 #                      the answer, so a pid that died and came back counts    AnswerFromChosenRun
+#   dead-peer-reads-record  the run B listed dies before its answer, and B
+#                      takes that as no live run and reads accepted.json      NoRecordAfterListing
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -170,4 +172,5 @@ AskLiveRun ask-mutant-peer-by-marker NoForgedGrantWhileWriterLives
 AskLiveRun ask-mutant-asks-youngest NoForgedGrantWhileWriterLives
 AskLiveRun ask-mutant-unsure-uses-disk NoForgedGrantWhileWriterLives
 AskLiveRun ask-mutant-no-start-recheck AnswerFromChosenRun
+AskLiveRun ask-mutant-dead-peer-reads-record NoRecordAfterListing
 VERDICTS

@@ -1,5 +1,6 @@
 [
   { "file": "cli.test.ts", "weight": 15 },
+  { "file": "control-files-peers.test.ts", "weight": 25 },
   { "file": "file-tool-permissions.test.ts", "weight": 1 },
   { "file": "gateway-stream-lifecycle.test.ts", "weight": 359 },
   { "file": "mcp-auth.test.ts", "weight": 376 },

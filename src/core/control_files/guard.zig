@@ -637,9 +637,9 @@ pub const Guard = struct {
         unsure,
     };
 
-    /// Asks the oldest live run of this profile that started before this one. Runs that end before fx reaches them
-    /// are passed over; one that lives and gives no answer fx can take makes the start unsure, and a younger run is
-    /// never asked in its place, since the agent can start one (ask-mutant-asks-youngest). At most
+    /// Asks the oldest live run of this profile that started before this one. Any run it lists that gives no answer fx
+    /// can take, also one that ends before its answer, makes the start unsure, and a younger run is never asked in its
+    /// place, since the agent can start one (ask-mutant-asks-youngest). At most
     /// `live_answer.ask_deadline_ms` in all (`RULES.md` R2.3).
     fn askOlderRun(self: *Guard, arena: Allocator) !PeerFound {
         if (self.config.alone) return .none;
@@ -650,9 +650,9 @@ pub const Guard = struct {
             return .unsure;
         };
         const deadline = std.Io.Clock.awake.now(io_mod.getIo()).toMilliseconds() + live_answer.ask_deadline_ms;
-        for (older) |run| {
+        if (older.len > 0) {
+            const run = older[0];
             switch (try live_answer.ask(arena, run, self.profile_real, deadline)) {
-                .gone => continue,
                 .answer => |found| {
                     var accepted = found;
                     // An item the answer leaves out has nothing accepted, so the disk's version of it is asked.

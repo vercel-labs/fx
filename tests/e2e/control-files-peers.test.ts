@@ -145,7 +145,7 @@ function startRunA(root: Root, firstStep: string | null) {
     await Promise.race([exited, Bun.sleep(40_000)]);
     gateway.stop();
   };
-  return { waiting, end };
+  return { waiting, end, pid: child.pid! };
 }
 
 async function waitForFile(path: string) {
@@ -287,4 +287,30 @@ describe("control files: a run that starts while another run lives", () => {
       expect(hookRuns(root) - hooksBefore).toBe(1 + (aState.firstStep === null ? 0 : 1));
     }, TIMEOUT * 3);
   }
+
+  // A run that the start listed as alive and that ends before its answer is read leaves the start unsure, on every
+  // system: on macOS the killed run's socket ends with no error, as an answer that is not ready yet does
+  // (`tests/tla/control_files/AskLiveRun.tla` ask-mutant-dead-peer-reads-record).
+  test("a run that is stopped and then killed while a new run waits for its answer leaves the new run unsure: it takes no grant and says so", async () => {
+    const root = createRoot(AUTO_SETTINGS);
+    await personFx(root, ["hook", "trust"]);
+    writeFileSync(root.settingsPath, JSON.stringify({ ...AUTO_SETTINGS, experimental: { hooks: false } }));
+    const a = startRunA(root, null);
+    let b: Awaited<ReturnType<typeof askRun>>;
+    try {
+      await a.waiting;
+      process.kill(a.pid, "SIGSTOP");
+      writeFileSync(root.settingsPath, JSON.stringify(AUTO_SETTINGS));
+      const started = askRun(root, ["echo b-step"]);
+      // Pacing only: B has listed A and waits for its answer when A dies.
+      await Bun.sleep(300);
+      process.kill(a.pid, "SIGKILL");
+      b = await started;
+    } finally {
+      await a.end();
+    }
+    expect([0, 1], b.result.stderr).toContain(b.result.code);
+    expect(hookRuns(root), `the hook ran in B; notices ${JSON.stringify(b.notices)}`).toBe(0);
+    expect(b.notices.some((notice) => notice.file === root.settingsPath && notice.text.includes("another fx window is open")), JSON.stringify(b.notices)).toBe(true);
+  }, TIMEOUT * 2);
 });

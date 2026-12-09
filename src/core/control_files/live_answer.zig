@@ -129,8 +129,6 @@ pub const Unsure = enum {
 
 pub const Asked = union(enum) {
     answer: record.Accepted,
-    /// The run ended before fx reached it: it is not a live run any more.
-    gone,
     unsure: Unsure,
 };
 
@@ -142,7 +140,10 @@ pub fn ask(arena: std.mem.Allocator, peer: run_id.RunId, profile_root: []const u
     const name = socketName(&name_buffer, peer) catch return .{ .unsure = .no_answer };
     const address = std.Io.net.UnixAddress.init(name) catch return .{ .unsure = .no_answer };
     while (true) {
-        if (!run_id.lives(peer)) return .gone;
+        // A run this start listed as alive that ends before its answer is read leaves the start unsure, never
+        // without a peer: on macOS its socket can end with no error, as an answer not ready yet does
+        // (`tests/tla/control_files/AskLiveRun.tla` ask-mutant-dead-peer-reads-record).
+        if (!run_id.lives(peer)) return .{ .unsure = .changed };
         if (nowMs() >= deadline_ms) return .{ .unsure = .no_answer };
         const stream = address.connect(io) catch {
             // Not bound yet: the run is still at its first look.
@@ -358,7 +359,7 @@ test "a run answers what it published, and only to the run that asks it by its o
     try std.testing.expectEqual(Unsure.broken, (try ask(arena, self, "/Users/example/other", nowMs() + ask_deadline_ms)).unsure);
 }
 
-test "a socket that another process answers is never taken, and a gone run is not asked" {
+test "a socket that another process answers is never taken, and a run that ended leaves the start unsure" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -377,7 +378,8 @@ test "a socket that another process answers is never taken, and a gone run is no
     };
     defer server.stop();
     try std.testing.expectEqual(Unsure.other_process, (try ask(arena, parent, "/Users/example/.fx", nowMs() + ask_deadline_ms)).unsure);
-    try std.testing.expect((try ask(arena, .{ .pid = 999_999_999, .start = 1 }, "/Users/example/.fx", nowMs() + ask_deadline_ms)) == .gone);
+    // A run that was listed and then ended is not "no run": the start is unsure.
+    try std.testing.expectEqual(Unsure.changed, (try ask(arena, .{ .pid = 999_999_999, .start = 1 }, "/Users/example/.fx", nowMs() + ask_deadline_ms)).unsure);
 }
 
 test "a run answers no process of another user, so the person's control files stay theirs" {

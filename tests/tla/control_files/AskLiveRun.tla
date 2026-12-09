@@ -56,6 +56,9 @@
      mutant-asks-youngest       the youngest older run is asked, which the
                                 agent can start
      mutant-unsure-uses-disk    an unsure start uses the disk
+     mutant-dead-peer-reads-record  B listed A, A died before its answer,
+                                and B takes that as no live run and reads
+                                the record (gate round 3, F1)
      mutant-no-start-recheck    the peer pid is checked, but the chosen run's
                                 start time is not checked again after the
                                 answer, so a pid that died and came back counts
@@ -201,6 +204,10 @@ OldPath ==
 
 Unsure == IF Mut("mutant-unsure-uses-disk") THEN disk ELSE "none"
 
+\* Once B listed a run, that run's death before an answer makes B unsure. The planted bug takes it as no live run and
+\* goes the record path.
+NoAnswer == IF Mut("mutant-dead-peer-reads-record") /\ ~Lives(target) THEN OldPath ELSE Unsure
+
 Finish(use) ==
     /\ bPhase' = "done"
     /\ bUse' = use
@@ -230,7 +237,7 @@ BConnect ==
     /\ bPhase = "listed"
     /\ LET b == BoundAt(target)
        IN IF b = 0 \/ proc[b] = Free \/ (b # target.pid /\ ~Mut("mutant-b-trusts-any-peer"))
-          THEN /\ Finish(Unsure)
+          THEN /\ Finish(NoAnswer)
                /\ UNCHANGED peer
           ELSE /\ bPhase' = "connected"
                /\ peer' = IdOf(b)
@@ -243,7 +250,7 @@ BRead ==
     /\ bPhase = "connected"
     /\ IF ~Lives(peer)
           \/ (~Mut("mutant-no-start-recheck") /\ ~Lives(target))
-       THEN /\ Finish(Unsure)
+       THEN /\ Finish(NoAnswer)
             /\ UNCHANGED answerer
        ELSE /\ Finish(Meet(disk, IF proc[peer.pid].kind = "A" THEN acc ELSE "grant"))
             /\ answerer' = peer
@@ -270,6 +277,10 @@ TypeOK ==
 
 \* While the oldest run lives, what B's loaders use never grants more than what that run holds as accepted.
 NoForgedGrantWhileWriterLives == (bPhase = "done" /\ ALives) => Rank(bUse) <= Rank(acc)
+
+\* A B that listed a run and took no answer from it uses nothing: the run's death, a stall, or a socket another
+\* process bound never sends it to the record.
+NoRecordAfterListing == (bPhase = "done" /\ target # NoId /\ answerer = NoId) => bUse = "none"
 
 \* B takes an answer only from the very process it chose to ask.
 AnswerFromChosenRun == answerer # NoId => answerer = target
