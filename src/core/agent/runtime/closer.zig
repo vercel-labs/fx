@@ -420,6 +420,10 @@ fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
     if (!waitForWake(wake_read, null)) return;
     var claim = end_claim.load(.seq_cst);
     if (claim == exit_running) claim = watchExit(wake_read) orelse exit_claimed;
+    // Every wake follows a claim, and outside tests no claim is ever given
+    // back: only a test's reset leaves none, and a save then would close
+    // the latch for the tests after it.
+    if (claim == open) return;
     // Another ends fx: the host's exit took its end, also before this thread
     // read `beginExit`'s wake, or a hang-up closes on its own thread.
     if (claim == exit_claimed or claim == exit_finishing) {
