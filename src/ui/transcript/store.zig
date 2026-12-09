@@ -1036,17 +1036,6 @@ fn isTurnCancellation(entry: TranscriptEntry) bool {
     return entry == .raw_bytes and entry.raw_bytes.class == .turn_cancellation;
 }
 
-/// Appends a semantic notice the producer intends to replace in place later.
-/// The entry carries a pending-replacement pin; replaceSemanticNoticeAtomic
-/// requires that pin, and the finished replacement clears it.
-pub fn appendReplaceableSemanticNoticeAtomic(
-    self: anytype,
-    alloc: Allocator,
-    notice: types.SemanticNotice,
-) !u32 {
-    return appendSemanticNoticeAtomicPinned(self, alloc, notice, true);
-}
-
 fn appendSemanticNoticeAtomicPinned(
     self: anytype,
     alloc: Allocator,
@@ -1082,69 +1071,6 @@ fn appendSemanticNoticeAtomicPinned(
         .preserve_same_epoch,
     );
     return entry_id;
-}
-
-fn semanticNoticeIndex(self: anytype, entry_id: u32) ?usize {
-    for (self.notebook.entries.items, 0..) |entry, index| {
-        if (entry == .semantic_notice and entry.semantic_notice.id == entry_id) return index;
-    }
-    return null;
-}
-
-pub fn replaceSemanticNoticeAtomic(
-    self: anytype,
-    alloc: Allocator,
-    entry_id: u32,
-    notice: types.SemanticNotice,
-) !bool {
-    std.debug.assert(notice.body.len > 0);
-    if (semanticNoticeIndex(self, entry_id) == null) return false;
-    try self.assertCanMutateTranscript();
-
-    var shadow = try cloneMutationState(self, alloc);
-    defer shadow.deinit(alloc);
-    const entry_index = semanticNoticeIndex(&shadow, entry_id) orelse return false;
-    // In-place replacement requires the producer-owned pin, mirroring the
-    // raw-bytes lifecycle pin: an unpinned notice is immutable history and
-    // may already be released into terminal scrollback.
-    if (!shadow.notebook.entries.items[entry_index].semantic_notice.pending_replacement) {
-        return error.MissingNoticeReplacementPin;
-    }
-    const created_at_ms = shadow.notebook.entries.items[entry_index].semantic_notice.created_at_ms;
-    const owned = try types.dupeSemanticNotice(alloc, notice);
-    var handed_off = false;
-    errdefer if (!handed_off) types.freeSemanticNotice(alloc, owned);
-    var previous = shadow.notebook.entries.items[entry_index];
-    shadow.notebook.entries.items[entry_index] = .{ .semantic_notice = .{
-        .id = entry_id,
-        .created_at_ms = created_at_ms,
-        .inline_hidden = previous.semantic_notice.inline_hidden,
-        .topic = owned.topic,
-        .tone = owned.tone,
-        .body = owned.body,
-        .visibility = owned.visibility,
-        .detail = owned.detail,
-        .detail_visibility = owned.detail_visibility,
-    } };
-    handed_off = true;
-    previous.deinit(alloc);
-
-    try pruneOrphanedCommandState(&shadow, alloc);
-    try rebuildTranscriptCacheFromEntries(
-        &shadow,
-        alloc,
-        "semantic notice replacement",
-    );
-    shadow.recomputeCursorFromTranscript();
-    requestTranscriptPaint(&shadow);
-    try commitAuthoritativeRecordedMutationState(
-        self,
-        &shadow,
-        alloc,
-        "atomic_semantic_notice_replacement",
-        .preserve_same_epoch,
-    );
-    return true;
 }
 
 pub fn writeRecordedTranscriptClassifiedAtomic(
@@ -2358,6 +2284,56 @@ pub fn appendRawBytesEntry(self: anytype, alloc: Allocator, bytes: []const u8) !
     const entry_id = try appendRawBytesEntryClassified(self, alloc, bytes, .unknown_raw);
     traceUnknownRawEntry(entry_id, bytes.len, "appendRawBytesEntry");
     return entry_id;
+}
+
+pub const OperationalMark = union(enum) {
+    /// The trailing reply with this id is marked now.
+    marked: u32,
+    /// It was marked already.
+    unchanged,
+    /// The last entry is not a reply.
+    no_trailing_text,
+};
+
+/// Marks the trailing reply as a line fx wrote between steps.
+pub fn markTrailingTextOperational(self: anytype) OperationalMark {
+    const count = self.notebook.entries.items.len;
+    if (count == 0) return .no_trailing_text;
+    const turn = switch (self.notebook.entries.items[count - 1]) {
+        .assistant_turn => |*turn| turn,
+        else => return .no_trailing_text,
+    };
+    if (turn.operational) return .unchanged;
+    turn.operational = true;
+    return .{ .marked = turn.id };
+}
+
+/// Hides the entry with `entry_id` from the inline transcript. Returns
+/// whether the notebook holds it.
+pub fn hideEntryInline(self: anytype, entry_id: u32) bool {
+    var index = self.notebook.entries.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (self.notebook.entries.items[index].id() != entry_id) continue;
+        self.notebook.entries.items[index].hideInline();
+        return true;
+    }
+    return false;
+}
+
+/// Appends `entry`, which its caller built and hands over, to the notebook a
+/// resumed transcript builds before it installs it.
+pub fn appendBuiltEntry(self: anytype, alloc: Allocator, entry: TranscriptEntry) !void {
+    try self.notebook.entries.append(alloc, entry);
+}
+
+/// Gives `target` the entries, tool details, and command output blocks of
+/// `built`, a resumed transcript's notebook, and `built` the target's, which
+/// it frees with itself.
+pub fn swapNotebookLists(target: anytype, built: anytype) void {
+    std.mem.swap(@TypeOf(target.notebook.entries), &target.notebook.entries, &built.notebook.entries);
+    std.mem.swap(@TypeOf(target.notebook.tool_details), &target.notebook.tool_details, &built.notebook.tool_details);
+    std.mem.swap(@TypeOf(target.notebook.command_output_blocks), &target.notebook.command_output_blocks, &built.notebook.command_output_blocks);
 }
 
 pub fn appendRawBytesEntryClassified(

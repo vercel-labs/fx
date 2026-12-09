@@ -798,6 +798,10 @@ pub const RouteRecoveryStatus = struct {
     failure: ?recovery.Failure.Kind = null,
     cause: ?ModelRecoveryCause = null,
     diagnostic: ?ModelFailureDiagnostic = null,
+    /// Set with `retrying` for a send the module made on its own after a
+    /// failure (`recovery.nextAutomaticTry`), the send a replay reads from
+    /// its call's `ModelCallRecord.resent_as_try`. Not reported.
+    own_resend: bool = false,
 
     /// Null for `clear`, which hosts receive as the clear event.
     pub fn fromRecovery(status: recovery.Status, attempt: usize) ?RouteRecoveryStatus {

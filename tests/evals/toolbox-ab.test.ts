@@ -12,9 +12,11 @@ import {
   runToolboxAbComparison,
   sideTotals,
   summarizeConversation,
+  taskEnvs,
   writeTaskFixture,
   type ConversationSummary,
 } from "./toolbox-ab";
+import { buildTmuxLaunchCommand } from "../e2e/tmux-helpers";
 
 const tools = (...names: string[]) => names.map((name) => ({ name, description: `${name} tool` }));
 let seq = 0;
@@ -122,6 +124,43 @@ describe("toolbox A/B helpers", () => {
     expect(config.models).toEqual(["a/b", "c/d"]);
     expect(config.tasks.map((t) => t.name)).toEqual(["skill", "many"]);
     expect(config.timeoutMs).toBe(400000);
+  });
+
+  test("the TUI task's launch script holds only the task's own names, and fx ask's env is fxChildEnv's", () => {
+    const shell = {
+      PATH: "/usr/bin",
+      OTHER_SHELL_SECRET: "leak-sentinel-value",
+      AI_GATEWAY_API_KEY: "shell-gateway-key",
+      FX_TEST_RUNNER_CANARY: "1",
+    };
+    const own = { HOME: "/tmp/example", NO_COLOR: "1", FX_MODEL: "fake/model" };
+    const env = taskEnvs(own, shell);
+    const built = buildTmuxLaunchCommand({
+      cmd: "/bin/true",
+      cwd: "/tmp/example",
+      env: env.tui,
+      exitStatusPath: "/tmp/example.exit",
+      launchScriptPath: "/tmp/example.launch.sh",
+      inheritedEnv: shell,
+    });
+    // The launch script stays in the temp folder if the test process dies.
+    expect(built.launchScript).not.toContain("OTHER_SHELL_SECRET");
+    expect(built.launchScript).not.toContain("leak-sentinel-value");
+    expect(built.launchScript).not.toContain("PATH=/usr/bin");
+    expect(built.launchScript).toContain("FX_PERMISSION_MODE=auto");
+    expect(built.launchScript).toContain("FX_MODEL=fake/model");
+    // A live model needs the shell's key, which goes to tmux, never to the script.
+    expect(built.launchScript).not.toContain("shell-gateway-key");
+    expect(built.sessionEnvArgs).toEqual(["-e", "AI_GATEWAY_API_KEY=shell-gateway-key"]);
+    // fx ask starts through node's spawn, so it gets the whole environment.
+    expect(env.ask).toMatchObject({
+      PATH: "/usr/bin",
+      OTHER_SHELL_SECRET: "leak-sentinel-value",
+      AI_GATEWAY_API_KEY: "shell-gateway-key",
+      HOME: "/tmp/example",
+      FX_MODEL: "fake/model",
+    });
+    expect(env.ask.FX_PERMISSION_MODE).toBeUndefined();
   });
 
   test("runTask removes its /tmp root and stops any started proxy when setup throws", async () => {

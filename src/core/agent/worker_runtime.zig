@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const collections = @import("../shared/collections.zig");
+const atomic_value = @import("../mcp/atomic_value.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
@@ -161,7 +162,7 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "workspace_root", .reason = "where the session works; the host's tool context and Config carry it" },
     .{ .field = "workspace_access", .reason = "the folders the session may reach; the host's tool context carries them" },
     .{ .field = "credential", .reason = "sign-in; each turn takes the host's current sign-in" },
-    .{ .field = "deferred_credential", .reason = "sign-in the terminal resolves after its first frame" },
+    .{ .field = "deferred_credential", .reason = "sign-in a run reads beside its start" },
     .{ .field = "credential_load_failure", .reason = "a sign-in load result, not a setting" },
     .{ .field = "credential_read", .reason = "what the startup sign-in read was for, not a setting" },
     .{ .field = "auth_mode", .reason = "how the host signs in" },
@@ -949,6 +950,24 @@ pub const RestartPhase = struct {
     }
 };
 
+/// Whether the cancel of a stopped turn goes in the turn's own log (D108):
+/// a stop, a cancel, or a close of its work does; a shutdown does not.
+pub const CancelKeep = enum { kept_in_log, not_kept };
+
+/// Where a stop of a work's turn found that turn (`WorkerRuntime.stopTurnById`).
+pub const TurnStop = enum {
+    /// The turn runs: the caller cancels it.
+    running,
+    /// The turn has not begun: it begins stopped when taken.
+    before_start,
+};
+
+const StoppedTurn = struct { turn_id: u64, keep: CancelKeep };
+
+/// How many stops of turns that have not begun a worker holds at once: one
+/// for each work whose prompt waits, which is one per child in practice.
+const max_stopped_turns = 8;
+
 pub const WorkerRuntime = struct {
     worker_mutex: std.Io.Mutex = .init,
     worker_cond: std.Io.Condition = .init,
@@ -1020,17 +1039,19 @@ pub const WorkerRuntime = struct {
     /// a close saves no clean record for the turn's request
     /// (`AgentRuntimeDeps.cancel_intent`). Cleared as each turn starts.
     cancel_intent: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// Set by the turn's session once its cancel mark is synced, so the
-    /// transcript may say "Cancelled" (`tests/tla/recovery/Resume.tla`
-    /// ShownCancelKept). Cleared as each turn starts.
-    cancel_mark_synced: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// How many prompt turns this worker has begun. A work notes it when its
-    /// prompt is queued, so its stop can tell whether that turn has begun
-    /// (`stopTurnIfNotBegun`). Guarded by `worker_mutex`.
-    prompt_turns_begun: u64 = 0,
-    /// A stop of the work whose prompt waits for the next prompt turn, which
-    /// then begins stopped. Guarded by `worker_mutex`.
-    stopped_next_turn: ?struct { since: u64, durable: bool } = null,
+    /// The turn whose cancel mark its session synced last, 0 for none, so
+    /// the transcript says "Cancelled" for that turn's cancel and no other
+    /// (`Session.watchCancelSynced`, `tests/tla/recovery/Resume.tla`
+    /// ShownCancelKept).
+    cancel_mark_synced: atomic_value.Value(u64) = .init(0),
+    /// The turns whose work was stopped before they began; the take of one
+    /// begins it stopped (`stopTurnById`). An id names one turn only, so an
+    /// entry no take reads never stops another turn, and the work forgets it
+    /// at its end (`forgetTurnStop`). Guarded by `worker_mutex`.
+    stopped_turns: [max_stopped_turns]?StoppedTurn = @splat(null),
+    /// The prompt whose image or `$skill` ended the turn `handed_off_turn_id`
+    /// so it runs next (`handOffPromptTurnId`). Guarded by `worker_mutex`.
+    hand_off_prompt_turn_id: u64 = 0,
     /// Set when the user answers a request that waits for them; the request's
     /// recovery reads and clears it (`RequestRecovery.continue_flag`).
     recovery_continue_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1447,62 +1468,80 @@ pub const WorkerRuntime = struct {
         cancel_marker.wake();
     }
 
-    /// A stop of a work whose prompt was queued when this worker had begun
-    /// `since` prompt turns (`promptTurnsBegun`). While no prompt turn began
-    /// since, the next one is that work's, and it begins stopped, its cancel
-    /// kept in its log when `durable` (D108): true then. False once that turn
-    /// has begun, so the caller stops the running turn itself.
-    pub fn stopTurnIfNotBegun(self: *WorkerRuntime, since: u64, durable: bool) bool {
+    /// A stop of the work whose turn is `turn_id`, the id of the prompt its
+    /// opener queued: `.running` while that turn runs, for the caller to
+    /// cancel it; otherwise that turn, and only it, begins stopped once taken,
+    /// its cancel kept in its log as `keep` says (D108). A turn that ended
+    /// takes nothing from it (`tests/tla/subagent/TurnStop.tla`
+    /// StopOnlyItsTurn).
+    pub fn stopTurnById(self: *WorkerRuntime, turn_id: u64, keep: CancelKeep) TurnStop {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.prompt_turns_begun != since) return false;
-        const kept = if (self.stopped_next_turn) |stop| stop.durable else false;
-        self.stopped_next_turn = .{ .since = since, .durable = durable or kept };
-        return true;
+        std.debug.assert(turn_id != 0);
+        if (self.worker_processing and self.active_turn_id == turn_id) return .running;
+        const entry = self.stoppedTurnLocked(turn_id) orelse self.freeStoppedTurnLocked();
+        const kept = if (entry.*) |stopped| stopped.turn_id == turn_id and stopped.keep == .kept_in_log else false;
+        entry.* = .{ .turn_id = turn_id, .keep = if (kept) .kept_in_log else keep };
+        return .before_start;
     }
 
-    /// The `since` of a work whose prompt this worker was given before the
-    /// caller asks (`stopTurnIfNotBegun`): the prompt turns begun while a
-    /// prompt waits, since the next one takes it; one less once the worker
-    /// took every prompt, so a stop then finds that work's turn begun.
-    pub fn queuedPromptTurnsBegun(self: *WorkerRuntime) u64 {
+    /// The work that owns turn `turn_id` ended: a stop of that turn no take
+    /// read is spent.
+    pub fn forgetTurnStop(self: *WorkerRuntime, turn_id: u64) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.queued_prompts.items.len > 0) return self.prompt_turns_begun;
-        return self.prompt_turns_begun -% 1;
+        if (self.stoppedTurnLocked(turn_id)) |entry| entry.* = null;
     }
 
-    /// How many prompt turns this worker has begun.
-    pub fn promptTurnsBegun(self: *WorkerRuntime) u64 {
+    fn stoppedTurnLocked(self: *WorkerRuntime, turn_id: u64) ?*?StoppedTurn {
+        if (turn_id == 0) return null;
+        for (&self.stopped_turns) |*entry| {
+            if (entry.*) |stopped| if (stopped.turn_id == turn_id) return entry;
+        }
+        return null;
+    }
+
+    /// An empty entry, or, with every entry held by a work that never
+    /// forgot it, the oldest, which is dropped with a trace.
+    fn freeStoppedTurnLocked(self: *WorkerRuntime) *?StoppedTurn {
+        for (&self.stopped_turns) |*entry| if (entry.* == null) return entry;
+        debug_trace.logf("worker", "stopped turn dropped turn_id={d} reason=stopped_turns_full", .{self.stopped_turns[0].?.turn_id});
+        @memmove(self.stopped_turns[0 .. max_stopped_turns - 1], self.stopped_turns[1..]);
+        self.stopped_turns[max_stopped_turns - 1] = null;
+        return &self.stopped_turns[max_stopped_turns - 1];
+    }
+
+    /// The prompt whose image or `$skill` ended the last handed-off turn, so
+    /// it runs next as its own turn; 0 when none did.
+    pub fn handOffPromptTurnId(self: *WorkerRuntime) u64 {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        return self.prompt_turns_begun;
+        return self.hand_off_prompt_turn_id;
     }
 
-    /// A prompt turn begins: the cancels of the turn before it are spent,
-    /// and a stop of this turn's work that came first stops it from its
-    /// first step (`stopTurnIfNotBegun`). Call with `worker_mutex` held.
-    fn beginPromptTurnCancelsLocked(self: *WorkerRuntime) void {
-        const stop = self.stopped_next_turn;
-        self.stopped_next_turn = null;
-        const stopped = if (stop) |value| value.since == self.prompt_turns_begun else false;
-        const durable = stopped and stop.?.durable;
-        self.prompt_turns_begun +%= 1;
+    /// Prompt turn `turn_id` begins: the cancels of the turn before it are
+    /// spent, and a stop of its work that came first (`stopTurnById`) stops
+    /// it from its first step. Call with `worker_mutex` held.
+    fn beginPromptTurnCancelsLocked(self: *WorkerRuntime, turn_id: u64) void {
+        const entry = self.stoppedTurnLocked(turn_id);
+        const stop: ?StoppedTurn = if (entry) |value| value.* else null;
+        if (entry) |value| value.* = null;
+        const stopped = stop != null;
+        const kept = if (stop) |value| value.keep == .kept_in_log else false;
         self.turn_cancel_requested.store(stopped, .seq_cst);
         self.worker_cancel_requested.store(stopped, .seq_cst);
-        self.cancel_intent.store(durable, .seq_cst);
-        self.cancel_mark_synced.store(false, .seq_cst);
-        if (stopped) debug_trace.logf("worker", "prompt turn begins stopped durable={}", .{durable});
+        self.cancel_intent.store(kept, .seq_cst);
+        if (stopped) debug_trace.logf("worker", "prompt turn begins stopped turn_id={d} kept={}", .{ turn_id, kept });
     }
 
     fn clearPersonCancel(self: *WorkerRuntime) void {
         self.cancel_intent.store(false, .seq_cst);
-        self.cancel_mark_synced.store(false, .seq_cst);
     }
 
-    /// The running turn's cancel mark is synced: "Cancelled" may show.
-    pub fn cancelMarkSynced(self: *const WorkerRuntime) bool {
-        return self.cancel_mark_synced.load(.seq_cst);
+    /// The cancel mark of turn `turn_id` is synced: "Cancelled" may show
+    /// for that turn's cancel.
+    pub fn cancelMarkSyncedFor(self: *const WorkerRuntime, turn_id: u64) bool {
+        return turn_id != 0 and self.cancel_mark_synced.load(.seq_cst) == turn_id;
     }
 
     pub fn isCancelRequested(self: *const WorkerRuntime) bool {
@@ -1971,7 +2010,7 @@ pub const WorkerRuntime = struct {
             self.queued_history = &.{};
         }
         self.direct_steering_closed = false;
-        self.beginPromptTurnCancelsLocked();
+        self.beginPromptTurnCancelsLocked(prompt.turn_id);
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
@@ -2032,11 +2071,17 @@ pub const WorkerRuntime = struct {
     /// `cond_wait.waitUntil` on `worker_cond`: waits until `ready.done()`,
     /// with the limit counted from the call. False once the limit passes.
     fn waitForChangeUntil(self: *WorkerRuntime, timeout: std.Io.Timeout, ready: anytype) std.Io.Cancelable!bool {
-        const io = io_mod.getIo();
-        if (comptime !builtin.single_threaded) return cond_wait.waitUntil(io, &self.worker_cond, &self.worker_mutex, timeout, ready);
-        const deadline = timeout.toDeadline(io);
+        if (comptime !builtin.single_threaded) return cond_wait.waitUntil(io_mod.getIo(), &self.worker_cond, &self.worker_mutex, timeout, ready);
+        return self.waitThroughPulseUntil(timeout, ready);
+    }
+
+    /// The one-thread form of `waitForChangeUntil`. A pulse can make the
+    /// change and the poll sleep after it still run past the limit, so a
+    /// wait that runs out reads `ready` once more.
+    fn waitThroughPulseUntil(self: *WorkerRuntime, timeout: std.Io.Timeout, ready: anytype) std.Io.Cancelable!bool {
+        const deadline = timeout.toDeadline(io_mod.getIo());
         while (!ready.done()) self.waitThroughPulse(deadline) catch |err| switch (err) {
-            error.Timeout => return false,
+            error.Timeout => return ready.done(),
             error.Canceled => |e| return e,
         };
         return true;
@@ -2163,9 +2208,17 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.joinedMailWakeLocked(turn_id)) |wake| return wake;
         debug_trace.eventf("worker", "handoff_mail_wait", .{ .turn_id = turn_id }, "worker={x} state=begin", .{@intFromPtr(self)});
-        self.waitForChangeTimeout(timeout) catch |err| switch (err) {
-            error.Timeout => return .timed_out,
-            else => return .interrupted,
+        return self.joinedMailWakeAfter(turn_id, self.waitForChangeTimeout(timeout));
+    }
+
+    /// What a wait for mail to join `turn_id` ended on, given how the wait
+    /// returned. A wait that ran out reads the state once more: a one-thread
+    /// wait's pulse can post the mail and its poll sleep still run past the
+    /// limit. The caller holds `worker_mutex`.
+    fn joinedMailWakeAfter(self: *const WorkerRuntime, turn_id: u64, waited: WaitError!void) JoinedMailWake {
+        waited catch |err| switch (err) {
+            error.Timeout => return self.joinedMailWakeLocked(turn_id) orelse .timed_out,
+            error.Canceled => return .interrupted,
         };
         return self.joinedMailWakeLocked(turn_id) orelse .woken;
     }
@@ -2393,6 +2446,7 @@ pub const WorkerRuntime = struct {
             // turn's first request, so the turn still waits to start.
             if (!joins) {
                 self.handed_off_turn_id = self.active_turn_id;
+                self.hand_off_prompt_turn_id = queued.turn_id;
                 self.turn_wait.cancel();
             }
             self.worker_cancel_requested.store(true, .seq_cst);
@@ -2570,6 +2624,7 @@ pub const WorkerRuntime = struct {
                 for (self.queued_prompts.items) |prompt| {
                     if (prompt.delivery.activeTurnId() == turn_id and !sameTurnSteeringEligible(prompt)) {
                         self.handed_off_turn_id = turn_id;
+                        self.hand_off_prompt_turn_id = prompt.turn_id;
                         self.clearToolYieldLocked();
                         return .handoff;
                     }
@@ -3485,7 +3540,7 @@ pub const WorkerRuntime = struct {
         if (transfer_history) self.queued_history = &.{};
         job.history = job_history;
         self.steering_cancel_turn_id = null;
-        self.beginPromptTurnCancelsLocked();
+        self.beginPromptTurnCancelsLocked(job.turn_id);
         self.dropContinueSelectionLocked();
         self.worker_processing = true;
         self.began_work = true;
@@ -3560,7 +3615,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.worker_processing or self.worker_stop_requested) return false;
         self.direct_steering_closed = false;
-        self.beginPromptTurnCancelsLocked();
+        self.beginPromptTurnCancelsLocked(turn_id);
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
@@ -5027,7 +5082,7 @@ test "permission request ids continue from a relaunched process's count and neve
     try std.testing.expectEqual(@as(u64, 0), runtime.nextPermissionRequestId());
 }
 
-fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime) !void {
+fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn_id: u64) !void {
     try runtime.postMail(alloc, .{
         .author = .parent,
         .prompt = try alloc.dupe(u8, "work"),
@@ -5037,42 +5092,50 @@ fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime) !void {
         .permission_mode = .auto,
         .history = try alloc.alloc(types.HistoryTurn, 0),
         .grants = try alloc.alloc(types.PermissionGrant, 0),
+        .turn_id = turn_id,
     });
 }
 
-test "a stop of a work whose turn has not begun stops the next prompt turn from its start, however it begins, and nothing once it began (R2.4, D108)" {
+test "a stop of a turn that has not begun stops that turn from its start, however it begins, and no other turn (R2.4, D108)" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
     // A direct turn, as a plain subagent run begins one.
-    try std.testing.expect(runtime.stopTurnIfNotBegun(runtime.promptTurnsBegun(), true));
+    try std.testing.expectEqual(TurnStop.before_start, runtime.stopTurnById(1, .kept_in_log));
     try std.testing.expect(runtime.beginDirectProcessing(1));
     try std.testing.expect(runtime.isCancelRequested() and runtime.isTurnCancelRequested());
     try std.testing.expect(runtime.cancel_intent.load(.seq_cst));
+    // A stop of the turn that runs is the caller's to send to it.
+    try std.testing.expectEqual(TurnStop.running, runtime.stopTurnById(1, .kept_in_log));
     runtime.finishProcessing();
 
-    // A queued prompt taken for a turn, and a shutdown's stop, which the
-    // turn's log does not keep.
-    try queueTestPrompt(alloc, &runtime);
-    try std.testing.expectEqual(runtime.promptTurnsBegun(), runtime.queuedPromptTurnsBegun());
-    try std.testing.expect(runtime.stopTurnIfNotBegun(runtime.queuedPromptTurnsBegun(), false));
-    const prompt = runtime.takeQueuedPromptForTurn(alloc, 2) orelse return error.TestExpectedQueuedWork;
-    freeQueuedPrompt(alloc, prompt);
+    // A prompt that waits behind another: the stop of the second turn
+    // leaves the first alone and stops the second when it is taken, and a
+    // shutdown's stop is not kept in the turn's log.
+    try queueTestPrompt(alloc, &runtime, 2);
+    try queueTestPrompt(alloc, &runtime, 3);
+    try std.testing.expectEqual(TurnStop.before_start, runtime.stopTurnById(3, .not_kept));
+    const first = runtime.takeQueuedPromptForTurn(alloc, 2) orelse return error.TestExpectedQueuedWork;
+    freeQueuedPrompt(alloc, first);
+    try std.testing.expect(!runtime.isCancelRequested());
+    runtime.finishProcessing();
+    const second = runtime.takeQueuedPromptForTurn(alloc, 3) orelse return error.TestExpectedQueuedWork;
+    freeQueuedPrompt(alloc, second);
     try std.testing.expect(runtime.isCancelRequested());
     try std.testing.expect(!runtime.cancel_intent.load(.seq_cst));
-
-    // Once the worker took every prompt, the work's turn has begun: the
-    // stop is the caller's to send to the running turn.
-    try std.testing.expect(!runtime.stopTurnIfNotBegun(runtime.queuedPromptTurnsBegun(), true));
     runtime.finishProcessing();
-    // A stop that found its turn begun leaves the next turn alone.
-    try std.testing.expect(runtime.beginDirectProcessing(3));
+
+    // A stop whose work ended before its turn began is forgotten, and a
+    // later turn begins clean.
+    try std.testing.expectEqual(TurnStop.before_start, runtime.stopTurnById(4, .kept_in_log));
+    runtime.forgetTurnStop(4);
+    try std.testing.expect(runtime.beginDirectProcessing(5));
     try std.testing.expect(!runtime.isCancelRequested());
     runtime.finishProcessing();
 }
 
-test "a person's cancel sets the flag the turn's session marks by, a shutdown never does, and the next turn starts without it (D108)" {
+test "a person's cancel sets the flag the turn's session marks by, a shutdown never does, and a synced mark names only its own turn (D108)" {
     const alloc = std.testing.allocator;
     var shut = WorkerRuntime{};
     defer shut.deinit(alloc);
@@ -5088,14 +5151,16 @@ test "a person's cancel sets the flag the turn's session marks by, a shutdown ne
     runtime.noteDurableCancel();
     runtime.requestInteractiveCancel();
     try std.testing.expect(runtime.cancel_intent.load(.seq_cst));
-    // The turn's session sets this once the mark is synced.
-    runtime.cancel_mark_synced.store(true, .seq_cst);
-    try std.testing.expect(runtime.cancelMarkSynced());
+    // The turn's session stores the turn's id once the mark is synced.
+    runtime.cancel_mark_synced.store(1, .seq_cst);
+    try std.testing.expect(runtime.cancelMarkSyncedFor(1));
     runtime.finishProcessing();
-    // A flag set for an ended turn never marks the next one.
+    // A flag set for an ended turn never marks the next one, and its
+    // synced mark says nothing for it.
     try std.testing.expect(runtime.beginDirectProcessing(2));
     try std.testing.expect(!runtime.cancel_intent.load(.seq_cst));
-    try std.testing.expect(!runtime.cancelMarkSynced());
+    try std.testing.expect(!runtime.cancelMarkSyncedFor(2));
+    try std.testing.expect(!runtime.cancelMarkSyncedFor(0));
     runtime.finishProcessing();
 }
 
@@ -14237,8 +14302,8 @@ test "crash snapshot of the worker returns null at once while another thread hol
 }
 
 /// A one-thread host's pulse for the tests of `waitThroughPulse`: it records
-/// whether the worker's lock was free while it ran, and can fail or wait on
-/// the worker again.
+/// whether the worker's lock was free while it ran, and can fail, wait on
+/// the worker again, or make a change on the worker as the host's events do.
 const TestCooperativePulse = struct {
     worker: *WorkerRuntime,
     runs: usize = 0,
@@ -14246,6 +14311,7 @@ const TestCooperativePulse = struct {
     fail: bool = false,
     wait_again: bool = false,
     nested: ?WorkerRuntime.WaitError!void = null,
+    change: ?*const fn (worker: *WorkerRuntime) anyerror!void = null,
 
     fn pulse(self: *TestCooperativePulse) stream_provider.CooperativePulse {
         return .{ .ctx = self, .run = run };
@@ -14264,11 +14330,63 @@ const TestCooperativePulse = struct {
             defer self.worker.worker_mutex.unlock(io_mod.getIo());
             self.nested = self.worker.waitThroughPulse(.none);
         }
+        if (self.change) |change| try change(self.worker);
+    }
+
+    fn nudge(worker: *WorkerRuntime) anyerror!void {
+        worker.nudgeWaiter();
+    }
+
+    fn postJoiningMail(worker: *WorkerRuntime) anyerror!void {
+        try worker.postMail(std.testing.allocator, try makePrompt(std.testing.allocator, "joins", "model"));
     }
 };
 
 fn oneMillisecond() std.Io.Timeout {
     return .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } };
+}
+
+/// One poll interval: the sleep after the pulse runs to the limit, so the
+/// wait runs out with the pulse's change already made.
+fn onePollInterval() std.Io.Timeout {
+    return .{ .duration = .{ .raw = .fromMilliseconds(WorkerRuntime.cooperative_wait_poll_ms), .clock = .awake } };
+}
+
+test "a one-thread wait whose pulse makes the change in its last poll interval reports the change" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    var host: TestCooperativePulse = .{ .worker = &runtime, .change = TestCooperativePulse.nudge };
+    runtime.installCooperativePulse(host.pulse());
+    const Nudged = struct {
+        worker: *const WorkerRuntime,
+        pub fn done(ready: @This()) bool {
+            return ready.worker.mail_nudged;
+        }
+    };
+
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    defer runtime.worker_mutex.unlock(io_mod.getIo());
+    try std.testing.expect(try runtime.waitThroughPulseUntil(onePollInterval(), Nudged{ .worker = &runtime }));
+    try std.testing.expectEqual(@as(usize, 1), host.runs);
+}
+
+test "a one-thread wait for joined mail whose pulse posts the mail in its last poll interval reports it joined" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 9;
+    var host: TestCooperativePulse = .{ .worker = &runtime, .change = TestCooperativePulse.postJoiningMail };
+    runtime.installCooperativePulse(host.pulse());
+
+    // The one-thread `waitForJoinedMail`: its `waitForChangeTimeout` is `waitThroughPulse`.
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    defer runtime.worker_mutex.unlock(io_mod.getIo());
+    try std.testing.expectEqual(@as(?WorkerRuntime.JoinedMailWake, null), runtime.joinedMailWakeLocked(9));
+    const waited = runtime.waitThroughPulse(onePollInterval());
+    try std.testing.expectError(error.Timeout, waited);
+    try std.testing.expectEqual(WorkerRuntime.JoinedMailWake.joined, runtime.joinedMailWakeAfter(9, waited));
+    try std.testing.expectEqual(@as(usize, 1), host.runs);
 }
 
 test "a one-thread wait runs the host's pulse without the worker's lock and takes the lock again" {
