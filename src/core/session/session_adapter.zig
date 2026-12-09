@@ -586,6 +586,9 @@ pub const Store = struct {
 
 /// Every repair or drop the manager makes reaches the trace log.
 fn traceDiagnostic(_: ?*anyopaque, event: sm.Diagnostic) void {
+    if (event.err.len > 0) return debug_trace.logf("session", "event=sessions_v2_diagnostic kind={s} session={s} count={d} offset={d} err={s}", .{
+        @tagName(event.kind), event.session_id, event.count, event.offset, event.err,
+    });
     debug_trace.logf("session", "event=sessions_v2_diagnostic kind={s} session={s} count={d} offset={d}", .{
         @tagName(event.kind), event.session_id, event.count, event.offset,
     });
@@ -5970,7 +5973,10 @@ const Source = struct {
     }
 
     fn readTo(src: Source, sa: Allocator, from: sm.From, direction: sm.Direction, limit: usize) !sm.Page {
-        if (builtin.is_test) _ = test_read_to_count.fetchAdd(1, .monotonic);
+        if (builtin.is_test) {
+            _ = test_read_to_count.fetchAdd(1, .monotonic);
+            if (from == .start and direction == .forward and std.mem.eql(u8, src.id, test_reads_of)) _ = test_reads_from_line_one.fetchAdd(1, .monotonic);
+        }
         if (src.handle) |handle| return handle.read(sa, from, direction, limit);
         // A `CycleReader` on another thread: through the host, which knows
         // whether the session is still open.
@@ -23784,6 +23790,23 @@ test "input records held before turn 1 publish with turn 1" {
 }
 
 var test_read_to_count: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
+var test_reads_from_line_one: if (builtin.is_test) std.atomic.Value(u64) else void = if (builtin.is_test) .init(0) else {};
+var test_reads_of: if (builtin.is_test) []const u8 else void = if (builtin.is_test) "" else {};
+
+/// Test builds: the reads of session `id`'s log from its line 1, by this
+/// adapter and by an open that reads the lines before an older snapshot
+/// again (D114). `id` must outlive the count.
+pub fn testWholeLogReads(id: []const u8) u64 {
+    if (comptime !builtin.is_test) return 0;
+    if (!std.mem.eql(u8, test_reads_of, id)) {
+        test_reads_of = id;
+        test_reads_from_line_one.store(0, .monotonic);
+    }
+    return test_reads_from_line_one.load(.monotonic) + sm.testRecounts();
+}
+
+/// Test builds: a log whose snapshots read as an older fx wrote them.
+pub const testLogWithOlderSnapshots = sm.testLogWithOlderSnapshots;
 
 /// Tests only: runs in `Session.close` and `dropImport` as the handle is about
 /// to close, where the closer on another thread can run.
