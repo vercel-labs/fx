@@ -3386,3 +3386,280 @@ test "ANSI SGR sequence straddling a tail slot released_target drains cleanly wi
     try std.testing.expectEqual(@as(u64, 2), cap.tail_ids[1]);
     try expectNoSplitEscapeInEmits(&cap);
 }
+
+/// The longest foreground and background opens the SGR tracker restores, of
+/// `shared_theme.max_restorable_open_bytes` each, and a foreground one byte
+/// longer.
+const sgr_longest_foreground = "38;2;00255;0255;00255";
+const sgr_longest_background = "48;2;00255;0255;00255";
+const sgr_oversized_foreground = "38;2;00255;0255;000255";
+
+/// Custom themes for the SGR tracker's flip tests. Each gives inline code,
+/// the link, and the heading foregrounds of their own, which the tracker
+/// needs to tell the slots apart. A's heading escape is
+/// `shared_theme.max_slot_escape_bytes` long.
+const sgr_flip_theme_a: shared_theme.Theme = theme: {
+    var theme = shared_theme.fx_dark;
+    theme.inline_code_open = "\x1b[38;2;255;255;255;48;2;51;68;85m";
+    theme.link_style = "\x1b[4;38;5;75;48;5;236m";
+    theme.heading_open = "\x1b[1;3;38;2;254;254;254;48;2;255;0255;0255m";
+    break :theme theme;
+};
+const sgr_flip_theme_b: shared_theme.Theme = theme: {
+    var theme = shared_theme.fx_light;
+    theme.inline_code_open = "\x1b[38;2;0;0;0;48;2;204;221;238m";
+    theme.link_style = "\x1b[1;4;38;5;25;48;5;254m";
+    theme.heading_open = "\x1b[1;3;38;2;1;2;3;48;2;4;5;6m";
+    break :theme theme;
+};
+const sgr_flip_theme_c: shared_theme.Theme = theme: {
+    var theme = shared_theme.fx_dark;
+    theme.inline_code_open = "\x1b[3;38;5;100;48;5;200m";
+    theme.link_style = "\x1b[38;2;7;8;9m";
+    theme.heading_open = "\x1b[1;38;5;160m";
+    break :theme theme;
+};
+/// Only a flip's target: its link sets no color, and its heading's
+/// foreground is too long to restore.
+const sgr_flip_theme_d: shared_theme.Theme = theme: {
+    var theme = shared_theme.fx_light;
+    theme.link_style = "\x1b[1m";
+    theme.heading_open = "\x1b[1;" ++ sgr_oversized_foreground ++ "m";
+    break :theme theme;
+};
+
+/// The most bytes of text the SGR tracker's fuzz target reads.
+const max_sgr_fuzz_bytes = 512;
+
+/// The theme flips the SGR tracker's fuzz target makes after it reads its
+/// text under `from`.
+const sgr_fuzz_flips = [_]struct { from: shared_theme.Theme, to: shared_theme.Theme }{
+    .{ .from = shared_theme.fx_dark, .to = shared_theme.fx_light },
+    .{ .from = shared_theme.fx_light, .to = shared_theme.fx_dark },
+    .{ .from = sgr_flip_theme_a, .to = sgr_flip_theme_b },
+    .{ .from = sgr_flip_theme_b, .to = sgr_flip_theme_c },
+    .{ .from = sgr_flip_theme_c, .to = sgr_flip_theme_a },
+    .{ .from = sgr_flip_theme_a, .to = sgr_flip_theme_d },
+};
+
+test "the SGR tracker's opens restore what it read from fuzzed text and fit their buffer, also after a theme flip" {
+    try std.testing.fuzz({}, fuzzSgrState, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "plain text",
+            "\x1b[1;2;3;4;5;7;8;9;" ++ sgr_longest_foreground ++ ";" ++ sgr_longest_background ++ "mx",
+            "\x1b[" ++ sgr_oversized_foreground ++ "mx\x1b[31my",
+            "\x1b[38;5;255mcode\x1b[39m \x1b[38;5;75mlink\x1b[39m",
+            "\x1b[38;5;235mcode\x1b[39m \x1b[38;5;25mlink\x1b[39m",
+            sgr_flip_theme_a.inline_code_open ++ "code " ++ sgr_flip_theme_a.link_style ++ "link\x1b[24m " ++ sgr_flip_theme_a.heading_open ++ "head\x1b[22m",
+            sgr_flip_theme_b.inline_code_open ++ "code " ++ sgr_flip_theme_b.link_style ++ "link " ++ sgr_flip_theme_b.heading_open ++ "head\x1b[39;49m",
+            sgr_flip_theme_c.inline_code_open ++ "code\x1b[23m " ++ sgr_flip_theme_c.link_style ++ "link " ++ sgr_flip_theme_c.heading_open,
+            "\x1b[1;3;38;2;255;255;255;48;2;0255;0255;0255mlong",
+            "\x1b[38:2::1:2:3;48:5:236mx\x1b[4:3my\x1b[4:0m\x1b[58:5:1mz",
+            "\x1b[38:5m\x1b[38:2:1:2m\x1b[1:0m\x1b[38:2:1:2:3:4:5:6:7m",
+            "\x1b[1;38;5:1;0m\x1b[38;2;1:2;0;0m\x1b[38;5;1;0m",
+            "\x1b[00m\x1b[;1m\x1b[>4;1m\x1b[1_2m\x1b[38;5m\x1b[38;2;1;2m",
+            "\x1b[2J\x1b[31m\x1b]8;;https://x.example\x1b\\\x1b[44mx\x1b]8;;\x1b\\\x1b[49m",
+            "\x1b[7;31mx\x1b[5;8m\x1b[27;25;28m\x1b[22;39;49m",
+            "\x1b[1;31",
+        }) ++ @import("fuzz_corpus").sgr_state.*),
+    });
+}
+
+test "every saved input of the sgr_state fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").sgr_state, max_sgr_fuzz_bytes);
+}
+
+/// Reads fuzzed text as the pacer reads the text it emitted, under each
+/// flip's `from` theme, and checks that the opens restore what the tracker
+/// holds; then flips to the `to` theme and checks that the opens still fit.
+fn fuzzSgrState(_: void, smith: *std.testing.Smith) !void {
+    var input: [max_sgr_fuzz_bytes]u8 = undefined;
+    const text = input[0..smith.slice(&input)];
+    errdefer std.debug.print("text: \"{f}\"\n", .{std.zig.fmtString(text)});
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    for (sgr_fuzz_flips) |flip| {
+        shared_theme.activate(flip.from);
+        var reader: AssistantPacer = .{};
+        defer reader.deinit(std.testing.allocator);
+        reader.updateSgrFromEmitted(text);
+        try expectOpensRestoreSgrState(reader.sgr);
+        shared_theme.activate(flip.to);
+        try reader.retintForTheme(std.testing.allocator, flip.from, flip.to);
+        var opens: [SgrState.max_opens_bytes]u8 = undefined;
+        _ = try expectWholeOpensWithin(reader.sgr, &opens);
+    }
+}
+
+/// `state`'s opens, written into `buf`. Fails unless they are whole SGR
+/// escapes and a larger buffer gets the same bytes, so the size of every
+/// reopen buffer leaves no open out.
+fn expectWholeOpensWithin(state: SgrState, buf: *[SgrState.max_opens_bytes]u8) ![]const u8 {
+    var roomy: [2 * SgrState.max_opens_bytes]u8 = undefined;
+    const opens = buf[0..state.writeOpens(buf)];
+    try std.testing.expectEqualStrings(roomy[0..state.writeOpens(&roomy)], opens);
+    var start: usize = 0;
+    while (start < opens.len) {
+        const end = (std.mem.findScalarPos(u8, opens, start, 'm') orelse return error.TestUnexpectedResult) + 1;
+        try std.testing.expect(sgrBody(opens[start..end]) != null);
+        start = end;
+    }
+    return opens;
+}
+
+/// Fails unless `state`'s opens, read by a new tracker as the pacer reads
+/// the text it emitted, give it the same attributes, foreground, and
+/// background.
+fn expectOpensRestoreSgrState(state: SgrState) !void {
+    var buf: [SgrState.max_opens_bytes]u8 = undefined;
+    const opens = try expectWholeOpensWithin(state, &buf);
+    errdefer std.debug.print("opens: \"{f}\"\n", .{std.zig.fmtString(opens)});
+    var reader: AssistantPacer = .{};
+    defer reader.deinit(std.testing.allocator);
+    reader.updateSgrFromEmitted(opens);
+    const restored = reader.sgr;
+    inline for (SgrState.attribute_opens) |attribute| {
+        try std.testing.expectEqual(@field(state, attribute[0]), @field(restored, attribute[0]));
+    }
+    try std.testing.expectEqual(state.fg, restored.fg);
+    if (state.fg == .other) try std.testing.expectEqualStrings(state.fg_color.open(), restored.fg_color.open());
+    try std.testing.expectEqualStrings(state.bg.open(), restored.bg.open());
+}
+
+test "every attribute with the longest foreground and background writes exactly max_opens_bytes" {
+    // From #5182's review: no test reached the worst case that sizes
+    // every reopen buffer.
+    const foreground_open = "\x1b[" ++ sgr_longest_foreground ++ "m";
+    const background_open = "\x1b[" ++ sgr_longest_background ++ "m";
+    try std.testing.expectEqual(shared_theme.max_restorable_open_bytes, foreground_open.len);
+    try std.testing.expectEqual(shared_theme.max_restorable_open_bytes, background_open.len);
+    const want = "\x1b[1m\x1b[2m\x1b[3m\x1b[4m\x1b[5m\x1b[7m\x1b[8m\x1b[9m" ++ foreground_open ++ background_open;
+    try std.testing.expectEqual(SgrState.max_opens_bytes, want.len);
+    var sgr: SgrState = .{};
+    sgr.apply("\x1b[1;2;3;4;5;7;8;9;" ++ sgr_longest_foreground ++ ";" ++ sgr_longest_background ++ "m");
+    var opens: [SgrState.max_opens_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(want, opens[0..sgr.writeOpens(&opens)]);
+    // One byte short, the background is left out whole, not cut.
+    try std.testing.expectEqualStrings(want[0 .. want.len - background_open.len], opens[0..sgr.writeOpens(opens[0 .. opens.len - 1])]);
+}
+
+test "a slot escape of max_slot_escape_bytes retints its background on a live flip, and a longer one keeps the old one" {
+    // From #5182's review and ship gate. A loaded theme gives no slot an
+    // escape longer than `max_slot_escape_bytes`, so the tracker keeps no
+    // longer escape to look up in a flip's map. The 43-byte slot is set by
+    // hand: after the flip its inline code foreground takes the new theme,
+    // and its background keeps the old color. This pins that behavior.
+    const alloc = std.testing.allocator;
+    const at_limit = "\x1b[1;3;38;2;255;255;255;48;2;255;0255;0255m";
+    const past_limit = "\x1b[1;3;38;2;255;255;255;48;2;0255;0255;0255m";
+    try std.testing.expectEqual(shared_theme.max_slot_escape_bytes, at_limit.len);
+    try std.testing.expectEqual(shared_theme.max_slot_escape_bytes + 1, past_limit.len);
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    const Case = struct { slot: []const u8, background: []const u8 };
+    for ([_]Case{
+        .{ .slot = at_limit, .background = "\x1b[48;5;254m" },
+        .{ .slot = past_limit, .background = "\x1b[48;2;0255;0255;0255m" },
+    }) |case| {
+        errdefer std.debug.print("slot of {d} bytes\n", .{case.slot.len});
+        var before = shared_theme.fx_dark;
+        var after = shared_theme.fx_light;
+        before.inline_code_open = case.slot;
+        after.inline_code_open = "\x1b[38;5;235;48;5;254m";
+        shared_theme.activate(before);
+        var pacer: AssistantPacer = .{};
+        defer pacer.deinit(alloc);
+        pacer.updateSgrFromEmitted(case.slot);
+        try std.testing.expect(pacer.sgr.fg == .inline_code);
+        shared_theme.activate(after);
+        try pacer.retintForTheme(alloc, before, after);
+        try std.testing.expect(pacer.sgr.fg == .inline_code);
+        try std.testing.expectEqualStrings(case.background, pacer.sgr.bg.open());
+        var opens: [SgrState.max_opens_bytes]u8 = undefined;
+        try std.testing.expect(std.mem.find(u8, opens[0..pacer.sgr.writeOpens(&opens)], "38;5;235") != null);
+    }
+}
+
+test "a foreground too long to restore leaves no foreground, read or retinted" {
+    // From #4835's review: an open longer than
+    // `max_restorable_open_bytes` keeps no foreground, so a row never opens
+    // a color its text did not set, or the old color the text replaced.
+    const oversized_open = "\x1b[" ++ sgr_oversized_foreground ++ "m";
+    try std.testing.expectEqual(shared_theme.max_restorable_open_bytes + 1, oversized_open.len);
+    var opens: [SgrState.max_opens_bytes]u8 = undefined;
+    var sgr: SgrState = .{};
+    sgr.apply(oversized_open);
+    try std.testing.expect(sgr.fg == .none);
+    try std.testing.expect(!sgr.isActive());
+    sgr.apply("\x1b[31m");
+    sgr.apply("\x1b[1;" ++ sgr_oversized_foreground ++ "m");
+    try std.testing.expect(sgr.fg == .none);
+    try std.testing.expectEqualStrings("\x1b[1m", opens[0..sgr.writeOpens(&opens)]);
+
+    // A live flip into a slot whose foreground is too long drops the
+    // foreground the same way.
+    const alloc = std.testing.allocator;
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    var before = shared_theme.fx_dark;
+    before.heading_open = "\x1b[1;38;5;200m";
+    shared_theme.activate(before);
+    var pacer: AssistantPacer = .{};
+    defer pacer.deinit(alloc);
+    pacer.updateSgrFromEmitted(before.heading_open);
+    try std.testing.expect(pacer.sgr.fg == .other);
+    shared_theme.activate(sgr_flip_theme_d);
+    try pacer.retintForTheme(alloc, before, sgr_flip_theme_d);
+    try std.testing.expect(pacer.sgr.fg == .none);
+    try std.testing.expectEqualStrings("\x1b[1m", opens[0..pacer.sgr.writeOpens(&opens)]);
+}
+
+test "repeated live flips retint a slot's colors to each new theme" {
+    // From #5182's review: a flip keeps the new slot's escape, so the
+    // next flip finds it in its map. Inline code takes its foreground from
+    // the active theme and retints its background; the heading retints both.
+    const alloc = std.testing.allocator;
+    const Case = struct { first: []const u8, after_b: []const []const u8, after_c: []const []const u8, gone: []const []const u8 };
+    for ([_]Case{
+        .{
+            .first = sgr_flip_theme_a.inline_code_open ++ "A",
+            .after_b = &.{ "38;2;0;0;0m", "48;2;204;221;238m" },
+            .after_c = &.{ "38;5;100m", "48;5;200m" },
+            .gone = &.{ "255;255;255", "51;68;85", "38;2;0;0;0", "204;221;238" },
+        },
+        .{
+            .first = sgr_flip_theme_a.heading_open ++ "A",
+            .after_b = &.{ "38;2;1;2;3m", "48;2;4;5;6m" },
+            .after_c = &.{"38;5;160m"},
+            .gone = &.{ "254;254;254", "0255", "1;2;3", "4;5;6", "48;" },
+        },
+    }) |case| {
+        errdefer std.debug.print("first: \"{f}\"\n", .{std.zig.fmtString(case.first)});
+        const previous = shared_theme.current();
+        defer shared_theme.activate(previous);
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        shared_theme.activate(sgr_flip_theme_a);
+        try pacer.enqueue(alloc, case.first);
+        try pacer.tick(alloc, 0, cap.callbacks());
+        const before_b = cap.emitted.items.len;
+        shared_theme.activate(sgr_flip_theme_b);
+        try pacer.retintForTheme(alloc, sgr_flip_theme_a, sgr_flip_theme_b);
+        try pacer.enqueue(alloc, "B");
+        _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+        const before_c = cap.emitted.items.len;
+        shared_theme.activate(sgr_flip_theme_c);
+        try pacer.retintForTheme(alloc, sgr_flip_theme_b, sgr_flip_theme_c);
+        try pacer.enqueue(alloc, "C");
+        _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+        const emitted_b = cap.emitted.items[before_b..before_c];
+        const emitted_c = cap.emitted.items[before_c..];
+        errdefer std.debug.print("after B: \"{f}\"\nafter C: \"{f}\"\n", .{ std.zig.fmtString(emitted_b), std.zig.fmtString(emitted_c) });
+        for (case.after_b) |color| try std.testing.expect(std.mem.find(u8, emitted_b, color) != null);
+        for (case.after_c) |color| try std.testing.expect(std.mem.find(u8, emitted_c, color) != null);
+        for (case.gone) |color| try std.testing.expect(std.mem.find(u8, emitted_c, color) == null);
+    }
+}
