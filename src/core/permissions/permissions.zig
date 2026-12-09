@@ -154,7 +154,7 @@ pub fn permissionTargetForCall(
 ) ![]const u8 {
     // A toolbox open or search is decided as the tool it replaced.
     if (call.toolbox_lookup) |lookup| return arena.dupe(u8, lookup.target);
-    if (isTypedFileMutationTool(call.name)) {
+    if (file_mutation_contract.isToolName(call.name)) {
         return error.TypedFileMutationTargetRequired;
     }
 
@@ -249,7 +249,7 @@ pub fn permissionTargetsForCall(
     call: types.ToolCall,
     target_kind: PermissionTargetKind,
 ) !PermissionCallTargets {
-    if (isTypedFileMutationTool(call.name)) {
+    if (file_mutation_contract.isToolName(call.name)) {
         return error.TypedFileMutationTargetRequired;
     }
 
@@ -364,11 +364,6 @@ pub fn unresolvedPathTargetForCallInScope(
         try std.Io.Dir.path.resolveAlloc(arena, &.{ scope.primary_directory, raw });
     if (!scope.contains(resolved)) return error.PathOutsideWorkspace;
     return resolved;
-}
-
-fn isTypedFileMutationTool(tool_name: []const u8) bool {
-    return std.mem.eql(u8, tool_name, "write_file") or
-        std.mem.eql(u8, tool_name, "edit_file");
 }
 
 const FileTargetEvaluationError = error{
@@ -1282,11 +1277,6 @@ test "allowsExternalPath preserves the exact eligible tool set" {
     try std.testing.expect(!allowsExternalPath("missing_tool"));
 }
 
-pub fn isFilesystemMutationTool(tool_name: []const u8) bool {
-    return std.mem.eql(u8, tool_name, "write_file") or
-        std.mem.eql(u8, tool_name, "edit_file");
-}
-
 pub fn displayTargetForPolicy(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8, target_kind: PermissionTargetKind) ![]u8 {
     return switch (target_kind) {
         .command_cwd => displayCommandTarget(alloc, workspace_root, target_path),
@@ -1672,7 +1662,7 @@ pub fn liveSessionGrants(alloc: std.mem.Allocator, grants: []const types.Permiss
 
 pub fn permissionNameForTool(tool_name: []const u8) []const u8 {
     if (std.mem.eql(u8, tool_name, "read_file")) return "read";
-    if (std.mem.eql(u8, tool_name, "write_file") or std.mem.eql(u8, tool_name, "edit_file")) return "edit";
+    if (file_mutation_contract.isToolName(tool_name)) return "edit";
     if (std.mem.eql(u8, tool_name, "glob_files")) return "glob";
     if (std.mem.eql(u8, tool_name, "grep_files")) return "grep";
     if (std.mem.eql(u8, tool_name, "run_command")) return "bash";
