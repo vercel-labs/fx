@@ -2919,25 +2919,33 @@ const inline_key_prefixes = blk: {
 const github_token_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_" };
 const aws_key_prefixes = [_][]const u8{ "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA" };
 
-/// Whether a byte starts one of the keys or tokens `matchesInlineKey` finds.
-/// The masker asks it at every byte, so a byte that starts none skips the
-/// shape loop.
-const inline_token_first_bytes: [256]bool = blk: {
+/// The shapes `matchesInlineKey` tries at a byte, by that byte. The masker
+/// asks at every byte, so each byte tries only the shapes that start with it.
+const inline_shapes_by_first_byte: [256][]const TokenShape = blk: {
+    const shapes = inline_token_shapes ++ [_]TokenShape{.{ .prefix = bearer_prefix, .min_bytes = min_bearer_token_bytes }};
+    var table: [256][]const TokenShape = @splat(&.{});
+    for (shapes) |shape| table[shape.prefix[0]] = table[shape.prefix[0]] ++ [_]TokenShape{shape};
+    break :blk table;
+};
+
+/// Whether a byte starts a GitHub token.
+const github_token_first_bytes: [256]bool = blk: {
     var table: [256]bool = @splat(false);
-    for (inline_key_prefixes ++ github_token_prefixes ++ [_][]const u8{bearer_prefix}) |prefix| table[prefix[0]] = true;
+    for (github_token_prefixes) |prefix| table[prefix[0]] = true;
     break :blk table;
 };
 
 fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
-    if (!inline_token_first_bytes[text[start]]) return null;
+    const shapes = inline_shapes_by_first_byte[text[start]];
+    const github = github_token_first_bytes[text[start]];
+    if (shapes.len == 0 and !github) return null;
     if (start > 0 and isTokenChar(text[start - 1])) return null;
-    const shapes = inline_token_shapes ++ [_]TokenShape{.{ .prefix = bearer_prefix, .min_bytes = min_bearer_token_bytes }};
     for (shapes) |shape| {
         if (start + shape.prefix.len < text.len and std.mem.startsWith(u8, text[start..], shape.prefix)) {
             if (tokenEnd(text, start, shape)) |end| return .{ .prefix_end = start, .value_len = end - start, .kind = "token" };
         }
     }
-    if (matchesGithubToken(text, start)) |span| return span;
+    if (github) if (matchesGithubToken(text, start)) |span| return span;
     return null;
 }
 
