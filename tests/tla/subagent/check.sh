@@ -310,6 +310,11 @@ QuietRelay quiet-relay-mutation-silent-drop EveryCrossingAccounted
 QuietRelay quiet-relay-mutation-no-cap MailboxBounded
 QuietRelay quiet-relay-mutation-check-first NoSleepOnMail
 TurnStop turn-stop -
+TurnStop turn-stop-deep -
+TurnStop turn-stop-simulate simulate -simulate num=20000 -depth 20 -seed 1
+TurnStop turn-stop-current-untargeted-poll StopOnlyItsTurn
+TurnStop turn-stop-current-split-stop StopOnlyItsTurn
+TurnStop turn-stop-current-stale-label SyncedMarkNamesItsTurn
 TurnStop turn-stop-mutation-counted StopOnlyItsTurn
 TurnStop turn-stop-mutation-counted-skips StopReachesItsTurn
 TurnStop turn-stop-mutation-unlabeled-mark ShownCancelKept
