@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   FAKE_GATEWAY_MODEL,
+  fakeGatewaySse,
+  fakeGatewayToolCall,
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -65,7 +67,20 @@ class HeldReply {
   }
 }
 
-async function startReply(prompt: string) {
+/**
+ * Starts fx on a fake model whose replies are `before`, in order, and then
+ * `reply`, which the test sends event by event. `files` go in the workspace.
+ */
+async function startReply(
+  prompt: string,
+  options: {
+    before?: Array<() => Response>;
+    files?: Record<string, string>;
+    env?: Record<string, string>;
+    /** Answers the requests of a subagent whose task holds `marker`. */
+    child?: { marker: string; response: () => Promise<Response> };
+  } = {},
+) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-streamed-scrollback-")));
   roots.push(root);
   const home = join(root, "home");
@@ -73,9 +88,14 @@ async function startReply(prompt: string) {
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+  for (const [name, body] of Object.entries(options.files ?? {})) writeFileSync(join(workspace, name), body);
   const reply = new HeldReply();
+  const before = [...(options.before ?? [])];
   let answered = false;
-  const gateway = startDynamicFakeGateway(() => {
+  const gateway = startDynamicFakeGateway((body) => {
+    if (options.child && body.includes(options.child.marker) && !body.includes("\"role\":\"assistant\"")) return options.child.response();
+    const next = before.shift();
+    if (next) return next();
     if (answered) return new Response("unexpected request", { status: 500 });
     answered = true;
     return reply.response();
@@ -96,6 +116,7 @@ async function startReply(prompt: string) {
       FX_AUTO_UPGRADE: "0",
       FX_PERMISSION_MODE: "full-access",
       NO_COLOR: "1",
+      ...options.env,
     },
   });
   sessions.push(session);
@@ -138,6 +159,16 @@ async function streamAnswerIntoScrollback(
   reply.send({ type: "text-end", id: "answer" });
 }
 
+async function endReply(reply: HeldReply, session: TmuxSession): Promise<string> {
+  reply.end();
+  await session.waitForReplyAndTurnEnd(answerLine(ANSWER_LINES), TIMEOUT);
+  const terminal = await session.captureFullScrollback();
+  for (let index = 1; index <= ANSWER_LINES; index++) {
+    expect({ row: answerLine(index), count: countOf(terminal, answerLine(index)) }).toEqual({ row: answerLine(index), count: 1 });
+  }
+  return terminal;
+}
+
 const SEARCH_QUERIES = [
   "syspolicyd first run scan latency",
   "POSIX_SPAWN_START_SUSPENDED syspolicyd",
@@ -176,14 +207,130 @@ test.skipIf(!tmuxAvailable())(
       "● Searched the web · 3 queries",
       ...SEARCH_QUERIES,
     ]);
-    reply.end();
-    await session.waitForReplyAndTurnEnd(answerLine(ANSWER_LINES), TIMEOUT);
-
-    const terminal = await session.captureFullScrollback();
+    const terminal = await endReply(reply, session);
     expect(countOf(terminal, "Searching")).toBe(0);
-    for (let index = 1; index <= ANSWER_LINES; index++) {
-      expect({ row: answerLine(index), count: countOf(terminal, answerLine(index)) }).toEqual({ row: answerLine(index), count: 1 });
-    }
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an answer after a tool call that came with no text moves into scrollback while it streams",
+  async () => {
+    const { reply, session } = await startReply("read the notes and explain them", {
+      files: { "notes.md": "notes\n" },
+      before: [() => fakeGatewayToolCall("read_notes", "read_file", { path: "notes.md" })],
+    });
+    await streamAnswerIntoScrollback(reply, session, ["notes.md"]);
+    await endReply(reply, session);
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an answer after the model's reasoning moves into scrollback while it streams",
+  async () => {
+    const { reply, session } = await startReply("think and answer");
+    reply.send(
+      { type: "reasoning-start", id: "think" },
+      { type: "reasoning-delta", id: "think", delta: "Let me think about the cold start.\n" },
+      { type: "reasoning-end", id: "think" },
+    );
+    await streamAnswerIntoScrollback(reply, session, []);
+    await endReply(reply, session);
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an answer after an approved command moves into scrollback while it streams",
+  async () => {
+    const { reply, session } = await startReply("run it", {
+      before: [() => fakeGatewayToolCall("run_echo", "shell", { action: "run", command: "echo approved-run" })],
+      env: { FX_PERMISSION_MODE: "ask" },
+    });
+    await session.waitForText("Permission needed", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("Ran echo approved-run", TIMEOUT);
+    await streamAnswerIntoScrollback(reply, session, ["Ran echo approved-run"]);
+    await endReply(reply, session);
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an answer after an answered question moves into scrollback while it streams",
+  async () => {
+    const { reply, session } = await startReply("ask me first", {
+      before: [() => fakeGatewayToolCall("question_1", "ask_user_question", {
+        questions: [{
+          question: "Which part first?",
+          options: [
+            { label: "Cold start", description: "Start there." },
+            { label: "Warm start", description: "Then this." },
+          ],
+        }],
+      })],
+    });
+    await session.waitForText("Which part first?", TIMEOUT);
+    await session.sendKeys("Enter");
+    await streamAnswerIntoScrollback(reply, session, ["Which part first?"]);
+    await endReply(reply, session);
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an answer resent after its first reply was cut moves into scrollback while it streams",
+  async () => {
+    // The first reply ends without a finish, as a dropped connection does.
+    const cut = () => new Response(
+      [
+        { type: "text-start", id: "first" },
+        { type: "text-delta", id: "first", delta: "First try line one.\nFirst try line two.\n" },
+      ].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+    const { reply, session } = await startReply("answer please", { before: [cut] });
+    await streamAnswerIntoScrollback(reply, session, []);
+    await endReply(reply, session);
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an answer moves into scrollback while a subagent it started still works",
+  async () => {
+    // The child's reply never comes, so the subagent works for the whole
+    // test; the gateway's stop ends the held request.
+    const child = () => new Promise<Response>(() => {});
+    const { reply, session } = await startReply("ask the reviewer and explain", {
+      before: [
+        () => fakeGatewayToolCall("ask_reviewer", "subagent", { action: "message", agent: "reviewer", message: "[child] Review the change." }),
+      ],
+      child: { marker: "[child]", response: child },
+    });
+    await streamAnswerIntoScrollback(reply, session, []);
+    await endReply(reply, session);
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an answer in the reply after a read that came with text moves into scrollback while it streams",
+  async () => {
+    const readWithText = () => fakeGatewaySse([
+      { type: "text-start", id: "intro" },
+      { type: "text-delta", id: "intro", delta: "I will read the notes first.\n" },
+      { type: "text-end", id: "intro" },
+      { type: "tool-call", toolCallId: "read_notes", toolName: "read_file", input: { path: "notes.md" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+    const { reply, session } = await startReply("read the notes and explain them", {
+      files: { "notes.md": "notes\n" },
+      before: [readWithText],
+    });
+    await streamAnswerIntoScrollback(reply, session, ["I will read the notes first.", "notes.md"]);
+    await endReply(reply, session);
   },
   TIMEOUT * 4,
 );
