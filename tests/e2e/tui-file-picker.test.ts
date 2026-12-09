@@ -608,6 +608,13 @@ describe("@ file picker", () => {
       // No folder `core/workspace` exists at the root, so the index answers.
       await active.sendLiteral("@core/workspace/file");
       await active.waitForPane((pane) => pickerChoices(pane)[0] === "src/core/workspace/file_index.zig", TIMEOUT);
+      // The trace names the route that answered: the index, never a folder listing.
+      await waitForFileText(current.tracePath, "file picker prepared revision=");
+      const missingFolderTrace = readFileSync(current.tracePath, "utf8")
+        .split("\n")
+        .filter((line) => line.includes("file picker prepared revision="));
+      expect(missingFolderTrace.length).toBeGreaterThan(0);
+      expect(missingFolderTrace.filter((line) => line.includes("indexed=false"))).toEqual([]);
       await active.sendKeys("Enter");
       await active.sendLiteral("x");
       await active.waitForPane((pane) => composerTextFromPane(pane) === "@src/core/workspace/file_index.zig x", TIMEOUT);

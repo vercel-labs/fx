@@ -7,7 +7,10 @@
 \* knows of its link: idle (not started, or stopped), connecting (a process
 \* start or detection running), ready, backoff (after a failure, until it may
 \* start again; on stdio the process core's backoff), or failed (it gave
-\* up after MaxAttempts tries in a row, until the host reconnects). A server
+\* up after MaxAttempts tries in a row and no longer starts again by
+\* itself). A server that gave up still takes every new call and tool list
+\* need: each gives it one more try (Rejoin), so it works again as soon as
+\* its server does, with no reconnect and no restart. A server
 \* first starts only when the host needs its tool list or a call waits for it
 \* (LazyConnect). After a failure it starts again by itself once its backoff
 \* is over, and its tries in a row start over only once it has stayed
@@ -109,31 +112,39 @@ Init ==
 
 \* ---- The host ----
 
+\* A server that gave up, given a new call or tool list need (`again`), is
+\* idle with one try left, so the demand starts it once more. A start that
+\* fails gives up again at once: one try per demand, never a loop.
+Rejoin(s, again) ==
+    /\ phase' = IF again THEN [phase EXCEPT ![s] = "idle"] ELSE phase
+    /\ attempts' = IF again THEN [attempts EXCEPT ![s] = MaxAttempts - 1] ELSE attempts
+
 \* The host calls c and its permission answers `ok` (SEC-01). Refused, the
-\* call ends there; allowed, it goes out to a ready server, ends at once on a
-\* failed one, and otherwise waits.
+\* call ends there; allowed, it goes out to a ready server and otherwise
+\* waits, on a server that gave up too (Rejoin).
 Ask(c, ok) ==
     /\ call[c] = "none"
     /\ allowed' = [allowed EXCEPT ![c] = ok]
     /\ LET s == Owner(c) IN
        /\ call' = [call EXCEPT ![c] =
-              IF ~ok \/ phase[s] = "failed" THEN "done"
+              IF ~ok THEN "done"
               ELSE IF phase[s] = "ready" THEN "sent" ELSE "waiting"]
-       /\ ended' = [ended EXCEPT ![c] =
-              IF ~ok THEN "denied" ELSE IF phase[s] = "failed" THEN "failed" ELSE "none"]
-    /\ UNCHANGED <<phase, attempts, need, cause, host, retry, stayed, dropped, asked, armed, kept, listing, lost>>
+       /\ ended' = [ended EXCEPT ![c] = IF ~ok THEN "denied" ELSE "none"]
+       /\ Rejoin(s, ok /\ phase[s] = "failed")
+    /\ UNCHANGED <<need, cause, host, retry, stayed, dropped, asked, armed, kept, listing, lost>>
 
-\* The host needs the tool list. A failed server says so at once. A server
-\* stopped by idle answers from the list it kept, so the need starts nothing.
-\* On a ready server the need is Relist below.
+\* The host needs the tool list. A server that gave up tries once more for
+\* it (Rejoin). A server stopped by idle answers from the list it kept, so
+\* the need starts nothing. On a ready server the need is Relist below.
 Need(s) ==
     /\ ~need[s]
-    /\ phase[s] \notin {"ready", "failed"}
+    /\ phase[s] # "ready"
     /\ ~kept[s]
     /\ ~listing[s]
     /\ need' = [need EXCEPT ![s] = TRUE]
     /\ asked' = [asked EXCEPT ![s] = TRUE]
-    /\ UNCHANGED <<phase, attempts, call, ended, allowed, cause, host, retry, stayed, dropped, armed, kept, listing, lost>>
+    /\ Rejoin(s, phase[s] = "failed")
+    /\ UNCHANGED <<call, ended, allowed, cause, host, retry, stayed, dropped, armed, kept, listing, lost>>
 
 \* The host needs the tool list of a ready server (the catalog answers every
 \* need, U05): the list goes out at once, the host waits for it, and the
@@ -364,6 +375,14 @@ RetryOnlyAfterFailure ==
 \* A ready server's tries have started over only if it stayed up, so
 \* one that dies soon after every start gives up instead of looping.
 StayedBeforeFreshTries == \A s \in Servers: phase[s] = "ready" /\ attempts[s] = 0 => stayed[s]
+
+\* A server that gave up still takes every new call and tool list need, and
+\* each makes it try once more, so it is never refused for a failure that
+\* may be over (Rejoin).
+GaveUpTakesDemand ==
+    \A s \in Servers: phase[s] = "failed" =>
+        /\ ENABLED (Need(s) /\ phase'[s] = "idle")
+        /\ \A c \in Calls: (Owner(c) = s /\ call[c] = "none") => ENABLED (Ask(c, TRUE) /\ call'[c] = "waiting" /\ phase'[s] = "idle")
 
 \* At most MaxAttempts tries in a row, and a failed server has used them all.
 BoundedReconnect ==

@@ -41,10 +41,10 @@ function quotedTextEnd(line: string, start: number): number {
   return index;
 }
 
-// Braces in a string, a character literal, a multiline string line, or a
-// comment are text, not blocks.
-function braceDelta(line: string): number {
-  let delta = 0;
+// The braces of a line's code, in order. Braces in a string, a character
+// literal, a multiline string line, or a comment are text, not blocks.
+function codeBraces(line: string): string[] {
+  const braces: string[] = [];
   let index = 0;
   while (index < line.length) {
     const character = line[index]!;
@@ -54,11 +54,20 @@ function braceDelta(line: string): number {
       index = quotedTextEnd(line, index);
       continue;
     }
-    if (character === "{") delta += 1;
-    else if (character === "}") delta -= 1;
+    if (character === "{" || character === "}") braces.push(character);
     index += 1;
   }
+  return braces;
+}
+
+function braceDelta(line: string): number {
+  let delta = 0;
+  for (const brace of codeBraces(line)) delta += brace === "{" ? 1 : -1;
   return delta;
+}
+
+function hasCodeOpenBrace(line: string): boolean {
+  return codeBraces(line).includes("{");
 }
 
 function assignment(line: string): { target: string; expression: string } | null {
@@ -198,7 +207,7 @@ function scanFile(root: string, path: string): Site[] {
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]!;
-    if (testDepth === null && /^\s*test(?:\s+"[^"]*"|\s*)\s*\{/.test(line)) {
+    if (testDepth === null && /^\s*test(?:\s+"(?:[^"\\]|\\.)*"|\s*)\s*\{/.test(line)) {
       testDepth = depth;
     }
     if (testDepth !== null) {
@@ -209,7 +218,7 @@ function scanFile(root: string, path: string): Site[] {
 
     const functionMatch = /^\s*(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
     if (functionMatch) pendingFunction = functionMatch[1]!;
-    if (pendingFunction && line.includes("{")) {
+    if (pendingFunction && hasCodeOpenBrace(line)) {
       activeFunction = {
         name: pendingFunction,
         depth,
