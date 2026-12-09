@@ -1934,6 +1934,8 @@ test "a streamed provider result of a call fx refuses ends its row failed and st
         var config = fixture.config();
         config.tool_result_dir = result_dir;
 
+        // Each case fails the turn with its own admission error; the rows and
+        // the result folder below are what this test checks.
         runFakePrompt(&gateway, &hooks, config, fixture.job()) catch {};
 
         // Admission refuses the reply, so the call's row never reads as
