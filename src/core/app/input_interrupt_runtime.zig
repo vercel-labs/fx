@@ -140,11 +140,7 @@ pub fn InterruptRuntime(comptime App: type) type {
             debug_trace.logf("input", "cancel active operation queued={d}", .{agent.worker.queuedPromptCount()});
             traceInterruptRequested(app, agent, "input_active_stream");
             if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
-            if (comptime @hasDecl(@TypeOf(agent.worker), "requestInteractiveCancel")) {
-                agent.worker.requestInteractiveCancel();
-            } else {
-                agent.worker.requestCancel();
-            }
+            const cancelled_turn = cancelShownTurn(agent, .kept_in_log);
             try app.shell.freezeAssistantTail(app.alloc, "cancel");
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel");
             if (comptime @hasDecl(App, "playCancelSound")) app.playCancelSound();
@@ -180,7 +176,7 @@ pub fn InterruptRuntime(comptime App: type) type {
             }
             if (comptime @hasField(AppAgent, "cancel_notice")) {
                 if (mark_due) agent.cancel_notice = .{
-                    .turn_id = agent.worker.activeTurnId(),
+                    .turn_id = cancelled_turn,
                     .shown_on = if (tool_active) .tool_rows else .line,
                     .asks = question == .ask,
                 };
@@ -191,6 +187,36 @@ pub fn InterruptRuntime(comptime App: type) type {
             }
             agent.stream = .{};
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Cancels the turn on `agent`'s screen, the one that runs now, and no
+        /// turn that begins after it, in one step under the worker's lock;
+        /// its log keeps the cancel as `keep` says (D108,
+        /// `tests/tla/subagent/TurnStop.tla` StopOnlyItsTurn). Returns the
+        /// turn's id, 0 when none ran.
+        pub fn cancelShownTurn(agent: *AppAgent, keep: worker_runtime.CancelKeep) u64 {
+            const Worker = @TypeOf(agent.worker);
+            if (comptime @hasDecl(Worker, "cancelRunningTurn")) {
+                const turn_id = agent.worker.activeTurnId();
+                _ = agent.worker.cancelRunningTurn(turn_id, keep, .turn);
+                return turn_id;
+            }
+            if (comptime @hasDecl(Worker, "requestInteractiveCancel")) {
+                agent.worker.requestInteractiveCancel();
+            } else {
+                agent.worker.requestCancel();
+            }
+            return if (comptime @hasDecl(Worker, "activeTurnId")) agent.worker.activeTurnId() else 0;
+        }
+
+        /// As `cancelShownTurn`, and declines the permission request the
+        /// turn waits on, which the person's approval prompt shows.
+        pub fn cancelShownApproval(agent: *AppAgent, keep: worker_runtime.CancelKeep) void {
+            if (comptime @hasDecl(@TypeOf(agent.worker), "cancelRunningTurn")) {
+                _ = agent.worker.cancelRunningTurn(agent.worker.activeTurnId(), keep, .approval);
+                return;
+            }
+            agent.worker.cancelApprovalTurn();
         }
 
         /// The cancel stops a request that failed when the status line shows

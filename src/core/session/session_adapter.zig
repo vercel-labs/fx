@@ -3078,6 +3078,7 @@ pub const Session = struct {
         const end = all.events[all.events.len - 1];
         self.commit_completes = end == .turn_completed;
         defer self.commit_completes = false;
+        try self.leaveEarlierHostTurnLocked();
         if (self.othersOpenTurn(owner)) try self.supersedeOpenTurn("other_turn");
         var skip = try self.continuedSkip(all.events);
         const piece_count = all.events.len - 1;
@@ -3306,6 +3307,7 @@ pub const Session = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
+        try self.leaveEarlierHostTurnLocked();
         const whole = saved_execution orelse execution;
         const view: TurnView = .{ .cut = saved_execution != null, .copy = self.open_cut_copy, .supersedes = self.supersedes };
         // A result's blob needs the turn on disk first (D44). Both views
@@ -4721,6 +4723,20 @@ pub const Session = struct {
         debug_trace.logf("session", "event=sessions_v2_stream_mismatch session={s} streamed={d} final={d} dropped=stale_turn", .{ self.id(), streamed.len, encoded.len });
         try self.supersedeOpenTurn("stream_mismatch");
         return 0;
+    }
+
+    /// A log turn belongs to one host turn: the open one, which a commit that
+    /// failed before its batch landed left open, is superseded once another
+    /// host turn writes, so that turn opens a log turn of its own and its
+    /// cancel mark names it (`watchCancelSynced`). Until then the open turn
+    /// can still take its own mark, or a restart can resume it
+    /// (`tests/tla/subagent/TurnStop.tla` SyncedMarkNamesItsTurn). A host
+    /// that names no turns (0) continues an open turn as before.
+    fn leaveEarlierHostTurnLocked(self: *Session) !void {
+        if (!self.turn_open or self.open_host_turn == 0) return;
+        const watched = self.watched_host_turn.load(.seq_cst);
+        if (watched == 0 or watched == self.open_host_turn) return;
+        try self.supersedeOpenTurn("earlier_host_turn");
     }
 
     /// Drops the open turn, if one is open, as a superseded turn: readers drop
@@ -12098,6 +12114,36 @@ test "a subagent's cancelled turn gets its mark in the child's own log, and the 
     // "Cancelled" now, for the turn that was open when the mark was written,
     // and for no other.
     try testing.expectEqual(@as(u64, 7), synced.load(.seq_cst));
+}
+
+test "a turn after a commit that failed opens its own log turn, so its synced mark names it and not the turn before (D108)" {
+    // `tests/tla/subagent/TurnStop.tla` SyncedMarkNamesItsTurn.
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    const s = try Session.create(failing.allocator(), &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    const language = types.ConversationLanguage.default();
+    const retry: types.UserTurn = .{ .text = @constCast("retry") };
+    var cancelled = std.atomic.Value(bool).init(false);
+    var synced = atomic_value.Value(u64).init(0);
+    // Host turn 1 writes its prompt, and its commit fails before the batch
+    // lands, so its log turn stays open.
+    s.watchCancelSynced(&cancelled, &synced, 1);
+    try s.appendProgress(retry, .{}, .{});
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, s.commitTurn(.{ .assistant = .{ .user = retry, .assistant = @constCast("done") } }, language));
+    failing.fail_index = std.math.maxInt(usize);
+    // Host turn 2 sends the same prompt, and the person cancels it.
+    s.watchCancelSynced(&cancelled, &synced, 2);
+    try s.appendProgress(retry, .{}, .{});
+    cancelled.store(true, .seq_cst);
+    wakeCancelMarker();
+    try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
+    try testing.expectEqual(@as(u64, 2), synced.load(.seq_cst));
 }
 
 test "one close marks the cancelled turns of every session, and only those, in its one wait (D108)" {
