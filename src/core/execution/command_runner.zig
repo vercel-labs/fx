@@ -3392,7 +3392,8 @@ const OutputChunkEmitter = struct {
         }
     }
 
-    /// At the end of the output: lets out what each mask holds.
+    /// At any end of the output, normal or not: lets out what each mask
+    /// holds, by `stream_mask.Mask.finish`'s rule.
     fn finishMasks(self: *@This(), arena: Allocator, output: *OutputCollector, cfg: Config) !void {
         const masks = if (self.masks) |*masks| masks else return;
         for ([_]CommandOutputStream{ .stdout, .stderr }) |stream| {
@@ -3812,6 +3813,9 @@ fn collectOutput(
 
     var emitter: OutputChunkEmitter = .forConfig(cfg);
     defer emitter.deinit(arena);
+    // An error end follows the mask's end rule too, so no held digits of
+    // the token are lost or leave raw (FXC-1391).
+    errdefer emitter.finishMasks(arena, output, cfg) catch {};
 
     const control = ExecutionControl.init(cfg);
     const started_ms = control.started_ms;
@@ -5763,8 +5767,9 @@ test "FXC-1391: every copy of a command's output gets its own bridge token maske
 
 test "FXC-1391: a command without the bridge, or output without its token, leaves byte for byte" {
     const variables = [_]EnvironmentVariable{.{ .name = child_env.bridge_token_name, .value = test_bridge_token }};
-    // 63 of the token's digits, a break, then a token start held to the end.
-    const text = test_bridge_token[0..63] ++ "X" ++ test_bridge_token[0..40];
+    // 63 of the token's digits, a break, then a token start shorter than
+    // the hold floor, held to the end.
+    const text = test_bridge_token[0..63] ++ "X" ++ test_bridge_token[0..15];
     for ([_][]const EnvironmentVariable{ &.{}, &variables }) |extra| {
         const cfg = Config{ .max_command_output_bytes = 4096, .extra_environment = extra };
         var output = OutputCollector.init(std.testing.allocator, cfg);
@@ -5791,6 +5796,107 @@ test "FXC-1391: a real command that prints its token in two writes gets it maske
     try std.testing.expect(std.mem.find(u8, result.output, test_bridge_token) == null);
     try std.testing.expect(std.mem.find(u8, result.output, test_bridge_token[0..30]) == null);
     try std.testing.expect(std.mem.find(u8, result.output, "A=" ++ test_masked_token) != null);
+}
+
+/// The first 20 digits of `test_bridge_token`, masked at their own length,
+/// as every end of the stream leaves them (FXC-1391).
+const held_digits_masked = test_masked_token[0..20];
+
+/// "<label>=" then `held_digits_masked`.
+fn heldDigitsMasked(comptime label: []const u8) []const u8 {
+    return label ++ "=" ++ held_digits_masked;
+}
+
+const held_digits_command = "printf '%s=%.20s' \"$1\" \"$FX_MCP_CALL_TOKEN\"";
+
+fn expectNoTokenDigits(text: []const u8) !void {
+    try std.testing.expect(std.mem.find(u8, text, test_bridge_token[0..16]) == null);
+}
+
+test "FXC-1391: held token digits leave masked at a normal end" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    const variables = [_]EnvironmentVariable{.{ .name = child_env.bridge_token_name, .value = test_bridge_token }};
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 4096,
+        .extra_environment = &variables,
+    }, std.testing.allocator, "set -- N; " ++ held_digits_command, "/tmp");
+    defer std.testing.allocator.free(result.output);
+    try expectNoTokenDigits(result.output);
+    try std.testing.expect(std.mem.find(u8, result.output, heldDigitsMasked("N")) != null);
+    try std.testing.expectEqual(@as(usize, 22), result.command_result.?.stdout_bytes);
+}
+
+test "FXC-1391: held token digits leave masked at a cancel" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    const variables = [_]EnvironmentVariable{.{ .name = child_env.bridge_token_name, .value = test_bridge_token }};
+    var cancel = std.atomic.Value(bool).init(false);
+    var trigger = CancelAfterOutput{ .flag = &cancel, .needle = "C=" };
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 4096,
+        .extra_environment = &variables,
+        .cancel_flag = &cancel,
+        .accepted_output_chunk_ctx = @ptrCast(&trigger),
+        .on_accepted_output_chunk = CancelAfterOutput.onChunk,
+    }, std.testing.allocator, "set -- C; " ++ held_digits_command ++ "; sleep 30", "/tmp");
+    defer std.testing.allocator.free(result.output);
+    try std.testing.expect(trigger.seen);
+    try std.testing.expect(result.cancelled);
+    try expectNoTokenDigits(result.output);
+    const foreground = result.command_result.?;
+    try std.testing.expectEqual(@as(usize, 22), foreground.stdout_bytes);
+    const stdout_path = foreground.stdout_file orelse return error.TestExpectedEqual;
+    const saved = try readAbsoluteFile(std.testing.allocator, stdout_path, 256);
+    defer std.testing.allocator.free(saved);
+    try std.testing.expectEqualStrings(heldDigitsMasked("C"), saved);
+}
+
+test "FXC-1391: held token digits leave masked at a timeout" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    const variables = [_]EnvironmentVariable{.{ .name = child_env.bridge_token_name, .value = test_bridge_token }};
+    var accepted = StreamCapture{ .alloc = std.testing.allocator };
+    defer accepted.deinit();
+    try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
+        .max_command_output_bytes = 4096,
+        .extra_environment = &variables,
+        .timeout_ms = 400,
+        .accepted_output_chunk_ctx = @ptrCast(&accepted),
+        .on_accepted_output_chunk = StreamCapture.onChunk,
+    }, std.testing.allocator, "set -- T; " ++ held_digits_command ++ "; sleep 30", "/tmp"));
+    const seen = try joinedChunks(std.testing.allocator, &accepted, .stdout);
+    defer std.testing.allocator.free(seen);
+    try std.testing.expectEqualStrings(heldDigitsMasked("T"), seen);
+}
+
+test "FXC-1391: held token digits leave masked at an error end" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    const FailOnceAfterRecord = struct {
+        capture: StreamCapture,
+        failed: bool = false,
+
+        fn onChunk(ctx: *anyopaque, id: ?types.ToolLifecycleId, stream: CommandOutputStream, chunk: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try StreamCapture.onChunk(@ptrCast(&self.capture), id, stream, chunk);
+            if (self.failed or std.mem.find(u8, chunk, "E=") == null) return;
+            self.failed = true;
+            return error.TestOutputCallbackFailure;
+        }
+    };
+    const variables = [_]EnvironmentVariable{.{ .name = child_env.bridge_token_name, .value = test_bridge_token }};
+    var recorder = FailOnceAfterRecord{ .capture = .{ .alloc = std.testing.allocator } };
+    defer recorder.capture.deinit();
+    if (executeCommand(.{
+        .max_command_output_bytes = 4096,
+        .extra_environment = &variables,
+        .accepted_output_chunk_ctx = @ptrCast(&recorder),
+        .on_accepted_output_chunk = FailOnceAfterRecord.onChunk,
+    }, std.testing.allocator, "set -- E; " ++ held_digits_command ++ "; sleep 30", "/tmp")) |result| {
+        std.testing.allocator.free(result.output);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try std.testing.expect(recorder.failed);
+    const seen = try joinedChunks(std.testing.allocator, &recorder.capture, .stdout);
+    defer std.testing.allocator.free(seen);
+    try std.testing.expectEqualStrings(heldDigitsMasked("E"), seen);
 }
 
 test "cancellation requested by a failing output callback dominates its error" {

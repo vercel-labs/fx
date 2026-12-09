@@ -2805,7 +2805,8 @@ const Session = struct {
         lost = self.appendShownOutputLocked(mask.releaseIdle(self.output_mask_room.?[0..stream_mask.out_room]));
     }
 
-    /// At the end of the output: lets out what the mask holds.
+    /// At any end of the output: lets out what the mask holds, by
+    /// `stream_mask.Mask.finish`'s rule.
     fn finishOutputMask(self: *Session) void {
         var lost = false;
         defer if (lost) self.sendEndNoticeIfEnded();
@@ -5081,6 +5082,38 @@ test "FXC-1391: a terminal's own bridge token is masked before the journal and t
     try std.testing.expect(!(try session.durable.contains(token[0..33], start)));
     try std.testing.expect(try session.durable.contains("T=[redacted fx mcp call token]****", start));
     try std.testing.expect(try session.durable.contains("prompt " ++ token[0..4], start));
+}
+
+test "FXC-1391: a terminal's held token digits stay held at an idle point and leave masked when its output ends" {
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-mask-end");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .command = "true",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+    const token = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    try session.maskBridgeToken(&.{.{ .name = child_env.bridge_token_name, .value = token }});
+    session.lifecycle = .running;
+    const start = session.durable.available_cursor();
+    session.appendOutput("X=" ++ token[0..20]);
+    session.last_raw_output_ms -= 2 * mask_idle_ms;
+    session.releaseIdleOutput();
+    try std.testing.expect(!(try session.durable.contains(token[0..16], start)));
+    session.finishOutputMask();
+    try std.testing.expect(!(try session.durable.contains(token[0..16], start)));
+    try std.testing.expect(try session.durable.contains("X=[redacted fx mcp cal", start));
 }
 
 test "command start match ignores profile output before its cursor" {
