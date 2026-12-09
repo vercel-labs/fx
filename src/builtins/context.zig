@@ -4233,10 +4233,6 @@ fn appendTransient(input: TransientContextInput, arena: Allocator, messages: *st
     try messages.append(arena, .{ .role = .system, .content = content });
     try appendWorkspaceAccessContext(input.access_scope, arena, messages);
     try messages.append(arena, .{ .role = .system, .content = permissionModeContext(input.permission_mode) });
-    if (input.interactive) try messages.append(arena, .{
-        .role = .system,
-        .content = "Runtime context: after changing files, verify with focused checks for the touched paths first; avoid broad or expensive checks unless those paths or the user call for them. Tests under tests/evals can be deterministic. Keep exact verification evidence in the final summary.",
-    });
     if (input.subagents) |note| try messages.append(arena, .{ .role = .system, .content = note });
 }
 
@@ -4319,6 +4315,27 @@ test "runtime context composes exact auto mode with noninteractive blockers" {
         "Runtime context: permission mode is auto. fx sends each action that rules and grants leave unresolved to a safety reviewer. A clear result allows only that exact action. A caution or unavailable review holds only that action and returns advice without ending the turn. Cautions are reused for this turn, so choose a materially different safe action or explain why no safe path remains. After an unavailable review, wait, then try the same action again.",
         messages.items[1].content.?,
     );
+}
+
+test "interactive runtime context omits repo-specific verification note" {
+    var rt = PromptContextFixture{ .interactive = true, .permission_mode = .ask };
+    defer rt.deinit(std.testing.allocator);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var messages: std.ArrayList(ChatMessage) = .empty;
+    try appendTransient(rt.transientInput(), arena, &messages);
+
+    try std.testing.expectEqual(@as(usize, 2), messages.items.len);
+    try expectContains(messages.items[0].content.?, "<fx-turn-context>");
+    try expectNotContains(messages.items[0].content.?, "this is a noninteractive run");
+    try std.testing.expectEqualStrings(permissionModeContext(.ask), messages.items[1].content.?);
+    for (messages.items) |message| {
+        const content = message.content orelse continue;
+        try expectNotContains(content, "Tests under tests/evals");
+        try expectNotContains(content, "verify with focused checks");
+    }
 }
 
 test "runtime context lists active added roots without treating them as instructions" {

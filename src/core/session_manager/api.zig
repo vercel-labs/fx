@@ -44,6 +44,7 @@ const Diagnostics = diag.Sink;
 pub const Page = session_mod.Page;
 pub const Entry = session_mod.Entry;
 pub const Cursor = session_mod.Cursor;
+pub const ReportsStart = session_mod.ReportsStart;
 pub const From = session_mod.From;
 pub const Direction = session_mod.Direction;
 pub const ForkPoint = session_mod.ForkPoint;
@@ -653,6 +654,19 @@ pub const Session = struct {
     /// An owned copy of the folded state; free with `State.deinit`.
     pub fn state(s: Session, gpa: std.mem.Allocator) error{OutOfMemory}!State {
         return s.inner.stateCopy(gpa);
+    }
+
+    /// Whether the session names any child, and where a read of its report
+    /// lines may start (D115).
+    pub fn reportsStart(s: Session) ReportsStart {
+        return s.inner.reportsStart();
+    }
+
+    /// Keeps `from`, a line of this log before which no work the host
+    /// started is open and no report is owed, as where a read of the report
+    /// lines may start, in a snapshot (D115).
+    pub fn keepReportsFrom(s: Session, from: Cursor) AppendError!void {
+        return s.inner.keepReportsFrom(from);
     }
 
     /// The workspace line 1 names: where the session was made (D113). It

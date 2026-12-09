@@ -1288,9 +1288,10 @@ def field_switch_scan(tree: Tree, rule: FieldSwitchScan) -> list[str]:
     tree.load(sources)
     for source in sources:
         facts = tree.facts_of(source)
-        hits = {line for line, names in facts.fields if any(name in rule.fields for name in names)}
-        hits |= {line for line, names in facts.switches if any(name in rule.switch_on for name in names)}
-        hits = {number for number in hits if not any(first <= number <= last for first, last, _ in facts.tests)}
+        # Zig's parser says which calls a top-level test holds, so code on the
+        # same line as a test, before or after it, still counts.
+        hits = {line for line, in_test, names in facts.fields if not in_test and any(name in rule.fields for name in names)}
+        hits |= {line for line, in_test, names in facts.switches if not in_test and any(name in rule.switch_on for name in names)}
         if hits:
             lines = zig_text.lines(tree.text(source))
             found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
