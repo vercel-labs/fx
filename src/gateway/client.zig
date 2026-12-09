@@ -9824,11 +9824,13 @@ test "consumeSseStream reports a provider-run call's first final result before t
 
         fn chunk(raw: *anyopaque, text: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            // A failed print leaves the log short, which the check below fails.
             self.log.print(std.testing.allocator, "text:{s};", .{text}) catch {};
         }
 
         fn result(raw: *anyopaque, finished: agent_stream_provider.ProviderToolResult) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            // A failed print leaves the log short, which the check below fails.
             self.log.print(std.testing.allocator, "result:{s}:{s}:{s}:{s};", .{ finished.id, finished.name, finished.arguments_json, finished.result_json }) catch {};
         }
     };
