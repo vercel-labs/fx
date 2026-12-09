@@ -481,7 +481,7 @@ test "tcsetattrOrHangUp reports a pty that hung up after its attributes were rea
     defer _ = std.c.close(pty.slave);
     const original = try io_mod.tcgetattr(pty.slave);
     _ = std.c.close(pty.master);
-    terminal_hangup.tcsetattrOrHangUp(pty.slave, .FLUSH, original) catch |err| try std.testing.expectEqual(error.TerminalHungUp, err);
+    terminal_hangup.tcsetattrOrHangUp(pty.slave, original) catch |err| try std.testing.expectEqual(error.TerminalHungUp, err);
 }
 
 test "terminalInputGone is false for /dev/null, which macOS poll reports as POLLNVAL" {

@@ -611,7 +611,12 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         recorder.complete()
         return recorder.path
     except BaseException as error:
-        recorder.fail(stage, error)
+        try:
+            recorder.fail(stage, error)
+        except Exception as record_error:
+            # The real error stays the one raised, a KeyboardInterrupt or a
+            # SystemExit too; a manifest that could not record it is a note.
+            error.add_note(f"the evidence manifest could not record this failure: {error_with_notes(record_error)}")
         raise
 
 

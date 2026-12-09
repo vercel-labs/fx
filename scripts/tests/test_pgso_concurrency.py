@@ -90,15 +90,29 @@ class PgsoConcurrencyTests(unittest.TestCase):
                 other = render(group, {**context, "ref": "refs/heads/fazxes/pgso-change"})
                 self.assertNotEqual(render(group, context), other)
 
-    def test_pgso_runs_nightly_and_never_on_pull_requests(self) -> None:
+    def test_pgso_runs_nightly_through_the_dry_run_and_never_on_pull_requests(self) -> None:
+        # The release dry run is the PGSO workflows' nightly run, so a
+        # schedule of their own would run each of them twice a night.
+        dry_run = (WORKFLOWS / "release-dry-run.yml").read_text(encoding="utf-8")
+        self.assertRegex(
+            top_level_triggers(dry_run)["schedule"],
+            r'^    - cron: "\d{1,2} \d{1,2} \* \* \*"\n$',
+        )
         for name in PGSO_WORKFLOWS:
             with self.subTest(name):
                 triggers = top_level_triggers((WORKFLOWS / name).read_text(encoding="utf-8"))
-                self.assertEqual({"workflow_call", "workflow_dispatch", "schedule"}, set(triggers))
-                self.assertRegex(
-                    triggers["schedule"],
-                    r'^    - cron: "\d{1,2} \d{1,2} \* \* \*"\n$',
-                )
+                self.assertEqual({"workflow_call", "workflow_dispatch"}, set(triggers))
+                self.assertIn(f"uses: ./.github/workflows/{name}", dry_run)
+
+    def test_the_dry_run_cannot_cancel_the_release_call(self) -> None:
+        dry_run = (WORKFLOWS / "release-dry-run.yml").read_text(encoding="utf-8")
+        main = "refs/heads/main"
+        for name in PGSO_WORKFLOWS:
+            with self.subTest(name):
+                group, _ = concurrency((WORKFLOWS / name).read_text(encoding="utf-8"))
+                from_release = render(group, {"workflow": "Release", "ref": main})
+                from_dry_run = render(group, {"workflow": workflow_name(dry_run), "ref": main})
+                self.assertNotEqual(from_release, from_dry_run)
 
     def test_trigger_reader_reads_past_a_comment_in_the_on_block(self) -> None:
         workflow = "on:\n  workflow_dispatch:\n# extra trigger\n  pull_request:\n    paths: [x]\n\njobs:\n"

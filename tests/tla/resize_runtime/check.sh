@@ -16,11 +16,17 @@
 # design-b then resumes past bytes of the old size; design-c, which also drops
 # the kept paint at every read that finds a new or unreadable size
 # (readTerminalLayout), must pass, and design-c-burst checks it settles after
-# a burst. Each mutant-*.cfg plants one bug: the stale copy of the queued-reset
-# fact (#4694), the paint kept across a size change (#4694), the owed flag
-# read as the queued fact (#4665), a second reset for a queued one (before
-# #4694), and the settle's read keeping the paint (mutant-settle-keeps-cut,
-# in design-c). SIM_RUNS sets the random runs (default 20000).
+# a burst. design-c-burst also checks that, once the signals stop, a committed
+# reset has repainted the screen since the terminal last had another size,
+# even a bounce fx read once at its own size (RepaintsAfterBurst);
+# current-bounce shows the code before that fix leaves the screen as the
+# terminal moved it. Each mutant-*.cfg plants one bug: the stale copy of the
+# queued-reset fact (#4694), the paint kept across a size change (#4694), the
+# owed flag read as the queued fact (#4665), a second reset for a queued one
+# (before #4694), the settle's read keeping the paint (mutant-settle-keeps-cut,
+# in design-c), and no replay for the read that recovers from an unreadable
+# size at fx's own size (mutant-recovery-skips-replay). SIM_RUNS sets the
+# random runs (default 20000).
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
@@ -42,11 +48,13 @@ ResizeLifecycle current-burst temporal
 ResizeLifecycle current-drift CutValid
 ResizeLifecycle design-c -
 ResizeLifecycle design-c-burst -
+ResizeLifecycle current-bounce temporal
 ResizeLifecycle mutant-stale-copy NoStuck
 ResizeLifecycle mutant-keep-cut CutValid
 ResizeLifecycle mutant-two-flags NoLightOverReset
 ResizeLifecycle mutant-double-reset OneReset
 ResizeLifecycle mutant-settle-keeps-cut CutValid
+ResizeLifecycle mutant-recovery-skips-replay temporal
 ResizeLifecycle simulate-ideal simulate $sim
 ResizeLifecycle simulate-nonideal simulate $sim
 END

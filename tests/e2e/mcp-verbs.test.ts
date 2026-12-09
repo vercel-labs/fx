@@ -1479,7 +1479,7 @@ describe("/mcp in the shell", () => {
       // `/mcp list` checks the config files again before it answers.
       await tui.sendText("/mcp list");
       await tui.waitForText("No MCP servers configured", 10_000);
-      expect(await tui.captureFullScrollback()).toContain(".mcp.json server 'unknown' was skipped: fx can't read it.");
+      expect(await tui.captureFullScrollback()).toContain(".mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file");
       await tui.kill();
       tui = null;
       gateway.stop();

@@ -575,10 +575,10 @@ test("status reads a profile nested past the edit's limit like any other: its ba
   await s.verify();
 }, 240_000);
 
-test("a profile that isn't JSON still fails the whole inspection: no server of either file shows, and nothing is noted (trace ACCEPTED)", async () => {
+test("a profile that isn't JSON hides no server of the project: the project's servers still show beside the error (trace ACCEPTED)", async () => {
   const s = new Scenario("config-edit-inspect-broken", { st: "broken" }, { st: "ok", ent: { c: "ok" } });
   expect(await s.inspect("profile")).toEqual({ shown: [], noted: [] });
-  expect(await s.inspect("project")).toEqual({ shown: [], noted: [] });
+  expect(await s.inspect("project")).toEqual({ shown: ["c"], noted: [] });
   s.tamper("repairs", "profile");
   expect(await s.inspect("project")).toEqual({ shown: ["c"], noted: [] });
   await s.verify();

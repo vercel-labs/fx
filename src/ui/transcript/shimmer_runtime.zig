@@ -67,12 +67,17 @@ fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u1
 
     const marker = omissionMarker(cols);
     const prefix = display_width.cutPrefixIgnoringAnsi(row, @as(usize, cols) - marker.len);
+    // The cut takes the sequences off the text's end; the ones that end a
+    // style stay, as on a wrapped label's last row (FXC-3392).
+    var ends: std.ArrayList(u8) = .empty;
+    defer ends.deinit(alloc);
+    try appendStyleEnds(alloc, &ends, row[prefix.len..]);
     // A link that the cut leaves open would take in the marker, so it closes
     // first, and the marker draws outside the text's blank-cell styles, as a
     // wrapped label's does.
     const close: []const u8 = if (transcript_blocks.linkOpenAfter(prefix)) transcript_blocks.link_close else "";
     const styles_off: []const u8 = if (hasSgr(prefix)) blank_cell_styles_off else "";
-    const allocation = try std.mem.concat(alloc, u8, &.{ prefix, close, styles_off, marker });
+    const allocation = try std.mem.concat(alloc, u8, &.{ prefix, ends.items, close, styles_off, marker });
     return .{ .bytes = allocation, .allocation = allocation };
 }
 
@@ -198,10 +203,18 @@ fn endRowsAboveMarker(alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
 /// Appends the SGR sequences in `trailing`, the sequences a cut takes off a
 /// row's end, that only end styles. They end what the text before them drew,
 /// so they stay, and the indent and the marker after them draw outside that
-/// style; the others open for text the cut leaves out (FXC-3392).
+/// style; the others open for text the cut leaves out (FXC-3392). The
+/// zero-width marks among them go too, and the ends after a mark still stay;
+/// the first character that draws ends the scan.
 fn appendStyleEnds(alloc: std.mem.Allocator, out: *std.ArrayList(u8), trailing: []const u8) !void {
     var index: usize = 0;
-    while (index < trailing.len and trailing[index] == 0x1b) {
+    while (index < trailing.len) {
+        if (trailing[index] != 0x1b) {
+            const marks_end = display_width.zeroWidthMarksEnd(trailing, index);
+            if (marks_end == index) return;
+            index = marks_end;
+            continue;
+        }
         const end = display_width.ansiSequenceEnd(trailing, index);
         if (end <= index) return;
         if (transcript_blocks.sgrEndsStyles(trailing[index..end])) try out.appendSlice(alloc, trailing[index..end]);
@@ -992,6 +1005,8 @@ fn expectPlainMarker(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, row
             dots += 1;
             try std.testing.expect(!cell.style.flags.reverse);
             try std.testing.expect(!cell.style.flags.bold);
+            try std.testing.expect(!cell.style.flags.italic);
+            try std.testing.expect(cell.style.fg.eql(.default));
         }
     }
     try std.testing.expect(dots > 0);
@@ -1024,6 +1039,44 @@ test "a style that ends right before an activity cut stays ended over the marker
         defer preview.deinit(alloc);
         try expectPlainMarker(alloc, preview.bytes, 10, 2);
     }
+}
+
+test "a one-row activity cut keeps the style ends right before it" {
+    // From #4839's review: the one-row cut kept none of the sequences right
+    // before it, so a 22, a 23, or a 0 there was lost, and the marker drew
+    // bold, italic, or in the text's color. An end after a zero-width mark
+    // was lost on every row too.
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "\u{25cf} \x1b[1mabcde\x1b[22mfghij",
+        "\u{26a0} \x1b[1mabcde\x1b[22mfghij",
+        "\u{25cf} \x1b[3mabcde\x1b[23mfghij",
+        "\u{25cf} \x1b[31mabcde\x1b[0mfghij",
+        "\u{25cf} \x1b[1mabcde\x1b[4m\u{0301}\x1b[22;24mfghij",
+        "\u{25cf} \x1b[1mabcde\x1b[4m\u{200b}\x1b[22;24mfghij",
+    }) |label| {
+        errdefer std.debug.print("label {s}\n", .{label});
+        const preview = try previewActivityRowLabel(alloc, label, 10);
+        defer preview.deinit(alloc);
+        try expectPlainMarker(alloc, preview.bytes, 10, 1);
+    }
+}
+
+test "a wrapped activity cut keeps the style ends after a zero-width mark" {
+    // From #4839's review: the scan of the sequences that the cut takes off
+    // stopped at the first zero-width mark, so a 22 after it was lost and
+    // the marker drew bold.
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "\u{26a0} aaaa \x1b[1mbbbb\x1b[4m\u{0301}\x1b[22;24m cccc dddd",
+        "\u{26a0} aaaa \x1b[1mbbbb\x1b[4m\u{200b}\x1b[22;24m cccc dddd",
+        "\u{26a0} \x1b[1maaaa\x1b[4m\u{200b}\x1b[22;24m bbbb cccc dddd",
+    }) |label| for ([_]bool{ false, true }) |keeps_end| {
+        errdefer std.debug.print("label {s} keeps end {}\n", .{ label, keeps_end });
+        const preview = try wrappedStaticActivityLabel(alloc, label, 10, 2, keeps_end);
+        defer preview.deinit(alloc);
+        try expectPlainMarker(alloc, preview.bytes, 10, 2);
+    };
 }
 
 test "a wrapped activity row opens no link that closes before its text" {

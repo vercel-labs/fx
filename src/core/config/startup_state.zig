@@ -478,6 +478,7 @@ pub fn loadEmbeddedStartupState(
     workspace_root: []const u8,
     default_model: []const u8,
     default_agent_step_limit: usize,
+    provider_override: ?model_provider.ProviderId,
     model_override: ?[]const u8,
 ) !StartupState {
     const owned_workspace_root = try io_mod.realpathAlloc(alloc, workspace_root);
@@ -491,7 +492,7 @@ pub fn loadEmbeddedStartupState(
         .local,
         home_dir,
         null,
-        null,
+        provider_override,
         model_override,
     );
 }

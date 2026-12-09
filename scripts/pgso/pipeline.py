@@ -768,9 +768,15 @@ def emit_bitcode(
             copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
             made = True
             move_file(staged, kept, "kept unoptimized bitcode")
+        except PgsoError as error:
+            # A copy that failed was removed by copy_file, or named in its
+            # error as a partial copy that stays, so it is reported once. A
+            # whole copy whose move failed is removed here.
+            if made:
+                remove_left_file(staged, "staged unoptimized bitcode", error, made=True)
+            raise
         except BaseException as error:
-            # copy_file removes a part it wrote; a whole copy whose move
-            # failed, or one an interrupt stopped at, is removed here.
+            # Ctrl+C during or right after the copy: no copy is left behind.
             remove_left_file(staged, "staged unoptimized bitcode", error, made=made)
             raise
     # Every job derives instrumentation and profile use from this file, so
@@ -1623,6 +1629,11 @@ _COLD_RODATA_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("config-help", ("config", "--help")),
 )
 
+_COLD_RODATA_TUI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("tui-first-frame", ()),
+    ("tui-debug-record", ("FX_DEBUG_RECORD=1",)),
+)
+
 
 def collect_cold_rodata_exclude_functions(
     toolchain: Toolchain,
@@ -1634,9 +1645,10 @@ def collect_cold_rodata_exclude_functions(
 ) -> pathlib.Path | None:
     """Build the function exclusion list for `compress-cold-rodata`: every
     function in `no_merge_functions` (benchmarks + 4 direct startup scenarios)
-    plus the functions executed by one bare TUI first-frame launch and the
-    three short cold CLI commands (`completion zsh`, `mcp --help`,
-    `config --help`) on THIS build's instrumented binary."""
+    plus the functions executed by bare TUI first-frame launches (normal and
+    `FX_DEBUG_RECORD=1`) and the three short cold CLI commands
+    (`completion zsh`, `mcp --help`, `config --help`) on THIS build's
+    instrumented binary."""
     excluded: set[str] = set()
     if no_merge_functions is not None:
         try:
@@ -1702,12 +1714,11 @@ def collect_cold_rodata_exclude_functions(
                     f"cold-rodata probe '{tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
                 )
             raw_files.extend(produced)
-        tui_tag = "tui-first-frame"
-        for stale in probe_dir.glob(f"{tui_tag}-*.profraw"):
-            remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
-        tui_pattern = probe_dir / f"{tui_tag}-%m-%p-%c.profraw"
-        run_checked(
-            (
+        for tui_tag, extra_env in _COLD_RODATA_TUI_PROBES:
+            for stale in probe_dir.glob(f"{tui_tag}-*.profraw"):
+                remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
+            tui_pattern = probe_dir / f"{tui_tag}-%m-%p-%c.profraw"
+            tui_argv: list[str] = [
                 sys.executable,
                 str(first_frame_script),
                 "--isolated-home",
@@ -1725,22 +1736,26 @@ def collect_cold_rodata_exclude_functions(
                 "FX_SOUND=0",
                 "--env",
                 "FX_TEST_SKIP_ONBOARDING=1",
-            ),
-            cwd=root_dir,
-            env=base_env,
-            timeout_s=60,
-            log_path=paths.logs / "cold-rodata-probe-tui-first-frame.json",
-        )
-        tui_produced = sorted(
-            p
-            for p in probe_dir.glob(f"{tui_tag}-*.profraw")
-            if p.is_file() and read_size(p, "cold-rodata probe profile") > 0
-        )
-        if not tui_produced:
-            raise PgsoError(
-                f"cold-rodata probe '{tui_tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+            ]
+            for entry in extra_env:
+                tui_argv.extend(("--env", entry))
+            run_checked(
+                tuple(tui_argv),
+                cwd=root_dir,
+                env=base_env,
+                timeout_s=60,
+                log_path=paths.logs / f"cold-rodata-probe-{tui_tag}.json",
             )
-        raw_files.extend(tui_produced)
+            tui_produced = sorted(
+                p
+                for p in probe_dir.glob(f"{tui_tag}-*.profraw")
+                if p.is_file() and read_size(p, "cold-rodata probe profile") > 0
+            )
+            if not tui_produced:
+                raise PgsoError(
+                    f"cold-rodata probe '{tui_tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+                )
+            raw_files.extend(tui_produced)
     merged_probe = probe_dir / "probes.profdata"
     run_checked(
         (
@@ -1871,6 +1886,7 @@ def apply_profile(
     _require_nonempty_file(profile, "merged profile")
     profile_use_input: pathlib.Path | None = None
     staged_opt_size: pathlib.Path | None = None
+    listed = ""
     if opt_size_functions is not None:
         try:
             if not checked_is_file(opt_size_functions):
@@ -1890,6 +1906,10 @@ def apply_profile(
             raise PgsoError(
                 f"could not read opt-size function list: {display(str(opt_size_functions))}: {error.strerror or error}"
             ) from error
+    # The opt-size run that writes the staged module is inside the cleanup
+    # too, so a failed run, a bad header, or Ctrl+C there leaves no module.
+    opt_size_made = False
+    try:
         if listed.strip():
             staged_opt_size = paths.candidate / f"{paths.binary_name}.opt-size.bc"
             run_checked(
@@ -1906,9 +1926,11 @@ def apply_profile(
                 log_path=paths.logs / "opt-size.json",
                 require_empty_stderr=True,
             )
+            # ir_size ended well, so the module is there, even when its
+            # folder can no longer be searched.
+            opt_size_made = True
             _require_bitcode_header(staged_opt_size)
             profile_use_input = staged_opt_size
-    try:
         profile_use = run_checked(
             profile_use_argv(
                 toolchain,
@@ -1925,8 +1947,10 @@ def apply_profile(
         check_profile_use_stderr(profile_use.stderr)
     except BaseException as error:
         # The first error stays the one raised; a staged module left behind
-        # is noted on it.
-        if staged_opt_size is not None and not _removed(staged_opt_size):
+        # is noted on it, when ir_size made it or it is still to be seen. A
+        # module never made gets no note: in a folder that cannot be
+        # searched its removal fails too.
+        if staged_opt_size is not None and not _removed(staged_opt_size) and (opt_size_made or os.path.lexists(staged_opt_size)):
             error.add_note(f"the staged opt-size bitcode {display(str(staged_opt_size))} could not be removed")
         raise
     if staged_opt_size is not None:

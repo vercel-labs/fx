@@ -155,6 +155,7 @@
     {"name": "teams_page", "module": "fx", "test": "a teams page gives teams with valid names and a positive cursor, or an error, on fuzzed bytes", "iterations": 300000},
     {"name": "trace_cuts", "module": "fx", "test": "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes", "iterations": 3000000},
     {"name": "snapshot_alias_lines", "module": "fx", "test": "alias line reading stays bounded on fuzzed bytes", "iterations": 3000000},
+    {"name": "snapshot_name_words", "module": "fx", "test": "the startup name check flags a defined name however its letters are quoted, on fuzzed commands", "iterations": 300000},
     {"name": "mcp_error_data", "module": "fx", "test": "a failed call's error data is kept whole or cut at a character, within the cap, on fuzzed bytes", "iterations": 8000},
     {"name": "mcp_json_depth", "module": "fx", "test": "a server's JSON is refused past 128 levels and kept up to it, whatever its site, shape and depth, on fuzzed bytes", "iterations": 100000},
     {"name": "mcp_call_wire_lines", "module": "fx", "test": "fx mcp call's request and reply lines parse or are refused on fuzzed bytes, and what parses keeps its laws", "iterations": 100000},
@@ -208,6 +209,7 @@
     {"name": "proxy_no_proxy", "module": "fx", "test": "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed bytes", "iterations": 1000000},
     {"name": "proxy_connect_reply", "module": "fx", "test": "a CONNECT reply head is read to its blank line or refused on fuzzed bytes", "iterations": 1000000},
     {"name": "base64_decode", "module": "fx", "test": "base64_decode matches std.base64 across standard, url-safe, and ignore-whitespace decoders on fuzzed bytes", "iterations": 2000000},
-    {"name": "zstd_decompress", "module": "fx", "test": "fuzz compact zstd decoder against std.compress.zstd without crashing", "iterations": 100000}
+    {"name": "zstd_decompress", "module": "fx", "test": "fuzz compact zstd decoder against std.compress.zstd without crashing", "iterations": 100000},
+    {"name": "regex_compile", "module": "fx", "test": "a regex compiles or is refused, and a compiled regex answers any text for fuzzed bytes", "iterations": 200000}
   ]
 }
