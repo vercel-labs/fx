@@ -422,7 +422,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             raise RuntimeError(f"unsupported command: {args.command}")
     except Exception as error:
-        show_error(f"ir_cold_pre_minsize: {error}")
+        show_error("ir_cold_pre_minsize", error)
         return 1
     print(json.dumps(result, sort_keys=True))
     return 0

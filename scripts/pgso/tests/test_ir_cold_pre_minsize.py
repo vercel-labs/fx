@@ -162,6 +162,32 @@ class ColdPreMinsizeUnitTests(unittest.TestCase):
             mod.require_zero_hash_warnings(stderr)
         mod.require_zero_hash_warnings("")
 
+    def test_cli_error_escapes_control_chars_without_traceback(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = pathlib.Path(tmp) / "missing-\x1b[31mred.proftext"
+            drop_path = pathlib.Path(tmp) / "drop.txt"
+            drop_path.write_text("cold_fn\n", encoding="utf-8")
+            out_path = pathlib.Path(tmp) / "out.proftext"
+            res = subprocess.run(
+                [
+                    "python3",
+                    str(mod.__file__),
+                    "rename-profile",
+                    "--drop-functions",
+                    str(drop_path),
+                    str(bad_path),
+                    str(out_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(1, res.returncode)
+            self.assertNotIn("Traceback", res.stderr)
+            self.assertNotIn("\x1b", res.stderr)
+            self.assertIn("ir_cold_pre_minsize:", res.stderr)
+
 
 class ColdPreMinsizeLlvmEndToEndTests(unittest.TestCase):
     def setUp(self) -> None:
