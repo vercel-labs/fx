@@ -16,6 +16,9 @@ pub const Runtime = struct {
     model: std.ArrayList(u8) = .empty,
     definitions: @import("../config/configured_provider.zig").Registry = .{},
     model_requests_blocked: bool = false,
+    /// Counts every change of the selection and every provider choice, so
+    /// work a choice started can tell when a later one replaced it.
+    choice_generation: u64 = 0,
     /// Process-long pooled HTTP client for gateway chat traffic. Heap-allocated
     /// so the pointer stays stable when this Runtime is copied by value; null
     /// when allocation failed (requests then dial per attempt, as before).
@@ -77,6 +80,13 @@ pub const Runtime = struct {
         self.model = .fromOwnedSlice(owned_model.*);
         owned_model.* = &.{};
         self.active_provider = target_provider;
+        self.noteChoice();
+    }
+
+    /// A provider choice counts even when it leaves the selection as it was,
+    /// such as one fx refuses or a pick of the provider already in use.
+    pub fn noteChoice(self: *Self) void {
+        self.choice_generation +%= 1;
     }
 };
 
