@@ -7312,6 +7312,10 @@ const ProviderEventContext = struct {
 fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     const stream = ctx.stream;
     if (stream.provisional_statuses.visibleId(call) == null) return;
+    // A call the reply's admission refuses keeps its row for the reply's
+    // end, which fails it, and stores nothing.
+    const alone = [_]ToolCall{call};
+    if (types.authoritativeToolAdmission(.{ .tool_calls = &alone }) != .admitted) return;
     const execution = providerExecutedResult(call) orelse return;
     var scratch = std.heap.ArenaAllocator.init(stream.alloc);
     defer scratch.deinit();

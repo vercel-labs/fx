@@ -1884,6 +1884,79 @@ test "processQueuedPrompt rejects malformed provider-executed arguments before e
     );
 }
 
+test "a streamed provider result of a call fx refuses ends its row failed and stores nothing" {
+    const alloc = std.testing.allocator;
+    const big_result = "{\"content\":\"" ++ text_utils.repeat("r", 70 * 1024) ++ "\"}";
+    const Case = struct { name: []const u8, call: ToolCall };
+    const cases = [_]Case{
+        .{ .name = "malformed arguments", .call = .{
+            .id = "provider_search",
+            .name = "exa_search",
+            .arguments_json = "{",
+            .argument_integrity = .malformed_json,
+            .provider_result = big_result,
+            .provenance = .provider_executed,
+        } },
+        .{ .name = "blank id", .call = .{
+            .id = "  ",
+            .name = "exa_search",
+            .arguments_json = "{\"query\":\"q\"}",
+            .provider_result = big_result,
+            .provenance = .provider_executed,
+        } },
+        .{ .name = "unstorable id", .call = .{
+            .id = "provider\xffsearch",
+            .name = "exa_search",
+            .arguments_json = "{\"query\":\"q\"}",
+            .provider_result = big_result,
+            .provenance = .provider_executed,
+        } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(result_dir);
+        const calls = [_]ToolCall{case.call};
+        const completions = [_]FakeCompletion{.{
+            .streamed_tool_starts = &calls,
+            .streamed_provider_results = &calls,
+            .chunks_after_tool_starts = &.{"Answer after the search.\n"},
+            .tool_calls = &calls,
+            .finish_reason = .stop,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.tool_result_dir = result_dir;
+
+        runFakePrompt(&gateway, &hooks, config, fixture.job()) catch {};
+
+        // Admission refuses the reply, so the call's row never reads as
+        // completed, as it would not without the streamed result.
+        var terminals: usize = 0;
+        for (hooks.lifecycle_events.items) |event| switch (event) {
+            .terminal => |terminal| {
+                terminals += 1;
+                try std.testing.expect(terminal.outcome.kind != .completed);
+            },
+            else => {},
+        };
+        try std.testing.expect(terminals <= 1);
+        var walker = try tmp.dir.walk(alloc);
+        defer walker.deinit();
+        var stored: usize = 0;
+        while (try walker.next(std.testing.io)) |entry| {
+            if (entry.kind == .file) stored += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), stored);
+    }
+}
+
 test "legacy web_fetch prompt is presented but rejected before permission dns http or cache" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_1", "web_fetch", "{\"url\":\"https://example.com\",\"prompt\":\"   \"}")};
