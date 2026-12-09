@@ -44,6 +44,7 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const tooling_presentation = @import("../tooling/tool_presentation.zig");
 const tool_args = @import("../tooling/tool_args.zig");
+const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const mcp_tool_words = @import("../mcp/tool_words.zig");
@@ -607,7 +608,7 @@ pub const PreferenceCommitResult = struct {
 /// toolbox's name, so the result's own tool name does not say.
 fn showsCommittedFilePresentation(call: types.ToolCall, result: types.PersistedToolResult) bool {
     return result.status == .success and
-        (std.mem.eql(u8, call.name, "write_file") or std.mem.eql(u8, call.name, "edit_file"));
+        file_mutation_contract.isToolName(call.name);
 }
 
 test "a resumed file change shows its diff for the call fx ran, also through toolbox" {
