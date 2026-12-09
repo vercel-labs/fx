@@ -510,7 +510,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
           : 0;
 
       active = await TmuxSession.create({
-        cmd: `${shellQuote(FX_BIN)} --ask ${ctrl.launchArgs(controlRoot)}`,
+        cmd: ctrl.command(FX_BIN, "--ask", controlRoot),
         cwd: workspace,
         env: gatewayEnv(home, gateway),
         stderrPath,
