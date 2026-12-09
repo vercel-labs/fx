@@ -141,7 +141,14 @@ fn readRegular(arena: std.mem.Allocator, full: []const u8) ?[]const u8 {
 
 fn readProfiles(arena: std.mem.Allocator, root: []const u8, entries: *std.ArrayList(Entry)) std.mem.Allocator.Error!bool {
     const io = io_mod.getIo();
-    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true, .follow_symlinks = false }) catch return true;
+    const root_entry = (try readEntry(arena, root, "")) orelse return true;
+    // The person's agents folder kept elsewhere through a link, as a dotfiles setup does: fx reads the profiles through
+    // it, as the profile loader does, so they stay the person's and no repository profile of the same name replaces
+    // them. The link is an entry of its own, so a link that points elsewhere now is a change, and fx never puts a
+    // change back through it (`rootIsLink`).
+    const linked = root_entry.kind == .link;
+    if (linked) try entries.append(arena, root_entry);
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true, .follow_symlinks = linked }) catch return true;
     defer dir.close(io);
     var names: std.ArrayList([]const u8) = .empty;
     var iterator = dir.iterate();
@@ -159,6 +166,12 @@ fn readProfiles(arena: std.mem.Allocator, root: []const u8, entries: *std.ArrayL
         }
     }
     return true;
+}
+
+/// Whether a profiles observation was read through a link at the folder itself (`readProfiles`).
+pub fn rootIsLink(entries: []const Entry) bool {
+    for (entries) |entry| if (entry.rel.len == 0 and entry.kind == .link) return true;
+    return false;
 }
 
 /// The enabled and disabled mod links (`<name>`, `<name>.off`). The store's own folders, which start with a dot, are

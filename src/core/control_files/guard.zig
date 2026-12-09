@@ -850,7 +850,9 @@ pub const Guard = struct {
             .change = result.change,
             .window = window,
             .surface = self.config.surface,
-            .restorable = item != .mods and now.complete and accepted.complete,
+            // A profiles folder reached through a link is never written through it: the link can point anywhere now.
+            .restorable = item != .mods and now.complete and accepted.complete and
+                !(item == .agents and (observe.rootIsLink(now.entries) or observe.rootIsLink(accepted.entries))),
             .narrowing_removes_guard = items.removesGuard(item, result.changed_keys),
         };
         const action = plan.plan(facts);
@@ -1062,7 +1064,9 @@ pub const Guard = struct {
                 for (slot.held_mods.items) |name| self.gpa.free(name);
                 slot.held_mods.clearRetainingCapacity();
                 self.saveRecord();
-            } else if (item == .mods) {
+            } else if (item == .mods or (item == .agents and (observe.rootIsLink(pending.entries) or observe.rootIsLink(slot.accepted.?.entries)))) {
+                // fx cannot put the mods' files back, nor write profiles through a link that can point anywhere now:
+                // the change stays unloaded instead.
                 try self.hold(arena, &out, item, pending, .{ .change = .widens }, .chosen);
             } else if (slot.uncertain != null) {
                 // Not now: loaders keep what both versions allow for this run, the file stays as it is, and the record
@@ -1760,6 +1764,9 @@ const Collector = struct {
             try self.arena.print("It changed while fx could not tell who changed it. Until you choose, fx uses only what both versions allow.{s}\n" ++ not_now, .{requestsWords(guard, item)})
         else if (item == .mods)
             "It changed outside this session.\nPut back leaves the changed mods unloaded: fx cannot put their files back."
+        else if (item == .agents and (observe.rootIsLink(guard.slots[@backingInt(item)].accepted.?.entries) or
+            (if (guard.slots[@backingInt(item)].pending) |pending| observe.rootIsLink(pending.entries) else false)))
+            "It changed outside this session.\nPut back leaves the change unloaded: this folder is a link, and fx does not write through it."
         else
             "It changed outside this session.\nPut back returns it to the version fx accepted and keeps a copy of the change.";
         try self.questions.append(self.arena, .{ .id = id, .item = item, .label = label, .detail = detail, .uncertain = uncertain });
@@ -2119,6 +2126,65 @@ test "settings the agent left as no JSON, as a write cut short does, go back who
     var buffer: [128]u8 = undefined;
     try std.testing.expectEqualStrings(accepted, try tmp.dir.readFile(io_mod.getIo(), "home/.fx/settings.json", &buffer));
     try std.testing.expect(guard.mayLoad(.settings));
+}
+
+test "a profiles folder that links to the person's dotfiles loads its profiles, and a link the agent points elsewhere is held, never written through" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "dotfiles/agents/reviewer");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dotfiles/agents/reviewer/profile.json", .data = "{\"tools\":[\"read_file\"]}" });
+    try tmp.dir.createDirPath(io, "elsewhere/reviewer");
+    try tmp.dir.writeFile(io, .{ .sub_path = "elsewhere/reviewer/profile.json", .data = "{\"tools\":[\"shell\"]}" });
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    const dotfiles = try std.Io.Dir.path.join(alloc, &.{ top, "dotfiles", "agents" });
+    defer alloc.free(dotfiles);
+    const elsewhere = try std.Io.Dir.path.join(alloc, &.{ top, "elsewhere" });
+    defer alloc.free(elsewhere);
+    try tmp.dir.symLink(io, dotfiles, "home/.fx/agents", .{ .is_directory = true });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    const reviewer = try std.Io.Dir.path.join(alloc, &.{ root, "agents", "reviewer", "profile.json" });
+    defer alloc.free(reviewer);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const guard = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
+    defer guard.deinit();
+    try guard.checkAndKeep(arena);
+    // Read through the link, as the loader does: the person's profile, never reported missing.
+    switch (try guard.guardedRead(alloc, reviewer, null)) {
+        .bytes => |bytes| {
+            defer alloc.free(bytes);
+            try std.testing.expectEqualStrings("{\"tools\":[\"read_file\"]}", bytes);
+        },
+        .disk, .absent => return error.TestExpectedAcceptedProfile,
+    }
+
+    // The agent points the link at another folder: fx holds the change and writes nothing through either link.
+    noteAgentStep();
+    try tmp.dir.deleteFile(io, "home/.fx/agents");
+    try tmp.dir.symLink(io, elsewhere, "home/.fx/agents", .{ .is_directory = true });
+    noteAgentStepEnd();
+    const outcome = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
+    try std.testing.expectEqual(NoticeAction.ignored, outcome.notices[0].action);
+    try std.testing.expect(!guard.mayLoad(.agents));
+    switch (try guard.guardedRead(alloc, reviewer, null)) {
+        .bytes => |bytes| {
+            defer alloc.free(bytes);
+            try std.testing.expectEqualStrings("{\"tools\":[\"read_file\"]}", bytes);
+        },
+        .disk, .absent => return error.TestExpectedAcceptedProfile,
+    }
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("{\"tools\":[\"shell\"]}", try tmp.dir.readFile(io, "elsewhere/reviewer/profile.json", &buffer));
+    try std.testing.expectEqualStrings(elsewhere, buffer[0..try tmp.dir.readLink(io, "home/.fx/agents", &buffer)]);
 }
 
 /// A mod `name` linked into the store, with files `from` to `to` in its tree. The link is made with the first files.

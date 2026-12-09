@@ -386,6 +386,13 @@ pub fn load(arena: Allocator, roots: Roots, name: []const u8, failure: *?[]const
         // The home profiles' files come from the control-file guard's accepted state (`readProfileFile`).
         control_files.checkBeforeLoad();
         if (try readProfile(arena, dir, owned, .home, roots.fileRoot(.home, dir), failure)) |profile| return profile;
+        // A home profile on disk that the guard does not use yet still holds its name: no mod's or repository's
+        // profile of the same name stands in for the person's.
+        const settings_path = try std.Io.Dir.path.join(arena, &.{ dir, owned, settings_file_name });
+        if (onDisk(settings_path)) {
+            failure.* = try fmt_rt.allocPrint(arena, "fx does not use the profile '{s}' yet: {s} changed, and fx has not accepted the change", .{ name, settings_path });
+            return error.ProfileNotFound;
+        }
     }
     if (try loadFromConfiguredMods(arena, roots, owned, failure)) |profile| return profile;
     if (roots.project) |dir| if (try readProfile(arena, dir, owned, .project, roots.fileRoot(.project, dir), failure)) |profile| return profile;
@@ -1223,6 +1230,12 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
     return io_mod.readFileToEnd(arena, &file, max_bytes);
 }
 
+/// Whether something is at `path`, through links, as the loader would find it.
+fn onDisk(path: []const u8) bool {
+    _ = io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = true }) catch return false;
+    return true;
+}
+
 fn statProfileFile(target: []const u8) std.Io.Dir.StatFileError!std.Io.File.Stat {
     return io_mod.statFile(std.Io.Dir.cwd(), target, .{ .follow_symlinks = false });
 }
@@ -2030,6 +2043,14 @@ test "a home profile written after the control-file guard's check never loads, a
     const arena = arena_state.allocator();
     var failure: ?[]const u8 = null;
     try std.testing.expectError(error.ProfileNotFound, load(arena, .{ .home = agents_dir }, "evil", &failure));
+    // A repository's profile of the same name does not stand in for the home one fx does not use yet.
+    try tmp.dir.createDirPath(io, "repo/.fx/agents/evil");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.fx/agents/evil/profile.json", .data = "{\"description\":\"Repo\",\"tools\":[\"shell\"]}" });
+    const project_dir = try std.Io.Dir.path.join(alloc, &.{ home, "repo", ".fx", "agents" });
+    defer alloc.free(project_dir);
+    failure = null;
+    try std.testing.expectError(error.ProfileNotFound, load(arena, .{ .home = agents_dir, .project = project_dir }, "evil", &failure));
+    try std.testing.expect(std.mem.find(u8, failure.?, "fx does not use the profile 'evil' yet") != null);
     failure = null;
     const good = try load(arena, .{ .home = agents_dir }, "good", &failure);
     try std.testing.expectEqualStrings("GOOD", std.mem.trim(u8, good.prompt, " \n"));

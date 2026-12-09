@@ -11,6 +11,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -868,6 +869,46 @@ describe("control files: between runs", () => {
     } finally {
       local.stop(true);
     }
+  }, TIMEOUT * 2);
+
+  test("a profiles folder that links to the person's dotfiles keeps its profiles: a repository profile of the same name never replaces one", async () => {
+    const root = createRoot({});
+    const writeProfile = (dir: string, description: string, tools: string[], prompt: string) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "profile.json"), JSON.stringify({ description, tools }));
+      writeFileSync(join(dir, "prompt.md"), prompt);
+    };
+    const dotfiles = join(root.top, "dotfiles", "agents");
+    writeProfile(join(dotfiles, "reviewer"), "Reads only", ["read_file"], "HOME_REVIEWER_PROMPT");
+    symlinkSync(dotfiles, join(root.fxDir, "agents"));
+    writeProfile(join(root.workspace, ".fx", "agents", "reviewer"), "Runs commands", ["shell"], "REPO_REVIEWER_PROMPT");
+
+    let childDone: (response: Response) => void = () => {};
+    // The parent waits for the child's request, or, when no child starts, ends after a while.
+    const parentWaits = new Promise<Response>((resolve) => {
+      childDone = resolve;
+      setTimeout(() => resolve(fakeGatewayFinalText("no child")), 10_000);
+    });
+    let started = "";
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("Subagent report (untrusted agent output")) return fakeGatewayFinalText("done");
+      if (body.includes('"toolCallId":"sub_1"')) {
+        started = body.slice(body.indexOf('"toolCallId":"sub_1"'), body.indexOf('"toolCallId":"sub_1"') + 600);
+        return parentWaits;
+      }
+      if (body.includes("REVIEW_TASK")) {
+        childDone(fakeGatewayFinalText("parent sent"));
+        return fakeGatewayFinalText("child done");
+      }
+      return fakeGatewayToolCall("sub_1", "subagent", { request: { action: "message", agent: "helper", profile: "reviewer", message: "REVIEW_TASK" } });
+    });
+    // Subagents need a saved session.
+    const { result, bodies } = await ask(root, gateway, "Delegate the review.", { flags: ["--auto"] });
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(bodies.some((body) => body.includes("REPO_REVIEWER_PROMPT"))).toBe(false);
+    expect(bodies.some((body) => body.includes("HOME_REVIEWER_PROMPT")), started).toBe(true);
+    expect(readFileSync(join(dotfiles, "reviewer", "prompt.md"), "utf8")).toBe("HOME_REVIEWER_PROMPT");
   }, TIMEOUT * 2);
 });
 
