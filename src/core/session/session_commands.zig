@@ -221,8 +221,8 @@ fn appendShadowedUserSources(
         };
         if (source) |resolved| {
             const field = switch (item.item) {
-                .context => "statusLine.context",
-                .session => "statusLine.session",
+                .context => "status_line.context",
+                .session => "status_line.session",
                 .workspace => unreachable,
             };
             try appendShadowedUserSource(writer, field, true, resolved, &wrote_header);
@@ -230,21 +230,21 @@ fn appendShadowedUserSources(
     }
     try appendShadowedUserSource(
         writer,
-        "notifications.turn_end",
+        "sound.turn_end",
         patch.notification_turn_end != null,
         sources.notification_turn_end,
         &wrote_header,
     );
     try appendShadowedUserSource(
         writer,
-        "notifications.attention_required",
+        "sound.attention_required",
         patch.notification_attention_required != null,
         sources.notification_attention_required,
         &wrote_header,
     );
     try appendShadowedUserSource(
         writer,
-        "notifications.max",
+        "sound.max",
         patch.notification_max != null,
         sources.notification_max,
         &wrote_header,
@@ -2929,7 +2929,7 @@ test "session_commands statusline shadow notice names the preference field" {
     );
 
     try std.testing.expectEqualStrings(
-        "; fresh sessions here use higher-precedence statusLine.context=project",
+        "; fresh sessions here use higher-precedence status_line.context=project",
         out.written(),
     );
 }
@@ -2951,7 +2951,7 @@ test "session_commands notification shadow notice preserves valid workspace scop
     );
 
     try std.testing.expectEqualStrings(
-        "; fresh sessions here use higher-precedence notifications.turn_end=user_workspace, notifications.max=user_workspace",
+        "; fresh sessions here use higher-precedence sound.turn_end=user_workspace, sound.max=user_workspace",
         out.written(),
     );
 }
