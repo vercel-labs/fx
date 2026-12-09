@@ -3377,7 +3377,7 @@ class OverlayPointerConstantsTests(LlvmCase):
 
         cleaned = self.root / "order_clean.bc"
         subprocess.run([str(LLVM_BIN / "opt"), "-passes=globaldce,verify", str(final_bc), "-o", str(cleaned)], check=True)
-        ir_text = self.disassemble(cleaned)
+        ir_text = self.text(cleaned)
         # (a) Disjoint sets: cold_via_ptr_a/b were compressed (removed), ptr_table_a/b are overlaid aliases.
         self.assertNotIn("@cold_via_ptr_a = ", ir_text)
         self.assertNotIn("@cold_via_ptr_b = ", ir_text)
@@ -3402,7 +3402,7 @@ class OverlayPointerConstantsTests(LlvmCase):
         self.assertEqual(0, r_comp_old.returncode, r_comp_old.stderr)
         comp_old_sum = json.loads(r_comp_old.stdout)
         self.assertEqual(0, comp_old_sum["items"], comp_old_sum)
-        old_ir = self.disassemble(comp_old_bc)
+        old_ir = self.text(comp_old_bc)
         self.assertIn("@pgso.overlaid_ptr_constants = private unnamed_addr constant", old_ir)
 
 
