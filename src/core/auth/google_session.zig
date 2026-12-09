@@ -235,18 +235,20 @@ pub const Record = struct {
         }
     }
 
+    /// Removes `sub`. Removing the active account leaves no account active;
+    /// it never makes another saved account active (`activeAfterSignOut`).
     pub fn removeAccount(self: *Record, alloc: Allocator, sub: []const u8) Allocator.Error!bool {
         const index = self.findIndex(sub) orelse return false;
-        const was_active = if (self.active_account_sub) |active| std.mem.eql(u8, active, sub) else false;
+        const after = google_refresh.activeAfterSignOut(self.active_account_sub, sub);
         var removed = self.accounts.orderedRemove(index);
         removed.deinit(alloc);
 
-        if (was_active) {
-            if (self.active_account_sub) |active| alloc.free(active);
-            self.active_account_sub = null;
-            if (self.accounts.items.len > 0) {
-                self.active_account_sub = try alloc.dupe(u8, self.accounts.items[0].subject);
-            }
+        switch (after) {
+            .keep => {},
+            .none => if (self.active_account_sub) |active| {
+                alloc.free(active);
+                self.active_account_sub = null;
+            },
         }
         return true;
     }
@@ -703,7 +705,9 @@ const AccountsList = struct {
 
 const JsonRecord = struct {
     schema_version: i64,
-    active_account_sub: []const u8,
+    /// Null, or left out, when the active account signed out and the person
+    /// has not picked another.
+    active_account_sub: ?[]const u8 = null,
     accounts: AccountsList,
 };
 
@@ -730,11 +734,13 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     const count = parsed.accounts.items.len;
     if (count == 0) return error.InvalidGoogleSession;
     if (count > max_accounts) return error.GoogleSessionTooManyAccounts;
-    if (!validSubject(parsed.active_account_sub)) return error.InvalidGoogleSession;
+    if (parsed.active_account_sub) |active| {
+        if (!validSubject(active)) return error.InvalidGoogleSession;
+    }
 
     var record: Record = .{
         .schema_version = schema_version,
-        .active_account_sub = try alloc.dupe(u8, parsed.active_account_sub),
+        .active_account_sub = if (parsed.active_account_sub) |active| try alloc.dupe(u8, active) else null,
     };
     errdefer record.deinit(alloc);
 
@@ -746,7 +752,9 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
         record.accounts.appendAssumeCapacity(try Account.init(alloc, input));
     }
 
-    if (record.findAccount(record.active_account_sub.?) == null) return error.InvalidGoogleSession;
+    if (record.active_account_sub) |active| {
+        if (record.findAccount(active) == null) return error.InvalidGoogleSession;
+    }
     return record;
 }
 
@@ -757,9 +765,10 @@ pub fn stringify(alloc: Allocator, record: Record) ParseError![]u8 {
     if (record.accounts.items.len == 0) return error.InvalidGoogleSession;
     if (record.accounts.items.len > max_accounts) return error.GoogleSessionTooManyAccounts;
 
-    const active_sub = record.active_account_sub orelse return error.InvalidGoogleSession;
-    if (!validSubject(active_sub)) return error.InvalidGoogleSession;
-    if (record.findAccount(active_sub) == null) return error.InvalidGoogleSession;
+    if (record.active_account_sub) |active_sub| {
+        if (!validSubject(active_sub)) return error.InvalidGoogleSession;
+        if (record.findAccount(active_sub) == null) return error.InvalidGoogleSession;
+    }
 
     for (record.accounts.items, 0..) |account, i| {
         try validateAccountInput(account.asInput());
@@ -774,14 +783,14 @@ pub fn stringify(alloc: Allocator, record: Record) ParseError![]u8 {
         out.deinit();
     }
 
-    writeRecordJson(&out.writer, active_sub, record.accounts.items) catch return error.OutOfMemory;
+    writeRecordJson(&out.writer, record.active_account_sub, record.accounts.items) catch return error.OutOfMemory;
     if (out.written().len > max_record_bytes) return error.GoogleSessionTooLarge;
     return out.toOwnedSlice();
 }
 
-fn writeRecordJson(writer: *std.Io.Writer, active_sub: []const u8, accounts: []const Account) std.Io.Writer.Error!void {
+fn writeRecordJson(writer: *std.Io.Writer, active_sub: ?[]const u8, accounts: []const Account) std.Io.Writer.Error!void {
     try writer.writeAll("{\"schema_version\":1,\"active_account_sub\":");
-    try text_utils.writeJsonCompact(active_sub, writer);
+    if (active_sub) |sub| try text_utils.writeJsonCompact(sub, writer) else try writer.writeAll("null");
     try writer.writeAll(",\"accounts\":{");
     for (accounts, 0..) |account, i| {
         if (i > 0) try writer.writeByte(',');
@@ -1060,14 +1069,51 @@ test "Google session signOutOnDevice deletes one account and keeps the other, th
         var loaded = (try load(alloc)) orelse return error.TestUnexpectedMissingGoogleSession;
         defer loaded.deinit(alloc);
         try testing.expectEqual(@as(usize, 1), loaded.accounts.items.len);
-        try testing.expectEqualStrings("sub-b", loaded.active_account_sub.?);
+        // sub-a was active: no account is active until the person picks one.
+        try testing.expectEqual(@as(?[]u8, null), loaded.active_account_sub);
+        try testing.expect(loaded.findAccount("sub-b") != null);
         try testing.expect(loaded.findAccount("sub-a") == null);
     }
+    try testing.expect((try loadActiveAccount(alloc)) == null);
 
     try testing.expect(try signOutOnDevice(alloc, "sub-b"));
     try testing.expect((try load(alloc)) == null);
     try testing.expectEqual(host.SecretStorePresence.missing, presence());
     try testing.expectError(error.FileNotFound, env.tmp.dir.statFile(testing.io, ".fx/" ++ auth_file_name, .{}));
+}
+
+test "a Google session record with no active account parses, writes back, and loads no active account" {
+    const alloc = testing.allocator;
+    const key = try testDpopKeyAlloc(alloc, 0x45);
+    defer secret.zeroAndFree(alloc, key);
+
+    var record = Record{};
+    defer record.deinit(alloc);
+    try record.upsertAccount(alloc, testAccountInput("sub-a", "a@example.com", key, null), true);
+    try record.upsertAccount(alloc, testAccountInput("sub-b", "b@example.com", key, null), true);
+    try testing.expect(try record.removeAccount(alloc, "sub-b"));
+    try testing.expectEqual(@as(?[]u8, null), record.active_account_sub);
+
+    const bytes = try stringify(alloc, record);
+    defer secret.zeroAndFree(alloc, bytes);
+    try testing.expect(std.mem.startsWith(u8, bytes, "{\"schema_version\":1,\"active_account_sub\":null,"));
+    var again = try parse(alloc, bytes);
+    defer again.deinit(alloc);
+    try testing.expectEqual(@as(?[]u8, null), again.active_account_sub);
+    try testing.expect(again.activeAccount() == null);
+    try testing.expect(again.findAccount("sub-a") != null);
+
+    // A record that leaves the field out reads the same way.
+    const without = try std.mem.replaceOwned(u8, alloc, bytes, "\"active_account_sub\":null,", "");
+    defer secret.zeroAndFree(alloc, without);
+    var read_without = try parse(alloc, without);
+    defer read_without.deinit(alloc);
+    try testing.expectEqual(@as(?[]u8, null), read_without.active_account_sub);
+
+    // An active account that is not saved is still damaged.
+    const unknown = try std.mem.replaceOwned(u8, alloc, bytes, "\"active_account_sub\":null", "\"active_account_sub\":\"sub-gone\"");
+    defer secret.zeroAndFree(alloc, unknown);
+    try testing.expectError(error.InvalidGoogleSession, parse(alloc, unknown));
 }
 
 test "Google session rejects damaged records with a clear error" {

@@ -2922,6 +2922,55 @@ test "every saved input of the google_oauth_callback fuzz target starts with the
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_oauth_callback, google_oauth_callback_buffer_bytes);
 }
 
+test "a sign-out of the active Google account leaves no account active and keeps the others saved" {
+    const alloc = testing.allocator;
+    var home = try TestHome.init(alloc, &.{.{ e2e_revoke_url_env, "http://127.0.0.1:1/revoke" }});
+    defer home.deinit();
+
+    // A, then B, which the newest sign-in makes active.
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+
+    // Signing out of A, which is not active, keeps B active.
+    try testing.expect(try signOutOnDevice(alloc, "sub-A"));
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqualStrings("sub-B", saved.active_account_sub.?);
+        try testing.expect(saved.findAccount("sub-A") == null);
+    }
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+
+    // Signing out of the active B on this device leaves no account active,
+    // and A stays saved.
+    try testing.expect(try signOutOnDevice(alloc, null));
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqual(@as(?[]u8, null), saved.active_account_sub);
+        try testing.expect(saved.findAccount("sub-A") != null);
+        try testing.expect(saved.findAccount("sub-B") == null);
+    }
+    try testing.expect((try google_session.loadActiveAccount(alloc)) == null);
+    // With no account active there is nothing to sign out of by default.
+    try testing.expect(!try signOutOnDevice(alloc, null));
+
+    // The same for a disconnect of the active account.
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    const local = try disconnectLocally(alloc, null);
+    defer if (local.refresh_token) |rt| secret.zeroAndFree(alloc, rt);
+    defer if (local.kept != null) pending_revocation.forget(alloc, .google, local.refresh_token.?);
+    try testing.expect(local.local_deleted);
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqual(@as(?[]u8, null), saved.active_account_sub);
+        try testing.expect(saved.findAccount("sub-A") != null);
+        try testing.expect(saved.findAccount("sub-B") == null);
+    }
+}
+
 test "Google signOutOnDevice removes local login without revoking, and failed disconnect queues retry" {
     const alloc = testing.allocator;
     var home = try TestHome.init(alloc, &.{.{ e2e_revoke_url_env, "http://127.0.0.1:1/revoke" }});
