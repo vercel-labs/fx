@@ -40,7 +40,7 @@ export function checkTraceability(designPath = join(MODEL_DIR, "design", "DESIGN
   const spec = readFileSync(join(SPEC_DIR, "McpCall.tla"), "utf8");
   const traceSpec = readFileSync(join(SPEC_DIR, "TraceMcpCall.tla"), "utf8");
   const finish = readFileSync(join(MODEL_DIR, "design", "FINISH.md"), "utf8");
-  // The model configs: MCMcpCall.cfg, MCQueue.cfg, and MCDrained.cfg.
+  // The model configs: MCMcpCall.cfg, MCQueue.cfg, MCDrained.cfg, and MCContext.cfg.
   const configs = MODEL_CONFIGS.map((name) => configNames(readFileSync(join(SPEC_DIR, name), "utf8")));
   const model = {
     invariants: [...new Set(configs.flatMap((c) => c.invariants))],

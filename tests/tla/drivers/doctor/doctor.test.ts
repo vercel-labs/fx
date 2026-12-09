@@ -54,7 +54,19 @@ const never = () => new Promise<Response>(() => {});
 const answering = serve(() => Response.json({ data: [{ id: "fake/m", type: "language", tags: [] }] }));
 const hanging = serve(never);
 
-const running = (marker: string) => spawnSync("/usr/bin/pgrep", ["-f", marker]).stdout.toString().trim();
+/**
+ * Processes whose command line contains `marker`. Only pgrep's exit 1 means
+ * none: a pgrep that timed out, was ended by a signal, or failed in another
+ * way throws, so a check for no process cannot pass on a pgrep that did not
+ * answer.
+ */
+function running(marker: string): string {
+  const run = spawnSync("/usr/bin/pgrep", ["-f", marker], { timeout: 10_000 });
+  const code = (run.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ETIMEDOUT" || run.signal) throw new Error(`pgrep -f ${marker} did not answer: ${code ?? `ended by ${run.signal}`}`);
+  if (code || (run.status !== 0 && run.status !== 1)) throw new Error(`pgrep -f ${marker} failed: ${code ?? `exit status ${run.status}`}`);
+  return run.stdout.toString().trim();
+}
 
 /**
  * One doctor run where the catalog and the MCP server each answer or hang.
