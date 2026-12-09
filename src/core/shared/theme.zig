@@ -239,8 +239,10 @@ fn offParams(comptime slot: []const u8) []const u8 {
 }
 
 /// Each slot's escape from `offParams`, with leading zeros on its last
-/// parameter for each earlier slot that has the same one. Terminals read
-/// `\x1b[090m` as `\x1b[90m`, and the retint can tell every slot apart.
+/// parameter for each earlier slot that has the same one, and one more for a
+/// slot that would otherwise be a close (`isPlainClose`). Terminals read
+/// `\x1b[090m` as `\x1b[90m`, and the retint can tell every slot apart, also
+/// from the closes after spans.
 const off_palette: Theme = blk: {
     @setEvalBranchQuota(200_000);
     var theme: Theme = fx_dark;
@@ -257,8 +259,9 @@ const off_palette: Theme = blk: {
             if (std.mem.eql(u8, earlier, params)) repeats += 1;
         }
         seen[index] = params;
+        const zeros = repeats + @intFromBool(isPlainClose("\x1b[" ++ params ++ "m"));
         const last_start = if (std.mem.findScalarLast(u8, params, ';')) |at| at + 1 else 0;
-        const escape = "\x1b[" ++ params[0..last_start] ++ zeroRun(repeats) ++ params[last_start..] ++ "m";
+        const escape = "\x1b[" ++ params[0..last_start] ++ zeroRun(zeros) ++ params[last_start..] ++ "m";
         setSlotByName(&theme, slot, escape);
         index += 1;
     }
@@ -862,6 +865,28 @@ pub fn closingFor(open: []const u8) []const u8 {
     if (has_bold) return "\x1b[39m\x1b[22m";
     if (has_italic) return "\x1b[39m\x1b[23m";
     return "\x1b[39m";
+}
+
+/// True for one SGR that only ends styles, written as fx and programs write a
+/// close, such as `ESC[39m`, `ESC[0m`, `ESC[m`, or `ESC[22;23m`. Text holds
+/// such a close after every span, so a slot with its bytes cannot be told
+/// apart from it. A parameter with a leading zero, as `off_palette` pads its
+/// slots, is never such a close.
+pub fn isPlainClose(escape: []const u8) bool {
+    if (escape.len < 3 or !std.mem.startsWith(u8, escape, "\x1b[") or escape[escape.len - 1] != 'm') return false;
+    var parameters = std.mem.splitScalar(u8, escape[2 .. escape.len - 1], ';');
+    while (parameters.next()) |parameter| {
+        if (parameter.len > 1 and parameter[0] == '0') return false;
+        for (parameter) |byte| {
+            if (!std.ascii.isDigit(byte)) return false;
+        }
+        const value = if (parameter.len == 0) 0 else std.fmt.parseUnsigned(u16, parameter, 10) catch return false;
+        switch (value) {
+            0, 22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
+            else => return false,
+        }
+    }
+    return true;
 }
 
 /// Renders a slot style as one SGR escape. Caller owns the returned slice.
@@ -1893,6 +1918,40 @@ test "off draws every slot in the terminal's own colors, each with its own escap
     try std.testing.expectEqualStrings("\x1b[090m", theme.statusline_style);
     try std.testing.expectEqualStrings("\x1b[1;39m", theme.tag_style);
     try std.testing.expectEqualStrings("\x1b[39m\x1b[22m", closingFor(theme.tag_style));
+    // The first `39` slot is one zero apart from the foreground close.
+    try std.testing.expectEqualStrings("\x1b[039m", theme.hint_style);
+    try std.testing.expectEqualStrings("\x1b[0039m", theme.system_notice_text_style);
+}
+
+test "a plain close is an SGR that only ends styles, with no padded parameter" {
+    for ([_][]const u8{ "\x1b[39m", "\x1b[49m", "\x1b[0m", "\x1b[m", "\x1b[22m", "\x1b[23m", "\x1b[24m", "\x1b[29m", "\x1b[22;23m" }) |close| {
+        errdefer std.debug.print("close {s}\n", .{close[1..]});
+        try std.testing.expect(isPlainClose(close));
+    }
+    for ([_][]const u8{ "\x1b[039m", "\x1b[00m", "\x1b[1;39m", "\x1b[38;5;0m", "\x1b[36m", "\x1b[39m\x1b[49m", "\x1b[?25m", "\x1b[39", "39m", "" }) |other| {
+        errdefer std.debug.print("not a close {s}\n", .{other});
+        try std.testing.expect(!isPlainClose(other));
+    }
+}
+
+test "no builtin or shipped theme gives a slot the bytes of a close" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var themes: std.ArrayList(Theme) = .empty;
+    try themes.appendSlice(arena.allocator(), &.{ fx_dark, fx_light, off(false), off(true) });
+    for (named_themes) |named| {
+        for ([_]bool{ false, true }) |light| {
+            for ([_]bool{ false, true }) |truecolor| {
+                try themes.append(arena.allocator(), try parse(arena.allocator(), named.bytes(light), .{ .truecolor = truecolor }));
+            }
+        }
+    }
+    for (themes.items) |theme| {
+        for (0..style_slot_count) |index| {
+            errdefer std.debug.print("{s} slot {d}\n", .{ theme.name, index });
+            try std.testing.expect(!isPlainClose(styleSlot(theme, index)));
+        }
+    }
 }
 
 test "builtin selects the variant matching the light flag" {
