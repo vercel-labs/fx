@@ -7180,6 +7180,27 @@ describe("cli: usage", () => {
   );
 
   test(
+    "fx usage says the team cannot read usage reports when AI Gateway answers 403",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-plan-", {
+        report: () => Response.json({ error: { message: "Custom reporting requires a paid plan" } }, { status: 403 }),
+      });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key" };
+      try {
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(1);
+        expect(JSON.parse(json.stdout)).toMatchObject({ status: "failed", reason: "not_available" });
+        const text = await runFx(["usage"], { env });
+        expect(text.stdout).toContain("Refresh failed: usage reports aren't available for this team.");
+        expect(text.stdout).not.toContain("refused this sign-in");
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx usage with Codex reads the ChatGPT plan's limits and activity",
     async () => {
       const fixture = usageFixture("fx-e2e-usage-codex-", {
