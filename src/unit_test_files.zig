@@ -172,6 +172,7 @@ test {
     _ = @import("core/auth/secret.zig");
     _ = @import("core/auth/session_presence.zig");
     _ = @import("core/auth/sign_in_trace.zig");
+    _ = @import("core/auth/startup_credential_read.zig");
     _ = @import("core/auth/subscription_logout.zig");
     _ = @import("core/auth/subscription_session.zig");
     _ = @import("core/child_env/child_env.zig");
@@ -626,6 +627,7 @@ test {
     _ = @import("core/tool_bridge/bridge.zig");
     _ = @import("core/tool_bridge/capability.zig");
     _ = @import("core/tool_bridge/core.zig");
+    _ = @import("core/tool_bridge/sweep.zig");
     _ = @import("core/tool_bridge/wire.zig");
     _ = @import("core/tool_repair/tool_repair.zig");
     _ = @import("core/tooling/capability_retrieval.zig");
