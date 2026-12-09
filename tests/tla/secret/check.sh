@@ -7,9 +7,10 @@
 # secret-wipe.cfg and secret-wipe-deep.cfg are the design and must pass.
 # secret-wipe-witness.cfg must find a block that held a secret going back
 # to libc, so the design passes with secrets in play. secret-wipe-head.cfg
-# is the design before the Keychain read joined it: the reply buffer of
-# std.process.run keeps the caller's allocator, so a realloc that moves it
-# gives the old block back unwiped, and NoSecretMoved must catch that.
+# is the design before the Keychain read and the credential file reads
+# joined it: the reply buffer of std.process.run and the buffer of a file
+# read keep the caller's allocator, so a realloc that moves one gives the
+# old block back unwiped, and NoSecretMoved must catch that.
 # secret-wipe-today.cfg is fx before
 # secret.Wiping, whose std.json arenas, request bodies, saved sessions,
 # Keychain replies, and API key copy reach libc unwiped. Each
@@ -21,6 +22,7 @@
 #   shrink-keeps-tail  Wiping.resize lets a block shrink in place, keeping the bytes past the slice
 #   parse-unwrapped    a parse keeps the caller's allocator
 #   writer-unwrapped   a request body or session writer keeps the caller's allocator
+#   read-unwrapped     a credential file read keeps the caller's allocator
 #   reply-plain-free   a Keychain reply is wrapped, but the answer it returns is released with a plain free
 #   napi-plain-free    the libfx API key copy is released with a plain free
 #
@@ -50,6 +52,7 @@ SecretWipe secret-wipe-mutation-remap-moves NoSecretReleased
 SecretWipe secret-wipe-mutation-shrink-keeps-tail NoSecretReleased
 SecretWipe secret-wipe-mutation-parse-unwrapped NoSecretReleased
 SecretWipe secret-wipe-mutation-writer-unwrapped NoSecretReleased
+SecretWipe secret-wipe-mutation-read-unwrapped NoSecretReleased
 SecretWipe secret-wipe-mutation-reply-plain-free NoSecretReleased
 SecretWipe secret-wipe-mutation-napi-plain-free NoSecretReleased
 VERDICTS

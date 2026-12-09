@@ -1,56 +1,62 @@
 ----------------------------- MODULE SecretWipe -----------------------------
 (***************************************************************************)
-(* How fx hands memory that held a secret back to the allocator under it  *)
-(* (`src/core/auth/secret.zig` Wiping, its callers in `src/core/auth/`,   *)
-(* and the API key copy in `src/napi_core_main.zig`).                     *)
+(* How fx hands memory that held a secret back to the allocator under it   *)
+(* (`src/core/auth/secret.zig` Wiping, its callers in `src/core/auth/`,    *)
+(* and the API key copy in `src/napi_core_main.zig`).                      *)
 (*                                                                         *)
-(* A secret is an access or refresh token, a device code, an              *)
-(* authorization code, a PKCE verifier, or an API key. fx holds one in    *)
-(* blocks of six kinds:                                                    *)
+(* A secret is an access or refresh token, a device code, an               *)
+(* authorization code, a PKCE verifier, or an API key. fx holds one in     *)
+(* blocks of seven kinds:                                                  *)
 (*                                                                         *)
-(*   parse   a node of the arena std.json fills when it parses a reply or *)
-(*           an auth file into std.json.Value. The arena gives every node *)
+(*   parse   a node of the arena std.json fills when it parses a reply or  *)
+(*           an auth file into std.json.Value. The arena gives every node  *)
 (*           back with rawFree when the parse is freed.                    *)
-(*   writer  the buffer of a std.Io.Writer.Allocating that builds a       *)
-(*           request body or a saved session, or of an ArrayList that     *)
-(*           reads an auth file. It grows by remap, or by alloc, copy,    *)
-(*           and free; toOwnedSlice shrinks it to its length and hands it *)
-(*           out; deinit gives it back with rawFree, also on an error.    *)
-(*   reply   the stdout buffer std.process.run fills when fx reads a     *)
-(*           saved login back from the macOS Keychain                     *)
-(*           (`src/core/hosts/native_keychain.zig` loadFromChild and      *)
-(*           runMcpKeychainChild). It grows as the child's reply arrives, *)
-(*           by remap or by alloc, copy, and free; toOwnedSlice shrinks   *)
-(*           it to the reply and hands the result out as an answer; a    *)
-(*           failed or cancelled run gives it back with rawFree.          *)
-(*   copy    a token fx owns, such as one duped out of a reply or a       *)
-(*           writer's result, released with secret.zeroAndFree.           *)
-(*   answer  the reply a Keychain read returns, released with             *)
-(*           secret.zeroAndFree by its caller.                            *)
-(*   napi    the API key libfx copies out of JavaScript, released when    *)
+(*   writer  the buffer of a std.Io.Writer.Allocating that builds a        *)
+(*           request body or a saved session, or of an ArrayList that      *)
+(*           reads an auth file. It grows by remap, or by alloc, copy,     *)
+(*           and free; toOwnedSlice shrinks it to its length and hands it  *)
+(*           out; deinit gives it back with rawFree, also on an error.     *)
+(*   read    the buffer `io_mod.readFileToEnd` fills when fx reads a       *)
+(*           credential file: the Google session, the Gemini API key, or   *)
+(*           the stored AI Gateway API key. It grows by remap, or by       *)
+(*           alloc, copy, and free, as the file arrives; toOwnedSlice      *)
+(*           shrinks it to the file and hands it out as a copy; a failed   *)
+(*           read gives it back with rawFree.                              *)
+(*   reply   the stdout buffer std.process.run fills when fx reads a       *)
+(*           saved login back from the macOS Keychain                      *)
+(*           (`src/core/hosts/native_keychain.zig` loadFromChild and       *)
+(*           runMcpKeychainChild). It grows as the child's reply arrives,  *)
+(*           by remap or by alloc, copy, and free; toOwnedSlice shrinks    *)
+(*           it to the reply and hands the result out as an answer; a      *)
+(*           failed or cancelled run gives it back with rawFree.           *)
+(*   copy    a token fx owns, such as one duped out of a reply or a        *)
+(*           writer's result, released with secret.zeroAndFree.            *)
+(*   answer  the reply a Keychain read returns, released with              *)
+(*           secret.zeroAndFree by its caller.                             *)
+(*   napi    the API key libfx copies out of JavaScript, released when     *)
 (*           its runtime is destroyed or fails to construct.               *)
 (*                                                                         *)
-(* Under fx is libc: free takes a block back as it is, and a realloc that *)
-(* moves a block takes the old one back as it is. `leaks` counts the      *)
-(* blocks libc got back with secret bytes in them, by how; `held` counts  *)
-(* the blocks that held a secret when fx gave them back.                  *)
+(* Under fx is libc: free takes a block back as it is, and a realloc that  *)
+(* moves a block takes the old one back as it is. `leaks` counts the       *)
+(* blocks libc got back with secret bytes in them, by how; `held` counts   *)
+(* the blocks that held a secret when fx gave them back.                   *)
 (*                                                                         *)
-(* Policy "wiping" is the design. Every parse, writer, and Keychain reply *)
-(* that may hold a secret allocates through secret.Wiping, whose free     *)
-(* wipes the block before it delegates, and whose remap and resize        *)
-(* succeed only for growth in place, so a move or a shrink is an alloc,   *)
-(* a copy, and a wiped free. The API key is released with zeroAndFree.     *)
-(* NoSecretReleased must hold.                                             *)
+(* Policy "wiping" is the design. Every parse, writer, file read, and      *)
+(* Keychain reply that may hold a secret allocates through secret.Wiping,  *)
+(* whose free wipes the block before it delegates, and whose remap and     *)
+(* resize succeed only for growth in place, so a move or a shrink is an    *)
+(* alloc, a copy, and a wiped free. The API key is released with           *)
+(* zeroAndFree. NoSecretReleased must hold.                                *)
 (*                                                                         *)
-(* Policy "head" is the design before the Keychain read joined it: every  *)
-(* parse and writer is wrapped, and the Keychain reply keeps the caller's *)
-(* allocator, so a realloc that moves it gives the old block back as it   *)
-(* is.                                                                     *)
+(* Policy "head" is the design before the Keychain read and the file       *)
+(* reads joined it: every parse and writer is wrapped, and the Keychain    *)
+(* reply and the credential file reads keep the caller's allocator, so a   *)
+(* realloc that moves one gives the old block back as it is.               *)
 (*                                                                         *)
-(* Policy "today" is fx before secret.Wiping: parses, writers, and        *)
-(* replies use the caller's allocator, so rawFree and realloc give        *)
-(* secrets back as they are, and the API key is released with a plain     *)
-(* free. Each "mutation-*" policy plants one defect in the design;        *)
+(* Policy "today" is fx before secret.Wiping: parses, writers, file        *)
+(* reads, and replies use the caller's allocator, so rawFree and realloc   *)
+(* give secrets back as they are, and the API key is released with a       *)
+(* plain free. Each "mutation-*" policy plants one defect in the design;   *)
 (* check.sh lists them.                                                    *)
 (***************************************************************************)
 EXTENDS Naturals
@@ -67,6 +73,7 @@ Policies == {
     "mutation-shrink-keeps-tail", \* Wiping.resize lets a block shrink in place
     "mutation-parse-unwrapped",   \* a parse keeps the caller's allocator
     "mutation-writer-unwrapped",  \* a writer keeps the caller's allocator
+    "mutation-read-unwrapped",    \* a credential file read keeps the caller's allocator
     "mutation-reply-plain-free",  \* a Keychain reply is wrapped, but its answer is freed plainly
     "mutation-napi-plain-free"    \* the API key is released with a plain free
 }
@@ -75,6 +82,7 @@ ASSUME Policy \in Policies
 
 WrapParse == Policy \notin {"today", "mutation-parse-unwrapped"}
 WrapWriter == Policy \notin {"today", "mutation-writer-unwrapped"}
+WrapRead == Policy \notin {"today", "head", "mutation-read-unwrapped"}
 WrapReply == Policy \notin {"today", "head"}
 WipeOnFree == Policy # "mutation-free-no-wipe"
 InPlaceOnly == Policy # "mutation-remap-moves"
@@ -82,9 +90,9 @@ WipeTailOnShrink == Policy # "mutation-shrink-keeps-tail"
 ZeroAnswer == Policy # "mutation-reply-plain-free"
 ZeroNapiKey == Policy \notin {"today", "mutation-napi-plain-free"}
 
-Kinds == {"parse", "writer", "reply", "copy", "answer", "napi"}
+Kinds == {"parse", "writer", "read", "reply", "copy", "answer", "napi"}
 \* The kinds of block that grow, shrink, and give back as a buffer.
-Buffers == {"writer", "reply"}
+Buffers == {"writer", "read", "reply"}
 Ways == {"free", "move"}
 
 VARIABLES
@@ -148,6 +156,10 @@ ParseFree(b) ==
 
 \* A writer starts empty, then writes a secret into its buffer.
 WriterOpen(b) == Take(b, "writer", WrapWriter, FALSE)
+
+\* readFileToEnd reads a credential file into a buffer that starts empty and
+\* takes the secret as the file arrives.
+ReadOpen(b) == Take(b, "read", WrapRead, FALSE)
 
 \* std.process.run reads a Keychain child's stdout into a buffer that starts
 \* empty and takes the secret as the child prints it.
@@ -238,7 +250,7 @@ NapiRelease(b) ==
 Next ==
     \/ \E b \in Blocks:
         \/ ParseNode(b) \/ ParseFree(b)
-        \/ WriterOpen(b) \/ ReplyOpen(b) \/ BufferWrite(b) \/ WriterRewind(b)
+        \/ WriterOpen(b) \/ ReadOpen(b) \/ ReplyOpen(b) \/ BufferWrite(b) \/ WriterRewind(b)
         \/ BufferTake(b) \/ BufferDeinit(b)
         \/ CopyOwn(b) \/ CopyRelease(b) \/ AnswerRelease(b)
         \/ NapiCopy(b) \/ NapiRelease(b)
