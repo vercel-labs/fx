@@ -11053,7 +11053,7 @@ test "a remote runner on a host without native tools is refused with E11 before 
     const refusal = try commandCallRefusal(input, arena, try runnerRunCall(arena, "ls", ",\"runner\":\"remote\""));
     const pair = refusal orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings(
-        "fx did not run this command: remote runs are not in this build yet.",
+        remote_host_unavailable_text,
         pair.model,
     );
 }
