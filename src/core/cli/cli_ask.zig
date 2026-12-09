@@ -2052,6 +2052,7 @@ fn missingCredentialResult(
 ) !PromptRunResult {
     const status = auth_runtime.StatusSnapshot{
         .required_source = auth_runtime.requestedSource(provider, preferred),
+        .google_saved_without_active = auth_runtime.googleSavedWithoutActive(alloc, provider),
     };
     const definition = if (provider == .configured) (configured_provider.Registry{ .definitions = definitions }).get(provider.label()) else null;
     const message = (try status.missingHelpFor(alloc, .cli, definition)).?;

@@ -2249,7 +2249,7 @@ pub fn handlePromptWithInputId(
     if (!selected) {
         return .{ .rpc_error = .{
             .code = ErrorCode.invalid_request,
-            .message = server.missingCredentialMessage(session.provider),
+            .message = server.missingCredentialMessage(alloc, session.provider),
         } };
     }
     if (!ultrafastPromptAllowed(state, session)) {

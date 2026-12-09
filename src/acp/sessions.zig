@@ -941,7 +941,7 @@ fn handleRestoreSession(
         if (err != error.ProviderCredentialUnavailable) return err;
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
-            .message = server.missingCredentialMessage(effective_provider),
+            .message = server.missingCredentialMessage(alloc, effective_provider),
         });
     };
     defer if (staged_credential) |*credential| credential.deinit(alloc);

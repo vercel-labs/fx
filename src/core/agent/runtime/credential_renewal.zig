@@ -35,8 +35,9 @@ pub const Renewal = struct {
     /// Whether the newest credential differs from the rejected token, so one
     /// more send can work.
     resend: bool = false,
-    /// True when refresh failed because the Google sign-in must be renewed.
-    google_sign_in_required: bool = false,
+    /// What to tell the person when refresh failed because the Google
+    /// sign-in must be renewed or no Google account is active; null otherwise.
+    google_sign_in_detail: ?[]const u8 = null,
 
     /// The forced credential when there is one, else the stored one.
     pub fn newest(self: Renewal) ?RefreshedGatewayCredential {
@@ -63,7 +64,7 @@ pub fn load(
     rejected_token: ?[]const u8,
     trace_ctx: TraceContext,
 ) Allocator.Error!?RefreshedGatewayCredential {
-    var unused = false;
+    var unused: ?[]const u8 = null;
     return loadCheckingSignIn(deps, alloc, sign_in, mode, rejected_token, trace_ctx, &unused);
 }
 
@@ -74,14 +75,15 @@ fn loadCheckingSignIn(
     mode: CredentialRefreshMode,
     rejected_token: ?[]const u8,
     trace_ctx: TraceContext,
-    google_sign_in_required: *bool,
+    google_sign_in_detail: *?[]const u8,
 ) Allocator.Error!?RefreshedGatewayCredential {
     const source = sign_in.source orelse return null;
     if (!credentials.sourceRefreshable(source)) return null;
     const refresh = deps.refresh_gateway_credential orelse return null;
     return refresh(deps.ctx, alloc, source, mode, sign_in.account_id, rejected_token) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (err == error.GoogleSignInRequired) google_sign_in_required.* = true;
+        if (err == error.GoogleSignInRequired) google_sign_in_detail.* = credentials.google_sign_in_required_message;
+        if (err == error.GoogleNoActiveAccount) google_sign_in_detail.* = credentials.no_active_google_account_message;
         if (err == error.Cancelled) {
             debug_trace.eventf(
                 "gateway",
@@ -119,15 +121,15 @@ pub fn renewRejected(
     rejected: []const u8,
     trace_ctx: TraceContext,
 ) Allocator.Error!Renewal {
-    var google_sign_in_required = false;
-    const stored = (try loadCheckingSignIn(deps, alloc, sign_in, .reload, null, trace_ctx, &google_sign_in_required)) orelse {
+    var google_sign_in_detail: ?[]const u8 = null;
+    const stored = (try loadCheckingSignIn(deps, alloc, sign_in, .reload, null, trace_ctx, &google_sign_in_detail)) orelse {
         debug_trace.eventf("gateway", "credential_renewal_skipped", trace_ctx, "reason=no_usable_stored_credential", .{});
-        return .{ .google_sign_in_required = google_sign_in_required };
+        return .{ .google_sign_in_detail = google_sign_in_detail };
     };
     errdefer free(alloc, stored);
     if (!std.mem.eql(u8, stored.token, rejected)) return .{ .stored = stored, .resend = true };
-    const forced = (try loadCheckingSignIn(deps, alloc, sign_in, .force, rejected, trace_ctx, &google_sign_in_required)) orelse
-        return .{ .stored = stored, .google_sign_in_required = google_sign_in_required };
+    const forced = (try loadCheckingSignIn(deps, alloc, sign_in, .force, rejected, trace_ctx, &google_sign_in_detail)) orelse
+        return .{ .stored = stored, .google_sign_in_detail = google_sign_in_detail };
     return .{ .stored = stored, .forced = forced, .resend = true };
 }
 
@@ -136,6 +138,30 @@ const RefreshCancelled = struct {
         return error.Cancelled;
     }
 };
+
+test "a refresh that finds no Google account active tells the person so, and one that needs a new sign-in says that" {
+    const Refresh = struct {
+        fn noActive(_: *anyopaque, _: Allocator, _: types.CredentialSource, _: CredentialRefreshMode, _: ?[]const u8, _: ?[]const u8) anyerror!?RefreshedGatewayCredential {
+            return error.GoogleNoActiveAccount;
+        }
+        fn signIn(_: *anyopaque, _: Allocator, _: types.CredentialSource, _: CredentialRefreshMode, _: ?[]const u8, _: ?[]const u8) anyerror!?RefreshedGatewayCredential {
+            return error.GoogleSignInRequired;
+        }
+    };
+    var marker: u8 = 0;
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &marker;
+    const sign_in: SignIn = .{ .source = .google_subscription, .account_id = "sub-a" };
+
+    deps.refresh_gateway_credential = Refresh.noActive;
+    const no_active = try renewRejected(&deps, std.testing.allocator, sign_in, "ya29.rejected", .{});
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, no_active.google_sign_in_detail.?);
+    try std.testing.expect(!no_active.resend);
+
+    deps.refresh_gateway_credential = Refresh.signIn;
+    const sign_in_again = try renewRejected(&deps, std.testing.allocator, sign_in, "ya29.rejected", .{});
+    try std.testing.expectEqualStrings(credentials.google_sign_in_required_message, sign_in_again.google_sign_in_detail.?);
+}
 
 test "a cancelled sign-in refresh traces credential_refresh_cancelled, not credential_refresh_failed" {
     const alloc = std.testing.allocator;
