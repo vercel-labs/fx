@@ -3069,7 +3069,7 @@ test "a turn's messages come back from a save in the order the step loop sent th
                     // would drop the later results.
                     if (random.uintLessThan(u8, 5) == 0) try live.append(arena, .{ .role = .user, .content = "None of the requested images were read by Vision.", .recovery_prompt = true });
                     if (random.boolean()) gate_notes += 1;
-                    if (random.uintLessThan(u8, 4) == 0) try live.append(arena, .{ .role = .user, .content = "Review the changes you just made.", .recovery_prompt = true });
+                    if (random.uintLessThan(u8, 4) == 0) try live.append(arena, .{ .role = .user, .content = "Continue after the step.", .recovery_prompt = true });
                 },
                 3 => {
                     if (random.boolean()) try live.append(arena, .{ .role = .assistant, .content = "A reply that stays.", .standalone_response = true });
@@ -3096,14 +3096,14 @@ test "a turn's messages come back from a save in the order the step loop sent th
     }
 }
 
-test "a turn cancelled after review mode's message keeps it as fx's own steering" {
+test "a turn cancelled after a tool step's recovery prompt keeps it as fx's own steering" {
     const alloc = std.testing.allocator;
     var calls = [_]ToolCall{toolCall("call_a", "write_file", "{\"path\":\"a\"}")};
-    const review = "Review the changes you just made.";
+    const notice = "None of the requested images were read by Vision.";
     const live = [_]ChatMessage{
         .{ .role = .assistant, .tool_calls = &calls },
         .{ .role = .tool, .content = "wrote a", .tool_call_id = "call_a", .tool_name = "write_file", .tool_result_status = .success },
-        .{ .role = .user, .content = review, .recovery_prompt = true },
+        .{ .role = .user, .content = notice, .recovery_prompt = true },
     };
     for ([_]bool{ false, true }) |interrupted| {
         const execution = if (interrupted)
@@ -3114,7 +3114,7 @@ test "a turn cancelled after review mode's message keeps it as fx's own steering
         try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
         try std.testing.expectEqual(@as(usize, 1), execution.steering.len);
         try std.testing.expectEqual(@as(usize, 1), execution.steering[0].after_tool_step_count);
-        try std.testing.expectEqualStrings(review, recovery_prompt.fromSaved(execution.steering[0].text).?);
+        try std.testing.expectEqualStrings(notice, recovery_prompt.fromSaved(execution.steering[0].text).?);
     }
 }
 
