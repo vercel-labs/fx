@@ -3908,7 +3908,7 @@ test "every saved input of the sgr_state fuzz target starts with the length of t
 fn fuzzSgrState(_: void, smith: *std.testing.Smith) !void {
     var input: [max_sgr_fuzz_bytes]u8 = undefined;
     const text = input[0..smith.slice(&input)];
-    errdefer std.debug.print("text: \"{f}\"\n", .{std.zig.fmtString(text)});
+    errdefer std.debug.print("text: \"{f}\"\n", .{@import("fuzz_seed").preview(text)});
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
     for (sgr_fuzz_flips) |flip| {
@@ -3930,7 +3930,7 @@ fn fuzzSgrState(_: void, smith: *std.testing.Smith) !void {
 fn expectWholeOpensWithin(state: SgrState, buf: *[SgrState.max_opens_bytes]u8) ![]const u8 {
     var roomy: [2 * SgrState.max_opens_bytes]u8 = undefined;
     const opens = buf[0..state.writeOpens(buf)];
-    try std.testing.expectEqualStrings(roomy[0..state.writeOpens(&roomy)], opens);
+    try @import("fuzz_seed").expectEqualEscaped(roomy[0..state.writeOpens(&roomy)], opens);
     var start: usize = 0;
     while (start < opens.len) {
         const end = (std.mem.findScalarPos(u8, opens, start, 'm') orelse return error.TestUnexpectedResult) + 1;
@@ -3947,7 +3947,7 @@ fn expectWholeOpensWithin(state: SgrState, buf: *[SgrState.max_opens_bytes]u8) !
 fn expectOpensRestoreSgrState(state: SgrState) !void {
     var buf: [SgrState.max_opens_bytes]u8 = undefined;
     const opens = try expectWholeOpensWithin(state, &buf);
-    errdefer std.debug.print("opens: \"{f}\"\n", .{std.zig.fmtString(opens)});
+    errdefer std.debug.print("opens: \"{f}\"\n", .{@import("fuzz_seed").preview(opens)});
     var reader: AssistantPacer = .{};
     defer reader.deinit(std.testing.allocator);
     reader.updateSgrFromEmitted(opens);
@@ -3961,12 +3961,12 @@ fn expectOpensRestoreSgrState(state: SgrState) !void {
         // alone, and alone it reads as that slot (`setForeground`). It
         // draws the same, so the restored state writes the same opens.
         var again: [SgrState.max_opens_bytes]u8 = undefined;
-        try std.testing.expectEqualStrings(opens, again[0..restored.writeOpens(&again)]);
+        try @import("fuzz_seed").expectEqualEscaped(opens, again[0..restored.writeOpens(&again)]);
     } else {
         try std.testing.expectEqual(state.fg, restored.fg);
-        if (state.fg == .other) try std.testing.expectEqualStrings(state.fg_color.open(), restored.fg_color.open());
+        if (state.fg == .other) try @import("fuzz_seed").expectEqualEscaped(state.fg_color.open(), restored.fg_color.open());
     }
-    try std.testing.expectEqualStrings(state.bg.open(), restored.bg.open());
+    try @import("fuzz_seed").expectEqualEscaped(state.bg.open(), restored.bg.open());
 }
 
 test "every attribute with the longest foreground and background writes exactly max_opens_bytes" {
