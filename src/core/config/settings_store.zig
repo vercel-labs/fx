@@ -1052,8 +1052,9 @@ fn validateUserPatch(patch: UserSettingsPatch) !void {
 }
 
 /// A plain setting `remove` may clear: a listed key that isn't a map, or one
-/// fixed child such as `status_line.context`.
-fn removablePath(path: []const u8) bool {
+/// fixed child such as `status_line.context`, under either name.
+fn removablePath(any_path: []const u8) bool {
+    const path = settings_keys.currentPath(any_path);
     if (settings_keys.unknownPart(path) != null) return false;
     const dot = std.mem.findScalar(u8, path, '.');
     const key = settings_keys.find(path[0 .. dot orelse path.len]) orelse return false;
@@ -1062,10 +1063,11 @@ fn removablePath(path: []const u8) bool {
     return dot == null or key.children().len > 0;
 }
 
-/// Removes `path` and reports whether it was set. A parent object left empty
-/// goes too, and clearing `fast_mode` drops the fx-managed
-/// `fast_mode_model_bound` that belongs to it.
-fn removePath(object: *std.json.ObjectMap, path: []const u8) bool {
+/// Removes `path`, under its current name, and reports whether it was set. A
+/// parent object left empty goes too, and clearing `fast_mode` drops the
+/// fx-managed `fast_mode_model_bound` that belongs to it.
+fn removePath(object: *std.json.ObjectMap, any_path: []const u8) bool {
+    const path = settings_keys.currentPath(any_path);
     const dot = std.mem.findScalar(u8, path, '.') orelse {
         const removed = object.orderedRemove(path);
         if (removed and std.mem.eql(u8, path, "fast_mode")) _ = object.orderedRemove("fast_mode_model_bound");
@@ -2954,6 +2956,25 @@ test "removing a renamed setting's value also clears it from the older group" {
     // A stray older value that fx ignored keeps being ignored under the
     // current name.
     try std.testing.expectEqual(@as(i64, 7), root.object.get("sound").?.integer);
+}
+
+test "the store removes a setting named by its older path" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const patch: UserSettingsPatch = .{ .remove = "statusLine.context" };
+    try validateUserPatch(patch);
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"statusLine\":{\"context\":true,\"session\":true},\"workspaces\":{\"/w\":{\"status_line\":{\"context\":false}}}}",
+        .{},
+    );
+    const application = try applyMutationToRoot(arena.allocator(), &root, .{ .user = patch });
+    try std.testing.expect(application.changed);
+    const status = root.object.get("status_line").?.object;
+    try std.testing.expect(!status.contains("context") and status.get("session").?.bool);
+    try std.testing.expect(root.object.get("workspaces").?.object.get("/w") == null);
 }
 
 test "durable validation rejects malformed workspace statusline" {
