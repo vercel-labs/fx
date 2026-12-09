@@ -21,6 +21,7 @@ import {
   DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
   fxChildEnv,
+  isFxChildEnv,
   needsProcessSnapshot,
   REPO_ROOT,
   runFx,
@@ -2018,31 +2019,40 @@ test("TmuxSession.create refuses fxChildEnv's output before it starts tmux", asy
   }
 });
 
-test("each fx-spawn door takes fxChildEnv's output, also after a spread, and its child gets every name", async () => {
+test("each fx-spawn door gives its child every name of the env it builds, and no fxChildEnv mark", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-door-built-"));
-  const bin = join(dir, "fx");
-  // Writes the names it got, one per line, to the file the env names.
-  writeFileSync(bin, `#!/bin/sh\nenv > "$FX_DOOR_ENV_OUT"\n`, { mode: 0o755 });
-  const envOf = (door: string) => join(dir, `${door}.env`);
-  const forms = (door: string): Record<string, Record<string, string | undefined>> => ({
-    output: fxChildEnv({ FX_DOOR_ENV_OUT: envOf(`${door}-output`), FX_DOOR_OWN: "own" }),
-    spread: { ...fxChildEnv({ FX_DOOR_ENV_OUT: envOf(`${door}-spread`), FX_DOOR_OWN: "own" }), FX_DOOR_EXTRA: "extra" },
-  });
-  const exited = (child: ReturnType<typeof spawnFx>) => new Promise((done) => child.on("close", done));
+  // A stand-in fx for each door and form: it writes the environment it got,
+  // one name per line, next to itself.
+  const recorder = (door: string, form: string) => {
+    const bin = join(dir, `${door}-${form}`);
+    writeFileSync(bin, `#!/bin/sh\nenv > ${shellQuote(`${bin}.env`)}\n`, { mode: 0o755 });
+    return bin;
+  };
+  const forms: Record<string, () => Record<string, string | undefined> | undefined> = {
+    none: () => undefined,
+    output: () => fxChildEnv({ FX_DOOR_OWN: "own" }),
+    spread: () => ({ ...fxChildEnv({ FX_DOOR_OWN: "own" }), FX_DOOR_EXTRA: "extra" }),
+  };
+  type Env = Record<string, string | undefined> | undefined;
+  const doors: Record<string, (bin: string, env: Env) => Promise<unknown>> = {
+    spawnFx: (bin, env) => new Promise((done) => spawnFx([], { bin, env, stdio: "ignore" }).on("close", done)),
+    spawnFxSync: async (bin, env) => expect(spawnFxSync([], { bin, env }).status).toBe(0),
+    execFxSync: async (bin, env) => execFxSync([], { bin, env }),
+    bunSpawnFx: async (bin, env) => expect(await bunSpawnFx([], { bin, env }).exited).toBe(0),
+    bunSpawnFxSync: async (bin, env) => expect(bunSpawnFxSync([], { bin, env }).exitCode).toBe(0),
+  };
   try {
-    for (const [form, env] of Object.entries(forms("spawnFx"))) await exited(spawnFx([], { bin, env, stdio: "ignore" }));
-    for (const [, env] of Object.entries(forms("spawnFxSync"))) expect(spawnFxSync([], { bin, env }).status).toBe(0);
-    for (const [, env] of Object.entries(forms("execFxSync"))) execFxSync([], { bin, env });
-    for (const [, env] of Object.entries(forms("bunSpawnFx"))) expect(await bunSpawnFx([], { bin, env }).exited).toBe(0);
-    for (const [, env] of Object.entries(forms("bunSpawnFxSync"))) expect(bunSpawnFxSync([], { bin, env }).exitCode).toBe(0);
-    for (const door of ["spawnFx", "spawnFxSync", "execFxSync", "bunSpawnFx", "bunSpawnFxSync"]) {
-      for (const form of ["output", "spread"]) {
-        const names = readFileSync(envOf(`${door}-${form}`), "utf8");
-        expect({ door, form, own: names.includes("FX_DOOR_OWN=own\n") }).toEqual({ door, form, own: true });
-        expect({ door, form, path: /^PATH=/m.test(names) }).toEqual({ door, form, path: true });
-        expect({ door, form, sound: names.includes("FX_SOUND=0\n") }).toEqual({ door, form, sound: true });
-        expect({ door, form, extra: names.includes("FX_DOOR_EXTRA=extra\n") }).toEqual({ door, form, extra: form === "spread" });
-        expect({ door, form, symbol: names.includes("Symbol") }).toEqual({ door, form, symbol: false });
+    for (const [door, start] of Object.entries(doors)) {
+      for (const [form, env] of Object.entries(forms)) {
+        const bin = recorder(door, form);
+        await start(bin, env());
+        const lines = readFileSync(`${bin}.env`, "utf8").split("\n").filter((line) => line !== "");
+        const marks = lines.filter((line) => line.startsWith("fxChildEnv=") || line.startsWith("="));
+        expect({ door, form, marks }).toEqual({ door, form, marks: [] });
+        expect({ door, form, own: lines.includes("FX_DOOR_OWN=own") }).toEqual({ door, form, own: form !== "none" });
+        expect({ door, form, path: lines.some((line) => line.startsWith("PATH=")) }).toEqual({ door, form, path: true });
+        expect({ door, form, sound: lines.includes("FX_SOUND=0") }).toEqual({ door, form, sound: true });
+        expect({ door, form, extra: lines.includes("FX_DOOR_EXTRA=extra") }).toEqual({ door, form, extra: form === "spread" });
       }
     }
   } finally {
@@ -2094,15 +2104,18 @@ test("fxProcessEnv gives fx fxChildEnv() without an env, and a test's env as it 
     FX_TEST_RUNNER_CANARY: "1",
   };
   const built = fxChildEnv({ HOME: "/tmp/fx-home" }, { inherited });
-  expect(fxProcessEnv("spawnFx", { env: built }, inherited)).toBe(built);
+  const given = fxProcessEnv("spawnFx", { env: built }, inherited);
+  expect(given).toEqual(Object.fromEntries(Object.entries(built)));
+  expect(isFxChildEnv(given)).toBe(false);
   const own = { PATH: "/usr/bin", FX_MODEL: "runner/model" };
-  expect(fxProcessEnv("spawnFx", { env: own }, inherited)).toBe(own);
+  expect(fxProcessEnv("spawnFx", { env: own }, inherited)).toEqual(own);
   expect(() => fxProcessEnv("spawnFx", { env: { ...inherited, HOME: "/tmp/fx-home" } }, inherited)).toThrow(
     "spawnFx env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.",
   );
 
   const plain = fxProcessEnv("spawnFx", {}, inherited);
-  expect(plain).toEqual(fxChildEnv({}, { inherited }));
+  expect(plain).toEqual(Object.fromEntries(Object.entries(fxChildEnv({}, { inherited }))));
+  expect(isFxChildEnv(plain)).toBe(false);
   expect(plain).not.toHaveProperty("FX_TEST_RUNNER_CANARY");
   expect(plain).not.toHaveProperty("AI_GATEWAY_API_KEY");
   expect(plain.FX_SOUND).toBe("0");
@@ -2159,21 +2172,29 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
   let launchScriptPath = "";
   let exitStatusPath = "";
   try {
-    session = await TmuxSession.create({
-      cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)}`,
-      cwd: root,
-      stderrPath,
-      isolated: true,
-      startupWaitMs: 100,
-      // The test's own names: TmuxSession refuses fxChildEnv's output, and
-      // unsets every listed name that the test does not set.
-      env: {
-        ...bigEnv,
-        HOME: root,
-        AI_GATEWAY_API_KEY: secret,
-        PATH: process.env.PATH ?? "/usr/bin:/bin",
-      },
-    });
+    // A stale hold value in the runner's environment, which the pane must
+    // not get: the launch unsets every listed name that the test does not set.
+    const previousGrepRelease = process.env.FX_TEST_GREP_RELEASE;
+    process.env.FX_TEST_GREP_RELEASE = "stale-hold-value";
+    try {
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)}`,
+        cwd: root,
+        stderrPath,
+        isolated: true,
+        startupWaitMs: 100,
+        // The test's own names: TmuxSession refuses fxChildEnv's output.
+        env: {
+          ...bigEnv,
+          HOME: root,
+          AI_GATEWAY_API_KEY: secret,
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+        },
+      });
+    } finally {
+      if (previousGrepRelease === undefined) delete process.env.FX_TEST_GREP_RELEASE;
+      else process.env.FX_TEST_GREP_RELEASE = previousGrepRelease;
+    }
     launchScriptPath = join(tmpdir(), `${session.name}.launch.sh`);
     exitStatusPath = join(tmpdir(), `${session.name}.exit-status`);
     expect(existsSync(launchScriptPath)).toBe(true);

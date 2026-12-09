@@ -34,15 +34,17 @@ export type FxStart = {
 
 /// The environment `door` gives fx: `start.env` as the test built it, once
 /// refuseCopiedEnv has checked that it is no copy of process.env, or
-/// `fxChildEnv()` without one.
+/// `fxChildEnv()` without one. It is a plain copy with only the string keys:
+/// Bun gives a child an enumerable symbol key, such as fxChildEnv's mark, as
+/// a variable named by the symbol's description (`fxChildEnv=true`).
 export function fxProcessEnv(
   door: string,
   start: FxStart,
   inherited: Record<string, string | undefined> = process.env,
 ): Record<string, string | undefined> {
-  if (start.env === undefined) return fxChildEnv({}, { keepCredentials: start.keepCredentials, inherited });
-  refuseCopiedEnv(door, start.env, inherited);
-  return start.env;
+  if (start.env !== undefined) refuseCopiedEnv(door, start.env, inherited);
+  const env = start.env ?? fxChildEnv({}, { keepCredentials: start.keepCredentials, inherited });
+  return Object.fromEntries(Object.entries(env));
 }
 
 /// `spawn(FX_BIN, args, options)` from node:child_process.

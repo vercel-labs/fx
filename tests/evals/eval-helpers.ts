@@ -768,9 +768,12 @@ export function refuseCopiedEnv(
 
 /// The key that marks the object fxChildEnv returns. It is an enumerable
 /// symbol key, so a spread such as `{ ...fxChildEnv(...), NAME: value }` and
-/// Object.assign keep it, while Object.keys, Object.entries, for...in, JSON,
-/// and the environment a child process gets ignore it. Object.fromEntries and
-/// structuredClone drop it.
+/// Object.assign keep it, while Object.keys, Object.entries, for...in, and
+/// JSON ignore it. Object.fromEntries and structuredClone drop it. A child
+/// process does not ignore it: Bun.spawn and Bun.spawnSync, and on some Bun
+/// versions node:child_process's spawnSync and execFileSync, give the child a
+/// variable named by the symbol's description, `fxChildEnv=true`. So the
+/// fx-spawn.ts doors give fx only the string keys.
 const FX_CHILD_ENV_MARK = Symbol("fxChildEnv");
 
 /// Whether `env` is fxChildEnv's output, or a spread of it.
