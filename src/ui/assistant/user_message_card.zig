@@ -1676,27 +1676,80 @@ test "a row cut inside a word leaves the sequences before the cut to the next ro
 }
 
 test "a skill token at a cut inside a word keeps its color on the row with its name" {
-    setStyle(false, null);
+    // From #4732's review: the drawn cells show the color, with the fill off
+    // and on.
     const alloc = std.testing.allocator;
-    const styles = currentStyles();
-    for ([_]u16{ 9, 10, 14 }) |cols| {
+    defer resetCardStyles();
+    for ([_]bool{ false, true }) |filled| for ([_]u16{ 9, 10, 14 }) |cols| {
+        errdefer std.debug.print("{d} columns, filled {}\n", .{ cols, filled });
+        if (filled) useFill(false, dark_terminal, false) else resetCardStyles();
         // The text before the token fills its row, and no space comes before
         // the token, so the row is cut right before it.
-        const window = cardTextWidth(cols, styles.filled and cardTextWidth(cols, true) > 0);
+        const window = cardTextWidth(cols, currentStyles().filled and cardTextWidth(cols, true) > 0);
         const text = try std.mem.concat(alloc, u8, &.{ "aaaaaaaaaaaaaaaa"[0..window], "$review" });
         defer alloc.free(text);
         const tokens = [_]visual_layout.SkillTokenSpan{.{ .raw_start = window, .raw_end = window + "$review".len, .name = "review", .path = "/tmp/review" }};
+        // The same card on a wide screen shows how the token draws.
+        const wide = try buildUserPromptCardWithSkillTokens(alloc, text, &.{}, 60, &tokens);
+        defer alloc.free(wide);
+        const want = (try tokenCellForTest(alloc, wide, 60, 'r')).?;
         const card = try buildUserPromptCardWithSkillTokens(alloc, text, &.{}, cols, &tokens);
         defer alloc.free(card);
+        const got = (try tokenCellForTest(alloc, card, cols, 'r')).?;
+        try std.testing.expect(got.style.fg.eql(want.style.fg));
+        // The row the cut ends draws none of its text in the token's color.
+        var grid = try gridWithCard(alloc, card, cols, 12);
+        defer grid.deinit();
+        var plain: usize = 0;
+        for (1..13) |row| for (3..@as(usize, cols) + 1) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            if (cell.codepoint != 'a') continue;
+            plain += 1;
+            try std.testing.expect(!cell.style.fg.eql(want.style.fg));
+        };
+        try std.testing.expectEqual(window, plain);
+    };
+}
+
+test "an image badge at a cut inside a word opens its link on the row with its text" {
+    // From #4732's review: the badge's link opener goes to the next row with
+    // the badge, so the row the cut ends opens no link with no text.
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const images = [_]types.ImageAttachment{.{ .id = 1, .path = @constCast("/tmp/x.png"), .media_type = @constCast("image/png") }};
+    for ([_]bool{ false, true }) |filled| for ([_]u16{ 12, 14, 20 }) |cols| {
+        errdefer std.debug.print("{d} columns, filled {}\n", .{ cols, filled });
+        if (filled) useFill(false, dark_terminal, false) else resetCardStyles();
+        // The text before the badge fills its row, and no space comes before
+        // the badge, so the row is cut right before it.
+        const window = cardTextWidth(cols, currentStyles().filled and cardTextWidth(cols, true) > 0);
+        const text = try std.mem.concat(alloc, u8, &.{ "aaaaaaaaaaaaaaaaaaaa"[0..window], "[Image #1]" });
+        defer alloc.free(text);
+        const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &images, cols, &.{});
+        defer alloc.free(card);
+        // The badge's text, as the rows link it.
+        var linked: std.ArrayList(u8) = .empty;
+        defer linked.deinit(alloc);
         var rows = std.mem.splitScalar(u8, card, '\n');
-        var accented: usize = 0;
         while (rows.next()) |row| {
-            const at = std.mem.find(u8, row, styles.accent) orelse continue;
-            accented += 1;
-            try std.testing.expect(std.mem.find(u8, row[at..], "review") != null);
+            if (row.len == 0) continue;
+            var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+            defer grid.deinit();
+            try grid.feed(row);
+            // Each row closes the link it opens.
+            try std.testing.expectEqual(@as(u32, 0), grid.current_style.hyperlink_id);
+            const linked_before = linked.items.len;
+            for (1..@as(usize, cols) + 1) |col| {
+                const cell = grid.cellAt(1, @intCast(col)).?;
+                if (cell.style.hyperlink_id == 0) continue;
+                try linked.append(alloc, if (cell.codepoint < 0x80) @intCast(cell.codepoint) else '?');
+            }
+            // A row that opens the link links some of its text.
+            const openers = std.mem.count(u8, row, osc8_prefix) - std.mem.count(u8, row, osc8_close);
+            if (openers > 0) try std.testing.expect(linked.items.len > linked_before);
         }
-        try std.testing.expectEqual(@as(usize, 1), accented);
-    }
+        try std.testing.expectEqualStrings("[Image 1]", linked.items);
+    };
 }
 
 /// The cell where `token`'s first character draws in `card`, at `cols`.
