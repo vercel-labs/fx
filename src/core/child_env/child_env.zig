@@ -144,6 +144,20 @@ pub fn apply(environment: *std.process.Environ.Map, identity: Identity) std.mem.
     }
 }
 
+/// Whether `name` is one of the `fx mcp call` bridge's names.
+pub fn isBridgeName(name: []const u8) bool {
+    return std.mem.eql(u8, name, bridge_socket_name) or std.mem.eql(u8, name, bridge_token_name);
+}
+
+/// Removes the `fx mcp call` bridge's names from `environment`. A program
+/// that fx starts before its own setup applies `variables`, such as a shell
+/// that reads the user's startup files, takes the environment this leaves, so
+/// those files never get the access an outer fx's command gave this fx.
+pub fn removeBridgeNames(environment: *std.process.Environ.Map) void {
+    _ = environment.swapRemove(bridge_socket_name);
+    _ = environment.swapRemove(bridge_token_name);
+}
+
 /// An empty value names nothing.
 fn nonEmpty(value: ?[]const u8) ?[]const u8 {
     const text = value orelse return null;
@@ -252,6 +266,22 @@ test "a program loses the fx mcp call names it would inherit" {
     try std.testing.expect(environment.get("FX_MCP_CALL_SOCKET") == null);
     try std.testing.expect(environment.get("FX_MCP_CALL_TOKEN") == null);
     try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
+}
+
+test "a program that starts before fx's setup loses only the fx mcp call names" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put(bridge_socket_name, "/tmp/fx-mcp-outer/s");
+    try environment.put(bridge_token_name, "outer-token");
+    try environment.put("PATH", "/usr/bin");
+    try environment.put(session_id_name, "outer-session");
+    removeBridgeNames(&environment);
+    try std.testing.expect(environment.get(bridge_socket_name) == null);
+    try std.testing.expect(environment.get(bridge_token_name) == null);
+    try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
+    try std.testing.expectEqualStrings("outer-session", environment.get(session_id_name).?);
+    try std.testing.expect(isBridgeName(bridge_socket_name) and isBridgeName(bridge_token_name));
+    try std.testing.expect(!isBridgeName("FX_MCP_CALL") and !isBridgeName(session_id_name));
 }
 
 test "an identity's copy owns its names and equals the original" {
