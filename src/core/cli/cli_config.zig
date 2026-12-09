@@ -1689,6 +1689,14 @@ test "config set and unset change the secret experiments without naming them any
     try std.testing.expect(std.mem.find(u8, ownerHint("experimental"), "google") == null);
 }
 
+test "the retired experimental.google is an unknown setting, as any retired key is" {
+    for ([_][]const [:0]const u8{ &.{ "set", "experimental.google", "true" }, &.{ "get", "experimental.google" }, &.{ "set", "maxxing_mode", "true" } }) |args| {
+        var unknown: ?settings_keys.UnknownPart = null;
+        var problem: ?[]const u8 = null;
+        try std.testing.expectError(error.UnknownConfigSetting, parseArgs(args, &unknown, &problem));
+    }
+}
+
 test "a run's --config refuses the secret experiments" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{"experimental.mods=true"}) |arg| {

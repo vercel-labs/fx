@@ -88,9 +88,7 @@ test "each experiment is a secret child of the experimental setting" {
     for (@typeInfo(Experiment).@"enum".field_names) |name| {
         try std.testing.expect(experimental.hasSecretChild(name));
     }
-    // The one other secret child is `google`, a retired switch.
-    try std.testing.expect(experimental.hasSecretChild("google"));
-    try std.testing.expectEqual(experiment_count + 1, experimental.extra.?.secret_children.len);
+    try std.testing.expectEqual(experiment_count, experimental.extra.?.secret_children.len);
 }
 
 fn expectFile(text: []const u8, experiment: Experiment, expected: bool) !void {
