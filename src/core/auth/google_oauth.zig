@@ -855,7 +855,9 @@ fn parseCodeExchangeResponse(
     dpop_nonce: ?[]u8,
     now_s: i64,
 ) !CodeExchangeResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch
+    // The parse holds the tokens, so every block it gives back is wiped (R4.8).
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch
         return error.InvalidGoogleOAuthResponse;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidGoogleOAuthResponse;
@@ -1184,7 +1186,9 @@ fn optionalPositiveInt(obj: std.json.ObjectMap, key: []const u8) !?i64 {
 }
 
 fn parseRefreshResponse(alloc: Allocator, bytes: []const u8) !RefreshResponseData {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch
+    // The parse holds the tokens, so every block it gives back is wiped (R4.8).
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch
         return error.InvalidGoogleOAuthResponse;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidGoogleOAuthResponse;
@@ -1405,7 +1409,10 @@ fn effectiveHttpStatus(resp: oauth_transport.Response) u16 {
 }
 
 fn parseErrorCodeAlloc(alloc: Allocator, body: []const u8) ?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return null;
+    // A refused reply can quote the token it refused, so every block the
+    // parse gives back is wiped (R4.8).
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const err_val = parsed.value.object.get("error") orelse return null;
@@ -2249,6 +2256,118 @@ test "checking a Google ID token gives back no block that still holds its claims
         try testing.expectError(error.GoogleIdTokenInvalidAudience, validateIdTokenClaims(scan.allocator(), id_token, "other-cid", "SECRET_MARK_nonce", now_s));
         try scan.expectWiped();
     }
+}
+
+const quoted_google_token = "SECRET_MARK_google_token";
+const escaped_google_token = "\\u0053" ++ quoted_google_token[1..];
+
+/// Parses a code exchange reply whose tokens are `token_json`, text that
+/// decodes to `quoted_google_token`, and checks that no block the parse gave
+/// back still holds it.
+fn expectCodeExchangeWiped(token_json: []const u8) !void {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const now_s: i64 = 1_700_000_000;
+    const id_token = try buildTestIdToken(testing.allocator, accepted_issuer_https, "cid", now_s + 3600, "n1", "sub1", "a@b.com");
+    defer testing.allocator.free(id_token);
+    const body = try testing.allocator.print(
+        "{{\"access_token\":\"{s}\",\"refresh_token\":\"{s}\",\"expires_in\":3599,\"token_type\":\"Bearer\",\"scope\":\"openid email {s}\",\"id_token\":\"{s}\"}}",
+        .{ token_json, token_json, required_scope, id_token },
+    );
+    defer testing.allocator.free(body);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_google_token };
+    const alloc = scan.allocator();
+    const key_text = try dpop.encodeSecretKeyAlloc(alloc, try dpop.keyPairFromSeed(@splat(0x11)));
+    var result = parseCodeExchangeResponse(alloc, body, "cid", "n1", key_text, null, now_s) catch |err| {
+        secret.zeroAndFree(alloc, key_text);
+        return err;
+    };
+    try testing.expectEqualStrings(quoted_google_token, result.tokens.access_token);
+    try testing.expectEqualStrings(quoted_google_token, result.tokens.refresh_token);
+    result.deinit(alloc);
+    try scan.expectWiped();
+}
+
+test "a Google code exchange reply with plain tokens gives back no block that still holds them" {
+    try expectCodeExchangeWiped(quoted_google_token);
+}
+
+test "a Google code exchange reply with JSON-escaped tokens gives back no block that still holds them" {
+    try expectCodeExchangeWiped(escaped_google_token);
+}
+
+test "a Google code exchange reply that fails its parse after its token gives back no block that still holds it" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_google_token };
+    const alloc = scan.allocator();
+    const key_text = try dpop.encodeSecretKeyAlloc(alloc, try dpop.keyPairFromSeed(@splat(0x11)));
+    defer secret.zeroAndFree(alloc, key_text);
+    try testing.expectError(
+        error.InvalidGoogleOAuthResponse,
+        parseCodeExchangeResponse(alloc, "{\"access_token\":\"" ++ escaped_google_token ++ "\",\"refresh_token\":", "cid", "n1", key_text, null, 1_700_000_000),
+    );
+    try scan.expectWiped();
+}
+
+/// Parses a refresh reply whose tokens are `token_json`, text that decodes
+/// to `quoted_google_token`, and checks that no block the parse gave back
+/// still holds it.
+fn expectRefreshWiped(comptime token_json: []const u8) !void {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_google_token };
+    const alloc = scan.allocator();
+    const parsed = try parseRefreshResponse(alloc, "{\"access_token\":\"" ++ token_json ++ "\",\"refresh_token\":\"" ++ token_json ++ "\",\"expires_in\":3599}");
+    try testing.expectEqualStrings(quoted_google_token, parsed.access_token);
+    secret.zeroAndFree(alloc, parsed.access_token);
+    secret.zeroAndFree(alloc, parsed.refresh_token.?);
+    try scan.expectWiped();
+}
+
+test "a Google refresh reply with plain tokens gives back no block that still holds them" {
+    try expectRefreshWiped(quoted_google_token);
+}
+
+test "a Google refresh reply with JSON-escaped tokens gives back no block that still holds them" {
+    try expectRefreshWiped(escaped_google_token);
+}
+
+test "a Google refresh reply that fails its parse after its token gives back no block that still holds it" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_google_token };
+    try testing.expectError(
+        error.InvalidGoogleOAuthResponse,
+        parseRefreshResponse(scan.allocator(), "{\"access_token\":\"" ++ escaped_google_token ++ "\",\"expires_in\":"),
+    );
+    try scan.expectWiped();
+}
+
+/// Reads the error code of a refused reply that quotes `token_json`, text
+/// that decodes to `quoted_google_token`, and checks that no block the parse
+/// gave back still holds it.
+fn expectErrorCodeWiped(comptime token_json: []const u8) !void {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_google_token };
+    const alloc = scan.allocator();
+    const code = parseErrorCodeAlloc(alloc, "{\"error\":\"invalid_grant\",\"error_description\":\"token " ++ token_json ++ " was revoked\"}") orelse
+        return error.TestExpectedErrorCode;
+    try testing.expectEqualStrings("invalid_grant", code);
+    alloc.free(code);
+    try scan.expectWiped();
+}
+
+test "a Google error reply that quotes a token plain gives back no block that still holds it" {
+    try expectErrorCodeWiped(quoted_google_token);
+}
+
+test "a Google error reply that quotes a token as a JSON escape gives back no block that still holds it" {
+    try expectErrorCodeWiped(escaped_google_token);
+}
+
+test "a Google error reply that fails its parse after a token gives back no block that still holds it" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_google_token };
+    try testing.expect(parseErrorCodeAlloc(scan.allocator(), "{\"error_description\":\"" ++ escaped_google_token ++ "\",\"error\":") == null);
+    try scan.expectWiped();
 }
 
 test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears on invalid_grant, and keeps on 503" {

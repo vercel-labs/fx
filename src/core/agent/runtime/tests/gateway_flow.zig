@@ -5950,6 +5950,122 @@ test "steering while a failed request waits to resend keeps the wait and the try
     }
 }
 
+test "steering while a refused login waits to resend keeps the wait and the try count" {
+    const alloc = std.testing.allocator;
+    const refused = "{\"error\":{\"message\":\"refused for now\"}}";
+    const steering = [_][]const u8{"STEER_DURING_REFUSED_WAIT"};
+    // The first send and its replay after a refresh that worked are both
+    // refused, so the request waits; the person sends a message then.
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = refused },
+        .{ .status = .unauthorized, .err_body = refused },
+        steered_reply,
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_tokens = &.{ "token-before", "token-before", "token-after", "token-after", "token-after" };
+    var fixture = PromptFixture{};
+    hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    var job = fixture.job();
+    job.credential_source = .fx_login;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 2, "STEER_DURING_REFUSED_WAIT");
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+    // The module's own resend after its wait carried the message, so the
+    // request recovered on its try 2, and the refused reason showed once.
+    try expectRecovered(&hooks, 2);
+    try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+}
+
+test "steering while a non-gateway request waits to resend saves the turn with the message" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_DURING_CODEX_WAIT"};
+    const completions = [_]FakeCompletion{
+        .{ .status = .too_many_requests, .err_body = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}" },
+        steered_reply,
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_checkpoint = true;
+    var fixture = PromptFixture{};
+    hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var job = fixture.job();
+    job.provider = .codex;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 1, "STEER_DURING_CODEX_WAIT");
+    // The message left the queue during the wait, so a crash then keeps it
+    // only through a save before the resend, with one send spent
+    // (`RULES.md` R3.4).
+    const saved = found: {
+        for (hooks.recovery_checkpoints.items) |checkpoint| {
+            if (checkpoint.consumed_provider_attempts != 1) continue;
+            for (checkpoint.execution.steering) |steer| {
+                if (std.mem.find(u8, steer.text, "STEER_DURING_CODEX_WAIT") != null) break :found true;
+            }
+        }
+        break :found false;
+    };
+    try std.testing.expect(saved);
+}
+
+test "steering while a sign-in wait's own resend failed takes the request's place" {
+    const alloc = std.testing.allocator;
+    const expired = "{\"error\":{\"message\":\"token expired\"}}";
+    const steering = [_][]const u8{"STEER_DURING_SIGN_IN_WAIT"};
+    // The login expired, so the request waits for a sign-in. The wait's own
+    // resend gets a 503, so it waits for the sign-in again, and the person
+    // sends a message: their answer, which takes the request's place.
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = expired },
+        .{ .status = .service_unavailable, .err_body = "{\"error\":{\"message\":\"try later\"}}" },
+        steered_reply,
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_tokens = &.{"token-before"};
+    hooks.credential_refresh_fail_force = true;
+    var fixture = PromptFixture{};
+    hooks.cancel_on_need_user = &fixture.cancel_flag;
+    // The wait after the resend failed, not the resend's own status.
+    hooks.cancel_on_need_user_attempt = 2;
+    hooks.cancel_on_need_user_text = "next try in";
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    var job = fixture.job();
+    job.credential_source = .fx_login;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 2, "STEER_DURING_SIGN_IN_WAIT");
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+    // A new request answered at once; the waiting one never resent with the
+    // message after another sign-in wait.
+    for (hooks.route_recovery_statuses.items) |status| try std.testing.expect(status.kind != .recovered);
+}
+
 test "steering that stops a reply on the wire joins its step, so a one-step turn answers it" {
     const alloc = std.testing.allocator;
     const steering = [_][]const u8{"STEER_MID_REPLY"};
