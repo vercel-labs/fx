@@ -650,11 +650,7 @@ fn scanToolStatusLine(text: []const u8, start: usize, max_width: usize) ToolStat
         const cut = sequences_start orelse index;
         sequences_start = null;
         if (byte == '\n' or byte == '\r') {
-            const next = if (byte == '\r' and index + 1 < text.len and text[index + 1] == '\n')
-                index + 2
-            else
-                index + 1;
-            return .{ .end = index, .next = next, .hard_break = true };
+            return .{ .end = index, .next = lineBreakEnd(text, index), .hard_break = true };
         }
         if (byte == ' ' or byte == '\t') {
             const run: SpaceRun = space_run orelse .{ .start = cut, .width = width };
@@ -694,9 +690,11 @@ fn scanToolStatusLine(text: []const u8, start: usize, max_width: usize) ToolStat
                 return .{ .end = end, .next = last_wrap_next };
             }
             if (width == 0) {
+                const after = omittedUnitRowEnd(text, index + unit.byte_len);
                 return .{
                     .end = index,
-                    .next = index + unit.byte_len,
+                    .next = after.next,
+                    .hard_break = after.hard_break,
                     .omitted_rune = true,
                 };
             }
@@ -707,6 +705,39 @@ fn scanToolStatusLine(text: []const u8, start: usize, max_width: usize) ToolStat
     }
 
     return .{ .end = index, .next = index };
+}
+
+/// Where the row that leaves out the character ending at `unit_end` hands
+/// over to the next row, and whether a line break ends it. The zero-width
+/// marks on the character go out with it, the style and link ends right
+/// after it end what came before it, so the next row takes back the state
+/// after them and does not write them, and a line break right after them
+/// ends this row, so it draws no blank row of its own. `scanNoticeLine`
+/// keeps the same bytes with a character it forces onto a row.
+fn omittedUnitRowEnd(text: []const u8, unit_end: usize) struct { next: usize, hard_break: bool } {
+    var next = unit_end;
+    while (next < text.len) {
+        if (text[next] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(text, next);
+            if (end <= next or !sequenceEndsStyles(text[next..end])) break;
+            next = end;
+            continue;
+        }
+        // A mark is never ASCII; an ASCII byte with no width is a control.
+        if (text[next] < 0x80) break;
+        const mark = display_width.displayUnitAt(text, next);
+        if (mark.byte_len == 0 or mark.cell_width > 0) break;
+        next += mark.byte_len;
+    }
+    if (next < text.len and (text[next] == '\n' or text[next] == '\r')) {
+        return .{ .next = lineBreakEnd(text, next), .hard_break = true };
+    }
+    return .{ .next = next, .hard_break = false };
+}
+
+/// The end of the line break at `text[index]`, a `\n`, a `\r`, or a `\r\n`.
+fn lineBreakEnd(text: []const u8, index: usize) usize {
+    return if (text[index] == '\r' and index + 1 < text.len and text[index + 1] == '\n') index + 2 else index + 1;
 }
 
 fn lineLeavesToolStatusContent(text: []const u8, line: ToolStatusLine) bool {
@@ -5516,6 +5547,47 @@ fn expectToolStatusRowCells(grid: *vt_emulator.Grid, row: u16, mask: []const u8)
             return err;
         };
     }
+}
+
+test "a wide character left out of a tool status row takes its marks, its ends, and its line break with it" {
+    // From #4895's deep review: at a width with no room for the character,
+    // the row left it out but not what came right after it, so the next row
+    // started with the character's combining mark, opened a link only to
+    // close it, or drew a blank row for the line break.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://example.com\x1b\\";
+    const texts = [_][]const u8{
+        "\u{6f22}\u{0301}ab",
+        "\u{6f22}\u{0301}\u{0302}\nab",
+        link ++ "\u{6f22}" ++ notice_osc8_close ++ "ab",
+        link ++ "\u{6f22}\u{0301}" ++ notice_osc8_close ++ "\nab",
+        "\u{6f22}\nab",
+        "\u{6f22}\r\nab",
+    };
+    const Form = enum { full, wrap };
+    for (texts) |text| for ([_]Form{ .full, .wrap }) |form| {
+        const out = switch (form) {
+            .full => try formatFullToolStatus(alloc, text, 1),
+            .wrap => try wrapFullToolStatus(alloc, text, 1, ""),
+        };
+        defer alloc.free(out);
+        errdefer std.debug.print("{s} of {any}: {any}\n", .{ @tagName(form), text, out });
+        // The marks go out with the character.
+        try std.testing.expect(std.mem.find(u8, out, "\u{0301}") == null);
+        try std.testing.expect(std.mem.find(u8, out, "\u{0302}") == null);
+        // The first row stands for the character: `?`, or nothing in the
+        // full form. Each row after it draws one character of the text and
+        // opens no link.
+        var rows = std.mem.splitScalar(u8, out, '\n');
+        _ = rows.first();
+        var drawn: usize = 0;
+        while (rows.next()) |row| {
+            try std.testing.expectEqual(@as(usize, 1), display_width.visibleWidthIgnoringAnsi(row));
+            try std.testing.expect(std.mem.find(u8, row, link) == null);
+            drawn += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), drawn);
+    };
 }
 
 test "a wrapped tool status row draws its indent plain and keeps its text's style and link" {
