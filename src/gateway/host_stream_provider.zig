@@ -244,11 +244,18 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         error.ReadFailed => return readFailure(&reader, request.cancel_flag),
         else => return err,
     };
-    signalConsumed(transport, opened.handle, request, completion);
-    return .{ .completed = .{
+    var completed: stream_provider.Result = .{ .completed = .{
         .completion = completion,
         .ownership = .owned,
     } };
+    // An error event can quote the key this request sent, as an error body
+    // can. A host-managed request carries no key here; the host masks its own.
+    chat_completions_protocol.redactCompletionFailureDetail(alloc, &completed.completed.completion, request.credential.secret()) catch |err| {
+        completed.deinit(alloc);
+        return err;
+    };
+    signalConsumed(transport, opened.handle, request, completed.completed.completion);
+    return completed;
 }
 
 pub const OpenedPost = struct {
@@ -392,6 +399,48 @@ test "a refusal's detail masks the credential its body quotes, and the raw body 
         result.deinit(alloc);
         try scan.expectWiped();
     }
+}
+
+/// Streams that end on an error event quoting `SECRET_MARK`, plain and as a
+/// JSON escape that only the parse decodes.
+const test_quoting_error_streams = [_][]const u8{
+    "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK\"}}\n\n" ++ test_error_finish,
+    "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK\"}}\n\n" ++ test_error_finish,
+};
+const test_error_finish = "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"error\",\"raw\":\"provider_error\"}}\n\ndata: [DONE]\n\n";
+
+fn refuseTestBuild(_: Allocator, _: stream_provider.RequestData) ![]u8 {
+    return error.UnexpectedRequest;
+}
+
+test "a completed reply's detail masks the credential its error event quotes, and the unmasked copy goes back wiped" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    for (test_quoting_error_streams) |wire| {
+        var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = wire }} };
+        defer fake.deinit();
+        var context = initContext(refuseTestBuild, .{ .fixed = "https://example.invalid" }, fake.transport());
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var result = try stream(&context, alloc, fake.request(.{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .ai_gateway_api_key } }));
+        const completion = result.completed.completion;
+        const detail = completion.provider_failure_detail orelse "";
+        const finished_failed = completion.finish_reason.? == .provider_error;
+        const masked = std.mem.find(u8, detail, "invalid_api_key: refused") != null and std.mem.find(u8, detail, "SECRET_MARK") == null;
+        result.deinit(alloc);
+        try std.testing.expect(finished_failed);
+        try std.testing.expect(masked);
+        try scan.expectWiped();
+    }
+}
+
+test "a host-managed completed reply keeps the detail its error event sent, which the host masks" {
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = test_quoting_error_streams[0] }} };
+    defer fake.deinit();
+    var context = initContext(refuseTestBuild, .{ .fixed = "https://example.invalid" }, fake.transport());
+    var result = try stream(&context, std.testing.allocator, fake.request(.host_managed));
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@import("../core/shared/types.zig").ProviderFinishReason.provider_error, result.completed.completion.finish_reason.?);
+    try std.testing.expectEqualStrings("invalid_api_key: refused SECRET_MARK", result.completed.completion.provider_failure_detail.?);
 }
 
 test "a 429 refusal that names a quota wipes every copy its parse decoded from the body" {
