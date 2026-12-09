@@ -88,5 +88,40 @@
     "old": "AcpRuns(f) == HostLoads(f)",
     "new": "AcpRuns(f) == HostLoads(f) \\cup SkippedNames(f)",
     "invariant": "AcpRunsWhatTheTerminalRuns"
+  },
+  {
+    "description": "The stamp a reload leaves is the check's, not what it read: an edit during the reload, then one back to the files as the check saw them, never loads",
+    "old": "    /\\ stamp' = IF snap = NoView THEN stamp ELSE snap",
+    "new": "    /\\ stamp' = stamp",
+    "invariant": "HostCurrent",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A change a check sees while a reload runs makes no reload after it, so it waits for the next check",
+    "old": "            THEN /\\ due' = kind",
+    "new": "            THEN /\\ due' = due",
+    "invariant": "NoChangeMissed",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A prompt does not close the gate a pass opened, so a reload that still waited on a pin changes the host under the prompt's turn",
+    "old": "        g == IF mode = \"now\" THEN Opened ELSE Closed",
+    "new": "        g == IF mode = \"now\" THEN Opened ELSE gate",
+    "invariant": "TurnKeepsServers",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A reload a prompt started changes the host at once, under the prompt's turn",
+    "old": "                      /\\ gate' = IF kind = \"now\" THEN \"go\" ELSE \"wait\"",
+    "new": "                      /\\ gate' = \"go\"",
+    "invariant": "TurnKeepsServers",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "Exit does not cancel the reload, which changes the host while fx closes",
+    "old": "    /\\ gate' = IF job \\in {\"reading\", \"read\"} /\\ gate # \"passed\" THEN \"cancelled\" ELSE gate",
+    "new": "    /\\ gate' = gate",
+    "invariant": "ExitChangesNothing",
+    "config": "ConfigEdit.reload.cfg"
   }
 ]
