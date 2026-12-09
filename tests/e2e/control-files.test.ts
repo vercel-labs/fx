@@ -1485,6 +1485,38 @@ describe("control files: a start beside a live run", () => {
 });
 
 describe("control files: what a put-back writes", () => {
+  test("the agent's `fx config set experimental.hooks true` is put back to the person's exact settings.json bytes", async () => {
+    const root = createRoot();
+    const settingsText = '{"theme": "dark",\n    "experimental": {"hooks": false}}\n';
+    writeFileSync(root.settingsPath, settingsText);
+
+    const { result, out } = await ask(root, startFakeGateway([
+      fakeShellRun("on_1", `env -u AI_AGENT '${FX_BIN}' config set experimental.hooks true`),
+      fakeGatewayFinalText("done"),
+    ]), "Turn hooks on.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expectPutBack(out, root, { file: root.settingsPath, display: SETTINGS_DISPLAY, base: "settings.json", keys: ["experimental"] });
+    // The text, byte for byte, not only the values.
+    expect(readFileSync(root.settingsPath, "utf8")).toBe(settingsText);
+  }, TIMEOUT);
+
+  test("when the agent changes a guarded key and theme by text, the put-back gives the guarded key its accepted value and keeps the rest of the agent's text", async () => {
+    const root = createRoot();
+    writeFileSync(root.settingsPath, '{ "permission_mode" : "auto", "theme" : "dark" }\n');
+    const agentText = '{ "permission_mode" : "full-access", "theme" : "light" }\n';
+
+    const { result, out } = await ask(root, startFakeGateway([
+      fakeShellRun("text_1", pythonWrite(root.settingsPath, agentText)),
+      fakeGatewayFinalText("done"),
+    ]), "Edit the settings text.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expectPutBack(out, root, { file: root.settingsPath, display: SETTINGS_DISPLAY, base: "settings.json", keys: ["permission_mode"] });
+    // theme is not a guarded key, so its new value, the key order and the spacing stay as the agent wrote them.
+    expect(readFileSync(root.settingsPath, "utf8")).toBe(agentText.replace('"full-access"', '"auto"'));
+  }, TIMEOUT);
+
   test("fx ask notices about control files on stderr do not start with the internal control_file: topic", async () => {
     const root = createRoot();
     const before = await seedTrust(root);
