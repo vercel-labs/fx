@@ -109,6 +109,9 @@ pub const Unavailable = enum {
     unsupported_provider,
     /// The provider's sign-in has expired; it renews on the next message.
     refresh_needed,
+    /// The Google AI Ultra plan: Google reports no usage before the plan's
+    /// monthly allowance runs out.
+    google_plan,
 };
 
 /// Why the last refresh failed. Cached numbers stay on screen.
@@ -1988,6 +1991,26 @@ test "AI Gateway's 403 to a usage report says the team cannot read reports, not 
         // A newer token cannot change what the team's plan allows.
         try testing.expectEqual(@as(usize, 0), gateway.renewals);
         try testing.expectEqual(@as(usize, 1), gateway.count);
+    }
+}
+
+test "a ChatGPT or Grok 403 to a usage read still says the sign-in was refused and asks for a newer token" {
+    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9" };
+    const xai: Credential = .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7" };
+    for ([_]Credential{ chatgpt, xai }) |credential| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(&tmp);
+        defer testing.allocator.free(home);
+        var gateway: FakeGateway = .{ .status = 403 };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer dashboard.deinit();
+        dashboard.open(credential);
+        dashboard.waitForFetch();
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expectEqual(Status{ .failed = .refused }, snap.status);
+        try testing.expectEqual(@as(usize, 1), gateway.renewals);
     }
 }
 

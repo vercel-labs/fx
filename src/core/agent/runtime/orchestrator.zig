@@ -39,6 +39,7 @@ const auth_transition = @import("../../auth/auth_transition.zig");
 const credentials = @import("../../auth/credentials.zig");
 const credential_authority = @import("../../auth/credential_authority.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
+const tool_input_repair = @import("../../tooling/tool_input_repair.zig");
 const command_result_mapping = @import("../../tooling/command_result_mapping.zig");
 const tooling_presentation = @import("../../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
@@ -885,7 +886,7 @@ const StepCancel = struct {
         const partial_assistant = stream_ctx.interruption_source_or("");
         if (partial_assistant.len > 0) {
             try self.within_turn_suffix.append(self.arena, .{ .role = .assistant, .content = try self.arena.dupe(u8, partial_assistant) });
-            try self.deps.push_text(self.deps.ctx, .{ .assistant_rendered = "\n" });
+            try endReply(self.deps);
         }
         try append_steering_guidance(self.arena, self.within_turn_suffix, guidance);
         stream_ctx.forgetInterruptedSource();
@@ -914,6 +915,11 @@ const StepCancel = struct {
     /// `partial_assistant.*` is empty. The turn is saved with the message at
     /// once, so a crash during the wait keeps it (`RULES.md` R3.4). As for
     /// every steer, the resend the step planned is dropped (`joinSteering`).
+    ///
+    /// A request that waits for the person, such as for a sign-in or past a
+    /// content filter's resends, takes no message in place: the message is
+    /// the person's answer, so it ends the wait (`stopped`) and takes the
+    /// request's place.
     fn waitForResend(
         self: *const StepCancel,
         request_recovery: *runtime_request_recovery.RequestRecovery,
@@ -924,7 +930,7 @@ const StepCancel = struct {
         var steered = false;
         while (true) {
             if (try request_recovery.waitForSend() != null) return if (steered) .steered_resend else .resend;
-            if (request_recovery.budgetExhausted()) return .stopped;
+            if (request_recovery.budgetExhausted() or request_recovery.waitsForUser()) return .stopped;
             runtime_telemetry.traceCancelObserved(self.step_ctx, false);
             try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
             try runtime_assistant_stream.flushAssistantStream(stream_ctx);
@@ -993,11 +999,11 @@ const SteeredWaitCheckpoint = struct {
     requested_fast_mode: bool,
     fast_mode: bool,
 
-    /// Saves the turn with the steering, as each gateway attempt saves it
-    /// before its send. The module's record stays as it is: the request
-    /// still waits.
+    /// Saves the turn with the steering, on every provider: the message was
+    /// taken from the queue, so only this save keeps it if fx dies before
+    /// the resend. The module's record stays as it is: the request still
+    /// waits.
     fn save(self: SteeredWaitCheckpoint, cancel: *const StepCancel, request_recovery: *runtime_request_recovery.RequestRecovery) !void {
-        if (cancel.job.provider != .gateway) return;
         try persistRecoveryCheckpoint(
             cancel.deps,
             cancel.finalization,
@@ -1029,7 +1035,7 @@ fn joinSteeringAfter(
     partial_assistant: []const u8,
 ) !bool {
     if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, turn_id, partial_assistant)) return false;
-    if (partial_assistant.len > 0) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+    if (partial_assistant.len > 0) try endReply(deps);
     return true;
 }
 
@@ -1145,7 +1151,7 @@ const EarlierRun = struct {
         const earlier_text = self.text();
         if (earlier_text.len > 0) {
             try within_turn_suffix.append(arena, .{ .role = .assistant, .content = try arena.dupe(u8, earlier_text) });
-            try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+            try endReply(deps);
         }
         try append_steering_guidance(arena, within_turn_suffix, guidance);
         self.steered = true;
@@ -2376,6 +2382,43 @@ fn normalize_terminal_request_tool_calls(
     return normalized orelse source;
 }
 
+/// Validates each built-in tool call as sent and repairs only one that fails
+/// (`src/core/tool_repair/`), before it is stored or admitted, so the
+/// permission check and history see the call that runs. A valid call keeps
+/// its bytes. Each repaired or still invalid call is traced with its model
+/// and tool.
+fn repair_builtin_tool_calls(
+    alloc: Allocator,
+    registry: tool_dispatch.Registry,
+    attempt_eligible: bool,
+    model: []const u8,
+    trace_ctx: debug_trace.TraceContext,
+    source: []const ToolCall,
+) Allocator.Error![]const ToolCall {
+    if (!attempt_eligible) return source;
+    var repaired: ?[]ToolCall = null;
+    for (source, 0..) |call, index| {
+        if (call.argument_integrity != .valid) continue;
+        const tool = registry.lookup(call.name) orelse continue;
+        if (!tool_input_repair.checksTool(tool.executor_kind)) continue;
+        const outcome = try tool_input_repair.validateThenRepair(alloc, tool.model_schema, tool.input_rules, call.arguments_json);
+        switch (outcome) {
+            .valid => {},
+            .invalid => debug_trace.eventfDynamic("tool", "tool_input_invalid", trace_ctx, "model={s} tool={s}", .{ model, call.name }),
+            .repaired => |result| {
+                debug_trace.eventfDynamic("tool", "tool_input_repaired", trace_ctx, "model={s} tool={s} repairs={s}", .{
+                    model,
+                    call.name,
+                    try tool_input_repair.describeApplied(alloc, result.applied),
+                });
+                if (repaired == null) repaired = try alloc.dupe(ToolCall, source);
+                repaired.?[index].arguments_json = result.arguments_json;
+            },
+        }
+    }
+    return repaired orelse source;
+}
+
 fn normalize_subagent_request_tool_calls(
     alloc: Allocator,
     registry: tool_dispatch.Registry,
@@ -3368,6 +3411,46 @@ fn check_terminal_request_normalization_allocation_failures(alloc: Allocator) !v
 fn testInferRunAction(object: std.json.ObjectMap) ?[]const u8 {
     if (object.get("action") != null or object.get("command") == null) return null;
     return "run";
+}
+
+test "intake repairs only a built-in call that fails its check, before it is stored" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const probe = tool_dispatch.Tool{
+        .name = "probe",
+        .description = "probe",
+        .model_schema = .{ .name = "probe", .description = "probe", .input_schema = comptime @import("../../tooling/model_tool_schema.zig").ObjectSchema.pack(.{
+            .properties = &.{
+                .{ .name = "path", .json_type = .string },
+                .{ .name = "limit", .json_type = .integer },
+            },
+            .required = &.{"path"},
+            .additional_properties = false,
+        }) },
+        .decode = undefined,
+        .call = undefined,
+        .reads_only_fn = undefined,
+        .irreversible_fn = undefined,
+    };
+    var mcp = probe;
+    mcp.name = "mcp_probe";
+    mcp.executor_kind = .mcp_tool;
+    const registry = tool_dispatch.Registry{ .tools = &.{ probe, mcp } };
+    const calls = [_]ToolCall{
+        .{ .id = "valid", .name = "probe", .arguments_json = "{\"path\": \"a.md\", \"limit\": 3}" },
+        .{ .id = "repaired", .name = "probe", .arguments_json = "{\"path\":\"[a.md](http://a.md)\",\"limit\":\"3\"}" },
+        .{ .id = "invalid", .name = "probe", .arguments_json = "{\"limit\":3}" },
+        .{ .id = "mcp", .name = "mcp_probe", .arguments_json = "{\"path\":\"a\",\"limit\":null}" },
+        .{ .id = "unknown", .name = "other", .arguments_json = "{\"limit\":null}" },
+    };
+    const result = try repair_builtin_tool_calls(arena, registry, true, "test-model", .{}, &calls);
+    try std.testing.expectEqualStrings("{\"path\":\"a.md\",\"limit\":3}", result[1].arguments_json);
+    for ([_]usize{ 0, 2, 3, 4 }) |index| {
+        try std.testing.expectEqual(calls[index].arguments_json.ptr, result[index].arguments_json.ptr);
+    }
+    const ineligible = try repair_builtin_tool_calls(arena, registry, false, "test-model", .{}, &calls);
+    try std.testing.expectEqual(calls[0..].ptr, ineligible.ptr);
 }
 
 test "terminal intake adds the action a call leaves out before it is stored" {
@@ -7312,6 +7395,10 @@ const ProviderEventContext = struct {
 fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     const stream = ctx.stream;
     if (stream.provisional_statuses.visibleId(call) == null) return;
+    // A call the reply's admission refuses keeps its row for the reply's
+    // end, which fails it, and stores nothing.
+    const alone = [_]ToolCall{call};
+    if (types.authoritativeToolAdmission(.{ .tool_calls = &alone }) != .admitted) return;
     const execution = providerExecutedResult(call) orelse return;
     var scratch = std.heap.ArenaAllocator.init(stream.alloc);
     defer scratch.deinit();
@@ -10787,7 +10874,7 @@ fn processQueuedPromptLoop(
                     checkpoint.assistant_source,
                     earlier_run.shown,
                 );
-                if (!job.resumed.source_presented) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                if (!job.resumed.source_presented) try endReply(deps);
                 try finishCommonAssistantTerminal(
                     deps,
                     finalization,
@@ -11368,6 +11455,7 @@ fn processQueuedPromptLoop(
                         .gateway_team = job.gateway_team,
                         .session_id = lifecycle.scope.session_id,
                         .agent_trace = lifecycle.agentTrace(),
+                        .starts_user_turn = step == 0 and config.origin == .root,
                         .retry_count = config.gateway_retry_count,
                         .provider_options = request_data.provider_options,
                         .max_output_tokens = request_data.max_output_tokens,
@@ -11705,6 +11793,7 @@ fn processQueuedPromptLoop(
             };
             var model_request = agent_stream_provider.ModelRequest{
                 .observer = deps.observer,
+                .starts_user_turn = step == 0 and config.origin == .root,
                 .credential = if (job.credential_source == .host_managed)
                     .host_managed
                 else
@@ -12068,6 +12157,14 @@ fn processQueuedPromptLoop(
                     request_unwrap,
                     completion.tool_calls,
                 );
+                completion.tool_calls = try repair_builtin_tool_calls(
+                    arena,
+                    deps.tool_registry,
+                    request_unwrap,
+                    gateway_model,
+                    step_ctx,
+                    completion.tool_calls,
+                );
             }
             if (recovery_strategy == .reconcile_tool and
                 streamSucceeded(stream_result) and
@@ -12277,6 +12374,7 @@ fn processQueuedPromptLoop(
                         // Both causes above are transient.
                         .kind = runtime_request_recovery.failureKind(cause).?,
                         .retry_after_ms = retryAfterMs(failure.retry_after_seconds),
+                        .resend_waits_ms = failure.resend_waits_ms,
                     });
                     if (!request_recovery.budgetExhausted()) {
                         var partial_assistant = stream_ctx.interruption_source_or("");
@@ -12347,7 +12445,13 @@ fn processQueuedPromptLoop(
                     auth_reason_shown = true;
                 }
                 _ = try request_recovery.failed(.{ .kind = .refused });
-                if (try request_recovery.waitForSend() != null) {
+                var partial_assistant = stream_ctx.interruption_source_or("");
+                const wait = try step_cancel.waitForResend(&request_recovery, &stream_ctx, &partial_assistant, .{
+                    .route_model = gateway_model,
+                    .requested_fast_mode = selected_fast_mode,
+                    .fast_mode = attempt_fast_mode,
+                });
+                if (wait != .stopped) {
                     stream_result.deinit(arena);
                     stream_result_set = false;
                     // Another fx process may have saved a newer login.
@@ -12356,9 +12460,11 @@ fn processQueuedPromptLoop(
                     // login whose refresh stops working waits for a sign-in
                     // instead of retrying here forever.
                     auth_retry_used = false;
-                    // A refused request reached no model.
-                    recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
-                    recovery_cause = .authentication;
+                    if (wait == .resend) {
+                        // A refused request reached no model.
+                        recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
+                        recovery_cause = .authentication;
+                    }
                     reset_stream_for_next_attempt = true;
                     continue;
                 }
@@ -12758,13 +12864,8 @@ fn processQueuedPromptLoop(
                     // joins the wait takes it into the turn.
                     var unjoined_partial = partial_assistant;
                     if (!request_recovery.budgetExhausted()) {
-                        // A content filter past its resends waits for the
-                        // person's answer, not for time, so a message then
-                        // takes the request's place as before.
                         const wait: StepCancel.ResendWait = if (resend_now)
                             .resend
-                        else if (content_filtered)
-                            (if (try request_recovery.waitForSend() != null) .resend else .stopped)
                         else
                             try step_cancel.waitForResend(&request_recovery, &stream_ctx, &unjoined_partial, .{
                                 .route_model = gateway_model,
@@ -13469,8 +13570,7 @@ fn processQueuedPromptLoop(
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
                 try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, assistant_text, provider_replay, .finalizing))
             {
-                try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
-                try deps.push_text(deps.ctx, .answer_break);
+                try endReply(deps);
                 continue :agent_steps_loop;
             }
             if (stop_state.retained_candidate != null) {
@@ -13576,8 +13676,7 @@ fn processQueuedPromptLoop(
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
                 try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
-                try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
-                try deps.push_text(deps.ctx, .answer_break);
+                try endReply(deps);
                 continue;
             }
 
@@ -13620,7 +13719,7 @@ fn processQueuedPromptLoop(
                 if (!has_content) {
                     try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
                 }
-                try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                try endReply(deps);
 
                 const persisted_text = try runtime_finalization.stopTerminalText(
                     arena,
@@ -13673,11 +13772,8 @@ fn processQueuedPromptLoop(
             if (!has_content) {
                 try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
             }
-            try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
-            // A Stop hook or steering may ask for another reply; it starts a
-            // new answer. With none, no answer text follows and the host
-            // shows nothing for it.
-            try deps.push_text(deps.ctx, .answer_break);
+            // A Stop hook or steering may ask for another reply.
+            try endReply(deps);
 
             // fx's own Stop runs only when a Stop hook exists and has not run for this turn.
             var stop_outcome: hooks.StopOutcome = .allow;
@@ -14173,7 +14269,7 @@ fn processQueuedPromptLoop(
         const step_has_content = !terminal_provider_completion and completion.content != null and completion.content.?.len > 0;
         empty_reply_nudged = false;
         if (step_has_content) {
-            try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+            try endReply(deps);
             silent_tool_steps = 0;
         } else {
             silent_tool_steps += 1;
@@ -16551,12 +16647,12 @@ fn processQueuedPromptLoop(
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
                 try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, raw_final, final_provider_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
-                try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                try endReply(deps);
                 continue;
             }
 
             if (stopGateClosed(lifecycle, stop_state, &user_hooks)) {
-                try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                try endReply(deps);
 
                 const history_text = try arena.dupe(u8, raw_final);
                 const persisted_text = try runtime_finalization.stopTerminalText(
@@ -16605,7 +16701,7 @@ fn processQueuedPromptLoop(
             });
             stop_state.retained_candidate = retained_final;
             stop_state.latest_partial = null;
-            try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+            try endReply(deps);
 
             // fx's own Stop runs only when a Stop hook exists and has not run for this turn.
             var stop_outcome: hooks.StopOutcome = .allow;
@@ -16733,6 +16829,17 @@ fn processQueuedPromptLoop(
     );
 }
 
+/// Ends a reply that another reply may follow, from steering, a Stop hook,
+/// a later turn, or a tool step: the separator the terminal draws, and
+/// `answer_break`, so a host that writes answers as plain text, such as
+/// piped fx ask and the --json output, starts the next reply's text as a new
+/// answer. With no later reply, no answer text follows and the host shows
+/// nothing for it.
+fn endReply(deps: *const AgentRuntimeDeps) !void {
+    try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+    try deps.push_text(deps.ctx, .answer_break);
+}
+
 /// Ends the line the stream's last shown byte left open, so the notice that
 /// follows starts a line of its own: cut text, or text before a call the
 /// provider dropped or could not read. A tool row or a newline at the
@@ -16748,14 +16855,13 @@ const ultrafast_unconfirmed_notice = "Ultrafast was requested, but Gateway did n
 
 /// Shows the notice that Gateway did not confirm Ultrafast once the reply it
 /// is about has shown: after each flush of the stream, and not while the
-/// reply's text is still held for the language check.
+/// reply's text is still held for the language check. The line break before
+/// it already records the ended line, and the notice ends its own.
 fn showPendingUltrafastNotice(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assistant_stream.StreamChunkContext, pending: *bool) !void {
-    if (!pending.* or stream_ctx.response_language_staging()) return;
+    if (!pending.* or stream_ctx.holdsTextForLanguageCheck()) return;
     pending.* = false;
     try breakOpenStreamLine(deps, stream_ctx);
     try deps.push_text(deps.ctx, .{ .operational = ultrafast_unconfirmed_notice });
-    // The notice ends its own line.
-    if (stream_ctx.saw_visible_text) stream_ctx.last_byte_was_newline = true;
 }
 
 fn finishFailedTurnWithNotice(

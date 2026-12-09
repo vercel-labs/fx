@@ -39,7 +39,7 @@ pub const State = struct {
         self.picker.resetInlinePickerEpisode();
         self.picker.resetFilePickerIndex();
         self.picker.clearModelPickerFlow();
-        self.picker.clearProviderPickerFlow();
+        self.picker.resetProviderHighlights();
         self.composer_history.resetNavigation(alloc);
         self.edit_history.reset(alloc);
     }

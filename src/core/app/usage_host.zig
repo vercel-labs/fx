@@ -109,10 +109,16 @@ pub fn credential(auth: *const auth_runtime.Runtime, label_buf: *LabelBuffer) ?u
 /// another provider, or no sign-in at all.
 pub fn missingReason(auth: *const auth_runtime.Runtime) usage.Unavailable {
     const source = auth.credentialSource() orelse return .no_gateway_sign_in;
+    return unavailableFor(source);
+}
+
+/// Why a sign-in with this source has no usage to show.
+pub fn unavailableFor(source: credentials.Source) usage.Unavailable {
     return switch (source) {
         .fx_login, .stored_key, .ai_gateway_api_key => .no_gateway_sign_in,
         // Codex and Grok: the token expired; the next message renews it.
         .chatgpt_subscription, .grok_subscription => .refresh_needed,
+        .google_subscription => .google_plan,
         else => .unsupported_provider,
     };
 }
@@ -275,6 +281,32 @@ test "a refused /usage sign-in renews only to a newer stored token for the same 
     try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .member, .rejected = "launch-token", .team = "team-other", .account_id = null }) == null);
     // An API key has nothing to renew.
     try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .api_key, .rejected = "vck_key", .team = null, .account_id = null }) == null);
+}
+
+test "a refused ChatGPT or Grok /usage sign-in renews only to a newer stored token for the same account" {
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    const cases = [_]struct { scope: usage.Scope, file: []const u8 }{
+        .{ .scope = .codex, .file = ".fx/chatgpt-auth.json" },
+        .{ .scope = .grok, .file = ".fx/grok-auth.json" },
+    };
+    for (cases) |case| {
+        // Another fx process renewed the sign-in after this one read it.
+        try home.tmp.dir.writeFile(io_mod.getIo(), .{
+            .sub_path = case.file,
+            .data = "{\"version\":1,\"access_token\":\"rotated-token\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000,\"account_id\":\"acct_1\"}",
+            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+        });
+        const renewed = renewFromStore(null, alloc, .{ .scope = case.scope, .rejected = "launch-token", .team = null, .account_id = "acct_1" }).?;
+        defer alloc.free(renewed);
+        try std.testing.expectEqualStrings("rotated-token", renewed);
+        // The store still holds the refused token: nothing newer to send.
+        try std.testing.expect(renewFromStore(null, alloc, .{ .scope = case.scope, .rejected = "rotated-token", .team = null, .account_id = "acct_1" }) == null);
+        // Another account's sign-in is never sent.
+        try std.testing.expect(renewFromStore(null, alloc, .{ .scope = case.scope, .rejected = "launch-token", .team = null, .account_id = "acct_other" }) == null);
+    }
 }
 
 test "the usage label names a login's team only by a valid team name" {
