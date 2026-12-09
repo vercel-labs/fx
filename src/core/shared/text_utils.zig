@@ -2817,15 +2817,35 @@ pub fn hasSecretToken(text: []const u8) bool {
     return false;
 }
 
-/// A key or token that `matchesInlineKey` finds by its start: the start, and
-/// the fewest bytes the whole token holds, its `isTokenChar` bytes after the
-/// start included.
-const TokenShape = struct { prefix: []const u8, min_bytes: usize };
+/// The bytes that may follow a token's start, and what tells a key from a
+/// name that shares the start.
+const TokenBody = enum {
+    /// Any `isTokenChar` bytes.
+    any,
+    /// Letters, digits, `_`, and `-`, at least one of them an uppercase letter
+    /// or a digit, as in a random key: a snake_case name such as
+    /// `vca_register_device_driver` holds neither.
+    random,
+    /// `random` bytes in pieces joined by dots, as in a `ya29.c.` token, one
+    /// piece at least `min_piece_bytes` long: a host name's labels are short.
+    /// A dot that ends the token ends a sentence and stays unmasked.
+    dotted_random,
+};
+
+/// A key or token that `matchesInlineKey` finds by its start.
+const TokenShape = struct {
+    prefix: []const u8,
+    body: TokenBody = .any,
+    /// The fewest bytes of the whole token, its start included.
+    min_bytes: usize,
+    /// The most bytes of the whole token: a longer run is another word.
+    max_bytes: usize = std.math.maxInt(usize),
+    /// For `dotted_random`, the fewest bytes of the longest piece.
+    min_piece_bytes: usize = 0,
+};
 
 /// Every key and token `matchesInlineKey` finds by its start, the one list of
-/// them (R1.8). Each `min_bytes` keeps ordinary words that share the start
-/// unmasked. Google's refresh tokens start `1//0`, never `1//` and a letter,
-/// so Python's `1//name` stays unmasked.
+/// them (R1.8). Each rule keeps ordinary words that share the start unmasked.
 const inline_token_shapes = [_]TokenShape{
     .{ .prefix = "sk-", .min_bytes = 16 },
     .{ .prefix = "sk_live_", .min_bytes = 16 },
@@ -2833,14 +2853,59 @@ const inline_token_shapes = [_]TokenShape{
     .{ .prefix = "github_pat_", .min_bytes = 16 },
     .{ .prefix = "xoxb-", .min_bytes = 16 },
     .{ .prefix = "xoxp-", .min_bytes = 16 },
-    // AI Gateway API keys and Vercel access tokens.
-    .{ .prefix = "vck_", .min_bytes = 16 },
-    .{ .prefix = "vca_", .min_bytes = 16 },
-    // Google API keys, OAuth access tokens, and OAuth refresh tokens.
-    .{ .prefix = "AIza", .min_bytes = 30 },
-    .{ .prefix = "ya29.", .min_bytes = 30 },
-    .{ .prefix = "1//0", .min_bytes = 30 },
+    // AI Gateway API keys and Vercel access tokens: the start and 56 letters
+    // and digits, which some scanners let hold `_` and `-` too.
+    .{ .prefix = "vck_", .body = .random, .min_bytes = 28 },
+    .{ .prefix = "vca_", .body = .random, .min_bytes = 28 },
+    // Google API keys: `AIza` and exactly 35 bytes.
+    .{ .prefix = "AIza", .body = .random, .min_bytes = 39, .max_bytes = 39 },
+    // Google OAuth access tokens, which can hold dots, as `ya29.c.` ones do.
+    .{ .prefix = "ya29.", .body = .dotted_random, .min_bytes = 30, .min_piece_bytes = 24 },
+    // Google OAuth refresh tokens start `1//0`, never `1//` and a letter, so
+    // Python's `1//name` stays unmasked, and hold no dot, so `1//0.5` does.
+    .{ .prefix = "1//0", .body = .random, .min_bytes = 30 },
 };
+
+/// The end of the token of `shape` that starts at `start` with its prefix, or
+/// null when the bytes after the prefix break one of the shape's rules.
+fn tokenEnd(text: []const u8, start: usize, shape: TokenShape) ?usize {
+    const body_start = start + shape.prefix.len;
+    var end = body_start;
+    while (end < text.len and isTokenBodyChar(shape.body, text[end])) : (end += 1) {}
+    if (shape.body == .dotted_random) {
+        while (end > body_start and text[end - 1] == '.') : (end -= 1) {}
+    }
+    const total = end - start;
+    if (total < shape.min_bytes or total > shape.max_bytes) return null;
+    const body = text[body_start..end];
+    const kept = switch (shape.body) {
+        .any => true,
+        .random => looksRandom(body),
+        .dotted_random => looksRandom(body) and longestPiece(body, '.') >= shape.min_piece_bytes,
+    };
+    return if (kept) end else null;
+}
+
+fn isTokenBodyChar(body: TokenBody, c: u8) bool {
+    return switch (body) {
+        .any => isTokenChar(c),
+        .random => std.ascii.isAlphanumeric(c) or c == '_' or c == '-',
+        .dotted_random => std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.',
+    };
+}
+
+/// Whether `body` holds an uppercase letter or a digit.
+fn looksRandom(body: []const u8) bool {
+    for (body) |c| if (std.ascii.isUpper(c) or std.ascii.isDigit(c)) return true;
+    return false;
+}
+
+fn longestPiece(text: []const u8, separator: u8) usize {
+    var longest: usize = 0;
+    var pieces = std.mem.splitScalar(u8, text, separator);
+    while (pieces.next()) |piece| longest = @max(longest, piece.len);
+    return longest;
+}
 
 /// The fewest bytes of a `Bearer ` token, its prefix included.
 const min_bearer_token_bytes = 16;
@@ -2869,10 +2934,7 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
     const shapes = inline_token_shapes ++ [_]TokenShape{.{ .prefix = bearer_prefix, .min_bytes = min_bearer_token_bytes }};
     for (shapes) |shape| {
         if (start + shape.prefix.len < text.len and std.mem.startsWith(u8, text[start..], shape.prefix)) {
-            var end = start + shape.prefix.len;
-            while (end < text.len and isTokenChar(text[end])) : (end += 1) {}
-            const total = end - start;
-            if (total >= shape.min_bytes) return .{ .prefix_end = start, .value_len = total, .kind = "token" };
+            if (tokenEnd(text, start, shape)) |end| return .{ .prefix_end = start, .value_len = end - start, .kind = "token" };
         }
     }
     if (matchesGithubToken(text, start)) |span| return span;
@@ -3327,6 +3389,48 @@ test "maskSecrets keeps text that only starts like a Vercel or Google token" {
     }
 }
 
+test "maskSecrets keeps names, URL segments, host names, and numbers that only start like a Vercel or Google token" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const kept = [_][]const u8{
+        "call vca_register_device_driver(dev)",
+        "fn vck_compute_checksum_for_block() void",
+        "open https://vercel.com/acme/vca_dashboard_settings_page now",
+        "connect to ya29.internal-cluster.example.com.local:443",
+        "x = 1//0.0000000000000000000000000001",
+        "AIzaConfigurationLoaderForTheWholeApplicationStack",
+        "AIzaSyShortButStillThirtyBytes0",
+        "AIza.config.loader.module.settings.value",
+    };
+    for (kept) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena_state.allocator(), text));
+        try std.testing.expect(!hasSecretToken(text));
+    }
+}
+
+test "maskSecrets masks Vercel and Google tokens in their real formats, and keeps the period that ends a sentence" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const Case = struct { input: []const u8, masked: []const u8 };
+    const cases = [_]Case{
+        // A Vercel token is its start and 56 letters and digits; some
+        // scanners also let its body hold `_` and `-`.
+        .{ .input = "key vck_" ++ repeat("Ab3", 18) ++ "Xy ok", .masked = "key [redacted] ok" },
+        .{ .input = "key vca_WE6v05tg7Z5jXlNPAK_XEPcHzfjsqrpsQE-BdrxHCH92lITZzOK8pMcG ok", .masked = "key [redacted] ok" },
+        // A Google API key is `AIza` and 35 bytes.
+        .{ .input = "load AIzaSyD-fake0fake1fake2fake3fake4fake56 now", .masked = "load [redacted] now" },
+        // A service account's access token holds dots.
+        .{ .input = "auth ya29.c.b0Aaek" ++ repeat("Fk0_Fk1-", 12) ++ " done", .masked = "auth [redacted] done" },
+        .{ .input = "token ya29.a0AfB_fakeAccessToken0123456789abcdef. Next", .masked = "token [redacted]. Next" },
+        .{ .input = "token vck_" ++ repeat("Fk0", 18) ++ "ab. Next", .masked = "token [redacted]. Next" },
+        .{ .input = "refresh 1//0gFakeRefreshToken0123456789-abcdefghijklmnopqrstuvwxyz. Next", .masked = "refresh [redacted]. Next" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecrets(arena_state.allocator(), case.input));
+        try std.testing.expect(hasSecretToken(case.input));
+    }
+}
+
 /// Room for one `mask_secrets` fuzz input.
 const mask_input_capacity = 1024;
 /// Room for every allocation that one `mask_secrets` input makes.
@@ -3343,6 +3447,8 @@ const max_planted_token_bytes = blk: {
 const into_size_step_bytes = 4;
 /// The bytes that stand on each side of a planted token.
 const planted_token_edges = " \n\t\"'`,;:()[]{}<>|=";
+/// One of these stands in each planted token's body, as in a random key.
+const upper_and_digit_bytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
 /// How many bytes of `text[from..to]` the masker's spans cover.
 fn maskedBytesWithin(text: []const u8, from: usize, to: usize) usize {
@@ -3358,7 +3464,10 @@ fn maskedBytesWithin(text: []const u8, from: usize, to: usize) usize {
 
 /// Checks the masker on fuzzed text with a token of a known shape planted in
 /// it. The input is read in this order: the shape, the token's extra length
-/// and its bytes after the start, the byte on each side of it, the size of a
+/// (a shape of one length reads none from its byte) and its bytes after the
+/// start, the place
+/// and value of one uppercase letter or digit among them, the byte on each
+/// side of it, the size of a
 /// `maskSecretsInto` buffer, the length of the text before the token, and the
 /// rest as the text around it. Every byte of the token is masked; the
 /// `maskSecretsInto` output is a prefix of the `maskSecrets` output; and
@@ -3372,9 +3481,12 @@ fn fuzzMaskSecrets(_: void, smith: *std.testing.Smith) !void {
 
     const shape = inline_token_shapes[input.pick(inline_token_shapes.len)];
     var token_buf: [max_planted_token_bytes]u8 = undefined;
-    const token = token_buf[0 .. shape.min_bytes + input.pick(max_planted_extra_bytes + 1)];
+    const extra_room = @min(shape.max_bytes - shape.min_bytes, max_planted_extra_bytes);
+    const token = token_buf[0 .. shape.min_bytes + input.pick(extra_room + 1)];
     @memcpy(token[0..shape.prefix.len], shape.prefix);
-    for (token[shape.prefix.len..]) |*byte| byte.* = piece_alphabet[input.pick(piece_alphabet.len)];
+    const body = token[shape.prefix.len..];
+    for (body) |*byte| byte.* = piece_alphabet[input.pick(piece_alphabet.len)];
+    body[input.pick(body.len)] = upper_and_digit_bytes[input.pick(upper_and_digit_bytes.len)];
     const before = planted_token_edges[input.pick(planted_token_edges.len)];
     const after = planted_token_edges[input.pick(planted_token_edges.len)];
     const into_size = into_size_step_bytes * input.pick(256);

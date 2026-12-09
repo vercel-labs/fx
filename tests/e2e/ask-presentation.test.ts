@@ -2461,7 +2461,7 @@ describe("fx ask presentation", () => {
     const tokens = [
       "vck_fxsentinel0d7e2e0gatewaykey01",
       "vca_fxsentinel0d7e2e0accesstoken02",
-      "AIzaSyfxsentinel0d7e2e0googlekey0003",
+      "AIzaSyfxsentinel0d7e2e0googleapikey0003",
       "ya29.a0fxsentinel0d7e2e0googleaccess04",
       "1//0gfxsentinel0d7e2e0googlerefresh05",
     ];
