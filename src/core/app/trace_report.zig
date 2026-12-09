@@ -9692,6 +9692,7 @@ test "a partial trace with a far future, far past, or future mtime is left, and 
     var name_buf: [64]u8 = undefined;
     const sub_name = try std.mem.print(&name_buf, "fx-trace-mtime-test-{s}", .{&sub});
     shm.createDir(io, sub_name, .default_dir) catch return error.SkipZigTest;
+    // A defer cannot return the error; a folder left here holds only the test's empty files.
     defer shm.deleteTree(io, sub_name) catch {};
     var dir = try shm.openDir(io, sub_name, .{});
     defer dir.close(io);
