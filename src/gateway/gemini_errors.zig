@@ -374,20 +374,20 @@ fn sanitizedTail(message: []const u8, at: usize) ?SanitizedMessage {
 /// and reports whether the limit is zero. A quota that names no limit is not zero.
 fn sanitizedQuotaAt(message: []const u8, at: usize) ?bool {
     if (!startsWithIgnoreCaseAt(message, at, sanitized_quota_open)) return null;
-    var cursor = at + sanitized_quota_open.len;
+    var position = at + sanitized_quota_open.len;
     var limit: ?[]const u8 = null;
-    if (startsWithIgnoreCaseAt(message, cursor, sanitized_limit_prefix)) {
-        const digits_start = cursor + sanitized_limit_prefix.len;
+    if (startsWithIgnoreCaseAt(message, position, sanitized_limit_prefix)) {
+        const digits_start = position + sanitized_limit_prefix.len;
         var digits_end = digits_start;
         while (digits_end < message.len and std.ascii.isDigit(message[digits_end])) : (digits_end += 1) {}
         if (digits_end == digits_start or digits_end >= message.len or message[digits_end] != ' ') return null;
         limit = message[digits_start..digits_end];
-        cursor = digits_end + 1;
+        position = digits_end + 1;
     }
-    cursor = prefixEnd(message, cursor, &sanitized_quota_units) orelse return null;
-    if (!startsWithIgnoreCaseAt(message, cursor, sanitized_period_prefix)) return null;
-    cursor = prefixEnd(message, cursor + sanitized_period_prefix.len, &sanitized_quota_periods) orelse return null;
-    if (!startsWithIgnoreCaseAt(message, cursor, sanitized_quota_close)) return null;
+    position = prefixEnd(message, position, &sanitized_quota_units) orelse return null;
+    if (!startsWithIgnoreCaseAt(message, position, sanitized_period_prefix)) return null;
+    position = prefixEnd(message, position + sanitized_period_prefix.len, &sanitized_quota_periods) orelse return null;
+    if (!startsWithIgnoreCaseAt(message, position, sanitized_quota_close)) return null;
     const digits = limit orelse return false;
     return std.mem.eql(u8, digits, zero_quota_value);
 }
