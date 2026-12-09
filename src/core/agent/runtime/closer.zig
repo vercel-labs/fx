@@ -75,6 +75,20 @@ pub const save_and_stop_reserve_ms: i64 = 250;
 /// the steps after them, its own save and stop included, have until the cut.
 pub const exit_steps_reserve_ms: i64 = 500;
 
+/// The most the host's exit waits for its servers to end after it sent them
+/// SIGTERM, before the stop kills what is left.
+const signalled_grace_ms: u32 = 100;
+
+/// Gives the children the host's exit just signalled, such as its MCP
+/// servers, `signalled_grace_ms` to end on their own, within the deadline,
+/// before its save and stop kills what is left (`stopEvery`,
+/// `tests/tla/mcp_host/HostLifecycle.tla` Quit, TermExit).
+pub fn letSignalledChildrenEnd() void {
+    const wait: u32 = @intCast(close_latch.waitWithin(signalled_grace_ms));
+    const left = process_group.waitForChildren(wait);
+    debug_trace.logf("app", "event=signalled_children_wait left={d} wait_ms={d}", .{ left, wait });
+}
+
 /// The deadline every wait of an exit or a close shares when it begins at
 /// `now_ms`: the budget less what it keeps after the waits.
 pub fn waitsEndFrom(now_ms: i64) i64 {

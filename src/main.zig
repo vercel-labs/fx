@@ -1531,10 +1531,11 @@ const App = struct {
         // the exit prints next takes fx's own dim style.
         RenderAppRuntime.releaseAppliedThemes(self);
         // The MCP host signals its servers and waits for none
-        // (`tests/tla/mcp_host/HostLifecycle.tla`); the stop below ends any
-        // that is left.
+        // (`tests/tla/mcp_host/HostLifecycle.tla` Quit). They get a moment to
+        // end on their own; the stop below kills any that is left.
         shutdown_trace.begin("mcp_servers_signal");
         self.mcp.deinitForProcessExit();
+        closer.letSignalledChildrenEnd();
         // The `/mods` jobs' commands and every other child stop here by how
         // each stops (`process_group.stopEvery`).
         shutdown_trace.begin("save_and_stop");

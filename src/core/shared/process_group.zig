@@ -490,6 +490,16 @@ pub fn stopEvery(wait_ms: u32) usize {
     return left;
 }
 
+/// Waits until every listed child has ended, for at most `wait_ms`, and
+/// signals none: for children another owner just signalled, such as the MCP
+/// servers' SIGTERM at exit, before `stopEvery` kills what is left. Returns
+/// how many are still live.
+pub fn waitForChildren(wait_ms: u32) usize {
+    var waited_ms: u32 = 0;
+    while (liveCount() != 0 and waited_ms < wait_ms) : (waited_ms += stop_poll_ms) pause();
+    return liveCount();
+}
+
 /// The wait a close and an idle hang-up give `stopEvery`: a command's
 /// supervisor ends the command's whole tree within it.
 pub const stop_every_wait_ms: u32 = 2_000;
