@@ -9888,6 +9888,44 @@ test "hidden work held over a thousand passes is all handled once the handoff en
     try std.testing.expectEqual(@as(usize, passes), std.mem.count(u8, trace, "reason=scrollback_handoff_pending agents=1"));
 }
 
+test "a hidden prompt held back by a pending scrollback handoff says so in the trace, as hidden work does" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "hidden-prompt.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "host");
+
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const hidden = try addTestChildAgent(&app, "hidden");
+    hidden.agent.submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+    defer hidden.agent.submission.pending = null;
+    var visits: HiddenWorkVisits = .{};
+    defer visits.deinit(alloc);
+
+    app.shell.pending_session_scrollback_handoff = test_pending_handoff;
+    try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, &visits, HiddenWorkVisits.record);
+    app.shell.pending_session_scrollback_handoff = null;
+    try std.testing.expectEqual(@as(usize, 0), visits.seen.items.len);
+    try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, &visits, HiddenWorkVisits.record);
+    try std.testing.expectEqual(@as(usize, 1), visits.seen.items.len);
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=hidden_tick_deferred"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "reason=scrollback_handoff_pending agents=1"));
+}
+
 test "main and every hidden subagent wait during a pending handoff and are each handled once after it" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
