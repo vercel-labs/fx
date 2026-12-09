@@ -27,6 +27,7 @@ import {
   createIsolatedTestHome,
   FX_BIN,
   fxChildEnv,
+  plainEnv,
   HAS_API_KEY,
   REPO_ROOT,
   runFx,
@@ -78,12 +79,6 @@ import {
   readEnvReport,
   REMOVED_VALUES,
 } from "./env-secrets-fixture";
-
-/** The Google provider ships dark; this turns it on in `home`'s profile (`src/core/config/experiments.zig`). */
-function turnOnGoogle(home: string): void {
-  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }) + "\n", { mode: 0o600 });
-}
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -1380,7 +1375,6 @@ describe("cli: closed terminal", () => {
     "fx login --api-key with stdin closed exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
-      turnOnGoogle(home);
       try {
         for (const argv of [["login", "--api-key"], ["login", "google", "--api-key"]]) {
           const result = await runInPty({
@@ -1412,7 +1406,6 @@ describe("cli: closed terminal", () => {
     "fx login google with stdin closed exits 129 with empty stderr without hanging",
     async () => {
       const home = createIsolatedTestHome();
-      turnOnGoogle(home);
       const google = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -2211,7 +2204,7 @@ describe("cli: closed terminal", () => {
    * Returns the sign-in's path.
    */
   function writeGoogleLogin(home: string, refresh: string): string {
-    turnOnGoogle(home);
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
     const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
     const nowS = Math.floor(Date.now() / 1000);
     const sub = "10769150350006150715113082367";
@@ -2780,7 +2773,6 @@ describe("cli: closed terminal", () => {
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-logout-google-pty-kept-hangup-")));
       try {
-        turnOnGoogle(home);
         const kept = writeKeptSignOuts(home, "google-revocations.json", { refresh_token: "kept-google-refresh" });
         const paths = await expectQuietExitWhileHeld({
           argv: ["logout", "google"],
@@ -3511,7 +3503,6 @@ describe("cli: closed terminal", () => {
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-google-pty-exchange-race-")));
       try {
-        turnOnGoogle(home);
         const paths = await expectQuietExitWhenBrowserSignInFailsAtHangUp("google", home, (base) => ({
           ...localSubscriptionEnv(home, base),
           FX_TEST_GOOGLE_AUTH_URL: `${base}/o/oauth2/v2/auth`,
@@ -4205,7 +4196,6 @@ describe("cli: closed terminal", () => {
     "FXC-2532: fx login google with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
-      turnOnGoogle(home);
       const google = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -6591,7 +6581,7 @@ describe("cli: fx ask --resume works in the session's folder", () => {
   /// another process removed it: the shell keeps its folder, gone.
   async function askFromRemovedFolder(folder: string, env: Record<string, string | undefined>, args: string[], launchArgs: string[] = []) {
     const proc = Bun.spawn(["sh", "-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", folder, FX_BIN, ...launchArgs, "ask", "--json", "--full-access", ...args], {
-      env: env as Record<string, string>,
+      env: plainEnv(env) as Record<string, string>,
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -14706,7 +14696,6 @@ describe("fx login Token Pass status", () => {
       const settingsPath = join(home, ".fx", "settings.json");
       const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
       settings.provider = "google";
-      settings.experimental = { google: true };
       writeFileSync(settingsPath, JSON.stringify(settings) + "\n", { mode: 0o600 });
 
       const switched = await runFx(["teams"], { env });
@@ -14747,7 +14736,6 @@ describe("fx login Token Pass status", () => {
       const settingsPath = join(home, ".fx", "settings.json");
       const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
       settings.provider = "google";
-      settings.experimental = { google: true };
       writeFileSync(settingsPath, JSON.stringify(settings) + "\n", { mode: 0o600 });
 
       const switched = await runFx(["teams"], { env });
@@ -15609,7 +15597,7 @@ describe("cli: ask stream events", () => {
               FAKE_GATEWAY_MODEL,
               "hello",
             ],
-            { cwd: workspace, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+            { cwd: workspace, env: plainEnv(env), stdin: "ignore", stdout: "ignore", stderr: "ignore" },
           );
           await proc.exited;
           expect(Number(readFileSync(statusPath, "utf8").trim())).toBe(141);
@@ -15660,7 +15648,7 @@ describe("cli: ask stream events", () => {
               FAKE_GATEWAY_MODEL,
               "hello",
             ],
-            { cwd: workspace, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+            { cwd: workspace, env: plainEnv(env), stdin: "ignore", stdout: "ignore", stderr: "ignore" },
           );
           await proc.exited;
           expect(Number(readFileSync(statusPath, "utf8").trim())).toBe(1);
@@ -16094,7 +16082,7 @@ describe("cli: ask stream events", () => {
             FAKE_GATEWAY_MODEL,
             "read q.txt",
           ],
-          { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+          { cwd: workspace, env: plainEnv(env), stdin: "ignore", stdout: "pipe", stderr: "pipe" },
         );
         const exitCode = await proc.exited;
         expect(exitCode).toBe(1);
@@ -16244,7 +16232,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
       const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Choose the team." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "mcp-eio-key",
@@ -16262,7 +16250,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
           FX_STDIN_EIO_RECORD: record,
           FX_TRACE_LOG: trace,
           FX_TRACE_SCOPES: "mcp",
-        }),
+        })),
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -16341,7 +16329,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
       const started = Date.now();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Run ask_twice." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "mcp-elicit2025-key",
@@ -16359,7 +16347,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
           FX_STDIN_EIO_RECORD: record,
           FX_TRACE_LOG: trace,
           FX_TRACE_SCOPES: "mcp",
-        }),
+        })),
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -16425,7 +16413,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx mcp cal
       const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" mcp call mcp_fixture_echo - 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           FX_DISABLE_KEYCHAIN: "1",
@@ -16436,7 +16424,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx mcp cal
           LD_PRELOAD: library,
           FX_STDIN_EIO_ARM: arm,
           FX_STDIN_EIO_RECORD: record,
-        }),
+        })),
         stdin: "ignore",
         stdout: "pipe",
         stderr: "ignore",
@@ -16487,7 +16475,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask pro
       const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --no-save 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "stdin-eio-key",
@@ -16502,7 +16490,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask pro
           LD_PRELOAD: library,
           FX_STDIN_EIO_ARM: arm,
           FX_STDIN_EIO_RECORD: record,
-        }),
+        })),
         stdin: "ignore",
         stdout: "pipe",
         stderr: "ignore",
@@ -16567,7 +16555,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
       const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", `exec "$1" ask --full-access ${askArgs} 0<"$2" 1>"$3" 2>"$3"`, "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: workspace,
-        env,
+        env: plainEnv(env),
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -16848,7 +16836,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         ["/bin/sh", "-c", 'bin="$1"; tty="$2"; out="$3"; err="$4"; shift 4; exec "$bin" ask "$@" 0<"$tty" 1>"$out" 2>"$err"', "sh", FX_BIN, ttyPath, stdoutPath, stderrPath, ...args],
         {
           cwd: workspace,
-          env: fxChildEnv({
+          env: plainEnv(fxChildEnv({
             HOME: home,
             FX_HOME: join(home, ".fx"),
             AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
@@ -16861,7 +16849,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
             FX_GATEWAY_BASE_URL: gateway.baseUrl,
             FX_GATEWAY_CHAT_URL: gateway.chatUrl,
             FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-          }),
+          })),
           stdin: "ignore",
           stdout: "ignore",
           stderr: "ignore",

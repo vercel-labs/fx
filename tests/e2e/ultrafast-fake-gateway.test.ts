@@ -432,6 +432,37 @@ describe("ultrafast fake Gateway", () => {
   );
 
   test(
+    "fx ask --json shows the unconfirmed Ultrafast notice with no blank line before it",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway(
+        [finishWithServiceTier("Here is the downgraded answer", "standard")],
+        { models: [ultrafastCatalogModel()] },
+      );
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Return the downgrade sentinel."],
+          {
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway, { FX_ULTRAFAST: "1" }),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(result.code, result.stderr).toBe(0);
+        // The answer goes into the JSON, so stderr holds only the notice.
+        expect(result.stderr).toBe(
+          "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n",
+        );
+        expect(JSON.parse(result.stdout).output).toBe("Here is the downgraded answer");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "rejects an invalid FX_ULTRAFAST value before any completion POST",
     async () => {
       const root = createIsolatedRoot({ ultrafast_mode: true });
@@ -1907,8 +1938,7 @@ describe.skipIf(TMUX_SKIP)("interactive /fast for Codex, Grok, and Google catalo
   test(
     "google: /fast on for a model with no fast mode says it does not come with one, with a Gemini API key",
     async () => {
-      // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
-      const root = createIsolatedRoot({ experimental: { google: true } });
+      const root = createIsolatedRoot();
       const chatRequests: string[] = [];
       const google = Bun.serve({
         hostname: "127.0.0.1",
