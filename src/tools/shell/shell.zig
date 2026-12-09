@@ -1032,7 +1032,7 @@ fn bridgeEndNotice(registration: *const mcp_call_bridge.Registration) managed_ex
 
 /// Whether a command placed at `placement` can reach the bridge. Its socket
 /// is a path on this machine, so only a local command is registered. A remote
-/// or isolated one gets no access, and loses any it would inherit
+/// one gets no access, and loses any it would inherit
 /// (`child_env.bridge_socket_name`). A tty run is always local.
 fn bridgeServes(placement: command_environment.Placement) bool {
     return placement == .local;
@@ -1040,7 +1040,6 @@ fn bridgeServes(placement: command_environment.Placement) bool {
 
 test "only a command that runs on this machine reaches the fx mcp call bridge" {
     try std.testing.expect(bridgeServes(.local));
-    try std.testing.expect(!bridgeServes(.isolated));
     try std.testing.expect(!bridgeServes(.remote));
 }
 
