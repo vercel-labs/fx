@@ -100,30 +100,56 @@ const until_supported_suffix = " Supported: literals, . [...] [^...] ^ $ ( ) (?:
 /// offset, a concrete rewrite, and the supported subset. Quotes only the
 /// offending construct (terminal-safe, bounded), never the whole pattern.
 fn invalidUntilMessage(alloc: Allocator, scratch: Allocator, pattern: []const u8, problem: regex.Problem) Allocator.Error![]u8 {
-    if (problem.kind == .other) {
-        return fmt_rt.allocPrint(
-            alloc,
-            "monitor field \"until\" is not a valid regex: the pattern is not valid at byte {d}.{s}",
-            .{ problem.offset, until_supported_suffix },
-        );
-    }
     const end = @min(pattern.len, problem.offset +| problem.len);
     const start = @min(problem.offset, end);
     var safe = try text_utils.encodeTerminalSafeInline(scratch, pattern[start..end], 16);
     defer safe.deinit(scratch);
-    const hint = switch (problem.kind) {
-        .inline_flag => " Matching is case-sensitive, so list the cases instead, such as error|Error|ERROR or [Ee]rror.",
-        .word_boundary => " until matches anywhere in a line, so drop it, or use a class such as [^A-Za-z0-9_].",
-        .counted_repeat => " Repeat the atom instead, such as [0-9][0-9] for [0-9]{2} or [0-9][0-9][0-9]+ for [0-9]{3,}.",
-        .lookaround => " Match the lines you want directly, such as status=[^2] or status=2[^0].",
-        .backreference => "",
-        .other => "",
+    return switch (problem.kind) {
+        .unmatched_close => fmt_rt.allocPrint(
+            alloc,
+            "monitor field \"until\" is not a valid regex: \"{s}\" at byte {d} has no matching \"(\". Escape it as \\) to match a literal ).{s}",
+            .{ safe.bytes, problem.offset, until_supported_suffix },
+        ),
+        .unclosed_group => fmt_rt.allocPrint(
+            alloc,
+            "monitor field \"until\" is not a valid regex: the \"(\" at byte {d} is never closed. Close it, or escape it as \\( to match it literally.{s}",
+            .{ problem.offset, until_supported_suffix },
+        ),
+        .unclosed_class => fmt_rt.allocPrint(
+            alloc,
+            "monitor field \"until\" is not a valid regex: the \"[\" at byte {d} is never closed. Close it, or escape it as \\[ to match it literally.{s}",
+            .{ problem.offset, until_supported_suffix },
+        ),
+        .dangling_quantifier => fmt_rt.allocPrint(
+            alloc,
+            "monitor field \"until\" is not a valid regex: \"{s}\" at byte {d} has nothing to repeat. Escape it as \\{s} to match a literal {s}.{s}",
+            .{ safe.bytes, problem.offset, safe.bytes, safe.bytes, until_supported_suffix },
+        ),
+        .other => if (safe.bytes.len > 0) fmt_rt.allocPrint(
+            alloc,
+            "monitor field \"until\" is not a valid regex: \"{s}\" at byte {d} is not valid. Escape a literal ( ) [ ] {{ }} * + ? . | ^ $ or \\ with a backslash.{s}",
+            .{ safe.bytes, problem.offset, until_supported_suffix },
+        ) else fmt_rt.allocPrint(
+            alloc,
+            "monitor field \"until\" is not a valid regex: the pattern is not valid at byte {d}. Escape a literal ( ) [ ] {{ }} * + ? . | ^ $ or \\ with a backslash.{s}",
+            .{ problem.offset, until_supported_suffix },
+        ),
+        .inline_flag, .word_boundary, .counted_repeat, .lookaround, .backreference => {
+            const hint = switch (problem.kind) {
+                .inline_flag => " Matching is case-sensitive, so list the cases instead, such as error|Error|ERROR or [Ee]rror.",
+                .word_boundary => " until matches anywhere in a line, so drop it, or use a class such as [^A-Za-z0-9_].",
+                .counted_repeat => " Repeat the atom instead, such as [0-9][0-9] for [0-9]{2} or [0-9][0-9][0-9]+ for [0-9]{3,}.",
+                .lookaround => " Match the lines you want directly, such as status=[^2] or status=2[^0].",
+                .backreference => " Write the repeated text out instead, such as (ab)ab for (ab)\\1.",
+                else => unreachable,
+            };
+            return fmt_rt.allocPrint(
+                alloc,
+                "monitor field \"until\" is not a valid regex: \"{s}\" at byte {d} is not supported.{s}{s}",
+                .{ safe.bytes, problem.offset, hint, until_supported_suffix },
+            );
+        },
     };
-    return fmt_rt.allocPrint(
-        alloc,
-        "monitor field \"until\" is not a valid regex: \"{s}\" at byte {d} is not supported.{s}{s}",
-        .{ safe.bytes, problem.offset, hint, until_supported_suffix },
-    );
 }
 
 /// One terminal-safe line of at most `max_label_bytes`. The encoding's buffers
@@ -586,7 +612,7 @@ test "start returns actionable rewrite guidance for each unsupported until const
         .{ .until = "[0-9]{2}", .must_contain = &.{ "\"{2}\" at byte 5 is not supported", "[0-9][0-9]", "Supported: literals" } },
         .{ .until = "status=(?!200$)", .must_contain = &.{ "\"(?!\" at byte 7 is not supported", "status=[^2]", "Supported: literals" } },
         .{ .until = "(a)\\\\1", .must_contain = &.{ "\"\\1\" at byte 3 is not supported", "Supported: literals" } },
-        .{ .until = "a)", .must_contain = &.{ "not valid at byte 1", "Supported: literals" } },
+        .{ .until = "a)", .must_contain = &.{ "\")\" at byte 1 has no matching \"(\"", "Supported: literals" } },
     };
     for (cases) |case| {
         const args = try std.testing.allocator.print("{{\"action\":\"start\",\"command\":\"tail -f log\",\"until\":\"{s}\"}}", .{case.until});
@@ -607,6 +633,37 @@ test "start returns actionable rewrite guidance for each unsupported until const
 
     const too_long = text_utils.repeat("a", regex.max_pattern_bytes + 1);
     try expectRefused("{\"action\":\"start\",\"command\":\"tail -f log\",\"until\":\"" ++ too_long ++ "\"}", "monitor field \"until\" is longer than 1024 bytes");
+}
+
+test "start returns actionable rewrite guidance for backreferences and common syntax errors" {
+    const cases = [_]struct { until_json: []const u8, must_contain: []const []const u8 }{
+        .{ .until_json = "(a)\\\\1", .must_contain = &.{ "\"\\1\" at byte 3 is not supported", "Write the repeated text out instead", "(ab)ab for (ab)\\1" } },
+        .{ .until_json = "a)", .must_contain = &.{ "\")\" at byte 1 has no matching \"(\"", "\\)" } },
+        .{ .until_json = "foo(bar", .must_contain = &.{ "the \"(\" at byte 3 is never closed", "\\(" } },
+        .{ .until_json = "foo[a-z", .must_contain = &.{ "the \"[\" at byte 3 is never closed", "\\[" } },
+        .{ .until_json = "*a", .must_contain = &.{ "\"*\" at byte 0 has nothing to repeat", "\\*" } },
+        .{ .until_json = "a**", .must_contain = &.{ "\"*\" at byte 2 has nothing to repeat", "\\*" } },
+        .{ .until_json = "|+", .must_contain = &.{ "\"+\" at byte 1 has nothing to repeat", "\\+" } },
+        .{ .until_json = "[0-9]{2\\u001b}", .must_contain = &.{ "\"{\" at byte 5 is not valid", "Escape a literal" } },
+        .{ .until_json = "[z-a]", .must_contain = &.{ "\"[\" at byte 0 is not valid", "Escape a literal" } },
+    };
+    for (cases) |case| {
+        const args = try std.testing.allocator.print("{{\"action\":\"start\",\"command\":\"tail -f log\",\"until\":\"{s}\"}}", .{case.until_json});
+        defer std.testing.allocator.free(args);
+        switch (try decode(.{ .allocator = std.testing.allocator }, args)) {
+            .input => |input| {
+                input.deinit(std.testing.allocator);
+                return error.TestExpectedFailure;
+            },
+            .failure => |text| {
+                defer std.testing.allocator.free(text);
+                try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+                for (case.must_contain) |needle| {
+                    try std.testing.expect(std.mem.find(u8, text, needle) != null);
+                }
+            },
+        }
+    }
 }
 
 test "a quiet stop releases its own hold and leaves the caller's sink empty" {

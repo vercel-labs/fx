@@ -34,6 +34,10 @@ pub const ProblemKind = enum {
     counted_repeat,
     lookaround,
     backreference,
+    unmatched_close,
+    unclosed_group,
+    unclosed_class,
+    dangling_quantifier,
     other,
 };
 
@@ -55,7 +59,8 @@ pub fn diagnose(pattern: []const u8) ?Problem {
         .len = @min(1, pattern.len - parser.index),
     };
     if (parser.index != pattern.len) {
-        return .{ .kind = .other, .offset = parser.index, .len = @min(1, pattern.len - parser.index) };
+        const kind: ProblemKind = if (pattern[parser.index] == ')') .unmatched_close else .other;
+        return .{ .kind = kind, .offset = parser.index, .len = @min(1, pattern.len - parser.index) };
     }
     return null;
 }
@@ -313,7 +318,7 @@ fn Parser(comptime build_tree: bool) type {
                 if (lazy == '?') self.index += 1;
             }
             if (self.peek()) |again| {
-                if (again == '*' or again == '+' or again == '?') return self.fail(.other, self.index, 1);
+                if (again == '*' or again == '+' or again == '?') return self.fail(.dangling_quantifier, self.index, 1);
             }
             if (!build_tree) return {};
             return self.node(.{ .repeat = .{ .node = atom, .kind = kind } });
@@ -343,7 +348,9 @@ fn Parser(comptime build_tree: bool) type {
                     }
                     return self.fail(.other, self.index, 1);
                 },
-                '*', '+', '?', '|', ')', '}' => return self.fail(.other, self.index, 1),
+                '*', '+', '?' => return self.fail(.dangling_quantifier, self.index, 1),
+                ')' => return self.fail(.unmatched_close, self.index, 1),
+                '|', '}' => return self.fail(.other, self.index, 1),
                 else => {
                     const start = self.index;
                     const seq_len = utf8SequenceLen(self.pattern[start..]);
@@ -377,8 +384,8 @@ fn Parser(comptime build_tree: bool) type {
             if (self.depth > max_group_depth) return self.fail(.other, start, 1);
 
             const inner = try self.parseAlt();
-            const closing = self.peek() orelse return self.fail(.other, self.index, 0);
-            if (closing != ')') return self.fail(.other, self.index, 1);
+            const closing = self.peek() orelse return self.fail(.unclosed_group, start, 1);
+            if (closing != ')') return self.fail(.unclosed_group, start, 1);
             self.index += 1;
             return inner;
         }
@@ -459,7 +466,7 @@ fn Parser(comptime build_tree: bool) type {
                     },
                 }
             }
-            if (!closed) return self.fail(.other, start, 1);
+            if (!closed) return self.fail(.unclosed_class, start, 1);
             if (!build_tree) return {};
             if (negated) set.toggleAll();
             return self.classNode(set);
@@ -979,7 +986,13 @@ test "diagnose identifies unsupported constructs with exact byte offsets and ret
         .{ .pattern = "(?<!foo)bar", .kind = .lookaround, .offset = 0, .snippet = "(?<!" },
         .{ .pattern = "(a)\\1", .kind = .backreference, .offset = 3, .snippet = "\\1" },
         .{ .pattern = "(a)(b)\\9", .kind = .backreference, .offset = 6, .snippet = "\\9" },
-        .{ .pattern = "a)", .kind = .other, .offset = 1, .snippet = ")" },
+        .{ .pattern = "a)", .kind = .unmatched_close, .offset = 1, .snippet = ")" },
+        .{ .pattern = "foo(bar", .kind = .unclosed_group, .offset = 3, .snippet = "(" },
+        .{ .pattern = "foo[a-z", .kind = .unclosed_class, .offset = 3, .snippet = "[" },
+        .{ .pattern = "*a", .kind = .dangling_quantifier, .offset = 0, .snippet = "*" },
+        .{ .pattern = "a**", .kind = .dangling_quantifier, .offset = 2, .snippet = "*" },
+        .{ .pattern = "|+", .kind = .dangling_quantifier, .offset = 1, .snippet = "+" },
+        .{ .pattern = "[0-9]{2\x1b}", .kind = .other, .offset = 5, .snippet = "{" },
         .{ .pattern = "[z-a]", .kind = .other, .offset = 0, .snippet = "[" },
         .{ .pattern = "(?<name>a)", .kind = .other, .offset = 0, .snippet = "(?<" },
         .{ .pattern = "[\\b]", .kind = .other, .offset = 1, .snippet = "\\b" },
