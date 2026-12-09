@@ -1362,55 +1362,14 @@ function buildServeLab(
     }
   }
 
-  const targetsJson = JSON.parse(readFileSync(join(REPO_ROOT, "tests", "fuzz", "targets.json"), "utf8")) as {
-    targets: Array<{ name: string }>;
-  };
-  const fcText = targetsJson.targets.map((t) => `pub const ${t.name}: *const [0][]const u8 = &.{};`).join("\n") + "\n";
-  const fcPath = join(stageDir, "fc.zig");
-  const boPath = join(stageDir, "bo.zig");
-  const smBoPath = join(stageDir, "sm_bo.zig");
-  const tpPath = join(stageDir, "tp.zig");
-  writeFileSync(fcPath, fcText);
-  writeFileSync(boPath, [
-    'pub const git_commit = "test";',
-    "pub const build_number: u32 = 0;",
-    'pub const app_version = "0.0.0-test";',
-    'pub const update_channel = "stable";',
-    "pub const WasmSurface = enum { none, core, term };",
-    "pub const wasm_surface: WasmSurface = .none;",
-    "pub const libfx = false;",
-    "pub const trace_log = true;",
-    "pub const builtin_tools = true;",
-    "",
-  ].join("\n"));
-  writeFileSync(smBoPath, [
-    "pub const hooks = false;",
-    'pub const trace_dir = "/tmp/sm-traces";',
-    'pub const src_dir = "src/core/session_manager";',
-    "",
-  ].join("\n"));
-  writeFileSync(tpPath, [
-    'pub const product_exe = "zig-out/bin/fx";',
-    'pub const source_root = "src";',
-    'pub const fixtures_dir = "tests";',
-    "",
-  ].join("\n"));
-
-  const bin = join(out, name);
+  // build.zig's `mods-serve-lab` step gives the lab the modules fx's own
+  // root module imports, so the lab compiles the staged src/ as fx does.
+  const prefix = join(out, `${name}-out`);
   const build = Bun.spawnSync(
     [
-      "zig", "build-exe", "-O", "ReleaseSafe", "-lc",
-      "--dep", "fuzz_seed", "--dep", "fuzz_corpus", "--dep", "build_options", "--dep", "test_paths", "--dep", "session_manager",
-      `-Mroot=${join(stageSrc, "lab_serve_root.zig")}`,
-      `-Mfuzz_seed=${join(stageSrc, "fuzz_seed.zig")}`,
-      `-Mfuzz_corpus=${fcPath}`,
-      `-Mbuild_options=${boPath}`,
-      `-Mtest_paths=${tpPath}`,
-      "--dep", "build_options=sm_bo",
-      `-Msession_manager=${join(stageSrc, "core", "session_manager", "api.zig")}`,
-      `-Msm_bo=${smBoPath}`,
-      "--name", name,
-      `-femit-bin=${bin}`,
+      "zig", "build", "mods-serve-lab", "-Doptimize=ReleaseSafe",
+      `-Dmods-serve-lab-root=${join(stageSrc, "lab_serve_root.zig")}`,
+      "--prefix", prefix,
     ],
     { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" },
   );
@@ -1418,7 +1377,7 @@ function buildServeLab(
     console.log(`building ${name} failed:\n${new TextDecoder().decode(build.stderr).slice(0, 2000)}`);
     return null;
   }
-  return bin;
+  return join(prefix, "bin", "lab_serve");
 }
 
 async function loadModServeGraph(out: string): Promise<Graph | null> {

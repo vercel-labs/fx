@@ -13,9 +13,11 @@ import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { stdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
+  composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -744,7 +746,7 @@ test.skipIf(!tmuxAvailable())(
 /// A session saved by `fx ask` in `first`, and the picker opened in `other`
 /// (D112). A prompt that holds FOLDER_PWD runs `pwd` in the shell, and one
 /// that holds FOLDER_TOUCH writes a file, which ask mode asks about.
-async function setupTwoFolders() {
+async function setupTwoFolders(reply?: (body: string) => Response | Promise<Response> | undefined) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-folder-")));
   const home = join(root, "home");
   const first = join(root, "projA");
@@ -753,6 +755,8 @@ async function setupTwoFolders() {
   const stderrPath = join(root, "stderr.log");
   writeFileSync(stderrPath, "");
   const gateway = startDynamicFakeGateway((body) => {
+    const own = reply?.(body);
+    if (own) return own;
     if (body.includes("FOLDER_TOUCH")) {
       return body.includes("touch_1") ? fakeGatewayFinalText("TOUCH_DONE") : fakeShellRun("touch_1", "touch folder-ask-marker.txt");
     }
@@ -842,6 +846,83 @@ test.skipIf(!tmuxAvailable())(
       await active.kill();
       active = null;
       expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.other]]);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "while the folder question shows, an edit or a paste leaves the search and its list as they were, so the answer acts on the row shown (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      // A second session, in this folder, that the search hides.
+      const saved = bunSpawnFx(["ask", "--json", "OTHER_ROW_START"], {
+        cwd: fixture.other,
+        env: fxChildEnv(fixture.env),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const savedErr = await new Response(saved.stderr).text();
+      expect(await saved.exited, savedErr).toBe(0);
+      const otherId: string = JSON.parse(await new Response(saved.stdout).text()).session_id;
+
+      active = await openPickerOnAllFolders(fixture);
+      await active.waitForPane((pane) => stripAnsi(pane).includes("OTHER_ROW_START"), TIMEOUT);
+      const search = "FOLDER_START";
+      await active.sendLiteral(search);
+      await active.waitForPane((pane) => !stripAnsi(pane).includes("OTHER_ROW_START"), TIMEOUT);
+      // The cursor sits inside the search, so Delete has text to take too.
+      for (let step = 0; step < 3; step++) await active.sendKeys("Left");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+
+      // Ctrl+U, Ctrl+W, Ctrl+H, Delete, Alt+Backspace, and a paste.
+      for (const key of ["C-u", "C-w", "C-h", "DC", "M-BSpace"]) await active.sendKeys(key);
+      await active.pasteText("zzzz_nomatch");
+      // Esc goes back to the list once every key before it was read.
+      await active.sendKeys("Escape");
+      const back = await active.waitForPane((pane) => !stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      expect(composerContains(stripAnsi(back), search)).toBe(true);
+      expect(stripAnsi(back)).toContain("FOLDER_START");
+      expect(stripAnsi(back)).not.toContain("OTHER_ROW_START");
+      expect(stripAnsi(back)).not.toContain("zzzz_nomatch");
+
+      // An arrow goes back to the list too, as Esc does, and keeps the search.
+      for (const key of ["Down", "Up"]) {
+        await active.sendKeys("Enter");
+        await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+        await active.sendKeys(key);
+        const listed = await active.waitForPane((pane) => {
+          const text = stripAnsi(pane);
+          return !text.includes(folderQuestion(fixture.first)) && text.includes("enter resume");
+        }, TIMEOUT);
+        expect(composerContains(stripAnsi(listed), search)).toBe(true);
+      }
+
+      // The same row asks again, and its answer opens that session.
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendLiteral("n");
+      await active.waitForPane((pane) => {
+        const joined = stripAnsi(pane).replace(/\n +/g, "");
+        return joined.includes(`this session worked in ${fixture.first} · it now works in ${fixture.other}`);
+      }, TIMEOUT);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect((await sessionFolders(fixture)).sort()).toEqual([[fixture.id, fixture.other], [otherId, fixture.other]].sort());
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       passed = true;
     } finally {
@@ -1009,6 +1090,79 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a session the startup picker opens gets its ask profile back before its interrupted request goes on, so a write still asks",
+  async () => {
+    // The first request of CAREFUL_WORK waits forever; once released, the
+    // model asks to write a file.
+    let holding = true;
+    const fixture = await setupTwoFolders((body) => {
+      if (!body.includes("CAREFUL_WORK")) return undefined;
+      if (body.includes("touch_1")) return fakeGatewayFinalText("TOUCH_DONE");
+      if (holding) return new Promise<Response>(() => {});
+      return fakeShellRun("touch_1", "touch folder-ask-marker.txt");
+    });
+    const profileDir = join(fixture.home, ".fx", "agents", "careful");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Asks first", permission_mode: "ask" }));
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --profile careful`,
+        cwd: fixture.first,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+      });
+      await active.waitForPane((pane) => hasEmptyComposer(stripAnsi(pane)) && stripAnsi(pane).includes("ask · "), TIMEOUT);
+      await active.sendText("CAREFUL_WORK");
+      expect(await waitForCondition(() => fixture.gateway.requests.some((request) => request.body.includes("CAREFUL_WORK")), TIMEOUT)).toBe(true);
+      // The window closes mid-turn, so the turn stays open for the next launch.
+      await active.kill();
+      active = null;
+      holding = false;
+
+      // Many unreadable host records make the group's restore slow, so a
+      // request queued before it would run its tool call first.
+      const hosts = join(fixture.home, ".fx", "hosts");
+      mkdirSync(hosts, { recursive: true });
+      const junk = "x".repeat(2048);
+      for (let index = 0; index < 20_000; index++) writeFileSync(join(hosts, `junk${index}.json`), junk);
+
+      // fx -r in the same folder starts in full access (FX_PERMISSION_MODE).
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" -r`,
+        cwd: fixture.first,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+      });
+      // The interrupted session has no title yet; it lists first, as the newest.
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume") && stripAnsi(pane).includes("Untitled session"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);
+      await active.sendKeys("3");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("TOUCH_DONE") && hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
+      expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 4,
 );
 
 test.skipIf(!tmuxAvailable())(

@@ -525,8 +525,9 @@ ClosePicker ==
 
 (* The folder question: the session last worked in another folder that  *)
 (* still exists. It takes the keys: Enter answers it (AnswerGo) and never *)
-(* starts another open, and Esc drops it, as an arrow key (Move) or a     *)
-(* scope change does: the picker stays, and nothing is locked or moved.  *)
+(* starts another open, and Esc drops it, as an arrow key (Move), a scope *)
+(* change, or a list that loads again does: the picker stays, and nothing *)
+(* is locked or moved. An edit or a paste changes nothing while it shows. *)
 AnswerBack ==
     /\ KeysTaken
     /\ pickerOpen
@@ -672,8 +673,8 @@ ThemeChange ==
 
 (* The person shows another instance, and later this one again. Leaving  *)
 (* the screen closes the picker and drops its open first, as two Esc     *)
-(* presses do (`closeQueryMenus` in `AgentsRuntime.show`), unless `keeps` *)
-(* plants the bug.                                                         *)
+(* presses do (`closeComposerMenusOf` in `AgentsRuntime.show`), unless  *)
+(* `keeps` plants the bug.                                                 *)
 LeaveScreen(keeps) ==
     /\ hidden' = TRUE
     /\ IF pickerOpen /\ ~keeps
@@ -722,8 +723,8 @@ OpenFromCard ==
 (* fx opens for a request, or a picker a background step opens, such as  *)
 (* onboarding or a provider switch's key field. Every auth picker opens   *)
 (* through `auth_runtime.Runtime.activatePicker`, which closes this one   *)
-(* and drops its open first (`closeQueryMenus`). No key does this, so it   *)
-(* can happen while a card is lent.                                       *)
+(* and drops its open first (`closeComposerMenusOf`). No key does this, *)
+(* so it can happen while a card is lent.                                 *)
 FooterTaken ==
     /\ ui = "free" /\ ~exited /\ ~quitting /\ ~hidden
     /\ pickerOpen

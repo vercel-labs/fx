@@ -30,6 +30,8 @@ const Metrics = types.Metrics;
 const PermissionMode = types.PermissionMode;
 const CursorPosition = shell_runtime.CursorPosition;
 const TerminalState = shell_runtime.TerminalState;
+const launch_cursor = shell_runtime.launch_cursor;
+const LaunchCursor = launch_cursor.LaunchCursor;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 pub const ResizeHandler = shell_runtime.ResizeHandler;
 pub const default_permission_mode = config_runtime.default_permission_mode;
@@ -220,12 +222,10 @@ pub const BootstrapConfig = struct {
     metrics: *Metrics,
     terminal_title: host.TerminalTitle,
     footer_rows: u16,
-    startup_min_body_rows: u16 = 0,
-    /// The terminal still shows the screen of the fx build this launch
-    /// replaces after an update, and the first frame clears it and draws the
-    /// conversation from the top. Startup leaves that screen where it is
-    /// instead of scrolling it to keep rows free for the welcome.
-    takes_over_screen: bool = false,
+    /// Gets the launch cursor query and its answer
+    /// (`shell_runtime.launch_cursor`); `finishLaunchViewport` reads the
+    /// answer. Null sends no query.
+    launch_cursor: ?*LaunchCursor = null,
     default_model: []const u8,
     default_agent_step_limit: usize,
     secret_store: host.SecretStore,
@@ -293,6 +293,20 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     // surface against it and records the accepted terminal state.
     try cfg.shell.enableShadowVt(cfg.alloc);
 
+    // Enable keyboard/paste protocol modes and disable autowrap for the
+    // interactive session, before any query, so every key and paste the
+    // terminal sends from here on comes in the form the input loop reads:
+    // a paste typed while fx waits for the cursor answer comes bracketed,
+    // not as keys whose line breaks press Enter. Shutdown restores each
+    // mode.
+    try enableInteractiveTerminalModes(cfg.shell, cfg.metrics, true);
+
+    // Asked before theme detection and the session load, so the terminal
+    // answers while fx does them; `finishLaunchViewport` reads the answer.
+    if (cfg.launch_cursor) |launch| cfg.terminal.askLaunchCursor(launch) catch |err| {
+        debug_trace.logf("render", "launch_cursor_query_failed err={s}", .{@errorName(err)});
+    };
+
     const truecolor = ui_render.truecolorSupportedForValues(
         io_mod.getenv("COLORTERM"),
         io_mod.getenv("TERM_PROGRAM"),
@@ -316,7 +330,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         },
         .named => |name| {
             shared_theme.setSource(name, .none);
-            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
+            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal, cfg.launch_cursor);
             if (detected.known) ui_render.noteTerminalMode(detected.light);
             const resolved = state.theme_source.resolve(cfg.alloc, cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
                 debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
@@ -332,7 +346,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         },
         .fx => {
             shared_theme.setSource(null, .none);
-            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
+            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal, cfg.launch_cursor);
             if (detected.known) ui_render.noteTerminalMode(detected.light);
             ui_render.initTheme(detected.light, detected.rgb);
         },
@@ -341,12 +355,32 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     // theme pair. Only a configured light/dark pin locks updates out.
     state.theme_monitor_enabled = !ui_render.themeInputLocked();
 
-    const cursor = cfg.terminal.queryCursorPosition() catch blk: {
-        break :blk CursorPosition{
-            .row = cfg.shell.layout.content_bottom,
-            .col = 1,
-        };
-    };
+    return state;
+}
+
+pub const LaunchViewportConfig = struct {
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    /// The launch cursor that `bootstrapInteractiveApp` asked with, or null.
+    launch_cursor: ?*LaunchCursor,
+    startup_min_body_rows: u16 = 0,
+    /// The terminal still shows the screen of the fx build this launch
+    /// replaces after an update, and the first frame clears it and draws the
+    /// conversation from the top. Startup leaves that screen where it is
+    /// instead of scrolling it to keep rows free for the welcome.
+    takes_over_screen: bool = false,
+};
+
+/// Places fx's first row, right before the first frame: where the launch
+/// cursor answer puts it, the row below the shell's text. Only when the
+/// terminal did not answer within `launch_cursor.cursor_reply_deadline_ms`
+/// of the query does fx put it at the footer row, and it traces
+/// `launch_cursor_unknown` (`tests/tla/flow_ledger/FlowLedger.tla`
+/// `NoInventedRows`). The interactive terminal modes are already on
+/// (`bootstrapInteractiveApp`).
+pub fn finishLaunchViewport(cfg: LaunchViewportConfig) !void {
+    const cursor = launchCursorPosition(cfg);
     const start_row = shell_runtime.normalizeStartCursor(cfg.shell.layout, cursor).row;
     if (cursor.row == 0 or cursor.row > cfg.shell.layout.rows) {
         debug_trace.logf("render", "launch_cursor_clamped raw_row={d} raw_col={d} clamped_row={d} rows={d}", .{
@@ -368,12 +402,29 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         &launch_start_row,
         cfg.startup_min_body_rows,
     );
-    // Enable keyboard/paste protocol modes and disable autowrap for the
-    // interactive session. Shutdown restores each mode.
-    try enableInteractiveTerminalModes(cfg.shell, cfg.metrics, true);
     try cfg.shell.initViewportWithReservedRows(cfg.metrics, launch_start_row, effective_startup_min_body_rows);
+}
 
-    return state;
+/// The launch cursor answer, read until it comes or its deadline passes, or
+/// the footer row when there is none.
+fn launchCursorPosition(cfg: LaunchViewportConfig) CursorPosition {
+    const fallback: CursorPosition = .{ .row = cfg.shell.layout.content_bottom, .col = 1 };
+    const launch = cfg.launch_cursor orelse {
+        debug_trace.logf("render", "launch_cursor_unknown reason=not_asked fallback_row={d}", .{fallback.row});
+        return fallback;
+    };
+    if (launch.waiting()) cfg.terminal.awaitLaunchCursorAnswer(launch);
+    if (!launch.asked and launch.position == null) launch.giveUp(.not_asked);
+    // The input loop reads these bytes before any it reads itself.
+    record_tape.recordStdin(launch.heldBytes());
+    if (launch.position) |position| return position;
+    debug_trace.logf("render", "launch_cursor_unknown reason={s} deadline_ms={d} fallback_row={d} held_bytes={d}", .{
+        @tagName(launch.miss.?),
+        launch_cursor.cursor_reply_deadline_ms,
+        fallback.row,
+        launch.heldBytes().len,
+    });
+    return fallback;
 }
 
 fn prepareStartupViewport(
@@ -620,10 +671,11 @@ fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTra
     );
 }
 
-/// Reads the persisted shutdown breakdown for the /trace report. A home folder
-/// that is not known reads as missing; the bytes are allocated in `alloc`.
-pub fn readLastShutdownReport(alloc: Allocator) io_mod.FileRead {
-    const home = io_mod.homeDir() orelse return .missing;
+/// Reads the persisted shutdown breakdown under `home` for the /trace report.
+/// A home folder that is not known reads as missing; the bytes are allocated
+/// in `alloc`.
+pub fn readLastShutdownReportIn(alloc: Allocator, home_dir: ?[]const u8) io_mod.FileRead {
+    const home = home_dir orelse return .missing;
     const path = profile_paths.lastShutdownReportPath(alloc, home) catch return .unreadable;
     defer alloc.free(path);
     return readLastShutdownReportAt(alloc, path);

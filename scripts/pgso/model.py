@@ -7,6 +7,8 @@ import os
 import pathlib
 import shutil
 import stat
+import uuid
+from collections.abc import Iterator
 
 from scripts.zig_imports import display
 
@@ -16,6 +18,15 @@ MIB = 1_048_576
 
 class PgsoError(RuntimeError):
     pass
+
+
+def copy_notes(source: BaseException, target: BaseException) -> BaseException:
+    """Adds each note on `source` (BaseException.add_note) to `target`, and
+    returns `target`. An error made from `str(source)` keeps only its
+    message, and runner.error_with_notes reads only an error's own notes."""
+    for note in getattr(source, "__notes__", ()):
+        target.add_note(note)
+    return target
 
 
 @dataclasses.dataclass(frozen=True)
@@ -110,21 +121,117 @@ def read_text(path: pathlib.Path, what: str, *, errors: str = "strict") -> str:
         raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
 
 
-def write_text(path: pathlib.Path, text: str, what: str) -> None:
+def read_bytes(path: pathlib.Path, what: str) -> bytes:
+    """The bytes of `path`; a read that fails is PgsoError `could not read
+    <what>: <path>: ...`."""
+    try:
+        return path.read_bytes()
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+
+
+def write_text(path: pathlib.Path, text: str, what: str, *, errors: str = "strict") -> None:
     """Writes `text` to `path` as UTF-8; a write that fails is PgsoError
     `could not write <what>: <path>: ...`."""
     try:
-        path.write_text(text, encoding="utf-8")
+        path.write_text(text, encoding="utf-8", errors=errors)
     except OSError as error:
         raise PgsoError(f"could not write {what}: {path_error(path, error)}") from error
 
 
-def make_folder(path: pathlib.Path, what: str) -> None:
-    """`path.mkdir(parents=True, exist_ok=True)`; a folder that cannot be
-    made is PgsoError `could not create <what>: <path>: ...`, which names
-    the folder on its way that failed."""
+def write_text_replacing(path: pathlib.Path, text: str, what: str) -> None:
+    """Writes `text` to a temporary file beside `path` and moves it over
+    `path`, so a reader sees the old text or the new, never a part. The
+    folder is made first. A step that fails is a PgsoError that names
+    `what`, and a temporary file that stays gets a note."""
+    make_folder(path.parent, f"folder for {what}")
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    # The removal always runs: a stop can come after the open made the file
+    # and before `made` is set (remove_left_file then notes a file that is
+    # still to be seen). A file never made gets no note: in a folder that
+    # cannot be searched the open fails, and so does its removal.
+    made = False
     try:
-        path.mkdir(parents=True, exist_ok=True)
+        try:
+            with temporary.open("x", encoding="utf-8") as writer:
+                made = True
+                writer.write(text)
+        except OSError as error:
+            raise PgsoError(f"could not write {what}: {path_error(temporary, error)}") from error
+        try:
+            os.replace(temporary, path)
+        except OSError as error:
+            raise PgsoError(f"could not write {what}: {path_error(path, error)}") from error
+    except BaseException as error:
+        # Also on Ctrl+C or SystemExit: no temporary file is left behind.
+        remove_left_file(temporary, what, error, made=made)
+        raise
+
+
+def remove_file(path: pathlib.Path, what: str, *, missing_ok: bool = False) -> None:
+    """Removes the file `path`; a removal that fails is PgsoError `could not
+    remove <what>: <path>: ...`. With `missing_ok`, a file that is not there
+    is not an error."""
+    try:
+        path.unlink(missing_ok=missing_ok)
+    except OSError as error:
+        raise PgsoError(f"could not remove {what}: {path_error(path, error)}") from error
+
+
+def remove_left_file(path: pathlib.Path, what: str, error: BaseException, *, made: bool = False) -> None:
+    """After `error`, removes the temporary file `path` that the failed step
+    may have made, also on Ctrl+C. The removal always runs. A file that
+    stays gets a note on `error` when the caller knows it was `made`, such
+    as after the step that writes it ended, or when it is still to be seen.
+    A file that was never made gets none: in a folder that cannot be
+    searched, its removal fails too. lexists cannot see a file in such a
+    folder, so only `made` tells that one."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        if made or os.path.lexists(path):
+            error.add_note(f"the temporary {what} {display(str(path))} could not be removed")
+
+
+def move_file(source: pathlib.Path, destination: pathlib.Path, what: str) -> None:
+    """`os.replace(source, destination)`; a move that fails is PgsoError
+    `could not write <what>: <destination>: ...`, as the write side of
+    copy_file names it."""
+    try:
+        os.replace(source, destination)
+    except OSError as error:
+        raise PgsoError(f"could not write {what}: {path_error(destination, error)}") from error
+
+
+def read_start(path: pathlib.Path, count: int, what: str) -> bytes:
+    """The first `count` bytes of `path`, such as a file's magic number; a
+    read that fails is PgsoError `could not read <what>: <path>: ...`."""
+    try:
+        with path.open("rb") as stream:
+            return stream.read(count)
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+
+
+def text_lines(path: pathlib.Path, what: str, *, errors: str = "strict") -> Iterator[str]:
+    """The UTF-8 lines of `path`, read as they are used, for a file too large
+    to read at once, such as an IR text; a read that fails is PgsoError
+    `could not read <what>: <path>: ...`. A caller that stops early closes
+    the file when it lets go of the lines."""
+    try:
+        with path.open("r", encoding="utf-8", errors=errors) as stream:
+            yield from stream
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+
+
+def make_folder(path: pathlib.Path, what: str, *, parents: bool = True, exist_ok: bool = True) -> None:
+    """`path.mkdir(parents=parents, exist_ok=exist_ok)`; a folder that
+    cannot be made, or one that is there already without `exist_ok`, is
+    PgsoError `could not create <what>: <path>: ...`, which names the folder
+    on its way that failed."""
+    try:
+        path.mkdir(parents=parents, exist_ok=exist_ok)
     except OSError as error:
         raise PgsoError(f"could not create {what}: {path_error(path, error)}") from error
 
@@ -212,14 +319,14 @@ def resolve_executable(command: str, kind: str, label: str) -> pathlib.Path:
             except OSError as error:
                 raise PgsoError(f"could not read {kind}: {label}: {path_error(given, error)}") from error
         raise PgsoError(f"missing {kind}: {label}")
-    resolved = pathlib.Path(found).resolve()
+    executable = resolved(pathlib.Path(found), f"{kind}: {label}")
     try:
-        usable = checked_is_file(resolved) and os.access(resolved, os.X_OK)
+        usable = checked_is_file(executable) and os.access(executable, os.X_OK)
     except OSError as error:
-        raise PgsoError(f"could not read {kind}: {label}: {path_error(resolved, error)}") from error
+        raise PgsoError(f"could not read {kind}: {label}: {path_error(executable, error)}") from error
     if not usable:
-        raise PgsoError(f"{kind} is not usable: {label}: {resolved}")
-    return resolved
+        raise PgsoError(f"{kind} is not usable: {label}: {executable}")
+    return executable
 
 
 COPY_CHUNK_BYTES = 1 << 20
@@ -277,9 +384,9 @@ def copy_file(
             # An interrupt stays as it is; only a copy error gets the note.
             if _remove_partial_copy(writer, destination) or not isinstance(error, PgsoError):
                 raise
-            raise PgsoError(
+            raise copy_notes(error, PgsoError(
                 f"{error}; the partial copy {display(str(destination))} could not be removed"
-            ) from error.__cause__
+            )) from error.__cause__
     finally:
         _close_quietly(reader)
 

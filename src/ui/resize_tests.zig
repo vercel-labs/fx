@@ -6418,6 +6418,83 @@ test "settled resize emits a replay_viewport pass" {
     try std.testing.expectEqual(before_replays + 1, h.metrics.debounced_resizes);
 }
 
+/// A shell printed one line on row 1 and left the cursor on the row below
+/// it; fx starts where `launch` puts it, or at the footer row without an
+/// answer, as `app_lifecycle.finishLaunchViewport` does. The empty rows
+/// between the shell's line and fx's first row, counting the rows that
+/// scrolled above the screen.
+fn emptyRowsBelowShellLine(h: *Harness, launch: *const shell_runtime.launch_cursor.LaunchCursor) !usize {
+    const shell_line = "$ fx --resume last";
+    h.vt.cursor_row = 1;
+    h.vt.cursor_col = 1;
+    try h.vt.feed(shell_line ++ "\r\n");
+    const start_row = if (launch.position) |position| position.row else h.shell.layout.content_bottom;
+    try h.initStartupViewport(start_row, 0);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "resumed turn\n", .subagent_status);
+    try h.renderTranscriptFrame();
+    const scrolled = try flushCountingScrolls(h);
+
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(h.alloc);
+    var row: u16 = 1;
+    while (row <= h.shell.layout.rows) : (row += 1) {
+        row_text.clearRetainingCapacity();
+        try h.vt.rowTextTrimmed(row, &row_text);
+        if (std.mem.find(u8, row_text.items, "resumed turn") != null) {
+            // The shell's line moved up by the rows that scrolled.
+            return @as(usize, row) + scrolled - 2;
+        }
+        if (row == 1 and scrolled == 0) {
+            try std.testing.expectEqualStrings(shell_line, row_text.items);
+        } else {
+            try std.testing.expectEqualStrings("", row_text.items);
+        }
+    }
+    return error.TestExpectedFxRow;
+}
+
+/// `Harness.flush`, and how many rows the bytes scrolled off the screen.
+fn flushCountingScrolls(h: *Harness) !u16 {
+    const total = try h.file.length(io_mod.getIo());
+    if (total <= h.read_offset) return 0;
+    const buf = try h.alloc.alloc(u8, @intCast(total - h.read_offset));
+    defer h.alloc.free(buf);
+    const n = try h.file.readPositionalAll(io_mod.getIo(), buf, h.read_offset);
+    var stats: vt_emulator.FeedStats = .{};
+    try h.vt.feedWithStats(buf[0..n], &stats);
+    h.read_offset += n;
+    try std.testing.expectEqual(@as(u16, 1), h.vt.scroll_top);
+    return stats.scroll_rows;
+}
+
+test "a launch cursor answer that comes 600 ms after the query puts fx right below the shell's text" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    var launch: shell_runtime.launch_cursor.LaunchCursor = .{};
+    const asked_ms: i64 = 50_000;
+    launch.noteAsked(asked_ms);
+    // The terminal answers 600 ms after the query, later than fx used to
+    // wait; fx gives up only when no time is left.
+    if (launch.remainingMs(asked_ms + 600) == 0) launch.giveUp(.no_answer);
+    for ("\x1b[2;1R\x1b[2;2R") |byte| launch.feed(byte);
+
+    try std.testing.expectEqual(@as(usize, 0), try emptyRowsBelowShellLine(&h, &launch));
+}
+
+test "a terminal that never answers the launch cursor query leaves fx at the footer row, and says why" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    var launch: shell_runtime.launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(50_000);
+    try std.testing.expectEqual(@as(i32, 0), launch.remainingMs(50_000 + shell_runtime.launch_cursor.cursor_reply_deadline_ms));
+    launch.giveUp(.no_answer);
+
+    // The one case where fx writes rows it did not mean, which it traces as
+    // `launch_cursor_unknown` with this reason.
+    try std.testing.expectEqual(shell_runtime.launch_cursor.Miss.no_answer, launch.miss.?);
+    try std.testing.expectEqual(@as(usize, h.shell.layout.content_bottom - 2), try emptyRowsBelowShellLine(&h, &launch));
+}
+
 test "settled resize reflows recorded entries instead of a poisoned cache" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 48, 16, 4);
@@ -13972,6 +14049,234 @@ fn fillRowBlank(screen: *FillScrollback, row: u16) !bool {
     try screen.grid.rowTextTrimmed(row, &text);
     return text.items.len == 0;
 }
+
+/// The frames that replay history into the transcript band, each made the
+/// way the planner makes it (`planTranscriptScroll`): the replay clears the
+/// band's rows, writes the history rows, and the paint draws the view.
+const BandReplayKind = enum {
+    /// A resumed fill's slice of rows owed behind the live view.
+    catch_up_behind_view,
+    /// The repaint after a rewrite that a published projection held
+    /// (`normal_buffer_recovery_pending`).
+    normal_buffer_recovery,
+    /// A taller footer that displaces rows into history (`geometry_rebase`).
+    footer_growth,
+    /// A taller footer on the first frame after a takeover, whose replay
+    /// writes one history slice: fewer rows than the area holds.
+    footer_growth_after_takeover,
+    /// Rows owed to scrollback at the view, not behind it, as a finality
+    /// hold leaves them (`history_catchup_pending`).
+    catch_up_at_view,
+};
+
+/// The cases one kind's sweep ran: every cut, by the phase it fell in.
+const BandReplaySweep = struct {
+    cuts: usize = 0,
+    phases: [std.enums.values(FrameCutPhase).len]usize = @splat(0),
+};
+
+/// Brings `h` to a stable anchor whose next frame is a band replay of
+/// `kind`, over rows with a blank row after each, so the area's top row is
+/// blank in some frames. `shifted` adds one more blank row first, which
+/// moves every row of the view by one: of the two, one view starts at a
+/// blank row.
+fn setUpBandReplay(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt, kind: BandReplayKind, shifted: bool) !void {
+    const alloc = h.alloc;
+    try h.shell.initViewport(&h.metrics, 1);
+    if (kind == .catch_up_behind_view) {
+        h.shell.history_slice_bytes = 1024;
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &h.shell, 0, 1);
+        defer projection.deinit();
+        if (shifted) _ = try projection.appendRawClassified("\n", .unknown_raw);
+        for (0..60) |i| {
+            var buf: [64]u8 = undefined;
+            _ = try projection.appendRawClassified(try std.mem.print(&buf, "history row {d:0>5} with some words\n\n", .{i}), .unknown_raw);
+        }
+        try projection.finalize();
+        projection.install(&h.shell);
+        var frames: usize = 0;
+        while (h.shell.transcriptCommitDiagnostic().state != .stable or !fillRowsOwedBehindView(h)) : (frames += 1) {
+            if (frames >= 5) return error.TestNoRowsOwedBehindView;
+            try fillFrame(h, screen, input, approval);
+        }
+        return;
+    }
+    if (kind == .normal_buffer_recovery or kind == .footer_growth_after_takeover) {
+        // While the full transcript owns the screen no inline frame runs,
+        // so rows that land then reach no scrollback, and the anchor owes a
+        // normal-buffer recovery when it closes. The first inline frame
+        // after it replays them from the anchor's history offset.
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "item 0\n\n", .unknown_raw);
+        try fillFrame(h, screen, input, approval);
+        for (1..6) |i| {
+            var buf: [32]u8 = undefined;
+            const blank_after: []const u8 = if (shifted and i == 5) "" else "\n";
+            _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&buf, "item {d}\n{s}", .{ i, blank_after }), .unknown_raw);
+        }
+        h.shell.transcript_commit_state.stable.normal_buffer_recovery_pending = true;
+        if (kind == .footer_growth_after_takeover) {
+            h.shell.history_slice_bytes = 24;
+            for (0..2 * @as(usize, h.shell.layout.cols)) |_| try input.insertionState().insertByte(alloc, 'k');
+        }
+        return;
+    }
+    for (0..12) |i| {
+        var buf: [32]u8 = undefined;
+        const blank_after: []const u8 = if (shifted and i == 11) "" else "\n";
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&buf, "item {d}\n{s}", .{ i, blank_after }), .unknown_raw);
+        if (i % 3 == 2) try fillFrame(h, screen, input, approval);
+    }
+    var frames: usize = 0;
+    while (!try fillWritten(h)) : (frames += 1) {
+        if (frames >= 20) return error.TestFillNeverFinished;
+        try fillFrame(h, screen, input, approval);
+    }
+    switch (kind) {
+        .catch_up_behind_view, .normal_buffer_recovery, .footer_growth_after_takeover => unreachable,
+        .footer_growth => for (0..2 * @as(usize, h.shell.layout.cols)) |_| try input.insertionState().insertByte(alloc, 'k'),
+        .catch_up_at_view => {
+            const anchor = &h.shell.transcript_commit_state.stable;
+            try std.testing.expectEqual(anchor.visual_offset, anchor.history_visual_offset);
+            anchor.history_catchup_pending = true;
+            _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "item 12\n\n", .unknown_raw);
+        },
+    }
+}
+
+/// After a cut frame, three live rows land, each with the frame it asks
+/// for, so the first recovery frame appends them; then frames run until
+/// every row is written, and scrollback and the screen must hold every row
+/// of the store once, in order.
+fn expectLiveRowsAfterCutLandOnce(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt) !void {
+    for ([_][]const u8{ "live A\n", "live B\n", "live C\n" }) |row| {
+        _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, row, .unknown_raw);
+        try fillFrame(h, screen, input, approval);
+    }
+    var frames: usize = 0;
+    while (!try fillWritten(h)) : (frames += 1) {
+        if (frames >= 40) return error.TestLiveRowsNeverWritten;
+        try fillFrame(h, screen, input, approval);
+    }
+    try expectFillScrollbackIsStore(h, screen, &.{});
+}
+
+/// Cuts the band replay of `kind` after every byte count below its length,
+/// each on a fresh terminal, and checks after each that live rows land once
+/// and every row of the store is in scrollback or on screen once.
+fn sweepBandReplayCuts(kind: BandReplayKind, shifted: bool) !BandReplaySweep {
+    const alloc = std.testing.allocator;
+    const frame_len = len: {
+        var h = try Harness.init(alloc, 40, 12, 4);
+        defer h.deinit();
+        var screen = try FillScrollback.init(40, 12);
+        defer screen.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        try setUpBandReplay(&h, &screen, &input, &approval, kind, shifted);
+        var record = RecordFrameSink{ .file = h.file };
+        defer record.deinit();
+        h.shell.test_frame_sink = record.sink();
+        defer h.shell.test_frame_sink = null;
+        try fillFrame(&h, &screen, &input, &approval);
+        if (h.last_frame.document_append_clear_rows == null) return error.TestNotABandReplay;
+        break :len record.bytes.items.len;
+    };
+    var sweep: BandReplaySweep = .{};
+    var accept: usize = 0;
+    while (accept < frame_len) : (accept += 1) {
+        errdefer std.debug.print("{t} shifted={}: band replay cut after {d} of {d} bytes\n", .{ kind, shifted, accept, frame_len });
+        var h = try Harness.init(alloc, 40, 12, 4);
+        defer h.deinit();
+        var screen = try FillScrollback.init(40, 12);
+        defer screen.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        try setUpBandReplay(&h, &screen, &input, &approval, kind, shifted);
+        var cut = PartialFrameSink{ .file = h.file, .accept = accept, .owed = &h.shell.terminal_owed };
+        h.shell.test_frame_sink = cut.sink();
+        try fillFrame(&h, &screen, &input, &approval);
+        h.shell.test_frame_sink = null;
+        try std.testing.expectEqual(frame_len, cut.offered);
+        if (h.last_frame.document_append_clear_rows == null) return error.TestNotABandReplay;
+        const frame_cut = h.last_frame.cut orelse return error.TestReplayNotCut;
+        sweep.cuts += 1;
+        sweep.phases[@backingInt(frame_cut.phase)] += 1;
+        try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+    }
+    return sweep;
+}
+
+/// Sweeps the band replay of `kind`, over both row parities, and checks
+/// that the sweep reached the document and the paint.
+fn expectBandReplaySweep(kind: BandReplayKind) !void {
+    for ([_]bool{ false, true }) |shifted| {
+        const sweep = try sweepBandReplayCuts(kind, shifted);
+        errdefer std.debug.print("{t} shifted={}: {d} cuts, by phase {any}\n", .{ kind, shifted, sweep.cuts, sweep.phases });
+        try std.testing.expect(sweep.phases[@backingInt(FrameCutPhase.paint)] > 0);
+        try std.testing.expect(sweep.phases[@backingInt(FrameCutPhase.document_append)] > 0);
+    }
+}
+
+// A band replay clears the band before its paint, so only the rows its
+// paint left equal to the frame's target are on screen. A cut anywhere, in
+// its paint too, must leave an endpoint at or above the first row that is
+// not, so every row reaches scrollback once.
+
+test "a replay after a takeover cut at the start of its paint over a blank top row keeps every row once" {
+    // The replay writes the three rows the takeover left owed, which scroll
+    // into scrollback, and its clear leaves the band erased under the
+    // paint. A cut before the paint's first byte keeps the area's top row,
+    // blank in both the band and the frame's view, and nothing below it:
+    // the endpoint must be the row under it, not the view's last row.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try setUpBandReplay(&h, &screen, &input, &approval, .normal_buffer_recovery, false);
+    var cut = PartialFrameSink{ .file = h.file, .accept = 98, .owed = &h.shell.terminal_owed };
+    h.shell.test_frame_sink = cut.sink();
+    try fillFrame(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+    const frame_cut = h.last_frame.cut orelse return error.TestReplayNotCut;
+    const top = h.shell.committed_frame_layout.transcript_area.top;
+    try std.testing.expect(h.last_frame.document_append_clear_rows != null);
+    try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
+    try std.testing.expect(frame_cut.band_kept_by_paint);
+    try std.testing.expectEqual(top + 1, frame_cut.first_row_off_frame);
+    try std.testing.expect(try fillRowBlank(&screen, top));
+    try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+}
+
+test "a resumed fill's slice cut after any byte, then live rows, keeps every row once" {
+    try expectBandReplaySweep(.catch_up_behind_view);
+}
+
+test "a replay after a takeover cut after any byte, then live rows, keeps every row once" {
+    try expectBandReplaySweep(.normal_buffer_recovery);
+}
+
+test "a replay of rows a taller footer displaced cut after any byte, then live rows, keeps every row once" {
+    try expectBandReplaySweep(.footer_growth);
+}
+
+test "a replay of rows a taller footer displaced after a takeover cut after any byte, then live rows, keeps every row once" {
+    try expectBandReplaySweep(.footer_growth_after_takeover);
+}
+
+test "a replay of rows owed at the view cut after any byte, then live rows, keeps every row once" {
+    try expectBandReplaySweep(.catch_up_at_view);
+}
+
+const FrameCutPhase = @FieldType(render_engine.terminal_diff.FrameCut, "phase");
 
 test "a cut frame after an invalid state leaves no row known at the area's top" {
     // An invalid state trusts nothing on the screen, so a frame the terminal

@@ -489,11 +489,7 @@ pub const Auth = struct {
                 a.revoke_key = 0;
             };
         };
-        a.dropTokens();
-        a.rejection_status = 0;
-        a.refusal = null;
-        // With no login, the next 401 asks for a sign-in again.
-        a.announced = .none;
+        a.forgetLogin();
         try a.actions.append(a.gpa, .save);
         try a.stepFlow(.signed_out);
         try a.stepGate(.signed_out);
@@ -503,10 +499,7 @@ pub const Auth = struct {
     /// nothing is revoked and nothing is saved, so the login the store holds
     /// stays as it was. Registrations stay.
     pub fn discardLogin(a: *Auth) Error!void {
-        a.dropTokens();
-        a.rejection_status = 0;
-        a.refusal = null;
-        a.announced = .none;
+        a.forgetLogin();
         try a.stepFlow(.signed_out);
         try a.stepGate(.signed_out);
     }
@@ -604,9 +597,7 @@ pub const Auth = struct {
             .authorize => |mask| try a.authorize(mask),
             .redeem => try a.redeem(),
             .drop_token => {
-                a.dropTokens();
-                a.rejection_status = 0;
-                a.refusal = null;
+                a.forgetLogin();
                 try a.actions.append(a.gpa, .save);
                 try a.stepGate(.signed_out);
             },
@@ -910,6 +901,17 @@ pub const Auth = struct {
         const lifetime_ms: ?i64 = if (token.expires_in) |s| @as(i64, @intCast(@min(s, std.math.maxInt(i32)))) * 1000 else null;
         a.expires_at_ms = if (lifetime_ms) |ms| a.now() +| ms else null;
         a.skew_ms = if (lifetime_ms) |ms| @min(30_000, @divTrunc(ms, 2)) else 30_000;
+    }
+
+    /// Forgets the login: its tokens, the refusal and the 401 that ended it,
+    /// and that a sign-in was asked for, so with no login the next 401 asks
+    /// for one again. A sign-out, a discarded login, and an issuer change
+    /// all end the login this way.
+    fn forgetLogin(a: *Auth) void {
+        a.dropTokens();
+        a.rejection_status = 0;
+        a.refusal = null;
+        a.announced = .none;
     }
 
     fn dropTokens(a: *Auth) void {
@@ -1252,7 +1254,6 @@ test "a sign-in at a new authorization server forgets the refused refresh and th
     try testing.expectEqual(@as(?Rejected, null), a.rejection());
     // A 401 after it, to a request that carried no login, asks for a sign-in with no refusal named.
     a.actions.clearRetainingCapacity();
-    a.announced = .none;
     try a.announce(false);
     const asked = neededSignIn(&a) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(?oauth.Refusal, null), asked.refused);

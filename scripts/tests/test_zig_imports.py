@@ -237,9 +237,9 @@ class ReaderTests(unittest.TestCase):
         facts = zig_facts.read_text(source, code=True, strings=True)
         self.assertEqual(len(source), len(facts.strings))
         self.assertTrue(all(shown in (byte, " ") if byte != "\n" else shown == "\n" for byte, shown in zip(source, facts.strings)))
-        self.assertEqual(['"x // y"', "", "\\\\tmux ls", "", "", ""], [line.strip() for line in facts.strings.split("\n")])
+        self.assertEqual(['"x // y"', "", "\\\\tmux ls", "", "", ""], [line.strip() for line in zig_text.lines(facts.strings)])
         # The code view is its other side: no string, char, or comment.
-        self.assertEqual(["const a =         ;", "const b =", "", ";", "const c =    ;", ""], [line.rstrip() for line in facts.code.split("\n")])
+        self.assertEqual(["const a =         ;", "const b =", "", ";", "const c =    ;", ""], [line.rstrip() for line in zig_text.lines(facts.code)])
 
     def test_hex_escapes_are_bytes_as_zig_reads_them(self) -> None:
         self.assertEqual([(1, "\u00e9.zig")], self.read('const e = @import("\\xc3\\xa9.zig");\n'))
@@ -417,8 +417,8 @@ def is_zig_text(node: ast.AST, text_names: set[str]) -> bool:
     if isinstance(called.value, ast.Name) and called.value.id == "zig_text":
         return called.attr in ("read", "decode")
     # `.text(path)`, with its path given by position, as `path=`, or in a
-    # `**` that can carry it.
-    return called.attr == "text" and bool(node.args or any(keyword.arg in ("path", None) for keyword in node.keywords))
+    # `**` that can carry it; a dict written in place counts by its keys.
+    return called.attr == "text" and bool(node.args or any(name in ("path", None) for name, _ in keyword_items(node)))
 
 
 def scope_body(scope: ast.AST) -> list[ast.AST]:
@@ -478,18 +478,23 @@ def annotated_facts(scope: ast.AST | None) -> set[str]:
 
 def reads_facts(node: ast.AST, map_names: set[str]) -> bool:
     """Whether `node` is what `zig_facts.read` gives, each path's Facts, or a
-    name bound to it."""
+    name bound to it. check_libfx_boundary's `facts_of` gives the same."""
     if isinstance(node, ast.Name):
         return node.id in map_names
-    return isinstance(node, ast.Call) and ast.unparse(node.func) == "zig_facts.read"
+    return isinstance(node, ast.Call) and ast.unparse(node.func) in ("zig_facts.read", "facts_of")
 
 
 def is_facts(node: ast.AST, facts_names: set[str], map_names: set[str]) -> bool:
     """Whether `node` is a `zig_facts.Facts`, or holds them for a loop: a
-    name bound to one, an item or a `.get` of what `zig_facts.read` gives, or
-    its `.values()` or `.items()`."""
+    name bound to one, a call of `zig_facts.read_text` or of a `.facts_of`
+    such as check_boundaries' `Tree.facts_of`, an item or a `.get` of what
+    `zig_facts.read` gives, or its `.values()` or `.items()`."""
     if isinstance(node, ast.Name):
         return node.id in facts_names
+    if isinstance(node, ast.Call) and ast.unparse(node.func) == "zig_facts.read_text":
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "facts_of":
+        return True
     if isinstance(node, ast.Subscript):
         return reads_facts(node.value, map_names)
     return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "values", "items") and reads_facts(node.func.value, map_names)
@@ -498,7 +503,7 @@ def is_facts(node: ast.AST, facts_names: set[str], map_names: set[str]) -> bool:
 def text_names_in(nodes: list[ast.AST], texts: set[str], facts: set[str], maps: set[str]) -> tuple[set[str], set[str], set[str]]:
     """The names that `nodes` bind to Zig text, to Facts, and to what
     `zig_facts.read` gives, from the names already known to hold each. The
-    `.code` of a Facts is Zig text."""
+    `.code` and `.strings` of a Facts are Zig text."""
     maps = names_bound_in(nodes, maps, reads_facts)
     facts = names_bound_in(nodes, facts, lambda node, names: is_facts(node, names, maps))
     texts = names_bound_in(nodes, texts, lambda node, names: zig_code(node, names, facts, maps))
@@ -507,8 +512,8 @@ def text_names_in(nodes: list[ast.AST], texts: set[str], facts: set[str], maps: 
 
 def zig_code(node: ast.AST, text_names: set[str], facts_names: set[str], map_names: set[str]) -> bool:
     """Whether `node` is Zig source as text (`is_zig_text`), or the `.code`
-    of a `zig_facts.Facts`."""
-    if isinstance(node, ast.Attribute) and node.attr == "code":
+    or `.strings` of a `zig_facts.Facts`."""
+    if isinstance(node, ast.Attribute) and node.attr in ("code", "strings"):
         return is_facts(node.value, facts_names, map_names)
     return is_zig_text(node, text_names)
 
@@ -657,10 +662,20 @@ class ZigTextTests(unittest.TestCase):
                 for key in read:
                     key.code.split("\\n")
                 zig_facts.read(root, paths)["b.zig"].code.split(sep="\\n")
+            def h(data):
+                facts = zig_facts.read_text(data, code=True, strings=True)
+                facts.strings.split("\\n")
+                zig_facts.read_text(data, code=True).code.splitlines()
+            def k(tree, source, repo, sources):
+                facts = tree.facts_of(source, code=True, strings=True)
+                facts.strings.split("\\n")
+                tree.facts_of(source, code=True).code.splitlines()
+                for path, each in facts_of(repo, sources).items():
+                    each.code.split("\\n")
             """
         ).encode()
         self.assertEqual(
-            ["s.py:3: split", "s.py:5: splitlines", "s.py:9: split", "s.py:12: splitlines", "s.py:14: split", "s.py:16: splitlines", "s.py:19: split"],
+            ["s.py:3: split", "s.py:5: splitlines", "s.py:9: split", "s.py:12: splitlines", "s.py:14: split", "s.py:16: splitlines", "s.py:19: split", "s.py:22: split", "s.py:23: splitlines", "s.py:26: split", "s.py:27: splitlines", "s.py:29: split"],
             zig_text_reads(source, "s.py"),
         )
 
@@ -766,11 +781,20 @@ class ZigTextTests(unittest.TestCase):
                 tree.text().splitlines()
                 tree.text(encoding="utf-8").splitlines()
                 tree.text(**options).splitlines()
+                tree.text(**{"encoding": "utf-8"}).splitlines()
+                tree.text(**{"path": source}).splitlines()
+                tree.text(**{}).splitlines()
+                tree.text(**{key: source}).splitlines()
             """
         ).encode()
         # Only a path counts, not another keyword, but a `**` can carry the
-        # path (the #4880 gate).
-        self.assertEqual(["t.py:3: splitlines", "t.py:4: splitlines", "t.py:7: splitlines"], zig_text_reads(source, "t.py"))
+        # path (the #4880 gate). A dict written in place counts by its keys,
+        # and a key that is not a written string can be `path` (the deep
+        # review of #4915).
+        self.assertEqual(
+            ["t.py:3: splitlines", "t.py:4: splitlines", "t.py:7: splitlines", "t.py:9: splitlines", "t.py:11: splitlines"],
+            zig_text_reads(source, "t.py"),
+        )
 
     def test_the_check_looks_in_every_scope_and_every_binding(self) -> None:
         # The deep review of #4418: reads in a class body or a lambda, and
@@ -875,16 +899,20 @@ def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
     emit_progress writes no raw text: it shows its message through
     entry_text itself, whatever its sink."""
     function = call.func
-    if isinstance(function, ast.Name) and function.id == "print" and any(keyword.arg == "file" and is_stderr(keyword.value) for keyword in call.keywords):
+    keywords = keyword_items(call)
+    # `file=sys.stderr`, also in a dict written after `**`, by its key or by
+    # a key that is not a written string, which can be `file`.
+    if isinstance(function, ast.Name) and function.id == "print" and any(name in ("file", None) and is_stderr(value) for name, value in keywords):
         # `**options` can hold `sep` or `end`, so it counts as text too; a
         # dict written in place counts by its `sep` and `end` entries.
-        return list(call.args) + [value for name, value in keyword_items(call) if name in ("sep", "end", None)]
+        return list(call.args) + [value for name, value in keywords if name in ("sep", "end", None) and not is_stderr(value)]
     if isinstance(function, ast.Attribute) and function.attr == "write" and is_stderr(function.value):
         return list(call.args)
-    sink_keyword = any(keyword.arg is not None and is_stderr(keyword.value) for keyword in call.keywords)
+    sink_keyword = any(is_stderr(value) for _, value in keywords)
     if sink_keyword or any(is_stderr(argument) for argument in call.args):
-        # By its name or through its module, as `runner.emit_progress`.
-        if (isinstance(function, ast.Name) and function.id == "emit_progress") or (isinstance(function, ast.Attribute) and function.attr == "emit_progress"):
+        # By its name or through its module, as `runner.emit_progress`; a
+        # method of another object with the same name is not trusted.
+        if (isinstance(function, ast.Name) and function.id == "emit_progress") or (isinstance(function, ast.Attribute) and function.attr == "emit_progress" and isinstance(function.value, ast.Name) and function.value.id == "runner"):
             return []
         texts = [argument for argument in call.args if not is_stderr(argument)]
         # A keyword's value is text too, but for `show`'s own `give_up`,
@@ -893,7 +921,7 @@ def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
         # `give_up` counts.
         is_show = (isinstance(function, ast.Name) and function.id == "show") or (isinstance(function, ast.Attribute) and function.attr == "show")
         # A dict written after `**` counts by its entries, as for `print`.
-        return texts + [value for name, value in keyword_items(call) if not is_stderr(value) and not (is_show and name == "give_up")]
+        return texts + [value for name, value in keywords if not is_stderr(value) and not (is_show and name == "give_up")]
     if (isinstance(function, ast.Name) and function.id == "SystemExit") or ast.unparse(function) == "sys.exit":
         return [argument for argument in call.args if not is_status(argument)]
     return None
@@ -910,7 +938,8 @@ def shown_safely(text: ast.AST, safe_names: set[str]) -> bool:
     """Whether `text` holds no outside text that display() did not show: a
     written string or number, a name that holds only such text
     (`safe_names`), the module's doc, a display() call or a call of
-    `scripts/pgso/runner.py` display_text(), which is display() with the line
+    `scripts/pgso/runner.py` display_line(), which is display() of one line,
+    display_text(), which is display() with the line
     breaks and tabs kept, or of its entry_text(), which is display_text()
     with each later line behind a gutter, or an f-string, a
     sum, or a conditional made of those, where a part that formats a whole
@@ -1079,6 +1108,19 @@ class StderrTests(unittest.TestCase):
             # for any sink, and only the escaping modules are trusted.
             "show(sink=sys.stderr, **{'text': raw})": 'import sys\ndef f(raw):\n    show(sink=sys.stderr, **{"text": raw})\n',
             "print(other.display(raw), file=sys.stderr)": 'import sys\ndef f(other, raw):\n    print(other.display(raw), file=sys.stderr)\n',
+            # The deep review of #4915: the stderr sink in a written dict, an
+            # emit_progress of another object, display_line of another
+            # object, and dict entries with no written key.
+            "print(raw, **{'file': sys.stderr})": 'import sys\ndef f(raw):\n    print(raw, **{"file": sys.stderr})\n',
+            "print('ok', **{'file': sys.stderr, 'sep': raw})": 'import sys\ndef f(raw):\n    print("ok", **{"file": sys.stderr, "sep": raw})\n',
+            "print(raw, **{key: sys.stderr})": 'import sys\ndef f(raw, key):\n    print(raw, **{key: sys.stderr})\n',
+            "show(**{'sink': sys.stderr, 'text': raw})": 'import sys\ndef f(raw):\n    show(**{"sink": sys.stderr, "text": raw})\n',
+            "other.emit_progress(raw, sink=sys.stderr)": 'import sys\ndef f(other, raw):\n    other.emit_progress(raw, sink=sys.stderr)\n',
+            "print(other.display_line(raw), file=sys.stderr)": 'import sys\ndef f(other, raw):\n    print(other.display_line(raw), file=sys.stderr)\n',
+            "print('ok', file=sys.stderr, **{key: raw})": 'import sys\ndef f(key, raw):\n    print("ok", file=sys.stderr, **{key: raw})\n',
+            "print('ok', file=sys.stderr, **{**other})": 'import sys\ndef f(other):\n    print("ok", file=sys.stderr, **{**other})\n',
+            "show(sink=sys.stderr, **{key: raw})": 'import sys\ndef f(key, raw):\n    show(sink=sys.stderr, **{key: raw})\n',
+            "show(sink=sys.stderr, **{**other})": 'import sys\ndef f(other):\n    show(sink=sys.stderr, **{**other})\n',
         }
         for name, source in raw.items():
             with self.subTest(raw=name):
@@ -1106,6 +1148,14 @@ class StderrTests(unittest.TestCase):
             "show(sink=sys.stderr, **{'text': 'plain'})": 'import sys\ndef f():\n    show(sink=sys.stderr, **{"text": "plain"})\n',
             "show(sys.stderr, **{'give_up': stop, 'text': 'plain'})": 'import sys\ndef f(stop):\n    show(sys.stderr, **{"give_up": stop, "text": "plain"})\n',
             "print('ok', file=sys.stderr, **{'flush': flag})": 'import sys\ndef f(flag):\n    print("ok", file=sys.stderr, **{"flush": flag})\n',
+            # The deep review of #4915: display_line, by its name and through
+            # its module, an empty written dict, and the sink in one.
+            "print(display_line(raw), file=sys.stderr)": 'import sys\ndef f(raw):\n    print(display_line(raw), file=sys.stderr)\n',
+            "print(runner.display_line(raw), file=sys.stderr)": 'import sys\ndef f(raw):\n    print(runner.display_line(raw), file=sys.stderr)\n',
+            "print('ok', file=sys.stderr, **{})": 'import sys\ndef f():\n    print("ok", file=sys.stderr, **{})\n',
+            "show(sink=sys.stderr, text='plain', **{})": 'import sys\ndef f():\n    show(sink=sys.stderr, text="plain", **{})\n',
+            "print('ok', **{'file': sys.stderr})": 'import sys\ndef f():\n    print("ok", **{"file": sys.stderr})\n',
+            "show(**{'sink': sys.stderr, 'text': display_line(raw)})": 'import sys\ndef f(raw):\n    show(**{"sink": sys.stderr, "text": display_line(raw)})\n',
         }
         for name, source in safe.items():
             with self.subTest(safe=name):

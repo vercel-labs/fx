@@ -2729,8 +2729,11 @@ not drop the cached prompt):
   the folder before the open, without the lock, and a session that works in
   another existing folder, and that no other fx holds, ends the read with a
   question: Enter or y restarts fx as `fx --resume <id>` in that folder, n
-  opens it here with the line that says it moved, and Esc goes back. While
-  the question shows, nothing holds or moves the session. The restart is
+  opens it here with the line that says it moved, and Esc goes back, as an
+  arrow key, a scope change, or a list that loads again does. An edit or a
+  paste changes nothing while it shows, as typed text does, so its answer
+  acts on the row it asked on. While the question shows, nothing holds or
+  moves the session. The restart is
   refused while another instance is open or a turn runs, which it would
   stop (`tests/tla/session_picker/SessionOpen.tla` NoMoveBeforeAnswer,
   AskHoldsNothing, NoRestartOverWork). A restart, not a move of the live
@@ -2745,7 +2748,20 @@ not drop the cached prompt):
   there would (`FolderRelaunch.restartArgs`, `Agent.permission_mode_chosen`). A mode the launch names wins over an
   agent profile's own, the launch profile's and the one a resumed session
   restores, as `--model` wins over a profile's model
-  (`app_profile_runtime` `applyLaunchMode`).
+  (`app_profile_runtime` `applyLaunchMode`), for every instance of the
+  launch's own: the first, the `--instances` ones, a resumed group's, and a
+  `/launch` with no profile name. An instance a `/launch <name>` starts runs
+  in that profile's own mode, even when the name is the launch profile's,
+  since the person named it (`app_instances_runtime` `Starter`).
+
+  ACP stays client-led: a `cwd` that exists still wins on `session/load`
+  and `session/resume` (D43), and one that names no folder opens a saved
+  session in the folder `fx acp` started in, whatever folder an earlier
+  session bound, instead of refusing, with the line that
+  names both as an agent message after the replay, the channel of the other
+  restore notices (`src/acp/sessions.zig` `sendGoneCwdNotice`); a session
+  that is not saved, a restore while the folder `fx acp` started in is gone
+  too, and `session/new` still refuse it.
 
   A terminal launch that names a session (`fx --resume <id>`, `fx -r <id>`,
   `fx session resume <id>`, or `fx -r <folder>` once it names an id) reads

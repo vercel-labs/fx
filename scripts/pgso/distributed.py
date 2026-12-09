@@ -10,7 +10,6 @@ import os
 import pathlib
 import re
 import sys
-import uuid
 from collections.abc import Mapping, Sequence
 
 from scripts import child_process
@@ -36,13 +35,16 @@ from scripts.pgso.model import (
     read_sha256,
     read_text,
     resolve_executable,
+    resolved,
     sha256_file,
     verify_identity,
+    write_text_replacing,
 )
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     PipelinePaths,
     apply_profile,
+    collect_cold_rodata_exclude_functions,
     collect_no_merge_functions,
     exempt_cold_startup_functions,
     link_candidate,
@@ -405,13 +407,7 @@ def aggregate_measurement_shards(
 
 
 def _write_json(path: pathlib.Path, payload: Mapping[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    temporary.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
+    write_text_replacing(path, json.dumps(payload, indent=2, sort_keys=True) + "\n", path.name)
 
 
 def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
@@ -427,7 +423,7 @@ def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
 
 
 def _fresh_directory(path: pathlib.Path) -> pathlib.Path:
-    path = path.resolve()
+    path = resolved(path, "output directory")
     try:
         # exists() is False on Python 3.14 for a path it cannot check.
         found = present(path)
@@ -581,7 +577,7 @@ def collect_startup_profiles(
     missing = sorted(set(expected_names) - set(found))
     if missing:
         raise PgsoError("missing startup profile: " + ", ".join(missing))
-    destination.mkdir(parents=True, exist_ok=True)
+    make_folder(destination, "startup profile folder")
     for name, (profile, _digest) in found.items():
         copy_file(profile, destination / f"{name}.profdata", f"{name} startup profile", f"{name} startup profile copy")
     return {name: found[name][1] for name in expected_names}
@@ -927,8 +923,12 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
     _require_version("tmux", "", "tmux", log_dir / "tmux-version.json")
     names = _parse_names(arguments.scenarios)
     selected = select_corpus(corpus, "training", names)
+    raw_exclude = getattr(toolchain.platform, "STARTUP_EXCLUDE_SCENARIOS", None)
+    startup_profile_scenarios = (
+        raw_exclude if isinstance(raw_exclude, tuple) else toolchain.platform.STARTUP_SCENARIOS
+    )
     startup_scenarios = shard_startup_scenarios(
-        toolchain.platform.STARTUP_SCENARIOS,
+        startup_profile_scenarios,
         names,
     )
     startup_profile_dir = output / "profiles" / "startup"
@@ -958,9 +958,9 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "artifact_sha256": instrumented_hash,
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(result),
-            "profile_sha256": sha256_file(output / "profile.profdata"),
+            "profile_sha256": read_sha256(output / "profile.profdata", "training shard profile"),
             "startup_profiles": {
-                name: sha256_file(startup_profile_dir / f"{name}.profdata")
+                name: read_sha256(startup_profile_dir / f"{name}.profdata", "startup profile")
                 for name in startup_scenarios
             },
         }
@@ -1025,10 +1025,14 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     if merged_count != len(documents):
         raise PgsoError("distributed profile merge count mismatch")
     startup_scenarios = toolchain.platform.STARTUP_SCENARIOS
+    raw_exclude = getattr(toolchain.platform, "STARTUP_EXCLUDE_SCENARIOS", None)
+    startup_exclude_scenarios = (
+        raw_exclude if isinstance(raw_exclude, tuple) else startup_scenarios
+    )
     startup_profiles = collect_startup_profiles(
         manifest_paths,
         documents,
-        startup_scenarios,
+        startup_exclude_scenarios,
         paths.startup_profiles,
     )
 
@@ -1061,7 +1065,14 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         toolchain,
         paths,
         benchmark_profiles=benchmark_profiles,
-        startup_scenarios=startup_scenarios,
+        startup_scenarios=startup_exclude_scenarios,
+    )
+    cold_rodata_exclude = collect_cold_rodata_exclude_functions(
+        toolchain,
+        paths,
+        no_merge_functions=no_merge_functions,
+        instrumented_binary=seed_paths.instrumented_binary,
+        repo_root=REPO_ROOT,
     )
     apply_profile(
         toolchain,
@@ -1070,6 +1081,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         opt_size_functions=paths.startup_exempt if startup_scenarios else None,
         no_outline_functions=paths.startup_order if startup_scenarios else None,
         no_merge_functions=no_merge_functions,
+        cold_rodata_exclude_functions=cold_rodata_exclude,
     )
     link_candidate(toolchain, paths)
     linked_benchmarks = relink_profile_linked_benchmarks(
@@ -1355,7 +1367,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     if not isinstance(training, dict):
         raise PgsoError("candidate manifest is missing aggregated training evidence")
     destination = output / "candidate" / "fx"
-    destination.parent.mkdir(parents=True)
+    make_folder(destination.parent, "aggregated candidate folder", exist_ok=False)
     copy_executable(candidate_paths.candidate_binary, destination, "candidate binary", "aggregated candidate binary")
     if read_sha256(destination, "aggregated candidate binary") != candidate_hash:
         raise PgsoError("aggregated candidate hash changed during copy")
@@ -1483,7 +1495,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         output = getattr(arguments, "output_dir", None)
         if isinstance(output, pathlib.Path):
             try:
-                output.mkdir(parents=True, exist_ok=True)
+                make_folder(output, "output directory")
                 failure = output / "failure.json"
                 _write_json(
                     failure,
@@ -1495,9 +1507,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "error": error_with_notes(error),
                     },
                 )
-            except OSError as write_error:
+            except (OSError, PgsoError) as write_error:
                 # The error still prints when its record cannot be written.
-                show(sys.stderr, f"Distributed PGSO could not write failure.json: {entry_text(str(write_error))}\n")
+                show(sys.stderr, f"Distributed PGSO could not record the failure: {entry_text(error_with_notes(write_error))}\n")
         show(sys.stderr, f"Distributed PGSO failed: {entry_text(error_with_notes(error))}\n")
         return 1
 
