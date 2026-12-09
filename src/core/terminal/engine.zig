@@ -3810,16 +3810,8 @@ fn writeSgrWithoutColors(out: *std.Io.Writer, params: []const u8) !void {
             30...37, 39, 40...47, 49, 59, 90...97, 100...107 => continue,
             38, 48, 58 => {
                 // `38;5;N` and `38;2;R;G;B`; the colon form holds its own
-                // operands. The mode is read by value, as `applySgr` reads
-                // it, so the `05;1` of `38;05;1` goes with its color.
-                if (head.len == group.len) {
-                    const mode = std.fmt.parseUnsigned(u16, groups.peek() orelse "", 10) catch 0;
-                    color_operands = switch (mode) {
-                        5 => 2,
-                        2 => 4,
-                        else => 0,
-                    };
-                }
+                // operands.
+                if (head.len == group.len) color_operands = semicolonColorOperands(groups.rest());
                 continue;
             },
             else => {},
@@ -3829,6 +3821,27 @@ fn writeSgrWithoutColors(out: *std.Io.Writer, params: []const u8) !void {
         kept += 1;
     }
     if (kept > 0) try out.writeByte('m');
+}
+
+/// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
+/// no colon, belong to its color, as `Grid.extendedColorAt` takes them: 2 for
+/// `5;N` and 4 for `2;R;G;B` when that many are there, the mode read by
+/// value, so the `05;1` of `38;05;1` goes with its color. None otherwise, so
+/// the parameters after a color cut short count on their own, such as the 0
+/// that resets in `38;02;1;0`. A mode with a colon is no semicolon mode. It
+/// reads at most 4 parameters, however long `rest` is.
+fn semicolonColorOperands(rest: []const u8) usize {
+    var groups = std.mem.splitScalar(u8, rest, ';');
+    const mode = groups.next() orelse return 0;
+    if (std.mem.findScalar(u8, mode, ':') != null) return 0;
+    const operands: usize = switch (std.fmt.parseUnsigned(u16, mode, 10) catch return 0) {
+        5 => 2,
+        2 => 4,
+        else => return 0,
+    };
+    var present: usize = 1;
+    while (present < operands and groups.next() != null) present += 1;
+    return if (present == operands) operands else 0;
 }
 
 test "with colors off, raw bytes keep their text and emphasis and lose every color" {
@@ -3843,6 +3856,13 @@ test "with colors off, raw bytes keep their text and emphasis and lose every col
         .{ .in = "\x1b[38;05;1mX", .out = "X" },
         .{ .in = "\x1b[1;38;02;1;2;3;4mX", .out = "\x1b[1;4mX" },
         .{ .in = "\x1b[48;005;9;3mY", .out = "\x1b[3mY" },
+        // From #5059's review: a color that too few parameters follow is the
+        // introducer alone, as `Grid.applySgr` reads it, so the parameters
+        // after it stay, and the 0 of `38;02;1;0` still resets.
+        .{ .in = "\x1b[1mA\x1b[38;02;1;0mB", .out = "\x1b[1mA\x1b[02;1;0mB" },
+        .{ .in = "\x1b[38;02;1mX", .out = "\x1b[02;1mX" },
+        .{ .in = "\x1b[1mA\x1b[38;2;0;0mB", .out = "\x1b[1mA\x1b[2;0;0mB" },
+        .{ .in = "\x1b[1mA\x1b[48;5mB", .out = "\x1b[1mA\x1b[5mB" },
     };
     for (cases) |case| {
         var out: std.Io.Writer.Allocating = .init(testing.allocator);

@@ -797,7 +797,15 @@ pub fn sgrHasParam(open: []const u8, param: []const u8) bool {
     var rest = open;
     while (std.mem.find(u8, rest, "\x1b[")) |start| {
         const after = rest[start + 2 ..];
-        const end = std.mem.findScalar(u8, after, 'm') orelse return false;
+        // An SGR's parameters are digits and separators alone, up to its
+        // `m`, so a CSI with any other byte is none and the scan goes on
+        // after it: a private marker, as in `ESC[>4;0m`, another final byte,
+        // as in `ESC[2K`, or a `_`.
+        const end = std.mem.findNone(u8, after, "0123456789;:") orelse after.len;
+        if (end == after.len or after[end] != 'm') {
+            rest = after[end..];
+            continue;
+        }
         var parts = std.mem.splitScalar(u8, after[0..end], ';');
         while (parts.next()) |part| {
             const value = sgrParameterValue(part) orelse continue;
@@ -813,12 +821,18 @@ pub fn sgrHasParam(open: []const u8, param: []const u8) bool {
     return false;
 }
 
-/// The value of an SGR parameter, before any colon: an empty one is 0, and
-/// null for one that is not a number fx can read.
+/// The value of an SGR parameter, its ASCII digits before any colon: an
+/// empty one is 0, and null for one with another byte, such as the `_` that
+/// `std.fmt.parseUnsigned` would take, or one too large to read.
 fn sgrParameterValue(part: []const u8) ?u16 {
     const head = part[0 .. std.mem.findScalar(u8, part, ':') orelse part.len];
-    if (head.len == 0) return 0;
-    return std.fmt.parseUnsigned(u16, head, 10) catch null;
+    var value: u16 = 0;
+    for (head) |byte| {
+        if (byte < '0' or byte > '9') return null;
+        value = std.math.mul(u16, value, 10) catch return null;
+        value = std.math.add(u16, value, byte - '0') catch return null;
+    }
+    return value;
 }
 
 /// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
@@ -2209,6 +2223,21 @@ test "sgrHasParam parses the parameter list exactly" {
     try std.testing.expect(!sgrHasParam("\x1b[2K", "2"));
     try std.testing.expect(!sgrHasParam("plain", "38"));
     try std.testing.expect(!sgrHasParam("\x1b[38;5;245", "38"));
+}
+
+test "sgrHasParam reads only an SGR's own parameter bytes" {
+    // From #5059's review: the scan took everything up to the next `m` as
+    // parameters, and the value read took a `_`, so a CSI that is no SGR
+    // read as one, and an SGR after another CSI was missed.
+    try std.testing.expect(!sgrHasParam("\x1b[0_1m", "1"));
+    try std.testing.expect(!sgrHasParam("\x1b[0_0m", "0"));
+    try std.testing.expect(!sgrHasParam("\x1b[3_8m", "38"));
+    try std.testing.expect(!sgrHasParam("\x1b[2K;m", "0"));
+    try std.testing.expect(!sgrHasParam("\x1b[>4;0m", "0"));
+    try std.testing.expect(sgrHasParam("\x1b[2K\x1b[1m", "1"));
+    try std.testing.expect(sgrHasParam("\x1b[?25l\x1b[0;3m", "3"));
+    try std.testing.expect(!sgrHasParam("\x1b[1", "1"));
+    try std.testing.expect(!sgrHasParam("\x1b[99999m", "1"));
 }
 
 test "sgrHasParam reads parameters by value, as the terminal engine does" {
