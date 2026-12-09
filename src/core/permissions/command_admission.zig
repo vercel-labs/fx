@@ -166,6 +166,7 @@ pub fn defaultForRunCommand(
     permission_mode: types.PermissionMode,
 ) std.mem.Allocator.Error!DefaultApproval {
     const requires_shell_authority = command_ctx.execution_mode == .tty or
+        command_ctx.placement != .local or
         switch (command_ctx.environment) {
             .user => true,
             .clean => permission_mode != .auto,
@@ -266,4 +267,22 @@ fn checkCleanPlanAllocationFailures(alloc: std.mem.Allocator) !void {
 
 test "out of memory in the plan is returned, never read as a planning failure" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkCleanPlanAllocationFailures, .{});
+}
+
+test "remote placement never receives direct_only authority even for read-only commands in auto mode" {
+    for ([_][]const u8{ "pwd", "git status" }) |cmd| {
+        for ([_]command_environment.Environment{ .legacy, .{ .clean = "/bin/zsh" } }) |env| {
+            for ([_]types.PermissionMode{ .ask, .auto }) |mode| {
+                const remote_ctx = CommandContext{
+                    .command = cmd,
+                    .resolved_cwd = "/workspace",
+                    .target_os = .macos,
+                    .environment = env,
+                    .placement = .remote,
+                };
+                const approval = try defaultForRunCommand(std.testing.allocator, remote_ctx, mode);
+                try std.testing.expectEqual(command_effect.ApprovalReason.dynamic_shell, approval.approval_required);
+            }
+        }
+    }
 }

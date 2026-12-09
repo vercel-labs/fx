@@ -44,15 +44,10 @@ pub fn prepareAuthorizedRouteWithLaunch(
     if (command_ctx.placement != .local) {
         const runner = launch orelse return error.CommandAdmissionChanged;
         switch (authority) {
-            .direct_only => |fingerprint| {
-                if (!fingerprint.matches(command_ctx)) return error.CommandAdmissionChanged;
-                return .{ .approved_shell = .{
-                    .command_ctx = command_ctx,
-                    .reason = .dynamic_shell,
-                    .run_command = try alloc.dupe(u8, runner.run_command),
-                    .termination_grace_ms = runner.termination_grace_ms,
-                } };
-            },
+            // Remote commands run through `sh -c` in the sandbox without a local
+            // hardened direct executor (`safe_git`), so direct-only authority is
+            // never upgraded into remote shell execution.
+            .direct_only => return error.CommandAdmissionChanged,
             .shell_allowed => |shell| {
                 if (!shell.fingerprint.matches(command_ctx)) {
                     return error.CommandAuthorityContextMismatch;
@@ -308,6 +303,32 @@ test "router rejects shell fingerprint and target mismatches" {
             shellAuthority(ctx, .interactive_once),
         ),
     );
+}
+
+test "remote placement refuses direct_only authority and requires shell_allowed" {
+    var remote_ctx = context("git status", false);
+    remote_ctx.placement = .remote;
+    remote_ctx.environment = .{ .clean = "/bin/zsh" };
+    const launch: RunnerLaunch = .{ .run_command = "fx sandbox run -- 'git status'" };
+
+    try std.testing.expectError(
+        error.CommandAdmissionChanged,
+        prepareAuthorizedRouteWithLaunch(
+            std.testing.allocator,
+            remote_ctx,
+            directAuthority(remote_ctx),
+            launch,
+        ),
+    );
+
+    var route = try prepareAuthorizedRouteWithLaunch(
+        std.testing.allocator,
+        remote_ctx,
+        shellAuthority(remote_ctx, .auto_classifier),
+        launch,
+    );
+    defer route.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(launch.run_command, route.approved_shell.run_command.?);
 }
 
 test "router executes direct plan without consulting approved shell capacity" {

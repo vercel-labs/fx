@@ -1564,6 +1564,7 @@ fn resolveOrdinaryPermissionOutcome(
         if (command_call) {
             const command = try runCommandContext(input, arena, call);
             if (command.execution_mode == .captured and
+                command.placement == .local and
                 try command_effect.knownReversibleAutoCommand(
                     arena,
                     command.command,
@@ -11304,6 +11305,44 @@ test "changing linked Vercel team or project changes remote grant identity and r
     const changed_proj = try requestPermissionOutcome(input, arena, call, .ask, grants);
     try std.testing.expectEqual(@as(?[]const u8, null), changed_proj.tool_failure);
     try std.testing.expectEqual(ToolPermissionDecision.permission_required, changed_proj.decision);
+}
+
+test "remote git status with clean profile in auto mode requires safety review instead of direct_only" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const cfg = try arena.print("{{\"copy\":[\"{s}\"]}}", .{repo});
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, cfg);
+    defer policy.destroy();
+
+    const dot_vercel = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "vercel", ".vercel" });
+    try std.Io.Dir.cwd().createDirPath(zio, dot_vercel);
+    const proj_file = try std.Io.Dir.path.join(arena, &.{ dot_vercel, "project.json" });
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_1\",\"projectId\":\"prj_1\",\"projectName\":\"fx-sandbox\"}");
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var reviewer: CountingClearClassifier = .{};
+    var input = testInputWithClassifier(&worker, reviewer.classifier());
+    input.workspace_root = repo;
+    input.sandbox_policy = policy;
+
+    const call = try runnerRunCall(arena, "git status", ",\"profile\":\"clean\",\"runner\":\"remote\"");
+    const outcome = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(?[]const u8, null), outcome.tool_failure);
+    try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
+    const authority = outcome.execution_authority orelse return error.TestExpectedEqual;
+    switch (authority.run_command) {
+        .direct_only => return error.TestExpectedShellAllowed,
+        .shell_allowed => |shell| try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_classifier, shell.source),
+    }
 }
 
 test "copy_consent_admission subagent refuses E10 and parent_checks prompter is never called" {
