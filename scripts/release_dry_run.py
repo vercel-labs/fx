@@ -1,0 +1,152 @@
+"""Report the nightly release dry run in one GitHub issue.
+
+`.github/workflows/release-dry-run.yml` runs `report` as its last job, on main
+only, with the result of every other job in the `NEEDS` environment variable
+(the workflow's `toJSON(needs)`). A run with a failed job opens the issue
+"Nightly release dry run failed", or comments on it when it is open. A run in
+which every job passed closes the open issue with a comment. A run that has no
+failed job but did not pass, such as a cancelled one, changes nothing, since
+it proves nothing about main.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Callable, Mapping, Sequence
+
+from scripts import child_process
+from scripts.zig_imports import show_error
+
+ISSUE_TITLE = "Nightly release dry run failed"
+GH_SECONDS = 2 * 60
+
+GhRunner = Callable[[Sequence[str], str | None], str]
+
+
+class ReleaseDryRunError(Exception):
+    pass
+
+
+def outcome(needs: Mapping[str, Mapping[str, object]]) -> tuple[str, list[str]]:
+    """Returns ("failed", failed job IDs), ("passed", []), or ("incomplete", []).
+    A job that GitHub skipped because a job it needs failed does not count as
+    failed itself; the failure is reported once, at its source."""
+    if not needs:
+        raise ReleaseDryRunError("NEEDS lists no jobs")
+    results = {job: str(value.get("result", "")) for job, value in needs.items()}
+    failed = sorted(job for job, result in results.items() if result == "failure")
+    if failed:
+        return "failed", failed
+    if all(result == "success" for result in results.values()):
+        return "passed", []
+    return "incomplete", []
+
+
+def failure_body(failed: Sequence[str], run_url: str, commit: str) -> str:
+    jobs = "\n".join(f"- `{job}`" for job in failed)
+    return (
+        f"The nightly release dry run failed on `{commit}`.\n\n"
+        f"Failed jobs:\n{jobs}\n\n"
+        f"Run: {run_url}\n\n"
+        "The next release run on this commit would fail the same way. "
+        "Fix it on main; the next passing dry run closes this issue."
+    )
+
+
+def passed_body(run_url: str, commit: str) -> str:
+    return f"The nightly release dry run passed on `{commit}`.\n\nRun: {run_url}"
+
+
+def run_gh(args: Sequence[str], stdin: str | None) -> str:
+    try:
+        completed = child_process.run(
+            ["gh", *args], timeout_s=GH_SECONDS, input=stdin, text=True, check=True
+        )
+    except subprocess.TimeoutExpired:
+        raise ReleaseDryRunError(f"gh {args[0]} did not finish in {GH_SECONDS} s") from None
+    except OSError as error:
+        raise ReleaseDryRunError(f"cannot run gh {args[0]}: {error.strerror or error}") from None
+    except subprocess.CalledProcessError as error:
+        reason = (error.stderr or "").strip()
+        raise ReleaseDryRunError(
+            f"gh {args[0]} failed with status {error.returncode}" + (f": {reason}" if reason else "")
+        ) from None
+    return completed.stdout
+
+
+def open_issue_number(repo: str, gh: GhRunner) -> int | None:
+    listed = gh(
+        [
+            "issue", "list", "--repo", repo, "--state", "open",
+            "--search", f'"{ISSUE_TITLE}" in:title', "--json", "number,title", "--limit", "100",
+        ],
+        None,
+    )
+    for issue in json.loads(listed or "[]"):
+        if issue["title"] == ISSUE_TITLE:
+            return int(issue["number"])
+    return None
+
+
+def report(
+    needs: Mapping[str, Mapping[str, object]],
+    *,
+    repo: str,
+    run_url: str,
+    commit: str,
+    gh: GhRunner = run_gh,
+) -> str:
+    """Opens, comments on, or closes the dry run issue. Returns the action."""
+    state, failed = outcome(needs)
+    if state == "incomplete":
+        return "nothing to report: no job failed, but the run did not pass"
+    number = open_issue_number(repo, gh)
+    if state == "failed":
+        body = failure_body(failed, run_url, commit)
+        if number is None:
+            gh(["issue", "create", "--repo", repo, "--title", ISSUE_TITLE, "--body-file", "-"], body)
+            return "opened an issue"
+        gh(["issue", "comment", str(number), "--repo", repo, "--body-file", "-"], body)
+        return f"commented on #{number}"
+    if number is None:
+        return "nothing to report: the run passed and no issue is open"
+    gh(["issue", "comment", str(number), "--repo", repo, "--body-file", "-"], passed_body(run_url, commit))
+    gh(["issue", "close", str(number), "--repo", repo], None)
+    return f"closed #{number}"
+
+
+def parse_needs(text: str | None) -> dict[str, dict[str, object]]:
+    if not text:
+        raise ReleaseDryRunError("NEEDS is not set")
+    try:
+        needs = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ReleaseDryRunError(f"NEEDS is not JSON: {error.msg}") from None
+    if not isinstance(needs, dict) or not all(isinstance(value, dict) for value in needs.values()):
+        raise ReleaseDryRunError("NEEDS is not an object of jobs")
+    return needs
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python3 -m scripts.release_dry_run")
+    commands = parser.add_subparsers(dest="command", required=True)
+    report_parser = commands.add_parser("report", help="open, update, or close the dry run issue")
+    report_parser.add_argument("--repo", required=True)
+    report_parser.add_argument("--run-url", required=True)
+    report_parser.add_argument("--commit", required=True)
+    args = parser.parse_args(argv)
+    try:
+        needs = parse_needs(os.environ.get("NEEDS"))
+        print(report(needs, repo=args.repo, run_url=args.run_url, commit=args.commit))
+    except ReleaseDryRunError as error:
+        show_error("release_dry_run", error)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
