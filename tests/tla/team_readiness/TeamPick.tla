@@ -36,8 +36,9 @@
 (* With Fresh, the person may also sign in again with `fx login vercel`    *)
 (* while the saved login works, and pick a team for the new login. The new *)
 (* login has no SAML grant. fx asks AI Gateway about that team with the    *)
-(* new login and saves it only when AI Gateway serves the team or does not *)
-(* answer; else the saved login stays (`team_readiness.afterSignIn`).      *)
+(* new login and saves it only when the check passes, a model list; a      *)
+(* refusal, no answer, or a Ctrl+C or hang-up during the check keeps the   *)
+(* saved login (`team_readiness.afterSignIn`).                             *)
 (* Design = "current" saved the new login before it asked.                 *)
 (*                                                                         *)
 (* Mutant plants one bug in list_check so each invariant is shown to fail  *)
@@ -51,7 +52,7 @@ CONSTANTS
              \* | "yank_cursor" | "commit_refused" | "late_commit"
              \* | "sso_link_only" | "sso_replace_on_fail" | "sso_no_recheck"
              \* | "sso_no_select" | "any401_login" | "silent_swap"
-             \* | "fresh_save_first"
+             \* | "fresh_save_first" | "fresh_save_unanswered" | "fresh_save_on_stop"
   Class,     \* "all" | "default_presser": a person who only presses Enter
              \* and finishes any sign-in fx opens
   N,         \* number of teams
@@ -62,7 +63,8 @@ CONSTANTS
 Mutants == {"none", "default_saved", "busy_refuses", "no_cap", "no_record",
             "yank_cursor", "commit_refused", "late_commit", "sso_link_only",
             "sso_replace_on_fail", "sso_no_recheck", "sso_no_select", "any401_login",
-            "silent_swap", "fresh_save_first"}
+            "silent_swap", "fresh_save_first", "fresh_save_unanswered",
+            "fresh_save_on_stop"}
 
 ASSUME Design \in {"current", "pick_gate", "list_check"}
 ASSUME Mutant \in Mutants
@@ -120,14 +122,16 @@ VARIABLES
   lossTold,    \* fx said which teams the new login cannot use
   freshDone,   \* the person signed in again with `fx login vercel`
   freshTarget, \* the team that sign-in picked, or 0
-  freshReplaced \* that sign-in replaced the saved login
+  freshReplaced, \* that sign-in replaced the saved login
+  freshStopped \* a Ctrl+C or a hang-up stopped that sign-in's check
 
 vars == <<sc, open, opens, aged, cursor, moved, known, tries, replies, pending,
           pendingDefault, pendingAged, sso, ssoLifted, tokenReplaced, committed, warned,
           loginBad, records, refusalsShown, knowableDefaultRefusal, yanked, lateCommit,
-          ssoPickIgnored, ssoWorkedNotSelected, lossTold, freshDone, freshTarget, freshReplaced>>
+          ssoPickIgnored, ssoWorkedNotSelected, lossTold, freshDone, freshTarget, freshReplaced,
+          freshStopped>>
 
-freshVars == <<freshDone, freshTarget, freshReplaced>>
+freshVars == <<freshDone, freshTarget, freshReplaced, freshStopped>>
 
 Knowledge == {"none", "checking", "usable", "refused", "refused401", "needs_sso", "unknown"}
 Blocked == {"refused", "refused401", "needs_sso"}
@@ -242,6 +246,7 @@ Init ==
   /\ freshDone = FALSE
   /\ freshTarget = 0
   /\ freshReplaced = FALSE
+  /\ freshStopped = FALSE
 
 (* ----------------------------- Actions ---------------------------------- *)
 
@@ -469,20 +474,43 @@ LateAnswer ==
                  refusalsShown, knowableDefaultRefusal, yanked, ssoPickIgnored, ssoWorkedNotSelected, lossTold>>
   /\ UNCHANGED freshVars
 
-(* The person signs in again with `fx login vercel` and picks team t. *)
-NewLoginServes(t) == sc.answer[t] \in {"ok", "busy_then_ok", "busy"}
+(* What the new login's check of team t ends with, after up to MaxTries    *)
+(* requests: a model list, a lasting refusal, or no answer fx can read on  *)
+(* any try (a 429, a 5xx, a timeout, a refused connection, or a body fx    *)
+(* cannot read, all `busy` here). The new login has no SAML grant, so a    *)
+(* saml_ok team refuses it.                                                *)
+FreshCheck(t) ==
+  CASE sc.answer[t] = "ok"           -> "served"
+    [] sc.answer[t] = "busy_then_ok" -> IF MaxTries > 1 THEN "served" ELSE "unanswered"
+    [] sc.answer[t] = "busy"         -> "unanswered"
+    [] OTHER                         -> "refused"
 
+(* AI Gateway sends the new login a model list for team t within MaxTries. *)
+NewLoginGetsModels(t) ==
+  sc.answer[t] = "ok" \/ (sc.answer[t] = "busy_then_ok" /\ MaxTries > 1)
+
+(* The person signs in again with `fx login vercel` and picks team t. A    *)
+(* Ctrl+C or a hang-up may stop the check (`stopped`): fx then keeps the   *)
+(* saved login and keeps the new one to revoke.                            *)
 FreshSignIn(t) ==
   /\ Fresh /\ Class = "all"
   /\ sc.loginOk /\ ~freshDone
   /\ ~open /\ pending = 0 /\ sso = 0 /\ committed = 0 /\ ~loginBad
-  /\ LET saves == Design = "current" \/ Mutant = "fresh_save_first" \/ NewLoginServes(t)
+  /\ \E stopped \in BOOLEAN :
+     LET passed == FreshCheck(t) = "served"
+         saves ==
+           \/ Design = "current"
+           \/ Mutant = "fresh_save_first"
+           \/ (~stopped /\ passed)
+           \/ (~stopped /\ Mutant = "fresh_save_unanswered" /\ FreshCheck(t) = "unanswered")
+           \/ (stopped /\ Mutant = "fresh_save_on_stop" /\ passed)
      IN /\ freshReplaced' = saves
+        /\ freshStopped' = stopped
         \* A new login starts with nothing known about its teams.
         /\ known' = IF saves THEN [u \in Teams |-> "none"] ELSE known
         /\ tries' = IF saves THEN [u \in Teams |-> 0] ELSE tries
         /\ replies' = IF saves THEN [u \in Teams |-> 0] ELSE replies
-        /\ IF saves THEN UNCHANGED <<refusalsShown, knowableDefaultRefusal>>
+        /\ IF saves \/ stopped THEN UNCHANGED <<refusalsShown, knowableDefaultRefusal>>
            ELSE ShowRefusal(FALSE, FALSE)
   /\ freshDone' = TRUE
   /\ freshTarget' = t
@@ -512,7 +540,7 @@ TypeOK ==
   /\ committed \in Teams \cup {0}
   /\ records \subseteq Teams
   /\ ssoLifted \subseteq Teams
-  /\ freshDone \in BOOLEAN /\ freshReplaced \in BOOLEAN
+  /\ freshDone \in BOOLEAN /\ freshReplaced \in BOOLEAN /\ freshStopped \in BOOLEAN
   /\ freshTarget \in Teams \cup {0}
 
 (* Brief 2: fx never offers a team it knows will be refused or needs a      *)
@@ -578,6 +606,8 @@ TeamLevel401NotLogin ==
   loginBad => (~sc.loginOk \/ \A u \in Checkable : sc.answer[u] = "team_401" \/ LostSaml(u))
 
 (* `fx login vercel`: a new login replaces a working saved login only when *)
-(* AI Gateway serves the team it is saved with, or did not answer for it.  *)
-RefusedTeamNeverReplacesLogin == freshReplaced => NewLoginServes(freshTarget)
+(* its check passes: AI Gateway sends a model list for the team it is      *)
+(* saved with, and no Ctrl+C or hang-up stopped the check.                 *)
+RefusedTeamNeverReplacesLogin ==
+  freshReplaced => (~freshStopped /\ NewLoginGetsModels(freshTarget))
 =============================================================================
