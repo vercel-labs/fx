@@ -111,6 +111,8 @@ pub const SecretStore = struct {
     store_interactive_fn: *const fn (
         ?*anyopaque,
     ) SecretStoreWriteError!bool,
+    /// Whether `storeInteractive` runs a prompt of its own. Null: it does not.
+    prompts_itself_fn: ?*const fn (?*anyopaque) bool = null,
 
     /// Names the backend currently answering for this store.
     pub fn backendLabel(self: SecretStore) []const u8 {
@@ -140,6 +142,14 @@ pub const SecretStore = struct {
         value: []const u8,
     ) SecretStoreWriteError!void {
         return self.store_fn(self.context, alloc, value);
+    }
+
+    /// Whether `storeInteractive` runs a prompt of its own, such as the macOS
+    /// Keychain's. Asked before anything shows, so a caller never holds the
+    /// terminal in a mode of its own while that prompt reads it.
+    pub fn promptsItself(self: SecretStore) bool {
+        const prompts_fn = self.prompts_itself_fn orelse return false;
+        return prompts_fn(self.context);
     }
 
     /// Lets the host collect and store a secret without exposing its bytes to

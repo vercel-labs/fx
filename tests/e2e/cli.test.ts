@@ -7960,78 +7960,177 @@ describe("cli: setup", () => {
     TIMEOUT,
   );
 
-  // A script that pastes the moment the prompt shows must never see its key
-  // echo. The terminal's output is stopped (`tcflow TCOOFF`), so fx's write of
-  // the prompt waits there; the helper reads the input mode while it waits,
-  // types the key, and starts the output again. On a fx that writes the prompt
-  // before it turns echo off, the key echoes and the raw mode's flush drops
-  // it, so the command waits for a key that never comes.
-  const HIDDEN_PASTE_HELPER = [
-    "import json, os, pty, select, subprocess, sys, termios, time",
-    "fx_bin, cwd, key = sys.argv[1], sys.argv[2], sys.argv[3].encode()",
-    "master, slave = pty.openpty()",
+  // Drives `fx login [google] --api-key` on a pty that is its controlling
+  // terminal. The terminal's output is stopped (`tcflow TCOOFF`), so fx's write
+  // of its prompt waits there. fx starts its key mode before that write, so
+  // the mode the helper reads while the write waits is the one the prompt shows
+  // under. No event tells a process that another changed a terminal's mode,
+  // so the helper polls the mode every 10 ms, with a 3 s deadline. At that
+  // point it acts as the case says (types the key, Ctrl+C, or a signal),
+  // starts the output again, and reads the screen until fx ends, killing fx
+  // after 8 s. It reports fx's status (128 + the signal when a signal ended
+  // it), the mode before the prompt, and whether the mode after fx ended is
+  // the one fx found. Cases that type after the prompt wait for its text.
+  const KEY_PROMPT_HELPER = [
+    "import fcntl, json, os, select, signal, subprocess, sys, termios, time",
+    "fx_bin, cwd, case, key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].encode()",
+    "master, slave = os.openpty()",
+    "found = termios.tcgetattr(slave)",
     "termios.tcflow(slave, termios.TCOOFF)",
     "def preexec():",
     "    os.setsid()",
+    "    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)",
     "    for fd in (0, 1, 2): os.dup2(slave, fd)",
-    "proc = subprocess.Popen([fx_bin] + sys.argv[4:], cwd=cwd, preexec_fn=preexec)",
-    "echo_off = False",
+    "proc = subprocess.Popen([fx_bin] + sys.argv[5:], cwd=cwd, preexec_fn=preexec, pass_fds=(slave,))",
+    "mode = None",
     "deadline = time.monotonic() + 3.0",
     "while time.monotonic() < deadline and proc.poll() is None:",
-    "    if not termios.tcgetattr(slave)[3] & termios.ECHO:",
-    "        echo_off = True",
+    "    lflag = termios.tcgetattr(slave)[3]",
+    "    if not lflag & termios.ECHO:",
+    "        mode = {'echo': False, 'line_input': bool(lflag & termios.ICANON), 'signal_keys': bool(lflag & termios.ISIG)}",
     "        break",
     "    time.sleep(0.01)",
-    "os.write(master, key + b'\\r')",
+    "if case == 'paste': os.write(master, key + b'\\r')",
+    "elif case == 'ctrl_c': os.write(master, b'\\x03')",
+    "elif case == 'sigterm': proc.send_signal(signal.SIGTERM)",
+    "elif case == 'sighup': proc.send_signal(signal.SIGHUP)",
     "termios.tcflow(slave, termios.TCOON)",
     "screen = bytearray()",
     "deadline = time.monotonic() + 8.0",
+    "after_prompt = {'esc': b'\\x1b', 'arrows': b'\\x1b[A' + key + b'\\x1bOB\\x1b[1;5C\\r', 'control_byte': key[:8] + b'\\x1a' + key[8:] + b'\\r'}.get(case)",
     "while time.monotonic() < deadline:",
     "    r, _, _ = select.select([master], [], [], 0.05)",
-    "    if r: screen.extend(os.read(master, 4096))",
+    "    if r:",
+    "        try: screen.extend(os.read(master, 4096))",
+    "        except OSError: break",
+    "        if after_prompt is not None and b'hidden): ' in screen:",
+    "            os.write(master, after_prompt)",
+    "            after_prompt = None",
     "    elif proc.poll() is not None: break",
     "status = proc.poll()",
     "if status is None:",
     "    proc.kill()",
     "    proc.wait()",
-    "print(json.dumps({'echo_off_before_prompt': echo_off, 'status': status, 'screen': screen.decode('utf-8', 'replace')}))",
+    "elif status < 0: status = 128 - status",
+    "restored = termios.tcgetattr(slave) == found",
+    "print(json.dumps({'mode_before_prompt': mode, 'status': status, 'mode_restored': restored, 'screen': screen.decode('utf-8', 'replace')}))",
   ].join("\n");
 
-  test(
-    "fx login vercel --api-key hides a paste that follows its prompt at once",
-    async () => {
-      const home = createIsolatedTestHome();
-      const key = "vck_fxsentinel0d7paste0hidden01";
-      try {
-        const env: Record<string, string> = {};
-        for (const [name, value] of Object.entries(
-          fxChildEnv({ ...NO_GATEWAY_AUTH, HOME: home, FX_HOME: join(home, ".fx"), FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0" }),
-        )) {
-          if (value !== undefined) env[name] = value;
-        }
-        const helper = Bun.spawn(["python3", "-c", HIDDEN_PASTE_HELPER, FX_BIN, home, key, "login", "vercel", "--api-key"], {
-          cwd: home,
-          env,
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const [out, err, helperStatus] = await Promise.all([
-          new Response(helper.stdout).text(),
-          new Response(helper.stderr).text(),
-          helper.exited,
-        ]);
-        expect(err).toBe("");
-        expect(helperStatus).toBe(0);
-        const result = JSON.parse(out) as { echo_off_before_prompt: boolean; status: number | null; screen: string };
-        expect(result.screen).not.toContain(key);
-        expect(result.echo_off_before_prompt).toBe(true);
-        expect(result.screen).toContain("Paste AI Gateway API key (input hidden): ");
-        expect(result.screen).toContain("Saved API key to");
-        expect(result.status).toBe(0);
-        expect(readFileSync(join(home, ".fx", "api-key"), "utf8").trim()).toBe(key);
-      } finally {
-        cleanupIsolatedTestHome(home);
+  type KeyPromptRun = {
+    mode_before_prompt: { echo: boolean; line_input: boolean; signal_keys: boolean } | null;
+    status: number | null;
+    mode_restored: boolean;
+    screen: string;
+    saved: string | null;
+  };
+
+  async function driveKeyPrompt(provider: "vercel" | "google", act: string, key: string): Promise<KeyPromptRun> {
+    const home = createIsolatedTestHome();
+    try {
+      if (provider === "google") turnOnGoogle(home);
+      const env: Record<string, string> = {};
+      for (const [name, value] of Object.entries(
+        fxChildEnv({ ...NO_GATEWAY_AUTH, HOME: home, FX_HOME: join(home, ".fx"), FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0" }),
+      )) {
+        if (value !== undefined) env[name] = value;
       }
+      const argv = provider === "vercel" ? ["login", "vercel", "--api-key"] : ["login", "google", "--api-key"];
+      const helper = Bun.spawn(["python3", "-c", KEY_PROMPT_HELPER, FX_BIN, home, act, key, ...argv], {
+        cwd: home,
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [out, err, helperStatus] = await Promise.all([
+        new Response(helper.stdout).text(),
+        new Response(helper.stderr).text(),
+        helper.exited,
+      ]);
+      expect(err).toBe("");
+      expect(helperStatus).toBe(0);
+      const keyFile = join(home, ".fx", provider === "vercel" ? "api-key" : "gemini-api-key");
+      return { ...JSON.parse(out), saved: existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : null };
+    } finally {
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  const KEY_PROMPT_CASES = [
+    { provider: "vercel", key: "vck_fxsentinel0d7paste0hidden01", prompt: "Paste AI Gateway API key (input hidden): ", saved: "Saved API key to" },
+    { provider: "google", key: "AIzaSyfxsentinel0d7paste0hidden0000001", prompt: "Paste Gemini API key (input hidden): ", saved: "Saved Gemini API key to" },
+  ] as const;
+
+  for (const { provider, key, prompt, saved } of KEY_PROMPT_CASES) {
+    test(
+      `fx login ${provider} --api-key hides a paste that follows its prompt at once`,
+      async () => {
+        const run = await driveKeyPrompt(provider, "paste", key);
+        expect(run.mode_before_prompt).toEqual({ echo: false, line_input: false, signal_keys: false });
+        expect(run.screen).not.toContain(key);
+        expect(run.screen).toContain(prompt);
+        expect(run.screen).toContain(saved);
+        expect(run.status).toBe(0);
+        expect(run.saved).toBe(key);
+        expect(run.mode_restored).toBe(true);
+      },
+      TIMEOUT,
+    );
+
+    test(
+      `fx login ${provider} --api-key reads Ctrl+C at its prompt as a cancel and puts the terminal back`,
+      async () => {
+        const run = await driveKeyPrompt(provider, "ctrl_c", key);
+        expect(run.status).toBe(1);
+        expect(run.screen).toContain("API key was not saved");
+        expect(run.saved).toBeNull();
+        expect(run.mode_restored).toBe(true);
+      },
+      TIMEOUT,
+    );
+
+    for (const [signal, status] of [["sigterm", 143], ["sighup", 129]] as const) {
+      test(
+        `fx login ${provider} --api-key puts the terminal back when ${signal.toUpperCase()} ends it at its prompt`,
+        async () => {
+          const run = await driveKeyPrompt(provider, signal, key);
+          expect(run.status).toBe(status);
+          expect(run.saved).toBeNull();
+          expect(run.mode_restored).toBe(true);
+        },
+        TIMEOUT,
+      );
+    }
+  }
+
+  test(
+    "fx login vercel --api-key cancels on a lone Esc and keeps waiting through arrow keys",
+    async () => {
+      const key = KEY_PROMPT_CASES[0].key;
+      const esc = await driveKeyPrompt("vercel", "esc", key);
+      expect(esc.status).toBe(1);
+      expect(esc.screen).toContain("fx login: API key was not saved");
+      expect(esc.saved).toBeNull();
+      expect(esc.mode_restored).toBe(true);
+
+      const arrows = await driveKeyPrompt("vercel", "arrows", key);
+      expect(arrows.status).toBe(0);
+      expect(arrows.saved).toBe(key);
+      expect(arrows.mode_restored).toBe(true);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx login vercel --api-key refuses a paste with a control byte and saves nothing",
+    async () => {
+      const key = KEY_PROMPT_CASES[0].key;
+      const run = await driveKeyPrompt("vercel", "control_byte", key);
+      expect(run.status).toBe(1);
+      expect(run.screen).toContain("fx login: API key was not saved: it holds a control character or a character outside ASCII");
+      expect(run.screen).not.toContain(key.slice(0, 8));
+      expect(run.screen).not.toContain(key.slice(8));
+      expect(run.saved).toBeNull();
+      expect(run.mode_restored).toBe(true);
     },
     TIMEOUT,
   );

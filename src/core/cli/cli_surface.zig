@@ -12,6 +12,7 @@ const acp_runner = @import("acp_runner.zig");
 const cli_ask = @import("cli_ask.zig");
 const cli_replay = @import("cli_replay.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const key_prompt = @import("key_prompt.zig");
 const cli_flags = @import("cli_flags.zig");
 const completion = @import("completion.zig");
 const experiments = @import("../config/experiments.zig");
@@ -633,7 +634,8 @@ const LoadCatalogStartupStateWithAuthModeFn = *const fn (Allocator, host.SecretS
 const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, []const u8, usize, credentials.AuthMode) anyerror!startup_state.StartupStatus;
 const EnvironMapFn = *const fn (?*anyopaque) ?*const std.process.Environ.Map;
 const ReadMaskedKeyFn = *const fn (?*anyopaque, Allocator, WriteFn, ?*anyopaque) anyerror![]u8;
-const HideTerminalInputFn = *const fn (?*anyopaque) anyerror!HiddenInput;
+const EnterKeyModeFn = *const fn (?*anyopaque) anyerror!key_prompt.Mode;
+const GeminiPromptsItselfFn = *const fn (?*anyopaque) bool;
 const SetupTerminalAvailableFn = *const fn (?*anyopaque) error{TerminalHungUp}!bool;
 const StdioHungUpFn = *const fn () bool;
 const LoginProviderChoice = union(enum) {
@@ -662,8 +664,10 @@ const RunDeps = struct {
     summarize_hooks: doctor_runtime.HookSummaryFn = hook_verbs.loadSummary,
     environ_map: EnvironMapFn = environMapDefault,
     read_masked_key: ReadMaskedKeyFn = readMaskedKeyDefault,
-    /// Turns echo off before a hidden prompt shows. Tests stand in for it.
-    hide_terminal_input: HideTerminalInputFn = hideTerminalInputDefault,
+    /// Starts the mode a pasted key is read in, before its prompt shows. Tests stand in for it.
+    enter_key_mode: EnterKeyModeFn = enterKeyModeDefault,
+    /// Whether `store_gemini_interactive` runs a prompt of its own. Tests stand in for it.
+    gemini_prompts_itself: GeminiPromptsItselfFn = geminiPromptsItselfDefault,
     setup_terminal_available: SetupTerminalAvailableFn = setupTerminalAvailableDefault,
     /// Whether the terminal that stdout or stderr writes to hung up, asked before each `fx mod` change. Tests stand in for it.
     stdio_hung_up: StdioHungUpFn = stdioHungUpDefault,
@@ -3558,28 +3562,21 @@ fn runPasteSetup(
         return false;
     }
 
-    const hidden = (try showHiddenPrompt(alloc, deps, command, "Paste AI Gateway API key (input hidden): ")) orelse return false;
-    defer hidden.show();
-    const stored_interactively = secret_store.storeInteractive() catch |err| {
-        if (isTerminalOrOutputGone(err)) return err;
-        try writeStderr(deps, "\n");
-        try writePasteFailure(alloc, deps, command, "API key was not saved");
-        return false;
-    };
-    if (!stored_interactively) {
-        const key = deps.read_masked_key(
-            deps.setup_ctx,
-            alloc,
-            deps.write_stderr,
-            deps.stderr_ctx,
-        ) catch |err| {
+    if (secret_store.promptsItself()) {
+        try writeStderr(deps, keychainPasteNotice("AI Gateway"));
+        const stored = secret_store.storeInteractive() catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
             try writeStderr(deps, "\n");
             try writePasteFailure(alloc, deps, command, "API key was not saved");
             return false;
         };
+        if (!stored) {
+            try writePasteFailure(alloc, deps, command, "API key was not saved");
+            return false;
+        }
+    } else {
+        const key = (try readPastedKey(alloc, deps, command, "Paste AI Gateway API key (input hidden): ")) orelse return false;
         defer secret.zeroAndFree(alloc, key);
-        try writeStderr(deps, "\n");
         secret_store.store(alloc, key) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
             try writePasteFailure(alloc, deps, command, "API key was not saved");
@@ -3596,22 +3593,39 @@ fn runPasteSetup(
     return true;
 }
 
-/// Hides the terminal's input, then writes `prompt`, in that order, so a paste
-/// that follows the prompt at once never echoes (`tests/e2e/cli.test.ts`
-/// "fx login vercel --api-key hides a paste that follows its prompt at once").
-/// Null when the input cannot be hidden; the failure is written then, and no
-/// prompt shows. The caller calls `show` on what it returns.
-fn showHiddenPrompt(alloc: Allocator, deps: RunDeps, command: []const u8, prompt: []const u8) !?HiddenInput {
-    const hidden = deps.hide_terminal_input(deps.setup_ctx) catch |err| {
+/// The line fx writes before a store that runs its own prompt, the macOS
+/// Keychain's, which asks for the key twice. fx changes no terminal mode on
+/// that path: `security` hides the input before its prompt shows.
+fn keychainPasteNotice(comptime key_name: []const u8) []const u8 {
+    return "fx saves the " ++ key_name ++ " API key in your macOS Keychain. Paste it at each of the next two prompts.\n";
+}
+
+/// Reads a pasted key under `prompt`. The key mode starts before the prompt
+/// shows, so a paste that follows it at once never echoes (`tests/e2e/cli.test.ts`
+/// "fx login vercel --api-key hides a paste that follows its prompt at once"),
+/// and it ends before this returns, so no store or child runs in it. Null when
+/// no key was read; the reason is written then. Caller owns the key and frees
+/// it with `secret.zeroAndFree`.
+fn readPastedKey(alloc: Allocator, deps: RunDeps, command: []const u8, prompt: []const u8) !?[]u8 {
+    const mode = deps.enter_key_mode(deps.setup_ctx) catch |err| {
         if (isTerminalOrOutputGone(err)) return err;
         try writePasteFailure(alloc, deps, command, "API key was not saved");
         return null;
     };
-    writeStderr(deps, prompt) catch |err| {
-        hidden.show();
-        return err;
+    defer mode.leave();
+    try writeStderr(deps, prompt);
+    const key = deps.read_masked_key(deps.setup_ctx, alloc, deps.write_stderr, deps.stderr_ctx) catch |err| {
+        if (isTerminalOrOutputGone(err)) return err;
+        try writeStderr(deps, "\n");
+        try writePasteFailure(alloc, deps, command, if (err == error.SetupKeyRefused)
+            "API key was not saved: it holds a control character or a character outside ASCII"
+        else
+            "API key was not saved");
+        return null;
     };
-    return hidden;
+    errdefer secret.zeroAndFree(alloc, key);
+    try writeStderr(deps, "\n");
+    return key;
 }
 
 fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, problem: []const u8) !void {
@@ -3759,28 +3773,22 @@ fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bo
         return false;
     }
 
-    const hidden = (try showHiddenPrompt(alloc, deps, command, "Paste Gemini API key (input hidden): ")) orelse return false;
-    defer hidden.show();
-    const stored_interactively = deps.store_gemini_interactive(deps.setup_ctx) catch |err| {
-        if (isTerminalOrOutputGone(err)) return err;
-        try writeStderr(deps, "\n");
-        try writePasteFailure(alloc, deps, command, "API key was not saved");
-        return false;
-    };
-    if (!stored_interactively) {
-        const key = deps.read_masked_key(
-            deps.setup_ctx,
-            alloc,
-            deps.write_stderr,
-            deps.stderr_ctx,
-        ) catch |err| {
+    const stored_interactively = deps.gemini_prompts_itself(deps.setup_ctx);
+    if (stored_interactively) {
+        try writeStderr(deps, keychainPasteNotice("Gemini"));
+        const stored = deps.store_gemini_interactive(deps.setup_ctx) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
             try writeStderr(deps, "\n");
             try writePasteFailure(alloc, deps, command, "API key was not saved");
             return false;
         };
+        if (!stored) {
+            try writePasteFailure(alloc, deps, command, "API key was not saved");
+            return false;
+        }
+    } else {
+        const key = (try readPastedKey(alloc, deps, command, "Paste Gemini API key (input hidden): ")) orelse return false;
         defer secret.zeroAndFree(alloc, key);
-        try writeStderr(deps, "\n");
         gemini_api_key.save(alloc, key) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
             try writePasteFailure(alloc, deps, command, "API key was not saved");
@@ -3866,139 +3874,17 @@ fn setupTerminalAvailableDefault(_: ?*anyopaque) error{TerminalHungUp}!bool {
     return true;
 }
 
-fn readMaskedKeyDefault(
-    _: ?*anyopaque,
-    alloc: Allocator,
-    write_mask: WriteFn,
-    write_ctx: ?*anyopaque,
-) ![]u8 {
-    var raw = try MaskedKeyRawMode.enable();
-    defer raw.disable();
-
-    var input: std.ArrayList(u8) = .empty;
-    errdefer {
-        if (input.capacity > 0) secret.zeroAndFree(alloc, input.allocatedSlice());
-    }
-
-    while (input.items.len < 8 * 1024) {
-        var byte: [1]u8 = undefined;
-        const n = std.posix.read(std.posix.STDIN_FILENO, &byte) catch |err| {
-            if (terminal_hangup.terminalGone(std.posix.STDIN_FILENO, err)) return error.TerminalHungUp;
-            return err;
-        };
-        if (n == 0) {
-            if (terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
-            return error.SetupCancelled;
-        }
-        switch (byte[0]) {
-            '\r', '\n' => {
-                if (input.items.len == 0) continue;
-                // toOwnedSlice shrinks through realloc, which may move the buffer
-                // and free the original without zeroing it. Copy out and wipe the
-                // source so no unzeroed key is left behind in freed memory.
-                const owned = try alloc.dupe(u8, input.items);
-                secret.zeroAndFree(alloc, input.allocatedSlice());
-                input = .empty;
-                return owned;
-            },
-            3, 4, 0x1b => return error.SetupCancelled,
-            8, 127 => if (input.items.len > 0) {
-                _ = input.pop();
-                try write_mask(write_ctx, "\x08 \x08");
-            },
-            0x20...0x7e => {
-                try input.append(alloc, byte[0]);
-                try write_mask(write_ctx, "•");
-            },
-            else => {},
-        }
-    }
-    return error.SetupKeyTooLong;
+fn readMaskedKeyDefault(_: ?*anyopaque, alloc: Allocator, write_mask: WriteFn, write_ctx: ?*anyopaque) ![]u8 {
+    return key_prompt.readKey(alloc, std.posix.STDIN_FILENO, write_mask, write_ctx);
 }
 
-fn hideTerminalInputDefault(_: ?*anyopaque) !HiddenInput {
-    return HiddenInput.begin(std.posix.STDIN_FILENO);
+fn enterKeyModeDefault(_: ?*anyopaque) !key_prompt.Mode {
+    return key_prompt.Mode.enter(std.posix.STDIN_FILENO, std.posix.STDERR_FILENO);
 }
 
-/// A terminal with echo off for a hidden prompt, until `show` puts its own
-/// settings back. Input typed before `begin` is dropped; input typed after it
-/// stays for the read, so the prompt may show at once.
-const HiddenInput = struct {
-    fd: std.posix.fd_t = std.posix.STDIN_FILENO,
-    original: ?std.posix.termios = null,
-
-    fn begin(fd: std.posix.fd_t) !HiddenInput {
-        const original = io_mod.tcgetattr(fd) catch |err| {
-            if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
-            return err;
-        };
-        var hidden = original;
-        hidden.lflag.ECHO = false;
-        try terminal_hangup.tcsetattrOrHangUp(fd, .FLUSH, hidden);
-        return .{ .fd = fd, .original = original };
-    }
-
-    fn show(self: HiddenInput) void {
-        const original = self.original orelse return;
-        // A terminal that hung up has no echo left to restore.
-        io_mod.tcsetattr(self.fd, .FLUSH, original) catch {};
-    }
-};
-
-const MaskedKeyRawMode = struct {
-    original: std.posix.termios = undefined,
-    stdin_fd: std.posix.fd_t = std.posix.STDIN_FILENO,
-    active: bool = false,
-
-    fn enable() !MaskedKeyRawMode {
-        return enableFds(std.posix.STDIN_FILENO, std.posix.STDERR_FILENO);
-    }
-
-    fn enableFds(stdin_fd: std.posix.fd_t, stderr_fd: std.posix.fd_t) !MaskedKeyRawMode {
-        try terminal_hangup.requireTerminals(stdin_fd, stderr_fd);
-
-        var self: MaskedKeyRawMode = .{ .stdin_fd = stdin_fd };
-        self.original = io_mod.tcgetattr(stdin_fd) catch |err| {
-            if (terminal_hangup.terminalInputGone(stdin_fd)) return error.TerminalHungUp;
-            return err;
-        };
-        var raw = self.original;
-        raw.iflag.BRKINT = false;
-        raw.iflag.ICRNL = false;
-        raw.iflag.INPCK = false;
-        raw.iflag.ISTRIP = false;
-        raw.iflag.IXON = false;
-        raw.iflag.IXOFF = false;
-        raw.cflag.CSIZE = .CS8;
-        raw.lflag.ECHO = false;
-        raw.lflag.ICANON = false;
-        raw.lflag.IEXTEN = false;
-        raw.lflag.ISIG = false;
-        const vmin_idx = switch (builtin.target.os.tag) {
-            .linux => 6,
-            else => 16,
-        };
-        const vtime_idx = switch (builtin.target.os.tag) {
-            .linux => 5,
-            else => 17,
-        };
-        if (vmin_idx < raw.cc.len and vtime_idx < raw.cc.len) {
-            raw.cc[vmin_idx] = 1;
-            raw.cc[vtime_idx] = 0;
-        }
-        // `HiddenInput.begin` dropped what was typed before the prompt; what
-        // came after it is the key.
-        try terminal_hangup.tcsetattrOrHangUp(stdin_fd, .NOW, raw);
-        self.active = true;
-        return self;
-    }
-
-    fn disable(self: *MaskedKeyRawMode) void {
-        if (!self.active) return;
-        io_mod.tcsetattr(self.stdin_fd, .FLUSH, self.original) catch {};
-        self.active = false;
-    }
-};
+fn geminiPromptsItselfDefault(_: ?*anyopaque) bool {
+    return gemini_api_key.promptsItself();
+}
 
 fn writeConfigDiagnostics(
     alloc: Allocator,
@@ -9063,7 +8949,7 @@ test "login --api-key is a paste-only stored-key adapter" {
     try std.testing.expect(std.mem.find(u8, capture.stdout.written(), cfg.secret_store.backend_label) != null);
 }
 
-test "login --api-key hides input before it writes the prompt, for AI Gateway and Gemini keys" {
+test "login --api-key starts the key mode before it writes the prompt, for AI Gateway and Gemini keys" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9083,15 +8969,16 @@ test "login --api-key hides input before it writes the prompt, for AI Gateway an
         var cfg = testConfig();
         cfg.secret_store = capture.secretStore();
         try std.testing.expectEqual(RunResult.handled_success, try runIfRequestedWithDeps(alloc, argv, cfg, capture.deps()));
-        try std.testing.expectEqual(@as(?usize, 0), capture.stderr_bytes_at_hide);
+        try std.testing.expectEqual(@as(?usize, 0), capture.stderr_bytes_at_key_mode);
         try std.testing.expect(std.mem.startsWith(u8, capture.stderr.written(), "Paste "));
+        try std.testing.expect(capture.key_mode_left);
     }
 }
 
-test "login --api-key writes no prompt and reads no key when it cannot hide input" {
+test "login --api-key writes no prompt and reads no key when it cannot start the key mode" {
     var capture = CaptureOutput.init(std.testing.allocator);
     defer capture.deinit();
-    capture.hide_fails = true;
+    capture.key_mode_fails = true;
     var cfg = testConfig();
     cfg.secret_store = capture.secretStore();
     const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ "login", "--api-key" }, cfg, capture.deps());
@@ -9119,6 +9006,39 @@ test "login --api-key delegates secure input to an interactive host store" {
     try std.testing.expectEqual(@as(usize, 1), capture.setup_store_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.setup_read_calls);
     try std.testing.expect(!capture.setup_value_matched);
+    // The store runs its own prompt, so fx changes no terminal mode and writes
+    // no prompt of its own, only the line that says where the key goes.
+    try std.testing.expectEqual(@as(?usize, null), capture.stderr_bytes_at_key_mode);
+    try std.testing.expectEqualStrings(keychainPasteNotice("AI Gateway"), capture.stderr.written());
+}
+
+test "login --api-key refuses a pasted key with a control byte and saves nothing" {
+    for ([_][]const [:0]const u8{
+        &.{ "login", "--api-key" },
+        &.{ "login", "google", "--api-key" },
+    }) |argv| {
+        const alloc = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var environ = std.process.Environ.Map.init(alloc);
+        defer environ.deinit();
+        try putGeminiTestHome(&environ, home);
+        defer io_mod.resetEnvironForTest();
+
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        capture.read_refuses_key = true;
+        var cfg = testConfig();
+        cfg.secret_store = capture.secretStore();
+        try std.testing.expectEqual(RunResult.handled_failure, try runIfRequestedWithDeps(alloc, argv, cfg, capture.deps()));
+        try std.testing.expectEqual(@as(usize, 0), capture.setup_store_calls);
+        try std.testing.expect((try gemini_api_key.load(alloc)) == null);
+        try std.testing.expect(std.mem.endsWith(u8, capture.stderr.written(), ": API key was not saved: it holds a control character or a character outside ASCII\n"));
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+        try std.testing.expect(capture.key_mode_left);
+    }
 }
 
 test "login --api-key stores a pasted key without a warning" {
@@ -9241,7 +9161,8 @@ test "login google --api-key saves a pasted Gemini key with hidden input" {
     );
 
     try std.testing.expectEqual(RunResult.handled_success, result);
-    try std.testing.expectEqual(@as(usize, 1), capture.gemini_interactive_calls);
+    // The store has no prompt of its own, so fx reads the key itself.
+    try std.testing.expectEqual(@as(usize, 0), capture.gemini_interactive_calls);
     try std.testing.expectEqual(@as(usize, 1), capture.setup_read_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.setup_store_calls);
     try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "Paste Gemini API key (input hidden): ") != null);
@@ -9280,7 +9201,8 @@ test "login google --api-key delegates secure input to the Keychain" {
     try std.testing.expectEqual(@as(usize, 0), capture.setup_read_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.setup_store_calls);
     try std.testing.expectEqualStrings("Saved Gemini API key to macOS Keychain.\n", capture.stdout.written());
-    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "Paste Gemini API key (input hidden): ") != null);
+    try std.testing.expectEqual(@as(?usize, null), capture.stderr_bytes_at_key_mode);
+    try std.testing.expectEqualStrings(keychainPasteNotice("Gemini"), capture.stderr.written());
     try std.testing.expect((try gemini_api_key.load(alloc)) == null);
 }
 
@@ -10453,9 +10375,11 @@ const CaptureOutput = struct {
     setup_interactive_store: bool = false,
     setup_terminal: bool = true,
     setup_terminal_hung_up: bool = false,
-    /// What stderr held when input was hidden, or null before it was.
-    stderr_bytes_at_hide: ?usize = null,
-    hide_fails: bool = false,
+    /// What stderr held when the key mode started, or null when it never did.
+    stderr_bytes_at_key_mode: ?usize = null,
+    key_mode_fails: bool = false,
+    key_mode_left: bool = false,
+    read_refuses_key: bool = false,
     gemini_interactive: bool = false,
     gemini_interactive_calls: usize = 0,
     login_choice: LoginProviderChoice = .no_terminal,
@@ -10481,7 +10405,8 @@ const CaptureOutput = struct {
             .write_stdout = captureStdout,
             .write_stderr = captureStderr,
             .read_masked_key = captureReadMaskedKey,
-            .hide_terminal_input = captureHideTerminalInput,
+            .enter_key_mode = captureEnterKeyMode,
+            .gemini_prompts_itself = captureGeminiPromptsItself,
             .status_hooks = statusHooksNotChecked,
             .summarize_hooks = summarizeHooksNone,
             .setup_terminal_available = captureSetupTerminalAvailable,
@@ -10497,6 +10422,7 @@ const CaptureOutput = struct {
             .load_fn = captureSecretStoreLoad,
             .store_fn = captureSecretStoreWrite,
             .store_interactive_fn = captureSecretStoreInteractiveWrite,
+            .prompts_itself_fn = captureSecretStorePromptsItself,
         };
     }
 };
@@ -10511,11 +10437,21 @@ fn captureStderr(ctx: ?*anyopaque, text: []const u8) !void {
     try capture.stderr.writer.writeAll(text);
 }
 
-fn captureHideTerminalInput(ctx: ?*anyopaque) !HiddenInput {
+fn captureEnterKeyMode(ctx: ?*anyopaque) !key_prompt.Mode {
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
-    if (capture.hide_fails) return error.NotATerminal;
-    capture.stderr_bytes_at_hide = capture.stderr.written().len;
-    return .{};
+    if (capture.key_mode_fails) return error.NotATerminal;
+    capture.stderr_bytes_at_key_mode = capture.stderr.written().len;
+    return .{ .left = &capture.key_mode_left };
+}
+
+fn captureGeminiPromptsItself(ctx: ?*anyopaque) bool {
+    const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
+    return capture.gemini_interactive;
+}
+
+fn captureSecretStorePromptsItself(ctx: ?*anyopaque) bool {
+    const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
+    return capture.setup_interactive_store;
 }
 
 fn captureSetupTerminalAvailable(ctx: ?*anyopaque) error{TerminalHungUp}!bool {
@@ -10544,6 +10480,7 @@ fn captureReadMaskedKey(
 ) ![]u8 {
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
     capture.setup_read_calls += 1;
+    if (capture.read_refuses_key) return error.SetupKeyRefused;
     return alloc.dupe(u8, "paste-only-test-key");
 }
 
@@ -11206,58 +11143,117 @@ fn openTestPtyPair() !struct { master: std.posix.fd_t, slave: std.posix.fd_t } {
     return .{ .master = master, .slave = slave };
 }
 
-/// How long a pty test waits for bytes it typed to reach the other side.
-const pty_wait_ms = 2_000;
+fn ignoreMask(_: ?*anyopaque, _: []const u8) !void {}
 
-test "hidden input keeps what is typed after it from echo and from the raw mode's start, and show restores echo" {
+fn sameMode(a: std.posix.termios, b: std.posix.termios) bool {
+    return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+}
+
+fn typeIntoPty(master: std.posix.fd_t, bytes: []const u8) !void {
+    try std.testing.expectEqual(@as(isize, @intCast(bytes.len)), std.c.write(master, bytes.ptr, bytes.len));
+}
+
+test "the key mode turns echo, line input, and the terminal's signal keys off in one change, and leave puts back the mode it found" {
+    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
+    const pty = try openTestPtyPair();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+    const found = try io_mod.tcgetattr(pty.slave);
+    var term_before: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TERM, null, &term_before);
+
+    const mode = try key_prompt.Mode.enter(pty.slave, pty.slave);
+    const during = try io_mod.tcgetattr(pty.slave);
+    try std.testing.expect(!during.lflag.ECHO);
+    try std.testing.expect(!during.lflag.ICANON);
+    try std.testing.expect(!during.lflag.ISIG);
+    var term_during: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TERM, null, &term_during);
+    try std.testing.expect(term_during.handler.handler != term_before.handler.handler);
+    mode.leave();
+
+    try std.testing.expect(sameMode(found, try io_mod.tcgetattr(pty.slave)));
+    var term_after: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TERM, null, &term_after);
+    try std.testing.expectEqual(term_before.handler.handler, term_after.handler.handler);
+}
+
+test "a key typed right after the key mode starts is read whole and never echoes" {
     if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
     const pty = try openTestPtyPair();
     defer _ = std.c.close(pty.master);
     defer _ = std.c.close(pty.slave);
 
-    const hidden = try HiddenInput.begin(pty.slave);
-    try std.testing.expect(!(try io_mod.tcgetattr(pty.slave)).lflag.ECHO);
-    const typed = "vck_typed_after_the_prompt\r";
-    try std.testing.expectEqual(@as(isize, typed.len), std.c.write(pty.master, typed, typed.len));
-    // A pty hands typed bytes to the terminal later, so wait until they arrive:
-    // only then can starting raw mode drop them.
-    var key_in = [_]std.posix.pollfd{.{ .fd = pty.slave, .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&key_in, pty_wait_ms));
-    var raw = try MaskedKeyRawMode.enableFds(pty.slave, pty.slave);
-    const kept = try std.posix.poll(&key_in, pty_wait_ms);
-    var read_buf: [64]u8 = undefined;
-    const got = if (kept == 1) std.c.read(pty.slave, &read_buf, read_buf.len) else 0;
-    raw.disable();
-    hidden.show();
-    try std.testing.expect(got > 0);
-    try std.testing.expectEqualStrings("vck_typed_after_the_prompt", std.mem.trimEnd(u8, read_buf[0..@intCast(got)], "\r\n"));
-    try std.testing.expect((try io_mod.tcgetattr(pty.slave)).lflag.ECHO);
+    const mode = try key_prompt.Mode.enter(pty.slave, pty.slave);
+    defer mode.leave();
+    try typeIntoPty(pty.master, "vck_typed_after_the_prompt\r");
+    const key = try key_prompt.readKey(std.testing.allocator, pty.slave, ignoreMask, null);
+    defer secret.zeroAndFree(std.testing.allocator, key);
+    try std.testing.expectEqualStrings("vck_typed_after_the_prompt", key);
     // Nothing came back to the screen: the master has no echo to read.
     var screen = [_]std.posix.pollfd{.{ .fd = pty.master, .events = std.posix.POLL.IN, .revents = 0 }};
     try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&screen, 0));
+}
+
+test "Ctrl+C typed in the key mode reaches the read as a byte and cancels it" {
+    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
+    const pty = try openTestPtyPair();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+
+    const mode = try key_prompt.Mode.enter(pty.slave, pty.slave);
+    defer mode.leave();
+    try typeIntoPty(pty.master, "vck_half\x03");
+    try std.testing.expectError(error.SetupCancelled, key_prompt.readKey(std.testing.allocator, pty.slave, ignoreMask, null));
+}
+
+test "the key read drops arrow keys and other escape sequences" {
+    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
+    const pty = try openTestPtyPair();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+
+    const mode = try key_prompt.Mode.enter(pty.slave, pty.slave);
+    defer mode.leave();
+    try typeIntoPty(pty.master, "\x1b[Avck_\x1bOBarrows\x1b[1;5C_kept\x1b[D\r");
+    const key = try key_prompt.readKey(std.testing.allocator, pty.slave, ignoreMask, null);
+    defer secret.zeroAndFree(std.testing.allocator, key);
+    try std.testing.expectEqualStrings("vck_arrows_kept", key);
+}
+
+test "the key read refuses a key that holds a control byte, at Enter" {
+    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
+    const pty = try openTestPtyPair();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+
+    const mode = try key_prompt.Mode.enter(pty.slave, pty.slave);
+    defer mode.leave();
+    try typeIntoPty(pty.master, "vck_before\x1aafter\r");
+    try std.testing.expectError(error.SetupKeyRefused, key_prompt.readKey(std.testing.allocator, pty.slave, ignoreMask, null));
 }
 
 fn readMaskedKeyHangup(_: ?*anyopaque, _: Allocator, _: WriteFn, _: ?*anyopaque) ![]u8 {
     return error.TerminalHungUp;
 }
 
-test "FXC-2126: MaskedKeyRawMode.enableFds returns TerminalHungUp when pty master closes" {
+test "FXC-2126: the key mode returns TerminalHungUp when pty master closes" {
     // macOS keeps a closed pty a terminal until the read, so this pre-enable race exists only on Linux.
     if (comptime builtin.target.os.tag != .linux or !builtin.link_libc) return error.SkipZigTest;
     const pty = try openTestPtyPair();
     defer _ = std.c.close(pty.slave);
     _ = std.c.close(pty.master);
 
-    try std.testing.expectError(error.TerminalHungUp, MaskedKeyRawMode.enableFds(pty.slave, pty.slave));
+    try std.testing.expectError(error.TerminalHungUp, key_prompt.Mode.enter(pty.slave, pty.slave));
 }
 
-test "FXC-2126: MaskedKeyRawMode.enableFds returns NotATerminal on a pipe" {
+test "FXC-2126: the key mode returns NotATerminal on a pipe" {
     if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(pipe[0]);
     defer _ = std.c.close(pipe[1]);
 
-    try std.testing.expectError(error.NotATerminal, MaskedKeyRawMode.enableFds(pipe[0], pipe[0]));
+    try std.testing.expectError(error.NotATerminal, key_prompt.Mode.enter(pipe[0], pipe[0]));
 }
 
 test "FXC-2126: runGeminiPasteSetup propagates TerminalHungUp from read_masked_key" {
