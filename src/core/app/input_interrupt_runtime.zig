@@ -140,7 +140,10 @@ pub fn InterruptRuntime(comptime App: type) type {
             debug_trace.logf("input", "cancel active operation queued={d}", .{agent.worker.queuedPromptCount()});
             traceInterruptRequested(app, agent, "input_active_stream");
             if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
-            const cancelled_turn = cancelShownTurn(agent, .kept_in_log);
+            // Named before the cancel, which names it too: the worker can end
+            // the turn and clear it while this press still rewrites the
+            // transcript.
+            const cancelled_turn_id = cancelShownTurn(agent, .kept_in_log);
             try app.shell.freezeAssistantTail(app.alloc, "cancel");
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel");
             if (comptime @hasDecl(App, "playCancelSound")) app.playCancelSound();
@@ -176,7 +179,7 @@ pub fn InterruptRuntime(comptime App: type) type {
             }
             if (comptime @hasField(AppAgent, "cancel_notice")) {
                 if (mark_due) agent.cancel_notice = .{
-                    .turn_id = cancelled_turn,
+                    .turn_id = cancelled_turn_id,
                     .shown_on = if (tool_active) .tool_rows else .line,
                     .asks = question == .ask,
                 };
@@ -196,17 +199,16 @@ pub fn InterruptRuntime(comptime App: type) type {
         /// turn's id, 0 when none ran.
         pub fn cancelShownTurn(agent: *AppAgent, keep: worker_runtime.CancelKeep) u64 {
             const Worker = @TypeOf(agent.worker);
+            // Read before the cancel, which can end the turn and clear it.
+            const turn_id: u64 = if (comptime @hasDecl(Worker, "activeTurnId")) agent.worker.activeTurnId() else 0;
             if (comptime @hasDecl(Worker, "cancelRunningTurn")) {
-                const turn_id = agent.worker.activeTurnId();
                 _ = agent.worker.cancelRunningTurn(turn_id, keep, .turn);
-                return turn_id;
-            }
-            if (comptime @hasDecl(Worker, "requestInteractiveCancel")) {
+            } else if (comptime @hasDecl(Worker, "requestInteractiveCancel")) {
                 agent.worker.requestInteractiveCancel();
             } else {
                 agent.worker.requestCancel();
             }
-            return if (comptime @hasDecl(Worker, "activeTurnId")) agent.worker.activeTurnId() else 0;
+            return turn_id;
         }
 
         /// As `cancelShownTurn`, and declines the permission request the
@@ -479,4 +481,118 @@ test "a cancel drops the finished turn the pacer held, so a later report is not 
     const work = (try agent.worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedReportToStart;
     defer worker_runtime.freeWorkItem(alloc, work);
     try std.testing.expectEqualStrings("a report", work.prompt.prompt);
+}
+
+test "a cancel's notice names the turn it cancelled even when the worker ends that turn during the press" {
+    const alloc = std.testing.allocator;
+    const Prompt = struct {
+        fn isActive(_: *const @This()) bool {
+            return false;
+        }
+    };
+    const saved_session: u8 = 0;
+    const App = struct {
+        alloc: std.mem.Allocator,
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            stream: struct { active: bool = false, chunks: usize = 0, last_activity_kind: ?enum { text } = null } = .{},
+            approval_prompt: Prompt = .{},
+            question_prompt: Prompt = .{},
+            // A saved session, so the cancel says "Cancelling…" first.
+            session_persistence: struct { v2: ?*const u8 = &saved_session } = .{},
+            cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+        } = .{},
+        pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
+        shell: struct {
+            worker: ?*worker_runtime.WorkerRuntime = null,
+            render_requests: struct {
+                fn request(_: *@This(), _: anytype) void {}
+            } = .{},
+            fn freezeAssistantTail(_: *@This(), _: std.mem.Allocator, _: []const u8) !void {}
+
+            pub fn activeToolActivityCount(_: *const @This()) usize {
+                return 1;
+            }
+
+            /// The worker ends the cancelled turn while the press still
+            /// marks the running row "Cancelling…".
+            pub fn presentActiveToolCancelling(self: *@This(), _: std.mem.Allocator) !bool {
+                self.worker.?.finishProcessing();
+                return true;
+            }
+        } = .{},
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    var app: App = .{ .alloc = alloc };
+    defer app.pacer.deinit(alloc);
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(alloc);
+    app.shell.worker = &agent.worker;
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+    agent.stream.active = true;
+
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+    try std.testing.expectEqual(@as(u64, 0), agent.worker.activeTurnId());
+    try std.testing.expectEqual(@as(u64, 41), agent.cancel_notice.?.turn_id);
+}
+
+test "a cancel pressed after the worker ended its turn on its own names no turn" {
+    // The worker ended the turn before the press, so the cancel stops
+    // nothing; the screen still shows the turn's rows until it drains the
+    // turn's last events. Naming the rows' turn would let the settle say
+    // Cancelled for a turn that completed (`tests/tla/cancel_notice/CancelNotice.tla`
+    // NoFalseCancel, rows-turn.cfg).
+    const alloc = std.testing.allocator;
+    const Prompt = struct {
+        fn isActive(_: *const @This()) bool {
+            return false;
+        }
+    };
+    const saved_session: u8 = 0;
+    const App = struct {
+        alloc: std.mem.Allocator,
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            stream: struct { active: bool = false, chunks: usize = 0, last_activity_kind: ?enum { text } = null } = .{},
+            approval_prompt: Prompt = .{},
+            question_prompt: Prompt = .{},
+            session_persistence: struct { v2: ?*const u8 = &saved_session } = .{},
+            cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+        } = .{},
+        pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
+        shell: struct {
+            cancelling: usize = 0,
+            render_requests: struct {
+                fn request(_: *@This(), _: anytype) void {}
+            } = .{},
+            fn freezeAssistantTail(_: *@This(), _: std.mem.Allocator, _: []const u8) !void {}
+
+            pub fn activeToolActivityCount(_: *const @This()) usize {
+                return 1;
+            }
+
+            pub fn presentActiveToolCancelling(self: *@This(), _: std.mem.Allocator) !bool {
+                self.cancelling += 1;
+                return true;
+            }
+        } = .{},
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    var app: App = .{ .alloc = alloc };
+    defer app.pacer.deinit(alloc);
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(alloc);
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+    agent.worker.finishProcessing();
+    agent.stream.active = true;
+
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+    try std.testing.expectEqual(@as(usize, 1), app.shell.cancelling);
+    try std.testing.expectEqual(@as(u64, 0), agent.cancel_notice.?.turn_id);
 }

@@ -5856,6 +5856,55 @@ tmuxTest(
 );
 
 tmuxTest(
+  "provider picker shows the column its text names after Backspace and Ctrl+W",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-provider-columns-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+      teams: [{ id: "team_123", slug: "vercel-labs", name: "Vercel Labs" }],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl);
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    await session.waitForComposer(TIMEOUT);
+    await session.resizeWindow(100, 36);
+    const composerLine = (pane: string) => pane.split("\n").find((line) => line.startsWith("┃ /provider"))?.trimEnd();
+    const openTeamColumn = async () => {
+      await session!.sendText("/provider");
+      await session!.waitForPane((pane) => pane.includes("codex"), TIMEOUT);
+      await session!.sendKeys("Right");
+      await session!.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+      await session!.sendKeys("Right");
+      await session!.waitForPane((pane) => composerLine(pane) === "┃ /provider vercel oauth" && pane.includes("vercel-labs"), TIMEOUT);
+    };
+
+    // Erasing into `oauth` shows the method column filtered by what is left.
+    await openTeamColumn();
+    await session.sendKeys("BSpace");
+    await session.sendKeys("BSpace");
+    const erased = await session.waitForPane((pane) => composerLine(pane) === "┃ /provider vercel oaut" && !pane.includes("vercel-labs"), TIMEOUT);
+    expect(erased).not.toContain("no matching providers");
+    expect(erased).toContain("oauth");
+    expect(erased).not.toContain("api-key");
+    // Enter there takes the row it shows, back into the team column.
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => composerLine(pane) === "┃ /provider vercel oauth" && pane.includes("vercel-labs"), TIMEOUT);
+
+    // Ctrl+W erases the method word, so the text names only the provider.
+    await session.sendKeys("C-w");
+    const methods = await session.waitForPane((pane) => composerLine(pane) === "┃ /provider vercel" && !pane.includes("vercel-labs"), TIMEOUT);
+    expect(methods).toContain("oauth");
+    expect(methods).toContain("api-key");
+    expect(methods).not.toContain("vercel · current");
+
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "first-run Vercel team Escape continues into the setup hub",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-onboarding-team-back-"));
