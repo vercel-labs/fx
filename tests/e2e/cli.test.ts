@@ -7968,15 +7968,27 @@ describe("cli: setup", () => {
   // so the helper polls the mode every 10 ms, with a 3 s deadline. At that
   // point it acts as the case says (types the key, Ctrl+C, or a signal),
   // starts the output again, and reads the screen until fx ends, killing fx
-  // after 8 s. It reports fx's status (128 + the signal when a signal ended
-  // it), the mode before the prompt, and each field of the mode after fx
+  // after 8 s (4 s for `sigterm_stalled`). Every wait for fx has a limit, so
+  // the helper ends inside the test's timeout and reports even when fx does
+  // not end. It reports fx's own status (128 + the signal when a signal ended
+  // it, null when fx did not end by itself), the time from the act to fx's
+  // end, when it killed fx and when that kill or the output's restart let fx
+  // end, the mode before the prompt, and each field of the mode after fx
   // ended that differs from the one fx found, as `expectSameMode` in
   // `src/core/shared/test_pty.zig` compares it: on darwin and the BSDs the
   // kernel sets PENDIN when ICANON comes back on and clears it at the next
   // read (`ttsetattr` in `bsd/kern/tty.c`), so only that bit is left out
   // there. Cases that type after the prompt wait for its text.
   // `sigterm_stalled` never starts the output again: the terminal reads
-  // nothing, as a stalled window does.
+  // nothing, as a stalled window does. fx leads its own session with the
+  // slave as its controlling terminal, and when it ends darwin and the BSDs
+  // revoke every slave fd (`proc_exit` calls `VNOP_REVOKE` in
+  // `bsd/kern/kern_exit.c`), so there the helper reads and sets the mode
+  // through the master, whose ioctls reach the same `struct tty` and its one
+  // termios (`ptyioctl` in `bsd/kern/tty_dev.c`). A Linux master keeps a
+  // termios of its own, so Linux keeps the slave. After that revoke a master
+  // read on darwin gives end of file where Linux gives EIO, so the helper
+  // stops reading the screen at either.
   const KEY_PROMPT_HELPER = [
     "import fcntl, json, os, select, signal, subprocess, sys, termios, time",
     "fx_bin, cwd, case, key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].encode()",
@@ -7987,8 +7999,18 @@ describe("cli: setup", () => {
     "    os.setsid()",
     "    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)",
     "    for fd in (0, 1, 2): os.dup2(slave, fd)",
+    "bsd_pty = sys.platform == 'darwin' or 'bsd' in sys.platform",
+    "term_fd, term_name = (master, 'master') if bsd_pty else (slave, 'slave')",
+    "if bsd_pty and termios.tcgetattr(master) != found:",
+    "    print(f'the pty master fd {master} and slave fd {slave} report different modes before fx starts', file=sys.stderr)",
+    "    sys.exit(3)",
+    "def term_call(what, call, *args):",
+    "    try: return call(term_fd, *args)",
+    "    except termios.error as err:",
+    "        print(f'{what} on the pty {term_name} fd {term_fd} failed: errno {err.args[0]} ({err.args[1]})', file=sys.stderr)",
+    "        raise",
     "proc = subprocess.Popen([fx_bin] + sys.argv[5:], cwd=cwd, preexec_fn=preexec, pass_fds=(slave,))",
-    "kernel_pendin = termios.PENDIN if sys.platform == 'darwin' or 'bsd' in sys.platform else 0",
+    "kernel_pendin = termios.PENDIN if bsd_pty else 0",
     "def mode_diff(before, after):",
     "    diffs = []",
     "    for index, name in enumerate(['iflag', 'oflag', 'cflag', 'lflag', 'ispeed', 'ospeed']):",
@@ -8001,7 +8023,7 @@ describe("cli: setup", () => {
     "mode = None",
     "deadline = time.monotonic() + 3.0",
     "while time.monotonic() < deadline and proc.poll() is None:",
-    "    lflag = termios.tcgetattr(slave)[3]",
+    "    lflag = term_call('tcgetattr', termios.tcgetattr)[3]",
     "    if not lflag & termios.ECHO:",
     "        mode = {'echo': False, 'line_input': bool(lflag & termios.ICANON), 'signal_keys': bool(lflag & termios.ISIG)}",
     "        break",
@@ -8011,34 +8033,44 @@ describe("cli: setup", () => {
     "elif case in ('sigterm', 'sigterm_stalled'): proc.send_signal(signal.SIGTERM)",
     "elif case == 'sighup': proc.send_signal(signal.SIGHUP)",
     "acted = time.monotonic()",
-    "if case != 'sigterm_stalled': termios.tcflow(slave, termios.TCOON)",
+    "if case != 'sigterm_stalled': term_call('tcflow', termios.tcflow, termios.TCOON)",
+    "def ms_since(start): return round((time.monotonic() - start) * 1000)",
+    "def reaped_within(seconds):",
+    "    try: return proc.wait(timeout=seconds)",
+    "    except subprocess.TimeoutExpired: return None",
     "screen = bytearray()",
-    "deadline = time.monotonic() + 8.0",
+    "deadline = time.monotonic() + (4.0 if case == 'sigterm_stalled' else 8.0)",
     "after_prompt = {'esc': b'\\x1b', 'arrows': b'\\x1b[A' + key + b'\\x1bOB\\x1b[1;5C\\r', 'control_byte': key[:8] + b'\\x1a' + key[8:] + b'\\r'}.get(case)",
     "while time.monotonic() < deadline:",
     "    r, _, _ = select.select([master], [], [], 0.05)",
     "    if r:",
-    "        try: screen.extend(os.read(master, 4096))",
+    "        try: chunk = os.read(master, 4096)",
     "        except OSError: break",
+    "        if not chunk: break",
+    "        screen.extend(chunk)",
     "        if after_prompt is not None and b'hidden): ' in screen:",
     "            os.write(master, after_prompt)",
     "            after_prompt = None",
     "    elif proc.poll() is not None: break",
-    "status = proc.poll()",
-    "ended_after_ms = round((time.monotonic() - acted) * 1000) if status is not None else None",
+    "status = reaped_within(max(0.0, deadline - time.monotonic()))",
+    "ended_after_ms = ms_since(acted) if status is not None else None",
+    "kill = None",
     "if status is None:",
     "    proc.kill()",
-    "    proc.wait()",
+    "    kill = {'sent_after_ms': ms_since(acted), 'reaped_after_ms': None, 'reaped_after_output_on_ms': None}",
+    "    if reaped_within(1.0) is not None: kill['reaped_after_ms'] = ms_since(acted)",
     "elif status < 0: status = 128 - status",
-    "diff = mode_diff(found, termios.tcgetattr(slave))",
-    "termios.tcflow(slave, termios.TCOON)",
-    "print(json.dumps({'mode_before_prompt': mode, 'status': status, 'ended_after_ms': ended_after_ms, 'mode_diff': diff, 'screen': screen.decode('utf-8', 'replace')}))",
+    "diff = mode_diff(found, term_call('tcgetattr', termios.tcgetattr))",
+    "term_call('tcflow', termios.tcflow, termios.TCOON)",
+    "if kill is not None and kill['reaped_after_ms'] is None and reaped_within(1.0) is not None: kill['reaped_after_output_on_ms'] = ms_since(acted)",
+    "print(json.dumps({'mode_before_prompt': mode, 'status': status, 'ended_after_ms': ended_after_ms, 'kill': kill, 'mode_diff': diff, 'screen': screen.decode('utf-8', 'replace')}))",
   ].join("\n");
 
   type KeyPromptRun = {
     mode_before_prompt: { echo: boolean; line_input: boolean; signal_keys: boolean } | null;
     status: number | null;
     ended_after_ms: number | null;
+    kill: { sent_after_ms: number; reaped_after_ms: number | null; reaped_after_output_on_ms: number | null } | null;
     mode_diff: string[];
     screen: string;
     saved: string | null;
@@ -8127,9 +8159,15 @@ describe("cli: setup", () => {
       `fx login ${provider} --api-key puts the terminal back and ends at once when SIGTERM comes while the terminal reads nothing`,
       async () => {
         const run = await driveKeyPrompt(provider, "sigterm_stalled", key);
+        if (run.status !== 143 || run.ended_after_ms === null || run.ended_after_ms >= 2_000) {
+          console.error(
+            `fx login ${provider} --api-key, SIGTERM while the terminal reads nothing: fx's own status ${run.status}, ` +
+              `ended ${run.ended_after_ms} ms after the signal, kill ${JSON.stringify(run.kill)}`,
+          );
+        }
         expect(run.status).toBe(143);
         // A restore that waited for the stalled output would hold fx until the
-        // helper's 8 s deadline.
+        // helper's 4 s deadline.
         expect(run.ended_after_ms).not.toBeNull();
         expect(run.ended_after_ms!).toBeLessThan(2_000);
         expect(run.saved).toBeNull();

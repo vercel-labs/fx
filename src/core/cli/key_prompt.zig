@@ -3,7 +3,6 @@
 //! for each byte of the paste.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const secret = @import("../auth/secret.zig");
@@ -143,13 +142,14 @@ var held_fd: std.atomic.Value(std.posix.fd_t) = .init(-1);
 /// 130, 143, or 129 as before. It drops the unread input first, so the rest
 /// of a paste never reaches the shell, and sets the mode at once: TCSAFLUSH
 /// would wait for output a stalled terminal never reads, and fx would never
-/// end (as `io_mod.setTerminalMode` says). Async-signal-safe: only the
-/// `TCFLSH` ioctl or `tcflush(3)`, `tcsetattr(3)`, `sigaction(2)`, and
-/// `raise(3)`, called directly.
+/// end (as `io_mod.setTerminalMode` says). Async-signal-safe: only
+/// `io_mod.dropUnreadInput`, `tcsetattr(3)`, `sigaction(2)`, and
+/// `raise(3)`, called directly. A failed drop leaves the input queued; the
+/// mode is still set after it.
 fn restoreThenEnd(sig: std.posix.SIG) callconv(.c) void {
     const fd = held_fd.load(.seq_cst);
     if (fd >= 0) {
-        dropUnreadInput(fd);
+        _ = io_mod.dropUnreadInput(fd);
         _ = std.c.tcsetattr(fd, .NOW, &held_found);
     }
     const default_action: std.posix.Sigaction = .{
@@ -159,19 +159,6 @@ fn restoreThenEnd(sig: std.posix.SIG) callconv(.c) void {
     };
     std.posix.sigaction(sig, &default_action, null);
     _ = std.c.raise(sig);
-}
-
-/// The queue selector of `tcflush(3)` that drops received input not read yet.
-const tciflush: c_int = if (builtin.target.os.tag == .linux) 0 else 1;
-extern "c" fn tcflush(fd: c_int, queue_selector: c_int) c_int;
-
-/// A failure leaves the input queued; the mode is still set after it.
-fn dropUnreadInput(fd: std.posix.fd_t) void {
-    if (builtin.target.os.tag == .linux) {
-        _ = std.os.linux.ioctl(fd, std.os.linux.T.CFLSH, @intCast(tciflush));
-    } else {
-        _ = tcflush(fd, tciflush);
-    }
 }
 
 fn readMode(found: std.posix.termios) std.posix.termios {
