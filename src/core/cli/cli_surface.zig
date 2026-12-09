@@ -6866,9 +6866,6 @@ fn mergeDoctorChecks(
     try out.appendSlice(alloc, probe_checks);
 }
 
-/// `fx doctor <area>...`: the local checks of the areas named, then their
-/// provider, MCP, and gh checks under one deadline (`doctor_probes.zig`). An
-/// area the person did not name starts nothing. Exits 1 when a check fails.
 /// The lines doctor adds to its MCP area beside the ones its checks gave. Each
 /// one stands on its own, whatever other MCP lines the area has:
 /// - an MCP config fx could not read fails, unless the profile's own line
@@ -6913,6 +6910,9 @@ fn appendMcpAreaChecks(
     try checks.append(alloc, .{ .name = .mcp_config, .status = .ok, .detail = "no MCP server is configured" });
 }
 
+/// `fx doctor <area>...`: the local checks of the areas named, then their
+/// provider, MCP, and gh checks under one deadline (`doctor_probes.zig`). An
+/// area the person did not name starts nothing. Exits 1 when a check fails.
 fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) !RunResult {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
     defer alloc.free(workspace_root);
