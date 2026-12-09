@@ -664,10 +664,11 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         Scan(
             "src/acp",
             SESSION_LOG_NAMES,
-            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no switch "
-            "over the sink, no @field of its session log, no host import declared here, and no pick of the store by "
-            "the build target, which the sink's case types make once (RULES.md R6.6). Call the sink:",
-            view="code_and_strings",
+            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no host "
+            "import declared here, and no pick of the store by the build target, which the sink's case types make "
+            "once (RULES.md R6.6). Call the sink:",
+            # Every pattern is code: a string that names one is text.
+            view="code",
             outside_tests=True,
             multiline=True,
         ),

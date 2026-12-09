@@ -1158,6 +1158,8 @@ class SessionStoreTests(unittest.TestCase):
                     "        inline else => |x| _ = x,\n"
                     "    }\n"
                     "}\n"
+                    # The names in a string are text, not code.
+                    'const words = "extern @extern( durable_sessions has_v2_session_store";\n'
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1183,7 +1185,7 @@ class SessionStoreTests(unittest.TestCase):
         # keeps, and the sink itself are not. Nor is a reach into the
         # journal's or the snapshot store's case: those cases are opaque, so
         # the build refuses it.
-        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"new.zig:28:", b"new.zig:60:", b"new.zig:61:", b"new.zig:62:", b"new.zig:78:", b"snapshot.zig:3:", b"session_sink.zig:"):
+        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"new.zig:28:", b"new.zig:60:", b"new.zig:61:", b"new.zig:62:", b"new.zig:78:", b"new.zig:87:", b"snapshot.zig:3:", b"session_sink.zig:"):
             self.assertNotIn(line, result.stderr)
 
 
