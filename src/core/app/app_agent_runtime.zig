@@ -51,6 +51,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const diff = @import("../output/diff.zig");
 const tool_args = @import("../tooling/tool_args.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
+const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const tool_projection_mod = @import("../tooling/tool_projection.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
@@ -2231,9 +2232,7 @@ fn formatToolAction(
             activity.detail,
         );
     }
-    if (std.mem.eql(u8, call.name, "write_file") or
-        std.mem.eql(u8, call.name, "edit_file"))
-    {
+    if (file_mutation_contract.isToolName(call.name)) {
         return formatToolActionValue(
             arena,
             specLabel(spec, state, denied_label),
@@ -3998,7 +3997,7 @@ test "manual compaction worker call commits a checkpoint without a continuation"
             runtime: *const worker_runtime.WorkerRuntime,
             worker: *const Worker,
             pub fn done(ready: @This()) bool {
-                return ready.runtime.worker_events.items.len > 0 or ready.worker.returned.load(.acquire);
+                return ready.runtime.worker_events.pending().len > 0 or ready.worker.returned.load(.acquire);
             }
         };
         const woke = cond_wait.waitUntil(io_mod.getIo(), &runtime.worker_cond, &runtime.worker_mutex, timeout, EventOrReturn{ .runtime = runtime, .worker = &worker }) catch false;
@@ -4134,7 +4133,7 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
             runtime: *const worker_runtime.WorkerRuntime,
             worker: *const Worker,
             pub fn done(ready: @This()) bool {
-                return ready.runtime.worker_events.items.len > 0 or ready.worker.returned;
+                return ready.runtime.worker_events.pending().len > 0 or ready.worker.returned;
             }
         };
         const woke = cond_wait.waitUntil(io_mod.getIo(), &runtime.worker_cond, &runtime.worker_mutex, timeout, EventOrReturn{ .runtime = runtime, .worker = &worker }) catch false;

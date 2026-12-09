@@ -650,8 +650,8 @@ ThemeChange ==
 
 (* The person shows another instance, and later this one again. Leaving  *)
 (* the screen closes the picker and drops its open first, as two Esc     *)
-(* presses do (`closeQueryMenus` in `AgentsRuntime.show`), unless `keeps` *)
-(* plants the bug.                                                         *)
+(* presses do (`closeComposerMenusOf` in `AgentsRuntime.show`), unless  *)
+(* `keeps` plants the bug.                                                 *)
 LeaveScreen(keeps) ==
     /\ hidden' = TRUE
     /\ IF pickerOpen /\ ~keeps
@@ -700,8 +700,8 @@ OpenFromCard ==
 (* fx opens for a request, or a picker a background step opens, such as  *)
 (* onboarding or a provider switch's key field. Every auth picker opens   *)
 (* through `auth_runtime.Runtime.activatePicker`, which closes this one   *)
-(* and drops its open first (`closeQueryMenus`). No key does this, so it   *)
-(* can happen while a card is lent.                                       *)
+(* and drops its open first (`closeComposerMenusOf`). No key does this, *)
+(* so it can happen while a card is lent.                                 *)
 FooterTaken ==
     /\ ui = "free" /\ ~exited /\ ~quitting /\ ~hidden
     /\ pickerOpen

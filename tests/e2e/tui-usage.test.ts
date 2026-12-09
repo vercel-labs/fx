@@ -2,7 +2,7 @@
 // and the Grok CLI proxy. The clock is pinned so day ranges are exact.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
@@ -157,6 +157,39 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(fake.reportRanges()).toHaveLength(4);
       const pane = await session.capturePane();
       expect(pane).not.toContain("e2e-usage-key");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "Ctrl+O over /usage gives the frame back to the menu, and Esc then closes the menu",
+    async () => {
+      const { env } = start("fx-tui-usage-ctrl-o-", { report: (from) => rows(from) });
+      const tracePath = join(env.HOME, "trace.log");
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "full_transcript" },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+
+      await session.sendKeys("C-o");
+      // Ctrl+O opens the full transcript, and the next frame closes it again for the menu.
+      const back = await session.waitForPane(
+        (pane) =>
+          trace().includes("depth_transition from=inline to=full") &&
+          trace().includes("close_full_transcript") &&
+          pane.includes("Usage 2  today  7d  [month]") &&
+          !pane.includes("pgup/pgdn scroll"),
+        TIMEOUT,
+      );
+      expect(back).toContain("tab period");
+
+      // The transcript is gone, so Esc closes the menu itself.
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab period") && !pane.includes("pgup/pgdn scroll"), TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
     },
     TIMEOUT * 2,
   );

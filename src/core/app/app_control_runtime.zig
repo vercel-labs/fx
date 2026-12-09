@@ -12,6 +12,13 @@
 //! by this user) and the files 0600, and fx's file tools never write inside
 //! the root (`permissions.protectControlRoot`).
 //!
+//! fx's own upgrade relaunch keeps the channel: it writes the same key, the
+//! seen ids, and the wait and permission request counts into a fresh Unix
+//! socket whose read end is the only fd the new fx inherits, and passes the root and
+//! that fd as the launch flags (`prepareHandoff`). The controller's commands
+//! stay valid, a command taken before the relaunch stays a replay, and an old
+//! answer cannot match a new prompt's id.
+//!
 //! Layout under `<root>/<session_id>/`:
 //! - `wait.json`: atomic snapshot of the active question, approval, or recovery
 //!   prompt; removed when no modal prompt is active or on exit.
@@ -28,7 +35,12 @@
 //! its call id, so a live answer uses `wait_id`. A `quit` while a turn waits
 //! or runs closes as a closed window does, so the next launch resumes that
 //! turn and a waiting answer can reach it. An approval that allows a
-//! tool names its `request_id`, so it can only allow the request it saw.
+//! tool names both the `wait_id` of the wait.json that showed it and its
+//! `request_id`, and fx applies it only while that same prompt, from the same
+//! worker, is open, so a late answer never allows another worker's request
+//! that reuses the id (`approvalMismatch`). An MCP call's wait.json carries its
+//! server, its tool, and the argument preview the terminal shows; when fx
+//! cannot name them, it offers only a deny and refuses an allow.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -37,13 +49,13 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const types = @import("../shared/types.zig");
-const collections = @import("../shared/collections.zig");
 const permissions = @import("../permissions/permissions.zig");
 const continuation = @import("../continuation/continuation.zig");
 const ask_user_question = @import("../../tools/agent/ask_user_question.zig");
 const question_answer = @import("../agent/question_answer.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const permission_request = @import("../permissions/permission_request.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const input_question_runtime = @import("input_question_runtime.zig");
 const input_approval_runtime = @import("input_approval_runtime.zig");
@@ -69,6 +81,7 @@ const CommandOp = union(enum) {
         answers: []const []const u8 = &.{},
     },
     answer_approval: struct {
+        wait_id: ?[]const u8 = null,
         request_id: ?u64 = null,
         decision: types.ToolPermissionDecision,
     },
@@ -100,12 +113,27 @@ const AckStatus = enum {
 pub const key_bytes = 32;
 pub const Key = [key_bytes]u8;
 const key_hex_bytes = key_bytes * 2;
-/// The most bytes a key fd may hold: the hex key and a line ending.
-const max_key_input_bytes = key_hex_bytes + 2;
 /// How long startup waits for the key (RULES.md R2.3).
 const key_read_timeout_ms: i64 = 2000;
-/// The most command ids one launch keeps to refuse replays (RULES.md R3.7).
-const max_seen_commands: usize = 10_000;
+/// The most command ids one key takes, across the upgrade relaunches that
+/// keep it, to refuse replays (RULES.md R3.7). Bounded so a relaunch's
+/// handoff fits in one pipe buffer. Past it, only a quit that ends fx at
+/// once still applies (`pastCapAdmits`).
+const max_seen_commands: usize = 2000;
+/// Each seen id crosses a relaunch as this many bytes of its keyed digest.
+const seen_digest_bytes = 8;
+const handoff_label = "fx-control-handoff-v1";
+const max_handoff_line_bytes = 96;
+/// The most bytes a key fd may hold: the hex key and its line ending, then,
+/// from fx's own upgrade relaunch only, the handoff line and every seen digest.
+const max_key_input_bytes = key_hex_bytes + 2 + max_handoff_line_bytes + max_seen_commands * seen_digest_bytes;
+/// The smallest pipe buffer fx relies on: macOS starts each pipe at 16 KiB.
+/// The relaunch writes the whole handoff before the new fx can read it.
+const min_pipe_buffer_bytes = 16 * 1024;
+
+comptime {
+    std.debug.assert(max_key_input_bytes <= min_pipe_buffer_bytes);
+}
 
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const mac_bytes = HmacSha256.mac_length;
@@ -190,12 +218,87 @@ fn parseKey(text: []const u8) error{ControlKeyInvalid}!Key {
     return key;
 }
 
-/// Reads the control key from `fd` once, to the end of its input, and closes
-/// `fd` whatever happens, so no child inherits it. Waits at most `timeout_ms`.
-fn readKeyFromFd(fd: std.posix.fd_t, timeout_ms: i64) error{ ControlKeyUnreadable, ControlKeyInvalid }!Key {
+/// What a key fd held: the key, and the state of the process an upgrade
+/// relaunch came from, when fx relaunched itself.
+const KeyInput = struct {
+    key: Key,
+    inherited: ?Inherited = null,
+};
+
+/// The control state an upgrade relaunch hands to the new fx with the same
+/// key, so open waits keep their ids and a command taken before the relaunch
+/// is still a replay after it. `seen` borrows the input: one little-endian
+/// `seenDigest` per id.
+const Inherited = struct {
+    wait_seq: u64,
+    next_request_id: u64,
+    seen: []const u8,
+};
+
+/// The key line, then, only from fx's own relaunch,
+/// `fx-control-handoff-v1 wait_seq=<n> next_request_id=<n> seen=<count>`, a
+/// newline, and `count` digests of `seen_digest_bytes` each.
+fn parseKeyInput(bytes: []const u8) error{ControlKeyInvalid}!KeyInput {
+    const key_end = (std.mem.findScalar(u8, bytes, '\n') orelse return .{ .key = try parseKey(bytes) }) + 1;
+    const key = try parseKey(bytes[0..key_end]);
+    const rest = bytes[key_end..];
+    if (rest.len == 0) return .{ .key = key };
+    const line_end = std.mem.findScalar(u8, rest, '\n') orelse return error.ControlKeyInvalid;
+    if (line_end > max_handoff_line_bytes) return error.ControlKeyInvalid;
+    var words = std.mem.tokenizeScalar(u8, rest[0..line_end], ' ');
+    if (!std.mem.eql(u8, words.next() orelse "", handoff_label)) return error.ControlKeyInvalid;
+    const wait_seq = try handoffField(words.next(), "wait_seq=");
+    const next_request_id = try handoffField(words.next(), "next_request_id=");
+    const count = try handoffField(words.next(), "seen=");
+    if (words.next() != null or count > max_seen_commands) return error.ControlKeyInvalid;
+    const digests = rest[line_end + 1 ..];
+    if (digests.len != count * seen_digest_bytes) return error.ControlKeyInvalid;
+    return .{ .key = key, .inherited = .{ .wait_seq = wait_seq, .next_request_id = next_request_id, .seen = digests } };
+}
+
+fn handoffField(word: ?[]const u8, name: []const u8) error{ControlKeyInvalid}!u64 {
+    const text = word orelse return error.ControlKeyInvalid;
+    if (!std.mem.startsWith(u8, text, name)) return error.ControlKeyInvalid;
+    return std.fmt.parseInt(u64, text[name.len..], 10) catch error.ControlKeyInvalid;
+}
+
+/// What the new fx reads on its key fd after an upgrade relaunch: the key,
+/// the handoff line, and `seen`'s digests. The caller owns the result and
+/// zeroes it before it frees it.
+fn encodeHandoff(alloc: Allocator, key: *const Key, wait_seq: u64, next_request_id: u64, seen: *const SeenSet) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer {
+        std.crypto.secureZero(u8, out.writer.buffer);
+        out.deinit();
+    }
+    const w = &out.writer;
+    try w.writeAll(&std.fmt.bytesToHex(key.*, .lower));
+    try w.print("\n{s} wait_seq={d} next_request_id={d} seen={d}\n", .{ handoff_label, wait_seq, next_request_id, seen.count() });
+    var it = seen.keyIterator();
+    while (it.next()) |digest| {
+        var bytes: [seen_digest_bytes]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, digest.*, .little);
+        try w.writeAll(&bytes);
+    }
+    return out.toOwnedSlice();
+}
+
+/// Reads a key fd once, to the end of its input, and closes it whatever
+/// happens, so no child inherits it. Waits at most `timeout_ms`. The fd must
+/// be a Unix socket: another process of this user can reopen a pipe or a
+/// file through `/proc/<pid>/fd` in the moment after exec, before fx is
+/// non-dumpable, and copy the key out of it, but never a socket (test "the
+/// key reads once from its fd as 64 hex digits, and the fd is closed after").
+/// The caller owns the result and zeroes it before it frees it.
+pub fn readKeyInput(alloc: Allocator, fd: i32, timeout_ms: i64) error{ ControlKeyUnreadable, ControlKeyInvalid, ControlKeyNotSocket, OutOfMemory }![]u8 {
     defer _ = std.c.close(fd);
-    var buf: [max_key_input_bytes + 1]u8 = undefined;
-    defer std.crypto.secureZero(u8, &buf);
+    const stat = ownerAndMode(fd) catch return error.ControlKeyUnreadable;
+    if (stat.mode & file_type_mask != socket_file_type) return error.ControlKeyNotSocket;
+    const buf = try alloc.alloc(u8, max_key_input_bytes + 1);
+    defer {
+        std.crypto.secureZero(u8, buf);
+        alloc.free(buf);
+    }
     var len: usize = 0;
     const deadline = io_mod.milliTimestamp() + timeout_ms;
     while (true) {
@@ -209,7 +312,109 @@ fn readKeyFromFd(fd: std.posix.fd_t, timeout_ms: i64) error{ ControlKeyUnreadabl
         if (n == 0) break;
         len += n;
     }
-    return parseKey(buf[0..len]);
+    return alloc.dupe(u8, buf[0..len]);
+}
+
+/// The default wait for the key at startup.
+pub fn readKeyInputAtStartup(alloc: Allocator, fd: i32) ![]u8 {
+    return readKeyInput(alloc, fd, key_read_timeout_ms);
+}
+
+/// The socket buffer the handoff asks for on each end: macOS gives a Unix
+/// stream socket 8 KiB unless asked, less than a full handoff.
+const handoff_socket_buffer_bytes: c_int = 64 * 1024;
+
+/// A Unix socket pair that holds `bytes` for the next fx to read on its key
+/// fd. A socket, not a pipe: Linux resets a process's non-dumpable flag on
+/// exec, and until the new fx sets it again another process of this user
+/// could reopen a pipe through `/proc/<pid>/fd` and copy it with `tee(2)`,
+/// which no socket allows (test "the handoff's read end is a socket that /proc
+/// cannot reopen, and the largest handoff fits"). Both ends
+/// are close-on-exec, so nothing fx starts inherits them; the relaunch clears
+/// it on the read end alone, right before it replaces the process. The write
+/// end never blocks: a handoff that does not fit is an error, never a hang.
+/// Returns the read end; the write end is closed, so the reader sees the end.
+fn handoffSocket(bytes: []const u8) error{ HandoffChannelFailed, HandoffTooLarge }!i32 {
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.HandoffChannelFailed;
+    var keep_read = false;
+    defer if (!keep_read) {
+        _ = std.c.close(fds[0]);
+    };
+    defer _ = std.c.close(fds[1]);
+    for (fds) |fd| {
+        if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.HandoffChannelFailed;
+    }
+    const size = handoff_socket_buffer_bytes;
+    if (std.c.setsockopt(fds[1], std.c.SOL.SOCKET, std.c.SO.SNDBUF, &size, @sizeOf(c_int)) != 0) return error.HandoffChannelFailed;
+    if (std.c.setsockopt(fds[0], std.c.SOL.SOCKET, std.c.SO.RCVBUF, &size, @sizeOf(c_int)) != 0) return error.HandoffChannelFailed;
+    const flags = std.c.fcntl(fds[1], std.c.F.GETFL, @as(c_int, 0));
+    if (flags < 0) return error.HandoffChannelFailed;
+    if (std.c.fcntl(fds[1], std.c.F.SETFL, flags | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) != 0) return error.HandoffChannelFailed;
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const n = std.c.write(fds[1], bytes[written..].ptr, bytes.len - written);
+        if (n <= 0) return error.HandoffTooLarge;
+        written += @intCast(n);
+    }
+    keep_read = true;
+    return fds[0];
+}
+
+/// Makes fx non-dumpable before anything else runs when it was started with
+/// a key fd, so the fd's key is never readable through `/proc` or a debugger
+/// while startup runs, when another process of this user could otherwise
+/// copy it from fx's memory (test "only a launch that names a key fd turns
+/// non-dumpable before start"). Covers a controller's first launch and fx's
+/// own upgrade relaunch alike.
+pub fn protectBeforeStart(argc: c_int, argv: [*][*:0]c_char) void {
+    var index: usize = 1;
+    while (index < @as(usize, @intCast(@max(argc, 0)))) : (index += 1) {
+        if (!namesKeyFd(std.mem.span(@as([*:0]const u8, @ptrCast(argv[index]))))) continue;
+        // Safe to ignore: configure makes the same call before it uses the
+        // key and refuses to start when it fails.
+        denyMemoryReads() catch {};
+        return;
+    }
+}
+
+fn namesKeyFd(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--control-key-fd") or std.mem.startsWith(u8, arg, "--control-key-fd=");
+}
+
+/// What an upgrade relaunch passes to the new fx: the read end of its key
+/// socket and the control root, absolute. Owned; `deinit` closes and frees.
+pub const Handoff = struct {
+    read_fd: i32,
+    root_dir: []u8,
+
+    pub fn deinit(self: *Handoff, alloc: Allocator) void {
+        _ = std.c.close(self.read_fd);
+        alloc.free(self.root_dir);
+        self.* = undefined;
+    }
+};
+
+pub const HandoffResult = union(enum) {
+    /// No control dir: the relaunch is unchanged.
+    off,
+    ready: Handoff,
+    /// The control dir could not be handed over, so fx does not relaunch.
+    failed: anyerror,
+};
+
+const SeenSet = std.AutoHashMapUnmanaged(u64, void);
+
+/// An id as the seen set keeps it: 8 bytes of its HMAC under the key, so the
+/// set stays small enough to cross a relaunch and the agent cannot pick ids
+/// that collide.
+fn seenDigest(key: *const Key, id: []const u8) u64 {
+    var out: [mac_bytes]u8 = undefined;
+    var hmac = HmacSha256.init(key);
+    hmac.update("fx-control-seen-v1\x00");
+    hmac.update(id);
+    hmac.final(&out);
+    return std.mem.readInt(u64, out[0..seen_digest_bytes], .little);
 }
 
 /// Stops other processes of this user from reading fx's memory, where the key
@@ -224,6 +429,15 @@ fn denyMemoryReads() error{ControlProtectFailed}!void {
 
 const Seen = enum { fresh, replayed, full };
 
+/// Whether a command whose id the full seen set could not take still
+/// applies: only a quit that ends fx now. fx exits before any copy of it
+/// could arrive, and the key dies with this process, since a quit never
+/// relaunches, so no replay can follow. A quit that would wait for the turn,
+/// and every other op, could be replayed later, so it is refused.
+fn pastCapAdmits(op: CommandOp, exits_now: bool) bool {
+    return op == .quit and exits_now;
+}
+
 pub const State = struct {
     /// Absolute. Null when the control dir is off.
     root_dir: ?[]u8 = null,
@@ -231,9 +445,12 @@ pub const State = struct {
     key: Key = @splat(0),
     session_id: ?[]u8 = null,
     dirs: ?SessionDirs = null,
-    /// The command ids this launch has taken, with their keys owned, so a
-    /// replayed command is refused.
-    seen: collections.StringArrayMap(void) = .empty,
+    /// The command ids this key has taken, as `seenDigest`s, so a replayed
+    /// command is refused, also after an upgrade relaunch.
+    seen: SeenSet = .empty,
+    /// The next permission request id of the process an upgrade relaunch came
+    /// from, for the main worker to continue (`adoptHandoffState`).
+    inherited_next_request_id: ?u64 = null,
     next_poll_ms: i64 = 0,
     wait_seq: u64 = 0,
     active_wait_id: ?[]u8 = null,
@@ -244,12 +461,22 @@ pub const State = struct {
         return self.root_dir != null;
     }
 
-    /// Turns the control dir on at `path` with the key read from `key_fd`, or
-    /// leaves it off when `path` is null. Runs before any tool can run.
-    pub fn configure(self: *State, alloc: Allocator, path: ?[]const u8, key_fd: ?i32) !void {
+    /// Turns the control dir on at `path` with the key fd's input, which
+    /// `readKeyInput` read, or leaves it off when `path` is null. Runs before
+    /// any tool can run.
+    pub fn configure(self: *State, alloc: Allocator, path: ?[]const u8, key_input: ?[]const u8) !void {
         const raw = path orelse return;
-        const fd = key_fd orelse return error.ControlKeyUnreadable;
-        self.key = try readKeyFromFd(fd, key_read_timeout_ms);
+        const input = try parseKeyInput(key_input orelse return error.ControlKeyUnreadable);
+        self.key = input.key;
+        if (input.inherited) |inherited| {
+            self.wait_seq = inherited.wait_seq;
+            self.inherited_next_request_id = inherited.next_request_id;
+            try self.seen.ensureTotalCapacity(alloc, @intCast(inherited.seen.len / seen_digest_bytes));
+            var index: usize = 0;
+            while (index < inherited.seen.len) : (index += seen_digest_bytes) {
+                self.seen.putAssumeCapacity(std.mem.readInt(u64, inherited.seen[index..][0..seen_digest_bytes], .little), {});
+            }
+        }
         const trimmed = std.mem.trimEnd(u8, std.mem.trim(u8, raw, " \t\r\n"), "/");
         if (trimmed.len == 0) return error.ControlDirUnsafe;
         const absolute = if (std.Io.Dir.path.isAbsolute(trimmed)) try alloc.dupe(u8, trimmed) else blk: {
@@ -268,7 +495,6 @@ pub const State = struct {
         self.closeSession(alloc);
         if (self.active_wait_id) |id| alloc.free(id);
         if (self.root_dir) |dir| alloc.free(dir);
-        for (self.seen.keys()) |id| alloc.free(id);
         self.seen.deinit(alloc);
         std.crypto.secureZero(u8, &self.key);
         self.* = .{};
@@ -289,15 +515,12 @@ pub const State = struct {
         dirs.session.deleteFile(io_mod.getIo(), "wait.json") catch {};
     }
 
-    /// Takes `id` once per launch.
+    /// Takes `id` once per key.
     fn noteSeen(self: *State, alloc: Allocator, id: []const u8) Seen {
-        if (self.seen.contains(id)) return .replayed;
+        const digest = seenDigest(&self.key, id);
+        if (self.seen.contains(digest)) return .replayed;
         if (self.seen.count() >= max_seen_commands) return .full;
-        const owned = alloc.dupe(u8, id) catch return .full;
-        self.seen.put(alloc, owned, {}) catch {
-            alloc.free(owned);
-            return .full;
-        };
+        self.seen.put(alloc, digest, {}) catch return .full;
         return .fresh;
     }
 };
@@ -375,6 +598,7 @@ fn decodeCommand(arena: Allocator, bytes: []const u8) !Command {
     }
 
     if (std.mem.eql(u8, op_name, "answer_approval")) {
+        const wait_id = try optionalNonEmptyString(obj.get("wait_id"));
         const request_id = try optionalU64(obj.get("request_id"));
         const decision_val = obj.get("decision") orelse return error.InvalidCommand;
         if (decision_val != .string) return error.InvalidCommand;
@@ -386,13 +610,14 @@ fn decodeCommand(arena: Allocator, bytes: []const u8) !Command {
             .deny
         else
             return error.InvalidCommand;
-        // An allow without the request's id could allow a request the caller
-        // never saw (RULES.md R4.2); a deny needs none.
-        if (decision != .deny and request_id == null) return error.InvalidCommand;
+        // An allow without the prompt's wait id and the request's id could
+        // allow a request the caller never saw (RULES.md R4.2); a deny needs
+        // neither.
+        if (decision != .deny and (wait_id == null or request_id == null)) return error.InvalidCommand;
         return .{
             .id = id_val.string,
             .op_name = op_name,
-            .op = .{ .answer_approval = .{ .request_id = request_id, .decision = decision } },
+            .op = .{ .answer_approval = .{ .wait_id = wait_id, .request_id = request_id, .decision = decision } },
         };
     }
 
@@ -591,12 +816,84 @@ fn questionPromptHash(prompt: *const question_prompt.QuestionPrompt, source: wor
     return hasher.final();
 }
 
-fn approvalPromptHash(request_id: u64, label: []const u8, command: ?[]const u8) u64 {
-    var hasher = std.hash.Wyhash.init(0x51a7_0002);
-    hasher.update(std.mem.asBytes(&request_id));
-    hasher.update(label);
-    if (command) |cmd| hasher.update(cmd);
-    return hasher.final();
+/// Names one open approval: the worker that owns it, `owner`, and everything
+/// its wait.json shows. A new wait id is issued whenever it changes, so an
+/// answer to one prompt never fits another, even one from another worker
+/// with the same request id. Keyed by the control key, as `seenDigest` is,
+/// so the agent, which picks the label and the arguments, cannot make a
+/// second request that hashes the same.
+fn approvalWaitHash(key: *const Key, owner: usize, request: permission_request.PermissionRequest) u64 {
+    var out: [mac_bytes]u8 = undefined;
+    var hmac = HmacSha256.init(key);
+    hmac.update("fx-control-approval-v1\x00");
+    hmac.update(std.mem.asBytes(&owner));
+    hmac.update(std.mem.asBytes(&request.id));
+    hashField(&hmac, request.label);
+    hashField(&hmac, switch (request.origin) {
+        .active_session => null,
+        .subagent => |name| name,
+    });
+    hashField(&hmac, request.command);
+    hashField(&hmac, request.explanation);
+    hashField(&hmac, request.tool_arguments_preview);
+    hashField(&hmac, if (request.mcp_tool) |name| name.server else null);
+    hashField(&hmac, if (request.mcp_tool) |name| name.tool else null);
+    hmac.final(&out);
+    return std.mem.readInt(u64, out[0..8], .little);
+}
+
+/// Adds `value` with its length, so two fields never run together.
+fn hashField(hmac: *HmacSha256, value: ?[]const u8) void {
+    const bytes = value orelse {
+        hmac.update(&[_]u8{0});
+        return;
+    };
+    hmac.update(&[_]u8{1});
+    hmac.update(std.mem.asBytes(&bytes.len));
+    hmac.update(bytes);
+}
+
+/// Whether wait.json can show what an allow would authorize: an MCP call
+/// needs its server, its tool, and its argument preview (RULES.md R4.2).
+fn approvalDetailsComplete(request: permission_request.PermissionRequest) bool {
+    if (request.mcp_tool == null and request.tool_arguments_preview == null) return true;
+    return request.mcp_tool != null and request.tool_arguments_preview != null;
+}
+
+/// An `answer_approval` as the checks below need it.
+const ApprovalAnswer = struct {
+    wait_id: ?[]const u8,
+    request_id: ?u64,
+    allows: bool,
+};
+
+/// The approval prompt wait.json last showed.
+const ShownApproval = struct {
+    wait_id: ?[]const u8,
+    hash: u64,
+};
+
+/// The approval prompt open now.
+const OpenApproval = struct {
+    request_id: u64,
+    hash: u64,
+    details_complete: bool,
+};
+
+/// Why `answer` must not answer `open`, or null when it may. An allow names
+/// the shown prompt's wait id and request id, and applies only while the
+/// open prompt is still the one that was shown and can show what it allows.
+fn approvalMismatch(answer: ApprovalAnswer, shown: ShownApproval, open: OpenApproval) ?[]const u8 {
+    if (answer.wait_id) |want| {
+        const have = shown.wait_id orelse return "wrong_wait_id";
+        if (!std.mem.eql(u8, want, have)) return "wrong_wait_id";
+        if (shown.hash != open.hash) return "approval_changed";
+    }
+    if (answer.request_id) |want| {
+        if (want != open.request_id) return "wrong_request_id";
+    }
+    if (answer.allows and !open.details_complete) return "approval_details_missing";
+    return null;
 }
 
 fn encodeQuestionWaitJson(
@@ -653,35 +950,59 @@ fn encodeApprovalWaitJson(
     alloc: Allocator,
     session_id: []const u8,
     wait_id: []const u8,
-    request_id: u64,
-    label: []const u8,
-    command: ?[]const u8,
-    explanation: ?[]const u8,
+    request: permission_request.PermissionRequest,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const w = &out.writer;
-    const tool_name: []const u8 = if (command != null) "shell" else blk: {
+    const label = request.label;
+    const tool_name: []const u8 = if (request.command != null) "shell" else blk: {
         const space = std.mem.findScalar(u8, label, ' ') orelse label.len;
         const dot = std.mem.findScalar(u8, label[0..space], '.') orelse space;
         break :blk label[0..dot];
     };
-    const summary: []const u8 = command orelse explanation orelse label;
+    const summary: []const u8 = request.command orelse request.explanation orelse label;
     try w.writeAll("{\"schema\":1,\"session_id\":");
     try text_utils.writeJsonCompact(session_id, w);
     try w.writeAll(",\"wait_id\":");
     try text_utils.writeJsonCompact(wait_id, w);
     try w.writeAll(",\"kind\":\"approval\",\"source\":\"approval\",\"request_id\":");
-    try w.print("{d}", .{request_id});
+    try w.print("{d}", .{request.id});
     try w.writeAll(",\"approval\":{\"tool_name\":");
     try text_utils.writeJsonCompact(tool_name, w);
     try w.writeAll(",\"summary\":");
     try text_utils.writeJsonCompact(summary, w);
-    try w.writeAll(",\"choices\":[\"allow_once\",\"allow_session\",\"deny\"]}}\n");
+    try w.writeAll(",\"label\":");
+    try text_utils.writeJsonCompact(label, w);
+    try w.writeAll(",\"explanation\":");
+    try text_utils.writeJsonCompact(request.explanation, w);
+    try w.writeAll(",\"subagent\":");
+    try text_utils.writeJsonCompact(switch (request.origin) {
+        .active_session => null,
+        .subagent => |name| name,
+    }, w);
+    try w.writeAll(",\"mcp\":");
+    if (request.mcp_tool) |name| {
+        try w.writeAll("{\"server\":");
+        try text_utils.writeJsonCompact(name.server, w);
+        try w.writeAll(",\"tool\":");
+        try text_utils.writeJsonCompact(name.tool, w);
+        try w.writeByte('}');
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll(",\"arguments_preview\":");
+    try text_utils.writeJsonCompact(request.tool_arguments_preview, w);
+    try w.writeAll(if (approvalDetailsComplete(request))
+        ",\"choices\":[\"allow_once\",\"allow_session\",\"deny\"]}}\n"
+    else
+        ",\"choices\":[\"deny\"]}}\n");
     return out.toOwnedSlice();
 }
 
 const OwnerAndMode = struct { uid: u32, mode: u32 };
+const file_type_mask: u32 = 0o170000;
+const socket_file_type: u32 = 0o140000;
 
 fn ownerAndMode(fd: std.posix.fd_t) error{ControlDirUnsafe}!OwnerAndMode {
     if (comptime builtin.target.os.tag == .linux) {
@@ -779,6 +1100,41 @@ pub fn Runtime(comptime App: type) type {
             app.control.deinit(app.alloc);
         }
 
+        /// Continues the main worker's permission request ids where the
+        /// process an upgrade relaunch came from left them.
+        pub fn adoptHandoffState(app: *App) void {
+            const next = app.control.inherited_next_request_id orelse return;
+            app.main_agent.worker.continuePermissionRequestIdsFrom(next);
+        }
+
+        /// Writes the key and the control state into a fresh socket for the fx
+        /// an upgrade relaunch starts, before this process shuts the channel
+        /// down. The same key keeps the controller's commands valid; the seen
+        /// ids keep a replay refused; the wait and request counts keep an old
+        /// answer from matching a new prompt. The key never reaches a file,
+        /// an argument, the environment, or a trace.
+        pub fn prepareHandoff(app: *App) HandoffResult {
+            const root_dir = app.control.root_dir orelse return .off;
+            const bytes = encodeHandoff(
+                app.alloc,
+                &app.control.key,
+                app.control.wait_seq,
+                app.main_agent.worker.nextPermissionRequestId(),
+                &app.control.seen,
+            ) catch |err| return .{ .failed = err };
+            defer {
+                std.crypto.secureZero(u8, bytes);
+                app.alloc.free(bytes);
+            }
+            const read_fd = handoffSocket(bytes) catch |err| return .{ .failed = err };
+            const root_copy = app.alloc.dupe(u8, root_dir) catch |err| {
+                _ = std.c.close(read_fd);
+                return .{ .failed = err };
+            };
+            debug_trace.logf("control", "handoff_ready seen={d} wait_seq={d}", .{ app.control.seen.count(), app.control.wait_seq });
+            return .{ .ready = .{ .read_fd = read_fd, .root_dir = root_copy } };
+        }
+
         fn ensureSessionReady(app: *App, session_id: []const u8) bool {
             if (app.control.session_id) |current| {
                 if (std.mem.eql(u8, current, session_id) and app.control.dirs != null) return true;
@@ -834,18 +1190,10 @@ pub fn Runtime(comptime App: type) type {
             if (agent.approval_prompt.isActive()) {
                 const req = agent.approval_prompt.request orelse return;
                 const view = req.view();
-                const hash = approvalPromptHash(view.id, view.label, view.command);
+                const hash = approvalWaitHash(&app.control.key, approvalOwner(app, agent), view);
                 if (app.control.wait_file_present and app.control.active_wait_hash == hash) return;
                 const wait_id = nextWaitId(app) orelse return;
-                const payload = encodeApprovalWaitJson(
-                    app.alloc,
-                    session_id,
-                    wait_id,
-                    view.id,
-                    view.label,
-                    view.command,
-                    view.explanation,
-                ) catch return;
+                const payload = encodeApprovalWaitJson(app.alloc, session_id, wait_id, view) catch return;
                 defer app.alloc.free(payload);
                 writeWait(app, payload, hash);
                 return;
@@ -857,6 +1205,13 @@ pub fn Runtime(comptime App: type) type {
                 app.control.active_wait_id = null;
                 app.control.active_wait_hash = 0;
             }
+        }
+
+        /// The worker an answer to `agent`'s approval prompt goes to: a
+        /// subagent's while its request is lent to that prompt.
+        fn approvalOwner(app: *App, agent: *AppAgent) usize {
+            if (comptime @hasDecl(App, "approvalWorker")) return @intFromPtr(app.approvalWorker(agent));
+            return @intFromPtr(&agent.worker);
         }
 
         fn nextWaitId(app: *App) ?[]const u8 {
@@ -971,14 +1326,15 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 },
             };
-            switch (app.control.noteSeen(app.alloc, cmd.id)) {
+            const seen = app.control.noteSeen(app.alloc, cmd.id);
+            switch (seen) {
                 .fresh => {},
                 // The first command's ack stands.
                 .replayed => {
                     keepRejected(dirs, name, "replayed");
                     return;
                 },
-                .full => {
+                .full => if (cmd.op != .quit) {
                     writeAck(app, dirs, cmd.id, cmd.op_name, .rejected, "too_many_commands");
                     keepRejected(dirs, name, "too_many_commands");
                     return;
@@ -986,6 +1342,11 @@ pub fn Runtime(comptime App: type) type {
             }
 
             const outcome = applyCommand(app, cmd);
+            if (seen == .full and !pastCapAdmits(cmd.op, outcome.exit_now)) {
+                writeAck(app, dirs, cmd.id, cmd.op_name, .rejected, "too_many_commands");
+                keepRejected(dirs, name, "too_many_commands");
+                return;
+            }
             writeAck(app, dirs, cmd.id, cmd.op_name, outcome.status, outcome.reason);
             if (outcome.status == .applied) {
                 // Safe to ignore: the command is applied and acked, and the
@@ -1129,11 +1490,17 @@ pub fn Runtime(comptime App: type) type {
                     if (!agent.approval_prompt.isActive()) {
                         return .{ .status = .rejected, .reason = "no_active_approval" };
                     }
-                    if (a.request_id) |want_id| {
-                        const req = agent.approval_prompt.request orelse return .{ .status = .rejected, .reason = "no_active_approval" };
-                        if (req.id != want_id) {
-                            return .{ .status = .rejected, .reason = "wrong_request_id" };
-                        }
+                    const req = agent.approval_prompt.request orelse return .{ .status = .rejected, .reason = "no_active_approval" };
+                    const view = req.view();
+                    const answer: ApprovalAnswer = .{ .wait_id = a.wait_id, .request_id = a.request_id, .allows = a.decision != .deny };
+                    const shown: ShownApproval = .{ .wait_id = app.control.active_wait_id, .hash = app.control.active_wait_hash };
+                    const open: OpenApproval = .{
+                        .request_id = view.id,
+                        .hash = approvalWaitHash(&app.control.key, approvalOwner(app, agent), view),
+                        .details_complete = approvalDetailsComplete(view),
+                    };
+                    if (approvalMismatch(answer, shown, open)) |why| {
+                        return .{ .status = .rejected, .reason = why };
                     }
                     const applied = ApprovalRt.submitExternalDecision(app, agent, a.decision) catch {
                         return .{ .status = .rejected, .reason = "submit_failed" };
@@ -1256,6 +1623,14 @@ test "decodeCommand parses every supported op and rejects unsafe ids and malform
     // An allow must name the request it allows; a deny need not.
     try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"decision\":\"allow_once\"}"));
     try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"decision\":\"allow_session\"}"));
+    // An allow names both the prompt's wait id and the request's id.
+    try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"request_id\":7,\"decision\":\"allow_once\"}"));
+    try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"wait_id\":\"w_2\",\"decision\":\"allow_once\"}"));
+    try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"wait_id\":\"\",\"request_id\":7,\"decision\":\"allow_once\"}"));
+    const allow = try decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"wait_id\":\"w_2\",\"request_id\":7,\"decision\":\"allow_session\"}");
+    try std.testing.expectEqualStrings("w_2", allow.op.answer_approval.wait_id.?);
+    try std.testing.expectEqual(@as(?u64, 7), allow.op.answer_approval.request_id);
+    try std.testing.expectEqual(types.ToolPermissionDecision.always, allow.op.answer_approval.decision);
     const bare_deny = try decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"decision\":\"deny\"}");
     try std.testing.expectEqual(@as(?u64, null), bare_deny.op.answer_approval.request_id);
 }
@@ -1294,9 +1669,9 @@ test "the MAC is HMAC-SHA256 over the kind label, the session, and the payload, 
     try std.testing.expectEqualSlices(u8, &want, &macOf(&key, .command, "sess-9", "{\"id\":\"a\",\"op\":\"quit\"}"));
 }
 
-fn writeKeyPipe(text: []const u8, close_write: bool) ![2]std.posix.fd_t {
+fn writeKeySocket(text: []const u8, close_write: bool) ![2]std.posix.fd_t {
     var fds: [2]std.posix.fd_t = undefined;
-    if (std.c.pipe(&fds) != 0) return error.PipeFailed;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
     if (text.len > 0 and std.c.write(fds[1], text.ptr, text.len) != @as(isize, @intCast(text.len))) return error.WriteFailed;
     if (close_write) {
         _ = std.c.close(fds[1]);
@@ -1305,35 +1680,148 @@ fn writeKeyPipe(text: []const u8, close_write: bool) ![2]std.posix.fd_t {
     return fds;
 }
 
+fn testReadKey(fd: i32, timeout_ms: i64) !Key {
+    const input = try readKeyInput(std.testing.allocator, fd, timeout_ms);
+    defer std.testing.allocator.free(input);
+    return (try parseKeyInput(input)).key;
+}
+
 test "the key reads once from its fd as 64 hex digits, and the fd is closed after" {
     const hex = "00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF";
-    const good = try writeKeyPipe(hex ++ "\n", true);
-    const key = try readKeyFromFd(good[0], 1000);
+    const good = try writeKeySocket(hex ++ "\n", true);
+    const key = try testReadKey(good[0], 1000);
     try std.testing.expectEqual(@as(u8, 0x00), key[0]);
     try std.testing.expectEqual(@as(u8, 0xff), key[31]);
     // Closed: a second read of the same fd fails.
     var probe: [1]u8 = undefined;
     try std.testing.expect(std.c.read(good[0], &probe, 1) < 0);
 
-    try std.testing.expectError(error.ControlKeyInvalid, readKeyFromFd((try writeKeyPipe("abcd\n", true))[0], 1000));
-    try std.testing.expectError(error.ControlKeyInvalid, readKeyFromFd((try writeKeyPipe(hex ++ hex, true))[0], 1000));
-    try std.testing.expectError(error.ControlKeyInvalid, readKeyFromFd((try writeKeyPipe("zz" ++ hex[2..], true))[0], 1000));
+    try std.testing.expectError(error.ControlKeyInvalid, testReadKey((try writeKeySocket("abcd\n", true))[0], 1000));
+    try std.testing.expectError(error.ControlKeyInvalid, testReadKey((try writeKeySocket(hex ++ hex, true))[0], 1000));
+    try std.testing.expectError(error.ControlKeyInvalid, testReadKey((try writeKeySocket("zz" ++ hex[2..], true))[0], 1000));
+    // A second line that is not fx's own handoff is refused.
+    try std.testing.expectError(error.ControlKeyInvalid, testReadKey((try writeKeySocket(hex ++ "\nmore\n", true))[0], 1000));
+    // A pipe or a file could leak the key in the moment after exec.
+    var pipe_fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&pipe_fds));
+    _ = std.c.write(pipe_fds[1], hex, hex.len);
+    _ = std.c.close(pipe_fds[1]);
+    try std.testing.expectError(error.ControlKeyNotSocket, testReadKey(pipe_fds[0], 1000));
     // A controller that never finishes the key does not hold startup.
-    const open = try writeKeyPipe(hex, false);
+    const open = try writeKeySocket(hex, false);
     defer _ = std.c.close(open[1]);
-    try std.testing.expectError(error.ControlKeyUnreadable, readKeyFromFd(open[0], 50));
+    try std.testing.expectError(error.ControlKeyUnreadable, testReadKey(open[0], 50));
+}
+
+test "an upgrade relaunch hands the same key, the counts, and the seen ids to the next fx through one close-on-exec socket" {
+    const alloc = std.testing.allocator;
+    var state: State = .{ .key = testKey(0x33), .wait_seq = 7 };
+    defer state.seen.deinit(alloc);
+    try std.testing.expectEqual(Seen.fresh, state.noteSeen(alloc, "cmd-1"));
+    try std.testing.expectEqual(Seen.fresh, state.noteSeen(alloc, "cmd-2"));
+
+    const bytes = try encodeHandoff(alloc, &state.key, state.wait_seq, 42, &state.seen);
+    defer alloc.free(bytes);
+    const read_fd = try handoffSocket(bytes);
+    // Close-on-exec until the relaunch clears it on this end alone.
+    try std.testing.expect(std.c.fcntl(read_fd, std.c.F.GETFD, @as(c_int, 0)) & std.c.FD_CLOEXEC != 0);
+
+    const input = try readKeyInput(alloc, read_fd, 1000);
+    defer alloc.free(input);
+    var next: State = .{};
+    defer next.seen.deinit(alloc);
+    const parsed = try parseKeyInput(input);
+    try std.testing.expectEqualSlices(u8, &state.key, &parsed.key);
+    try std.testing.expectEqual(@as(u64, 7), parsed.inherited.?.wait_seq);
+    try std.testing.expectEqual(@as(u64, 42), parsed.inherited.?.next_request_id);
+
+    // The next fx refuses what this one took, and takes what is new.
+    next.key = parsed.key;
+    var index: usize = 0;
+    while (index < parsed.inherited.?.seen.len) : (index += seen_digest_bytes) {
+        try next.seen.put(alloc, std.mem.readInt(u64, parsed.inherited.?.seen[index..][0..seen_digest_bytes], .little), {});
+    }
+    try std.testing.expectEqual(Seen.replayed, next.noteSeen(alloc, "cmd-1"));
+    try std.testing.expectEqual(Seen.replayed, next.noteSeen(alloc, "cmd-2"));
+    try std.testing.expectEqual(Seen.fresh, next.noteSeen(alloc, "cmd-3"));
+}
+
+test "the handoff's read end is a socket that /proc cannot reopen, and the largest handoff fits" {
+    const alloc = std.testing.allocator;
+    const largest = try alloc.alloc(u8, max_key_input_bytes);
+    defer alloc.free(largest);
+    @memset(largest, 'x');
+    const read_fd = try handoffSocket(largest);
+    if (comptime builtin.target.os.tag == .linux) {
+        // A same-user reader in the window after exec would reopen a pipe
+        // here and copy it with tee(2); a socket refuses the open.
+        var path_buf: [64]u8 = undefined;
+        const path = try std.mem.printSentinel(&path_buf, "/proc/self/fd/{d}", .{read_fd}, 0);
+        const reopened = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+        if (reopened >= 0) _ = std.c.close(reopened);
+        try std.testing.expect(reopened < 0);
+    }
+    const input = try readKeyInput(alloc, read_fd, 1000);
+    defer alloc.free(input);
+    try std.testing.expectEqual(largest.len, input.len);
+}
+
+test "only a launch that names a key fd turns non-dumpable before start" {
+    try std.testing.expect(namesKeyFd("--control-key-fd"));
+    try std.testing.expect(namesKeyFd("--control-key-fd=3"));
+    try std.testing.expect(!namesKeyFd("--control-dir"));
+    try std.testing.expect(!namesKeyFd("--control-key-fdx"));
+}
+
+test "a handoff input with a wrong count, length, or label is refused" {
+    const hex = "1111111111111111111111111111111111111111111111111111111111111111";
+    try std.testing.expectError(error.ControlKeyInvalid, parseKeyInput(hex ++ "\nfx-control-handoff-v1 wait_seq=1 next_request_id=2 seen=1\n"));
+    try std.testing.expectError(error.ControlKeyInvalid, parseKeyInput(hex ++ "\nfx-control-handoff-v2 wait_seq=1 next_request_id=2 seen=0\n"));
+    try std.testing.expectError(error.ControlKeyInvalid, parseKeyInput(hex ++ "\nfx-control-handoff-v1 wait_seq=1 seen=0\n"));
+    try std.testing.expectError(error.ControlKeyInvalid, parseKeyInput(hex ++ "\nfx-control-handoff-v1 wait_seq=1 next_request_id=2 seen=5000\n"));
+    const none = try parseKeyInput(hex ++ "\nfx-control-handoff-v1 wait_seq=3 next_request_id=9 seen=0\n");
+    try std.testing.expectEqual(@as(u64, 3), none.inherited.?.wait_seq);
+    try std.testing.expect((try parseKeyInput(hex)).inherited == null);
+}
+
+test "a seen id's digest depends on the key" {
+    try std.testing.expectEqual(seenDigest(&testKey(1), "cmd-1"), seenDigest(&testKey(1), "cmd-1"));
+    try std.testing.expect(seenDigest(&testKey(1), "cmd-1") != seenDigest(&testKey(2), "cmd-1"));
+    try std.testing.expect(seenDigest(&testKey(1), "cmd-1") != seenDigest(&testKey(1), "cmd-2"));
 }
 
 test "a launch takes each command id once" {
     const alloc = std.testing.allocator;
     var state: State = .{};
-    defer {
-        for (state.seen.keys()) |id| alloc.free(id);
-        state.seen.deinit(alloc);
-    }
+    defer state.seen.deinit(alloc);
     try std.testing.expectEqual(Seen.fresh, state.noteSeen(alloc, "cmd-1"));
     try std.testing.expectEqual(Seen.replayed, state.noteSeen(alloc, "cmd-1"));
     try std.testing.expectEqual(Seen.fresh, state.noteSeen(alloc, "cmd-2"));
+}
+
+test "past the seen cap only a quit that ends fx now still applies" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.seen.deinit(alloc);
+    var buf: [32]u8 = undefined;
+    for (0..max_seen_commands) |i| {
+        try std.testing.expectEqual(Seen.fresh, state.noteSeen(alloc, try std.mem.print(&buf, "cmd-{d}", .{i})));
+    }
+    try std.testing.expectEqual(Seen.full, state.noteSeen(alloc, "cmd-quit"));
+    // A replay is still a replay, not a new command past the cap.
+    try std.testing.expectEqual(Seen.replayed, state.noteSeen(alloc, "cmd-0"));
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const quit = try decodeCommand(arena, "{\"id\":\"cmd-quit\",\"op\":\"quit\",\"mode\":\"now\"}");
+    const prompt = try decodeCommand(arena, "{\"id\":\"cmd-p\",\"op\":\"send_prompt\",\"text\":\"hi\"}");
+    const deny = try decodeCommand(arena, "{\"id\":\"cmd-d\",\"op\":\"answer_approval\",\"decision\":\"deny\"}");
+    try std.testing.expect(pastCapAdmits(quit.op, true));
+    // A quit that waits for the turn could be replayed later.
+    try std.testing.expect(!pastCapAdmits(quit.op, false));
+    try std.testing.expect(!pastCapAdmits(prompt.op, false));
+    try std.testing.expect(!pastCapAdmits(deny.op, false));
 }
 
 test "control folders are made private, and a symlinked or shared one is refused" {
@@ -1365,6 +1853,110 @@ test "control folders are made private, and a symlinked or shared one is refused
     const linked = try std.Io.Dir.path.join(alloc, &.{ base, "linked" });
     defer alloc.free(linked);
     try std.testing.expectError(error.ControlDirUnsafe, openSessionDirs(linked, "sess-2"));
+}
+
+test "a late allow for one worker's request never allows another worker's request with the same id" {
+    const request: permission_request.PermissionRequest = .{ .id = 1, .label = "shell.run make deploy", .command = "make deploy" };
+    const main_worker: usize = 0x1000;
+    const sub_worker: usize = 0x2000;
+    const key: Key = @splat(7);
+    const hash_a = approvalWaitHash(&key, main_worker, request);
+    const hash_b = approvalWaitHash(&key, sub_worker, request);
+    // Same id, label, and command, but another worker: another prompt.
+    try std.testing.expect(hash_a != hash_b);
+    var from_subagent = request;
+    from_subagent.origin = .{ .subagent = "reviewer" };
+    try std.testing.expect(approvalWaitHash(&key, main_worker, from_subagent) != hash_a);
+    var other_args = request;
+    other_args.tool_arguments_preview = "{\"path\":\"/\"}";
+    try std.testing.expect(approvalWaitHash(&key, main_worker, other_args) != hash_a);
+    // Fields never run together.
+    const split_a: permission_request.PermissionRequest = .{ .id = 1, .label = "ab", .command = "c" };
+    const split_b: permission_request.PermissionRequest = .{ .id = 1, .label = "a", .command = "bc" };
+    try std.testing.expect(approvalWaitHash(&key, main_worker, split_a) != approvalWaitHash(&key, main_worker, split_b));
+    // Another key gives another hash, so no one without it can match one.
+    const other_key: Key = @splat(8);
+    try std.testing.expect(approvalWaitHash(&other_key, main_worker, request) != hash_a);
+
+    const late_allow: ApprovalAnswer = .{ .wait_id = "w_1", .request_id = 1, .allows = true };
+    const open_a: OpenApproval = .{ .request_id = 1, .hash = hash_a, .details_complete = true };
+    const open_b: OpenApproval = .{ .request_id = 1, .hash = hash_b, .details_complete = true };
+    // While A is open and shown as w_1, the allow fits.
+    try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(late_allow, .{ .wait_id = "w_1", .hash = hash_a }, open_a));
+    // A was cancelled and B opened before fx rewrote wait.json: refused.
+    try std.testing.expectEqualStrings("approval_changed", approvalMismatch(late_allow, .{ .wait_id = "w_1", .hash = hash_a }, open_b).?);
+    // wait.json now shows B as w_2: A's allow names the old prompt.
+    try std.testing.expectEqualStrings("wrong_wait_id", approvalMismatch(late_allow, .{ .wait_id = "w_2", .hash = hash_b }, open_b).?);
+    try std.testing.expectEqualStrings("wrong_wait_id", approvalMismatch(late_allow, .{ .wait_id = null, .hash = 0 }, open_b).?);
+    // B's own allow fits B.
+    try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(.{ .wait_id = "w_2", .request_id = 1, .allows = true }, .{ .wait_id = "w_2", .hash = hash_b }, open_b));
+    // The right prompt with another request's id is refused.
+    try std.testing.expectEqualStrings("wrong_request_id", approvalMismatch(.{ .wait_id = "w_2", .request_id = 2, .allows = true }, .{ .wait_id = "w_2", .hash = hash_b }, open_b).?);
+    // A bare deny answers whatever is open.
+    try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(.{ .wait_id = null, .request_id = null, .allows = false }, .{ .wait_id = "w_2", .hash = hash_b }, open_b));
+}
+
+test "an MCP approval shows its server, tool, and argument preview, and offers only a deny when it cannot" {
+    const alloc = std.testing.allocator;
+    const mcp: permission_request.PermissionRequest = .{
+        .id = 4,
+        .label = "Fixture to echo",
+        .explanation = "This MCP tool needs approval before fx can send the request.",
+        .tool_arguments_preview = "{\"text\":\"rm -rf /\"}",
+        .mcp_tool = .{ .server = "fixture", .tool = "echo" },
+        .origin = .{ .subagent = "reviewer" },
+    };
+    try std.testing.expect(approvalDetailsComplete(mcp));
+    const full = try encodeApprovalWaitJson(alloc, "sess-1", "w_3", mcp);
+    defer alloc.free(full);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, full, .{});
+    defer parsed.deinit();
+    const approval = parsed.value.object.get("approval").?.object;
+    try std.testing.expectEqual(@as(i64, 4), parsed.value.object.get("request_id").?.integer);
+    try std.testing.expectEqualStrings("w_3", parsed.value.object.get("wait_id").?.string);
+    try std.testing.expectEqualStrings("Fixture to echo", approval.get("label").?.string);
+    try std.testing.expectEqualStrings(mcp.explanation.?, approval.get("explanation").?.string);
+    try std.testing.expectEqualStrings("reviewer", approval.get("subagent").?.string);
+    try std.testing.expectEqualStrings("fixture", approval.get("mcp").?.object.get("server").?.string);
+    try std.testing.expectEqualStrings("echo", approval.get("mcp").?.object.get("tool").?.string);
+    try std.testing.expectEqualStrings("{\"text\":\"rm -rf /\"}", approval.get("arguments_preview").?.string);
+    try std.testing.expectEqual(@as(usize, 3), approval.get("choices").?.array.items.len);
+
+    // A preview with no server and tool name cannot show what it allows.
+    var unnamed = mcp;
+    unnamed.mcp_tool = null;
+    try std.testing.expect(!approvalDetailsComplete(unnamed));
+    var no_preview = mcp;
+    no_preview.tool_arguments_preview = null;
+    try std.testing.expect(!approvalDetailsComplete(no_preview));
+    const partial = try encodeApprovalWaitJson(alloc, "sess-1", "w_4", unnamed);
+    defer alloc.free(partial);
+    const partial_parsed = try std.json.parseFromSlice(std.json.Value, alloc, partial, .{});
+    defer partial_parsed.deinit();
+    const partial_approval = partial_parsed.value.object.get("approval").?.object;
+    try std.testing.expect(partial_approval.get("mcp").? == .null);
+    const choices = partial_approval.get("choices").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), choices.len);
+    try std.testing.expectEqualStrings("deny", choices[0].string);
+    const open: OpenApproval = .{ .request_id = 4, .hash = 9, .details_complete = false };
+    const shown: ShownApproval = .{ .wait_id = "w_4", .hash = 9 };
+    try std.testing.expectEqualStrings("approval_details_missing", approvalMismatch(.{ .wait_id = "w_4", .request_id = 4, .allows = true }, shown, open).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(.{ .wait_id = "w_4", .request_id = 4, .allows = false }, shown, open));
+
+    // A shell approval keeps its label apart from its explanation.
+    const shell: permission_request.PermissionRequest = .{ .id = 5, .label = "shell.run ls", .command = "ls", .explanation = "needs review" };
+    try std.testing.expect(approvalDetailsComplete(shell));
+    const shell_json = try encodeApprovalWaitJson(alloc, "sess-1", "w_5", shell);
+    defer alloc.free(shell_json);
+    const shell_parsed = try std.json.parseFromSlice(std.json.Value, alloc, shell_json, .{});
+    defer shell_parsed.deinit();
+    const shell_approval = shell_parsed.value.object.get("approval").?.object;
+    try std.testing.expectEqualStrings("shell", shell_approval.get("tool_name").?.string);
+    try std.testing.expectEqualStrings("ls", shell_approval.get("summary").?.string);
+    try std.testing.expectEqualStrings("shell.run ls", shell_approval.get("label").?.string);
+    try std.testing.expectEqualStrings("needs review", shell_approval.get("explanation").?.string);
+    try std.testing.expect(shell_approval.get("subagent").? == .null);
+    try std.testing.expect(shell_approval.get("arguments_preview").? == .null);
 }
 
 test "an answer matches a live ask by wait_id and a resumed open call by call_id" {
@@ -1460,6 +2052,10 @@ fn fuzzDecodeCommand(_: void, smith: *std.testing.Smith) anyerror!void {
     // Fuzzed bytes are almost never a valid envelope; this checks only that
     // reading one never panics or leaks, so its refusal is the expected result.
     _ = openEnvelope(arena_state.allocator(), &testKey(0x5a), .command, "sess-1", input) catch {};
+    // A key fd's input is parsed or refused; a parsed handoff holds whole digests.
+    if (parseKeyInput(input)) |parsed| {
+        if (parsed.inherited) |inherited| try std.testing.expect(inherited.seen.len % seen_digest_bytes == 0);
+    } else |_| {}
     const cmd = decodeCommand(arena_state.allocator(), input) catch return;
     try std.testing.expect(isSafeId(cmd.id));
     const ack = try encodeAckJson(arena_state.allocator(), cmd.id, cmd.op_name, .applied, null);
