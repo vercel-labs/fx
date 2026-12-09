@@ -1433,6 +1433,90 @@ test("configured provider ACP loads a session that saved no model on the same se
   } finally { fixture.close(); }
 }, 60000);
 
+// A session runs in the workspace its `cwd` names, so the model it takes for
+// its provider comes from that workspace's settings, not the server's.
+test("configured provider ACP takes a session's model from the settings of the workspace its cwd names", async () => {
+  const fixture = createConfiguredProviderFixture();
+  const otherWorkspace = join(fixture.home, "other-workspace");
+  mkdirSync(otherWorkspace);
+  fixture.settings.provider = "remote";
+  delete (fixture.settings.models as Record<string, string>).remote;
+  fixture.save();
+  try {
+    const made = await runFx(["ask", "--auto", "first"], { cwd: otherWorkspace, env: { ...fixture.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+    expect(made.code).toBe(0);
+    const [sessionId] = savedSessionIds(fixture.home);
+    // Only the other workspace names a model for remote.
+    fixture.settings.provider = "local";
+    Object.assign(fixture.settings, { workspaces: { [otherWorkspace]: { models: { remote: "remote-model" } } } });
+    fixture.save();
+    const chats = () => fixture.requests.filter((request) => request.path === "/v1/chat/completions");
+    const remoteTurns = (since: number) => chats().slice(since).map((request) => `${request.body?.model} ${request.authorization}`);
+
+    for (const method of ["session/load", "session/resume"]) {
+      const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+      try {
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        const loaded = await client.request(method, { sessionId, cwd: otherWorkspace, mcpServers: [] }) as any;
+        expect({ method, error: loaded.error ?? null }).toEqual({ method, error: null });
+        const sent = chats().length;
+        const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: method }] }) as any;
+        if (prompted.error) throw new Error(JSON.stringify(prompted));
+        expect(remoteTurns(sent)).toEqual(["remote-model Bearer own-provider-token"]);
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+      } finally { await client.close(); }
+    }
+
+    // A new session under --provider keeps the pair the workspace's settings name.
+    const before = new Set(savedSessionIds(fixture.home));
+    const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: { ...fixture.env, FX_MODEL: "remote-model" } });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const created = await client.request("session/new", { cwd: otherWorkspace, mcpServers: [] }) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      const prompted = await client.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "new" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+    } finally { await client.close(); }
+    const fresh = savedSessionIds(fixture.home).find((id) => !before.has(id))!;
+    const prefs = endedLogLines(fixture.home, fresh).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+    expect({ provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model }).toEqual({ provider: "remote", model: "remote-model" });
+  } finally { fixture.close(); }
+}, 60000);
+
+test("configured provider ACP under --provider starts a session that saves that connection", async () => {
+  const fixture = createConfiguredProviderFixture();
+  try {
+    const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: { ...fixture.env, FX_MODEL: "remote-model" } });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      const sent = fixture.requests.length;
+      const prompted = await client.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "first" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      expect(fixture.requests.slice(sent).filter((request) => request.path === "/v1/chat/completions").map((request) => `${request.body?.model} ${request.authorization}`)).toEqual(["remote-model Bearer own-provider-token"]);
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+    } finally { await client.close(); }
+    const [sessionId] = savedSessionIds(fixture.home);
+    const prefs = endedLogLines(fixture.home, sessionId!).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+    expect({ provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model }).toEqual({ provider: "remote", model: "remote-model" });
+
+    // A --provider no connection or built-in provider answers to is refused at initialize.
+    const unknown = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "missing"], env: { ...fixture.env, FX_MODEL: "remote-model" } });
+    try {
+      const initialized = await unknown.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+      expect(initialized.error?.code).toBe(-32602);
+      expect(initialized.error?.message).toContain("missing");
+      unknown.endStdin();
+      await unknown.waitForExit();
+    } finally { await unknown.close(); }
+  } finally { fixture.close(); }
+}, 60000);
+
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
   const fixture = createConfiguredProviderFixture();
   // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
@@ -4014,6 +4098,73 @@ describe("acp: model-independent", () => {
     },
     TIMEOUT,
   );
+
+  for (const request of ["initialize with --fast", "session/new"] as const) {
+    for (const way of ["$/cancel_request", "EOF"] as const) {
+      test(
+        `ACP answers ${request === "session/new" ? "a" : "an"} ${request} whose catalog wait ${way === "EOF" ? "an" : "a"} ${way} ended as cancelled, also when the catalog lands right after it`,
+        async () => {
+          const held = startHeldCatalogGateway("ACP_CATALOG_WAIT_CANCEL_AT_RELEASE");
+          const root = createIsolatedRoot("fx-acp-catalog-wait-cancel-at-release-");
+          const tracePath = join(root.root, "trace.log");
+          const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+          const label = `${request}, ${way}`;
+          try {
+            held.held = true;
+            client = await AcpClient.create({
+              cwd: root.workspace,
+              env: { ...fakeGatewayEnv(root, held.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+              args: request === "session/new" ? ["acp"] : ["acp", "--fast"],
+            });
+            const id = request === "session/new" ? 2 : 1;
+            if (request === "session/new") await client.request("initialize", { protocolVersion: 1 }, 1, 8_000);
+            client.send({ jsonrpc: "2.0", id, method: request === "session/new" ? "session/new" : "initialize", params: request === "session/new" ? { mcpServers: [] } : { protocolVersion: 1 } });
+            await waitForCondition(`${label}: the request to wait for the catalog`, () => trace().includes("model catalog first load wait started"));
+            // The catalog lands in the same tick, so the load often ends
+            // before the wait reads the cancel flag again.
+            if (way === "EOF") client.endStdin();
+            else client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: id } });
+            held.held = false;
+            held.release();
+            const exitCode = way === "EOF" ? await client.waitForExit(8_000) : undefined;
+            const answered = way === "EOF"
+              ? client.rawLines.map((line) => JSON.parse(line)).find((message) => message.id === id)
+              : await readResponse(client, id, 8_000);
+            const seen = trace().includes(way === "EOF" ? "input watch: the input ended" : "input watch: the waiting request was cancelled");
+            if (seen) {
+              // The watch read the cancel or EOF during the wait, so the
+              // request is cancelled, though the catalog landed.
+              expect([label, answered?.error]).toEqual([label, { code: -32800, message: "Request cancelled" }]);
+            } else {
+              // The load ended first, and the request went on with it.
+              expect([label, answered?.error?.message === "Request cancelled"]).toEqual([label, false]);
+            }
+            if (way === "EOF") {
+              expect([label, exitCode]).toEqual([label, 0]);
+            } else if (request === "session/new") {
+              // A cancelled session/new left no session; the next one opens.
+              const saved = existsSync(join(root.home, ".fx", "sessions")) ? savedSessionIds(root.home) : [];
+              if (seen) expect([label, saved]).toEqual([label, []]);
+              const created = await client.request("session/new", { mcpServers: [] }, 4, 8_000) as any;
+              expect([label, typeof created.result?.sessionId]).toEqual([label, "string"]);
+            } else {
+              // initialize sent again takes the catalog that landed.
+              const retried = await client.request("initialize", { protocolVersion: 1 }, 2, 8_000) as any;
+              expect([label, retried.error?.message === "Request cancelled"]).toEqual([label, false]);
+            }
+            expect([label, client.stderr]).toEqual([label, ""]);
+          } finally {
+            held.release();
+            await client?.close();
+            client = undefined;
+            held.gateway.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        },
+        TIMEOUT,
+      );
+    }
+  }
 
   test(
     "ACP leaves no session behind, and the open chat and its key as they were, when it cancels a session/new that waits for the model catalog",

@@ -23,9 +23,16 @@
 (*                the shadow forgets what fx set, so the resume frame sets *)
 (*                it again.                                                *)
 (*   Ris          fx's own RIS (ESC c), as on a redraw that resets the     *)
-(*                terminal: the terminal and the shadow both forget it.    *)
+(*                terminal. xterm, tmux, VTE, and kitty keep fx's color    *)
+(*                over it and others drop it, so the frame sets the        *)
+(*                theme's color again or gives back the one fx set         *)
+(*                (terminal_diff.zig colorAfterReset).                     *)
 (*   FxRead       ui/terminal/theme_monitor.zig: a color-scheme report     *)
 (*                (DEC 2031) and the OSC 11 reply to fx's query.           *)
+(*   FxGiveUp     theme_monitor.zig poll and failQuery: a query the        *)
+(*                terminal never answered, as tmux does when it does not   *)
+(*                know the outer terminal's background, ends at its        *)
+(*                deadline (settleNotificationFallback).                   *)
 (*   Observe      main.zig collectThemeFacts: fx reads the shadow before   *)
 (*                it decides on a report, and reads the terminal's own     *)
 (*                background again once it gave its own back.              *)
@@ -58,10 +65,19 @@ CONSTANTS
                      \* color-scheme reports and does not rearm
     ReadOnRelease,   \* when fx gives its background back, it reads the terminal's
                      \* own again (fence and OSC 11)
+    ResetAfterRis,   \* a RIS frame to a theme without a background gives back the one
+                     \* fx set, for a terminal that keeps it over RIS
+    EchoWaits,       \* inside tmux, while fx holds its background, a report waits as
+                     \* the mode of the query in flight, and the query's deadline
+                     \* settles it, as the monitor did before it dropped the report
+    DeadlineAfterRelease, \* also check a query's deadline after fx gave its background
+                     \* back: an echo tmux sent before that reads as the terminal's
+                     \* report, which no design here can tell apart (open)
     Kinds,           \* the terminals to check: "app" reports its own appearance, as
                      \* the fx app's Ghostty does; "tmux" derives every report from
                      \* the pane's background, which fx's OSC 11 changes
-    Faults,          \* allow kill -9, suspend, and fx's own RIS
+    Faults,          \* allow kill -9, suspend, fx's own RIS, and a query the terminal
+                     \* never answers
     MaxSwitches, MaxFlips, MaxRearms
 
 Colors == {"c1", "c2"}
@@ -96,10 +112,12 @@ VARIABLES
     noted_light, \* the terminal's mode, as fx last learned it
     noted_bg,    \* the background fx last read: "own" or, when wrong, a color fx set
     notif,       \* a color-scheme report waiting for its OSC 11 reply: "none", or its mode
+    lost,        \* 0; 1 once the terminal read an OSC 11 query it never answers;
+                 \* 2 once that query's deadline passed
     switches, flips, rearms, faults
 
 vars == <<kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, term_light, toTerm, toFx,
-          noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
+          noted_known, noted_light, noted_bg, notif, lost, switches, flips, rearms, faults>>
 
 Owned == shadow # "none"
 
@@ -122,6 +140,7 @@ TypeOK ==
     /\ noted_known \in BOOLEAN /\ noted_light \in BOOLEAN
     /\ noted_bg \in Colors \cup {"own", "unknown"}
     /\ notif \in {"none", "dark", "light"}
+    /\ lost \in 0..2
     /\ kind \in {"app", "tmux"} /\ was_owned \in BOOLEAN /\ notif_echo \in BOOLEAN
 
 Init ==
@@ -141,6 +160,7 @@ Init ==
     /\ shadow = "none"
     /\ toTerm = <<>> /\ toFx = <<>>
     /\ notif = "none"
+    /\ lost = 0
     /\ switches = 0 /\ flips = 0 /\ rearms = 0 /\ faults = 0
 
 ---------------------------------------------------------------------------
@@ -151,7 +171,7 @@ Switch(n) ==
     /\ name' = n
     /\ want' = Resolve(n, GuessLight)
     /\ switches' = switches + 1
-    /\ UNCHANGED <<kind, was_owned, notif_echo, fx, shadow, term_bg, term_light, toTerm, toFx,
+    /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, shadow, term_bg, term_light, toTerm, toFx,
                    noted_known, noted_light, noted_bg, notif, flips, rearms, faults>>
 
 \* A frame gives the terminal what the theme wants when the shadow says it
@@ -163,7 +183,7 @@ Frame ==
          THEN toTerm' = IF ResetOnSwitch THEN Append(toTerm, Msg("reset", "none", FALSE)) ELSE toTerm
          ELSE toTerm' = Append(toTerm, Msg("set", want, FALSE))
     /\ shadow' = want
-    /\ UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, term_bg, term_light, toFx,
+    /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, want, term_bg, term_light, toFx,
                    noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
 
 \* fx looks at the shadow before it asks the terminal anything
@@ -173,7 +193,7 @@ Observe ==
     /\ fx = "running" /\ was_owned # Owned
     /\ was_owned' = Owned
     /\ toTerm' = IF was_owned /\ ReadOnRelease THEN Append(toTerm, Msg("query", "none", FALSE)) ELSE toTerm
-    /\ UNCHANGED <<kind, notif_echo, fx, name, want, shadow, term_bg, term_light, toFx,
+    /\ UNCHANGED <<lost, kind, notif_echo, fx, name, want, shadow, term_bg, term_light, toFx,
                    noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
 
 \* fx learned the terminal's mode: the shown theme follows it.
@@ -192,10 +212,17 @@ FxReadScheme ==
     /\ fx = "running" /\ was_owned = Owned /\ toFx # <<>> /\ Head(toFx).k = "scheme"
     /\ toFx' = Tail(toFx)
     /\ LET r == Head(toFx) IN
-         CASE DropsReports ->
-                \* tmux read fx's own color for this report.
+         CASE DropsReports /\ EchoWaits ->
+                /\ notif' = IF r.light THEN "light" ELSE "dark"
+                /\ notif_echo' = (r.v \in Colors)
                 /\ toTerm' = toTerm
-                /\ UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, shadow, term_bg,
+                /\ UNCHANGED <<lost, kind, was_owned, fx, name, want, shadow, term_bg, term_light,
+                               noted_known, noted_light, noted_bg, switches, flips, rearms,
+                               faults>>
+           [] DropsReports ->
+                \* tmux read fx's own color for this report, so it changes nothing.
+                /\ toTerm' = toTerm
+                /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, want, shadow, term_bg,
                                term_light, noted_known, noted_light, noted_bg, notif, switches,
                                flips, rearms, faults>>
            [] Owned /\ ~QueryWhileOwned ->
@@ -203,13 +230,13 @@ FxReadScheme ==
                 \* the report's mode and asks nothing.
                 /\ Settle(r.light, IF r.v \in Colors THEN r.v ELSE noted_bg)
                 /\ toTerm' = toTerm
-                /\ UNCHANGED <<kind, was_owned, fx, name, shadow, term_bg, term_light, switches,
+                /\ UNCHANGED <<lost, kind, was_owned, fx, name, shadow, term_bg, term_light, switches,
                                flips, rearms, faults>>
            [] OTHER ->
                 /\ notif' = IF r.light THEN "light" ELSE "dark"
                 /\ notif_echo' = (r.v \in Colors)
                 /\ toTerm' = Append(toTerm, Query)
-                /\ UNCHANGED <<kind, was_owned, fx, name, want, shadow, term_bg, term_light,
+                /\ UNCHANGED <<lost, kind, was_owned, fx, name, want, shadow, term_bg, term_light,
                                noted_known, noted_light, noted_bg, switches, flips, rearms,
                                faults>>
 
@@ -224,36 +251,51 @@ FxReadBackground ==
     /\ LET r == Head(toFx) IN
          IF Echo(r)
            THEN IF notif = "none"
-                  THEN UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, shadow, term_bg,
+                  THEN UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, want, shadow, term_bg,
                                    term_light, toTerm, noted_known, noted_light, noted_bg, notif,
                                    switches, flips, rearms, faults>>
                   \* A color stands for "read from fx's own background".
                   ELSE /\ Settle(notif = "light", IF notif_echo THEN "c1" ELSE noted_bg)
-                       /\ UNCHANGED <<kind, was_owned, fx, name, shadow, term_bg, term_light,
+                       /\ UNCHANGED <<lost, kind, was_owned, fx, name, shadow, term_bg, term_light,
                                       toTerm, switches, flips, rearms, faults>>
            ELSE /\ Settle(r.light, r.v)
-                /\ UNCHANGED <<kind, was_owned, fx, name, shadow, term_bg, term_light, toTerm,
+                /\ UNCHANGED <<lost, kind, was_owned, fx, name, shadow, term_bg, term_light, toTerm,
                                switches, flips, rearms, faults>>
+
+\* A query the terminal never answers reaches its deadline once no bytes
+\* wait unread (app_input_runtime.zig pollThemeMonitor), and the waiting
+\* report settles. While reports are fx's own echo, the waiting one may be
+\* too, so it is dropped, as at the report.
+FxGiveUp ==
+    /\ fx = "running" /\ was_owned = Owned /\ lost = 1 /\ toFx = <<>>
+    /\ Owned \/ DeadlineAfterRelease
+    /\ lost' = 2
+    /\ IF notif = "none" \/ (DropsReports /\ ~EchoWaits)
+         THEN /\ notif' = "none" /\ notif_echo' = FALSE
+              /\ UNCHANGED <<noted_known, noted_light, noted_bg, want>>
+         ELSE Settle(notif = "light", IF notif_echo THEN "c1" ELSE noted_bg)
+    /\ UNCHANGED <<kind, was_owned, fx, name, shadow, term_bg, term_light, toTerm, toFx,
+                   switches, flips, rearms, faults>>
 
 \* fx turns the color-scheme report on again and asks for it (CSI ?996n).
 Rearm ==
     /\ fx = "running" /\ was_owned = Owned /\ rearms < MaxRearms /\ ~DropsReports
     /\ toTerm' = Append(toTerm, Msg("scheme_query", "none", FALSE))
     /\ rearms' = rearms + 1
-    /\ UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, term_light,
+    /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, term_light,
                    toFx, noted_known, noted_light, noted_bg, notif, switches, flips, faults>>
 
 Exit ==
     /\ fx = "running"
     /\ fx' = "exited"
     /\ toTerm' = IF ResetOnExit THEN Append(toTerm, Msg("reset", "none", FALSE)) ELSE toTerm
-    /\ UNCHANGED <<kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toFx,
+    /\ UNCHANGED <<lost, kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toFx,
                    noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
 
 Kill ==
     /\ Faults /\ fx \in {"running", "suspended"}
     /\ fx' = "killed"
-    /\ UNCHANGED <<kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toTerm,
+    /\ UNCHANGED <<lost, kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toTerm,
                    toFx, noted_known, noted_light, noted_bg, notif, switches, flips, rearms,
                    faults>>
 
@@ -263,7 +305,7 @@ Suspend ==
     /\ toTerm' = IF ResetOnSuspend THEN Append(toTerm, Msg("reset", "none", FALSE)) ELSE toTerm
     /\ shadow' = IF ForgetOnSuspend THEN "none" ELSE shadow
     /\ faults' = faults + 1
-    /\ UNCHANGED <<kind, was_owned, notif_echo, name, want, term_bg, term_light, toFx,
+    /\ UNCHANGED <<lost, kind, was_owned, notif_echo, name, want, term_bg, term_light, toFx,
                    noted_known, noted_light, noted_bg, notif, switches, flips, rearms>>
 
 \* Resume asks for the color scheme again, since the suspend turned the
@@ -272,19 +314,23 @@ Resume ==
     /\ fx = "suspended"
     /\ fx' = "running"
     /\ toTerm' = IF DropsReports THEN toTerm ELSE Append(toTerm, Msg("scheme_query", "none", FALSE))
-    /\ UNCHANGED <<kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toFx,
+    /\ UNCHANGED <<lost, kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toFx,
                    noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
 
 \* fx's own RIS (ESC c) starts a frame, which then sets the theme's
-\* background again in the same write (terminal_diff.zig composeWireFrame).
+\* background again in the same write, or gives back the one fx set
+\* (terminal_diff.zig composeWireFrame, colorAfterReset).
+AfterRis ==
+    IF want # "none" THEN <<Msg("set", want, FALSE)>>
+    ELSE IF ResetAfterRis /\ shadow # "none" THEN <<Msg("reset", "none", FALSE)>>
+    ELSE <<>>
+
 Ris ==
     /\ Faults /\ fx = "running" /\ faults < 1
-    /\ toTerm' = IF want = "none"
-                   THEN Append(toTerm, Msg("ris", "none", FALSE))
-                   ELSE Append(Append(toTerm, Msg("ris", "none", FALSE)), Msg("set", want, FALSE))
+    /\ toTerm' = Append(toTerm, Msg("ris", "none", FALSE)) \o AfterRis
     /\ shadow' = want
     /\ faults' = faults + 1
-    /\ UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, term_bg, term_light, toFx,
+    /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, want, term_bg, term_light, toFx,
                    noted_known, noted_light, noted_bg, notif, switches, flips, rearms>>
 
 ---------------------------------------------------------------------------
@@ -302,18 +348,30 @@ TermRead ==
     /\ toTerm # <<>>
     /\ toTerm' = Tail(toTerm)
     /\ LET m == Head(toTerm) IN
-         CASE m.k = "set" -> /\ term_bg' = m.c /\ toFx' = Notify(term_bg, m.c)
-           [] m.k \in {"reset", "ris"} -> /\ term_bg' = "own" /\ toFx' = Notify(term_bg, "own")
+         CASE m.k = "set" -> /\ term_bg' = m.c /\ toFx' = Notify(term_bg, m.c) /\ faults' = faults /\ lost' = lost
+           [] m.k = "reset" -> /\ term_bg' = "own" /\ toFx' = Notify(term_bg, "own") /\ faults' = faults /\ lost' = lost
+           \* tmux keeps fx's color over RIS, as xterm, VTE, and kitty do; the fx
+           \* app's terminal may drop it.
+           [] m.k = "ris" ->
+                /\ faults' = faults /\ lost' = lost
+                /\ \E bg \in (IF kind = "tmux" THEN {term_bg} ELSE {term_bg, "own"}) :
+                       /\ term_bg' = bg /\ toFx' = Notify(term_bg, bg)
            [] m.k = "query" ->
                 /\ term_bg' = term_bg
-                /\ toFx' = Append(toFx, Reply("bg", term_bg,
-                                              IF term_bg = "own" THEN term_light ELSE ThemeLight[term_bg],
-                                              m.owned))
+                /\ \/ /\ toFx' = Append(toFx, Reply("bg", term_bg,
+                                                    IF term_bg = "own" THEN term_light ELSE ThemeLight[term_bg],
+                                                    m.owned))
+                      /\ faults' = faults /\ lost' = lost
+                   \* tmux may never answer, as when it does not know the outer
+                   \* terminal's background.
+                   \/ /\ Faults /\ kind = "tmux" /\ faults < 1
+                      /\ toFx' = toFx /\ faults' = faults + 1 /\ lost' = 1
            [] m.k = "scheme_query" ->
                 /\ term_bg' = term_bg
                 /\ toFx' = IF fx \in {"exited", "killed"} THEN toFx ELSE Append(toFx, Report(term_bg))
+                /\ faults' = faults /\ lost' = lost
     /\ UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, shadow, term_light, noted_known,
-                   noted_light, noted_bg, notif, switches, flips, rearms, faults>>
+                   noted_light, noted_bg, notif, switches, flips, rearms>>
 
 \* The person flips the terminal between light and dark. While fx runs, the
 \* report tells it; tmux tells only when the pane shows its own background.
@@ -323,12 +381,12 @@ TermFlip ==
     /\ toFx' = IF fx = "running" /\ (kind = "app" \/ term_bg = "own")
                  THEN Append(toFx, Reply("scheme", "own", ~term_light, FALSE)) ELSE toFx
     /\ flips' = flips + 1
-    /\ UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, toTerm,
+    /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, toTerm,
                    noted_known, noted_light, noted_bg, notif, switches, rearms, faults>>
 
 Next ==
     \/ \E n \in Names : Switch(n)
-    \/ Frame \/ Observe \/ FxReadScheme \/ FxReadBackground \/ Rearm
+    \/ Frame \/ Observe \/ FxReadScheme \/ FxReadBackground \/ FxGiveUp \/ Rearm
     \/ Exit \/ Kill \/ Suspend \/ Resume \/ Ris
     \/ TermRead \/ TermFlip
 
@@ -373,9 +431,10 @@ Shows == (fx = "running" /\ Quiet) => term_bg = (IF want = "none" THEN "own" ELS
 
 \* With nothing in flight, fx knows the terminal's real mode: always in the
 \* app, and in tmux once fx shows no background of its own, as tmux tells
-\* nothing of the outer terminal while the pane shows fx's.
+\* nothing of the outer terminal while the pane shows fx's. A terminal that
+\* left a query unanswered may have kept a flip from fx.
 Follows ==
-    (fx = "running" /\ toFx = <<>> /\ toTerm = <<>> /\ notif = "none" /\ noted_known
+    (fx = "running" /\ toFx = <<>> /\ toTerm = <<>> /\ notif = "none" /\ noted_known /\ lost = 0
         /\ was_owned = Owned /\ (kind = "app" \/ ~Owned))
         => noted_light = term_light
 

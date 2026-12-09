@@ -166,6 +166,10 @@ def fx_env(home: Path) -> dict[str, str]:
     return env
 
 
+# How long `fx sessions convert` may take for the largest profile (RULES.md R2.3).
+CONVERT_TIMEOUT_SECONDS = 600
+
+
 def build_profile(first_binary: str, work: Path, home: Path, env: dict[str, str],
                   v1_count: int, v2_count: int) -> None:
     sessions_root = home / ".fx" / "sessions"
@@ -175,7 +179,7 @@ def build_profile(first_binary: str, work: Path, home: Path, env: dict[str, str]
     for index in range(v2_count):
         write_session(sessions_root, index)
     subprocess.run([first_binary, "sessions", "convert", "--json"], cwd=work, env=env,
-                   capture_output=True, check=True)
+                   capture_output=True, check=True, timeout=CONVERT_TIMEOUT_SECONDS)
     for index in range(v2_count, v2_count + v1_count):
         write_session(sessions_root, index)
     counts = count_profile(sessions_root)

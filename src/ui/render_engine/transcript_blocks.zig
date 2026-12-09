@@ -799,6 +799,11 @@ fn appendPlainToolStatusRowBreak(
     return link;
 }
 
+/// The start of every diff row's gutter: two spaces, the bar, and a space.
+const diff_bar = "  │ ";
+/// The columns `diff_bar` takes.
+const diff_bar_width: u16 = 4;
+
 const DiffPrefix = struct {
     text_start: usize,
     width: u16,
@@ -857,7 +862,7 @@ fn diffPrefix(line: []const u8) ?DiffPrefix {
 
     const text_start = index;
     const width = std.math.cast(u16, display_width.visibleWidthIgnoringAnsi(line[0..text_start])) orelse return null;
-    if (width < 4) return null;
+    if (width < diff_bar_width) return null;
     return .{ .text_start = text_start, .width = width, .bar_start = bar_start };
 }
 
@@ -877,7 +882,7 @@ fn isCompleteSgr(sequence: []const u8) bool {
 /// no color. A mode with a colon is no such `5` or `2`, so `38;5:1;0` ends
 /// styles, as tmux reads it. `ESC[1;0m` ends styles; `ESC[0;1m` starts
 /// bold. A sequence with a private marker, such as `ESC[>4;0m`, is no SGR.
-fn sgrEndsStyles(sequence: []const u8) bool {
+pub fn sgrEndsStyles(sequence: []const u8) bool {
     if (!isCompleteSgr(sequence)) return false;
     const parameters = sequence[2 .. sequence.len - 1];
     for (parameters) |byte| switch (byte) {
@@ -1009,7 +1014,10 @@ fn reflowDiffRow(
     var link: ?[]const u8 = null;
     updateNoticeHyperlinkState(line[0..prefix.text_start], &link);
 
-    var col: u16 = prefix.width + 1;
+    // The next column a character draws in, as a u32, so it can count past
+    // the last column of even the widest terminal with no overflow.
+    const text_start_col: u32 = @as(u32, prefix.width) + 1;
+    var col: u32 = text_start_col;
     var index = prefix.text_start;
     // Where the sequences right before the next character start. They go to
     // the row that character lands on, so a style or a link that opens for
@@ -1045,25 +1053,16 @@ fn reflowDiffRow(
         const unit = display_width.displayUnitAt(line, index);
         const width = unit.cell_width;
         if (width > 0) {
-            const cell_width: u16 = @intCast(width);
-            if (display_width.shouldWrapAt(col, cell_width, cols)) {
-                if (link != null) try out.appendSlice(alloc, link_close);
-                try out.appendSlice(alloc, "\x1b[0m\n");
-                try out.appendSlice(alloc, gutter_sgr.items);
-                try out.appendSlice(alloc, "  │ ");
-                try out.appendNTimes(alloc, ' ', prefix.width - 4);
-                try out.appendSlice(alloc, "\x1b[0m");
-                try out.appendSlice(alloc, sgr_transitions.items);
-                // The link opens again only when the run before this
-                // character leaves it as it is; a run that closes it or
-                // opens another writes that itself, so the row holds no
-                // link with no text.
-                if (link) |opener| {
-                    var after_run: ?[]const u8 = opener;
-                    if (sequences_start) |start| updateNoticeHyperlinkState(line[start..index], &after_run);
-                    if (after_run != null and after_run.?.ptr == opener.ptr) try out.appendSlice(alloc, opener);
-                }
-                col = prefix.width + 1;
+            const cell_width: u32 = @intCast(width);
+            // A row with no text on it yet takes the character anyway: the
+            // next row has no more room, and a break here would leave this
+            // row with no text, and a link that opens for the character
+            // closed again with none. Past the last column the character
+            // wraps, as `display_width.shouldWrapAt` reads it.
+            if (col > text_start_col and col + cell_width - 1 > cols) {
+                const run = if (sequences_start) |start| line[start..index] else "";
+                try appendDiffContinuation(alloc, out, gutter_sgr.items, prefix.width, sgr_transitions.items, link, run);
+                col = text_start_col;
             }
             col += cell_width;
         }
@@ -1078,6 +1077,36 @@ fn reflowDiffRow(
         index += unit.byte_len;
     }
     if (sequences_start) |start| try out.appendSlice(alloc, line[start..]);
+}
+
+/// Ends a diff row inside its text and starts the next: the text's link
+/// closes, the bar draws in the gutter's own styles `gutter_sgr` with the
+/// indent to the text's column, and the text's styles `text_sgr` and link
+/// take back after it. The link opens again only when `run`, the sequences
+/// right before the character that wraps, leaves it as it is; a run that
+/// closes it or opens another writes that itself, so the row holds no link
+/// with no text.
+fn appendDiffContinuation(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    gutter_sgr: []const u8,
+    prefix_width: u16,
+    text_sgr: []const u8,
+    link: ?[]const u8,
+    run: []const u8,
+) !void {
+    if (link != null) try out.appendSlice(alloc, link_close);
+    try out.appendSlice(alloc, "\x1b[0m\n");
+    try out.appendSlice(alloc, gutter_sgr);
+    try out.appendSlice(alloc, diff_bar);
+    try out.appendNTimes(alloc, ' ', prefix_width - diff_bar_width);
+    try out.appendSlice(alloc, "\x1b[0m");
+    try out.appendSlice(alloc, text_sgr);
+    if (link) |opener| {
+        var after_run: ?[]const u8 = opener;
+        updateNoticeHyperlinkState(run, &after_run);
+        if (after_run != null and after_run.?.ptr == opener.ptr) try out.appendSlice(alloc, opener);
+    }
 }
 
 /// Reflows logical diff rows for the current terminal width. The caller owns
@@ -6475,6 +6504,50 @@ test "a wrapped diff row draws its gutter plain and takes the text's style and l
     const marked = try reflowDiffBlock(alloc, gutter ++ text_utils.repeat("b", 16) ++ "\x1b[1m\u{0301}c\x1b[0m", 24);
     defer alloc.free(marked);
     try std.testing.expect(std.mem.find(u8, marked, "b\x1b[1m\u{0301}\x1b[0m\n") != null);
+}
+
+test "a diff row one column past its gutter keeps a wide first character and its link on that row" {
+    // From #4778's review: with one text column, the row broke before a wide
+    // first character, so the link that opens for it, which the gutter's
+    // prefix takes, closed again on a row with no text.
+    const alloc = std.testing.allocator;
+    const opener = "\x1b]8;;https://x.example\x1b\\";
+    const row = "\x1b[38;5;252m  │ \x1b[38;5;77m3 +\x1b[38;5;252m " ++ opener ++ "\u{6f22}" ++ link_close ++ "ab";
+    const prefix = diffPrefix(row).?;
+    const reflowed = try reflowDiffBlock(alloc, row, prefix.width + 1);
+    defer alloc.free(reflowed);
+    errdefer std.debug.print("{s}\n", .{reflowed});
+    try expectEachOpenedLinkHoldsText(reflowed, opener);
+    var rows = std.mem.splitScalar(u8, reflowed, '\n');
+    try std.testing.expect(std.mem.find(u8, rows.first(), "\u{6f22}") != null);
+    // Each row after it draws one letter after its gutter.
+    var count: usize = 1;
+    while (rows.next()) |next| {
+        count += 1;
+        try std.testing.expectEqual(@as(usize, prefix.width) + 1, display_width.visibleWidthIgnoringAnsi(next));
+    }
+    try std.testing.expectEqual(@as(usize, 3), count);
+}
+
+test "a diff row on the widest terminal wraps after its last column with no overflow" {
+    // From #4778's review: the column count was a u16, so a character in the
+    // last column of a 65,535-column row made it overflow.
+    const alloc = std.testing.allocator;
+    const gutter = "  │ 3 + ";
+    const cols = std.math.maxInt(u16);
+    const row = try alloc.alloc(u8, gutter.len + cols);
+    defer alloc.free(row);
+    @memcpy(row[0..gutter.len], gutter);
+    @memset(row[gutter.len..], 'a');
+    const reflowed = try reflowDiffBlock(alloc, row, cols);
+    defer alloc.free(reflowed);
+    var rows = std.mem.splitScalar(u8, reflowed, '\n');
+    // The gutter takes 8 columns, so the first row holds the rest of them.
+    try std.testing.expectEqual(@as(usize, cols), display_width.visibleWidthIgnoringAnsi(rows.first()));
+    const second = rows.next().?;
+    try std.testing.expect(std.mem.endsWith(u8, second, "aaaaaaaa"));
+    try std.testing.expectEqual(@as(usize, 16), display_width.visibleWidthIgnoringAnsi(second));
+    try std.testing.expect(rows.next() == null);
 }
 
 test "diff block reflow preserves fitting malformed and unicode rows" {

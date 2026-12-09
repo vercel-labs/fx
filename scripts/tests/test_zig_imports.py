@@ -478,19 +478,22 @@ def annotated_facts(scope: ast.AST | None) -> set[str]:
 
 def reads_facts(node: ast.AST, map_names: set[str]) -> bool:
     """Whether `node` is what `zig_facts.read` gives, each path's Facts, or a
-    name bound to it."""
+    name bound to it. check_libfx_boundary's `facts_of` gives the same."""
     if isinstance(node, ast.Name):
         return node.id in map_names
-    return isinstance(node, ast.Call) and ast.unparse(node.func) == "zig_facts.read"
+    return isinstance(node, ast.Call) and ast.unparse(node.func) in ("zig_facts.read", "facts_of")
 
 
 def is_facts(node: ast.AST, facts_names: set[str], map_names: set[str]) -> bool:
     """Whether `node` is a `zig_facts.Facts`, or holds them for a loop: a
-    name bound to one, a call of `zig_facts.read_text`, an item or a `.get`
-    of what `zig_facts.read` gives, or its `.values()` or `.items()`."""
+    name bound to one, a call of `zig_facts.read_text` or of a `.facts_of`
+    such as check_boundaries' `Tree.facts_of`, an item or a `.get` of what
+    `zig_facts.read` gives, or its `.values()` or `.items()`."""
     if isinstance(node, ast.Name):
         return node.id in facts_names
     if isinstance(node, ast.Call) and ast.unparse(node.func) == "zig_facts.read_text":
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "facts_of":
         return True
     if isinstance(node, ast.Subscript):
         return reads_facts(node.value, map_names)
@@ -663,10 +666,16 @@ class ZigTextTests(unittest.TestCase):
                 facts = zig_facts.read_text(data, code=True, strings=True)
                 facts.strings.split("\\n")
                 zig_facts.read_text(data, code=True).code.splitlines()
+            def k(tree, source, repo, sources):
+                facts = tree.facts_of(source, code=True, strings=True)
+                facts.strings.split("\\n")
+                tree.facts_of(source, code=True).code.splitlines()
+                for path, each in facts_of(repo, sources).items():
+                    each.code.split("\\n")
             """
         ).encode()
         self.assertEqual(
-            ["s.py:3: split", "s.py:5: splitlines", "s.py:9: split", "s.py:12: splitlines", "s.py:14: split", "s.py:16: splitlines", "s.py:19: split", "s.py:22: split", "s.py:23: splitlines"],
+            ["s.py:3: split", "s.py:5: splitlines", "s.py:9: split", "s.py:12: splitlines", "s.py:14: split", "s.py:16: splitlines", "s.py:19: split", "s.py:22: split", "s.py:23: splitlines", "s.py:26: split", "s.py:27: splitlines", "s.py:29: split"],
             zig_text_reads(source, "s.py"),
         )
 

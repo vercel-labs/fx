@@ -312,8 +312,10 @@ function resourceSample(pid: number): ResourceSample {
   try {
     childOutput = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: PS_TIMEOUT_MS });
   } catch (error) {
-    // pgrep exits 1 when the process has no child; a timeout is not that.
-    if ((error as NodeJS.ErrnoException).code === "ETIMEDOUT") throw error;
+    // Only pgrep's own exit status 1 means the process has no child. A
+    // timeout (status null, ETIMEDOUT), a signal, a missing pgrep, or exit
+    // status 2 says nothing about the children, so it is not counted as 0.
+    if ((error as { status?: number | null }).status !== 1) throw error;
   }
   assert(Number.isSafeInteger(rss) && rss >= 0, `invalid RSS ${JSON.stringify(rssRaw)}`);
   return {
