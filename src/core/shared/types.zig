@@ -1875,6 +1875,24 @@ pub const RequestEstimate = struct {
     /// before this count saved the estimate; the call's place in the history
     /// then decides (`Agent.restoreRequestTokenCalibration`).
     compaction_count: ?u64 = null,
+
+    /// An image identity is a hash, which is seldom UTF-8, so `std.json`
+    /// writes it as an array of numbers, which the session log's text-only
+    /// reader refuses. The estimate holds no text, so it reads with
+    /// `std.json` itself, in both forms.
+    pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RequestEstimate {
+        const Wire = struct {
+            serialized_bytes: u64,
+            text_tokens: u64,
+            estimated_input_tokens: u64,
+            image_identity: ?[32]u8 = null,
+            compaction_count: ?u64 = null,
+        };
+        const wire = try std.json.innerParse(Wire, alloc, source, options);
+        var estimate: RequestEstimate = undefined;
+        inline for (@typeInfo(RequestEstimate).@"struct".field_names) |name| @field(estimate, name) = @field(wire, name);
+        return estimate;
+    }
 };
 
 /// One settled model call, shown in Ctrl+O where it happened and never sent
