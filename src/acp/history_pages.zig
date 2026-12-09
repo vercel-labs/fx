@@ -1475,3 +1475,83 @@ test "a paged load posts the owed reports a whole load posts, and they change no
     for (want, got) |w, g| try testing.expectEqualStrings(w, g);
     server.stopSubagentsForSwitch(&state);
 }
+
+test "a paged load of a chat an older fx snapshotted reads its whole log twice the first time and once after, for its owed reports (D114)" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const home = try io_mod.dirRealpathAlloc(a, tmp.dir, "home");
+    const workspace = try io_mod.dirRealpathAlloc(a, tmp.dir, "workspace");
+    var first = try tmp.dir.createFile(io, "first.jsonl", .{ .read = true });
+    defer first.close(io);
+    var state = try sessions.initAcpSessionTestState(a, workspace, first);
+    defer state.deinit();
+    state.cfg.auth_mode = .host_managed;
+    state.credential_source = .host_managed;
+    state.cfg.allow_acp_mcp = false;
+    state.cfg.home_override = home;
+    state.sessions_v2 = try session_adapter.Store.open(a, home);
+    const language = types.ConversationLanguage.default();
+    var reply: [400]u8 = @splat('r');
+    const id = blk: {
+        var model = "m".*;
+        const s = try Session.create(testing.allocator, &state.sessions_v2.?, workspace, .acp, .{
+            .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+            .language = language,
+            .permission_state = .{},
+        });
+        defer s.close();
+        // Long enough for snapshots, with a child's report still owed.
+        for (0..200) |index| try s.commitTurn(.{ .assistant = .{ .user = .{ .text = try a.print("prompt {d}", .{index}) }, .assistant = &reply } }, language);
+        try s.appendChildLines(&.{
+            .{ .spawned = .{ .child = "child-1", .work_id = "work-1" } },
+            .{ .finished = .{ .child = "child-1", .work_id = "work-1", .outcome = .ok, .data = "{\"report\":true}" } },
+        });
+        // A compaction, as every long chat has: the model's context reads
+        // back only to it.
+        try s.commitCompaction(.{ .summary = @constCast("summary"), .removed_turn_count = 200, .compaction_count = 1 }, false, null);
+        for (200..240) |index| try s.commitTurn(.{ .assistant = .{ .user = .{ .text = try a.print("prompt {d}", .{index}) }, .assistant = &reply } }, language);
+        break :blk try a.dupe(u8, s.id());
+    };
+    // Its snapshots as an fx from before the continued count and the open
+    // inputs wrote them.
+    const path = try a.print("home/.fx/sessions/v2/{s}/log.jsonl", .{id});
+    {
+        const bytes = try tmp.dir.readFileAlloc(io, path, testing.allocator, .limited(1 << 24));
+        defer testing.allocator.free(bytes);
+        try testing.expect(std.mem.find(u8, bytes, "\"kind\":\"snapshot\"") != null);
+        const older = try session_adapter.testLogWithOlderSnapshots(testing.allocator, bytes);
+        defer testing.allocator.free(older);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = older });
+    }
+    const Load = struct {
+        msg: *jsonrpc.Message,
+        fn call(self: *@This(), s: *server.ServerState, arena: Allocator) !void {
+            try sessions.handleLoadSession(s, arena, self.msg);
+        }
+    };
+    var reads: [3]u64 = undefined;
+    for (&reads, 0..) |*count, index| {
+        var msg = jsonrpc.Message{
+            .id = .{ .integer = @intCast(index + 2) },
+            .method = "session/load",
+            .params_raw = try a.print("{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[],\"_meta\":{{\"fx\":{{\"historyPages\":true}}}}}}", .{ id, workspace }),
+        };
+        var load: Load = .{ .msg = &msg };
+        const before = session_adapter.testWholeLogReads(id);
+        _ = try capture(&state, a, tmp.dir, try a.print("paged-{d}.jsonl", .{index}), &load);
+        count.* = session_adapter.testWholeLogReads(id) - before;
+        try testing.expect(std.mem.find(u8, try queuedReports(&state, a), "child-1:work-1:completed\n") != null);
+        server.stopSubagentsForSwitch(&state);
+        try server.releaseActiveSession(&state);
+    }
+    // The first counts the continued turns and the open inputs in one read
+    // and writes them back; then only the owed reports read the whole log.
+    try testing.expectEqualSlices(u64, &.{ 2, 1, 1 }, &reads);
+}

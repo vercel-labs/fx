@@ -5890,6 +5890,66 @@ test "steering while a reply that ended in a provider error waits to resend join
     try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_AFTER_ERROR_FINISH");
 }
 
+test "steering while a failed request waits to resend keeps the wait and the try count" {
+    const alloc = std.testing.allocator;
+    const partial = [_][]const u8{"PARTIAL_BEFORE_WAIT"};
+    const failures = [_]FakeCompletion{
+        .{ .status = .too_many_requests, .err_body = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}" },
+        .{ .stream_error = error.ReadFailed },
+        .{ .chunks = &partial, .finish_reason = .provider_error, .provider_failure_cause = .rate_limited, .provider_failure_detail = "rate_limit_exceeded: retry later" },
+    };
+    for (failures) |failure| {
+        const steering = [_][]const u8{"STEER_DURING_WAIT"};
+        const completions = [_]FakeCompletion{ failure, steered_reply };
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_recovery_checkpoint = true;
+        var fixture = PromptFixture{};
+        // The request fails, and the person sends a message while fx waits
+        // to send it again.
+        hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+        hooks.immediate_steering_messages = &steering;
+        hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        var steps: StepCount = .{};
+        var observer = steps.observer();
+        hooks.observer = &observer;
+        var config = fixture.config();
+        config.agent_step_limit = 1;
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+
+        try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+        try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_DURING_WAIT");
+        // The message went with the module's own resend after its wait, as
+        // try 2, not as a new request's first try.
+        const resent_as_try_2 = for (hooks.route_recovery_statuses.items) |status| {
+            if (status.kind == .retrying and std.mem.endsWith(u8, status.text.slice(), "(try 2)")) break true;
+        } else false;
+        try std.testing.expect(resent_as_try_2);
+        try expectRecovered(&hooks, 2);
+        // Text the failed attempt wrote goes once, before the message.
+        const resent = gateway.request_bodies.items[1];
+        if (failure.chunks.len > 0) {
+            try expectBodyContainsInOrder(&gateway, 1, &.{ "PARTIAL_BEFORE_WAIT", "STEER_DURING_WAIT" });
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, resent, "PARTIAL_BEFORE_WAIT"));
+        }
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, resent, "STEER_DURING_WAIT"));
+        // The turn was saved with the message during the wait, in a save
+        // that goes before no send, so a crash then keeps the message.
+        const saved_in_wait = found: {
+            for (hooks.recovery_checkpoints.items) |checkpoint| {
+                if (checkpoint.outstanding_reservation) continue;
+                for (checkpoint.execution.steering) |steer| {
+                    if (std.mem.find(u8, steer.text, "STEER_DURING_WAIT") != null) break :found true;
+                }
+            }
+            break :found false;
+        };
+        try std.testing.expect(saved_in_wait);
+    }
+}
+
 test "steering that stops a reply on the wire joins its step, so a one-step turn answers it" {
     const alloc = std.testing.allocator;
     const steering = [_][]const u8{"STEER_MID_REPLY"};
@@ -9919,6 +9979,49 @@ test "processQueuedPrompt stops for review when uncertain tool reconciliation re
     const checkpoint = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
     try std.testing.expectEqual(session_codec.RecoveryToolState.uncertain, checkpoint.tool_state);
     try std.testing.expectEqual(@as(usize, 2), checkpoint.consumed_provider_attempts);
+}
+
+test "a provider-run search row ends when its result streams in, before the answer after it" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{.{
+        .id = "provider_search_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"fastest vector database\"}",
+        .provider_result = "{\"results\":[{\"title\":\"VectorDBBench\",\"url\":\"https://example.com\"}]}",
+        .provenance = .provider_executed,
+    }};
+    const completions = [_]FakeCompletion{.{
+        .chunks = &.{"I will search.\n"},
+        .streamed_tool_starts = &calls,
+        .streamed_provider_results = &calls,
+        .chunks_after_tool_starts = &.{"ANSWER_AFTER_SEARCH line.\n"},
+        .content = "I will search.\nANSWER_AFTER_SEARCH line.\n",
+        .tool_calls = &calls,
+        .finish_reason = .stop,
+    }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    // Rows after a live row stay out of terminal history, so the answer
+    // after the search reaches scrollback only once the search row ends
+    // (FXC-3544). The reply's end does not end the row a second time.
+    var finished: usize = 0;
+    var first_finished: ?usize = null;
+    var answer: ?usize = null;
+    for (hooks.log.items, 0..) |entry, index| {
+        if (std.mem.startsWith(u8, entry, "status:finished:")) {
+            finished += 1;
+            if (first_finished == null) first_finished = index;
+        }
+        if (answer == null and std.mem.find(u8, entry, "ANSWER_AFTER_SEARCH") != null) answer = index;
+    }
+    try std.testing.expectEqual(@as(usize, 1), finished);
+    try std.testing.expect(first_finished.? < answer.?);
 }
 
 test "processQueuedPrompt preserves a confirmed provider tool result across recovery" {
