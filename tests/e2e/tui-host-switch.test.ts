@@ -22,6 +22,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { endedLogLines, logLines, parseCompleteJsonlLines } from "./saved-sessions";
 import { bunSpawnFxSync } from "./fx-spawn";
@@ -6702,6 +6703,64 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     "a second report more than the limit after the first hold starts its turn while a subagent's approval stays open",
     async () => {
       await reportWhilePromptStaysOpen("approval", 6000, true);
+    },
+    TIMEOUT,
+  );
+
+  // The agent list takes the composer as its search box, so Ctrl+X over the
+  // /model menu closes the menu and drops its search first
+  // (`app_commands.closeFooterMenus`). After the list closes, no menu filters
+  // with a search the composer does not show: neither the model search nor
+  // the one typed into the list comes back.
+  test(
+    "Ctrl+X over the /model menu closes it, and no menu filters with an old search after the agent list closes",
+    async () => {
+      const model = (id: string) => ({ id, type: "language" as const, owned_by: "openai", tags: ["tool-use"] });
+      const models = [model(FAKE_GATEWAY_MODEL), model("openai/gpt-list-one"), model("openai/zz-list-two")];
+      let mainCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) return text("menu_child", "MENU_CHILD_DONE");
+          mainCalls += 1;
+          if (mainCalls === 1) return toolCall("main_menu", "subagent", { request: { action: "message", agent: "helper", message: "MENU_CHILD" } });
+          return text("main_menu_done", "MENU_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER start the helper");
+          await waitForSent(session, "helper");
+          // The helper's report starts main's second turn; the menu opens after it.
+          await session.waitForPane(
+            (pane) => pane.includes("helper finished") && pane.split("MENU_MAIN_DONE").length === 3 && hasEmptyComposer(pane) && turnSettled(pane),
+            30_000,
+          );
+          const rows = (pane: string) => catalogMenuItemCount(pane.split("\n"), "models");
+          await session.sendText("/model");
+          await session.waitForPane((pane) => rows(pane) === 3, 15_000);
+          await session.sendLiteral("gpt");
+          // Only gpt-5 and gpt-list-one match the model search.
+          await session.waitForPane((pane) => composerContains(pane, "gpt") && rows(pane) === 2, 10_000);
+          const list = await openAgentList(session);
+          expect(rows(list)).toBeNull();
+          await session.sendLiteral("zz");
+          await session.waitForPane((pane) => composerContains(pane, "zz") && rows(pane) === null, 10_000);
+          // The first Esc clears the list's search, the second closes the list.
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => pane.includes(LIST_HINT) && !composerContains(pane, "zz"), 10_000);
+          await session.sendKeys("Escape");
+          const back = await session.waitForPane((pane) => !pane.includes(LIST_HINT) && hasEmptyComposer(pane), 10_000);
+          expect(rows(back)).toBeNull();
+          expect(back).not.toContain("zz-list-two");
+          // A new /model search filters with what the composer shows.
+          await session.sendText("/model");
+          await session.waitForPane((pane) => rows(pane) === 3, 15_000);
+          await session.sendLiteral("zz");
+          await session.waitForPane((pane) => composerContains(pane, "zz") && rows(pane) === 1 && pane.includes("zz-list-two"), 10_000);
+        },
+        undefined,
+        false,
+        {},
+        { models },
+      );
     },
     TIMEOUT,
   );

@@ -620,10 +620,11 @@ fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTra
     );
 }
 
-/// Reads the persisted shutdown breakdown for the /trace report. A home folder
-/// that is not known reads as missing; the bytes are allocated in `alloc`.
-pub fn readLastShutdownReport(alloc: Allocator) io_mod.FileRead {
-    const home = io_mod.homeDir() orelse return .missing;
+/// Reads the persisted shutdown breakdown under `home` for the /trace report.
+/// A home folder that is not known reads as missing; the bytes are allocated
+/// in `alloc`.
+pub fn readLastShutdownReportIn(alloc: Allocator, home_dir: ?[]const u8) io_mod.FileRead {
+    const home = home_dir orelse return .missing;
     const path = profile_paths.lastShutdownReportPath(alloc, home) catch return .unreadable;
     defer alloc.free(path);
     return readLastShutdownReportAt(alloc, path);

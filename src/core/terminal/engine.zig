@@ -339,10 +339,11 @@ pub const Grid = struct {
     cursor_shape: contracts.CursorShape = .block,
     cursor_blinking: bool = true,
     /// The default text color OSC 10 gave the terminal, as 0xRRGGBB. Null is
-    /// the terminal's own color, which OSC 110 and RIS bring back.
+    /// the terminal's own color, which OSC 110 brings back. RIS keeps it, as
+    /// xterm, tmux, VTE, and kitty do, so fx still gives it back.
     default_foreground: ?u24 = null,
     /// The background OSC 11 gave the terminal, kept as `default_foreground`
-    /// is, with OSC 111 and RIS bringing back the terminal's own.
+    /// is, with OSC 111 bringing back the terminal's own.
     default_background: ?u24 = null,
     scroll_top: u16,
     scroll_bottom: u16,
@@ -2147,8 +2148,6 @@ pub const Grid = struct {
     fn resetTerminal(self: *Grid) void {
         if (self.saved_normal_screen != null) self.leaveAlternateScreen();
         @memset(self.cells, .{});
-        self.default_foreground = null;
-        self.default_background = null;
         self.row_origin = 0;
         self.cursor_row = 1;
         self.cursor_col = 1;
@@ -6321,7 +6320,7 @@ test "bounded deterministic corrupt checkpoint fuzz" {
     }
 }
 
-test "OSC 11 sets the background the grid records, and OSC 111 and RIS clear it" {
+test "OSC 11 sets the background the grid records, OSC 111 clears it, and RIS keeps it" {
     var grid = try Grid.init(testing.allocator, 10, 2);
     defer grid.deinit();
     try testing.expectEqual(@as(?u24, null), grid.default_background);
@@ -6337,10 +6336,10 @@ test "OSC 11 sets the background the grid records, and OSC 111 and RIS clear it"
     try grid.feed("\x1b]111\x1b\\");
     try testing.expectEqual(@as(?u24, null), grid.default_background);
     try grid.feed("\x1b]11;#010203\x07\x1bc");
-    try testing.expectEqual(@as(?u24, null), grid.default_background);
+    try testing.expectEqual(@as(?u24, 0x010203), grid.default_background);
 }
 
-test "OSC 10 sets the default text color the grid records, and OSC 110 and RIS clear it" {
+test "OSC 10 sets the default text color the grid records, OSC 110 clears it, and RIS keeps it" {
     var grid = try Grid.init(testing.allocator, 10, 2);
     defer grid.deinit();
     try testing.expectEqual(@as(?u24, null), grid.default_foreground);
@@ -6356,7 +6355,7 @@ test "OSC 10 sets the default text color the grid records, and OSC 110 and RIS c
     try grid.feed("\x1b]110\x1b\\");
     try testing.expectEqual(@as(?u24, null), grid.default_foreground);
     try grid.feed("\x1b]10;#010203\x07\x1bc");
-    try testing.expectEqual(@as(?u24, null), grid.default_foreground);
+    try testing.expectEqual(@as(?u24, 0x010203), grid.default_foreground);
 }
 
 test "rowsMatch is false for a row outside either grid, row 0 included" {
