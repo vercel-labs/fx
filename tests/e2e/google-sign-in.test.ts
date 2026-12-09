@@ -793,6 +793,7 @@ test("fx logout google of the active account of two leaves no account active, an
   };
   const saved = () => JSON.parse(readFileSync(join(home, ".fx", "google-auth.json"), "utf8")) as {
     active_account_sub: string | null;
+    active_account_picked?: boolean;
     accounts: Record<string, unknown>;
   };
 
@@ -808,7 +809,9 @@ test("fx logout google of the active account of two leaves no account active, an
     "Signed out of Google AI Ultra plan on this device.\n" +
       "No Google account is active. Your other Google accounts stay saved on this device; run fx login google to choose one.\n",
   );
-  expect(saved().active_account_sub).toBeNull();
+  // The file still names a saved account for an older fx, and says none is picked.
+  expect(saved().active_account_sub).toBe("sub-first");
+  expect(saved().active_account_picked).toBe(false);
   expect(Object.keys(saved().accounts)).toEqual(["sub-first"]);
 
   const status = await runFx(["status"], { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT });
@@ -834,6 +837,7 @@ test("fx logout google of the active account of two leaves no account active, an
   google.setAccount("first@example.com", "sub-first");
   await signIn();
   expect(saved().active_account_sub).toBe("sub-first");
+  expect(saved().active_account_picked).toBeUndefined();
 }, TIMEOUT * 2);
 
 test("fx logout google --disconnect with no saved session revokes the Google sign-outs that an earlier disconnect kept", async () => {

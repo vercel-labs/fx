@@ -64,8 +64,10 @@ function writeRecord(home: string, accounts: ReturnType<typeof accountRecord>[],
 function readRecord(home: string): { accounts: string[]; active: string } {
   const path = join(home, ".fx", "google-auth.json");
   if (!existsSync(path)) return { accounts: [], active: "none" };
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as { active_account_sub?: string; accounts?: Record<string, unknown> };
-  return { accounts: Object.keys(parsed.accounts ?? {}).sort(), active: parsed.active_account_sub ?? "none" };
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as { active_account_sub?: string; active_account_picked?: boolean; accounts?: Record<string, unknown> };
+  // active_account_picked false: the file names an account for an older fx, but none is active.
+  const active = parsed.active_account_picked === false ? "none" : (parsed.active_account_sub ?? "none");
+  return { accounts: Object.keys(parsed.accounts ?? {}).sort(), active };
 }
 
 function geminiReply(text: string): Response {

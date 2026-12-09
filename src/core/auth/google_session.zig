@@ -705,9 +705,16 @@ const AccountsList = struct {
 
 const JsonRecord = struct {
     schema_version: i64,
-    /// Null, or left out, when the active account signed out and the person
-    /// has not picked another.
+    /// A saved account. fx writes one even when no account is active, so an
+    /// older fx, which needs it, still reads the file and uses that account.
+    /// Null, or left out, in a file an unreleased build wrote.
     active_account_sub: ?[]const u8 = null,
+    /// False when no account is active: the active one signed out and the
+    /// person has not picked another. fx leaves it out otherwise. An older fx
+    /// ignores it and drops it when it rewrites the file, so after an older fx
+    /// refreshed, signed in, or signed out, the account it left named is
+    /// active again.
+    active_account_picked: ?bool = null,
     accounts: AccountsList,
 };
 
@@ -755,6 +762,10 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     if (record.active_account_sub) |active| {
         if (record.findAccount(active) == null) return error.InvalidGoogleSession;
     }
+    if (parsed.active_account_picked == false) {
+        if (record.active_account_sub) |active| alloc.free(active);
+        record.active_account_sub = null;
+    }
     return record;
 }
 
@@ -783,14 +794,18 @@ pub fn stringify(alloc: Allocator, record: Record) ParseError![]u8 {
         out.deinit();
     }
 
-    writeRecordJson(&out.writer, record.active_account_sub, record.accounts.items) catch return error.OutOfMemory;
+    // With no account active the file still names a saved account, the oldest,
+    // for an older fx, and says that the person picked none.
+    const named = record.active_account_sub orelse record.accounts.items[0].subject;
+    writeRecordJson(&out.writer, named, record.active_account_sub != null, record.accounts.items) catch return error.OutOfMemory;
     if (out.written().len > max_record_bytes) return error.GoogleSessionTooLarge;
     return out.toOwnedSlice();
 }
 
-fn writeRecordJson(writer: *std.Io.Writer, active_sub: ?[]const u8, accounts: []const Account) std.Io.Writer.Error!void {
+fn writeRecordJson(writer: *std.Io.Writer, named_sub: []const u8, picked: bool, accounts: []const Account) std.Io.Writer.Error!void {
     try writer.writeAll("{\"schema_version\":1,\"active_account_sub\":");
-    if (active_sub) |sub| try text_utils.writeJsonCompact(sub, writer) else try writer.writeAll("null");
+    try text_utils.writeJsonCompact(named_sub, writer);
+    if (!picked) try writer.writeAll(",\"active_account_picked\":false");
     try writer.writeAll(",\"accounts\":{");
     for (accounts, 0..) |account, i| {
         if (i > 0) try writer.writeByte(',');
@@ -1094,26 +1109,74 @@ test "a Google session record with no active account parses, writes back, and lo
     try testing.expect(try record.removeAccount(alloc, "sub-b"));
     try testing.expectEqual(@as(?[]u8, null), record.active_account_sub);
 
+    // The file names a saved account for an older fx and says none is picked.
     const bytes = try stringify(alloc, record);
     defer secret.zeroAndFree(alloc, bytes);
-    try testing.expect(std.mem.startsWith(u8, bytes, "{\"schema_version\":1,\"active_account_sub\":null,"));
+    try testing.expect(std.mem.startsWith(u8, bytes, "{\"schema_version\":1,\"active_account_sub\":\"sub-a\",\"active_account_picked\":false,\"accounts\":"));
     var again = try parse(alloc, bytes);
     defer again.deinit(alloc);
     try testing.expectEqual(@as(?[]u8, null), again.active_account_sub);
     try testing.expect(again.activeAccount() == null);
     try testing.expect(again.findAccount("sub-a") != null);
 
-    // A record that leaves the field out reads the same way.
-    const without = try std.mem.replaceOwned(u8, alloc, bytes, "\"active_account_sub\":null,", "");
+    // A record with an active account keeps the shape an older fx wrote.
+    try record.upsertAccount(alloc, testAccountInput("sub-b", "b@example.com", key, null), true);
+    const picked = try stringify(alloc, record);
+    defer secret.zeroAndFree(alloc, picked);
+    try testing.expect(std.mem.startsWith(u8, picked, "{\"schema_version\":1,\"active_account_sub\":\"sub-b\",\"accounts\":"));
+    try testing.expect(std.mem.find(u8, picked, "active_account_picked") == null);
+
+    // A file an unreleased build wrote, with a null or missing account, reads the same way.
+    const with_null = try std.mem.replaceOwned(u8, alloc, bytes, "\"active_account_sub\":\"sub-a\",\"active_account_picked\":false,", "\"active_account_sub\":null,");
+    defer secret.zeroAndFree(alloc, with_null);
+    var read_null = try parse(alloc, with_null);
+    defer read_null.deinit(alloc);
+    try testing.expectEqual(@as(?[]u8, null), read_null.active_account_sub);
+    const without = try std.mem.replaceOwned(u8, alloc, bytes, "\"active_account_sub\":\"sub-a\",\"active_account_picked\":false,", "");
     defer secret.zeroAndFree(alloc, without);
     var read_without = try parse(alloc, without);
     defer read_without.deinit(alloc);
     try testing.expectEqual(@as(?[]u8, null), read_without.active_account_sub);
 
-    // An active account that is not saved is still damaged.
-    const unknown = try std.mem.replaceOwned(u8, alloc, bytes, "\"active_account_sub\":null", "\"active_account_sub\":\"sub-gone\"");
+    // A named account that is not saved is still damaged, picked or not.
+    const unknown = try std.mem.replaceOwned(u8, alloc, bytes, "\"active_account_sub\":\"sub-a\"", "\"active_account_sub\":\"sub-gone\"");
     defer secret.zeroAndFree(alloc, unknown);
     try testing.expectError(error.InvalidGoogleSession, parse(alloc, unknown));
+}
+
+test "a file with no account active stays readable by an older fx, and what an older fx writes back reads here" {
+    const alloc = testing.allocator;
+    const key = try testDpopKeyAlloc(alloc, 0x46);
+    defer secret.zeroAndFree(alloc, key);
+    var record = Record{};
+    defer record.deinit(alloc);
+    try record.upsertAccount(alloc, testAccountInput("sub-a", "a@example.com", key, null), true);
+    try record.upsertAccount(alloc, testAccountInput("sub-b", "b@example.com", key, null), true);
+    try testing.expect(try record.removeAccount(alloc, "sub-b"));
+    const bytes = try stringify(alloc, record);
+    defer secret.zeroAndFree(alloc, bytes);
+
+    // The record shape fx read before this field existed (f4560a7a and
+    // v0.0.19): a required active_account_sub that names a saved account.
+    const OlderRecord = struct {
+        schema_version: i64,
+        active_account_sub: []const u8,
+        accounts: std.json.Value,
+    };
+    var older = try std.json.parseFromSlice(OlderRecord, alloc, bytes, .{ .ignore_unknown_fields = true });
+    defer older.deinit();
+    try testing.expectEqual(@as(i64, schema_version), older.value.schema_version);
+    try testing.expectEqualStrings("sub-a", older.value.active_account_sub);
+    try testing.expect(older.value.accounts.object.get("sub-a") != null);
+
+    // An older fx writes the record back without the field; fx then reads
+    // the account it left named as active.
+    const rewritten = try std.mem.replaceOwned(u8, alloc, bytes, ",\"active_account_picked\":false", "");
+    defer secret.zeroAndFree(alloc, rewritten);
+    var read_back = try parse(alloc, rewritten);
+    defer read_back.deinit(alloc);
+    try testing.expectEqualStrings("sub-a", read_back.active_account_sub.?);
+    try testing.expect(read_back.activeAccount() != null);
 }
 
 test "Google session rejects damaged records with a clear error" {
