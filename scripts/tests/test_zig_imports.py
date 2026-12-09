@@ -112,7 +112,8 @@ class ShellScriptTests(unittest.TestCase):
                         names.append(rule.module)
                     for sources in (getattr(rule, "sources", None), getattr(rule, "folder", None)):
                         if isinstance(sources, tuple):
-                            names += list(sources)
+                            # A scan's sources, each a file or a folder.
+                            names += [source if source.endswith(".zig") else f"{source}/plain.zig" for source in sources]
                         elif isinstance(sources, str):
                             names.append(f"{sources}/plain.zig")
                     # A scan's allowed places, a file or a folder.
