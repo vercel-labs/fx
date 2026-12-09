@@ -14057,6 +14057,42 @@ test "processQueuedPrompt ends the turn on a refused login after a refresh when 
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 
+test "a cancel during a sign-in wait's own resend saves the line its host decided" {
+    const alloc = std.testing.allocator;
+    const expired = "{\"error\":{\"message\":\"token expired\"}}";
+    for ([_]types.CancelQuestion{ .none, .ask }) |decided| {
+        // The login expired, so the request waits for a sign-in; the person
+        // stops it while the wait's own resend is on the wire.
+        const completions = [_]FakeCompletion{
+            .{ .status = .unauthorized, .err_body = expired },
+            .{ .status = .unauthorized, .err_body = expired },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.credential_refresh_tokens = &.{"token-before"};
+        hooks.credential_refresh_fail_force = true;
+        hooks.cancel_question = decided;
+        var fixture = PromptFixture{};
+        hooks.cancel_on_need_user = &fixture.cancel_flag;
+        hooks.cancel_on_need_user_text = "trying again";
+        var continue_flag: std.atomic.Value(bool) = .init(false);
+        var config = fixture.config();
+        config.recovery_continue_flag = &continue_flag;
+        var job = fixture.job();
+        job.credential_source = .fx_login;
+
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        const last = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+        try std.testing.expect(last == .interrupted);
+        // The saved turn keeps what the live line asked, so a resume shows
+        // the same line.
+        try std.testing.expectEqual(decided, last.interrupted.cancel_question);
+    }
+}
+
 test "processQueuedPrompt waiting for a sign-in resends on its own and finishes when the login works again" {
     const alloc = std.testing.allocator;
     const expired = "{\"error\":{\"message\":\"token expired\"}}";

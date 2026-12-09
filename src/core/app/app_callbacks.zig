@@ -508,6 +508,7 @@ pub fn Bindings(comptime App: type) type {
                 deps.turn_ends_by_explicit_cancel = agentTurnEndsByExplicitCancel;
                 deps.stop_steering_detached_commands = agentStopSteeringDetachedCommands;
             }
+            if (comptime @hasDecl(@TypeOf(agent.worker), "cancelQuestion")) deps.cancel_question = agentCancelQuestion;
             return deps;
         }
 
@@ -523,6 +524,11 @@ pub fn Bindings(comptime App: type) type {
         fn agentTurnEndsByExplicitCancel(ctx: *anyopaque, turn_id: u64) bool {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             return agent.worker.turnEndsByExplicitCancel(turn_id);
+        }
+
+        fn agentCancelQuestion(ctx: *anyopaque, turn_id: u64) types.CancelQuestion {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agent.worker.cancelQuestion(turn_id);
         }
 
         fn agentStopSteeringDetachedCommands(ctx: *anyopaque, turn_id: u64) !void {
