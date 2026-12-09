@@ -2370,7 +2370,8 @@ pub const team_list_loading_label = "loading teams...";
 pub const google_plan_linked_details = [_][]const u8{
     "Sign out on this device: /logout google",
     "Disconnect Google Account: /logout google --disconnect",
-    "Manage access: https://myaccount.google.com/connections",
+    "Manage access: " ++ google_oauth.connections_url,
+    "Help: " ++ google_oauth.plan_help_url,
 };
 
 pub const PickerView = struct {

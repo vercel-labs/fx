@@ -11,6 +11,7 @@ const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const gemini_errors = @import("gemini_errors.zig");
+const google_oauth = @import("../core/auth/google_oauth.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");
 const google_gemini_models = @import("google_gemini_models.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
@@ -39,6 +40,13 @@ const max_refusal_detail_bytes: usize = 256;
 const max_refusal_parse_bytes: usize = 8 * 1024;
 const refused_api_key_cli_message = "Google refused this Gemini API key. Paste a valid key: fx login google --api-key.";
 const refused_api_key_tui_message = "Google refused this Gemini API key. Paste a valid key: /provider google api-key";
+const plan_not_entitled_text = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: " ++ google_oauth.plan_upgrade_url;
+const plan_not_entitled_cli_message = plan_not_entitled_text ++ ". Or use a Gemini API key: fx login google --api-key.";
+const plan_not_entitled_tui_message = plan_not_entitled_text ++ " \u{00b7} Use a Gemini API key: /provider google api-key";
+const plan_allowance_used_up = "Monthly Google AI Ultra plan allowance used up";
+const plan_allowance_shared = ". All Gemini models share it";
+const plan_allowance_cli_suffix = plan_allowance_shared ++ ". Use a Gemini API key: fx login google --api-key. Help: " ++ google_oauth.plan_help_url;
+const plan_allowance_tui_suffix = plan_allowance_shared ++ " \u{00b7} Use a Gemini API key: /provider google api-key \u{00b7} Help: " ++ google_oauth.plan_help_url;
 
 pub const bundle_capabilities: provider_set.Bundle.Capabilities = .{ .sends_output_limit = false };
 
@@ -280,11 +288,15 @@ fn validatedRoute(lease: stream_provider.CredentialLease) !Route {
     return route;
 }
 
-/// Formats a reset duration in whole hours and minutes. Caller owns the slice.
+/// Formats a reset duration in whole days and hours, or hours and minutes
+/// under a day. Caller owns the slice.
 fn formatResetDuration(alloc: Allocator, seconds: u64) Allocator.Error![]u8 {
     if (seconds < 60) return alloc.dupe(u8, "under a minute");
-    const hours = seconds / 3_600;
-    const minutes = (seconds % 3_600) / 60;
+    const days = seconds / std.time.s_per_day;
+    const hours = (seconds % std.time.s_per_day) / std.time.s_per_hour;
+    if (days > 0 and hours > 0) return alloc.print("{d} d {d} h", .{ days, hours });
+    if (days > 0) return alloc.print("{d} d", .{days});
+    const minutes = (seconds % std.time.s_per_hour) / std.time.s_per_min;
     if (hours > 0 and minutes > 0) {
         return alloc.print("{d} h {d} min", .{ hours, minutes });
     }
@@ -328,12 +340,14 @@ pub fn classifyHttpFailure(
             .message = try alloc.print("Rate limited by Gemini; retry in {d} s.", .{limited.retry_after_s}),
             .retry_after_seconds = parsed_retry_after orelse @as(u64, limited.retry_after_s),
         },
-        .daily_limit => |daily| blk: {
-            const reset_s: ?u64 = if (daily.reset_after_s) |secs| @as(u64, secs) else parsed_retry_after;
-            const message = try formatDailyLimitMessage(alloc, route, daily.model, reset_s, false);
+        .allowance_limit => |limit| blk: {
+            // Only the classifier's reset counts: a short Retry-After here is
+            // Google's default wait, not when the allowance resets.
+            const reset_s: ?u64 = if (limit.reset_after_s) |secs| @as(u64, secs) else null;
+            const message = try formatAllowanceLimitMessage(alloc, route, limit.model, reset_s, false);
             errdefer secret.zeroAndFree(alloc, message);
             const interactive_message: ?[]u8 = if (route == .plan)
-                try formatDailyLimitMessage(alloc, route, daily.model, reset_s, true)
+                try formatAllowanceLimitMessage(alloc, route, limit.model, reset_s, true)
             else
                 null;
             break :blk .{
@@ -341,7 +355,7 @@ pub fn classifyHttpFailure(
                 .daily_limit = true,
                 .message = message,
                 .interactive_message = interactive_message,
-                .retry_after_seconds = parsed_retry_after orelse if (daily.reset_after_s) |secs| @as(u64, secs) else null,
+                .retry_after_seconds = reset_s,
             };
         },
         .model_unavailable => |unavail| .{
@@ -352,7 +366,7 @@ pub fn classifyHttpFailure(
                 try alloc.dupe(u8, "This Gemini model is unavailable on this route. Switch to a supported Gemini model."),
             .retry_after_seconds = parsed_retry_after,
         },
-        .not_entitled => |plan| blk: {
+        .not_entitled => blk: {
             if (route == .api_key) {
                 break :blk .{
                     .kind = .forbidden,
@@ -360,11 +374,11 @@ pub fn classifyHttpFailure(
                     .retry_after_seconds = parsed_retry_after,
                 };
             }
-            break :blk try planRouteNotEntitledFailure(alloc, plan.upgrade_url, parsed_retry_after);
+            break :blk try planRouteNotEntitledFailure(alloc, parsed_retry_after);
         },
         .api_key_invalid => blk: {
             if (route == .api_key) break :blk try refusedApiKeyFailure(alloc, parsed_retry_after);
-            break :blk try planRouteNotEntitledFailure(alloc, gemini_errors.google_ai_plans_url, parsed_retry_after);
+            break :blk try planRouteNotEntitledFailure(alloc, parsed_retry_after);
         },
         .server_error => .{
             .kind = stream_provider.FailureKind.fromHttpStatus(status),
@@ -438,23 +452,10 @@ fn simpleFailurePlan(
     };
 }
 
-fn planRouteNotEntitledFailure(
-    alloc: Allocator,
-    upgrade_url: []const u8,
-    retry_after_seconds: ?u64,
-) Allocator.Error!HttpFailurePlan {
-    // The link can come from the body, so the prints and their frees wipe.
-    const message = try secret.allocPrint(
-        alloc,
-        "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: {s}. Or use a Gemini API key: fx login google --api-key.",
-        .{upgrade_url},
-    );
-    errdefer secret.zeroAndFree(alloc, message);
-    const interactive_message = try secret.allocPrint(
-        alloc,
-        "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: {s} \u{00b7} Use a Gemini API key: /provider google api-key",
-        .{upgrade_url},
-    );
+fn planRouteNotEntitledFailure(alloc: Allocator, retry_after_seconds: ?u64) Allocator.Error!HttpFailurePlan {
+    const message = try alloc.dupe(u8, plan_not_entitled_cli_message);
+    errdefer alloc.free(message);
+    const interactive_message = try alloc.dupe(u8, plan_not_entitled_tui_message);
     return .{
         .kind = .forbidden,
         .needs_account_change = true,
@@ -532,7 +533,10 @@ fn extractErrorMessage(alloc: Allocator, body: []const u8) Allocator.Error!?[]u8
     return try alloc.dupe(u8, trimmed);
 }
 
-fn formatDailyLimitMessage(
+/// The plan's allowance is one monthly pool for every Gemini model, so its
+/// message names no model and offers no other model. An API key's quota is
+/// daily and per model. Caller owns the slice and frees it wiped.
+fn formatAllowanceLimitMessage(
     alloc: Allocator,
     route: Route,
     model: ?[]const u8,
@@ -543,19 +547,20 @@ fn formatDailyLimitMessage(
     defer if (reset_duration) |text| alloc.free(text);
     const reset_prefix = if (reset_duration != null) "; resets in " else "";
     const reset_text = reset_duration orelse "";
-    const suffix = if (route == .plan and interactive)
-        ". Switch models: /model \u{00b7} Use a Gemini API key: /provider google api-key"
-    else if (route == .plan)
-        ". Switch models or try again after reset. Or use a Gemini API key: fx login google --api-key."
-    else
-        ". Switch models or try again after reset.";
-    // The model name comes from the body, which can quote the credential.
-    return secret.allocPrint(alloc, "Daily limit reached for {s}{s}{s}{s}", .{
-        model orelse "Gemini",
-        reset_prefix,
-        reset_text,
-        suffix,
-    });
+    switch (route) {
+        .plan => return alloc.print("{s}{s}{s}{s}", .{
+            plan_allowance_used_up,
+            reset_prefix,
+            reset_text,
+            if (interactive) plan_allowance_tui_suffix else plan_allowance_cli_suffix,
+        }),
+        // The model name comes from the body, which can quote the credential.
+        .api_key => return secret.allocPrint(alloc, "Daily limit reached for {s}{s}{s}. Switch models or try again after reset.", .{
+            model orelse "Gemini",
+            reset_prefix,
+            reset_text,
+        }),
+    }
 }
 
 fn streamCompletion(
@@ -1345,7 +1350,7 @@ test "Google Gemini 429 daily-limit and 403 plan errors map to quota_exhausted a
     }
 }
 
-test "Google Gemini formatResetDuration formats seconds into hours and minutes" {
+test "Google Gemini formatResetDuration formats seconds into days, hours, and minutes" {
     const alloc = std.testing.allocator;
     const cases = [_]struct {
         seconds: u64,
@@ -1357,6 +1362,10 @@ test "Google Gemini formatResetDuration formats seconds into hours and minutes" 
         .{ .seconds = 3_599, .expected = "59 min" },
         .{ .seconds = 3_600, .expected = "1 h" },
         .{ .seconds = 19_104, .expected = "5 h 18 min" },
+        .{ .seconds = 86_399, .expected = "23 h 59 min" },
+        .{ .seconds = 86_400, .expected = "1 d" },
+        .{ .seconds = 90_000, .expected = "1 d 1 h" },
+        .{ .seconds = 2_591_999, .expected = "29 d 23 h" },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {d} seconds\n", .{case.seconds});
@@ -1365,6 +1374,8 @@ test "Google Gemini formatResetDuration formats seconds into hours and minutes" 
         try std.testing.expectEqualStrings(case.expected, formatted);
     }
 }
+
+const monthly_allowance_body = "{\"error\":{\"code\":\"too_many_requests\",\"message\":\"You have reached your monthly allowance.\"}}";
 
 test "Google Gemini classifyHttpFailure covers every gemini_errors Classification across routes" {
     const alloc = std.testing.allocator;
@@ -1403,14 +1414,36 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
         .{
             .route = .plan,
             .status = .too_many_requests,
+            .body = monthly_allowance_body,
+            .retry_after = "86400",
+            .kind = .quota_exhausted,
+            .needle = "Monthly Google AI Ultra plan allowance used up; resets in 1 d. All Gemini models share it. Use a Gemini API key: fx login google --api-key. Help: https://ai.dev/connect",
+            .interactive_needle = "Monthly Google AI Ultra plan allowance used up; resets in 1 d. All Gemini models share it \u{00b7} Use a Gemini API key: /provider google api-key \u{00b7} Help: https://ai.dev/connect",
+            .forbidden_needle = "Switch models",
+            .interactive_forbidden_needle = "/model",
+            .expected_retry_after = 86400,
+        },
+        .{
+            .route = .plan,
+            .status = .too_many_requests,
+            .body = monthly_allowance_body,
+            .retry_after = "30",
+            .kind = .quota_exhausted,
+            .needle = "Monthly Google AI Ultra plan allowance used up. All Gemini models share it. Use a Gemini API key: fx login google --api-key. Help: https://ai.dev/connect",
+            .interactive_needle = "Monthly Google AI Ultra plan allowance used up. All Gemini models share it \u{00b7} Use a Gemini API key: /provider google api-key",
+            .forbidden_needle = "resets in",
+            .interactive_forbidden_needle = "resets in",
+        },
+        .{
+            .route = .plan,
+            .status = .too_many_requests,
             .body = "{\"error\":{\"code\":\"too_many_requests\",\"message\":\"You've reached today's AI Ultra limit for gemini-4-hydrogen in third-party apps.\"}}",
             .retry_after = "45",
             .kind = .quota_exhausted,
-            .needle = "Daily limit reached for gemini-4-hydrogen; resets in under a minute. Switch models or try again after reset. Or use a Gemini API key: fx login google --api-key.",
-            .interactive_needle = "Daily limit reached for gemini-4-hydrogen; resets in under a minute. Switch models: /model \u{00b7} Use a Gemini API key: /provider google api-key",
-            .forbidden_needle = "one.google.com",
-            .interactive_forbidden_needle = "one.google.com",
-            .expected_retry_after = 45,
+            .needle = "Monthly Google AI Ultra plan allowance used up. All Gemini models share it.",
+            .interactive_needle = "Use a Gemini API key: /provider google api-key",
+            .forbidden_needle = "gemini-4-hydrogen",
+            .interactive_forbidden_needle = "/model",
         },
         .{
             .status = .bad_request,
@@ -1423,7 +1456,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .status = .payment_required,
             .body = "{\"error\":{\"message\":\"Plan required.\"}}",
             .kind = .forbidden,
-            .needle = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: https://one.google.com/",
+            .needle = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: https://ai.dev/ultra. Or use a Gemini API key: fx login google --api-key.",
             .interactive_needle = "Use a Gemini API key: /provider google api-key",
             .needs_account_change = true,
         },
@@ -1530,7 +1563,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .status = .bad_request,
             .body = "{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\",\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"API_KEY_INVALID\",\"domain\":\"googleapis.com\"}]}}",
             .kind = .forbidden,
-            .needle = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: https://one.google.com/",
+            .needle = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: https://ai.dev/ultra. Or use a Gemini API key: fx login google --api-key.",
             .interactive_needle = "Use a Gemini API key: /provider google api-key",
             .needs_account_change = true,
         },
@@ -1561,7 +1594,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
     defer alloc.free(plan_not_entitled.message);
     defer if (plan_not_entitled.interactive_message) |msg| alloc.free(msg);
     try std.testing.expect(std.mem.endsWith(u8, plan_not_entitled.message, "Or use a Gemini API key: fx login google --api-key."));
-    try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Upgrade to Google AI Ultra: https://one.google.com/") != null);
+    try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Upgrade to Google AI Ultra: https://ai.dev/ultra \u{00b7} Use a Gemini API key: /provider google api-key") != null);
     try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Google AI Ultra subscription") != null);
 }
 

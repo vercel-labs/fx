@@ -1270,6 +1270,7 @@ pub const UsageSnapshot = struct {
                 .no_team => "Usage needs a team: run fx login and pick one.",
                 .unsupported_provider => "Usage isn't shown for this provider yet; it reads AI Gateway.",
                 .refresh_needed => "The sign-in needs a refresh: send a message in fx, then run fx usage again.",
+                .google_plan => "Google doesn't report how much of your monthly Google AI Ultra plan allowance is left. fx tells you when you reach it.",
             }}),
         }
         if (v.budget) |b| {

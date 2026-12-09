@@ -3272,7 +3272,7 @@ fn runNonInteractiveWithDeps(
                 if (usage_host.fromCredential(c, &label_buf)) |credential| {
                     dashboard.open(credential);
                 } else {
-                    dashboard.openUnavailable(.unsupported_provider);
+                    dashboard.openUnavailable(usage_host.unavailableFor(c.source));
                 }
             } else {
                 dashboard.openUnavailable(.no_gateway_sign_in);

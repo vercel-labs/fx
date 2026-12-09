@@ -706,34 +706,38 @@ tmuxTest(
   60_000,
 );
 
-test("fx ask on Google plan route shows daily-limit CLI hints with fx login google --api-key and no upgrade link", async () => {
-  const home = createIsolatedTestHome("fx-google-plan-daily-");
-  cleanups.push(() => cleanupIsolatedTestHome(home));
-  const google = startFakeGoogleOAuth({ email: "daily@example.com", sub: "sub-daily-1" });
-  cleanups.push(() => google.stop());
+const monthlyAllowanceBody = {
+  error: { code: "too_many_requests", message: "You have reached your monthly allowance." },
+};
 
-  const geminiServer = Bun.serve({
+/// Answers every model request with the plan's monthly allowance 429 and
+/// counts the requests that are not a title.
+function startMonthlyAllowanceGemini(retryAfterSeconds: string) {
+  let modelRequests = 0;
+  const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
-    fetch() {
-      return Response.json(
-        {
-          error: {
-            code: "too_many_requests",
-            message:
-              "You've reached today's AI Ultra limit for gemini-4-neon in third-party apps. Your daily limit refreshes in 5 hours, 18 minutes. Until then, you can switch to other models.",
-            details: [
-              {
-                "@type": "type.googleapis.com/google.rpc.RetryInfo",
-                retryDelay: "19104s",
-              },
-            ],
-          },
-        },
-        { status: 429 },
-      );
+    async fetch(request) {
+      if (request.method === "POST") {
+        const body = await request.json();
+        const instruction = typeof body.system_instruction === "string" ? body.system_instruction : "";
+        if (instruction.includes("Generate a short title")) return textReply(body.model, "int_monthly_title", "Monthly");
+        modelRequests += 1;
+      }
+      return Response.json(monthlyAllowanceBody, { status: 429, headers: { "retry-after": retryAfterSeconds } });
     },
   });
+  return { server, modelRequests: () => modelRequests };
+}
+
+test("fx ask on the Google plan stops at the monthly allowance once, with its reset, the API key, and the help link", async () => {
+  const home = createIsolatedTestHome("fx-google-plan-monthly-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "monthly@example.com", sub: "sub-monthly-1" });
+  cleanups.push(() => google.stop());
+
+  const gemini = startMonthlyAllowanceGemini("86400");
+  const geminiServer = gemini.server;
   cleanups.push(() => geminiServer.stop(true));
 
   const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
@@ -741,7 +745,7 @@ test("fx ask on Google plan route shows daily-limit CLI hints with fx login goog
   expect((await login.closePromise).code).toBe(0);
 
   const result = await runFx(
-    ["ask", "--provider", "google", "--no-save", "Trigger plan daily limit"],
+    ["ask", "--provider", "google", "--no-save", "Trigger the monthly allowance"],
     {
       cwd: REPO_ROOT,
       env: {
@@ -755,10 +759,34 @@ test("fx ask on Google plan route shows daily-limit CLI hints with fx login goog
 
   expect(result.code).not.toBe(0);
   const combined = `${result.stderr}\n${result.stdout}`;
-  expect(combined).toContain("Daily limit reached for gemini-4-neon; resets in 5 h 18 min.");
-  expect(combined).toContain("Or use a Gemini API key: fx login google --api-key.");
-  expect(combined).not.toContain("one.google.com");
+  expect(combined).toContain(
+    "Monthly Google AI Ultra plan allowance used up; resets in 1 d. All Gemini models share it. Use a Gemini API key: fx login google --api-key. Help: https://ai.dev/connect",
+  );
+  expect(combined).not.toContain("Rate limited");
+  expect(combined).not.toContain("Switch models");
   expect(combined.toLowerCase()).not.toContain("upgrade");
+  expect(gemini.modelRequests()).toBe(1);
+}, TIMEOUT);
+
+test("fx usage on the Google plan says Google reports no plan usage, in text and in JSON", async () => {
+  const home = createIsolatedTestHome("fx-google-plan-usage-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "usage@example.com", sub: "sub-usage-1" });
+  cleanups.push(() => google.stop());
+
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+
+  const env = { HOME: home, ...google.env };
+  const text = await runFx(["usage"], { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT });
+  expect(text.stdout).toContain(
+    "Google doesn't report how much of your monthly Google AI Ultra plan allowance is left. fx tells you when you reach it.",
+  );
+  expect(text.stdout).not.toContain("isn't shown for this provider yet");
+
+  const json = await runFx(["usage", "--json"], { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT });
+  expect(JSON.parse(json.stdout).reason).toBe("google_plan");
 }, TIMEOUT);
 
 test("auto-mode safety review on the Google plan route asks gemini-4-hydrogen with the skip thought step", async () => {
@@ -848,39 +876,20 @@ test("auto-mode safety review on the Google plan route asks gemini-4-hydrogen wi
 }, TIMEOUT);
 
 tmuxTest(
-  "TUI daily limit on Google plan route prints one notice, shows daily-limit prompt without retry, and opens /provider google api-key",
+  "TUI on the Google plan stops at the monthly allowance with no retry, offers only the API key, and opens /provider google api-key",
   async () => {
-    const home = createIsolatedTestHome("fx-google-tui-daily-");
+    const home = createIsolatedTestHome("fx-google-tui-monthly-");
     cleanups.push(() => cleanupIsolatedTestHome(home));
     const stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     const gateway = startFakeGateway([]);
     cleanups.push(() => gateway.stop());
-    const google = startFakeGoogleOAuth({ email: "tui-daily@example.com", sub: "sub-tui-daily-1" });
+    const google = startFakeGoogleOAuth({ email: "tui-monthly@example.com", sub: "sub-tui-monthly-1" });
     cleanups.push(() => google.stop());
 
-    const geminiServer = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      fetch() {
-        return Response.json(
-          {
-            error: {
-              code: "too_many_requests",
-              message:
-                "You've reached today's AI Ultra limit for gemini-4-neon in third-party apps. Your daily limit refreshes in 5 hours, 18 minutes. Until then, you can switch to other models.",
-              details: [
-                {
-                  "@type": "type.googleapis.com/google.rpc.RetryInfo",
-                  retryDelay: "19104s",
-                },
-              ],
-            },
-          },
-          { status: 429 },
-        );
-      },
-    });
+    // A short Retry-After is Google's default wait, not when the allowance resets.
+    const gemini = startMonthlyAllowanceGemini("30");
+    const geminiServer = gemini.server;
     cleanups.push(() => geminiServer.stop(true));
 
     const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
@@ -908,39 +917,42 @@ tmuxTest(
     cleanups.push(() => session.kill());
 
     await session.waitForComposer(TIMEOUT);
-    await session.sendText("Trigger TUI daily limit");
+    await session.sendText("Trigger the monthly allowance");
     const pane = await session.waitForPane(
       (value) =>
-        value.includes("Daily limit reached for gemini-4-neon. What should fx do?") &&
+        value.includes("Monthly Google AI Ultra plan allowance used up. What should fx do?") &&
         value.includes("Use a Gemini API key"),
       TIMEOUT,
     );
-    expect(pane).toContain("Switch to another model");
     expect(pane).toContain("Cancel this turn");
+    expect(pane).not.toContain("Switch to another model");
+    expect(pane).not.toContain("resets in");
     expect(pane).not.toContain("Out of credits");
-    expect(pane).not.toContain("I added credits, retry");
+    expect(gemini.modelRequests()).toBe(1);
 
     // Notices wrap to the pane width, so join the wrapped rows before reading them.
     const scrollback = (await session.captureFullScrollback()).replace(/\n +/g, " ");
-    const matches = scrollback.match(/Daily limit reached for gemini-4-neon; resets in/g) ?? [];
+    const matches = scrollback.match(/Monthly Google AI Ultra plan allowance used up\. All Gemini models share it/g) ?? [];
     expect(matches).toHaveLength(1);
-    expect(scrollback).toContain("Switch models: /model");
+    expect(scrollback).not.toContain("/model");
+    expect(scrollback).not.toContain("Rate limited");
     // The wrap can fall after the slash of /provider, which the join above turns into "/ provider".
     expect(scrollback).toMatch(/Use a Gemini API key: \/ ?provider google api-key/);
 
-    await session.sendKeys("2");
+    await session.sendKeys("1");
     const keyPane = await session.waitForPane(
       (value) => value.includes("/provider google api-key") && value.includes("enter save"),
       TIMEOUT,
     );
     expect(keyPane).toContain("Paste or type a key");
+    expect(gemini.modelRequests()).toBe(1);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
 );
 
 tmuxTest(
-  "TUI plan 403 links Google's long upgrade URL under its host and never splits it",
+  "TUI plan 403 links the Google AI Ultra upgrade page, not the link Google's reply names",
   async () => {
     const home = createIsolatedTestHome("fx-google-tui-upgrade-");
     cleanups.push(() => cleanupIsolatedTestHome(home));
@@ -996,17 +1008,19 @@ tmuxTest(
 
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Trigger TUI plan upgrade");
-    await session.waitForPane((value) => value.includes("Upgrade to Google AI Ultra: one.google.com"), TIMEOUT);
+    await session.waitForPane((value) => value.replace(/\s+/g, " ").includes("Upgrade to Google AI Ultra: https://ai.dev/ultra"), TIMEOUT);
 
     const scrollback = await session.captureFullScrollback();
     expect(scrollback.replace(/\s+/g, " ")).toContain(
-      "Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: one.google.com",
+      "Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: https://ai.dev/ultra",
     );
-    expect(scrollback).not.toContain("https://one.google.com");
+    expect(scrollback).not.toContain("one.google.com");
     for (const row of scrollback.split("\n")) {
       expect(row.trimEnd().endsWith("https://")).toBe(false);
     }
-    expect(await session.capturePaneEscapes()).toContain(`\x1b]8;;${upgradeUrl}\x1b\\`);
+    const escapes = await session.capturePaneEscapes();
+    expect(escapes).toContain("\x1b]8;;https://ai.dev/ultra\x1b\\");
+    expect(escapes).not.toContain(upgradeUrl);
 
     // The turn ends on that one message: no request waits under it, so the
     // fix it names opens at once.
@@ -1180,7 +1194,7 @@ const accountErrorCases: AccountErrorCase[] = [
     name: "a plan 403",
     route: "plan",
     failures: [() => Response.json(notEntitledBody, { status: 403 })],
-    notice: "Upgrade to Google AI Ultra: one.google.com",
+    notice: "Upgrade to Google AI Ultra: https://ai.dev/ultra",
   },
   {
     name: "an invalid Gemini API key",
@@ -1195,7 +1209,7 @@ const accountErrorCases: AccountErrorCase[] = [
       () => Response.json({ error: { code: 503, message: "overloaded", status: "UNAVAILABLE" } }, { status: 503, headers: { "retry-after": "0" } }),
       () => Response.json(notEntitledBody, { status: 403 }),
     ],
-    notice: "Upgrade to Google AI Ultra: one.google.com",
+    notice: "Upgrade to Google AI Ultra: https://ai.dev/ultra",
   },
 ];
 

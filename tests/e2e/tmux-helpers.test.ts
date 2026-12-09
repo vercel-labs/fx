@@ -1317,11 +1317,12 @@ test("FXC-2117: turnSettled is false for every recovery.zig live row across blin
 
 test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily-limit rows across narrow wraps", () => {
   const stoppedRows: Array<{ name: string; label: string; shortLabel?: string }> = [
-    { name: "dailyLimitStatus <60s", label: "⚠ Daily limit reached · resets in under a minute" },
-    { name: "dailyLimitStatus h+min", label: "⚠ Daily limit reached · resets in 2 h 15 min", shortLabel: "⚠ Daily limit reached" },
-    { name: "dailyLimitStatus h", label: "⚠ Daily limit reached · resets in 2 h" },
-    { name: "dailyLimitStatus min", label: "⚠ Daily limit reached · resets in 15 min" },
-    { name: "dailyLimitStatus bare", label: "⚠ Daily limit reached" },
+    { name: "dailyLimitStatus <60s", label: "⚠ Usage limit reached · resets in under a minute" },
+    { name: "dailyLimitStatus h+min", label: "⚠ Usage limit reached · resets in 2 h 15 min", shortLabel: "⚠ Usage limit reached" },
+    { name: "dailyLimitStatus d+h", label: "⚠ Usage limit reached · resets in 26 d 3 h" },
+    { name: "dailyLimitStatus h", label: "⚠ Usage limit reached · resets in 2 h" },
+    { name: "dailyLimitStatus min", label: "⚠ Usage limit reached · resets in 15 min" },
+    { name: "dailyLimitStatus bare", label: "⚠ Usage limit reached" },
     { name: "needStatus sign_in", label: "⚠ Sign-in expired" },
     { name: "needStatus quota", label: "⚠ Out of credits" },
     {

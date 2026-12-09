@@ -3,9 +3,12 @@ const json_decode = @import("../core/shared/json_decode.zig");
 
 pub const Classification = union(enum) {
     rate_limited: struct { retry_after_s: u32 },
-    daily_limit: struct { model: ?[]const u8, reset_after_s: ?u32 },
+    /// The plan's monthly allowance, or an API key's daily quota. The reset is
+    /// set only for a wait of `min_allowance_reset_s` or more: Google sends a
+    /// short default wait when it does not know when the allowance resets.
+    allowance_limit: struct { model: ?[]const u8, reset_after_s: ?u32 },
     model_unavailable: struct { model: ?[]const u8 },
-    not_entitled: struct { upgrade_url: []const u8 },
+    not_entitled,
     api_key_invalid,
     scope_missing,
     client_not_authorized,
@@ -23,6 +26,7 @@ const body_max_bytes: usize = 8 * 1024;
 const parse_buffer_bytes: usize = 32 * 1024;
 const json_max_nesting_levels: usize = 32;
 const default_retry_after_s: u32 = 15;
+const min_allowance_reset_s: u32 = 300;
 const max_wait_s: u32 = std.math.maxInt(u32);
 
 const status_bad_request: u16 = 400;
@@ -34,31 +38,38 @@ const status_too_many_requests: u16 = 429;
 const status_server_error_min: u16 = 500;
 const status_server_error_max: u16 = 599;
 
-pub const google_ai_plans_url = "https://one.google.com/settings?expand=upgrade&g1_last_touchpoint=64&g1_landing_page=75&utm_source=ai_studio&utm_campaign=ais_gemini_api_upsell&utm_medium=web";
-const plan_url_prefix = "https://one.google.com/";
-const plan_url_trailing_punctuation = ".,)";
-
 const google_rpc_type_prefix = "type.googleapis.com/google.rpc.";
 const retry_info_type = google_rpc_type_prefix ++ "RetryInfo";
 const quota_failure_type = google_rpc_type_prefix ++ "QuotaFailure";
 const error_info_type = google_rpc_type_prefix ++ "ErrorInfo";
-const per_day_quota_marker = "PerDay";
+const allowance_quota_markers = [_][]const u8{ "Month", "Per30Days", "Week", "PerDay" };
 const scope_insufficient_reason = "ACCESS_TOKEN_SCOPE_INSUFFICIENT";
 const service_disabled_reason = "SERVICE_DISABLED";
 const api_key_invalid_reason = "API_KEY_INVALID";
 
-const daily_limit_start = "reached today's ";
-const daily_limit_end = " limit";
-const daily_model_prefix = " for ";
+const allowance_message_starts = [_][]const u8{ "reached your monthly ", "reached today's " };
+const allowance_message_ends = [_][]const u8{ "allowance", "limit" };
+const allowance_model_prefix = " for ";
 const sanitized_start = "rate limit exceeded";
 const sanitized_model_prefix = " for model ";
-const sanitized_quota_prefix = " (limit: ";
-const sanitized_quota_suffix = " per day)";
-const quota_unit_tokens = "tokens";
-const quota_unit_requests = "requests";
+const sanitized_quota_open = " (";
+const sanitized_limit_prefix = "limit: ";
+const sanitized_quota_units = [_][]const u8{ "tokens", "requests", "usage", "allowance" };
+const sanitized_period_prefix = " per ";
+const sanitized_quota_periods = [_][]const u8{ "month", "day" };
+const sanitized_quota_close = ")";
+const zero_quota_value = "0";
+// A zero quota names the upgrade and gives no time to wait. These two match
+// case-sensitively.
+const upgrade_tier_phrase = "Please upgrade your tier";
+const retry_in_phrase = "Please retry in";
 const location_phrases = [_][]const u8{ "location is not supported", "not available in your current location" };
 const stateless_phrases = [_][]const u8{ "stored interactions", "previous_interaction_id" };
-const per_user_quota_phrase = "not supported for per-user quota";
+const unsupported_feature_phrases = [_][]const u8{
+    "not supported for per-user quota",
+    "isn't supported for this request",
+    "aren't supported for this request",
+};
 const scope_message_phrase = "insufficient authentication scopes";
 const oauth_client_phrase = "oauth client is not authorized";
 // Right after a plan purchase, Google refuses the plan's own project until its
@@ -95,11 +106,10 @@ const QuotaDimensions = struct {
 };
 
 /// Classifies one Gemini API error reply. Never fails and never allocates.
-/// The `model` and `upgrade_url` slices borrow either `body` or static storage,
-/// so they live as long as `body`.
+/// A `model` slice borrows `body`, so it lives as long as `body`.
 pub fn classify(status: u16, body: []const u8, retry_after_header: ?[]const u8) Classification {
     // The parse decodes escaped text of the body here, which can quote the
-    // credential; no result points into it (`borrowedFromBody`, `upgradeUrl`).
+    // credential; no result points into it (`borrowedFromBody`).
     var parse_buffer: [parse_buffer_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &parse_buffer);
     const root = parseErrorBody(body, &parse_buffer) orelse ErrorBody{};
@@ -107,8 +117,8 @@ pub fn classify(status: u16, body: []const u8, retry_after_header: ?[]const u8) 
     const message = err.message orelse "";
     if (status == status_too_many_requests) return classifyTooManyRequests(body, err.details, message, retry_after_header);
     if (status == status_bad_request) return classifyBadRequest(err.details, message);
-    if (status == status_forbidden) return classifyForbidden(body, err.details, message);
-    if (status == status_payment_required) return notEntitled(body, message);
+    if (status == status_forbidden) return classifyForbidden(err.details, message);
+    if (status == status_payment_required) return .not_entitled;
     if (status == status_unauthorized) return .unauthenticated;
     if (status == status_not_found) return .project_not_allowlisted;
     if (status >= status_server_error_min and status <= status_server_error_max) return .server_error;
@@ -122,28 +132,36 @@ fn classifyTooManyRequests(
     retry_after_header: ?[]const u8,
 ) Classification {
     const violations = quotaViolations(details);
-    const per_day = perDayViolation(violations);
-    const violation = per_day orelse firstViolation(violations);
-    const daily = matchDailyMessage(message);
+    const allowance_violation = allowanceViolation(violations);
+    const violation = allowance_violation orelse firstViolation(violations);
+    const allowance_message = matchAllowanceMessage(message);
     const sanitized = matchSanitizedMessage(message);
     const wait_s = retryInfoSeconds(details) orelse retryAfterSeconds(retry_after_header);
-    if (per_day == null and daily == null and sanitized == null) {
-        return .{ .rate_limited = .{ .retry_after_s = wait_s orelse default_retry_after_s } };
-    }
-    const model = borrowedFromBody(body, firstModel(violation, daily, sanitized));
-    const per_day_zero = if (per_day) |day| dailyQuotaIsZero(day) else false;
+    const model = borrowedFromBody(body, firstModel(violation, allowance_message, sanitized));
     const sanitized_zero = if (sanitized) |found| found.limit_is_zero else false;
-    if (per_day_zero or sanitized_zero) {
+    const quota_zero = if (violation) |found| quotaValueIsZero(found) else false;
+    const upgrade_only = isUpgradeOnly(message, wait_s);
+    if (sanitized_zero or (allowance_message == null and (quota_zero or upgrade_only))) {
         return .{ .model_unavailable = .{ .model = model } };
     }
-    return .{ .daily_limit = .{ .model = model, .reset_after_s = wait_s } };
+    const reset_after_s: ?u32 = if (wait_s) |seconds| (if (seconds >= min_allowance_reset_s) seconds else null) else null;
+    if (allowance_message != null or sanitized != null or allowance_violation != null or reset_after_s != null) {
+        return .{ .allowance_limit = .{ .model = model, .reset_after_s = reset_after_s } };
+    }
+    return .{ .rate_limited = .{ .retry_after_s = wait_s orelse default_retry_after_s } };
+}
+
+fn isUpgradeOnly(message: []const u8, wait_s: ?u32) bool {
+    return wait_s == null and
+        std.mem.find(u8, message, upgrade_tier_phrase) != null and
+        std.mem.find(u8, message, retry_in_phrase) == null;
 }
 
 fn classifyBadRequest(details: []const ErrorDetail, message: []const u8) Classification {
     if (isApiKeyInvalid(details, message)) return .api_key_invalid;
     if (containsAny(message, &location_phrases)) return .unsupported_location;
     if (containsAny(message, &stateless_phrases)) return .stateless_required;
-    if (containsIgnoreCase(message, per_user_quota_phrase)) return .{ .model_unavailable = .{ .model = null } };
+    if (containsAny(message, &unsupported_feature_phrases)) return .{ .model_unavailable = .{ .model = null } };
     return .{ .other = .{ .status = status_bad_request } };
 }
 
@@ -151,7 +169,7 @@ fn isApiKeyInvalid(details: []const ErrorDetail, message: []const u8) bool {
     return reasonIs(errorInfoReason(details), api_key_invalid_reason) or containsIgnoreCase(message, api_key_invalid_phrase);
 }
 
-fn classifyForbidden(body: []const u8, details: []const ErrorDetail, message: []const u8) Classification {
+fn classifyForbidden(details: []const ErrorDetail, message: []const u8) Classification {
     const reason = errorInfoReason(details);
     if (reasonIs(reason, scope_insufficient_reason) or containsIgnoreCase(message, scope_message_phrase)) {
         return .scope_missing;
@@ -159,16 +177,7 @@ fn classifyForbidden(body: []const u8, details: []const ErrorDetail, message: []
     if (reasonIs(reason, service_disabled_reason)) return .service_disabled;
     if (containsIgnoreCase(message, oauth_client_phrase)) return .client_not_authorized;
     if (containsIgnoreCase(message, plan_setup_phrase)) return .plan_setup_pending;
-    return notEntitled(body, message);
-}
-
-fn notEntitled(body: []const u8, message: []const u8) Classification {
-    return .{ .not_entitled = .{ .upgrade_url = upgradeUrl(body, message) } };
-}
-
-fn upgradeUrl(body: []const u8, message: []const u8) []const u8 {
-    const url = planUrlInMessage(message) orelse return google_ai_plans_url;
-    return if (isWithin(body, url)) url else google_ai_plans_url;
+    return .not_entitled;
 }
 
 /// Returns null when the body is too large, nested too deeply, or does not
@@ -251,14 +260,18 @@ fn quotaViolations(details: []const ErrorDetail) []const QuotaViolation {
     return failure.violations;
 }
 
-fn isPerDay(violation: QuotaViolation) bool {
+/// A quota counted over a day or longer, not a per-minute burst limit.
+fn isAllowanceQuota(violation: QuotaViolation) bool {
     const quota_id = violation.quotaId orelse return false;
-    return std.mem.find(u8, quota_id, per_day_quota_marker) != null;
+    for (allowance_quota_markers) |marker| {
+        if (std.mem.find(u8, quota_id, marker) != null) return true;
+    }
+    return false;
 }
 
-fn perDayViolation(violations: []const QuotaViolation) ?QuotaViolation {
+fn allowanceViolation(violations: []const QuotaViolation) ?QuotaViolation {
     for (violations) |violation| {
-        if (isPerDay(violation)) return violation;
+        if (isAllowanceQuota(violation)) return violation;
     }
     return null;
 }
@@ -268,14 +281,12 @@ fn firstViolation(violations: []const QuotaViolation) ?QuotaViolation {
     return violations[0];
 }
 
-/// A missing or null quotaValue counts as zero, as in the Python classify_error.
-fn dailyQuotaIsZero(violation: QuotaViolation) bool {
-    const value = violation.quotaValue orelse return true;
+/// Only an explicit zero counts. A quota that names no value is not zero.
+fn quotaValueIsZero(violation: QuotaViolation) bool {
+    const value = violation.quotaValue orelse return false;
     return switch (value) {
-        .null => true,
         .integer => |number| number == 0,
-        .float => |number| number == 0,
-        .string, .number_string => |text| allZeroDigits(text),
+        .string, .number_string => |text| std.mem.eql(u8, text, zero_quota_value),
         else => false,
     };
 }
@@ -287,11 +298,11 @@ fn quotaDimensionModel(violation: ?QuotaViolation) ?[]const u8 {
 
 fn firstModel(
     violation: ?QuotaViolation,
-    daily: ?DailyMessage,
+    allowance_message: ?AllowanceMessage,
     sanitized: ?SanitizedMessage,
 ) ?[]const u8 {
     if (quotaDimensionModel(violation)) |model| return model;
-    if (daily) |found| {
+    if (allowance_message) |found| {
         if (found.model) |model| return model;
     }
     if (sanitized) |found| {
@@ -302,21 +313,41 @@ fn firstModel(
 
 const Run = struct { text: []const u8, end: usize };
 
-const DailyMessage = struct { model: ?[]const u8 };
+const AllowanceMessage = struct { model: ?[]const u8 };
 
-/// Matches `reached today's .*? limit(?: for (\S+))?`, ignoring case.
-fn matchDailyMessage(message: []const u8) ?DailyMessage {
-    const start = findIgnoreCase(message, 0, daily_limit_start) orelse return null;
-    const limit_at = findIgnoreCase(message, start + daily_limit_start.len, daily_limit_end) orelse return null;
-    const after_limit = limit_at + daily_limit_end.len;
-    if (!startsWithIgnoreCaseAt(message, after_limit, daily_model_prefix)) return .{ .model = null };
-    const run = nonSpaceRunAt(message, after_limit + daily_model_prefix.len) orelse return .{ .model = null };
-    return .{ .model = run.text };
+/// Matches `reached (?:your monthly|today's) .*?(?:allowance|limit)(?: for (\S+))?`,
+/// ignoring case.
+fn matchAllowanceMessage(message: []const u8) ?AllowanceMessage {
+    for (allowance_message_starts) |start_phrase| {
+        const start = findIgnoreCase(message, 0, start_phrase) orelse continue;
+        const end = firstEndAfter(message, start + start_phrase.len) orelse continue;
+        if (!startsWithIgnoreCaseAt(message, end, allowance_model_prefix)) return .{ .model = null };
+        const run = nonSpaceRunAt(message, end + allowance_model_prefix.len) orelse return .{ .model = null };
+        return .{ .model = run.text };
+    }
+    return null;
+}
+
+/// The index just past the first `allowance` or `limit` from `start`.
+fn firstEndAfter(message: []const u8, start: usize) ?usize {
+    var index = start;
+    while (index < message.len) : (index += 1) {
+        if (prefixEnd(message, index, &allowance_message_ends)) |end| return end;
+    }
+    return null;
+}
+
+/// The index just past whichever of `options` starts at `at`, ignoring case.
+fn prefixEnd(message: []const u8, at: usize, options: []const []const u8) ?usize {
+    for (options) |option| {
+        if (startsWithIgnoreCaseAt(message, at, option)) return at + option.len;
+    }
+    return null;
 }
 
 const SanitizedMessage = struct { model: ?[]const u8, limit_is_zero: bool };
 
-/// Matches `rate limit exceeded(?: for model (\S+))? \(limit: (\d+) (?:tokens|requests) per day\)`,
+/// Matches `rate limit exceeded(?: for model (\S+))? \((?:limit: (\d+) )?(?:tokens|requests|usage|allowance) per (?:month|day)\)`,
 /// ignoring case.
 fn matchSanitizedMessage(message: []const u8) ?SanitizedMessage {
     var start: usize = 0;
@@ -339,34 +370,26 @@ fn sanitizedTail(message: []const u8, at: usize) ?SanitizedMessage {
     return .{ .model = null, .limit_is_zero = limit_is_zero };
 }
 
-/// Matches ` (limit: (\d+) (?:tokens|requests) per day)` and reports whether the number is zero.
+/// Matches ` \((?:limit: (\d+) )?(?:tokens|requests|usage|allowance) per (?:month|day)\)`
+/// and reports whether the limit is zero. A quota that names no limit is not zero.
 fn sanitizedQuotaAt(message: []const u8, at: usize) ?bool {
-    if (!startsWithIgnoreCaseAt(message, at, sanitized_quota_prefix)) return null;
-    const digits_start = at + sanitized_quota_prefix.len;
-    var digits_end = digits_start;
-    while (digits_end < message.len and std.ascii.isDigit(message[digits_end])) : (digits_end += 1) {}
-    if (digits_end == digits_start or digits_end >= message.len or message[digits_end] != ' ') return null;
-    const unit_at = digits_end + 1;
-    const after_unit = if (startsWithIgnoreCaseAt(message, unit_at, quota_unit_tokens))
-        unit_at + quota_unit_tokens.len
-    else if (startsWithIgnoreCaseAt(message, unit_at, quota_unit_requests))
-        unit_at + quota_unit_requests.len
-    else
-        return null;
-    if (!startsWithIgnoreCaseAt(message, after_unit, sanitized_quota_suffix)) return null;
-    return allZeroDigits(message[digits_start..digits_end]);
-}
-
-/// Matches `https://one\.google\.com/\S+` (case-sensitive), trimmed of trailing `.,)`.
-fn planUrlInMessage(message: []const u8) ?[]const u8 {
-    var start: usize = 0;
-    while (std.mem.findPos(u8, message, start, plan_url_prefix)) |found| {
-        if (nonSpaceRunAt(message, found + plan_url_prefix.len)) |run| {
-            return std.mem.trimEnd(u8, message[found..run.end], plan_url_trailing_punctuation);
-        }
-        start = found + 1;
+    if (!startsWithIgnoreCaseAt(message, at, sanitized_quota_open)) return null;
+    var cursor = at + sanitized_quota_open.len;
+    var limit: ?[]const u8 = null;
+    if (startsWithIgnoreCaseAt(message, cursor, sanitized_limit_prefix)) {
+        const digits_start = cursor + sanitized_limit_prefix.len;
+        var digits_end = digits_start;
+        while (digits_end < message.len and std.ascii.isDigit(message[digits_end])) : (digits_end += 1) {}
+        if (digits_end == digits_start or digits_end >= message.len or message[digits_end] != ' ') return null;
+        limit = message[digits_start..digits_end];
+        cursor = digits_end + 1;
     }
-    return null;
+    cursor = prefixEnd(message, cursor, &sanitized_quota_units) orelse return null;
+    if (!startsWithIgnoreCaseAt(message, cursor, sanitized_period_prefix)) return null;
+    cursor = prefixEnd(message, cursor + sanitized_period_prefix.len, &sanitized_quota_periods) orelse return null;
+    if (!startsWithIgnoreCaseAt(message, cursor, sanitized_quota_close)) return null;
+    const digits = limit orelse return false;
+    return std.mem.eql(u8, digits, zero_quota_value);
 }
 
 /// Matches `(\d+(?:\.\d+)?)s` as whole seconds. A fraction rounds up so the
@@ -559,10 +582,7 @@ test "gemini errors: fractional RetryInfo delay rounds up" {
 
 test "gemini errors: oversized RetryInfo delay saturates at the u32 limit" {
     const body = rpm_retry_info_prefix ++ "99999999999999999999s" ++ rpm_retry_info_suffix;
-    switch (classify(status_too_many_requests, body, null)) {
-        .rate_limited => |limited| try std.testing.expectEqual(max_wait_s, limited.retry_after_s),
-        else => return error.TestUnexpectedResult,
-    }
+    try expectAllowanceLimit(classify(status_too_many_requests, body, null), max_wait_s);
 }
 
 test "gemini errors: 429 with no wait hint defaults to 15 seconds" {
@@ -581,9 +601,9 @@ test "gemini errors: a non-numeric Retry-After falls back to 15 seconds" {
 
 test "gemini errors: daily-limit message names the model and reset" {
     switch (classify(status_too_many_requests, daily_limit_body, "19104")) {
-        .daily_limit => |daily| {
-            try expectModel("gemini-4-hydrogen", daily.model);
-            try std.testing.expectEqual(@as(?u32, 19104), daily.reset_after_s);
+        .allowance_limit => |limit| {
+            try expectModel("gemini-4-hydrogen", limit.model);
+            try std.testing.expectEqual(@as(?u32, 19104), limit.reset_after_s);
         },
         else => return error.TestUnexpectedResult,
     }
@@ -591,19 +611,19 @@ test "gemini errors: daily-limit message names the model and reset" {
 
 test "gemini errors: daily-limit message without a model has no model" {
     switch (classify(status_too_many_requests, daily_limit_no_model_body, "19104")) {
-        .daily_limit => |daily| {
-            try expectModel(null, daily.model);
-            try std.testing.expectEqual(@as(?u32, 19104), daily.reset_after_s);
+        .allowance_limit => |limit| {
+            try expectModel(null, limit.model);
+            try std.testing.expectEqual(@as(?u32, 19104), limit.reset_after_s);
         },
         else => return error.TestUnexpectedResult,
     }
 }
 
-test "gemini errors: sanitized per-day message with a nonzero limit is daily_limit" {
+test "gemini errors: sanitized per-day message with a nonzero limit is the allowance limit" {
     switch (classify(status_too_many_requests, sanitized_daily_body, "3600")) {
-        .daily_limit => |daily| {
-            try expectModel("gemini-4-hydrogen", daily.model);
-            try std.testing.expectEqual(@as(?u32, 3600), daily.reset_after_s);
+        .allowance_limit => |limit| {
+            try expectModel("gemini-4-hydrogen", limit.model);
+            try std.testing.expectEqual(@as(?u32, 3600), limit.reset_after_s);
         },
         else => return error.TestUnexpectedResult,
     }
@@ -611,8 +631,8 @@ test "gemini errors: sanitized per-day message with a nonzero limit is daily_lim
 
 test "gemini errors: daily model slice borrows from the body" {
     switch (classify(status_too_many_requests, daily_limit_body, null)) {
-        .daily_limit => |daily| {
-            const model = daily.model orelse return error.TestExpectedModel;
+        .allowance_limit => |limit| {
+            const model = limit.model orelse return error.TestExpectedModel;
             try std.testing.expect(isWithin(daily_limit_body, model));
         },
         else => return error.TestUnexpectedResult,
@@ -630,6 +650,117 @@ test "gemini errors: sanitized per-day message with a zero limit is model_unavai
     switch (classify(status_too_many_requests, sanitized_zero_body, null)) {
         .model_unavailable => |unavailable| try expectModel("gemini-4-hydrogen", unavailable.model),
         else => return error.TestUnexpectedResult,
+    }
+}
+
+const monthly_allowance_body =
+    \\{"error":{"code":"too_many_requests","message":"You have reached your monthly allowance."}}
+;
+const upgrade_tier_body =
+    \\{"error":{"code":429,"message":"Quota exceeded for this model. Please upgrade your tier to continue."}}
+;
+const upgrade_tier_retry_body =
+    \\{"error":{"code":429,"message":"Quota exceeded for this model. Please upgrade your tier to continue. Please retry in 20s."}}
+;
+
+fn expectAllowanceLimit(result: Classification, reset_after_s: ?u32) !void {
+    switch (result) {
+        .allowance_limit => |limit| try std.testing.expectEqual(reset_after_s, limit.reset_after_s),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+fn quotaFailureBody(comptime quota_id: []const u8, comptime quota_value: []const u8) []const u8 {
+    return "{\"error\":{\"code\":429,\"message\":\"Quota exceeded.\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.QuotaFailure\",\"violations\":[{\"quotaId\":\"" ++
+        quota_id ++ "\"" ++ quota_value ++ "}]}]}}";
+}
+
+test "gemini errors: a monthly allowance message is the allowance limit, with a reset only from 300 seconds" {
+    try expectAllowanceLimit(classify(status_too_many_requests, monthly_allowance_body, null), null);
+    try expectAllowanceLimit(classify(status_too_many_requests, monthly_allowance_body, "30"), null);
+    try expectAllowanceLimit(classify(status_too_many_requests, monthly_allowance_body, "299"), null);
+    try expectAllowanceLimit(classify(status_too_many_requests, monthly_allowance_body, "300"), 300);
+    try expectAllowanceLimit(classify(status_too_many_requests, monthly_allowance_body, "86400"), 86400);
+}
+
+test "gemini errors: a daily limit message with a short wait has no reset" {
+    try expectAllowanceLimit(classify(status_too_many_requests, daily_limit_no_model_body, "30"), null);
+}
+
+test "gemini errors: a QuotaFailure over a month, 30 days, a week, or a day is the allowance limit" {
+    try expectAllowanceLimit(classify(status_too_many_requests, quotaFailureBody("TokensPerMonthPerUser", ""), null), null);
+    try expectAllowanceLimit(classify(status_too_many_requests, quotaFailureBody("TokensPer30DaysPerUser", ""), null), null);
+    try expectAllowanceLimit(classify(status_too_many_requests, quotaFailureBody("TokensPerWeekPerUser", ""), null), null);
+    try expectAllowanceLimit(classify(status_too_many_requests, quotaFailureBody("TokensPerDayPerUser", ",\"quotaValue\":\"250\""), null), null);
+}
+
+test "gemini errors: a per-minute QuotaFailure stays a rate limit" {
+    switch (classify(status_too_many_requests, quotaFailureBody("RequestsPerMinutePerUser", ",\"quotaValue\":\"60\""), "5")) {
+        .rate_limited => |limited| try std.testing.expectEqual(@as(u32, 5), limited.retry_after_s),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "gemini errors: a QuotaFailure with no quota value is not a zero quota" {
+    try expectAllowanceLimit(classify(status_too_many_requests, quotaFailureBody("TokensPerDayPerUser", ""), "3600"), 3600);
+}
+
+test "gemini errors: a 429 with no other signal and a wait from 300 seconds is the allowance limit" {
+    try expectAllowanceLimit(classify(status_too_many_requests, per_minute_body, "600"), 600);
+    switch (classify(status_too_many_requests, per_minute_body, "299")) {
+        .rate_limited => |limited| try std.testing.expectEqual(@as(u32, 299), limited.retry_after_s),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "gemini errors: a sanitized monthly message is the allowance limit, and a zero limit is model_unavailable" {
+    const monthly = "{\"error\":{\"message\":\"Rate limit exceeded for model gemini-4-neon (usage per month).\"}}";
+    try expectAllowanceLimit(classify(status_too_many_requests, monthly, null), null);
+    const monthly_zero = "{\"error\":{\"message\":\"Rate limit exceeded for model gemini-4-neon (limit: 0 tokens per month).\"}}";
+    switch (classify(status_too_many_requests, monthly_zero, null)) {
+        .model_unavailable => |unavailable| try expectModel("gemini-4-neon", unavailable.model),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "gemini errors: an upgrade-your-tier 429 with no retry time is model_unavailable" {
+    switch (classify(status_too_many_requests, upgrade_tier_body, null)) {
+        .model_unavailable => |unavailable| try expectModel(null, unavailable.model),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (classify(status_too_many_requests, upgrade_tier_retry_body, null)) {
+        .model_unavailable => return error.TestUnexpectedResult,
+        else => {},
+    }
+    switch (classify(status_too_many_requests, upgrade_tier_body, "20")) {
+        .model_unavailable => return error.TestUnexpectedResult,
+        else => {},
+    }
+}
+
+test "gemini errors: a zero quota beside the allowance message is still the allowance limit" {
+    const body = "{\"error\":{\"code\":429,\"message\":\"You have reached your monthly allowance.\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.QuotaFailure\",\"violations\":[{\"quotaId\":\"TokensPerMonthPerUser\",\"quotaValue\":\"0\"}]}]}}";
+    try expectAllowanceLimit(classify(status_too_many_requests, body, null), null);
+}
+
+test "gemini errors: a feature that is not supported for this request is model_unavailable" {
+    for ([_][]const u8{
+        "{\"error\":{\"code\":\"invalid_request\",\"message\":\"Image generation isn't supported for this request.\"}}",
+        "{\"error\":{\"code\":\"invalid_request\",\"message\":\"Agents aren't supported for this request.\"}}",
+    }) |body| {
+        switch (classify(status_bad_request, body, null)) {
+            .model_unavailable => |unavailable| try expectModel(null, unavailable.model),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+test "gemini errors: a plan refusal is not_entitled whatever link it names" {
+    for ([_][]const u8{ plan_not_eligible_body, plan_subscription_body, foreign_upgrade_body, trailing_punctuation_body }) |body| {
+        switch (classify(status_forbidden, body, null)) {
+            .not_entitled => {},
+            else => return error.TestUnexpectedResult,
+        }
     }
 }
 
@@ -710,23 +841,16 @@ test "gemini errors: unauthorized OAuth client 403 is client_not_authorized" {
     }
 }
 
-test "gemini errors: 402 is not_entitled with the plan link" {
+test "gemini errors: 402 is not_entitled" {
     switch (classify(status_payment_required, payment_required_body, null)) {
-        .not_entitled => |plan| try std.testing.expectEqualStrings(google_ai_plans_url, plan.upgrade_url),
+        .not_entitled => {},
         else => return error.TestUnexpectedResult,
     }
 }
 
 test "gemini errors: plan-ineligible 403 is not_entitled" {
     switch (classify(status_forbidden, plan_not_eligible_body, null)) {
-        .not_entitled => |plan| try std.testing.expectEqualStrings(google_ai_plans_url, plan.upgrade_url),
-        else => return error.TestUnexpectedResult,
-    }
-}
-
-test "gemini errors: the Pro or Ultra subscription 403 is not_entitled with its plan link" {
-    switch (classify(status_forbidden, plan_subscription_body, null)) {
-        .not_entitled => |plan| try std.testing.expectEqualStrings("https://one.google.com/ai", plan.upgrade_url),
+        .not_entitled => {},
         else => return error.TestUnexpectedResult,
     }
 }
@@ -734,20 +858,6 @@ test "gemini errors: the Pro or Ultra subscription 403 is not_entitled with its 
 test "gemini errors: a project permission 403 while Google sets up the plan is plan_setup_pending" {
     switch (classify(status_forbidden, plan_setup_body, null)) {
         .plan_setup_pending => {},
-        else => return error.TestUnexpectedResult,
-    }
-}
-
-test "gemini errors: upgrade URL on another host is replaced by the plan link" {
-    switch (classify(status_forbidden, foreign_upgrade_body, null)) {
-        .not_entitled => |plan| try std.testing.expectEqualStrings(google_ai_plans_url, plan.upgrade_url),
-        else => return error.TestUnexpectedResult,
-    }
-}
-
-test "gemini errors: upgrade URL keeps its path and loses trailing punctuation" {
-    switch (classify(status_payment_required, trailing_punctuation_body, null)) {
-        .not_entitled => |plan| try std.testing.expectEqualStrings("https://one.google.com/ai", plan.upgrade_url),
         else => return error.TestUnexpectedResult,
     }
 }
@@ -804,12 +914,6 @@ test "gemini errors: an empty body is classified from the status alone" {
     }
 }
 
-fn expectSafeUpgradeUrl(url: []const u8) !void {
-    if (std.mem.eql(u8, url, google_ai_plans_url)) return;
-    try std.testing.expect(std.mem.startsWith(u8, url, plan_url_prefix));
-    try std.testing.expect(std.mem.findScalar(u8, plan_url_trailing_punctuation, url[url.len - 1]) == null);
-}
-
 fn fuzzClassify(_: void, smith: *std.testing.Smith) !void {
     var body_buf: [body_max_bytes + 64]u8 = undefined;
     var header_buf: [32]u8 = undefined;
@@ -817,7 +921,7 @@ fn fuzzClassify(_: void, smith: *std.testing.Smith) !void {
     const body = body_buf[0..smith.slice(&body_buf)];
     const header: ?[]const u8 = if (smith.value(bool)) header_buf[0..smith.slice(&header_buf)] else null;
     switch (classify(status, body, header)) {
-        .not_entitled => |plan| try expectSafeUpgradeUrl(plan.upgrade_url),
+        .allowance_limit => |limit| if (limit.reset_after_s) |seconds| try std.testing.expect(seconds >= min_allowance_reset_s),
         else => {},
     }
 }

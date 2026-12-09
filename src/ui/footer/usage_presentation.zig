@@ -613,6 +613,7 @@ fn headingLeft(buf: []u8, p: Projection) []const u8 {
         .no_team => "fx login has no team",
         .unsupported_provider => "this provider's usage isn't shown yet",
         .refresh_needed => "the sign-in needs a refresh",
+        .google_plan => "Google doesn't report plan usage",
     };
     if (p.detail) {
         const models = rawModels(p);
@@ -679,6 +680,7 @@ fn composeMessage(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
                 .no_team => "(use /login to pick a team)",
                 .unsupported_provider => "(use /provider and pick AI Gateway to see AI Gateway usage)",
                 .refresh_needed => "(send a message to renew it, then reopen /usage)",
+                .google_plan => "(fx tells you when the monthly Google AI Ultra plan allowance is used up)",
             },
             .fetching => std.mem.print(&fetching_buf, "fetching usage from {s}", .{serviceName(p)}) catch "fetching usage",
             .failed => "(press ctrl+r to retry)",
@@ -2149,6 +2151,13 @@ test "states without numbers say so in one line" {
     defer other_screen.deinit();
     try testing.expectEqualStrings("Usage: this provider's usage isn't shown yet", other_screen.row(0));
     try testing.expectEqualStrings("  (use /provider and pick AI Gateway to see AI Gateway usage)", other_screen.row(2));
+
+    var plan = try testSnapshot(.{ .unavailable = .google_plan }, false, &.{});
+    defer plan.deinit();
+    var plan_screen = try draw(.{ .active = true, .snapshot = &plan }, 80, 40);
+    defer plan_screen.deinit();
+    try testing.expectEqualStrings("Usage: Google doesn't report plan usage", plan_screen.row(0));
+    try testing.expectEqualStrings("  (fx tells you when the monthly Google AI Ultra plan allowance is used up)", plan_screen.row(2));
 
     var fetching = try testSnapshot(.fetching, false, &.{});
     defer fetching.deinit();

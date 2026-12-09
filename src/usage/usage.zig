@@ -109,6 +109,9 @@ pub const Unavailable = enum {
     unsupported_provider,
     /// The provider's sign-in has expired; it renews on the next message.
     refresh_needed,
+    /// The Google AI Ultra plan: Google reports no usage before the plan's
+    /// monthly allowance runs out.
+    google_plan,
 };
 
 /// Why the last refresh failed. Cached numbers stay on screen.

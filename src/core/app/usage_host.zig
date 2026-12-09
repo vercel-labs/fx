@@ -109,10 +109,16 @@ pub fn credential(auth: *const auth_runtime.Runtime, label_buf: *LabelBuffer) ?u
 /// another provider, or no sign-in at all.
 pub fn missingReason(auth: *const auth_runtime.Runtime) usage.Unavailable {
     const source = auth.credentialSource() orelse return .no_gateway_sign_in;
+    return unavailableFor(source);
+}
+
+/// Why a sign-in with this source has no usage to show.
+pub fn unavailableFor(source: credentials.Source) usage.Unavailable {
     return switch (source) {
         .fx_login, .stored_key, .ai_gateway_api_key => .no_gateway_sign_in,
         // Codex and Grok: the token expired; the next message renews it.
         .chatgpt_subscription, .grok_subscription => .refresh_needed,
+        .google_subscription => .google_plan,
         else => .unsupported_provider,
     };
 }

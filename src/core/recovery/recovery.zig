@@ -799,6 +799,11 @@ fn elapsedMs(state: *const State, now_ms: u64) u64 {
 
 /// The status line's name for a reply the content filter blocked.
 const content_filter_name = "Blocked by the content filter";
+// The Google AI Ultra plan's monthly allowance or an API key's daily quota.
+const usage_limit_name = "Usage limit reached";
+const seconds_per_minute: u64 = 60;
+const seconds_per_hour: u64 = 60 * seconds_per_minute;
+const seconds_per_day: u64 = 24 * seconds_per_hour;
 
 /// The status line's name for what failed: fx's own words for it, else its
 /// kind's. Null for a kind the status line names in its question instead,
@@ -886,19 +891,24 @@ fn dailyLimitStatus(reset_after_ms: ?u32) Status {
     const ms = reset_after_ms orelse return needStatus(.daily_limit);
     if (ms == 0) return needStatus(.daily_limit);
     const secs: u64 = @max(1, (@as(u64, ms) +| 999) / 1000);
-    const text = if (secs < 60)
-        constText("Daily limit reached · resets in under a minute")
+    const text = if (secs < seconds_per_minute)
+        constText(usage_limit_name ++ " · resets in under a minute")
     else blk: {
-        const hours = secs / 3_600;
-        const minutes = (secs % 3_600) / 60;
-        break :blk if (hours > 0 and minutes > 0)
-            textOf("Daily limit reached · resets in {d} h {d} min", .{ hours, minutes })
+        const days = secs / seconds_per_day;
+        const hours = (secs % seconds_per_day) / seconds_per_hour;
+        const minutes = (secs % seconds_per_hour) / seconds_per_minute;
+        break :blk if (days > 0 and hours > 0)
+            textOf(usage_limit_name ++ " · resets in {d} d {d} h", .{ days, hours })
+        else if (days > 0)
+            textOf(usage_limit_name ++ " · resets in {d} d", .{days})
+        else if (hours > 0 and minutes > 0)
+            textOf(usage_limit_name ++ " · resets in {d} h {d} min", .{ hours, minutes })
         else if (hours > 0)
-            textOf("Daily limit reached · resets in {d} h", .{hours})
+            textOf(usage_limit_name ++ " · resets in {d} h", .{hours})
         else
-            textOf("Daily limit reached · resets in {d} min", .{minutes});
+            textOf(usage_limit_name ++ " · resets in {d} min", .{minutes});
     };
-    const short: Text = if (text.len > 46) constText("Daily limit reached") else .{};
+    const short: Text = if (text.len > 46) constText(usage_limit_name) else .{};
     return .{ .kind = .need_user, .need = .daily_limit, .text = text, .short = short };
 }
 
@@ -907,7 +917,7 @@ fn needStatus(need: Status.Need) Status {
         // askUser routes a sign-in to signInStatus, which counts the wait.
         .sign_in => needOf(need, "Sign-in expired", ""),
         .quota => needOf(need, "Out of credits", ""),
-        .daily_limit => needOf(need, "Daily limit reached", ""),
+        .daily_limit => needOf(need, usage_limit_name, ""),
         .content_filter => needOf(
             need,
             content_filter_name ++ " · press Esc and rephrase",
@@ -1522,7 +1532,7 @@ test "daily limit formats reset time and refuses retry" {
     try testing.expect(ask.send == null);
     try testing.expectEqual(Status.Kind.need_user, ask.status.?.kind);
     try testing.expectEqual(Status.Need.daily_limit, ask.status.?.need.?);
-    try testing.expectEqualStrings("Daily limit reached · resets in 5 h 18 min", ask.status.?.text.slice());
+    try testing.expectEqualStrings("Usage limit reached · resets in 5 h 18 min", ask.status.?.text.slice());
     try testing.expect(!usesAnswer(&state, .user_continue));
     try testing.expectEqual(Plan{}, step(&state, .user_continue, 2_000));
     try testing.expectEqual(Plan{}, step(&state, .tick, 60_000));
@@ -1532,7 +1542,21 @@ test "daily limit formats reset time and refuses retry" {
     var no_reset: State = .{};
     _ = startNew(&no_reset, 0, false);
     const ask_plain = fail(&no_reset, .daily_limit, 1_000);
-    try testing.expectEqualStrings("Daily limit reached", ask_plain.status.?.text.slice());
+    try testing.expectEqualStrings("Usage limit reached", ask_plain.status.?.text.slice());
+}
+
+test "a usage limit that resets in days counts days and hours" {
+    const cases = [_]struct { reset_s: u32, text: []const u8 }{
+        .{ .reset_s = 86_400, .text = "Usage limit reached · resets in 1 d" },
+        .{ .reset_s = 26 * 86_400 + 3 * 3_600 + 59, .text = "Usage limit reached · resets in 26 d 3 h" },
+        .{ .reset_s = 86_399, .text = "Usage limit reached · resets in 23 h 59 min" },
+    };
+    for (cases) |case| {
+        var state: State = .{};
+        _ = startNew(&state, 0, false);
+        const ask = step(&state, .{ .failed = .{ .kind = .daily_limit, .retry_after_ms = case.reset_s * 1000 } }, 1_000);
+        try testing.expectEqualStrings(case.text, ask.status.?.text.slice());
+    }
 }
 
 test "sign-in waits, then names the retry" {
