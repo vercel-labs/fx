@@ -1072,7 +1072,7 @@ const App = struct {
         AgentsAppRuntime.shareRestartPhase(self, agent);
         // The pulse points at main's agent, so it waits for the final address too.
         self.installCooperativePulse(agent);
-        self.auth.picker_opening = .{ .context = self, .run = closeQueryMenusForAuthPicker };
+        self.auth.picker_opening = .{ .context = self, .run = closeComposerMenusForAuthPicker };
         // The bootstrap set the one tty writer on `init`'s local app. Left
         // there, every terminal query, mode, and title would change the
         // queue of a stack frame that is gone.
@@ -4511,17 +4511,18 @@ const App = struct {
         try AgentsAppRuntime.openMenu(self);
     }
 
-    /// Closes the menus that search with `agent`'s composer, its session
-    /// picker and the open its row runs too (`closeQueryMenus`).
-    pub fn closeQueryMenus(self: *App, agent: *agents.Agent, reason: []const u8) void {
-        _ = app_commands.Handlers(App).closeQueryMenus(self, agent, reason);
+    /// Closes the menus that hold `agent`'s composer and set its draft aside
+    /// in the input runtime, its session picker and the open its row runs
+    /// too (`app_commands.closeComposerMenusOf`).
+    pub fn closeComposerMenusOf(self: *App, agent: *agents.Agent, reason: []const u8) void {
+        app_commands.Handlers(App).closeComposerMenusOf(self, agent, reason);
     }
 
     /// The auth picker takes the footer and Enter on the instance on screen,
     /// whichever request or command opened it.
-    fn closeQueryMenusForAuthPicker(context: *anyopaque) void {
+    fn closeComposerMenusForAuthPicker(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));
-        self.closeQueryMenus(if (self.agent_on_screen) |child| &child.agent else &self.main_agent, "auth_picker_opened");
+        self.closeComposerMenusOf(if (self.agent_on_screen) |child| &child.agent else &self.main_agent, "auth_picker_opened");
     }
 
     pub fn closeAgentsMenu(self: *App) void {
