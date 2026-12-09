@@ -7037,6 +7037,27 @@ test "a cancel kept while its row runs says Cancelled on the row once" {
     try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
 }
 
+test "a cancel with nothing to ask says Cancelled without the question, before or after its turn ends" {
+    for ([_]bool{ true, false }) |kept_first| {
+        var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        try app.startAndCancel();
+        app.main_agent.cancel_notice.?.asks = false;
+        try app.endCall(.completed, "Ran head");
+        if (kept_first) {
+            try app.keepCancel();
+            try app.endTurn();
+        } else {
+            try app.endTurn();
+            try app.keepCancel();
+        }
+        var rendered = try app.shell.prepareTranscriptSource(app.alloc, null);
+        defer rendered.deinit(app.alloc);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered.bytes, "Cancelled"));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rendered.bytes, "What can fx do differently?"));
+    }
+}
+
 test "a cancel kept before its turn ends shows no line until the turn's end" {
     var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();

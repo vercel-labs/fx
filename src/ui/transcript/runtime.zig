@@ -6945,7 +6945,7 @@ pub const TranscriptRuntime = struct {
             missing_detail_count,
             null,
         );
-        self.notebook.lifecycle_state.markTurnCancellationPresented(focused.id.turn_id);
+        self.notebook.lifecycle_state.markTurnCancellationPresented(focused.id.turn_id, true);
         self.notebook.lifecycle_state.noteCancelShown(focused.id.turn_id);
         for (active, detail_starts.items) |entry, *detail_start| {
             entry.record.cancellation_presentation = .tool_status;
@@ -7512,7 +7512,7 @@ pub const TranscriptRuntime = struct {
         const append_turn_cancellation = shown_kind != .cancelled and
             self.notebook.lifecycle_state.needsTurnCancellationNoticeAfterTerminal(id);
         const turn_cancellation_line = if (append_turn_cancellation)
-            try lifecycleTerminalLine(alloc, .cancelled, "Cancelled")
+            try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", self.notebook.lifecycle_state.turnCancellationAsks(id.turn_id))
         else
             null;
         defer if (turn_cancellation_line) |value| alloc.free(value);
@@ -7745,7 +7745,7 @@ pub const TranscriptRuntime = struct {
                 finished.turn_id,
             );
         const turn_cancellation_line = if (append_turn_cancellation)
-            try lifecycleTerminalLine(alloc, .cancelled, "Cancelled")
+            try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", self.notebook.lifecycle_state.turnCancellationAsks(finished.turn_id))
         else
             null;
         defer if (turn_cancellation_line) |value| alloc.free(value);
@@ -13694,7 +13694,7 @@ pub const TranscriptRuntime = struct {
         // LineLast, race-unknown-turn.cfg).
         if (turn_id == 0) return;
         if (state.shouldApplyTurnFinished(turn_id)) {
-            state.markTurnCancellationPresented(turn_id);
+            state.markTurnCancellationPresented(turn_id, question == .ask);
             return;
         }
         try self.writeTurnCancellation(alloc, metrics, true, question);
