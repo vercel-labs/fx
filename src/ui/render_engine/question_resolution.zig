@@ -176,10 +176,12 @@ fn writeField(
 }
 
 /// Writes `text`, a row's text after its prefix or indent, without the
-/// zero-width marks before its first character: they have no character of
-/// the row's own to mark, so they would join the blank or the ordinal before
-/// it (FXC-3447). The escape sequences among them stay.
+/// zero-width marks before its first character, on the blanks before it too:
+/// they have no character of the row's own to mark, so they would join the
+/// blank or the ordinal before it (FXC-3447). The blanks and the escape
+/// sequences among them stay.
 pub fn writeWithoutLeadingMarks(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    // The bytes from `kept` on are still to write.
     var kept: usize = 0;
     var index: usize = 0;
     while (index < text.len) {
@@ -190,10 +192,16 @@ pub fn writeWithoutLeadingMarks(writer: *std.Io.Writer, text: []const u8) std.Io
             continue;
         }
         const unit = display_width.displayUnitAt(text, index);
-        if (unit.byte_len == 0 or unit.cell_width > 0) break;
-        try writer.writeAll(text[kept..index]);
+        if (unit.byte_len == 0) break;
+        const blank = text[index] == ' ';
+        if (unit.cell_width > 0 and !blank) break;
+        // A blank keeps its own byte, and a mark alone keeps none.
+        const keep: usize = if (blank) 1 else 0;
+        if (unit.byte_len > keep) {
+            try writer.writeAll(text[kept .. index + keep]);
+            kept = index + unit.byte_len;
+        }
         index += unit.byte_len;
-        kept = index;
     }
     try writer.writeAll(text[kept..]);
 }
@@ -245,9 +253,12 @@ test "an answered question draws no mark on the blank before its question or its
     // blank.
     const alloc = std.testing.allocator;
     const vt_emulator = @import("../../core/terminal/engine.zig");
+    // From #4844's ship gate: an answer that starts with a blank and then a
+    // mark kept the mark on that blank.
     const answers = [_]types.QuestionAnswer{
         .{ .question = "\u{0301}Which one?", .answer = "\u{0301}this one" },
         .{ .question = "**\u{0301}Bold** question", .answer = "an answer that wraps\n\u{0301}on its own line" },
+        .{ .question = " \u{0301}Spaced?", .answer = " \u{0301}a spaced answer" },
     };
     var cols: u16 = 10;
     while (cols <= 60) : (cols += 1) {

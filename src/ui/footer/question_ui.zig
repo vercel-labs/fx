@@ -140,29 +140,7 @@ fn withoutMarksBeforeText(alloc: Allocator, rows: []const u8) ![]u8 {
     while (lines.next()) |row| {
         if (!first) try out.writer.writeByte('\n');
         first = false;
-        // The bytes from `kept` on are still to write.
-        var kept: usize = 0;
-        var index: usize = 0;
-        while (index < row.len) {
-            if (row[index] == 0x1b) {
-                const end = display_width.ansiSequenceEnd(row, index);
-                if (end <= index) break;
-                index = end;
-                continue;
-            }
-            const unit = display_width.displayUnitAt(row, index);
-            if (unit.byte_len == 0) break;
-            const blank = row[index] == ' ';
-            if (unit.cell_width > 0 and !blank) break;
-            // A blank keeps its own byte, and a mark alone keeps none.
-            const keep: usize = if (blank) 1 else 0;
-            if (unit.byte_len > keep) {
-                try out.writer.writeAll(row[kept .. index + keep]);
-                kept = index + unit.byte_len;
-            }
-            index += unit.byte_len;
-        }
-        try out.writer.writeAll(row[kept..]);
+        try writeWithoutLeadingMarks(&out.writer, row);
     }
     return out.toOwnedSlice();
 }
@@ -883,12 +861,15 @@ test "a question panel draws no mark on a blank before an option label or its de
     // blank before them. The windowed panel, for a short footer, too.
     const alloc = std.testing.allocator;
     const vt_emulator = @import("../../core/terminal/engine.zig");
+    // From #4844's ship gate: a label that starts with a blank and then a
+    // mark kept the mark on that blank.
     const options = [_]types.QuestionOption{
         .{ .label = "\u{0301}Yes", .description = "\u{0301}go ahead" },
         .{ .label = "\u{0301}No" },
         .{ .label = "Later" },
+        .{ .label = " \u{0301}Maybe", .description = " \u{0301}not now" },
     };
-    for ([_][]const u8{ "\u{0301}Pick one", "Pick one" }) |question| for ([_]bool{ false, true }) |markdown| for ([_]u16{ unbounded_rows, 4 }) |max_rows| {
+    for ([_][]const u8{ "\u{0301}Pick one", "Pick one", " \u{0301}Pick one" }) |question| for ([_]bool{ false, true }) |markdown| for ([_]u16{ unbounded_rows, 4 }) |max_rows| {
         var prompt = question_prompt.QuestionPrompt{};
         defer prompt.deinit(alloc);
         const entries = [_]types.QuestionBatchEntry{.{ .question = question, .markdown = markdown, .options = &options }};
