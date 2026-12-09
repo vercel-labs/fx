@@ -2798,11 +2798,7 @@ fn findSecretSpan(text: []const u8, start: usize) ?SecretSpan {
     if (matchesBasicAuthUrl(text, start)) |span| return span;
     if (matchesAwsAccessKey(text, start)) |span| return span;
     if (matchesSensitiveAssignment(text, start)) |span| return span;
-    if (matchesPasswordFlag(text, start)) |span| return span;
-    if (matchesMysqlPassword(text, start)) |span| return span;
-    if (matchesNetrcPassword(text, start)) |span| return span;
-    if (matchesCookieHeader(text, start)) |span| return span;
-    if (matchesPasswordField(text, start)) |span| return span;
+    if (matchesPasswordOrCookie(text, start)) |span| return span;
     if (start + 3 < text.len) {
         if (matchesInlineKey(text, start)) |span| return span;
     }
@@ -2909,10 +2905,27 @@ fn matchesSensitiveAssignment(text: []const u8, start: usize) ?SecretSpan {
     return null;
 }
 
+/// The password and cookie rules, each tried only where its first byte can
+/// start it, so the byte by byte scan pays one switch for most bytes.
+fn matchesPasswordOrCookie(text: []const u8, start: usize) ?SecretSpan {
+    switch (text[start]) {
+        '-' => return matchesPasswordFlag(text, start) orelse matchesMysqlPassword(text, start),
+        'c', 'C' => if (matchesCookieHeader(text, start)) |span| return span,
+        else => {},
+    }
+    if (!isAssignmentKeyChar(text[start])) return null;
+    if (start > 0 and isAssignmentKeyChar(text[start - 1]) and !followsLineBreak(text, start)) return null;
+    if (text[start] == 'p') {
+        if (matchesNetrcPassword(text, start)) |span| return span;
+    }
+    return matchesPasswordField(text, start);
+}
+
 /// The value after `--password` or `--passwd` and a space, as in
 /// `psql --password hunter2`. A next word that starts with `-` is the next
 /// flag, so the flag takes no value there.
 fn matchesPasswordFlag(text: []const u8, start: usize) ?SecretSpan {
+    if (text[start] != '-') return null;
     if (start > 0 and !isWordGap(text[start - 1]) and !followsLineBreak(text, start)) return null;
     for ([_][]const u8{ "--password", "--passwd" }) |flag| {
         if (!std.mem.startsWith(u8, text[start..], flag)) continue;
@@ -2933,6 +2946,7 @@ const mysql_client_prefixes = [_][]const u8{ "mysql", "mariadb" };
 /// client. Other programs' `-p`, such as `mkdir -p` or `ssh -p 22`, and a
 /// bare `-p`, which makes the client ask for it, stay as they are.
 fn matchesMysqlPassword(text: []const u8, start: usize) ?SecretSpan {
+    if (text[start] != '-') return null;
     if (start == 0 or !isLineSpace(text[start - 1])) return null;
     if (!std.mem.startsWith(u8, text[start..], "-p")) return null;
     const value_start = start + 2;
@@ -2956,6 +2970,7 @@ fn lineRunsMysqlClient(line: []const u8) bool {
 /// starts with `machine` or `default` and names a `login` first, or on a line
 /// of its own that holds only `password` and the value.
 fn matchesNetrcPassword(text: []const u8, start: usize) ?SecretSpan {
+    if (text[start] != 'p') return null;
     if (start > 0 and !isLineSpace(text[start - 1]) and !followsLineBreak(text, start)) return null;
     const keyword = "password";
     if (!std.mem.startsWith(u8, text[start..], keyword)) return null;
@@ -2998,6 +3013,7 @@ fn fieldSegment(text: []const u8, start: usize) ?FieldSegment {
 /// word, and `cookie: Object.entries(c)` is code.
 fn matchesCookieHeader(text: []const u8, start: usize) ?SecretSpan {
     const name = "cookie";
+    if (std.ascii.toLower(text[start]) != 'c') return null;
     if (start > 0 and std.ascii.isAlphanumeric(text[start - 1]) and !followsLineBreak(text, start)) return null;
     if (start + name.len > text.len or !eqlIgnoreCase(text[start..][0..name.len], name)) return null;
     var at = start + name.len;
@@ -3045,6 +3061,7 @@ fn matchesPasswordField(text: []const u8, start: usize) ?SecretSpan {
     if (!isAssignmentKeyChar(text[start])) return null;
     var key_end = start;
     while (key_end < text.len and isAssignmentKeyChar(text[key_end])) key_end += 1;
+    if (key_end >= text.len or (text[key_end] != ':' and text[key_end] != '"' and text[key_end] != '\'')) return null;
     if (!containsIgnoreCase(text[start..key_end], "password")) return null;
 
     var at = key_end;
