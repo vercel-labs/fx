@@ -636,6 +636,8 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_AUTO_COMPACT_PERCENT",
   "FX_THEME",
   "FX_AUTO_UPGRADE",
+  "FX_ENV_SECRETS_REMOVE",
+  "FX_ENV_SECRETS_KEEP",
   "FX_HOME",
   // A developer's terminal recording would start on every test's fx, and the
   // bridge of the fx session that started their tmux server would point
