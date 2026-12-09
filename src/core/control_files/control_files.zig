@@ -103,6 +103,19 @@ pub fn actionsNeedPerson() bool {
     return guard_mod.actionsNeedPerson();
 }
 
+/// Whether this run sends no model request: its start could not tell which place to send prompts the person chose
+/// (`meet.Narrower.holds_requests`). It lasts for the run, since fx picks its provider once.
+pub fn requestsHeld() bool {
+    if (comptime is_wasm) return false;
+    return guard_mod.requestsHeld();
+}
+
+/// Tests only: holds requests as such a start does.
+pub fn setRequestsHeldForTest(value: bool) void {
+    if (comptime is_wasm) return;
+    guard_mod.setRequestsHeldForTest(value);
+}
+
 /// libfx, in wasm or as the Node addon's kernel, reads no control file: its host passes the providers, the mode, and
 /// the MCP servers, and hooks, mods, profiles, and skills are built out. Every call is a no-op there, and the guard's
 /// code is not built into it.

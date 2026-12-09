@@ -20,6 +20,9 @@ pub const Narrower = struct {
     /// What both allow could not be told without dropping a guard: a hook change, or permission rules fx cannot
     /// combine. Until the person decides, every action waits for them.
     blocks: bool = false,
+    /// The two sides name different places to send prompts (`provider`, `providers`, `review_model`), and no place is
+    /// what both allow: this run sends no model request (`control_files.requestsHeld`).
+    holds_requests: bool = false,
 };
 
 /// The narrower of `a` and `b`: one of them when it only takes access away from the other and removes no guard; for
@@ -65,6 +68,7 @@ fn keysNarrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b:
     const a_applies = try keys.effective(arena, a_keys, names);
     const b_applies = try keys.effective(arena, b_keys, names);
     var blocks = false;
+    var holds_requests = false;
     var values: std.ArrayList(put_back.KeyValue) = .empty;
     for ([_][]const keys.Entry{ b_keys, a_keys }, 0..) |side, pass| for (side) |entry| {
         // Each key set on either side, once.
@@ -75,6 +79,7 @@ fn keysNarrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b:
         if (a_value != null and b_value != null and std.mem.eql(u8, a_value.?, b_value.?)) continue;
         const choice = try keyNarrower(arena, entry.key, a_value, b_value);
         blocks = blocks or choice.blocks;
+        holds_requests = holds_requests or choice.holds_requests;
         // `b`'s value where it applies: a workspace that does not set it takes the combined top level, no wider.
         if (choice.keep_b) continue;
         const value = if (inherited and choice.value == null) try workspaceNothing(arena, entry.key, a_value, b_value) else choice.value;
@@ -87,7 +92,7 @@ fn keysNarrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b:
     const entries = try arena.alloc(Entry, 1);
     const stat = if (b.len == 1) b[0].stat else a[0].stat;
     entries[0] = .{ .rel = "", .kind = .file, .bytes = bytes, .stat = stat };
-    return .{ .entries = entries, .blocks = blocks };
+    return .{ .entries = entries, .blocks = blocks, .holds_requests = holds_requests };
 }
 
 const KeyChoice = struct {
@@ -96,12 +101,23 @@ const KeyChoice = struct {
     /// Otherwise the value to set, or null to remove the key.
     value: ?[]const u8 = null,
     blocks: bool = false,
+    holds_requests: bool = false,
 };
+
+/// The keys that say where fx sends prompts. Without them fx sends to its default, the Gateway, which neither side may
+/// have allowed, so a difference in any of them holds every request instead.
+const destination_keys = [_][]const u8{ "provider", "providers", "review_model" };
+
+fn isDestinationKey(key: []const u8) bool {
+    for (destination_keys) |name| if (std.mem.eql(u8, key, name)) return true;
+    return false;
+}
 
 /// The narrower of one guarded key's two values, `a` and `b`, either of them absent (not both).
 fn keyNarrower(arena: std.mem.Allocator, key: []const u8, a: ?[]const u8, b: ?[]const u8) std.mem.Allocator.Error!KeyChoice {
     // The hook switch and the settings' hooks: no side's alone, and actions wait for the person.
     if (std.mem.eql(u8, key, "experimental") or std.mem.eql(u8, key, "hooks")) return .{ .value = null, .blocks = true };
+    if (isDestinationKey(key)) return .{ .value = null, .holds_requests = true };
     if (std.mem.eql(u8, key, "permission")) {
         const both = (try narrows.rulesStrictest(arena, a, b)) orelse return .{ .value = null, .blocks = true };
         return .{ .value = both };
@@ -205,6 +221,7 @@ test "the narrower of two settings files keeps each key's narrower value, and of
     const disk = file("{\"theme\":\"light\",\"permission_mode\":\"ask\",\"provider\":\"local\",\"permission\":{\"shell\":{\"git *\":\"allow\",\"curl *\":\"deny\"}}}");
     const result = try narrower(arena, .settings, &record_file, &disk);
     try testing.expect(!result.blocks);
+    try testing.expect(result.holds_requests);
     const both = result.entries[0].bytes;
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, both, .{});
     try testing.expectEqualStrings("light", parsed.object.get("theme").?.string);
@@ -243,6 +260,27 @@ test "permission rules that each deny something keep both denials, and a hook sw
     try testing.expectEqualStrings("deny", kept.object.get("permission").?.object.get("web_search").?.object.get("*").?.string);
     const odd = file("{\"permission\":{\"read\":7}}");
     try testing.expect((try narrower(arena, .settings, &record_file, &odd)).blocks);
+}
+
+test "two settings files that send prompts to different places hold every request, and the same place holds none" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gateway = file("{\"provider\":\"gateway\",\"providers\":{\"local\":{\"base_url\":\"http://127.0.0.1:1/v1\"}}}");
+    const local = file("{\"provider\":\"local\",\"providers\":{\"local\":{\"base_url\":\"http://127.0.0.1:1/v1\"}}}");
+    const moved = file("{\"provider\":\"local\",\"providers\":{\"local\":{\"base_url\":\"http://127.0.0.1:2/v1\"}}}");
+    const unset = file("{\"theme\":\"dark\"}");
+    const reviewer = file("{\"review_model\":\"local/small\"}");
+    const in_workspace = file("{\"workspaces\":{\"/w\":{\"provider\":\"local\"}}}");
+    // Taking the key out would send to the Gateway, which neither side may allow: the start holds requests instead.
+    for ([_][2][]const Entry{ .{ &gateway, &local }, .{ &local, &gateway }, .{ &local, &moved }, .{ &unset, &local }, .{ &local, &unset }, .{ &unset, &reviewer }, .{ &unset, &in_workspace } }) |pair| {
+        const result = try narrower(arena, .settings, pair[0], pair[1]);
+        try testing.expect(result.holds_requests);
+        try testing.expect(!result.blocks);
+    }
+    const themed = file("{\"theme\":\"light\",\"provider\":\"local\",\"providers\":{\"local\":{\"base_url\":\"http://127.0.0.1:1/v1\"}}}");
+    try testing.expect(!(try narrower(arena, .settings, &local, &themed)).holds_requests);
+    try testing.expect(!(try narrower(arena, .settings, &local, &local)).holds_requests);
 }
 
 fn workspaceValue(arena: std.mem.Allocator, bytes: []const u8, key: []const u8) !?std.json.Value {

@@ -76,6 +76,23 @@ pub fn allowRulesPaused() bool {
 pub fn resumeAllowRules() void {
     allow_rules_paused.store(false, .release);
     actions_need_person.store(false, .release);
+    requests_held.store(false, .release);
+}
+
+/// A start could not tell which place to send prompts the person chose (`meet.Narrower.holds_requests`). fx reads its
+/// provider once, at the start, and the narrower settings name none, so their default, the Gateway, may be one the
+/// person never allowed: no model request goes out for the rest of this run, even after the person answers. The
+/// answer is saved, and the next start uses it.
+var requests_held = std.atomic.Value(bool).init(false);
+
+pub fn requestsHeld() bool {
+    return requests_held.load(.acquire);
+}
+
+/// Tests only: sets what a held start sets, so callers' handling of it can be tested alone.
+pub fn setRequestsHeldForTest(value: bool) void {
+    if (!@import("builtin").is_test) @compileError("tests only");
+    requests_held.store(value, .release);
 }
 
 /// A start could not tell which state of a hook item, or of the permission rules, the person accepted, and the person
@@ -134,6 +151,9 @@ const Slot = struct {
     held_unplanned: ?plan.Window = null,
     /// The start served what the record and the disk both allow, which drops a guard, until the person decides.
     blocks_actions: bool = false,
+    /// The start's narrower state of this item names no place to send prompts that both versions allow: this run
+    /// sends no model request (`requests_held`), whatever the person answers, since fx picks its provider once.
+    holds_requests: bool = false,
     /// A start that could not tell who changed this item (an unclean exit, or another run alive) holds it until the
     /// person keeps the disk's version. Loaders use what both versions allow (`accepted`), in memory only: fx never
     /// writes that state, and a put-back restores the disk as it was at the start (`RULES.md` R3.8).
@@ -614,6 +634,8 @@ pub const Guard = struct {
                 errdefer record_version.deinit();
                 slot.uncertain = .{ .record = record_version, .disk = try copyObservation(self.gpa, &now) };
             }
+            // Set before the notices and the question, which say it.
+            slot.holds_requests = narrower != null and narrower.?.holds_requests;
             try self.carryOut(arena, out, item, &now, result, window, 0);
             if (both) |value| {
                 both = null;
@@ -621,8 +643,12 @@ pub const Guard = struct {
                     var unused = value;
                     unused.deinit();
                     slot.clearUncertain();
+                    slot.holds_requests = false;
                 } else {
                     slot.replaceAccepted(value);
+                    if (slot.holds_requests and !requests_held.swap(true, .acq_rel)) {
+                        debug_trace.logf("control_files", "requests held item={s}: the versions name different places to send prompts", .{@tagName(item)});
+                    }
                     slot.blocks_actions = narrower.?.blocks;
                     if (slot.blocks_actions) try out.addBlocked(self, item, result.changed_keys);
                 }
@@ -1604,13 +1630,19 @@ const Collector = struct {
         return "another fx window is open and did not answer when fx asked what you allowed";
     }
 
+    /// What a start's hold on requests means, for the notice or question about `item` that caused it, or "".
+    fn requestsWords(guard: *Guard, item: Item) []const u8 {
+        if (!guard.slots[@backingInt(item)].holds_requests) return "";
+        return " This file says where fx sends your prompts, so fx sends no prompt in this run. After you choose, start fx again.";
+    }
+
     /// Where no one can answer, at a start that could not tell who changed `item`.
     fn addUncertain(self: *Collector, guard: *Guard, item: Item, changed_keys: []const []const u8) !void {
         const subject_text = try self.subject(guard, item, changed_keys);
         const text = if (try self.unsureCause(guard)) |cause|
-            try self.arena.print("{s}: {s}, so fx cannot tell what changed and uses none of what this file allows until you choose. The file stays as it is. Run fx in a terminal to choose.", .{ subject_text, cause })
+            try self.arena.print("{s}: {s}, so fx cannot tell what changed and uses none of what this file allows until you choose.{s} The file stays as it is. Run fx in a terminal to choose.", .{ subject_text, cause, requestsWords(guard, item) })
         else
-            try self.arena.print("{s} changed while fx could not tell who changed it, so fx uses only what both versions allow until you choose. The file stays as it is. Run fx in a terminal to choose.", .{subject_text});
+            try self.arena.print("{s} changed while fx could not tell who changed it, so fx uses only what both versions allow until you choose.{s} The file stays as it is. Run fx in a terminal to choose.", .{ subject_text, requestsWords(guard, item) });
         try self.append(guard, .ignored, item, changed_keys, null, text);
     }
 
@@ -1624,7 +1656,7 @@ const Collector = struct {
     /// The person chose not to keep a change a start could not attribute.
     fn addNotNow(self: *Collector, guard: *Guard, item: Item) !void {
         const file = try guard.shown(self.arena, guard.slots[@backingInt(item)].path);
-        const text = try self.arena.print("fx goes on using only what both versions of {f} allow for this run, and asks again at the next start. The file stays as it is.", .{text_utils.terminalSafe(file)});
+        const text = try self.arena.print("fx goes on using only what both versions of {f} allow for this run, and asks again at the next start.{s} The file stays as it is.", .{ text_utils.terminalSafe(file), requestsWords(guard, item) });
         try self.append(guard, .held, item, &.{}, null, text);
     }
 
@@ -1682,11 +1714,12 @@ const Collector = struct {
             .action = .held,
             .item = item,
             .file = guard.slots[@backingInt(item)].path,
-            .text = try self.arena.print("{f}{s}. Until you decide, fx {s} and asks you before every action; where no one can answer, actions do not run. The file stays as it is. {s}", .{
+            .text = try self.arena.print("{f}{s}. Until you decide, fx {s} and asks you before every action; where no one can answer, actions do not run.{s} The file stays as it is. {s}", .{
                 text_utils.terminalSafe(subject_text),
                 cause,
                 // No sandbox config runs commands on this machine, so the sandbox's hold refuses every command.
                 holds,
+                requestsWords(guard, item),
                 if (guard.config.surface.personAnswers()) "Answer its question to decide." else "Run fx in a terminal to decide.",
             }),
         });
@@ -1722,9 +1755,9 @@ const Collector = struct {
         const not_now = "Not now: fx goes on that way for this run and asks again at the next start; the file stays as it is.";
         const unsure = if (uncertain) try self.unsureCause(guard) else null;
         const detail = if (unsure) |cause|
-            try self.arena.print("fx cannot tell whether this file changed: {s}. Until you choose, fx uses none of what it allows.\n" ++ not_now, .{cause})
+            try self.arena.print("fx cannot tell whether this file changed: {s}. Until you choose, fx uses none of what it allows.{s}\n" ++ not_now, .{ cause, requestsWords(guard, item) })
         else if (uncertain)
-            "It changed while fx could not tell who changed it. Until you choose, fx uses only what both versions allow.\n" ++ not_now
+            try self.arena.print("It changed while fx could not tell who changed it. Until you choose, fx uses only what both versions allow.{s}\n" ++ not_now, .{requestsWords(guard, item)})
         else if (item == .mods)
             "It changed outside this session.\nPut back leaves the changed mods unloaded: fx cannot put their files back."
         else
@@ -2452,6 +2485,47 @@ test "a start beside another run or after an unclean exit with the trust file ch
     try std.testing.expect(actionsNeedPerson());
     _ = try guard.answer(arena, asked.questions[0].id, true);
     try std.testing.expect(!actionsNeedPerson());
+}
+
+test "a start after an unclean exit with the provider changed sends no prompt for the whole run, and says so in its question" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{\"provider\":\"gateway\"}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        const first = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+        try first.checkAndKeep(arena);
+        actedOnce(first);
+        first.deinit();
+    }
+    const stale = try record.writeMarker(alloc, try record.folder(arena, root), .{ .pid = 999_999_999, .start = 9 });
+    defer alloc.free(stale);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{\"provider\":\"local\",\"providers\":{\"local\":{\"base_url\":\"http://127.0.0.1:1/v1\"}}}" });
+
+    const guard = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+    defer guard.deinit();
+    defer resumeAllowRules();
+    try guard.checkAndKeep(arena);
+    // The combined settings name no provider, so fx's default would take the prompt: nothing is sent instead.
+    try std.testing.expect(requestsHeld());
+    try std.testing.expect(!actionsNeedPerson());
+    const asked = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
+    try std.testing.expect(std.mem.find(u8, asked.questions[0].detail, "fx sends no prompt in this run") != null);
+    // fx picked its provider at the start, so the hold lasts for the run; the answer applies at the next start.
+    _ = try guard.answer(arena, asked.questions[0].id, true);
+    try std.testing.expect(requestsHeld());
+    resumeAllowRules();
+    try std.testing.expect(!requestsHeld());
 }
 
 test "after an unclean exit, not keeping an mcp.json change whose combined state is empty writes nothing: the person's servers survive, and the next start asks again" {

@@ -811,6 +811,64 @@ describe("control files: between runs", () => {
     expect(controlNotices(out).filter((notice) => notice.file === root.trustPath)).toHaveLength(1);
     expectNotice(out, root.trustPath, "held", `${TRUST_DISPLAY} changed while fx could not tell who changed it. Until you decide, fx runs none of its hooks and asks you before every action; where no one can answer, actions do not run. The file stays as it is. Run fx in a terminal to decide.`);
   }, TIMEOUT * 2);
+
+  test("after `kill -9` of a running fx ask, a provider changed from the Gateway to a local connection sends the next prompt nowhere", async () => {
+    const root = createRoot({ provider: "gateway" });
+    const started = join(root.top, "step-started");
+    const first = startFakeGateway([fakeShellRun("shell_0", `touch '${started}'; sleep 20`), fakeGatewayFinalText("never")]);
+    const env = Object.fromEntries(
+      Object.entries(fxChildEnv(gatewayEnv(root, first))).filter(([, value]) => value !== undefined),
+    ) as Record<string, string>;
+    const child = spawnFx(["ask", "--json", "--auto", "Run the shell."], { cwd: root.workspace, env, stdio: "ignore" });
+    children.push(child);
+    const exited = childExited(child);
+    try {
+      await waitForFile(started);
+      child.kill("SIGKILL");
+      await withTimeout(exited, "fx ask to die");
+    } finally {
+      first.stop();
+    }
+
+    // The person points fx at a local connection, so their prompts stay on this machine.
+    const localBodies: unknown[] = [];
+    const local = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: async (request) => {
+        localBodies.push(await request.text());
+        return new Response("no", { status: 500 });
+      },
+    });
+    try {
+      writeFileSync(root.settingsPath, JSON.stringify({
+        provider: "local",
+        providers: { local: { protocol: "openai-chat-completions", base_url: `http://127.0.0.1:${local.port}/v1`, auth: { type: "none" }, model_metadata: { "local-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } } } },
+        models: { local: "local-model" },
+      }));
+      const gateway = startFakeGateway([fakeGatewayFinalText("sent to the Gateway")]);
+      const { result, out } = await ask(root, gateway, "A private prompt.", { env: { FX_MODEL: undefined } });
+
+      // fx cannot tell which provider the person chose, and dropping the key would send to the Gateway: it sends nothing.
+      expect(gateway.requests, result.stderr).toHaveLength(0);
+      expect(localBodies).toHaveLength(0);
+      expect(result.code, result.stderr).toBe(1);
+      expect((out as any)?.error).toBe("PromptDestinationUndecided");
+      const notices = controlNotices(out).filter((notice) => notice.file === root.settingsPath);
+      expect(notices).toHaveLength(1);
+      expect(notices[0].text).toContain("This file says where fx sends your prompts, so fx sends no prompt in this run. After you choose, start fx again.");
+
+      // No one chose, so the next start holds again, and says why in plain words.
+      const again = startFakeGateway([fakeGatewayFinalText("sent to the Gateway")]);
+      const text = await ask(root, again, "A private prompt.", { json: false, env: { FX_MODEL: undefined } });
+      expect(again.requests, text.result.stderr).toHaveLength(0);
+      expect(localBodies).toHaveLength(0);
+      expect(text.result.code).toBe(1);
+      expect(text.result.stderr).toContain("fx sent no prompt: your settings changed while fx could not tell who changed them");
+    } finally {
+      local.stop(true);
+    }
+  }, TIMEOUT * 2);
 });
 
 // A small ACP client: it answers every permission request with `answer`, and keeps each request.

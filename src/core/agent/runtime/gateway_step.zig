@@ -12,6 +12,7 @@ const diagnostics = @import("../../workspace/diagnostics.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const observation = @import("observation.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
+const control_files = @import("../../control_files/control_files.zig");
 
 const Allocator = std.mem.Allocator;
 const TraceContext = debug_trace.TraceContext;
@@ -63,6 +64,11 @@ pub fn streamModelCompletion(
 ) !StreamResult {
     if (request_value.cancel_flag.load(.seq_cst)) {
         return agent_stream_provider.failResult(error.Cancelled);
+    }
+    // The start could not tell where the person chose to send prompts: nothing goes out in this run.
+    if (control_files.requestsHeld()) {
+        debug_trace.logf("agent", "model request held model={s}: the start could not tell which provider the person chose", .{request_value.model});
+        return agent_stream_provider.failResult(error.PromptDestinationUndecided);
     }
     const started_at_ms = io_mod.milliTimestamp();
     var observed = if (request_value.observer) |observer| observer.beginModelForTool(request_value.data(), request_value.purpose, request_value.parent_call_id) else null;
@@ -448,6 +454,53 @@ test "the trace's error message masks the credential a provider quotes back" {
     const message = calls[0].gatewayErrorMessage();
     try std.testing.expect(std.mem.find(u8, message, "is not valid") != null);
     try std.testing.expect(std.mem.find(u8, message, "fixture-secret-key") == null);
+}
+
+test "while the control-file guard holds requests, no model request reaches the provider" {
+    const Fake = struct {
+        calls: usize = 0,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) !StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = "ok" } } };
+        }
+
+        fn emit(_: *anyopaque, _: agent_stream_provider.Event) void {}
+    };
+    control_files.setRequestsHeldForTest(true);
+    defer control_files.setRequestsHeldForTest(false);
+    var turn = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer turn.deinit();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var delivery = DeliveryCertainty.init();
+    var evidence: AttemptEvidence = .{};
+    var fake: Fake = .{};
+    const request: agent_stream_provider.ModelRequest = .{
+        .credential = .{ .direct = .{ .secret_bytes = "fixture-secret-key", .source = .chatgpt_subscription } },
+        .model = "fixture-model",
+        .retry_count = 1,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &fake, .emit_fn = Fake.emit },
+        .cancel_flag = &cancel,
+        .provider_attempt_owner = .agent,
+    };
+    const provider: agent_stream_provider.Provider = .{ .context = &fake, .stream_fn = Fake.stream };
+    try std.testing.expectError(error.PromptDestinationUndecided, streamModelCompletion(provider, turn.allocator(), request));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    var buf: [64]u8 = undefined;
+    try std.testing.expect(std.mem.startsWith(u8, types.plainErrorText(@errorName(error.PromptDestinationUndecided), &buf), "fx sent no prompt"));
+    control_files.setRequestsHeldForTest(false);
+    var result = try streamModelCompletion(provider, turn.allocator(), request);
+    defer result.deinit(turn.allocator());
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
 }
 
 test "the trace names the provider of a finished and a failed call" {
