@@ -288,15 +288,11 @@ fn stopQuietly(ctx: tool_dispatch.DispatchContext, id: []const u8) void {
 }
 
 fn runShell(ctx: tool_dispatch.DispatchContext, shell_args: []const u8) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    // Monitors always run locally and never trigger sandbox placement or copy consent.
-    var local_ctx = ctx;
-    local_ctx.sandbox_policy = null;
-    local_ctx.copy_consent = .{};
-    switch (try shell_impl.decode(local_ctx, shell_args)) {
+    switch (try shell_impl.decode(ctx, shell_args)) {
         .failure => |text| return .{ .failure = text },
         .input => |shell_input| {
-            defer shell_input.deinit(local_ctx.allocator);
-            return shell_impl.call(local_ctx, shell_input);
+            defer shell_input.deinit(ctx.allocator);
+            return shell_impl.call(ctx, shell_input);
         },
     }
 }
