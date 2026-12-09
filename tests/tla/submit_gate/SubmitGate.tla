@@ -31,8 +31,9 @@
 (* screen or, in "design", hidden, moves the prompt on as far as it can.   *)
 (* The prompt's credential check runs only on screen and chooses the app's *)
 (* one credential for its provider; the passed check stays set across the  *)
-(* waits after it (a hook check, Token Pass, the skill refresh). While     *)
-(* this agent is hidden, another agent's check can choose a credential for *)
+(* waits after it (a hook check, Token Pass, the skill refresh, the        *)
+(* reload of a changed MCP config). While this agent is hidden, another    *)
+(* agent's check can choose a credential for                               *)
 (* another provider, and the worker gets the app's credential when the     *)
 (* prompt is queued. On its own screen a source choice or an adoption can  *)
 (* replace that credential too. Every configured connection's credential   *)
@@ -230,8 +231,8 @@ Cleared ==
 (* check that has not ended, or waits for its screen when its check is not *)
 (* passed. Otherwise the check passed or runs now on screen, choosing the  *)
 (* prompt's own credential, and the prompt parks for a hook check, waits   *)
-(* for Token Pass or the skill refresh, or is queued with the app's        *)
-(* credential, whatever it is.                                             *)
+(* for Token Pass, the skill refresh or an MCP config reload, or is        *)
+(* queued with the app's credential, whatever it is.                       *)
 Tick ==
   /\ phase \in {"adopted", "awaiting_hook_check"}
   /\ Design = "current" => shown
