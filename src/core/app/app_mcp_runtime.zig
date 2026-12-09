@@ -496,6 +496,10 @@ pub const State = struct {
                     const text = a.print("Couldn't save {s}'s new login: {s}. It keeps working here, but after a restart {s} needs a login again.", .{ server, safeText(aa, n.reason, 240), server }) catch return;
                     sink.pushLocked(text, true);
                 },
+                .tool_left_out => |n| {
+                    const text = a.print("fx left out {s}'s tool {s}: the name fx would give it already names another tool, so the model can't use it.", .{ safeText(aa, n.server, 160), safeText(aa, n.tool, 160) }) catch return;
+                    sink.pushLocked(text, true);
+                },
             }
         }
 

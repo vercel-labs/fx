@@ -275,9 +275,15 @@ pub const Notice = union(enum) {
     login_dropped: struct { server: []const u8, reason: login_words.Reason },
     /// A new login couldn't be saved: it works in this process only.
     not_saved: struct { server: []const u8, reason: []const u8 },
+    /// A listed tool got no name, because the name fx would give it is another
+    /// tool's or a built-in's (`tool_names.Registry.name`), so the model can't
+    /// use it. Sent once per tool, on the thread that loaded the list.
+    tool_left_out: struct { server: []const u8, tool: []const u8 },
 };
 
-/// Called on the owner thread; the slices in a notice are valid for the call.
+/// Called on the owner thread, but `tool_left_out` on the thread that loaded
+/// the list, so a sink locks what it keeps; the slices in a notice are valid
+/// for the call.
 pub const Notify = struct {
     context: *anyopaque,
     notice: *const fn (context: *anyopaque, notice: Notice) void,
@@ -3053,6 +3059,11 @@ pub const Runtime = struct {
         if (r.options.notify) |n| n.notice(n.context, notice);
     }
 
+    /// Tells the surface that server `server`'s tool `tool` got no name.
+    pub fn noticeToolLeftOut(r: *Runtime, server: []const u8, tool: []const u8) void {
+        r.notify(.{ .tool_left_out = .{ .server = server, .tool = tool } });
+    }
+
     /// A sign-in's end: kept for `/trace` first (`sign_in_events`), so what the shell then
     /// says is already in the report.
     fn signInEnded(r: *Runtime, notice: Notice, reason: sign_in_events.Reason) void {
@@ -3679,6 +3690,7 @@ fn signInEvent(notice: Notice) ?struct { server: []const u8, kind: sign_in_event
         // Its `needs_login` came just before and left the event.
         .login_dropped => null,
         .not_saved => |saved| .{ .server = saved.server, .kind = .not_saved },
+        .tool_left_out => null,
     };
 }
 

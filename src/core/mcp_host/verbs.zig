@@ -1449,7 +1449,7 @@ const Waiter = struct {
                 w.reason = w.gpa.dupe(u8, f.reason) catch null;
                 w.done = false;
             },
-            .needs_login, .login_dropped => {},
+            .needs_login, .login_dropped, .tool_left_out => {},
             .not_saved => |n| if (std.mem.eql(u8, n.server, w.name) and w.not_saved == null) {
                 w.not_saved = w.gpa.dupe(u8, n.reason) catch null;
             },

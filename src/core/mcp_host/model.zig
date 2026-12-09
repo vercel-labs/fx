@@ -130,8 +130,11 @@ pub const Catalog = struct {
             l.* = .{ .token = c.serial() };
             if (!kept) continue;
             for (c.servers, c.lists) |old, *from| if (from.token != 0 and std.mem.eql(u8, old.name, s.name)) {
-                l.* = from.*;
-                from.token = 0;
+                // A list whose tools the new servers name another way starts again, so its old names reach no tool.
+                if (c.namesStay(s.name, from.*)) {
+                    l.* = from.*;
+                    from.token = 0;
+                }
                 break;
             };
         }
@@ -140,6 +143,16 @@ pub const Catalog = struct {
         c.servers = servers;
         c.lists = lists;
         if (done.dropped) _ = c.generation.fetchAdd(2, .acq_rel);
+    }
+
+    /// Whether every tool of server `server`'s `list` keeps its alias with the servers the registry has now.
+    fn namesStay(c: *Catalog, server: []const u8, list: List) bool {
+        for (list.tools) |tool| {
+            const now = c.names.name(c.gpa, c.builtins, server, tool.original_name) catch return false;
+            defer c.gpa.free(now);
+            if (!std.mem.eql(u8, now, tool.prefixed_name)) return false;
+        }
+        return true;
     }
 
     fn currentGeneration(c: *const Catalog) u64 {
@@ -593,7 +606,7 @@ pub const Catalog = struct {
             // No list has held this name, so it can't say which server does: any server whose name prefixes it may,
             // and each is loaded until one does.
             .unknown => for (servers) |s| {
-                if (s.held != null or !tool_names.matchesServer(name, s.name)) continue;
+                if (s.held != null or !tool_names.couldOwn(name, s.name)) continue;
                 try c.refresh(s.name, cancel);
                 if (c.known(name)) return;
             },
@@ -618,11 +631,12 @@ pub const Catalog = struct {
         return .gone;
     }
 
-    /// The one server whose name prefixes `name`; none when no server does or when two or more do.
+    /// The one server that could have given `name` (`tool_names.couldOwn`); none when no server could or when two or
+    /// more could.
     fn onlyPrefixMatch(servers: []const config.Server, name: []const u8) ?usize {
         var only: ?usize = null;
         for (servers, 0..) |s, i| {
-            if (!tool_names.matchesServer(name, s.name)) continue;
+            if (!tool_names.couldOwn(name, s.name)) continue;
             if (only != null) return null;
             only = i;
         }
@@ -788,10 +802,14 @@ pub const Catalog = struct {
             };
             const prefixed = c.names.name(a, c.builtins, server_name, parsed.name) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                // The registry is full, or the name the tool would get is another tool's: it gets none rather than
-                // another tool's.
-                error.McpToolNameLimitExceeded, error.McpToolNameTaken => {
+                error.McpToolNameLimitExceeded => {
                     debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ server_name, item.name, @errorName(err) });
+                    continue;
+                },
+                // The name it would get is another tool's or a built-in's: it gets none rather than another tool's.
+                error.McpToolNameTaken => {
+                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ server_name, item.name, @errorName(err) });
+                    if (try c.names.firstRefusal(server_name, parsed.name)) c.runtime.noticeToolLeftOut(server_name, parsed.name);
                     continue;
                 },
             };
@@ -2119,6 +2137,65 @@ test "a name no list holds refreshes each server whose name could own it, and a 
         try testing.expect(c.lists[0].state != .loaded);
         try testing.expect(c.lists[1].state == .loaded);
     }
+}
+
+test "a hashed alias of a server whose list is not loaded yet loads that list, and only the servers that could own it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // The server's name is too long for `mcp_<server>_echo`, so its `echo` has a hashed alias, which holds only the
+    // start of the server's name. `other` could not own it, so its list stays unloaded.
+    const long = "alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx";
+    const hashed = "mcp_alias-cut-repro-server-name-that-is-longer-than-six_d16c1496";
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "other", .command = f.server },
+        .{ .name = long, .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    try c.ensure(hashed, null);
+    try testing.expect(c.known(hashed));
+    try testing.expect(c.lists[0].state != .loaded);
+    try testing.expect(c.lists[1].state == .loaded);
+}
+
+test "a server added later that overlaps one already loaded leaves the old plain alias to no tool" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a: mcp_contract.McpServerConfig = .{ .name = "a", .command = f.server };
+    // `mcp_a_echo` could now name `a`'s `echo` or a tool of `a_echo`.
+    const a_echo: mcp_contract.McpServerConfig = .{ .name = "a_echo", .command = f.server };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &.{a}, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    try c.ensure("mcp_a_echo", null);
+    try testing.expect(c.known("mcp_a_echo"));
+
+    try c.reload(try r.reload(&.{ a, a_echo }, &f.inherited));
+    try c.ensure("mcp_a_echo", null);
+    try testing.expect(!c.known("mcp_a_echo"));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expect((try c.toolSchema(arena.allocator(), "mcp_a_echo", .{}, .{}, .unrestricted, null)) == null);
+    // `a`'s `echo` has its hashed alias now, and the old name still belongs to `a`, so no other server takes it.
+    try testing.expectEqualStrings("a", c.names.serverName("mcp_a_echo").?);
+    var c_names_loaded: usize = 0;
+    for (c.lists) |l| {
+        if (l.state != .loaded) continue;
+        for (l.tools) |tool| {
+            try testing.expect(!std.mem.eql(u8, tool.prefixed_name, "mcp_a_echo"));
+            c_names_loaded += 1;
+        }
+    }
+    try testing.expect(c_names_loaded > 0);
 }
 
 test "servers whose names overlap give their tools two hashed aliases in either order, and neither names the other's tool" {
