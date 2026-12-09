@@ -19,6 +19,7 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const server = @import("server.zig");
 const sessions = @import("sessions.zig");
+const model_capabilities = @import("../core/config/model_capabilities.zig");
 
 const Allocator = std.mem.Allocator;
 const writeJsonStr = jsonrpc.writeJsonStr;
@@ -116,15 +117,14 @@ pub fn takeLanded(state: *server.ServerState) void {
 /// Before a prompt's turn starts, while a follow-up waits: the turn reads
 /// the server's catalog, so the reader takes the load first, with the wait
 /// and the EOF and cancel watch `refreshModelCatalogForOptions` has, and
-/// sends the update before the turn's first line.
-pub fn beforePrompt(state: *server.ServerState, alloc: Allocator) void {
+/// sends the update before the turn's first line. EOF or a cancel of the
+/// prompt during the wait returns `error.Cancelled`: the turn must not start.
+/// The follow-up then waits on for a load that still runs, and a load that
+/// ended just after the cancel was taken already, so its update goes out now.
+pub fn beforePrompt(state: *server.ServerState, alloc: Allocator) model_capabilities.ResolveError!void {
     if (state.catalog_follow_up == null) return;
-    server.refreshModelCatalogForOptions(state) catch |err| {
-        debug_trace.logf("acp", "event=catalog_update outcome=dropped reason={s}", .{@errorName(err)});
-        clear(state);
-        return;
-    };
-    sendLanded(state, alloc);
+    defer sendLanded(state, alloc);
+    try server.refreshModelCatalog(state);
 }
 
 /// After a setup reply that listed `sent` as the session's `configOptions`.

@@ -16,6 +16,7 @@ const tool_args = @import("../../tooling/tool_args.zig");
 const tooling_presentation = @import("../../tooling/tool_presentation.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const mcp_tool_result = @import("../../mcp/tool_result.zig");
+const mcp_tool_words = @import("../../mcp/tool_words.zig");
 const result_store = @import("../../session/result_store.zig");
 const diff = @import("../../output/diff.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
@@ -75,13 +76,19 @@ fn wholeArguments(scratch: Allocator, arguments_json: ?[]const u8) Allocator.Err
     return if (try std.json.validate(scratch, json)) json else null;
 }
 
+/// What a row names a call by when nothing better is known: a name the model
+/// sent that reads as an MCP tool, in words (`tool_words.guess`), else the
+/// name as typed, since it may be no tool fx has. Lives in `arena` or is
+/// static.
 fn fallbackToolDisplay(
+    arena: Allocator,
     registry: tool_dispatch.Registry,
     tool_name: []const u8,
-) []const u8 {
+) Allocator.Error![]const u8 {
     // Provider-executed search backends are never registered locally; their
     // stream names (exa_search, ...) are internal identifiers, not display copy.
     if (tooling_presentation.isProviderSearchAlias(tool_name)) return "web search";
+    if (types.isMcpToolName(tool_name)) if (try mcp_tool_words.guess(arena, tool_name, "")) |words| return words;
     const lookup_name = if (std.mem.eql(u8, tool_name, "run_command"))
         "shell"
     else
@@ -94,6 +101,9 @@ pub const ProvisionalToolStatuses = struct {
         id: []u8,
         tool_name: []u8,
         label_value: ?[]u8,
+        /// Whether the call runs an MCP tool, whose `label_value` is the
+        /// tool's words, so its cancelled row says it in an MCP call's words.
+        runs_mcp: bool = false,
         /// Whether the call's row was published. A toolbox call's row waits,
         /// hidden, until its arguments name what it does.
         shown: bool = true,
@@ -195,7 +205,7 @@ pub const ProvisionalToolStatuses = struct {
             };
             const spec = hooks.tool_registry.lookup(tool_name) orelse break :resource null;
             const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-            const value = try tooling_presentation.statusLabelValue(scratch.allocator(), presentation, args) orelse break :resource null;
+            const value = try tooling_presentation.shownStatusLabelValue(scratch.allocator(), presentation, args, null) orelse break :resource null;
             const encoded = text_utils.encodeTerminalSafe(scratch.allocator(), value, buf.len) catch break :resource null;
             if (encoded.truncated) break :resource null;
             const formatted = formatProvisionalProgressLabel(&buf, presentation.action_label, encoded.bytes) catch break :resource null;
@@ -237,6 +247,7 @@ pub const ProvisionalToolStatuses = struct {
             observed_label,
         );
         const index = self.findTracked(tool_id).?;
+        if (observed_label != null) self.tracked.items[index].runs_mcp = observed_kind == .mcp;
         // A toolbox call says nothing about itself until its arguments name
         // what it opens, runs, or searches, so its row never reads a bare
         // "Using": it stays hidden until that name streams in, or until the
@@ -254,7 +265,7 @@ pub const ProvisionalToolStatuses = struct {
                 .tool_name = shown_tool_name,
                 .activity_kind = observed_kind,
                 .arguments_json = try wholeArguments(scratch.allocator(), arguments_json),
-                .cancelled_summary = try trackedCancelledSummary(scratch.allocator(), hooks.tool_registry, tracked.tool_name, tracked.label_value),
+                .cancelled_summary = try trackedCancelledSummary(scratch.allocator(), hooks.tool_registry, tracked),
             },
         }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);
@@ -310,6 +321,10 @@ pub const ProvisionalToolStatuses = struct {
             alloc.free(action);
             return true;
         }
+        // Only arguments that end their object can be the whole call, so
+        // the parse below runs once, not on every chunk.
+        const trimmed = std.mem.trim(u8, arguments, " \t\r\n");
+        if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return false;
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         _ = tool_args.parseToolArgsObject(scratch.allocator(), arguments) catch |err| switch (err) {
@@ -335,7 +350,7 @@ pub const ProvisionalToolStatuses = struct {
         const summary = try fmt_rt.allocPrint(
             arena,
             "{s} failed: {s}",
-            .{ fallbackToolDisplay(hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
+            .{ try fallbackToolDisplay(arena, hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
         );
         try hooks.push_tool_lifecycle(hooks.ctx, .{
             .terminal = .{
@@ -590,7 +605,7 @@ pub const ProvisionalToolStatuses = struct {
                 continue;
             }
             errdefer self.forgetTerminal(alloc, status.id);
-            const summary = try trackedCancelledSummary(arena, hooks.tool_registry, status.tool_name, status.label_value);
+            const summary = try trackedCancelledSummary(arena, hooks.tool_registry, status.*);
             try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .cancelled, .summary = summary },
@@ -655,7 +670,7 @@ pub const ProvisionalToolStatuses = struct {
             }
             errdefer self.forgetTerminal(alloc, status.id);
             const detail = status.label_value orelse
-                fallbackToolDisplay(hooks.tool_registry, status.tool_name);
+                try fallbackToolDisplay(arena, hooks.tool_registry, status.tool_name);
             const encoded = try text_utils.encodeTerminalSafe(
                 arena,
                 detail,
@@ -1463,11 +1478,11 @@ pub fn finishCancelledToolStatus(
 fn trackedCancelledSummary(
     arena: Allocator,
     registry: tool_dispatch.Registry,
-    tool_name: []const u8,
-    label_value: ?[]const u8,
-) Allocator.Error![]u8 {
-    const detail = label_value orelse fallbackToolDisplay(registry, tool_name);
+    tracked: ProvisionalToolStatuses.TrackedStatus,
+) Allocator.Error![]const u8 {
+    const detail = tracked.label_value orelse try fallbackToolDisplay(arena, registry, tracked.tool_name);
     const encoded = try text_utils.encodeTerminalSafe(arena, detail, diff.max_encoded_label_bytes);
+    if (tracked.runs_mcp) return tooling_presentation.formatMcpPlainAction(arena, .{ .ended = "Cancelled" }, encoded.bytes);
     return fmt_rt.allocPrint(arena, "Cancelled {s}", .{encoded.bytes});
 }
 
@@ -2247,23 +2262,16 @@ fn failureStatusDetail(
     if (result.status_detail) |detail| {
         if (!std.mem.eql(u8, detail, "preflight failed")) return detail;
 
-        if (file_mutation_contract.isToolName(call.name) and
-            std.mem.startsWith(u8, safe_result, call.name))
-        {
-            const failure_prefix = " failed: ";
-            const remainder = safe_result[call.name.len..];
-            if (std.mem.startsWith(u8, remainder, failure_prefix)) {
-                // Lines after the first carry detail for the model, such as
-                // the text a failed edit most likely meant.
-                const reason = remainder[failure_prefix.len..];
-                const actionable = reason[0 .. std.mem.findScalar(u8, reason, '\n') orelse reason.len];
-                if (actionable.len > 0 and
-                    std.mem.findScalar(u8, actionable, '\r') == null)
-                {
-                    const masked = try text_utils.maskSecrets(arena, actionable);
-                    const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, 256);
-                    return if (encoded.bytes.len == 0) detail else encoded.bytes;
-                }
+        if (file_mutation_contract.failureWithoutLabel(call.name, safe_result)) |reason| {
+            // Lines after the first carry detail for the model, such as the
+            // text a failed edit most likely meant.
+            const actionable = reason[0 .. std.mem.findScalar(u8, reason, '\n') orelse reason.len];
+            if (actionable.len > 0 and
+                std.mem.findScalar(u8, actionable, '\r') == null)
+            {
+                const masked = try text_utils.maskSecrets(arena, actionable);
+                const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, 256);
+                return if (encoded.bytes.len == 0) detail else encoded.bytes;
             }
         }
 
@@ -2649,13 +2657,21 @@ test "tool summaries use the light theme's grays in a light terminal" {
     try std.testing.expect(std.mem.find(u8, neutral, "\x1b[38;5;252m") == null);
 }
 
-test "fallback tool display never exposes provider search backend names" {
+test "fallback tool display never exposes provider search backend names or MCP aliases" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     for ([_][]const u8{ "exa_search", "perplexity_search", "parallel_search" }) |name| {
-        try std.testing.expectEqualStrings("web search", fallbackToolDisplay(test_tool_registry, name));
+        try std.testing.expectEqualStrings("web search", try fallbackToolDisplay(arena, test_tool_registry, name));
     }
-    try std.testing.expectEqualStrings("tool call", fallbackToolDisplay(test_tool_registry, "read_file"));
-    try std.testing.expectEqualStrings("tool call", fallbackToolDisplay(test_tool_registry, "run_command"));
-    try std.testing.expectEqualStrings("mcp_custom", fallbackToolDisplay(test_tool_registry, "mcp_custom"));
+    try std.testing.expectEqualStrings("tool call", try fallbackToolDisplay(arena, test_tool_registry, "read_file"));
+    try std.testing.expectEqualStrings("tool call", try fallbackToolDisplay(arena, test_tool_registry, "run_command"));
+    try std.testing.expectEqualStrings("Fixture to echo", try fallbackToolDisplay(arena, test_tool_registry, "mcp_fixture_echo"));
+    // A name the model sent that reads as no alias may be no tool fx has, so
+    // it shows as typed.
+    try std.testing.expectEqualStrings("mcp_custom", try fallbackToolDisplay(arena, test_tool_registry, "mcp_custom"));
+    try std.testing.expectEqualStrings("mcp__filesystem__read_text_file", try fallbackToolDisplay(arena, test_tool_registry, "mcp__filesystem__read_text_file"));
+    try std.testing.expectEqualStrings("other_tool", try fallbackToolDisplay(arena, test_tool_registry, "other_tool"));
 }
 
 test "provisional lifecycle preflight distinguishes unknown eligible and ineligible tools" {
@@ -2933,6 +2949,18 @@ test "a provisional row carries its call's arguments once all of them have arriv
     try std.testing.expectEqualStrings(whole, capture.events.items[2].provisional.arguments_json.?);
 }
 
+test "a toolbox call's arguments that cannot be whole yet are not parsed on each chunk" {
+    // An allocator that refuses every request: a parse of the arguments so
+    // far would fail, so a false answer shows that none was tried.
+    var refusing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    const alloc = refusing.allocator();
+    for ([_][]const u8{ "{\"search\":\"rev", "{\"search\":\"review\"", "{\"server\":\"fixture\",\"search\":\"echo\"  " }) |partial| {
+        try std.testing.expect(!try ProvisionalToolStatuses.toolboxArgumentsNameAction(alloc, partial));
+    }
+    // The whole call still names its action.
+    try std.testing.expect(try ProvisionalToolStatuses.toolboxArgumentsNameAction(std.testing.allocator, "{\"search\":\"review\"}"));
+}
+
 test "provisional toolbox labels read as what the call opens, runs, or searches" {
     // The stream's hint is the first string in the arguments, which may name
     // what a run runs or what a search looks for, so it never labels the row.
@@ -2958,7 +2986,7 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"a\\\"b\"", .label = "Reading", .hidden = true },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"notes.txt\",\"off", .label = "Reading", .value = "notes.txt", .tool_name = "read_file" },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{}}", .label = "Reading", .hidden = true },
-        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"te", .label = tooling_presentation.mcp_running_label, .value = "mcp_fixture_echo" },
+        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"te", .label = tooling_presentation.mcp_using_label, .value = "Fixture to echo" },
         // A name fx doesn't hold keeps toolbox's own row, which names it.
         .{ .arguments_json = "{\"run\":\"no_such_tool\",\"argu", .label = "Running", .value = "no_such_tool" },
         // A server may follow a search's words, so a search shows no row
@@ -2972,7 +3000,7 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
         .{ .arguments_json = "{\"open\":\"skill:0123456789abcdef:6/ste-english\",\"res", .label = "Opening", .value = "ste-english" },
         .{ .arguments_json = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}", .label = "Matching", .value = "*.md", .tool_name = "glob_files" },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}", .label = "Reading", .value = "notes.txt", .tool_name = "read_file" },
-        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .label = tooling_presentation.mcp_running_label, .value = "mcp_fixture_echo" },
+        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .label = tooling_presentation.mcp_using_label, .value = "Fixture to echo" },
         .{ .arguments_json = "{\"search\":\"list files\"}", .label = "Searching", .value = "skills and tools for list files" },
         .{ .arguments_json = "{\"search\":\"echo\",\"server\":\"fixture\"}", .label = "Searching", .value = "fixture's tools for echo" },
         .{ .arguments_json = "{\"open\":\"fixture\"}", .label = "Opening", .value = "fixture" },
@@ -3006,6 +3034,36 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
         } else {
             try std.testing.expect(statuses.tracked.items[0].label_value == null);
         }
+        // A run of an MCP tool that a cancel stops says so in its words.
+        if (std.mem.eql(u8, case.label, tooling_presentation.mcp_using_label)) {
+            try std.testing.expectEqualStrings("Cancelled using Fixture to echo", capture.events.items[0].provisional.cancelled_summary.?);
+        }
+    }
+}
+
+test "a streaming toolbox run or open of a unicode server's tool never shows its alias" {
+    // A toolbox run or open names a tool fx gave the model, so its row reads
+    // in words even when the alias spells no server, as a unicode server's
+    // "mcp___n___echo" does, and no host has named it yet.
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
+        .{ .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{\"te", .label = tooling_presentation.mcp_using_label },
+        .{ .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}", .label = tooling_presentation.mcp_using_label },
+        .{ .arguments_json = "{\"open\":\"mcp___n___echo\"}", .label = "Opening" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("arguments: {s}\n", .{case.arguments_json});
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses = ProvisionalToolStatuses{};
+        defer statuses.deinit(alloc);
+        try statuses.publish(&hooks, alloc, 7, "toolbox_1", toolbox.tool_name, .read, eligibleActionLabel(toolbox.tool_name), null, case.arguments_json);
+        try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
+        var expected_buf: [512]u8 = undefined;
+        const expected = try formatProvisionalProgressLabel(&expected_buf, case.label, mcp_tool_words.unnamed);
+        try std.testing.expectEqualStrings(expected, capture.events.items[1].progress.text);
+        try std.testing.expect(std.mem.find(u8, capture.events.items[1].progress.text, "mcp___n___echo") == null);
     }
 }
 
