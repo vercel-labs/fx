@@ -1494,6 +1494,23 @@ class PgsoCorpusTests(unittest.TestCase):
                 corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, linked, {}, set())
             self.assertEqual(f"refusing to reset unsafe scenario home: {runtime_home / 'linked'}", str(raised.exception))
             self.assertTrue(home.is_dir())
+        # The deep review of #5147 and its gate: a name that is not a
+        # scenario name is refused before anything is read, so nothing
+        # outside runtime_home is read or removed. `..` passed the parent
+        # check and removed the folder above runtime_home.
+        neighbour = self.root / "keep.txt"
+        neighbour.write_text("keep")
+        for name in ("..", "../outside/sub", "../../x/y", "/abs", "a\0b", "a/b", ".", "", "-a", "A", "a\nb"):
+            with self.subTest(case="a name that is not a scenario name is refused before it is read", name=name):
+                outside = self.make_scenario(name)
+                with mock.patch.object(pathlib.Path, "lstat", side_effect=AssertionError("lstat of an unsafe home")), mock.patch.object(corpus_module.shutil, "rmtree", side_effect=AssertionError("rmtree of an unsafe home")), self.assertRaises(PgsoError) as raised:
+                    corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, outside, {}, set())
+                self.assertEqual(f"refusing to reset an unsafe scenario name: {name!r}", str(raised.exception))
+        with self.subTest(case="'..' removes nothing beside runtime_home"):
+            with self.assertRaises(PgsoError):
+                corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, self.make_scenario(".."), {}, set())
+            self.assertEqual("keep", neighbour.read_text())
+            self.assertTrue(home.is_dir())
 
     def test_the_raw_profile_listing_finds_what_glob_found(self) -> None:
         from scripts.pgso.model import raw_profiles

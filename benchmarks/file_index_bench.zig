@@ -225,12 +225,20 @@ pub fn main(init: std.process.Init) !void {
     if (path_count > file_index.max_indexed_files) return error.CandidateCountExceedsProductionCap;
     if (iters_per_query == 0 or iters_per_query > max_iters_per_query) return error.InvalidIterationCount;
 
-    const alloc = std.heap.c_allocator;
     const stdout_file = std.Io.File.stdout();
     var stdout_buf: [4096]u8 = undefined;
     var stdout_writer = stdout_file.writer(init.io, &stdout_buf);
-    const out = &stdout_writer.interface;
+    try run(std.heap.c_allocator, init.io, &stdout_writer.interface, path_count, iters_per_query, inventory);
+}
 
+fn run(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    out: *std.Io.Writer,
+    path_count: usize,
+    iters_per_query: usize,
+    inventory: Inventory,
+) !void {
     try out.print("=== typed file index fuzzy-search benchmark ===\n", .{});
     try out.print("inventory:        {t}\n", .{inventory});
     try out.print("candidates:       {d}\n", .{path_count});
@@ -240,22 +248,22 @@ pub fn main(init: std.process.Init) !void {
     try out.print("total searches:   {d}\n", .{try std.math.mul(usize, iters_per_query, query_cases.len)});
     try out.flush();
 
-    const generation_start = nowNs(init.io);
+    const generation_start = nowNs(io);
     const generated = try generateInventory(alloc, path_count, inventory);
     defer generated.deinit(alloc);
-    const generation_ns: u64 = @intCast(nowNs(init.io) - generation_start);
+    const generation_ns: u64 = @intCast(nowNs(io) - generation_start);
 
     var index = file_index.FileIndex{};
     defer index.deinit(alloc);
-    const build_start = nowNs(init.io);
+    const build_start = nowNs(io);
     try index.buildFromCandidates(alloc, generated.candidates);
-    const build_ns: u64 = @intCast(nowNs(init.io) - build_start);
+    const build_ns: u64 = @intCast(nowNs(io) - build_start);
 
     var time_buf: [32]u8 = undefined;
     try out.print("generated:        {d} {t} candidates, {d} path bytes on average, in {s}\n", .{
         path_count,
         inventory,
-        (generated.storage.len - path_count) / path_count,
+        if (path_count == 0) 0 else (generated.storage.len - path_count) / path_count,
         formatNs(generation_ns, &time_buf),
     });
     try out.print("indexed:          {d} candidates in {s}\n", .{ index.count(), formatNs(build_ns, &time_buf) });
@@ -294,9 +302,9 @@ pub fn main(init: std.process.Init) !void {
         var last_hits: usize = 0;
         for (timing_slice) |*elapsed| {
             var results: [picker_cap]file_index.SearchResult = undefined;
-            const started = nowNs(init.io);
+            const started = nowNs(io);
             last_hits = try index.searchAtRevision(index.readableRevision(), query_case.query, recent, &results, span_storage);
-            elapsed.* = @intCast(nowNs(init.io) - started);
+            elapsed.* = @intCast(nowNs(io) - started);
             try all_timings.append(alloc, elapsed.*);
             checksum +%= last_hits;
             if (last_hits > 0) {
@@ -361,4 +369,14 @@ pub fn main(init: std.process.Init) !void {
     });
     try out.flush();
     if (!gate_passed) return error.LatencyBudgetExceeded;
+}
+
+test "an empty inventory reports and passes the gate" {
+    for ([_]Inventory{ .mixed, .@"non-ascii", .@"long-paths" }) |inventory| {
+        var buf: [16 * 1024]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        try run(std.testing.allocator, std.testing.io, &out, 0, 1, inventory);
+        try std.testing.expect(std.mem.find(u8, out.buffered(), "0 path bytes on average") != null);
+        try std.testing.expect(std.mem.find(u8, out.buffered(), "latency gate: ") != null);
+    }
 }

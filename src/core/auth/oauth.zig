@@ -467,7 +467,10 @@ fn fetchJson(
 }
 
 fn mapOAuthHttpError(alloc: Allocator, body: []const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return OAuthError.OAuthRequestFailed;
+    // A refused reply can quote the device code or token it refused, so
+    // every block the parse gives back is wiped (R4.8).
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return OAuthError.OAuthRequestFailed;
     defer parsed.deinit();
     if (parsed.value != .object) return OAuthError.OAuthRequestFailed;
     const object = parsed.value.object;
@@ -1068,6 +1071,36 @@ test "oauth maps provider errors" {
     try std.testing.expectError(OAuthError.InvalidGrant, mapOAuthHttpError(std.testing.allocator, "{\"error\":\"invalid_grant\"}"));
 }
 
+const quoted_device_code = "SECRET_MARK_device_code";
+const escaped_device_code = "\\u0053" ++ quoted_device_code[1..];
+
+test "an OAuth error reply that quotes a device code plain gives back no block that still holds it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_device_code };
+    try std.testing.expectError(
+        OAuthError.AuthorizationPending,
+        mapOAuthHttpError(scan.allocator(), "{\"error\":\"authorization_pending\",\"device_code\":\"" ++ quoted_device_code ++ "\"}"),
+    );
+    try scan.expectWiped();
+}
+
+test "an OAuth error reply that quotes a device code as a JSON escape gives back no block that still holds it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_device_code };
+    try std.testing.expectError(
+        OAuthError.InvalidGrant,
+        mapOAuthHttpError(scan.allocator(), "{\"error\":\"invalid_grant\",\"error_description\":\"code " ++ escaped_device_code ++ " expired\"}"),
+    );
+    try scan.expectWiped();
+}
+
+test "an OAuth error reply that fails its parse after a device code gives back no block that still holds it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_device_code };
+    try std.testing.expectError(
+        OAuthError.OAuthRequestFailed,
+        mapOAuthHttpError(scan.allocator(), "{\"device_code\":\"" ++ escaped_device_code ++ "\",\"error\":"),
+    );
+    try scan.expectWiped();
+}
+
 test "oauth parses token set" {
     var token = try parseTokenSet(
         std.testing.allocator,
@@ -1290,4 +1323,9 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
         } else |_| {}
         try std.testing.expectEqual(@as(usize, 0), scan.holding);
     }
+    var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
+    // The same bytes as a refused reply. Every reply maps to some error, and
+    // only the blocks its parse gives back count here, so the error is dropped.
+    mapOAuthHttpError(scan.allocator(), bytes) catch {};
+    try std.testing.expectEqual(@as(usize, 0), scan.holding);
 }

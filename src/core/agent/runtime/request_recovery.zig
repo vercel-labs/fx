@@ -567,6 +567,15 @@ pub const RequestRecovery = struct {
         return self.deliverAnswer(.user_continue, "host");
     }
 
+    /// Whether the request waits for the user rather than for time
+    /// (`recovery.waitsForUser`).
+    pub fn waitsForUser(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return recovery.waitsForUser(&self.state);
+    }
+
     /// Whether the request ended because its `retry_budget_ms` passed.
     pub fn budgetExhausted(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
@@ -1011,6 +1020,7 @@ pub const RequestRecovery = struct {
         if (types.RouteRecoveryStatus.fromRecovery(status, recovery.currentTry(&self.state))) |converted| {
             var shown = converted;
             shown.failure = self.last_failure;
+            shown.own_resend = shown.kind == .retrying and self.own_resend != null;
             self.recovery_shown = true;
             self.host_showing = true;
             defer self.saveStatusLocked(shown);
