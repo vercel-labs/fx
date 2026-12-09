@@ -8572,11 +8572,11 @@ test "a routine user command that cannot run from the snapshot goes to review" {
         .environment = .{ .user = "/bin/zsh" },
     };
     try std.testing.expect(!command_runner.snapshotEligible("/bin/zsh", ineligible.command));
-    try std.testing.expect(startupNamesForAuto(input, ineligible) == .review);
+    try std.testing.expect(startupNamesForAuto(input, ineligible, false) == .review);
     // The same command without the NUL is checked on the snapshot's names.
     var eligible = ineligible;
     eligible.command = "which sh";
-    try std.testing.expectEqual(StartupNames{ .clear = 0 }, startupNamesForAuto(input, eligible));
+    try std.testing.expectEqual(StartupNames{ .clear = 0 }, startupNamesForAuto(input, eligible, false));
 }
 
 test "known reversible auto commands bypass the reviewer" {
