@@ -22,8 +22,6 @@ const profile_paths = @import("../shared/profile_paths.zig");
 pub const Experiment = enum {
     /// Installed mods, `fx mod`, and `/mods`.
     mods,
-    /// The Google provider: Google sign-in and Gemini API keys.
-    google,
 };
 
 const experiment_count = @typeInfo(Experiment).@"enum".field_names.len;
@@ -36,9 +34,8 @@ var test_answers: [experiment_count]bool = @splat(true);
 /// Whether `experiment` is on for this process.
 pub fn on(experiment: Experiment) bool {
     if (builtin.is_test) return test_answers[@backingInt(experiment)];
-    // libfx has no profile; its host turns Google on by passing the provider
-    // and the key itself.
-    if (comptime build_options.libfx) return experiment == .google;
+    // libfx has no profile, so nothing turns an experiment on there.
+    if (comptime build_options.libfx) return false;
     const slot = &answers[@backingInt(experiment)];
     switch (slot.load(.acquire)) {
         .on => return true,
@@ -106,8 +103,6 @@ fn expectFile(text: []const u8, experiment: Experiment, expected: bool) !void {
 
 test "an experiment is on only when the profile's top level sets it to true" {
     try expectFile("{\"experimental\":{\"mods\":true}}", .mods, true);
-    try expectFile("{\"experimental\":{\"mods\":true}}", .google, false);
-    try expectFile("{\"experimental\":{\"mods\":true,\"google\":true}}", .google, true);
     try expectFile("{\"experimental\":{\"mods\":false}}", .mods, false);
     try expectFile("{\"experimental\":{\"mods\":\"true\"}}", .mods, false);
     try expectFile("{\"experimental\":true}", .mods, false);
@@ -116,8 +111,7 @@ test "an experiment is on only when the profile's top level sets it to true" {
 }
 
 test "a workspace override in the profile can't turn an experiment on" {
-    try expectFile("{\"workspaces\":{\"/w\":{\"experimental\":{\"mods\":true,\"google\":true}}}}", .mods, false);
-    try expectFile("{\"workspaces\":{\"/w\":{\"experimental\":{\"mods\":true,\"google\":true}}}}", .google, false);
+    try expectFile("{\"workspaces\":{\"/w\":{\"experimental\":{\"mods\":true}}}}", .mods, false);
 }
 
 test "a missing profile settings file leaves every experiment off" {
@@ -129,5 +123,4 @@ test "a missing profile settings file leaves every experiment off" {
     const path = try std.Io.Dir.path.join(alloc, &.{ dir, "settings.json" });
     defer alloc.free(path);
     try std.testing.expect(!enabledInFile(alloc, path, .mods));
-    try std.testing.expect(!enabledInFile(alloc, path, .google));
 }

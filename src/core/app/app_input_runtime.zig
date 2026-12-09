@@ -17739,6 +17739,8 @@ test "a cancel that stops a request fx is retrying does not ask what fx can do d
         .{ .status = .{ .kind = .need_user, .attempt = 1, .need = .quota, .failure = .quota, .text = types.testRecoveryText("Out of credits") }, .asks = false },
         // A relaunch sends the request a closed window stopped: fx's own work.
         .{ .status = .{ .kind = .retrying, .attempt = 2, .text = types.testRecoveryText("Resuming the interrupted request (try 2)") }, .asks = true },
+        // A safety review's wait holds an action of fx's own work.
+        .{ .status = .{ .kind = .waiting, .attempt = 1, .safety_review = true, .text = types.testRecoveryText("Waiting for safety review · retrying in 3s (try 2)") }, .asks = true },
     };
     for (cases) |case| {
         var app = try RoutingFakeApp.init(alloc);
