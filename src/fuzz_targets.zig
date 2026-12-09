@@ -61,6 +61,7 @@ test {
     _ = @import("core/images/image_route.zig");
     _ = @import("core/mcp/elicitation.zig");
     _ = @import("core/mcp/features/tools.zig");
+    _ = @import("core/tool_repair/tool_repair.zig");
     _ = @import("core/tooling/toolbox.zig");
     _ = @import("core/tooling/tool_presentation.zig");
     _ = @import("core/tooling/tool_mcp_registry.zig");
@@ -131,6 +132,7 @@ test {
     _ = @import("tools/session/read_tool_result.zig");
     _ = @import("tools/web/http_fetch.zig");
     _ = @import("tools/web/url_policy.zig");
+    _ = @import("ui/assistant/pacer.zig");
     _ = @import("ui/footer/mcp_host_menu_presentation.zig");
     _ = @import("ui/resize_tests.zig");
     _ = @import("ui/terminal/clipboard_protocol.zig");

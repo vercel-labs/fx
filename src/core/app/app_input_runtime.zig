@@ -223,6 +223,14 @@ fn modelPickerStageForTest(app_ref: anytype) picker_state.ModelPickerStage {
     return query.stage;
 }
 
+/// The `/provider` column the composer text is in, or null when it holds no
+/// `/provider` command.
+fn providerPickerStageForTest(app: anytype) ?picker_state.ProviderPickerStage {
+    const AppType = @typeInfo(@TypeOf(app)).pointer.child;
+    const query = provider_picker_runtime.Runtime(AppType).columnQuery(app) orelse return null;
+    return query.stage;
+}
+
 /// The `/model` column the composer text is in, as the footer draws it.
 fn modelColumnForTest(app: *RoutingFakeApp) input_completion_runtime.CompletionRuntime(RoutingFakeApp).ModelColumn {
     const Columns = struct {
@@ -3867,6 +3875,21 @@ pub fn Runtime(comptime App: type) type {
             }
             if (openSkillMentionFromText(app)) return;
             app.skills.syncMentionMenu(editor.input.items, editor.cursor);
+        }
+
+        /// Another draft is in the composer: the agent's on screen after a
+        /// switch, or the one the agent list gives back. A `$` list open
+        /// for the text before it closes, because its range is in that text,
+        /// and this draft's own `$` word at the cursor opens its list, unless
+        /// Esc or a recall hid it for this draft or a menu searches with the
+        /// composer. A `/skills` list is left to its own close.
+        pub fn syncSkillListToDraft(app: *App) void {
+            if (comptime !@hasField(App, "skills")) return;
+            if (app.skills.menu.active) {
+                if (!app.skills.menu.origin.isMention()) return;
+                app.skills.closeMenu();
+            }
+            _ = openSkillMentionFromText(app);
         }
 
         /// The `$` word at the cursor shows the skill list, as an `@` path
@@ -11162,7 +11185,7 @@ test "B1829 T3a: Right arrow under /effort and other composer-borrowing menus ne
 
         try feedRoutingBytes(&app, "\x1b[C");
         try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
-        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, providerPickerStageForTest(&app));
     }
 }
 
@@ -11213,7 +11236,7 @@ test "B1829 T3c: Right arrow under open agents menu stays in search" {
 
     try feedRoutingBytes(&app, "\x1b[C");
     try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+    try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, providerPickerStageForTest(&app));
 }
 
 test "B1829 T4: Ctrl+C under /usage with search and pasted block clears pasted_blocks and keeps stashed draft" {
@@ -11245,13 +11268,13 @@ test "FXC-2023 T3: Left arrow under borrowed composer moves cursor instead of st
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.instances.agents_menu.open = true;
-        try app.input_runtime.textReplacementState().replace(alloc, "/provider codex ");
-        try app.input_runtime.picker.beginProviderPickerFlow(alloc, "codex", "", .method);
+        try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel ");
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.method, providerPickerStageForTest(&app));
 
         try feedRoutingBytes(&app, "\x1b[D");
-        try std.testing.expectEqualStrings("/provider codex ", app.input_runtime.edit_state.input.items);
-        try std.testing.expectEqual("/provider codex ".len - 1, app.input_runtime.edit_state.cursor);
-        try std.testing.expectEqual(picker_state.ProviderPickerStage.method, app.input_runtime.picker.provider_picker_stage);
+        try std.testing.expectEqualStrings("/provider vercel ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual("/provider vercel ".len - 1, app.input_runtime.edit_state.cursor);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.method, providerPickerStageForTest(&app));
     }
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -11778,12 +11801,12 @@ test "U4: Space under /usage keeps /model and /provider queries in search withou
         try feedRoutingBytes(&app, "/provider ");
         try std.testing.expectEqualStrings("/provider ", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.input_runtime.usage_menu.active);
-        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, providerPickerStageForTest(&app));
 
         try feedRoutingBytes(&app, "codex ");
         try std.testing.expectEqualStrings("/provider codex ", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.input_runtime.usage_menu.active);
-        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, providerPickerStageForTest(&app));
     }
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -17731,6 +17754,8 @@ test "a cancel that stops a request fx is retrying does not ask what fx can do d
         .{ .status = .{ .kind = .need_user, .attempt = 1, .need = .quota, .failure = .quota, .text = types.testRecoveryText("Out of credits") }, .asks = false },
         // A relaunch sends the request a closed window stopped: fx's own work.
         .{ .status = .{ .kind = .retrying, .attempt = 2, .text = types.testRecoveryText("Resuming the interrupted request (try 2)") }, .asks = true },
+        // A safety review's wait holds an action of fx's own work.
+        .{ .status = .{ .kind = .waiting, .attempt = 1, .safety_review = true, .text = types.testRecoveryText("Waiting for safety review · retrying in 3s (try 2)") }, .asks = true },
     };
     for (cases) |case| {
         var app = try RoutingFakeApp.init(alloc);

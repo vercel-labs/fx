@@ -3019,6 +3019,27 @@ const App = struct {
         };
     }
 
+    /// Starts the skill refresh that the prompt in the composer waits on
+    /// when it is sent (`skill_runtime.Runtime.draft_refresh_generation`),
+    /// so it scans while the person writes, not after Enter.
+    fn collectDraftSkillRefresh(self: *App) void {
+        const drafting = self.input_runtime.edit_state.input.items.len > 0;
+        if (!self.skills.draftRefreshWanted(drafting, self.anyAgentLoopActive())) return;
+        const generation = self.requestSkillsRefresh() catch |err| {
+            // Safe to skip: the prompt starts a refresh of its own when it is sent.
+            debug_trace.logf("skills", "draft refresh not started err={s}", .{@errorName(err)});
+            return;
+        };
+        self.skills.noteDraftRefresh(generation);
+    }
+
+    /// The draft refresh that a prompt installed now waits on, or null when
+    /// it needs one of its own.
+    pub fn takeDraftSkillRefresh(self: *App) ?u64 {
+        if (comptime host_target.is_wasm) return null;
+        return self.skills.takeDraftRefresh(self.anyAgentLoopActive());
+    }
+
     fn pollSkillsRefresh(self: *App) !skill_runtime.RefreshCompletion {
         const completion = try self.skills.pollRefresh(
             std.heap.c_allocator,
@@ -4229,6 +4250,7 @@ const App = struct {
                 .adopted, .failed => self.shell.render_requests.request(.footer),
             }
             try app_commands.Handlers(App).collectSkillsRefreshFacts(self, self.screenAgent());
+            self.collectDraftSkillRefresh();
         }
         if (comptime host_profile.native_auth) {
             // Settle a deferred launch credential before admitting prompts.
@@ -4558,6 +4580,11 @@ const App = struct {
     /// too (`app_commands.closeComposerMenusOf`).
     pub fn closeComposerMenusOf(self: *App, agent: *agents.Agent, reason: []const u8) void {
         app_commands.Handlers(App).closeComposerMenusOf(self, agent, reason);
+    }
+
+    /// The `$` skill list follows the draft that came into the composer.
+    pub fn syncSkillListToDraft(self: *App) void {
+        InputAppRuntime.syncSkillListToDraft(self);
     }
 
     /// The auth picker takes the footer and Enter on the instance on screen,
@@ -9959,6 +9986,129 @@ test "a picker list Esc hid stays with its own agent's draft, and another agent'
     try std.testing.expect(!input.picker.isInlinePickerHidden(&input.edit_state));
 }
 
+test "a $ skill list shows only for the draft of the agent on screen, through every kind of switch" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    const runtime = App.AgentsAppRuntime;
+    const child = try addTestChildAgent(&app, "child-1");
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "demo",
+        .description = "demo",
+        .path = "/tmp/demo/SKILL.md",
+        .source = .workspace_shared,
+    }};
+    app.skills.items = @constCast(&skills);
+    defer app.skills.items = &.{};
+    const menu = &app.skills.menu;
+    const Shown = struct {
+        active: bool,
+        start: ?usize,
+        fn of(m: *const skill_runtime.SkillMenu) @This() {
+            return .{ .active = m.active, .start = if (m.active) if (m.target) |t| t.start else null else null };
+        }
+    };
+
+    // Main's `$` word opens the list on it.
+    try sendTerminalBytes(&app, "use $de");
+    try std.testing.expectEqual(Shown{ .active = true, .start = 4 }, Shown.of(menu));
+
+    // A switch, as the wait card's "Open <name>'s screen" makes, to a
+    // subagent whose draft is empty: no list. Its own `$` word opens its own.
+    try runtime.show(&app, child);
+    const child_empty = Shown.of(menu);
+    try sendTerminalBytes(&app, "$de");
+    const child_typed = Shown.of(menu);
+
+    // The agent list previews main and Enter keeps it: main's own list on
+    // its own word, which the subagent's list never replaced.
+    try app.openAgentsMenu();
+    _ = try runtime.moveMenu(&app, -1, 10);
+    const previewing_main = Shown.of(menu);
+    errdefer std.debug.print("child_empty={any} child_typed={any} previewing_main={any}\n", .{ child_empty, child_typed, previewing_main });
+    try std.testing.expect(runtime.closeMenu(&app));
+    try std.testing.expect(app.agent_on_screen == null);
+    try std.testing.expectEqual(Shown{ .active = false, .start = null }, child_empty);
+    try std.testing.expectEqual(Shown{ .active = true, .start = 0 }, child_typed);
+    try std.testing.expectEqual(Shown{ .active = false, .start = null }, previewing_main);
+    try std.testing.expectEqualStrings("use $de", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(Shown{ .active = true, .start = 4 }, Shown.of(menu));
+
+    // Esc hides main's list. The subagent still shows its own, and main's
+    // stays hidden when main comes back, until main's next edit.
+    try sendTerminalBytes(&app, "\x1b[27u");
+    try std.testing.expect(!menu.active);
+    try runtime.show(&app, child);
+    const child_again = Shown.of(menu);
+    try runtime.show(&app, null);
+    try std.testing.expectEqual(Shown{ .active = true, .start = 0 }, child_again);
+    try std.testing.expect(!menu.active);
+    try sendTerminalBytes(&app, "m");
+    try std.testing.expectEqual(Shown{ .active = true, .start = 4 }, Shown.of(menu));
+}
+
+test "a $ skill list Esc or a recall hid stays hidden after the agent list gives the draft back" {
+    const alloc = std.testing.allocator;
+    const Hide = enum { escape, history_recall };
+    for (std.enums.values(Hide)) |hide| {
+        for ([_]bool{ false, true }) |preview| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            const runtime = App.AgentsAppRuntime;
+            _ = try addTestChildAgent(&app, "child-1");
+            const skills = [_]skill_runtime.Skill{.{
+                .name = "demo",
+                .description = "demo",
+                .path = "/tmp/demo/SKILL.md",
+                .source = .workspace_shared,
+            }};
+            app.skills.items = @constCast(&skills);
+            defer app.skills.items = &.{};
+            const input = &app.input_runtime;
+            switch (hide) {
+                .escape => {
+                    try sendTerminalBytes(&app, "use $de");
+                    try std.testing.expect(app.skills.menu.active);
+                    try sendTerminalBytes(&app, "\x1b[27u");
+                },
+                .history_recall => {
+                    try input.textReplacementState().replace(alloc, "use $de");
+                    input.picker.resetInlinePickerForHistoryRecall(&input.edit_state);
+                },
+            }
+            try std.testing.expect(!app.skills.menu.active);
+
+            try app.openAgentsMenu();
+            if (preview) {
+                // The list shows the subagent, then main again.
+                try std.testing.expect(try runtime.moveMenu(&app, 1, 10));
+                try std.testing.expect(try runtime.moveMenu(&app, -1, 10));
+            }
+            try std.testing.expect(runtime.closeMenu(&app));
+
+            errdefer std.debug.print("hide={t} preview={}\n", .{ hide, preview });
+            try std.testing.expect(app.agent_on_screen == null);
+            try std.testing.expectEqualStrings("use $de", input.edit_state.input.items);
+            try std.testing.expect(!app.skills.menu.active);
+            // Main's next edit shows its list again.
+            try sendTerminalBytes(&app, "m");
+            try std.testing.expect(app.skills.menu.active);
+        }
+    }
+}
+
 test "the tick visits only the child agents with work waiting" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -12097,6 +12247,16 @@ test "a crash report does not wait on a busy subagent that is not on screen" {
 
 test "a crash report does not wait on a busy subagent on screen" {
     try expectCrashReportSkipsBusySubagent(true);
+}
+
+test "a /trace snapshot reads the MCP servers' statuses once, so its problems and its runtime context agree" {
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    trace_report.mcp_report_reads_for_test = 0;
+    var taken = try trace_report.snapshot(std.testing.allocator, &fixture.app);
+    defer taken.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), trace_report.mcp_report_reads_for_test);
 }
 
 /// Takes a `/trace` snapshot on a thread of its own, so a test can hold what
@@ -15969,6 +16129,11 @@ test "a typed query menu's query never becomes the draft when another surface re
             try std.testing.expect(!app.model_cache.menu.active);
             if (opener == .skills_command) {
                 try std.testing.expect(app.skills.menu.active and app.skills.menu.origin == .command);
+            } else if (kept and opener == .agent_list) {
+                // The agent list gave the draft back, so its `$` word at the
+                // cursor shows the list again, as a typed one.
+                try std.testing.expect(app.skills.menu.active and app.skills.menu.origin == .dollar);
+                try std.testing.expectEqual(@as(usize, "use ".len), app.skills.menu.target.?.start);
             } else {
                 try std.testing.expect(!app.skills.menu.active);
             }
@@ -16647,8 +16812,8 @@ test "a wait card's Change model over the /login key entry drops its command lin
     refuser.name = try alloc.dupe(u8, "refuser");
     // `/login vercel api-key` opened its masked key field; its command line
     // stays in the composer while the field is open.
-    try app.input_runtime.textReplacementState().replace(alloc, "/login vercel api-key");
-    try app.input_runtime.picker.beginProviderPickerFlow(alloc, "vercel", "api-key", .api_key);
+    try app.input_runtime.textReplacementState().replace(alloc, "/login vercel api-key ");
+    app.input_runtime.picker.key_field_open = true;
     app.auth.picker_active = true;
     app.auth.picker_stage = .api_key;
 
@@ -16659,7 +16824,7 @@ test "a wait card's Change model over the /login key entry drops its command lin
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     // The pick gives back an empty composer, as Esc on the key field leaves it.
     try std.testing.expectEqualStrings("", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
-    try std.testing.expect(app.input_runtime.picker.provider_picker_stage == .provider);
+    try std.testing.expect(!app.input_runtime.picker.key_field_open);
 }
 
 test "a worker's model picker closes /status, /statusline, and /workspace, and sets the draft aside" {

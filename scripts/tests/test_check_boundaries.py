@@ -1028,6 +1028,10 @@ class ScanTests(unittest.TestCase):
                     f"    _ = @field(w, {LONG_IF_CHAIN});\n"
                     f"    _ = @field(w, {LONG_CAT_CHAIN});\n"
                     "}\n"
+                    # A test and production code on one line: only the code
+                    # in the test is the test's.
+                    'test "same line" {} fn sameLine(w: anytype) void { _ = @field(w, "agent_turn_settings"); }\n'
+                    'fn before() void {} test "after" { _ = @field(w, "agent_turn_settings"); }\n'
                 ),
             }
         )
@@ -1042,9 +1046,9 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b'src/core/session/speed.zig:40:         const s = @field(app.agent().worker, "agent_turn_settings");\n', result.stderr)
         self.assertIn(b"src/core/session/speed.zig:49:     return @field(app.agent().worker, name).fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:52:     _ = @field(w, comptime "agent_turn_settings");\n', result.stderr)
-        for line in (55, 56, 57, 61, 62):
+        for line in (55, 56, 57, 61, 62, 64):
             self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
-        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"speed.zig:58:", b"worker_runtime.zig"):
+        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"speed.zig:58:", b"speed.zig:65:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
 
     def test_only_the_capability_resolver_reads_its_catalog_state(self) -> None:

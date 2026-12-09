@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, type FSWatcher, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
@@ -66,20 +66,29 @@ function slowLaunch(args: string, terminal: SlowTerminal = {}): string {
   return `/bin/sh -c ${shellQuote(launch)}`;
 }
 
+// How often `cursorAnswered` reads the terminal's log.
+const ANSWER_POLL_MS = 25;
+
 // Resolves once the terminal answered fx's cursor query: it has then read
 // every byte fx wrote before the query, and fx waits for that late answer.
-// It waits on the log's change events, not on a timer; the test's own time
-// limit bounds it.
-function cursorAnswered(log: string): { answered: Promise<void>; close: () => void } {
-  const done = () => existsSync(log) && readFileSync(log, "utf8").includes("answer");
-  let watcher: FSWatcher | undefined;
-  const answered = new Promise<void>((resolve) => {
-    watcher = watch(dirname(log), () => {
-      if (done()) resolve();
-    });
-    if (done()) resolve();
-  });
-  return { answered, close: () => watcher?.close() };
+// It waits on the log's state, as `waitForPane` waits on the pane: it reads
+// the log every `ANSWER_POLL_MS` until `timeoutMs`, then fails with the log
+// and the pane. It does not wait on the folder's change events: Bun can
+// report the log's creation and not the write right after it, so a check
+// that ran between the two never ran again. The poll sees the answer within
+// `ANSWER_POLL_MS` of its write, and the terminal holds it for 600 or 900 ms
+// (`SlowTerminal.delayMs`) before fx reads it, so the keys and the paste a
+// test sends right after this still reach fx while it waits.
+async function cursorAnswered(log: string, session: TmuxSession, timeoutMs = TIMEOUT): Promise<void> {
+  const answered = () => existsSync(log) && readFileSync(log, "utf8").includes("answer");
+  const deadline = Date.now() + timeoutMs;
+  while (!answered()) {
+    if (Date.now() >= deadline) {
+      const text = existsSync(log) ? readFileSync(log, "utf8") : "(no log file)";
+      throw new Error(`the terminal did not answer fx's cursor query within ${timeoutMs} ms\nlog:\n${text}\npane:\n${await session.capturePane()}`);
+    }
+    await Bun.sleep(ANSWER_POLL_MS);
+  }
 }
 
 // The text of each prompt fx sent, in order.
@@ -187,7 +196,6 @@ describe("a terminal that answers fx's launch cursor query late", () => {
       mkdirSync(workspace);
       writeFileSync(stderrPath, "");
       const gateway = startFakeGateway([fakeGatewayFinalText("PASTE_ONE_PROMPT"), fakeGatewayFinalText("PASTE_SECOND_PROMPT")]);
-      const terminal = cursorAnswered(log);
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
@@ -201,7 +209,7 @@ describe("a terminal that answers fx's launch cursor query late", () => {
         });
         // The terminal pastes as the person asks while fx waits: bracketed
         // only if fx turned bracketed paste on before its query.
-        await terminal.answered;
+        await cursorAnswered(log, session);
         await session.pasteText("pre L1\nL2 post");
         await session.waitForPane((pane) => pane.includes("L2 post"), TIMEOUT);
         await session.sendKeys("Enter");
@@ -211,7 +219,6 @@ describe("a terminal that answers fx's launch cursor query late", () => {
         expect(prompts).toHaveLength(1);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
-        terminal.close();
         if (session) await session.kill();
         gateway.stop();
         rmSync(root, { recursive: true, force: true });
@@ -232,7 +239,6 @@ describe("a terminal that answers fx's launch cursor query late", () => {
       mkdirSync(workspace);
       writeFileSync(stderrPath, "");
       const gateway = startFakeGateway([fakeGatewayFinalText("AFTER_PASTE_ANSWER")]);
-      const terminal = cursorAnswered(log);
       let session: TmuxSession | null = null;
       try {
         // Only the answer is late, so the keys and the paste reach fx while it waits.
@@ -245,7 +251,7 @@ describe("a terminal that answers fx's launch cursor query late", () => {
           height: 40,
           startupWaitMs: 0,
         });
-        await terminal.answered;
+        await cursorAnswered(log, session);
         await session.sendLiteralText("hello");
         // A bracketed paste, as the terminal sends it with bracketed paste on.
         await session.sendHexBytes(hexBytes("\x1b[200~PASTE-A line\rPASTE-B line\x1b[201~"));
@@ -260,7 +266,6 @@ describe("a terminal that answers fx's launch cursor query late", () => {
         expect(prompts).toHaveLength(1);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
-        terminal.close();
         if (session) await session.kill();
         gateway.stop();
         rmSync(root, { recursive: true, force: true });

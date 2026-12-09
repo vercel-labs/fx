@@ -30,6 +30,7 @@ const terminal_contracts = @import("../../core/terminal/contracts.zig");
 const tool_admission = @import("../../core/tooling/tool_admission.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_repair = @import("../../core/tool_repair/tool_repair.zig");
 const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
 const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
@@ -356,6 +357,82 @@ fn decode_input(
     ctx: tool_dispatch.DispatchContext,
     args_json: []const u8,
 ) tool_dispatch.DispatchError!?tool_dispatch.ToolInput {
+    return decodeInputFor(ctx.allocator, args_json, runnerFieldOn(ctx));
+}
+
+/// Shell's rules for validate-then-repair at intake (`src/core/tool_repair/`).
+pub const input_rules: tool_repair.ToolRules = .{
+    .accepts_fn = acceptsModelInput,
+    .problems_fn = actionFieldProblems,
+    .repair_fn = repairCommandInAction,
+};
+
+/// Whether decode accepts the call. The runner field counts as taken, so a
+/// session without one refuses it at decode with its own text, as before.
+fn acceptsModelInput(_: ?*const anyopaque, scratch: Allocator, args_json: []const u8) Allocator.Error!bool {
+    const decoded = decodeInputFor(scratch, args_json, true) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    } orelse return false;
+    decoded.deinit(scratch);
+    return true;
+}
+
+/// The fields that the call's action does not take, read after the same
+/// elisions decode makes, so a field decode already drops is no problem.
+fn actionFieldProblems(
+    _: ?*const anyopaque,
+    arena: Allocator,
+    object: std.json.ObjectMap,
+    problems: *std.ArrayList(tool_repair.Problem),
+) Allocator.Error!void {
+    const raw_action = object.get("action") orelse return;
+    if (raw_action != .string) return;
+    const action = std.meta.stringToEnum(Action, raw_action.string) orelse return;
+    var view = try object.clone(arena);
+    elideKnownNullFields(&view);
+    elideEmptyFieldsOutsideAction(&view, action);
+    var scratch: ActionFieldCorrectionScratch = .{};
+    defer scratch.deinit(arena);
+    const correction = try actionFieldCorrection(arena, action, view, &scratch, true) orelse return;
+    for (correction.invalid_fields) |name| try problems.append(arena, .{ .field = name, .expected = null });
+}
+
+/// A run whose command line was written as its action, such as
+/// `{"action":"cd src && make"}`, as DeepSeek V4.1 Flash sends. Only text
+/// that cannot be an action name moves: one bare word may be a misspelled
+/// action, so it stays refused (`tests/tla/shell_command/ShellContract.tla`
+/// Exactness).
+fn repairCommandInAction(_: ?*const anyopaque, arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    const action = object.get("action") orelse return null;
+    if (action != .string or std.meta.stringToEnum(Action, action.string) != null) return null;
+    if (!readsAsCommandLine(action.string)) return null;
+    for ([_][]const u8{ "command", "session_id", "chars", "force" }) |name| {
+        const value = object.get(name) orelse continue;
+        if (tool_repair.isAbsentPlaceholder(value) or tool_args.isEmptyArgumentValue(value)) continue;
+        return null;
+    }
+    _ = object.orderedRemove("command");
+    try object.put(arena, "command", action);
+    try object.put(arena, "action", .{ .string = "run" });
+    return "action";
+}
+
+fn readsAsCommandLine(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
+    if (trimmed.len == 0 or trimmed.len > terminal_contracts.max_command_bytes) return false;
+    for (trimmed) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return true;
+    }
+    return false;
+}
+
+fn decodeInputFor(
+    alloc: Allocator,
+    args_json: []const u8,
+    runner_field: bool,
+) tool_dispatch.DispatchError!?tool_dispatch.ToolInput {
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc };
     var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
     defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
@@ -380,7 +457,6 @@ fn decode_input(
 
     var correction_scratch: ActionFieldCorrectionScratch = .{};
     defer correction_scratch.deinit(ctx.allocator);
-    const runner_field = runnerFieldOn(ctx);
     if (try actionFieldCorrection(
         ctx.allocator,
         action,
@@ -610,7 +686,8 @@ fn requestCorrectionFor(
     };
     candidate.yield_time_ms = boundedYieldTime(candidate.action, candidate.yield_time_ms);
     if (argument_problem(candidate)) |problem| {
-        try problems.append(arena, problem);
+        // The field check may have named the same missing field already.
+        if (!containsFieldName(problems.items, problem)) try problems.append(arena, problem);
         repairable = false;
     }
     if (!supports_tty and (canonical.contains("tty") or canonical.contains("shell") or canonical.contains("chars"))) {
@@ -4115,6 +4192,62 @@ test "shell timeout minimum is enforced before correction and execution" {
             },
         }
     }
+}
+
+fn expectShellRepair(arguments: []const u8, expected: ?[]const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const contract: tool_repair.Contract = .{ .fields = &.{
+        .{ .name = "action", .expected = .string, .required = true },
+        .{ .name = "command", .expected = .string },
+        .{ .name = "session_id", .expected = .string },
+        .{ .name = "chars", .expected = .string },
+    } };
+    const outcome = try tool_repair.validateThenRepair(arena_state.allocator(), contract, input_rules, arguments);
+    const wanted = expected orelse return std.testing.expect(outcome == .invalid);
+    if (std.mem.eql(u8, wanted, arguments)) return std.testing.expect(outcome == .valid);
+    try std.testing.expect(outcome == .repaired);
+    try std.testing.expectEqualStrings(wanted, outcome.repaired.arguments_json);
+}
+
+test "shell intake runs a command line DeepSeek wrote as the action, and only then" {
+    // deepseek/deepseek-v4.1-flash-1017 on the AI Gateway sent this shape.
+    try expectShellRepair(
+        "{\"action\": \"cd /w && which uv python3; uv --version 2>&1 | head -2\"}",
+        "{\"action\":\"run\",\"command\":\"cd /w && which uv python3; uv --version 2>&1 | head -2\"}",
+    );
+    // Moving the command makes the placeholder session a field run does not
+    // take, which the next round drops.
+    try expectShellRepair("{\"action\":\"git status\",\"session_id\":\"none\",\"chars\":\"\"}", "{\"action\":\"run\",\"chars\":\"\",\"command\":\"git status\"}");
+    // A valid call keeps its bytes.
+    try expectShellRepair("{\"action\": \"run\", \"command\": \"ls\"}", "{\"action\": \"run\", \"command\": \"ls\"}");
+    // One bare word may be a misspelled action, and a session's fields mean
+    // the call is not a new run.
+    try expectShellRepair("{\"action\":\"execute\"}", null);
+    try expectShellRepair("{\"action\":\"ls\"}", null);
+    try expectShellRepair("{\"action\":\"cd src && make\",\"session_id\":\"shell-1\"}", null);
+    try expectShellRepair("{\"action\":\"cd src && make\",\"command\":\"make\"}", null);
+}
+
+test "shell intake drops a placeholder for a field the action does not take" {
+    // DeepSeek fills every advertised field; "none" means no session.
+    try expectShellRepair(
+        "{\"command\":\"ls\",\"session_id\":\"none\",\"action\":\"run\",\"force\":false,\"chars\":\"\"}",
+        "{\"command\":\"ls\",\"action\":\"run\",\"force\":false,\"chars\":\"\"}",
+    );
+    try expectShellRepair("{\"command\":\"ls\",\"session_id\":\"shell-1\",\"action\":\"run\"}", null);
+}
+
+test "a run with no command gets one clear problem" {
+    // Mish's trace: deepseek/deepseek-v4.1-flash-1017 sent exactly this. No
+    // field holds the command, so nothing can repair it.
+    try expectShellRepair("{\"action\": \"run\"}", null);
+    const correction = try request_correction(std.testing.allocator, "{\"action\": \"run\"}", true);
+    defer std.testing.allocator.free(correction);
+    try std.testing.expectEqualStrings(
+        "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"command is required for run.\"]}}",
+        correction,
+    );
 }
 
 test "shell request correction suggests only unambiguous repairs without executing" {

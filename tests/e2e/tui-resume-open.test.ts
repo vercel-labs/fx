@@ -24,6 +24,7 @@ import {
   fakeShellRun,
   hasEmptyComposer,
   isComposerLine,
+  shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -1539,6 +1540,83 @@ test.skipIf(!tmuxAvailable())(
       await active.kill();
       active = null;
       expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.first]]);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a prompt given to a bare fx --resume waits for the picker and goes to the composer of the session it opens, unsent (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      await saveSessionIn(fixture, fixture.other, "OTHER_START");
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --resume -- FOLDER_PWD`,
+        cwd: fixture.other,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+      });
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes("enter resume") && text.includes("OTHER_START");
+      }, TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes("session resumed: OTHER_START") && (lastComposerLine(text) ?? "").includes("FOLDER_PWD");
+      }, TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a launch prompt that meets text typed before fx started is not sent, and a notice says so (R3.8)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      // The keys reach the terminal before fx starts, so the composer holds
+      // them when the launch prompt would be sent.
+      active = await TmuxSession.create({
+        cmd: `sh -c ${shellQuote(`sleep 2; exec ${shellQuote(FX_BIN)} FOLDER_PWD`)}`,
+        cwd: fixture.other,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+        startupWaitMs: 0,
+      });
+      await active.sendLiteral("TYPED_EARLY");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return (
+          text.includes("the first prompt of the launch was not sent: the composer held text") &&
+          (lastComposerLine(text) ?? "").includes("TYPED_EARLY")
+        );
+      }, TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       passed = true;
     } finally {

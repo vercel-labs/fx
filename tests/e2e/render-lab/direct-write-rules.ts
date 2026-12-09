@@ -94,6 +94,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/workspace/capture_store.zig", "(?:gitEnv|expectRestores|printOutcome|expectExcluded)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/session/session_adapter.zig", "expectLines", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/session/session_sink.zig", "visit", /debug_print/, "tests", "test diagnostics: a boundary test names each source line that goes past the sink, called only from test blocks"),
+  rule("src/acp/server.zig", "(?:reply|expectErrorReply|expectResultReply|expectStopReason|expectNoHeldReadWaitedOut)", /debug_print/, "tests", "test diagnostics: the held keychain fixture's methods print the reply that a check did not expect, called only from test blocks"),
   rule("src/core/workspace/turn_capture.zig", "runGit", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/app/trace_report.zig", "(?:parse|nth|fieldProblem|expectStartsWith|expectEndsWith|expectNotIn)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/shared/self_exe.zig", "requireInstalledForTest", /debug_print/, "tests", "test diagnostics: the build message runs only in test builds"),
@@ -115,6 +116,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/session_manager/api.zig", "expectWaitEndsAtBudget", /debug_print/, "tests", "test diagnostics: a helper of the test-only api_tests struct"),
   rule("src/core/tooling/tool_presentation.zig", "checkStreamedArguments", /debug_print/, "tests", "test diagnostics: names the fuzzed arguments, called only from a fuzz test"),
   rule("src/tools/capabilities/toolbox.zig", "expectScratchStaysOutOfTurn", /debug_print/, "tests", "test diagnostics"),
+  rule("src/ui/assistant/pacer.zig", "(?:fuzzSgrState|expectOpensRestoreSgrState)", /debug_print/, "tests", "test diagnostics: names the fuzzed SGR text or the reopen bytes, called only from test blocks"),
 ];
 
 /**
