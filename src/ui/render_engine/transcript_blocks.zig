@@ -709,11 +709,12 @@ fn scanToolStatusLine(text: []const u8, start: usize, max_width: usize) ToolStat
 
 /// Where the row that leaves out the character ending at `unit_end` hands
 /// over to the next row, and whether a line break ends it. The zero-width
-/// marks on the character go out with it, the style and link ends right
-/// after it end what came before it, so the next row takes back the state
-/// after them and does not write them, and a line break right after them
-/// ends this row, so it draws no blank row of its own. `scanNoticeLine`
-/// keeps the same bytes with a character it forces onto a row.
+/// marks on the character go out with it; the style and link ends right
+/// after it end what came before it, so this row writes them
+/// (`appendToolStatusRowText`) and the next row takes back the state after
+/// them; and a line break right after them ends this row, so it draws no
+/// blank row of its own. `scanNoticeLine` keeps the same bytes with a
+/// character it forces onto a row.
 fn omittedUnitRowEnd(text: []const u8, unit_end: usize) struct { next: usize, hard_break: bool } {
     var next = unit_end;
     while (next < text.len) {
@@ -1323,8 +1324,9 @@ fn formatFullToolStatus(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
             const link = try appendToolStatusRowBreak(alloc, &out, text[0..row_end], text[0..start], indent);
             if (link) |opener| try out.appendSlice(alloc, opener);
         }
-        row_end = @max(line.end, start);
-        start = try appendToolStatusRowText(alloc, &out, text, start, line);
+        const row = try appendToolStatusRowText(alloc, &out, text, start, line);
+        row_end = row.state_end;
+        start = row.next;
         continuation = true;
 
         if (line.hard_break and start == text.len) try out.append(alloc, '\n');
@@ -1332,19 +1334,41 @@ fn formatFullToolStatus(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-/// Writes the row that `line` scanned from `start` and returns where the next
-/// row starts. A character the row has no room for draws as `?`, so the row
-/// stands for it, in its style and link, and is never blank; a row that takes
-/// nothing draws its first character as `?` and goes past it. The two forms
-/// that keep all of a tool row's text, the expanded row and the full
+/// Where a row that `appendToolStatusRowText` wrote hands over: the escapes
+/// it wrote are those of the text up to `state_end`, and the next row starts
+/// at `next`.
+const ToolStatusRowEnd = struct { state_end: usize, next: usize };
+
+/// Writes the row that `line` scanned from `start`. A character the row has
+/// no room for draws as `?`, so the row stands for it, in its style and link,
+/// and is never blank, and the style and link ends that go out with it end
+/// the row, so they hold also when the character ends the text; a row that
+/// takes nothing draws its first character as `?` and goes past it. The two
+/// forms that keep all of a tool row's text, the expanded row and the full
 /// transcript's, write their rows through it.
-fn appendToolStatusRowText(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, start: usize, line: ToolStatusLine) !usize {
+fn appendToolStatusRowText(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, start: usize, line: ToolStatusLine) !ToolStatusRowEnd {
     try out.appendSlice(alloc, text[start..line.end]);
-    if (line.omitted_rune) try out.append(alloc, '?');
-    if (line.next > start) return line.next;
-    if (line.end > start) return line.end;
+    if (line.omitted_rune) {
+        try out.append(alloc, '?');
+        try appendLeftOutEnds(alloc, out, text[line.end..line.next]);
+        return .{ .state_end = line.next, .next = line.next };
+    }
+    if (line.next > start) return .{ .state_end = @max(line.end, start), .next = line.next };
+    if (line.end > start) return .{ .state_end = line.end, .next = line.end };
     try out.append(alloc, '?');
-    return start + display_width.displayUnitAt(text, start).byte_len;
+    return .{ .state_end = start, .next = start + display_width.displayUnitAt(text, start).byte_len };
+}
+
+/// Writes the escapes among `taken`, the bytes that a row took out with the
+/// character it left out (`omittedUnitRowEnd`): the style and link ends
+/// right after it. Its marks and the line break after them are not written.
+fn appendLeftOutEnds(alloc: Allocator, out: *std.ArrayList(u8), taken: []const u8) !void {
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, taken, index, 0x1b)) |escape| {
+        const end = display_width.ansiSequenceEnd(taken, escape);
+        if (sequenceEndsStyles(taken[escape..end])) try out.appendSlice(alloc, taken[escape..end]);
+        index = end;
+    }
 }
 
 /// Word-wraps one expanded tool row for the full transcript without dropping
@@ -1388,15 +1412,15 @@ pub fn wrapFullToolStatus(
             }
             if (link) |opener| try out.appendSlice(alloc, opener);
         }
-        const next = try appendToolStatusRowText(alloc, &out, text, start, line);
-        if (trackToolStatusStyle(&style, text[start..next])) styled = true;
+        const row = try appendToolStatusRowText(alloc, &out, text, start, line);
+        if (trackToolStatusStyle(&style, text[start..row.next])) styled = true;
         // The row's own bytes decide what it closes; the bytes the break
         // skips, its spaces and the openers before them, still set what the
         // next row takes back.
         row_end_link = link;
-        updateNoticeHyperlinkState(text[start..@max(line.end, start)], &row_end_link);
-        updateNoticeHyperlinkState(text[start..next], &link);
-        start = next;
+        updateNoticeHyperlinkState(text[start..row.state_end], &row_end_link);
+        updateNoticeHyperlinkState(text[start..row.next], &link);
+        start = row.next;
         continuation = true;
 
         if (line.hard_break and start == text.len) try out.append(alloc, '\n');
@@ -5708,6 +5732,111 @@ test "a wide character left out of a tool status row takes its marks, its ends, 
             drawn += 1;
         }
         try std.testing.expectEqual(@as(usize, 2), drawn);
+    };
+}
+
+/// A tool row's rows in each form with no room for a wide character on a
+/// row: the expanded row and the full transcript's at one column, and the
+/// full transcript's at five, where its detail indent leaves one.
+const LeftOutRowForm = enum {
+    full,
+    wrap,
+    wrap_indented,
+
+    fn cols(form: LeftOutRowForm) u16 {
+        return if (form == .wrap_indented) 5 else 1;
+    }
+
+    /// The text before the character that fills a row of its own: none
+    /// leaves the character first, `a` puts it on a continuation row.
+    fn leads(form: LeftOutRowForm) []const []const u8 {
+        return if (form == .wrap_indented) &.{"hello"} else &.{ "", "a" };
+    }
+
+    fn render(form: LeftOutRowForm, alloc: Allocator, text: []const u8) ![]u8 {
+        return switch (form) {
+            .full => formatFullToolStatus(alloc, text, 1),
+            .wrap => wrapFullToolStatus(alloc, text, 1, ""),
+            .wrap_indented => wrapFullToolStatus(alloc, text, 5, "    "),
+        };
+    }
+};
+
+/// An opener before the left-out character and the end right after it.
+const LeftOutStyle = struct { open: []const u8, end: []const u8 };
+const left_out_styles = [_]LeftOutStyle{
+    .{ .open = "\x1b]8;;https://example.com\x1b\\", .end = notice_osc8_close },
+    .{ .open = "\x1b[31m", .end = "\x1b[39m" },
+    .{ .open = "\x1b[1m", .end = "\x1b[22m" },
+    .{ .open = "\x1b[1;31m", .end = "\x1b[0m" },
+};
+
+/// Fails unless `rendered`, a tool row's rows, leaves no link, color, or bold
+/// open for the transcript entry after it, which draws `Z`.
+fn expectNextEntryPlain(alloc: Allocator, rendered: []const u8, cols: u16) !void {
+    const joined = try std.mem.concat(alloc, u8, &.{ rendered, if (std.mem.endsWith(u8, rendered, "\n")) "Z" else "\nZ" });
+    defer alloc.free(joined);
+    const fed = try std.mem.replaceOwned(u8, alloc, joined, "\n", "\r\n");
+    defer alloc.free(fed);
+    const height: u16 = 16;
+    var grid = try vt_emulator.Grid.init(alloc, cols, height);
+    defer grid.deinit();
+    try grid.feed(fed);
+    for (1..height + 1) |row| {
+        const cell = grid.cellAt(@intCast(row), 1).?;
+        if (cell.codepoint != 'Z') continue;
+        try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+        try std.testing.expect(cell.style.fg.eql(.default));
+        try std.testing.expect(!cell.style.flags.bold);
+        return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "a left-out wide character's style and link ends end its row, also when they finish the text" {
+    // From #5193's review: the row that left the character out took the
+    // ends right after it, wrote none of them, and left them to the next
+    // row. When the character and its ends finished the text, with or
+    // without a line break, no row came, and the link or the style ran on
+    // into the next transcript entry.
+    const alloc = std.testing.allocator;
+    for ([_]LeftOutRowForm{ .full, .wrap, .wrap_indented }) |form| for (form.leads()) |lead| for (left_out_styles) |style| {
+        for ([_][]const u8{ "", "\u{0301}" }) |mark| for ([_][]const u8{ "", "\n", "\r\n" }) |tail| {
+            const text = try std.mem.concat(alloc, u8, &.{ style.open, lead, "\u{6f22}", mark, style.end, tail });
+            defer alloc.free(text);
+            const out = try form.render(alloc, text);
+            defer alloc.free(out);
+            errdefer std.debug.print("{t} at {d}: \"{f}\" -> \"{f}\"\n", .{ form, form.cols(), std.zig.fmtString(text), std.zig.fmtString(out) });
+            try expectRowsLinkTheirOwnText(out);
+            try expectNextEntryPlain(alloc, out, form.cols());
+        };
+    };
+}
+
+test "the row that leaves out a wide character writes its ends once" {
+    // Each row that holds the link opens and closes it once, and the row of
+    // the character's `?` writes the end once after it, whether the text
+    // goes on or not. A row break's own reset comes before the row's text.
+    const alloc = std.testing.allocator;
+    for ([_]LeftOutRowForm{ .full, .wrap, .wrap_indented }) |form| for (form.leads()) |lead| for (left_out_styles) |style| {
+        for ([_][]const u8{ "", "ab", "\nab" }) |tail| {
+            const text = try std.mem.concat(alloc, u8, &.{ style.open, lead, "\u{6f22}", style.end, tail });
+            defer alloc.free(text);
+            const out = try form.render(alloc, text);
+            defer alloc.free(out);
+            errdefer std.debug.print("{t} at {d}: \"{f}\" -> \"{f}\"\n", .{ form, form.cols(), std.zig.fmtString(text), std.zig.fmtString(out) });
+            var marked_rows: usize = 0;
+            var rows = std.mem.splitScalar(u8, out, '\n');
+            while (rows.next()) |row| {
+                const opens = std.mem.count(u8, row, "\x1b]8;;https");
+                try std.testing.expect(opens <= 1);
+                try std.testing.expectEqual(opens, std.mem.count(u8, row, notice_osc8_close));
+                const mark = std.mem.findScalar(u8, row, '?') orelse continue;
+                marked_rows += 1;
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, row[mark + 1 ..], style.end));
+            }
+            try std.testing.expectEqual(@as(usize, 1), marked_rows);
+        }
     };
 }
 
