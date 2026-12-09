@@ -1,5 +1,6 @@
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
+const change_tracker = @import("../workspace/change_tracker.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -1484,16 +1485,11 @@ pub fn Runtime(comptime App: type) type {
             var carried = agent.session_persistence.next_session_preferences;
             agent.session_persistence.next_session_preferences = null;
             defer if (carried) |*value| value.deinit(app.alloc);
-            const keeps_process_model = runsProcessModel(app, agent);
-            const run_model = try laterInstanceRunModel(app, agent);
-            defer if (run_model) |model| app.alloc.free(model);
+            const run_pair = try laterInstanceRunPair(app, agent);
+            defer if (run_pair) |pair| app.alloc.free(pair.model);
             try beginFresh(app, agent, .later, carried);
             enableSessionStores(app, agent);
-            // An instance launched after the first runs its session's model,
-            // so the --model or FX_MODEL it ran is laid over it again; the
-            // first keeps the app's selection across sessions.
-            if (keeps_process_model) try applyProcessModelOverride(app, agent);
-            if (run_model) |model| try keepRunModel(app, agent, model);
+            if (run_pair) |pair| try keepRunPair(app, agent, pair);
             try finishLiveSessionTransition(app);
             try noteStoppedSubagentTasks(app, agent);
             noteSwitchDroppedPrompts(app, agent);
@@ -1603,30 +1599,29 @@ pub fn Runtime(comptime App: type) type {
             return agent.session_persistence.session_preferences != null;
         }
 
-        /// Whether `agent`, an instance launched after the first, runs the
-        /// model `--model` or `FX_MODEL` chose, not one picked since with
-        /// `/model`.
-        fn runsProcessModel(app: *App, agent: *AppAgent) bool {
-            if (!isLaterInstance(app, agent)) return false;
-            return provider_runtime.runsProcessModel(app, agent);
-        }
-
-        /// The model a later instance runs, copied, for a fresh session that
-        /// saved no model (`keepRunModel`); null for the first. Caller owns it.
-        fn laterInstanceRunModel(app: *App, agent: *AppAgent) !?[]u8 {
+        /// The provider and model a later instance runs, its model copied,
+        /// for the fresh session it starts next (`keepRunPair`); null for the
+        /// first. Caller owns the model.
+        fn laterInstanceRunPair(app: *App, agent: *AppAgent) !?session_codec.ProviderModel {
             if (!isLaterInstance(app, agent)) return null;
-            return try app.alloc.dupe(u8, provider_runtime.modelOf(app, agent));
+            return .{
+                .provider = provider_runtime.providerOf(app, agent),
+                .model = try app.alloc.dupe(u8, provider_runtime.modelOf(app, agent)),
+            };
         }
 
-        /// A later instance's fresh session that saved no model
-        /// (`session_codec.no_model`) runs `model`, the one the instance ran,
-        /// as the first instance keeps the app's selection across sessions.
-        fn keepRunModel(app: *App, agent: *AppAgent, model: []const u8) !void {
+        /// A later instance's fresh session runs `pair`, the provider and
+        /// model the instance ran: the settings' model for a session that
+        /// saved none, `--model`, `--provider`, FX_MODEL, FX_PROVIDER, or a
+        /// pick, as the first instance keeps the app's selection across
+        /// sessions. The session saves the pair it carried
+        /// (`commitRuntimePreferences`).
+        fn keepRunPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) !void {
             const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            if (!session_codec.isNoModel(preferences.model)) return;
-            const owned = try app.alloc.dupe(u8, model);
+            const owned = try app.alloc.dupe(u8, pair.model);
             app.alloc.free(preferences.model);
             preferences.model = owned;
+            preferences.provider = pair.provider;
         }
 
         fn releaseLiveSessionTransitionHold(app: *App, agent: *AppAgent) void {
@@ -2352,6 +2347,9 @@ pub fn Runtime(comptime App: type) type {
             /// The agent's diff id when the replay began: the projection
             /// numbers its diffs from it.
             first_diff_id: u32,
+            /// The edits the opening session made, which the agent's tracker
+            /// takes when the session installs.
+            resumed_edits: change_tracker.ChangeTracker = .{},
             notice_written: bool = false,
             has_prior_turns: bool = false,
             next: usize = 0,
@@ -2390,6 +2388,7 @@ pub fn Runtime(comptime App: type) type {
             fn destroy(state: *anyopaque) void {
                 const self: *PickerReplay = @ptrCast(@alignCast(state));
                 self.projection.deinit();
+                self.resumed_edits.deinit(std.heap.c_allocator);
                 self.labels.deinit(self.alloc);
                 self.display.deinit(self.alloc);
                 self.alloc.destroy(self);
@@ -2407,6 +2406,7 @@ pub fn Runtime(comptime App: type) type {
                 .labels = &replay.labels,
                 .agent = agent,
                 .session = task.session,
+                .resumed_edits = &replay.resumed_edits,
             };
             // A saved call's relative path names a file here only when the
             // session never ran elsewhere.
@@ -2468,6 +2468,7 @@ pub fn Runtime(comptime App: type) type {
                 const held = replay.?;
                 if (held.display.present) try setCachedSessionTitle(app, agent, held.display.title);
                 try app.installResumeProjection(agent, &held.projection, task.holds_previous_cycle);
+                if (resumedEditsOf(agent)) |tracker| tracker.adoptResumedPaths(std.heap.c_allocator, &held.resumed_edits);
                 setResumedArchiveBoundary(agent, task.holds_previous_cycle);
                 debug_trace.logf("session", "event=picker_open_installed session={s} turns={d} read_us={d} replay_us={d} longest_slice_us={d} finalize_us={d} total_us={d}", .{
                     v2.id(),
@@ -2486,7 +2487,7 @@ pub fn Runtime(comptime App: type) type {
                 defer display.deinit(app.alloc);
                 var labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
                 defer labels.deinit(app.alloc);
-                var sink = LiveHistorySink(App){ .app = app, .agent = agent };
+                var sink = LiveHistorySink(App){ .app = app, .agent = agent, .resumed_edits = resumedEditsOf(agent) };
                 _ = try replayWithResumeNotice(app, agent, &sink, &display, .session, resumed.state.history, &labels);
             }
             if (comptime @hasDecl(App, "restoreSessionCredential")) {
@@ -3295,6 +3296,7 @@ pub fn Runtime(comptime App: type) type {
                     .projection = &projection,
                     .labels = &historical_labels,
                     .agent = agent,
+                    .resumed_edits = resumedEditsOf(agent),
                 };
                 const holds_previous = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
                 const projection_finished_ns = io_mod.nanoTimestamp();
@@ -3314,7 +3316,7 @@ pub fn Runtime(comptime App: type) type {
                     },
                 );
             } else {
-                var sink = LiveHistorySink(App){ .app = app, .agent = agent };
+                var sink = LiveHistorySink(App){ .app = app, .agent = agent, .resumed_edits = resumedEditsOf(agent) };
                 _ = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
             }
             if (comptime @hasDecl(App, "restoreSessionCredential")) {
@@ -3374,6 +3376,9 @@ pub fn Runtime(comptime App: type) type {
         /// Lists the first page for `scope` and the composer's text from the
         /// held catalog, refreshing a stale or missing catalog in the background.
         fn listSessionPicker(app: *App, agent: *AppAgent, scope: SessionPickerScope) !void {
+            // The question is about a row of the list it asked on, so a new
+            // list drops it, as a move off the row does.
+            agent.session_persistence.session_picker_open.dropQuestion("list_reloaded");
             var picker = &agent.session_persistence.session_picker;
             const previous_generation = picker.generation;
             picker.deinit(app.alloc);
@@ -4275,10 +4280,9 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.v2) |v2| {
                 if (result.session_error != null) return result;
                 const preferences = agent.session_persistence.session_preferences orelse return result;
-                // An instance launched after the first runs this run's model
-                // in its preferences: the --model or FX_MODEL one, or the one
-                // it takes for a session that saved no model. The session
-                // keeps its own pair unless this change picked a model.
+                // An instance launched after the first runs this run's pair
+                // in its preferences (`keepRunPair`). The session keeps its
+                // own pair unless this change picked a model.
                 var without_run_model: ?session_codec.DurableSessionPreferences = null;
                 defer if (without_run_model) |*value| value.deinit(app.alloc);
                 if (patch.model == null and isLaterInstance(app, agent)) {
@@ -4995,6 +4999,9 @@ pub fn Runtime(comptime App: type) type {
                 app: *SinkApp,
                 /// Whose history this is, for the names of its MCP calls.
                 agent: ?*AppAgent = null,
+                /// Keeps the paths of the edits replayed, when this replay
+                /// opens the session (see `recordResumedEdit`).
+                resumed_edits: ?*change_tracker.ChangeTracker = null,
 
                 const Self = @This();
 
@@ -5210,6 +5217,9 @@ pub fn Runtime(comptime App: type) type {
                 /// The session the history comes from, when it is not yet
                 /// the agent's open one: the picker's open replays first.
                 session: ?*session_adapter.Session = null,
+                /// Keeps the paths of the edits replayed, when this replay
+                /// opens the session (see `recordResumedEdit`).
+                resumed_edits: ?*change_tracker.ChangeTracker = null,
 
                 const Self = @This();
 
@@ -6797,6 +6807,25 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
+        /// The `@` picker lists the files a resumed session edited as recent.
+        /// Only a replay that opens the session keeps them: a replay of an
+        /// older cycle or of a subagent's view has no `resumed_edits`, and the
+        /// picker's open keeps them apart until it installs the session
+        /// (`tests/tla/session_picker/SessionOpen.tla` OldKeptUntilInstall).
+        fn recordResumedEdit(sink: anytype, path: []const u8) void {
+            if (comptime !@hasField(@TypeOf(sink.*), "resumed_edits")) return;
+            const tracker = sink.resumed_edits orelse return;
+            tracker.recordResumedEdit(std.heap.c_allocator, path) catch |err| {
+                // Without it the picker lists this file in its usual place.
+                debug_trace.logf("session", "resumed edit not listed as recent err={s}", .{@errorName(err)});
+            };
+        }
+
+        fn resumedEditsOf(agent: *AppAgent) ?*change_tracker.ChangeTracker {
+            if (comptime !agents.hasAgentField(App, "change_tracker")) return null;
+            return &agent.change_tracker;
+        }
+
         fn writeCommittedFilePresentation(
             app: *App,
             agent: *AppAgent,
@@ -6805,8 +6834,9 @@ pub fn Runtime(comptime App: type) type {
             result: types.PersistedToolResult,
         ) !bool {
             const presentation = result.committed_file_presentation orelse return false;
-            if (!showsCommittedFilePresentation(call, result) or
-                !@hasDecl(App, "preparePersistedFileDiff") or
+            if (!showsCommittedFilePresentation(call, result)) return false;
+            recordResumedEdit(sink, presentation.path);
+            if (!@hasDecl(App, "preparePersistedFileDiff") or
                 !@hasDecl(App, "registerAndEmitDiffBlock")) return false;
 
             // Spilled snapshots stay on disk: the transcript renders the inline
