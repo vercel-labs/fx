@@ -13787,7 +13787,7 @@ describe("fx login team picker on a hung-up terminal", () => {
 describe("fx login Token Pass status", () => {
   function startCliLoginIssuer(
     team: { id: string; slug: string; name: string; limited?: boolean; limitedBy?: string[]; saml?: { enforced: boolean } },
-    options: { teamsStatus?: number; expiresIn?: number; revokeStatus?: number } = {},
+    options: { teamsStatus?: number; expiresIn?: number; revokeStatus?: number; noTeams?: boolean } = {},
   ) {
     const revocations: RevocationForm[] = [];
     const server = Bun.serve({
@@ -13825,7 +13825,7 @@ describe("fx login Token Pass status", () => {
         }
         if (url.pathname === "/v2/teams") {
           if (options.teamsStatus) return new Response("teams unavailable", { status: options.teamsStatus });
-          return Response.json({ teams: [team] });
+          return Response.json({ teams: options.noTeams ? [] : [team] });
         }
         if (url.pathname === "/oauth/revoke") {
           revocations.push(await readRevocationForm(request));
@@ -14115,20 +14115,50 @@ describe("fx login Token Pass status", () => {
     }
   }, TIMEOUT);
 
-  /** A gateway whose model list answers the new login's token with `status`, and serves every other token. */
-  function startGatewayRefusingNewLogin(status: number) {
+  /** A gateway whose model list answers the new login's token with `reply`, and serves every other token. */
+  function startGatewayAnsweringNewLogin(reply: () => Response | unknown[]) {
     const modelRequests: Array<{ authorization: string | null; teamId: string | null }> = [];
     const gateway = startFakeGateway([], {
       models: (request: Request) => {
         const authorization = request.headers.get("authorization");
         modelRequests.push({ authorization, teamId: new URL(request.url).searchParams.get("teamId") });
-        if (authorization === "Bearer cli-login-token" && status !== 200) {
-          return Response.json({ error: { message: "Forbidden for this team" } }, { status });
-        }
+        if (authorization === "Bearer cli-login-token") return reply();
         return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
       },
     });
     return { gateway, modelRequests };
+  }
+
+  /** A gateway whose model list answers the new login's token with `status`, and serves every other token. */
+  function startGatewayRefusingNewLogin(status: number) {
+    return startGatewayAnsweringNewLogin(() =>
+      status === 200
+        ? [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }]
+        : Response.json({ error: { message: "Forbidden for this team" } }, { status }),
+    );
+  }
+
+  /** A gateway that sends the headers of a model list and closes before the body ends, counting the requests. */
+  async function startCutOffGateway() {
+    let requests = 0;
+    const server = createServer((socket) => {
+      socket.once("data", () => {
+        requests += 1;
+        socket.end('HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 4096\r\n\r\n{"data":[{"id":');
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as { port: number };
+    return { baseUrl: `http://127.0.0.1:${port}`, requests: () => requests, stop: () => server.close() };
+  }
+
+  /** An address where nothing listens, so each connection is refused. */
+  async function refusedAddress() {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as { port: number };
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    return `http://127.0.0.1:${port}`;
   }
 
   function cliLoginEnv(home: string, issuerUrl: string, gatewayUrl: string) {
@@ -14144,13 +14174,15 @@ describe("fx login Token Pass status", () => {
   }
 
   for (const refusal of [
-    { status: 403, why: "the new login has no access to the team (HTTP 403)" },
-    { status: 402, why: "AI Gateway refused the team (HTTP 402)" },
+    { name: "403", reply: () => Response.json({ error: { message: "Forbidden" } }, { status: 403 }), why: "the new login has no access to the team (HTTP 403)" },
+    { name: "402", reply: () => Response.json({ error: { message: "Payment required" } }, { status: 402 }), why: "AI Gateway refused the team (HTTP 402)" },
+    { name: "401", reply: () => Response.json({ error: { message: "Unauthorized" } }, { status: 401 }), why: "AI Gateway did not accept the new login for the team (HTTP 401)" },
+    { name: "an empty model list", reply: () => [], why: "AI Gateway lists no models for the team" },
   ]) {
-    test(`fx login vercel keeps the earlier login byte for byte when AI Gateway refuses the new login's team with ${refusal.status}, and says why`, async () => {
+    test(`fx login vercel keeps the earlier login byte for byte when AI Gateway refuses the new login's team with ${refusal.name}, and says why`, async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-refused-")));
       const issuer = startCliLoginIssuer({ id: "team_denied", slug: "denied-team", name: "Denied Team" });
-      const { gateway, modelRequests } = startGatewayRefusingNewLogin(refusal.status);
+      const { gateway, modelRequests } = startGatewayAnsweringNewLogin(refusal.reply);
       try {
         writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
         const authPath = join(home, ".fx", "auth.json");
@@ -14195,20 +14227,86 @@ describe("fx login Token Pass status", () => {
     }
   }, TIMEOUT);
 
-  test("fx login vercel saves the new login when AI Gateway does not answer for its team, as a passing failure refuses no team", async () => {
-    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-busy-")));
+  /** Runs `fx login` with a saved login and `gatewayUrl` as AI Gateway, and checks that fx kept the saved login, signed out the new one, and said `stderr`. */
+  async function expectEarlierLoginKept(gatewayUrl: string, stderr: string) {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-unchecked-")));
     const issuer = startCliLoginIssuer({ id: "team_busy", slug: "busy-team", name: "Busy Team" });
-    const { gateway, modelRequests } = startGatewayRefusingNewLogin(503);
     try {
       writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
+      const authPath = join(home, ".fx", "auth.json");
+      const before = readFileSync(authPath, "utf8");
+      const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gatewayUrl) });
+      expect({ code: r.code, stderr: r.stderr }).toEqual({ code: 1, stderr });
+      expect(readFileSync(authPath, "utf8")).toBe(before);
+      expect(r.stdout).not.toContain("Signed in to Vercel.");
+      expect(issuer.revocations.map((form) => form.token)).toContain("cli-refresh-token");
+    } finally {
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  const NOT_ANSWERED =
+    "fx login: fx could not check Busy Team (busy-team) for the new login: AI Gateway did not answer, or fx could not read its answer, so fx kept your earlier login. Try fx login again later.\n";
+
+  for (const status of [429, 503]) {
+    test(`fx login vercel keeps the earlier login when AI Gateway answers the new login's team check with ${status} on every try`, async () => {
+      const { gateway, modelRequests } = startGatewayRefusingNewLogin(status);
+      try {
+        await expectEarlierLoginKept(
+          gateway.baseUrl,
+          `fx login: fx could not check Busy Team (busy-team) for the new login: AI Gateway answered HTTP ${status} on every try, so fx kept your earlier login. Try fx login again later.\n`,
+        );
+        // Both tries of the check, and no model list after it.
+        expect(modelRequests).toEqual([
+          { authorization: "Bearer cli-login-token", teamId: "team_busy" },
+          { authorization: "Bearer cli-login-token", teamId: "team_busy" },
+        ]);
+      } finally {
+        gateway.stop();
+      }
+    }, TIMEOUT);
+  }
+
+  test("fx login vercel keeps the earlier login when the new login's team check gets a model list fx cannot read", async () => {
+    const { gateway, modelRequests } = startGatewayAnsweringNewLogin(
+      () => new Response("not json", { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    try {
+      await expectEarlierLoginKept(gateway.baseUrl, NOT_ANSWERED);
+      expect(modelRequests).toHaveLength(2);
+    } finally {
+      gateway.stop();
+    }
+  }, TIMEOUT);
+
+  test("fx login vercel keeps the earlier login when the new login's team check gets a cut-off model list", async () => {
+    const gateway = await startCutOffGateway();
+    try {
+      await expectEarlierLoginKept(gateway.baseUrl, NOT_ANSWERED);
+      expect(gateway.requests()).toBe(2);
+    } finally {
+      gateway.stop();
+    }
+  }, TIMEOUT);
+
+  test("fx login vercel keeps the earlier login when AI Gateway refuses the connection for the new login's team check", async () => {
+    await expectEarlierLoginKept(await refusedAddress(), NOT_ANSWERED);
+  }, TIMEOUT);
+
+  test("fx login vercel keeps the earlier login when Vercel lists no team for the new login", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-no-team-")));
+    const issuer = startCliLoginIssuer({ id: "team_none", slug: "none", name: "None" }, { noTeams: true });
+    const { gateway, modelRequests } = startGatewayRefusingNewLogin(200);
+    try {
+      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
+      const authPath = join(home, ".fx", "auth.json");
+      const before = readFileSync(authPath, "utf8");
       const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
-      // The model list that follows the save fails as before.
-      expect(r.code).toBe(1);
-      expect(r.stderr).not.toContain("fx kept your earlier login");
-      const saved = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
-      expect(saved.team_id).toBe("team_busy");
-      // Both tries of the check, then the model list after the save.
-      expect(modelRequests.filter((request) => request.authorization === "Bearer cli-login-token").length).toBeGreaterThanOrEqual(3);
+      expect({ code: r.code, stderr: r.stderr }).toEqual({ code: 1, stderr: "fx login: Vercel lists no team for the new login, so fx kept your earlier login.\n" });
+      expect(readFileSync(authPath, "utf8")).toBe(before);
+      expect(modelRequests).toEqual([]);
+      expect(issuer.revocations.map((form) => form.token)).toContain("cli-refresh-token");
     } finally {
       gateway.stop();
       issuer.stop();

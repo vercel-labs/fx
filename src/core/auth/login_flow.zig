@@ -1759,6 +1759,9 @@ pub fn newLoginKeptText(alloc: Allocator, target: ?Team) Allocator.Error![]u8 {
     const name = text_utils.terminalSafe(team.name);
     const slug = text_utils.terminalSafe(team.slug);
     const prefix = "{f} ({f}) cannot use AI Gateway: ";
+    const not_checked = "fx could not check {f} ({f}) for the new login: ";
+    const not_answered = "AI Gateway did not answer, or fx could not read its answer, so ";
+    const try_again = " Try fx login again later.";
     return switch (team.state) {
         .refused => |refused| switch (refused.reason) {
             .no_access => alloc.print(prefix ++ "the new login has no access to the team (HTTP {d}). " ++ kept, .{ name, slug, refused.http_status }),
@@ -1767,7 +1770,12 @@ pub fn newLoginKeptText(alloc: Allocator, target: ?Team) Allocator.Error![]u8 {
             .refused => alloc.print(prefix ++ "AI Gateway refused the team (HTTP {d}). " ++ kept, .{ name, slug, refused.http_status }),
         },
         .needs_team_sign_in => |needs| alloc.print("{f} ({f}) needs its own {s}sign-in for the new login, so " ++ kept ++ " Choose the team in the /login team list of fx to sign in to it.", .{ name, slug, if (needs.saml) "SAML " else "" }),
-        .usable, .unchecked, .busy => alloc.print("The new login was not saved for {f} ({f}), so " ++ kept, .{ name, slug }),
+        .busy => |busy| if (busy.http_status != 0)
+            alloc.print(not_checked ++ "AI Gateway answered HTTP {d} on every try, so " ++ kept ++ try_again, .{ name, slug, busy.http_status })
+        else
+            alloc.print(not_checked ++ not_answered ++ kept ++ try_again, .{ name, slug }),
+        .unchecked => alloc.print(not_checked ++ not_answered ++ kept ++ try_again, .{ name, slug }),
+        .usable => alloc.print("The new login was not saved for {f} ({f}), so " ++ kept, .{ name, slug }),
     };
 }
 
@@ -5866,6 +5874,9 @@ test "the words for a kept login name the team, why AI Gateway will not serve it
         .{ .state = .{ .refused = .{ .reason = .refused, .http_status = 402 } }, .want = "Labs (labs) cannot use AI Gateway: AI Gateway refused the team (HTTP 402). fx kept your earlier login." },
         .{ .state = .{ .needs_team_sign_in = .{ .saml = true } }, .want = "Labs (labs) needs its own SAML sign-in for the new login, so fx kept your earlier login. Choose the team in the /login team list of fx to sign in to it." },
         .{ .state = .{ .needs_team_sign_in = .{ .saml = false } }, .want = "Labs (labs) needs its own sign-in for the new login, so fx kept your earlier login. Choose the team in the /login team list of fx to sign in to it." },
+        .{ .state = .{ .busy = .{ .http_status = 503 } }, .want = "fx could not check Labs (labs) for the new login: AI Gateway answered HTTP 503 on every try, so fx kept your earlier login. Try fx login again later." },
+        .{ .state = .{ .busy = .{ .http_status = 0 } }, .want = "fx could not check Labs (labs) for the new login: AI Gateway did not answer, or fx could not read its answer, so fx kept your earlier login. Try fx login again later." },
+        .{ .state = .unchecked, .want = "fx could not check Labs (labs) for the new login: AI Gateway did not answer, or fx could not read its answer, so fx kept your earlier login. Try fx login again later." },
     }) |case| {
         var team: Team = .{ .id = @constCast("team_labs"), .slug = @constCast("labs"), .name = @constCast("Labs") };
         team.state = case.state;
