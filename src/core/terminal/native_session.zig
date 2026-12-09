@@ -21,7 +21,6 @@ const self_exe = @import("../shared/self_exe.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
 const stream_mask = @import("../shared/stream_mask.zig");
-const child_env = @import("../child_env/child_env.zig");
 
 const Allocator = std.mem.Allocator;
 
