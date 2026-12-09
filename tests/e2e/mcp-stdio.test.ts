@@ -2485,6 +2485,55 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     await expectFixtureProcessesExited(readWire(root.wireLogPath));
   }, 30_000);
 
+  // `env_secrets` (src/core/config/env_secrets.zig): the variables a stdio
+  // server inherits follow the rule, and a `${VAR}` in its config always
+  // reaches it, even a name the rule removes.
+  for (const rule of [{ name: "off", settings: {}, on: false }, { name: "on", settings: { env_secrets: { remove: true } }, on: true }]) {
+    test(`with env_secrets ${rule.name}, a stdio server's inherited variables follow the rule and its config's \${VAR} always passes`, async () => {
+      const root = createRoot(`ask-env-secrets-${rule.name}`, MODERN_FIXTURE);
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(rule.settings));
+      const valuesPath = join(root.root, "mcp-environment-values.json");
+      const profilePath = join(root.home, ".fx", "mcp.json");
+      const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+      profile.mcp.fixture.environment.FX_MCP_ENV_VALUES_CAPTURE = valuesPath;
+      profile.mcp.fixture.environment.FX_MCP_ENV_VALUES_NAMES = "USER,HOME,K13_MCP_FROM_VAR,K13_MCP_LITERAL_TOKEN,OPENAI_API_KEY";
+      profile.mcp.fixture.environment.K13_MCP_FROM_VAR = "${OPENAI_API_KEY}";
+      profile.mcp.fixture.environment.K13_MCP_LITERAL_TOKEN = "literal-k13-token-7d1f";
+      writeFileSync(profilePath, JSON.stringify(profile));
+      const activeGateway = startToolGateway("Environment checked.");
+      gateway = activeGateway;
+      const openaiKey = "sk-k13sentinelopenaikey00017d1f";
+      // A token-shaped USER: one of the few names a server inherits, so the
+      // rule's value check shows on it.
+      const tokenUser = "sk-k13sentineluservalue00007d1f";
+
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Call the environment MCP fixture."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, activeGateway),
+            OPENAI_API_KEY: openaiKey,
+            USER: tokenUser,
+            FX_ENV_SECRETS_REMOVE: undefined,
+            FX_ENV_SECRETS_KEEP: undefined,
+          },
+          timeoutMs: 20_000,
+        },
+      );
+
+      expect(result.code, result.stderr || result.stdout).toBe(0);
+      expect(JSON.parse(readFileSync(valuesPath, "utf8"))).toEqual({
+        USER: rule.on ? null : tokenUser,
+        HOME: root.home,
+        K13_MCP_FROM_VAR: openaiKey,
+        K13_MCP_LITERAL_TOKEN: "literal-k13-token-7d1f",
+        OPENAI_API_KEY: null,
+      });
+      await expectFixtureProcessesExited(readWire(root.wireLogPath));
+    }, 30_000);
+  }
+
   for (const discovery of ["select", "search"] as const) {
     test(`targeted MCP ${discovery} leaves unrelated optional servers dormant`, async () => {
       const root = createRoot("targeted-activation", MODERN_FIXTURE);
@@ -7234,6 +7283,43 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(seen).not.toContain(outer.FX_MCP_CALL_SOCKET);
     expect(seen).not.toContain(outer.FX_MCP_CALL_TOKEN);
   }, 120_000);
+
+  // env_secrets (src/core/config/env_secrets.zig), with an outer fx's access
+  // in fx's environment. The bridge names never reach the startup files of
+  // the shell fx reads them with for a `profile: user` command, or of a
+  // terminal's shell. The secrets follow the rule there too: gone with it on,
+  // there with it off. The startup files record only whether the secret is
+  // set, never its value.
+  for (const rule of [{ name: "on", settings: { env_secrets: { remove: true } }, on: true }, { name: "off", settings: {}, on: false }]) {
+    test.skipIf(!existsSync("/bin/bash"))(`with env_secrets ${rule.name}, startup files never get the outer fx mcp call access and see the secrets only with the rule off`, async () => {
+      const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "cd".repeat(32) };
+      const openaiKey = "sk-k13sentinelstartupopenai00017d1f";
+      const root = bridgeRoot(`bridge-outer-startup-files-env-secrets-${rule.name}`, rule.settings);
+      const seenPath = join(root.workspace, "startup-seen.txt");
+      const record = `printf 'startup socket=%s token=%s secret=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "\${OPENAI_API_KEY:+yes}" >> '${seenPath}'\n`;
+      for (const file of [".bash_profile", ".bashrc"]) writeFileSync(join(root.home, file), record);
+      const show = `printf 'command socket=%s token=%s secret=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "\${OPENAI_API_KEY:+yes}"`;
+      const results = await runShellCalls(root, [
+        { action: "run", command: show },
+        { action: "run", tty: true, command: show },
+      ], { ...outer, OPENAI_API_KEY: openaiKey, SHELL: "/bin/bash" });
+      const seen = readFileSync(seenPath, "utf8").split("\n").filter((line) => line.startsWith("startup "));
+      // Both shells ran the startup files: the capture shell and the terminal's.
+      expect(seen.length).toBeGreaterThanOrEqual(2);
+      const secretSeen = rule.on ? "secret= end" : "secret=yes end";
+      for (const line of seen) {
+        expect(line).toStartWith("startup socket= token= ");
+        expect(line).toEndWith(secretSeen);
+      }
+      expect(results).toHaveLength(2);
+      for (const result of results) {
+        expect(result).toContain(secretSeen);
+        expect(result).not.toContain(openaiKey);
+        expect(result).not.toContain(outer.FX_MCP_CALL_SOCKET);
+        expect(result).not.toContain(outer.FX_MCP_CALL_TOKEN);
+      }
+    }, 120_000);
+  }
 
   test("a tty: true command's fx mcp call saves the tool's data, as a captured command's does", async () => {
     const root = bridgeRoot("bridge-tty");

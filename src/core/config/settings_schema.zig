@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const settings_keys = @import("settings_keys.zig");
+const env_secrets = @import("env_secrets.zig");
 const settings_store = @import("settings_store.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 
@@ -159,6 +160,34 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try jw.write(false);
         },
         .object => try field(jw, "type", "object"),
+        .env_secrets => {
+            try field(jw, "type", "object");
+            try jw.objectField("properties");
+            try jw.beginObject();
+            for (key.children(), key.childDescriptions()) |child, description| {
+                try jw.objectField(child);
+                try jw.beginObject();
+                try field(jw, "description", description);
+                if (std.mem.eql(u8, child, "remove")) {
+                    try field(jw, "type", "boolean");
+                } else {
+                    try field(jw, "type", "array");
+                    try jw.objectField("items");
+                    try jw.beginObject();
+                    try field(jw, "type", "string");
+                    try field(jw, "pattern", "^[A-Za-z_][A-Za-z0-9_]*$");
+                    try jw.objectField("maxLength");
+                    try jw.write(env_secrets.max_name_bytes);
+                    try jw.endObject();
+                    try jw.objectField("maxItems");
+                    try jw.write(env_secrets.max_keep);
+                }
+                try jw.endObject();
+            }
+            try jw.endObject();
+            try jw.objectField("additionalProperties");
+            try jw.write(false);
+        },
         .shortcuts => {
             // Chord names are not listed here: the key grammar decides which are valid,
             // and fx checks each name when it loads the profile.

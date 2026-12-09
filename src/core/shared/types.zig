@@ -5,6 +5,7 @@ const durable_model = @import("durable_model.zig");
 const provider_order = @import("provider_order.zig");
 const agent_steps = @import("../config/agent_steps.zig");
 const auto_compact_percent = @import("../config/auto_compact_percent.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
@@ -576,6 +577,8 @@ pub const RefusedEnvOverride = enum {
     permission_mode,
     max_agent_steps,
     auto_compact_percent,
+    env_secrets_remove,
+    env_secrets_keep,
 
     pub const Error = error{
         InvalidProviderOrderOverride,
@@ -585,6 +588,8 @@ pub const RefusedEnvOverride = enum {
         InvalidPermissionModeOverride,
         InvalidMaxAgentStepsOverride,
         InvalidAutoCompactPercentOverride,
+        InvalidEnvSecretsRemoveOverride,
+        InvalidEnvSecretsKeepOverride,
     };
 
     pub fn variable(self: RefusedEnvOverride) []const u8 {
@@ -596,6 +601,8 @@ pub const RefusedEnvOverride = enum {
             .permission_mode => "FX_PERMISSION_MODE",
             .max_agent_steps => "FX_MAX_AGENT_STEPS",
             .auto_compact_percent => "FX_AUTO_COMPACT_PERCENT",
+            .env_secrets_remove => "FX_ENV_SECRETS_REMOVE",
+            .env_secrets_keep => "FX_ENV_SECRETS_KEEP",
         };
     }
 
@@ -615,6 +622,8 @@ pub const RefusedEnvOverride = enum {
             .permission_mode => PermissionMode.names,
             .max_agent_steps => agent_steps.rule,
             .auto_compact_percent => auto_compact_percent.rule,
+            .env_secrets_remove => env_bool_words,
+            .env_secrets_keep => env_secrets.keep_list_rule,
         };
     }
 
@@ -628,6 +637,8 @@ pub const RefusedEnvOverride = enum {
             .permission_mode => error.InvalidPermissionModeOverride,
             .max_agent_steps => error.InvalidMaxAgentStepsOverride,
             .auto_compact_percent => error.InvalidAutoCompactPercentOverride,
+            .env_secrets_remove => error.InvalidEnvSecretsRemoveOverride,
+            .env_secrets_keep => error.InvalidEnvSecretsKeepOverride,
         };
     }
 

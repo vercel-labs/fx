@@ -21,6 +21,7 @@ const types = @import("../shared/types.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const settings_store = @import("settings_store.zig");
 const settings_keys = @import("settings_keys.zig");
+const env_secrets = @import("env_secrets.zig");
 const project_config = @import("../mcp/project_config.zig");
 const model_provider = @import("model_provider.zig");
 const google_gemini_models = @import("../../gateway/google_gemini_models.zig");
@@ -284,6 +285,8 @@ pub const ConfigDiagnosticCause = enum {
     invalid_permission_mode_override,
     invalid_max_agent_steps_override,
     invalid_auto_compact_percent_override,
+    invalid_env_secrets_remove_override,
+    invalid_env_secrets_keep_override,
     reserved_provider_id,
     mod_provider_problem,
     unsupported_proxy,
@@ -1265,6 +1268,16 @@ fn loadMergedSettingsDetailedWithOptionalHome(
         debug_trace.logf("config", "refusing invalid FX_AUTO_COMPACT_PERCENT value", .{});
         refused.insert(.auto_compact_percent);
     }
+    // Read where each program starts (`env_secrets.current`), which fails
+    // closed on the same values.
+    if (envSecretsRemoveOverride() == .invalid) {
+        debug_trace.logf("config", "refusing invalid FX_ENV_SECRETS_REMOVE value", .{});
+        refused.insert(.env_secrets_remove);
+    }
+    if (!(try envSecretsKeepOverrideValid(alloc))) {
+        debug_trace.logf("config", "refusing invalid FX_ENV_SECRETS_KEEP value", .{});
+        refused.insert(.env_secrets_keep);
+    }
     var refused_overrides = refused.iterator();
     while (refused_overrides.next()) |override| {
         try diagnostics.append(alloc, .{ .layer = .user, .cause = refusedCause(override) });
@@ -1327,6 +1340,50 @@ fn envBoolOverride(name: []const u8) EnvBool {
 /// cannot widen cost: startup refuses it.
 pub fn ultrafastModeEnvOverride() EnvBool {
     return envBoolOverride("FX_ULTRAFAST");
+}
+
+/// FX_ENV_SECRETS_REMOVE, which overrides `env_secrets.remove`.
+pub fn envSecretsRemoveOverride() EnvBool {
+    const text = env_secrets.removeOverrideText() orelse return .unset;
+    const value = types.parseEnvBool(text) orelse return .invalid;
+    return .{ .value = value };
+}
+
+/// The profile's `env_secrets` group, for the rule `env_secrets.current`
+/// gives every program fx starts. It reads the file as the profile layer of
+/// `loadMergedSettingsDetailed` does: the same store open, size limit, and
+/// JSON parse. A settings file that layer cannot use, because the store
+/// refuses it, it is too big, or it is not a JSON object, gives `.absent`:
+/// startup reports the settings file, and the rule stays at its default. A
+/// group that is present and bad gives `.invalid`. Names borrow from `arena`.
+pub fn loadProfileEnvSecrets(arena: Allocator, home: []const u8) Allocator.Error!env_secrets.SettingInput {
+    var store = settings_store.Store.initFromHomeTighteningReadOnly(arena, home) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .absent,
+    };
+    defer store.deinit(arena);
+    var primary = store.loadPrimary(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .absent,
+    };
+    defer primary.deinit(arena);
+    const bytes = switch (primary) {
+        .absent, .invalid, .oversized => return .absent,
+        .valid => |valid| valid,
+    };
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .absent,
+    };
+    return env_secrets.settingOf(arena, root);
+}
+
+/// Whether FX_ENV_SECRETS_KEEP is unset, blank, or a list of variable names.
+fn envSecretsKeepOverrideValid(alloc: Allocator) Allocator.Error!bool {
+    const text = env_secrets.keepOverrideText() orelse return true;
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    return try env_secrets.parseKeepList(arena.allocator(), text) != null;
 }
 
 /// FX_PROVIDER_STRICT.
@@ -2403,6 +2460,13 @@ fn parseSettingsValueForLayer(
     errdefer settings.deinit(alloc);
 
     if (layer == .profile) {
+        if (root.object.get(env_secrets.key)) |value| {
+            // Checked here so a bad group fails like any other bad key; the
+            // rule itself is read where programs start (`env_secrets.current`).
+            var arena: std.heap.ArenaAllocator = .init(alloc);
+            defer arena.deinit();
+            _ = try env_secrets.parseSetting(arena.allocator(), value);
+        }
         if (root.object.get("providers")) |value| settings.providers = try configured_provider.Registry.parse(alloc, value);
         if (root.object.get("shortcuts")) |value| try parseShortcutsSetting(alloc, &settings, value);
     }
@@ -4206,6 +4270,54 @@ test "oversized user and workspace settings propagate StreamTooLong" {
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{}");
     try writeRepeatedByteAbsolute(workspace_settings, 'b', max_settings_bytes + 1);
     try std.testing.expectError(error.StreamTooLong, loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root));
+}
+
+test "env_secrets reads the profile as the config does: a file the config refuses leaves the group absent" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expect(try loadProfileEnvSecrets(arena, home_root) == .absent);
+
+    const group = "{\"env_secrets\":{\"remove\":true},\"padding\":\"";
+    for ([_]usize{ max_settings_bytes, max_settings_bytes + 1 }) |size| {
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(arena, group);
+        try text.appendNTimes(arena, 'x', size - group.len - 2);
+        try text.appendSlice(arena, "\"}");
+        try std.testing.expectEqual(size, text.items.len);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text.items);
+        var detailed = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, home_root);
+        defer detailed.deinit(std.testing.allocator);
+        var too_large = false;
+        for (detailed.diagnostics) |diagnostic| too_large = too_large or diagnostic.cause == .settings_too_large;
+        const read = try loadProfileEnvSecrets(arena, home_root);
+        if (size == max_settings_bytes) {
+            try std.testing.expect(!too_large);
+            try std.testing.expect(read.value.remove.?);
+        } else {
+            try std.testing.expect(too_large);
+            try std.testing.expect(read == .absent);
+        }
+    }
+
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{bad");
+    try std.testing.expect(try loadProfileEnvSecrets(arena, home_root) == .absent);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "[]");
+    try std.testing.expect(try loadProfileEnvSecrets(arena, home_root) == .absent);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"theme\":\"fx\"}");
+    try std.testing.expect(try loadProfileEnvSecrets(arena, home_root) == .absent);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"env_secrets\":{\"remove\":\"yes\"}}");
+    try std.testing.expect(try loadProfileEnvSecrets(arena, home_root) == .invalid);
+    // A bad sibling key drops the rest of the profile layer, but not the
+    // person's valid rule for secrets.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"env_secrets\":{\"remove\":true},\"effort\":7}");
+    try std.testing.expect((try loadProfileEnvSecrets(arena, home_root)).value.remove.?);
 }
 
 test "permission rules parse from workspace override" {

@@ -3,6 +3,7 @@ const display_width = @import("../shared/display_width.zig");
 const builtin = @import("builtin");
 const child_wait = @import("../shared/child_wait.zig");
 const child_env = @import("../child_env/child_env.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const command_contract = @import("../execution/command_contract.zig");
@@ -282,7 +283,7 @@ fn runDirectReadOnly(
         const stage = plan.stages[child_count];
         var environment = try environmentForProfile(scratch, stage.environment_profile);
         defer environment.deinit();
-        try child_env.apply(&environment, execution_cfg.identity);
+        env_secrets.traceRemoved("direct_command", try child_env.apply(&environment, .{ .identity = execution_cfg.identity, .secrets = env_secrets.current() }));
 
         // The first stage leads the pipeline's group; the door stops a later
         // stage, which joins that group, by its pid alone.

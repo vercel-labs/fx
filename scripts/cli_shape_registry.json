@@ -49,6 +49,16 @@
       "stability": "internal",
       "reader": "src/wasm_core_main.zig"
     },
+    "FX_ENV_SECRETS_KEEP": {
+      "job": "setting-override",
+      "stability": "stable",
+      "reader": "src/core/config/env_secrets.zig"
+    },
+    "FX_ENV_SECRETS_REMOVE": {
+      "job": "setting-override",
+      "stability": "stable",
+      "reader": "src/core/config/env_secrets.zig"
+    },
     "FX_FAST": {
       "job": "setting-override",
       "stability": "internal",

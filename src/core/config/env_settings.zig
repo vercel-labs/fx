@@ -5,6 +5,7 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const config_runtime = @import("config_runtime.zig");
+const env_secrets = @import("env_secrets.zig");
 const io_mod = @import("../shared/io.zig");
 const model_provider = @import("model_provider.zig");
 const provider_order = @import("../shared/provider_order.zig");
@@ -131,6 +132,17 @@ pub fn collect(arena: Allocator, provider: model_provider.ProviderId) ![]Overrid
         .value => |percent| try list.append(arena, .{ .variable = "FX_AUTO_COMPACT_PERCENT", .key = "auto_compact_percent", .value = .{ .integer = percent } }),
         .unset, .invalid => {},
     }
+    switch (config_runtime.envSecretsRemoveOverride()) {
+        .value => |remove| try list.append(arena, .{ .variable = env_secrets.remove_variable, .key = env_secrets.remove_key, .value = .{ .bool = remove } }),
+        .unset, .invalid => {},
+    }
+    if (env_secrets.keepOverrideText()) |text| {
+        if (try env_secrets.parseKeepList(arena, text)) |names| {
+            var array: std.json.Array = .init(arena);
+            for (names) |name| try array.append(.{ .string = name });
+            try list.append(arena, .{ .variable = env_secrets.keep_variable, .key = env_secrets.keep_key, .value = .{ .array = array } });
+        }
+    }
     if (themes.envOverride()) |theme| {
         try list.append(arena, .{ .variable = "FX_THEME", .key = "theme", .value = .{ .string = theme } });
     }
@@ -211,6 +223,8 @@ test "collect shows each set override as the setting fx uses, and skips ignored 
         // Out of range: startup refuses it, and the list leaves it out.
         .{ "FX_AUTO_COMPACT_PERCENT", "5" },
         .{ "FX_PERMISSION_MODE", "yolo" },
+        .{ "FX_ENV_SECRETS_REMOVE", "on" },
+        .{ "FX_ENV_SECRETS_KEEP", " NPM_TOKEN, ,STRIPE_SECRET_KEY" },
         // Trimmed, as the screen reads it.
         .{ "FX_THEME", " dark " },
         .{ "FX_SOUND", "max" },
@@ -226,6 +240,8 @@ test "collect shows each set override as the setting fx uses, and skips ignored 
         .{ .variable = "FX_MODEL", .key = "models.codex" },
         .{ .variable = "FX_PERMISSION_MODE", .key = "permission_mode" },
         .{ .variable = "FX_MAX_AGENT_STEPS", .key = "max_agent_steps" },
+        .{ .variable = "FX_ENV_SECRETS_REMOVE", .key = "env_secrets.remove" },
+        .{ .variable = "FX_ENV_SECRETS_KEEP", .key = "env_secrets.keep" },
         .{ .variable = "FX_THEME", .key = "theme" },
         .{ .variable = "FX_SOUND", .key = "sound.turn_end" },
         .{ .variable = "FX_SOUND", .key = "sound.attention_required" },
@@ -239,6 +255,9 @@ test "collect shows each set override as the setting fx uses, and skips ignored 
     try std.testing.expectEqualStrings("gpt-test", found[1].value.string);
     try std.testing.expectEqualStrings("full-access", found[2].value.string);
     try std.testing.expectEqual(@as(i64, 12), found[3].value.integer);
-    try std.testing.expectEqualStrings("dark", found[4].value.string);
-    try std.testing.expect(found[7].value.bool);
+    try std.testing.expect(found[4].value.bool);
+    try std.testing.expectEqual(@as(usize, 2), found[5].value.array.items.len);
+    try std.testing.expectEqualStrings("STRIPE_SECRET_KEY", found[5].value.array.items[1].string);
+    try std.testing.expectEqualStrings("dark", found[6].value.string);
+    try std.testing.expect(found[9].value.bool);
 }

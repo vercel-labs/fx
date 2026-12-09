@@ -954,6 +954,36 @@ test "hasSecretToken finds the token shapes that maskSecrets masks with no key i
     for (plain) |text| try std.testing.expect(!hasSecretToken(text));
 }
 
+test "hasSecretValue finds the masker's tokens and a URL's user and password in any scheme" {
+    const secret = [_][]const u8{
+        "sk-abcdefghijklmnopqrstuvwxyz123456",
+        "ghp_" ++ repeat("A", 36),
+        "AKIA0123456789ABCDEF",
+        "postgres://user:pass@db.example.com/app",
+        "https://u:p@host",
+        "redis://:p@cache:6379",
+        "x amqp://guest:guest@mq",
+    };
+    for (secret) |value| {
+        errdefer std.debug.print("value {s}\n", .{value});
+        try std.testing.expect(hasSecretValue(value));
+    }
+    const plain = [_][]const u8{
+        "",
+        "/usr/bin:/bin",
+        "https://example.com/a:b@c",
+        "postgres://db.example.com/app",
+        "https://user@host",
+        "://u:p@h",
+        "en_US.UTF-8",
+        "tok_test_123",
+    };
+    for (plain) |value| {
+        errdefer std.debug.print("value {s}\n", .{value});
+        try std.testing.expect(!hasSecretValue(value));
+    }
+}
+
 test "maskSecretsInto matches maskSecrets for every secret kind when the buffer is large enough" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2815,6 +2845,37 @@ pub fn hasSecretToken(text: []const u8) bool {
         if (start + 3 < text.len and matchesInlineKey(text, start) != null) return true;
     }
     return false;
+}
+
+/// Whether an environment variable's value looks like a secret, for
+/// `child_env.Secrets.looks_secret`: a token `hasSecretToken` finds, or a URL
+/// with a user and password before its host in any scheme, such as
+/// `postgres://user:pass@host/db`. The token shapes stay those of the masker
+/// (R1.8).
+pub fn hasSecretValue(text: []const u8) bool {
+    if (hasSecretToken(text)) return true;
+    var from: usize = 0;
+    while (std.mem.findPos(u8, text, from, "://")) |at| : (from = at + 3) {
+        if (at == 0 or !std.ascii.isAlphabetic(text[at - 1])) continue;
+        if (urlCredentialsEnd(text, at + 3) != null) return true;
+    }
+    return false;
+}
+
+/// The index of the `@` that ends a `user:password` part starting at
+/// `start`, right after a scheme's `://`, or null when there is none.
+fn urlCredentialsEnd(text: []const u8, start: usize) ?usize {
+    var colon = false;
+    var i = start;
+    while (i < text.len) : (i += 1) {
+        switch (text[i]) {
+            '/', '?', '#', ' ', '\t', '\r', '\n' => return null,
+            ':' => colon = true,
+            '@' => return if (colon and i > start) i else null,
+            else => {},
+        }
+    }
+    return null;
 }
 
 /// The starts of the keys and tokens `matchesInlineKey` finds, without

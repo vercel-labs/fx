@@ -11,6 +11,8 @@ const mcp = @import("../../mcp/mcp.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const slack = @import("slack.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const env_secrets = @import("../config/env_secrets.zig");
+const child_env = @import("../child_env/child_env.zig");
 
 const Allocator = std.mem.Allocator;
 const McpServerConfig = mcp_contract.McpServerConfig;
@@ -299,6 +301,10 @@ fn transportFor(
                 // An exported shell function isn't passed on.
                 if (!std.mem.startsWith(u8, value, "()")) try map.put(name, value);
             };
+            // The inherited part follows the person's rule for secrets. The
+            // config's own `env`, `${VAR}` included, always reaches the
+            // server: the person named each of those for it.
+            env_secrets.traceRemoved("mcp_stdio", child_env.removeSecrets(map, env_secrets.current()));
             for (c.env) |e| try map.put(e.key, e.value);
             return .{ .stdio = .{ .argv = argv, .environ_map = map, .cwd = cwd } };
         },

@@ -14,6 +14,7 @@ const close_latch = @import("../shared/close_latch.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const test_markers = @import("../shared/test_markers.zig");
 const child_env = @import("../child_env/child_env.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const session_layout = @import("../session/session_layout.zig");
 const self_exe = @import("../shared/self_exe.zig");
 
@@ -60,12 +61,16 @@ pub fn run(
     defer env.deinit();
     // The event agent's chat and names, as every program of that agent gets
     // them, so the ones fx inherited from an outer fx are removed.
-    try child_env.apply(&env, .{
-        .session_id = request.session_id,
-        .agent = request.agent,
-        .parent_session_id = session_layout.outerChat(base_env),
-        .executable = self_exe.programPath(),
+    const counts = try child_env.apply(&env, .{
+        .identity = .{
+            .session_id = request.session_id,
+            .agent = request.agent,
+            .parent_session_id = session_layout.outerChat(base_env),
+            .executable = self_exe.programPath(),
+        },
+        .secrets = env_secrets.current(),
     });
+    env_secrets.traceRemoved("hook", counts);
     for (request.env) |entry| try env.put(entry.name, entry.value);
 
     // The door lists the group at once, so a signal handler or a close can

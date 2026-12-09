@@ -20,6 +20,7 @@ const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
 const child_env = @import("../child_env/child_env.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 
 const Allocator = std.mem.Allocator;
@@ -73,7 +74,11 @@ pub const EnvironmentVariable = struct {
 };
 
 fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !void {
-    try child_env.apply(environment, cfg.identity);
+    // The secrets go first, from whichever environment the command starts
+    // from, fx's own or the person's shell snapshot; the bridge's own names
+    // come after.
+    const counts = try child_env.apply(environment, .{ .identity = cfg.identity, .secrets = env_secrets.current() });
+    env_secrets.traceRemoved("command", counts);
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
 

@@ -8,6 +8,7 @@ const cli_flags = @import("cli_flags.zig");
 const startup_state = @import("../config/startup_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const env_settings = @import("../config/env_settings.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const experiments = @import("../config/experiments.zig");
 const model_provider = @import("../config/model_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
@@ -437,6 +438,7 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"permission"}, .hint = "use /permissions in a session" },
         .{ .keys = &.{"credential_source"}, .hint = "use fx login" },
         .{ .keys = &.{"review_model"}, .hint = profile_paths.displayText("edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run") },
+        .{ .keys = &.{"env_secrets"}, .hint = profile_paths.displayText("edit ~/.fx/settings.json, or set FX_ENV_SECRETS_REMOVE or FX_ENV_SECRETS_KEEP for one run") },
         .{ .keys = &.{ "workspaces", "additional_directories" }, .hint = "use fx workspace" },
         .{ .keys = &.{ "enabledMcpjsonServers", "disabledMcpjsonServers" }, .hint = "use fx mcp approve or reject" },
         .{ .keys = &.{"enableAllProjectMcpServers"}, .hint = "use /trust in a session" },
@@ -690,18 +692,19 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",           "auto_upgrade",           "cache_warming",
-    "collapse_tool_calls",            "context",                "effort",
-    "experimental.hooks",             "experimental.monitor",   "experimental.sandbox_execution",
-    "experimental.workspace_capture", "fast_mode",              "first_call_tool_choice",
-    "max_agent_steps",                "max_tool_result_bytes",  "message_background",
-    "permission_mode",                "prompt_history.enabled", "provider",
-    "provider_order",                 "provider_strict",        "review_model",
-    "rex_resume_rule",                "rex_session_rename",     "sandbox_project",
-    "sandbox_team",                   "session_titles",         "slash_menu_categories",
-    "sound.attention_required",       "sound.max",              "sound.turn_end",
-    "status_line.context",            "status_line.session",    "status_line.workspace",
-    "theme",                          "ultrafast_mode",         "update_channel",
+    "auto_compact_percent",   "auto_upgrade",                   "cache_warming",
+    "collapse_tool_calls",    "context",                        "effort",
+    "env_secrets.keep",       "env_secrets.remove",             "experimental.hooks",
+    "experimental.monitor",   "experimental.sandbox_execution", "experimental.workspace_capture",
+    "fast_mode",              "first_call_tool_choice",         "max_agent_steps",
+    "max_tool_result_bytes",  "message_background",             "permission_mode",
+    "prompt_history.enabled", "provider",                       "provider_order",
+    "provider_strict",        "review_model",                   "rex_resume_rule",
+    "rex_session_rename",     "sandbox_project",                "sandbox_team",
+    "session_titles",         "slash_menu_categories",          "sound.attention_required",
+    "sound.max",              "sound.turn_end",                 "status_line.context",
+    "status_line.session",    "status_line.workspace",          "theme",
+    "ultrafast_mode",         "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
@@ -731,6 +734,13 @@ pub fn effectiveValue(
     if (eql(u8, key, "collapse_tool_calls")) return boolean(state.collapse_tool_calls);
     if (eql(u8, key, "context")) return boolean(state.context_enabled);
     if (eql(u8, key, "effort")) return string(state.effort.label());
+    // The rule every program of this process gets, variables included.
+    if (eql(u8, key, env_secrets.remove_key)) return boolean(env_secrets.currentResolved().remove);
+    if (eql(u8, key, env_secrets.keep_key)) {
+        var array: std.json.Array = .init(arena);
+        for (env_secrets.currentResolved().keep) |name| try array.append(.{ .string = name });
+        return .{ .value = .{ .array = array } };
+    }
     if (eql(u8, key, "experimental.monitor")) return boolean(state.monitor);
     if (eql(u8, key, "experimental.sandbox_execution")) return boolean(state.sandbox_execution);
     if (eql(u8, key, "experimental.workspace_capture")) return boolean(state.workspace_capture);
@@ -1170,12 +1180,16 @@ test "config set explains a bad value or a key it doesn't change" {
         .{ .args = &.{ "set", "max_tool_result_bytes", "12" }, .err = error.InvalidConfigValue, .message = "invalid value for max_tool_result_bytes: 12 (use a whole number of bytes, at least 1024)" },
         .{ .args = &.{ "set", "permission_mode", "full-access" }, .err = error.RefusedConfigSetting, .message = "can't change permission_mode with fx config; use /permissions in a session, or --permission-mode for one run" },
         .{ .args = &.{ "unset", "review_model" }, .err = error.RefusedConfigSetting, .message = "can't change review_model with fx config; edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run" },
+        .{ .args = &.{ "set", "env_secrets.remove", "true" }, .err = error.RefusedConfigSetting, .message = "can't change env_secrets.remove with fx config; edit ~/.fx/settings.json, or set FX_ENV_SECRETS_REMOVE or FX_ENV_SECRETS_KEEP for one run" },
+        .{ .args = &.{ "unset", "env_secrets" }, .err = error.RefusedConfigSetting, .message = "can't change env_secrets with fx config; edit ~/.fx/settings.json, or set FX_ENV_SECRETS_REMOVE or FX_ENV_SECRETS_KEEP for one run" },
+        .{ .args = &.{ "unset", "env_secrets.keep" }, .err = error.RefusedConfigSetting, .message = "can't change env_secrets.keep with fx config; edit ~/.fx/settings.json, or set FX_ENV_SECRETS_REMOVE or FX_ENV_SECRETS_KEEP for one run" },
         .{ .args = &.{ "set", "models.codex", "gpt" }, .err = error.RefusedConfigSetting, .message = "can't change models.codex with fx config; use /model in a session" },
         .{ .args = &.{ "set", "yolo_acknowledged", "true" }, .err = error.RefusedConfigSetting, .message = "can't change yolo_acknowledged with fx config; fx manages it" },
         .{ .args = &.{ "set", "enableAllProjectMcpServers", "true" }, .err = error.RefusedConfigSetting, .message = "can't change enableAllProjectMcpServers with fx config; use /trust in a session" },
         .{ .args = &.{ "unset", "disabledMcpjsonServers" }, .err = error.RefusedConfigSetting, .message = "can't change disabledMcpjsonServers with fx config; use fx mcp approve or reject" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("case {s} {s}\n", .{ case.args[0], case.args[1] });
         const options = try parseForTest(case.args);
         var problem: WriteProblem = .none;
         try std.testing.expectError(case.err, change(options, &problem));
@@ -1476,7 +1490,7 @@ test "every plain setting is resolved or deliberately shown from the files" {
             else => {},
         }
         if (key.kind == .refused or key.renamedTo() != null) continue;
-        if (key.kind == .switches) {
+        if (key.kind == .switches or key.kind == .env_secrets) {
             for (key.children()) |child| {
                 var buf: [96]u8 = undefined;
                 const path = try std.mem.print(&buf, "{s}.{s}", .{ key.name, child });

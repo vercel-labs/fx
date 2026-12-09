@@ -18,6 +18,7 @@ const owner_client = @import("owner_client.zig");
 const owner_wire = @import("owner_wire.zig");
 const owner_heal = @import("owner_heal.zig");
 const share_key = @import("share_key.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const json_decode = @import("../shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;
@@ -133,7 +134,7 @@ pub const Shared = struct {
     /// `config.resolve` built, so the owner runs exactly what this session
     /// would have run.
     pub fn add(s: *Shared, name: []const u8, config: engine.Config) Allocator.Error!void {
-        try s.slots.append(s.gpa, .{ .name = name, .key = share_key.of(config), .config = config });
+        try s.slots.append(s.gpa, .{ .name = name, .key = share_key.of(config, env_secrets.current()), .config = config });
     }
 
     pub fn has(s: *const Shared, name: []const u8) bool {

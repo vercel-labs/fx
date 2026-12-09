@@ -13,6 +13,7 @@
 //! no two different configs hash the same bytes by concatenation.
 const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
+const child_env = @import("../child_env/child_env.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -20,11 +21,15 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 /// different launch configs colliding is not a risk anyone can work toward.
 pub const Key = [32]u8;
 
-pub fn of(config: mcp.engine.Config) Key {
-    return ofMod(config, null);
+pub fn of(config: mcp.engine.Config, secrets: child_env.Secrets) Key {
+    return ofMod(config, null, secrets);
 }
 
-pub fn ofMod(config: mcp.engine.Config, mod_name: ?[]const u8) Key {
+/// The key of `config`, a mod's server when `mod_name` is set, launched
+/// under the person's rule for secrets `secrets` (`env_secrets.current`).
+/// Two sessions whose rules differ never share a server, even when the
+/// rule leaves the same environment.
+pub fn ofMod(config: mcp.engine.Config, mod_name: ?[]const u8, secrets: child_env.Secrets) Key {
     var hasher = Sha256.init(.{});
     feedText(&hasher, config.name);
     switch (config.transport) {
@@ -56,6 +61,13 @@ pub fn ofMod(config: mcp.engine.Config, mod_name: ?[]const u8) Key {
     // Last and only for a mod's server, so every other key stays what an
     // older fx computes, and fx versions that run side by side keep sharing.
     if (mod_name) |name| feedText(&hasher, name);
+    // Last and only when the rule is on, for the same reason: a session with
+    // the rule off keeps every key an older fx computes.
+    if (secrets.remove) {
+        feedText(&hasher, "env_secrets.remove");
+        feedInt(&hasher, secrets.keep.len);
+        for (secrets.keep) |name| feedText(&hasher, name);
+    }
     const digest = hasher.finalResult();
     return std.fmt.bytesToHex(digest[0..16].*, .lower);
 }
@@ -142,7 +154,7 @@ test "another name gives another key" {
     const a: engine.Config = .{ .name = "one", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = map, .cwd = "/w" } } };
     var b = a;
     b.name = "two";
-    try testing.expect(!std.mem.eql(u8, &of(a), &of(b)));
+    try testing.expect(!std.mem.eql(u8, &of(a, .off), &of(b, .off)));
 }
 
 test "the environment's order does not change the key" {
@@ -153,7 +165,7 @@ test "the environment's order does not change the key" {
     const second = try envMap(arena.allocator(), &.{ .{ "C", "3" }, .{ "A", "1" }, .{ "B", "2" } });
     const a: engine.Config = .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = first } } };
     const b: engine.Config = .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = second } } };
-    try testing.expectEqual(of(a), of(b));
+    try testing.expectEqual(of(a, .off), of(b, .off));
 }
 
 test "every compared field changes the key" {
@@ -170,7 +182,7 @@ test "every compared field changes the key" {
         .auth = .{ .client_id = "c1" },
         .timeouts = .{ .start_ms = 1_000 },
     };
-    const base_key = of(base);
+    const base_key = of(base, .off);
     const mutations = [_]engine.Config{
         // argv
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &other_argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1" }, .timeouts = .{ .start_ms = 1_000 } },
@@ -210,10 +222,10 @@ test "every compared field changes the key" {
         .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = base_map, .cwd = "/w" } }, .auth = .{ .client_id = "c1" } },
     };
     for (mutations) |mutation| {
-        try testing.expect(!std.mem.eql(u8, &base_key, &of(mutation)));
+        try testing.expect(!std.mem.eql(u8, &base_key, &of(mutation, .off)));
     }
     // The base hashes to itself, so a change is what moved it.
-    try testing.expectEqual(base_key, of(base));
+    try testing.expectEqual(base_key, of(base, .off));
 }
 
 test "same() and the key agree on random pairs" {
@@ -243,7 +255,7 @@ test "same() and the key agree on random pairs" {
             config.timeouts = if (random.boolean()) null else request.Timeouts{ .start_ms = random.uintAtMost(u32, 3) };
         }
         const same = engine.same(configs[0], configs[1]);
-        const keys_equal = std.mem.eql(u8, &of(configs[0]), &of(configs[1]));
+        const keys_equal = std.mem.eql(u8, &of(configs[0], .off), &of(configs[1], .off));
         try testing.expectEqual(same, keys_equal);
     }
 }
@@ -258,9 +270,9 @@ test "no environment and an empty environment are different configs and keys" {
     // `same()` calls them different, so the key must too: two sessions that
     // resolved one entry with an environment and one without run two servers.
     try testing.expect(!engine.same(none, empty));
-    try testing.expect(!std.mem.eql(u8, &of(none), &of(empty)));
+    try testing.expect(!std.mem.eql(u8, &of(none, .off), &of(empty, .off)));
     // And two configs with no environment stay one key.
-    try testing.expectEqual(of(none), of(none));
+    try testing.expectEqual(of(none, .off), of(none, .off));
 }
 
 test "a server that is not a mod's keeps the key that earlier fx versions compute" {
@@ -273,16 +285,37 @@ test "a server that is not a mod's keeps the key that earlier fx versions comput
         .auth = .{ .client_id = "c1" },
         .timeouts = .{ .start_ms = 1_000 },
     };
-    try testing.expectEqualStrings("4e811370ffeaf2e7d4348a1cd6f4d567", &of(cfg));
+    try testing.expectEqualStrings("4e811370ffeaf2e7d4348a1cd6f4d567", &of(cfg, .off));
 }
 
 test "mod_name isolates share keys across mods and from non-mod configs" {
     const argv = [_][]const u8{"node"};
     const cfg: engine.Config = .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv, .cwd = "/m" } } };
-    const k_none = ofMod(cfg, null);
-    const k_alpha = ofMod(cfg, "alpha");
-    const k_beta = ofMod(cfg, "beta");
-    try testing.expectEqual(of(cfg), k_none);
+    const k_none = ofMod(cfg, null, .off);
+    const k_alpha = ofMod(cfg, "alpha", .off);
+    const k_beta = ofMod(cfg, "beta", .off);
+    try testing.expectEqual(of(cfg, .off), k_none);
     try testing.expect(!std.mem.eql(u8, &k_none, &k_alpha));
     try testing.expect(!std.mem.eql(u8, &k_alpha, &k_beta));
+}
+
+test "the rule for secrets joins the key only when it is on, with its kept names" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const map = try envMap(arena.allocator(), &.{.{ "PATH", "/bin" }});
+    const config: engine.Config = .{ .name = "a", .transport = .{ .stdio = .{ .argv = &.{"srv"}, .environ_map = map } } };
+    const looks: *const fn ([]const u8) bool = struct {
+        fn f(_: []const u8) bool {
+            return false;
+        }
+    }.f;
+    const off = of(config, .off);
+    // A rule that is off keeps the key an older fx computes, whatever it keeps.
+    try testing.expectEqualSlices(u8, &off, &of(config, .{ .remove = false, .keep = &.{"A"}, .looks_secret = looks }));
+    const on = of(config, .{ .remove = true, .looks_secret = looks });
+    try testing.expect(!std.mem.eql(u8, &off, &on));
+    const on_keep = of(config, .{ .remove = true, .keep = &.{"A"}, .looks_secret = looks });
+    try testing.expect(!std.mem.eql(u8, &on, &on_keep));
+    try testing.expectEqualSlices(u8, &on_keep, &of(config, .{ .remove = true, .keep = &.{"A"}, .looks_secret = looks }));
+    try testing.expect(!std.mem.eql(u8, &on_keep, &of(config, .{ .remove = true, .keep = &.{"B"}, .looks_secret = looks })));
 }

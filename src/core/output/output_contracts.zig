@@ -32,6 +32,7 @@ const workspace_access = @import("../workspace/workspace_access.zig");
 const workspace_commands = @import("../workspace/workspace_commands.zig");
 const settings_entries = @import("../config/settings_entries.zig");
 const settings_keys = @import("../config/settings_keys.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const folder_trust = @import("../hooks_host/hooks_host.zig").folder_trust;
 
 const Allocator = std.mem.Allocator;
@@ -2985,6 +2986,33 @@ pub const StatusSnapshot = struct {
     ultrafast_requested: bool = false,
     /// The hooks in this workspace. `fx status` fills it; the `/status` panel leaves it `.not_checked`.
     hooks: HooksStatus = .not_checked,
+    /// The person's rule for secrets in the programs fx starts
+    /// (`env_secrets`). `fx status` and the `/status` panel fill it; null
+    /// leaves it out.
+    env_secrets: ?EnvSecretsStatus = null,
+
+    pub const EnvSecretsStatus = struct {
+        remove: bool,
+        /// Where `remove` came from: default, settings, or env:FX_ENV_SECRETS_REMOVE.
+        origin: []const u8,
+        /// The names the rule removes now, sorted.
+        removed: []const []const u8 = &.{},
+        /// The names of `env_secrets.keep` that pass on only because of it.
+        kept_by_you: []const []const u8 = &.{},
+        /// A value fx could not read, which makes it remove secrets.
+        problem: ?[]const u8 = null,
+
+        /// The status of the rule `report` describes; slices borrow from it.
+        pub fn fromReport(report: env_secrets.Report) EnvSecretsStatus {
+            return .{
+                .remove = report.resolved.remove,
+                .origin = report.resolved.remove_origin.label(env_secrets.remove_variable),
+                .removed = report.removed,
+                .kept_by_you = report.kept_by_you,
+                .problem = if (report.resolved.problem) |problem| @tagName(problem) else null,
+            };
+        }
+    };
 
     pub const SessionModes = struct {
         current: []const u8,
@@ -3064,6 +3092,7 @@ pub const StatusSnapshot = struct {
             .value = if (self.agent_step_limit == 0) "unlimited" else try alloc.print("{d}", .{self.agent_step_limit}),
         });
         try rows.append(alloc, .{ .label = "Ultrafast", .value = if (self.ultrafast_requested) "requested" else "not requested" });
+        if (self.env_secrets) |secrets| if (try envSecretsPanelText(alloc, secrets)) |value| try rows.append(alloc, .{ .label = "Env secrets", .value = value });
         try rows.append(alloc, .{ .label = "Updates", .value = try safeText(alloc, self.update_channel) });
         try rows.append(alloc, .{
             .label = "Build",
@@ -3125,6 +3154,14 @@ pub const StatusSnapshot = struct {
             .workspace = safeStr(self.workspace_root),
         });
         try writeHooksText(w, self.hooks);
+        if (self.env_secrets) |secrets| {
+            try writeKv(w, alloc, "[status] ", "=", .{
+                .env_secrets_remove = secrets.remove,
+                .env_secrets_origin = secrets.origin,
+                .env_secrets_removed = secrets.removed.len,
+                .env_secrets_problem = omitStr(secrets.problem),
+            });
+        }
         try writeKv(w, alloc, "[status] ", "=", .{
             .fx_home = omitSafeStr(self.fx_home),
             .history_turns = self.history_turns,
@@ -3233,6 +3270,17 @@ pub const StatusSnapshot = struct {
             try j.key("mcp");
             try mcp.writeJson(j.w);
         }
+        if (self.env_secrets) |secrets| {
+            try j.key("env_secrets");
+            try j.beginObj();
+            try j.fields(.{ .remove = secrets.remove, .origin = secrets.origin });
+            try j.key("removed");
+            try std.json.Stringify.value(secrets.removed, .{}, j.w);
+            try j.key("kept_by_you");
+            try std.json.Stringify.value(secrets.kept_by_you, .{}, j.w);
+            try j.fields(.{ .problem = omitStr(secrets.problem) });
+            try j.endObj();
+        }
         switch (self.hooks) {
             .not_checked => {},
             .unavailable => {
@@ -3256,6 +3304,17 @@ pub const StatusSnapshot = struct {
         try j.endObj();
     }
 };
+
+/// The `/status` row for the rule: what it does, in counts. Null when the
+/// rule is off and every value reads, since programs then get fx's
+/// environment as they always did; `fx status` and `fx doctor config` still
+/// name the rule.
+fn envSecretsPanelText(alloc: Allocator, secrets: StatusSnapshot.EnvSecretsStatus) !?[]const u8 {
+    const what = if (secrets.remove) "removed for programs fx starts" else "passed on to programs fx starts";
+    if (secrets.problem) |problem| return try alloc.print("{s} ({d} removed; {s}: fx doctor config names the fix)", .{ what, secrets.removed.len, problem });
+    if (!secrets.remove) return null;
+    return try alloc.print("{s} ({d} removed, {d} kept by you)", .{ what, secrets.removed.len, secrets.kept_by_you.len });
+}
 
 /// One line of a read-only footer panel, such as `/status` and
 /// `/permissions` open. Both texts are terminal-safe.
@@ -5764,6 +5823,33 @@ test "MCP config diagnostic renders in status text and JSON but not interactive 
         \\Build: stable
         \\
     , shown.written());
+}
+
+test "the /status panel shows the env_secrets row only when removal is on or a value is bad" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const Case = struct { secrets: StatusSnapshot.EnvSecretsStatus, row: ?[]const u8 };
+    const removed = [_][]const u8{ "AI_GATEWAY_API_KEY", "OPENAI_API_KEY" };
+    const kept = [_][]const u8{"STRIPE_SECRET_KEY"};
+    const cases = [_]Case{
+        .{ .secrets = .{ .remove = false, .origin = "default" }, .row = null },
+        .{ .secrets = .{ .remove = false, .origin = "settings" }, .row = null },
+        .{ .secrets = .{ .remove = true, .origin = "settings", .removed = &removed, .kept_by_you = &kept }, .row = "removed for programs fx starts (2 removed, 1 kept by you)" },
+        .{ .secrets = .{ .remove = true, .origin = "settings", .removed = &removed, .problem = "invalid_setting" }, .row = "removed for programs fx starts (2 removed; invalid_setting: fx doctor config names the fix)" },
+        .{ .secrets = .{ .remove = false, .origin = "env:FX_ENV_SECRETS_REMOVE", .problem = "invalid_setting" }, .row = "passed on to programs fx starts (0 removed; invalid_setting: fx doctor config names the fix)" },
+    };
+    for (cases) |case| {
+        const snapshot = StatusSnapshot{ .model = "alpha", .permission_mode = .ask, .workspace_root = "/tmp/fx", .history_turns = 0, .session_permission_grants = 0, .agent_step_limit = 24, .env_secrets = case.secrets };
+        var shown: ?[]const u8 = null;
+        for (try snapshot.panelRows(arena.allocator())) |row| {
+            if (std.mem.eql(u8, row.label, "Env secrets")) shown = row.value;
+        }
+        if (case.row) |want| {
+            try std.testing.expectEqualStrings(want, shown.?);
+        } else {
+            try std.testing.expect(shown == null);
+        }
+    }
 }
 
 test "MCP config warning renders bounded status text and JSON" {
