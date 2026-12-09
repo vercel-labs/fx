@@ -210,16 +210,11 @@ fn decodeStdout(alloc: std.mem.Allocator, stdout: []const u8) std.mem.Allocator.
     return .{ .ok = output };
 }
 
+/// The message names only the status: the helper's stderr can echo its token,
+/// which has no shape a mask can know, so none of it is shown or traced.
 fn exitFailure(alloc: std.mem.Allocator, status: u8, stderr: []const u8) std.mem.Allocator.Error!Result {
-    debug_trace.logf("command_helper", "helper exited status={d}", .{status});
-    const line = firstLine(stderr);
-    if (line.len == 0) return failedWith(alloc, .exited, "the helper exited with status {d}", .{status});
-    return failedWith(alloc, .exited, "the helper exited with status {d}: {f}", .{ status, text_utils.terminalSafe(line) });
-}
-
-fn firstLine(stderr: []const u8) []const u8 {
-    const end = std.mem.findScalar(u8, stderr, '\n') orelse stderr.len;
-    return std.mem.trim(u8, stderr[0..end], " \t\r");
+    debug_trace.logf("command_helper", "helper exited status={d} stderr_bytes={d}", .{ status, stderr.len });
+    return failedWith(alloc, .exited, "the helper exited with status {d}", .{status});
 }
 
 /// `std.process.run` returns spawn and pipe-read errors in one set, and some
@@ -387,11 +382,24 @@ test "run returns the token a helper prints" {
     }
 }
 
-test "run reports a non-zero exit with the helper's first stderr line" {
+test "run reports a non-zero exit with the helper's status" {
     var result = try run(std.testing.allocator, &.{ "/bin/sh", "-c", "printf 'no session\\n' >&2; exit 3" }, null, null, test_timeout_ms);
     defer result.deinit(std.testing.allocator);
     const message = try expectFailure(&result, .exited);
-    try std.testing.expect(std.mem.find(u8, message, "status 3: no session") != null);
+    try std.testing.expectEqualStrings("the helper exited with status 3", message);
+}
+
+test "run names only the exit status of a failed helper, never a token its stderr echoes" {
+    // A custom connection's token has no shape a mask can know, so no byte of
+    // the helper's stderr reaches the message.
+    for ([_][]const u8{ "fxsentinel-d7-cmderr-001", "vck_fxsentinel0d7cmderr0002" }) |token| {
+        const script = try std.testing.allocator.print("printf 'auth failed for Bearer {s}\\n' >&2; exit 1", .{token});
+        defer std.testing.allocator.free(script);
+        var result = try run(std.testing.allocator, &.{ "/bin/sh", "-c", script }, null, null, test_timeout_ms);
+        defer result.deinit(std.testing.allocator);
+        const message = try expectFailure(&result, .exited);
+        try std.testing.expectEqualStrings("the helper exited with status 1", message);
+    }
 }
 
 test "run keeps escape sequences out of a failure message" {

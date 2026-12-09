@@ -6070,8 +6070,8 @@ test "configuredProviderMessage names failed sign-in command without arguments a
 
     const msg = (try configuredProviderMessage(alloc, error.ConfiguredCommandAuthFailed)).?;
     defer alloc.free(msg);
-    try std.testing.expect(std.mem.find(u8, msg, "connection glm (/bin/sh) failed:") != null);
-    try std.testing.expect(std.mem.find(u8, msg, "no session") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "connection glm (/bin/sh) failed: the helper exited with status 3;") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "no session") == null);
     try std.testing.expect(std.mem.find(u8, msg, "providers.glm.auth.command") != null);
     try std.testing.expect(std.mem.find(u8, msg, "~/.fx/settings.json") != null);
     try std.testing.expect(std.mem.find(u8, msg, "--secret-arg") == null);

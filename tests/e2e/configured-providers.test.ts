@@ -2172,10 +2172,10 @@ describe("custom connection command auth", () => {
     } finally { f.close(); }
   }, 25000);
 
-  test("4. helper non-zero exit names connection, program, stderr line, and omits helper args", async () => {
+  test("4. helper non-zero exit names connection, program, and exit status, and omits helper args and stderr", async () => {
     const f = fixture();
     try {
-      const helper = installCommandHelper(f.home, "fail.sh", `printf 'no session\\n' >&2\nexit 3`);
+      const helper = installCommandHelper(f.home, "fail.sh", `printf 'no session SEKRET-STDERR-5678\\n' >&2\nexit 3`);
       connection(f).auth = { type: "command", command: [helper, "--secret=SEKRET-ARG-1234"] };
       f.save();
 
@@ -2183,7 +2183,8 @@ describe("custom connection command auth", () => {
       expect(result.code).not.toBe(0);
       expect(result.stderr).toContain("connection local");
       expect(result.stderr).toContain(helper);
-      expect(result.stderr).toContain("no session");
+      expect(result.stderr).toContain("the helper exited with status 3; run it yourself to sign in");
+      expect(result.stdout + result.stderr).not.toContain("SEKRET-STDERR-5678");
       expect(result.stdout + result.stderr).not.toContain("SEKRET-ARG-1234");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
@@ -2200,7 +2201,8 @@ describe("custom connection command auth", () => {
       expect(result.code).not.toBe(0);
       expect(result.stdout + result.stderr).not.toContain("\x1b");
       expect(result.stdout + result.stderr).not.toContain("\x07");
-      expect(result.stderr).toContain("bad session");
+      expect(result.stderr).toContain("the helper exited with status 3");
+      expect(result.stderr).not.toContain("bad session");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 25000);
