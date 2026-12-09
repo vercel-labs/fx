@@ -236,6 +236,20 @@ pub fn afterTeamSignIn(target_with_new_login: ?State) SignInPlan {
     };
 }
 
+/// What fx does when any sign-in of a new fx login finishes, before it saves
+/// the login: `fx login vercel`, the TUI's sign-in, or a team sign-in.
+/// `had_login` says an fx login is saved now. `target_with_new_login` is the
+/// state, with the new login, of the team the new login would be saved
+/// with, or null when the new login has no such team. A new login replaces a
+/// saved one only when AI Gateway serves that team or did not answer for it.
+/// With no saved login nothing is lost, so the new one is saved and fx needs
+/// no check (`tests/tla/team_readiness/TeamPick.tla` RefusedTeamNeverReplacesLogin,
+/// OldLoginKeptOnFailedSso).
+pub fn afterSignIn(had_login: bool, target_with_new_login: ?State) SignInPlan {
+    if (!had_login) return .select;
+    return afterTeamSignIn(target_with_new_login);
+}
+
 /// Whether a team sign-in's plan saves the new login. Every other plan
 /// keeps the old login and revokes the new one.
 pub fn savesNewLogin(plan: SignInPlan) bool {
@@ -371,6 +385,29 @@ test "a team sign-in replaces the login only when the new login can use the team
     try std.testing.expectEqual(SignInPlan.keep_old_still_limited, afterTeamSignIn(.{ .needs_team_sign_in = .{ .saml = true } }));
     try std.testing.expectEqual(SignInPlan.keep_old_refused, afterTeamSignIn(.{ .refused = .{ .reason = .no_access, .http_status = 403 } }));
     try std.testing.expectEqual(SignInPlan.keep_old_team_missing, afterTeamSignIn(null));
+}
+
+test "a new login replaces a saved one only when AI Gateway serves its team or did not answer, and with none saved it is always saved" {
+    const states = [_]?State{
+        .usable,
+        .unchecked,
+        .{ .busy = .{ .http_status = 0 } },
+        .{ .needs_team_sign_in = .{ .saml = false } },
+        .{ .refused = .{ .reason = .no_access, .http_status = 403 } },
+        .{ .refused = .{ .reason = .login_not_accepted_here, .http_status = 401 } },
+        .{ .refused = .{ .reason = .no_models, .http_status = 200 } },
+        .{ .refused = .{ .reason = .refused, .http_status = 402 } },
+        null,
+    };
+    for (states) |state| {
+        try std.testing.expectEqual(SignInPlan.select, afterSignIn(false, state));
+        const served = if (state) |value| switch (value) {
+            .usable, .unchecked, .busy => true,
+            .needs_team_sign_in, .refused => false,
+        } else false;
+        try std.testing.expectEqual(served, savesNewLogin(afterSignIn(true, state)));
+        try std.testing.expectEqual(afterTeamSignIn(state), afterSignIn(true, state));
+    }
 }
 
 test "only a plan that selects the team saves the new login" {

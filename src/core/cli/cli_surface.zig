@@ -1686,10 +1686,21 @@ fn configureCommandTrace(alloc: Allocator) void {
 /// transport would replace the runtime's cancel flag on each request
 /// (`oauth_transport.Cancellable`), so they keep the plain one. A granted
 /// login that the sign-in did not save stays kept to revoke.
-fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId, hangup_watch: *StdoutHangupWatch) !void {
+/// A Vercel sign-in that keeps the saved login, because AI Gateway refuses
+/// the new login's team, ends with `error.NewLoginKept` and sets `kept_text`
+/// to why. The caller owns the text.
+fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId, hangup_watch: *StdoutHangupWatch, kept_text: ?*?[]u8) !void {
     var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
+    const team_check: ?auth_runtime.GatewayTeamCheck = if (cfg.provider_set.gateway.model_catalog) |catalog|
+        .{ .catalog_provider = catalog, .models_path = cfg.models_path }
+    else
+        null;
     const signed_in = switch (provider) {
-        .gateway => login_flow.runLogin(alloc, sign_in_transport.provider(), cfg.url_opener),
+        .gateway => login_flow.runLogin(alloc, sign_in_transport.provider(), cfg.url_opener, .{
+            .checker = if (team_check) |*check| check.checker() else null,
+            .cancel_flag = &hangup_watch.cancel,
+            .kept_text = kept_text,
+        }),
         .codex => chatgpt_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
         .grok => grok_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
         .google => return error.GoogleLoginUsesDedicatedRunner,
@@ -1700,11 +1711,11 @@ fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.Prov
 
 /// `runProviderLogin` for `fx login`, which runs no watch of its own: stdout
 /// is watched only while the sign-in waits.
-fn runProviderLoginWatched(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId) !void {
+fn runProviderLoginWatched(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId, kept_text: *?[]u8) !void {
     var hangup_watch: StdoutHangupWatch = .{};
     hangup_watch.start();
     defer hangup_watch.stop();
-    try runProviderLogin(alloc, cfg, provider, &hangup_watch);
+    try runProviderLogin(alloc, cfg, provider, &hangup_watch, kept_text);
 }
 
 /// The error a sign-in that failed with `err` ends with. Once the terminal
@@ -1946,7 +1957,7 @@ fn activateProviderSelectionFallible(
         // sign-outs that earlier stopped logins kept are sent first.
         try failIfLoginTerminalHungUp();
         try retryKeptSignOuts(alloc, cfg, deps, &hangup_watch, target);
-        runProviderLogin(alloc, cfg, target, &hangup_watch) catch |err| {
+        runProviderLogin(alloc, cfg, target, &hangup_watch, null) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
             try writeProviderLoginFailure(alloc, deps, target, caller, err);
             return false;
@@ -2385,8 +2396,16 @@ fn runNonInteractiveWithDeps(
                 return runGooglePlanLogin(alloc, cfg, deps);
             }
             // Preserve the original `fx login` behavior for scripts and users.
-            runProviderLoginWatched(alloc, cfg, login_provider) catch |err| {
+            var kept_text: ?[]u8 = null;
+            defer if (kept_text) |text| alloc.free(text);
+            runProviderLoginWatched(alloc, cfg, login_provider, &kept_text) catch |err| {
                 if (isTerminalOrOutputGone(err)) return err;
+                if (err == error.NewLoginKept) {
+                    const line = try alloc.print("fx login: {s}\n", .{kept_text orelse "fx kept your earlier login."});
+                    defer alloc.free(line);
+                    try writeStderr(deps, line);
+                    return .handled_failure;
+                }
                 try writeProviderLoginFailure(alloc, deps, login_provider, .provider_login, err);
                 return .handled_failure;
             };

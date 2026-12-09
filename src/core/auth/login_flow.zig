@@ -1491,7 +1491,7 @@ fn completeSignIn(
     const now_ms = io_mod.milliTimestamp();
     // The new login starts on the person's team, so the team picker selects
     // it and closing the picker keeps it.
-    const session = try take_login_session(alloc, issuer_url, client_id, token, savedLoginTeam(alloc, teams.items), now_ms);
+    const session = try take_login_session(alloc, issuer_url, client_id, token, savedLogin(alloc, teams.items).team, now_ms);
     return .{ .vercel = .{
         .session = session,
         .teams = teams,
@@ -1540,20 +1540,32 @@ fn completeTeamSignIn(
     sign_in_trace.record(.team_sso, !team_readiness.savesNewLogin(plan), "outcome=signed_in plan={t}", .{plan});
     if (team_readiness.savesNewLogin(plan)) return .{ .vercel = selection };
 
+    try dropUnsavedLogin(alloc, transport, &selection, context.cancel_flag, .team_sso);
+    return .{ .vercel = selection };
+}
+
+/// Signs out the new login of `selection`, which fx does not save, and takes
+/// it out of `selection`. A cancel stops the revocation too, so the session
+/// then stays in `selection`, for the caller to keep and revoke later. A
+/// revocation that could work later is kept for the next fx login, fx
+/// logout, or start.
+fn dropUnsavedLogin(
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    selection: *TeamSelection,
+    cancel_flag: *const std.atomic.Value(bool),
+    comptime kind: sign_in_trace.Kind,
+) Allocator.Error!void {
     revokeLoggedOutSession(alloc, transport, selection.session.?) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        // A cancel stops the revocation too, so the session stays in the
-        // completion, and the sign-in hands it to its caller to revoke.
-        if (context.cancel_flag.load(.seq_cst)) return .{ .vercel = selection };
-        // A revocation that could work later is kept for the next start.
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (cancel_flag.load(.seq_cst)) return;
         const kept = pending_revocation.retryable(err) and pending_revocation.keepUnleased(alloc, .fx_login, keptTokens(selection.session.?));
-        debug_trace.logf("auth", "team sign-in login not revoked err={s} kept={}", .{ @errorName(err), kept });
-        sign_in_trace.record(.team_sso, true, "outcome=revoke_failed", .{});
+        debug_trace.logf("auth", "unsaved new login not revoked err={s} kept={}", .{ @errorName(err), kept });
+        sign_in_trace.record(kind, true, "outcome=revoke_failed", .{});
     };
     var session = selection.session.?;
     selection.session = null;
     session.deinit(alloc);
-    return .{ .vercel = selection };
 }
 
 /// Saves a team sign-in's new login, when `completeTeamSignIn` kept it.
@@ -1597,10 +1609,23 @@ fn signInPersistenceError(err: anyerror) (Allocator.Error || error{CredentialPer
     return if (err == error.OutOfMemory) error.OutOfMemory else error.CredentialPersistenceFailed;
 }
 
+/// What `runLogin` checks before it saves the new login.
+pub const LoginCheck = struct {
+    /// Checks the new login's team when a saved login would be replaced.
+    /// Null saves without the check.
+    checker: ?TeamChecker = null,
+    /// Stops the check, such as when the terminal hangs up. Borrowed.
+    cancel_flag: ?*std.atomic.Value(bool) = null,
+    /// Gets why fx kept the saved login when `runLogin` returns
+    /// `error.NewLoginKept`. The caller owns the text.
+    kept_text: ?*?[]u8 = null,
+};
+
 pub fn runLogin(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
+    check: LoginCheck,
 ) !void {
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login vercel with stdin hung up and stdout captured prints no address and makes no request").
     try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
@@ -1632,22 +1657,24 @@ pub fn runLogin(
     // that fails leaves a granted login that nothing saves: keep it for the
     // next fx login, fx logout, or start to revoke, as a stopped subscription
     // sign-in does.
-    var teams = fetchTeamsForSignIn(alloc, transport, token.access_token, prepared.metadata.issuer) catch |err| {
+    var selection: TeamSelection = .{
+        .teams = fetchTeamsForSignIn(alloc, transport, token.access_token, prepared.metadata.issuer) catch |err| {
+            keepUnsavedLogin(alloc, &token, prepared.metadata.issuer, prepared.client_id, err);
+            return err;
+        },
+    };
+    defer selection.deinit(alloc);
+    const saved = savedLogin(alloc, selection.teams.items);
+    const selected_team_index = selectTeam(alloc, selection.teams.items, if (saved.team) |team| team.id else null) catch |err| {
         keepUnsavedLogin(alloc, &token, prepared.metadata.issuer, prepared.client_id, err);
         return err;
     };
-    defer freeTeams(alloc, &teams);
-    const saved_team = savedLoginTeam(alloc, teams.items);
-    const selected_team_index = selectTeam(alloc, teams.items, if (saved_team) |team| team.id else null) catch |err| {
-        keepUnsavedLogin(alloc, &token, prepared.metadata.issuer, prepared.client_id, err);
-        return err;
-    };
-    const selected_team = if (selected_team_index) |index| &teams.items[index] else null;
+    const selected_team = if (selected_team_index) |index| &selection.teams.items[index] else null;
 
     const now_ms = io_mod.milliTimestamp();
     // A grant that cannot become a session, such as one with an `expires_in`
     // of 0, fails here before the session takes the tokens.
-    var session = take_login_session(
+    selection.session = take_login_session(
         alloc,
         prepared.metadata.issuer,
         prepared.client_id,
@@ -1658,7 +1685,40 @@ pub fn runLogin(
         keepUnsavedLogin(alloc, &token, prepared.metadata.issuer, prepared.client_id, err);
         return err;
     };
-    defer session.deinit(alloc);
+    const session = selection.session.?;
+
+    // The new login replaces a saved one only after AI Gateway serves the
+    // team it is saved with (`tests/tla/team_readiness/TeamPick.tla`
+    // RefusedTeamNeverReplacesLogin). The person picked the team, so fx
+    // checks only that one.
+    if (saved.present) if (check.checker) |checker| {
+        var never_cancelled = std.atomic.Value(bool).init(false);
+        const cancel_flag = check.cancel_flag orelse &never_cancelled;
+        if (selected_team_index) |index| checkOneTeam(alloc, &selection, index, checker, cancel_flag) catch |err| {
+            keepUnsavedSession(alloc, session, err);
+            return err;
+        };
+        if (cancel_flag.load(.acquire)) {
+            keepUnsavedSession(alloc, session, error.Cancelled);
+            return error.Cancelled;
+        }
+        const target: ?Team = if (selected_team_index) |index| selection.teams.items[index] else null;
+        const plan = team_readiness.afterSignIn(true, if (target) |team| team.state else null);
+        sign_in_trace.record(.team_check, !team_readiness.savesNewLogin(plan), "outcome=new_login plan={t}", .{plan});
+        if (!team_readiness.savesNewLogin(plan)) {
+            if (check.kept_text) |out| out.* = newLoginKeptText(alloc, target) catch |err| {
+                keepUnsavedSession(alloc, session, err);
+                return err;
+            };
+            dropUnsavedLogin(alloc, transport, &selection, cancel_flag, .team_check) catch |err| {
+                keepUnsavedSession(alloc, selection.session.?, err);
+                return err;
+            };
+            // A hang-up stopped the sign-out: keep it for later.
+            if (selection.session) |left| keepUnsavedSession(alloc, left, error.Cancelled);
+            return error.NewLoginKept;
+        }
+    };
 
     oauth_session.saveNewSession(alloc, session) catch |err| {
         debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
@@ -1683,23 +1743,63 @@ fn keepUnsavedLogin(alloc: Allocator, token: *const oauth.TokenSet, issuer: []co
     debug_trace.logf("auth", "sign-in stopped before save err={s} kept={}", .{ @errorName(err), kept });
 }
 
-/// The team a new fx login starts on, so signing in again keeps the person's
-/// team instead of the first team of the list: the saved login's team, else
-/// the team fx kept when it retired the last login (`oauth_session.loadKeptTeam`),
-/// when the new account's list has it. Null means the first team; the trace
-/// says why, without naming the team.
-fn savedLoginTeam(alloc: Allocator, teams: []const Team) ?*const Team {
-    if (teams.len == 0) return null;
-    var saved = oauth_session.load(alloc) catch |err| blk: {
+/// `keepUnsavedLogin` for a login that is already a session.
+fn keepUnsavedSession(alloc: Allocator, session: oauth_session.Session, err: anyerror) void {
+    const kept = pending_revocation.keepUnleased(alloc, .fx_login, keptTokens(session));
+    debug_trace.logf("auth", "sign-in stopped before save err={s} kept={}", .{ @errorName(err), kept });
+}
+
+/// Why fx kept the saved fx login and did not save a new one, with the team
+/// the new login would have been saved with, or null when it had none. The
+/// team's name and slug come from Vercel, so they are written terminal-safe.
+/// The caller owns the returned text.
+pub fn newLoginKeptText(alloc: Allocator, target: ?Team) Allocator.Error![]u8 {
+    const kept = "fx kept your earlier login.";
+    const team = target orelse return alloc.dupe(u8, "Vercel lists no team for the new login, so " ++ kept);
+    const name = text_utils.terminalSafe(team.name);
+    const slug = text_utils.terminalSafe(team.slug);
+    const prefix = "{f} ({f}) cannot use AI Gateway: ";
+    return switch (team.state) {
+        .refused => |refused| switch (refused.reason) {
+            .no_access => alloc.print(prefix ++ "the new login has no access to the team (HTTP {d}). " ++ kept, .{ name, slug, refused.http_status }),
+            .login_not_accepted_here => alloc.print(prefix ++ "AI Gateway did not accept the new login for the team (HTTP {d}). " ++ kept, .{ name, slug, refused.http_status }),
+            .no_models => alloc.print(prefix ++ "AI Gateway lists no models for the team. " ++ kept, .{ name, slug }),
+            .refused => alloc.print(prefix ++ "AI Gateway refused the team (HTTP {d}). " ++ kept, .{ name, slug, refused.http_status }),
+        },
+        .needs_team_sign_in => |needs| alloc.print("{f} ({f}) needs its own {s}sign-in for the new login, so " ++ kept ++ " Choose the team in the /login team list of fx to sign in to it.", .{ name, slug, if (needs.saml) "SAML " else "" }),
+        .usable, .unchecked, .busy => alloc.print("The new login was not saved for {f} ({f}), so " ++ kept, .{ name, slug }),
+    };
+}
+
+/// The saved fx login as a sign-in sees it before it saves a new one.
+const SavedLogin = struct {
+    /// An fx login is saved, also one fx cannot read: a new login replaces
+    /// it only after the new login's checks pass (`team_readiness.afterSignIn`).
+    present: bool,
+    /// The team the new login starts on, or null for the first team.
+    team: ?*const Team,
+};
+
+/// Reads the saved fx login once for a sign-in. The team a new login starts
+/// on keeps the person's team instead of the first team of the list: the
+/// saved login's team, else the team fx kept when it retired the last login
+/// (`oauth_session.loadKeptTeam`), when the new account's list has it. The
+/// trace says why a login starts on the first team, without naming the team.
+fn savedLogin(alloc: Allocator, teams: []const Team) SavedLogin {
+    var saved = oauth_session.load(alloc) catch |err| {
         debug_trace.logf("auth", "saved login not read for the team choice err={s}", .{@errorName(err)});
-        break :blk null;
+        return .{ .present = true, .team = keptTeamStart(alloc, teams) };
     };
     defer if (saved) |*session| session.deinit(alloc);
-    if (saved) |session| {
-        if (session.team_id != null or session.team_slug != null) {
-            return startingTeam(teams, session.team_id, session.team_slug, "saved_login");
-        }
+    const session = saved orelse return .{ .present = false, .team = keptTeamStart(alloc, teams) };
+    if (teams.len != 0 and (session.team_id != null or session.team_slug != null)) {
+        return .{ .present = true, .team = startingTeam(teams, session.team_id, session.team_slug, "saved_login") };
     }
+    return .{ .present = true, .team = keptTeamStart(alloc, teams) };
+}
+
+fn keptTeamStart(alloc: Allocator, teams: []const Team) ?*const Team {
+    if (teams.len == 0) return null;
     var kept = oauth_session.loadKeptTeam(alloc) orelse {
         debug_trace.logf("auth", "sign-in starts on the first team reason=no_known_team", .{});
         return null;
@@ -5754,4 +5854,67 @@ test "login team picker readLineFromFile and readTeamPickerKeyFromFd return Term
 
     try std.testing.expectError(error.TerminalHungUp, readLineFromFile(std.testing.allocator, slave));
     try std.testing.expectError(error.TerminalHungUp, readTeamPickerKeyFromFd(slave.handle));
+}
+
+test "the words for a kept login name the team, why AI Gateway will not serve it, and that the earlier login stays" {
+    const alloc = std.testing.allocator;
+    const Case = struct { state: team_readiness.State, want: []const u8 };
+    for ([_]Case{
+        .{ .state = .{ .refused = .{ .reason = .no_access, .http_status = 403 } }, .want = "Labs (labs) cannot use AI Gateway: the new login has no access to the team (HTTP 403). fx kept your earlier login." },
+        .{ .state = .{ .refused = .{ .reason = .login_not_accepted_here, .http_status = 401 } }, .want = "Labs (labs) cannot use AI Gateway: AI Gateway did not accept the new login for the team (HTTP 401). fx kept your earlier login." },
+        .{ .state = .{ .refused = .{ .reason = .no_models, .http_status = 200 } }, .want = "Labs (labs) cannot use AI Gateway: AI Gateway lists no models for the team. fx kept your earlier login." },
+        .{ .state = .{ .refused = .{ .reason = .refused, .http_status = 402 } }, .want = "Labs (labs) cannot use AI Gateway: AI Gateway refused the team (HTTP 402). fx kept your earlier login." },
+        .{ .state = .{ .needs_team_sign_in = .{ .saml = true } }, .want = "Labs (labs) needs its own SAML sign-in for the new login, so fx kept your earlier login. Choose the team in the /login team list of fx to sign in to it." },
+        .{ .state = .{ .needs_team_sign_in = .{ .saml = false } }, .want = "Labs (labs) needs its own sign-in for the new login, so fx kept your earlier login. Choose the team in the /login team list of fx to sign in to it." },
+    }) |case| {
+        var team: Team = .{ .id = @constCast("team_labs"), .slug = @constCast("labs"), .name = @constCast("Labs") };
+        team.state = case.state;
+        const text = try newLoginKeptText(alloc, team);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings(case.want, text);
+    }
+    const none = try newLoginKeptText(alloc, null);
+    defer alloc.free(none);
+    try std.testing.expectEqualStrings("Vercel lists no team for the new login, so fx kept your earlier login.", none);
+
+    var unsafe: Team = .{ .id = @constCast("team_h"), .slug = @constCast("labs\u{009b}"), .name = @constCast("Labs\x1b]0;t\x07\u{202e}") };
+    unsafe.state = .{ .refused = .{ .reason = .no_access, .http_status = 403 } };
+    const drawn = try newLoginKeptText(alloc, unsafe);
+    defer alloc.free(drawn);
+    try expectNoRawEscapes(drawn);
+}
+
+test "a sign-in counts a saved fx login, also one it cannot read, and starts on its team" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var teams = testTeams();
+
+    const none = savedLogin(alloc, &teams);
+    try std.testing.expect(!none.present);
+    try std.testing.expect(none.team == null);
+
+    var saved = try oauth_session.parse(alloc, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_b\"}");
+    defer saved.deinit(alloc);
+    try oauth_session.saveNewSession(alloc, saved);
+    const found = savedLogin(alloc, &teams);
+    try std.testing.expect(found.present);
+    try std.testing.expectEqual(@as(?*const Team, &teams[1]), found.team);
+    // With no teams, a saved login still counts.
+    try std.testing.expect(savedLogin(alloc, &.{}).present);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".fx/auth.json", .data = "not json", .flags = .{ .permissions = .fromMode(0o600) } });
+    const unreadable = savedLogin(alloc, &teams);
+    try std.testing.expect(unreadable.present);
+    try std.testing.expect(unreadable.team == null);
 }

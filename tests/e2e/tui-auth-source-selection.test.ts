@@ -4201,6 +4201,79 @@ tmuxTest(
   60_000,
 );
 
+// A new fx login replaces a saved one only after AI Gateway serves its team
+// (`tests/tla/team_readiness/TeamPick.tla` RefusedTeamNeverReplacesLogin).
+// `fx login vercel` checks first; the TUI never starts a new sign-in while a
+// working login is saved, as these two tests show, and its team sign-in
+// checks first (`login_flow.completeTeamSignIn`).
+tmuxTest(
+  "/login with a working fx login opens its team list and starts no sign-in that could replace it",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-login-keeps-working-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      teams: [{ id: "team_123", slug: "vercel-labs", name: "Vercel Labs" }],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    const authPath = join(home, ".fx", "auth.json");
+    const before = readFileSync(authPath, "utf8");
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/login");
+    await session.waitForPane(
+      (pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => /vercel-labs · current/.test(pane), TIMEOUT);
+    expect(oauth.requests.filter((request) => request.path === "/oauth/device")).toHaveLength(0);
+    expect(readFileSync(authPath, "utf8")).toBe(before);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
+  "a sign-in that a request opens after the issuer refused the refresh has no saved login left to replace",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-recovery-no-saved-login-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([
+      () => new Response(JSON.stringify({ error: { message: "token expired" } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+    ]);
+    // The person never approves the code, so the sign-in stays open.
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      approveDeviceCode: () => false,
+      teams: [{ id: "team_123", slug: "vercel-labs", name: "Vercel Labs" }],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Answer after I sign in again.");
+    await session.waitForText("Sign in with Vercel", TIMEOUT);
+    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 tmuxTest(
   "signing in again on the team a login saved by its slug says it kept the team",
   async () => {
