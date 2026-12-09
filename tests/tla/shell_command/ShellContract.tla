@@ -9,7 +9,7 @@
 (*     -> shell decode accepts or rejects                                  *)
 (*     -> execute in a shell -> record the result                          *)
 (*     -> history replay for the next model request                        *)
-(*     -> loop guard ends the turn on a repeated invalid call.             *)
+(*     -> repeated invalid calls return to the model for another attempt.   *)
 (*                                                                         *)
 (* Design = "current" models the shell tool as fx implements it;          *)
 (* Design = "proposed" models a redesign. AdmissionReads and              *)
@@ -26,11 +26,13 @@ CONSTANTS
   Design,          \* "current" | "proposed"
   AdmissionReads,  \* "normalized" | "raw": what permission admission parses
   GuessAmbiguous,  \* TRUE makes the decoder guess on ambiguous calls (mutation)
+  RetryPastLimit,  \* TRUE ignores the repeated correction cap (mutation)
   MaxCalls         \* bound on shell calls per turn
 
 ASSUME Design \in {"current", "proposed"}
 ASSUME AdmissionReads \in {"normalized", "raw"}
 ASSUME GuessAmbiguous \in BOOLEAN
+ASSUME RetryPastLimit \in BOOLEAN
 ASSUME MaxCalls \in Nat /\ MaxCalls >= 1
 
 (* What the model meant.                                                    *)
@@ -147,36 +149,42 @@ Record(e) ==
    history  |-> HistoryEntry(e, Accepted(e)),
    outcome  |-> Outcome(e)]
 
-VARIABLES phase, pending, calls, lastRejected
-vars == <<phase, pending, calls, lastRejected>>
+VARIABLES phase, pending, calls
+vars == <<phase, pending, calls>>
 
 Init ==
   /\ phase = "model"
   /\ pending = NoCall
   /\ calls = << >>
-  /\ lastRejected = NoCall
+
+CorrectionLimit == 3
+
+(* A shape abstracts the correction returned for a rejected request; raw
+   argument ordering is not modeled. Only equal corrections share a streak. *)
+RepeatedCorrection(seq, n) ==
+  /\ n >= CorrectionLimit
+  /\ \A j \in (n - CorrectionLimit + 1)..n :
+       ~seq[j].accepted /\ seq[j].e.shape = seq[n].e.shape
 
 ModelEmit ==
   /\ phase = "model"
   /\ Len(calls) < MaxCalls
   /\ \E e \in Emits : pending' = e
   /\ phase' = "pipeline"
-  /\ UNCHANGED <<calls, lastRejected>>
+  /\ UNCHANGED calls
 
 ModelFinish ==
   /\ phase = "model"
   /\ phase' = "done"
-  /\ UNCHANGED <<pending, calls, lastRejected>>
+  /\ UNCHANGED <<pending, calls>>
 
 Process ==
   /\ phase = "pipeline"
-  /\ LET e   == pending
-         acc == Accepted(e)
-         repeatedInvalid == ~acc /\ e = lastRejected
+  /\ LET e == pending
      IN /\ calls' = Append(calls, Record(e))
-        /\ lastRejected' = IF acc THEN NoCall ELSE e
         /\ pending' = NoCall
-        /\ phase' = IF repeatedInvalid \/ Len(calls) + 1 = MaxCalls THEN "done" ELSE "model"
+        /\ phase' = IF Len(calls') = MaxCalls \/ (~RetryPastLimit /\ RepeatedCorrection(calls', Len(calls')))
+                    THEN "done" ELSE "model"
 
 Finished == phase = "done" /\ UNCHANGED vars
 
@@ -190,10 +198,14 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Process) /\ WF_vars(ModelFinish)
 TypeOK ==
   /\ phase \in {"model", "pipeline", "done"}
   /\ pending \in Emits \cup {NoCall}
-  /\ lastRejected \in Emits \cup {NoCall}
   /\ Len(calls) <= MaxCalls
 
 Calls == 1..Len(calls)
+
+(* Three equivalent rejected calls end the turn even when MaxCalls is larger. *)
+BoundedRepeatedValidation ==
+  \A i \in CorrectionLimit..Len(calls) :
+    RepeatedCorrection(calls, i) => (phase = "done" /\ i = Len(calls))
 
 (* Never run a guessed intent.                                              *)
 Exactness == \A k \in Calls : calls[k].accepted => calls[k].decoded = calls[k].e.intent
@@ -216,12 +228,6 @@ HistoryFidelity ==
 (* constructs (=word, unmatched glob, ${arr[0]}).                            *)
 ZshForgiving ==
   \A k \in Calls : (calls[k].accepted /\ calls[k].decoded = "run_eq") => calls[k].outcome = "bash_equivalent"
-
-(* Loop guard: two identical rejected calls in a row end the turn.           *)
-GuardBound ==
-  \A k \in 1..(Len(calls) - 1) :
-    (~calls[k].accepted /\ ~calls[k + 1].accepted /\ calls[k].e = calls[k + 1].e)
-      => (k + 1 = Len(calls) /\ phase = "done")
 
 (* Every processed call has exactly one recorded result.                     *)
 OneResultPerCall == phase # "pipeline" => pending = NoCall

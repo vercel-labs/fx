@@ -6687,7 +6687,7 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
-  test("shell request correction stops repeated failures after both batch results", async () => {
+  test("shell request correction lets the model recover after repeated failures", async () => {
     const root = createFixtureRoot("shell-correction-repeat");
     const tracePath = join(root.root, "trace.log");
     const marker = join(root.workspace, "must-not-run.txt");
@@ -6695,7 +6695,12 @@ describe("gateway stream lifecycle", () => {
     let step = 0;
     const gateway = startGateway((body) => {
       const batch = ++step;
-      if (batch > 2) return new Response("unexpected third request", { status: 500 });
+      if (batch === 3) {
+        for (const id of ["invalid_1", "invalid_2"]) {
+          expect(JSON.parse(toolResultOutput(body, id)).error.code).toBe("invalid_shell_request");
+        }
+        return fakeGatewayFinalText("RECOVERED_AFTER_INVALID_SHELL");
+      }
       if (batch === 2) {
         expect(JSON.parse(toolResultOutput(body, "invalid_1")).error.code).toBe("invalid_shell_request");
         expect(toolResultOutput(body, "neighbor_1")).toContain("NEIGHBOR_OK");
@@ -6721,9 +6726,9 @@ describe("gateway stream lifecycle", () => {
         env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "agent,tool,permission" },
         timeoutMs: 15_000,
       });
-      // The stop fails the turn, as fx's other loop stops do.
-      expect(result.code).toBe(1);
-      expect(gateway.requestCount()).toBe(2);
+      expect(result.code).toBe(0);
+      expect(gateway.requestCount()).toBe(3);
+      expect(parseAskJson(result.stdout).output).toContain("RECOVERED_AFTER_INVALID_SHELL");
       expect(existsSync(marker)).toBe(false);
       const json = parseAskJson(result.stdout);
       expect(json.tool_calls.filter((call) => call.name === "shell" && call.status === "error")).toHaveLength(2);
@@ -6744,14 +6749,49 @@ describe("gateway stream lifecycle", () => {
         expect(neighbor.output).toContain("NEIGHBOR_OK");
       }
       const trace = readFileSync(tracePath, "utf8");
-      expect(trace).toContain("terminal_validation_retry");
+      expect(trace).not.toContain("terminal_validation_retry");
       expect(trace).toContain("call_id=invalid_2");
       expect(trace.split("\n").filter((line) =>
         /call_id=invalid_[12]\b/.test(line) &&
         (line.includes("permission_request") || line.includes("execution_start"))
       )).toHaveLength(0);
-      expect(result.stderr).toContain("Repeated shell validation failures stopped the tool loop.");
+      expect(result.stderr).not.toContain("Repeated shell validation failures stopped the tool loop.");
       expect(result.stderr).not.toMatch(/panic|error:|error\./i);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("reordered invalid shell requests stop after three identical corrections", async () => {
+    const root = createFixtureRoot("shell-correction-streak");
+    const marker = join(root.workspace, "must-not-run.txt");
+    let step = 0;
+    const gateway = startGateway(() => {
+      const batch = ++step;
+      if (batch > 3) throw new Error("unbounded shell validation retry");
+      return fakeGatewaySse([
+        { type: "tool-call", toolCallId: `invalid_${batch}`, toolName: "shell", input: {
+          request: {
+            command: "printf unexpected > must-not-run.txt",
+            tty: true,
+            shell: batch % 2
+              ? { kind: "executable", path: "/bin/bash" }
+              : { path: "/bin/bash", kind: "executable" },
+          },
+          yield_time_ms: "1000",
+        } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    });
+    try {
+      const result = await runFx(["ask", "--json", "--yolo", "Run the requested shell command."], {
+        cwd: root.workspace, env: fixtureEnv(root, gateway, join(root.root, "trace.log")), timeoutMs: 15_000,
+      });
+      expect(gateway.requestCount()).toBe(3);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("Repeated identical shell failures stopped the tool loop.");
+      expect(existsSync(marker)).toBe(false);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });

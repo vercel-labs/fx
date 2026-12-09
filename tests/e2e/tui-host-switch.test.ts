@@ -9,6 +9,7 @@ import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewaySse,
+  fakeGatewaySerializedToolCall,
   startDynamicFakeGateway,
   fakeGatewayFinalText,
   composerContains,
@@ -198,6 +199,10 @@ function toolCall(id: string, tool: string, input: object): Response {
     { type: "tool-call", toolCallId: id, toolName: tool, input },
     { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
   ]);
+}
+
+function malformedToolCall(id: string, tool: string): Response {
+  return fakeGatewaySerializedToolCall(id, tool, '{"path":"README.md",}');
 }
 
 /** `text` without the runtime context updates fx adds to the end of a user
@@ -5739,14 +5744,14 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
-    "a subagent fx stops for repeated invalid shell calls reports to main that it failed, and why",
+    "a subagent recovers from repeated invalid shell calls and reports success to main",
     async () => {
       const env: Record<string, string> = {};
       let tracePath = "";
       let report = "";
       let laneSteps = 0;
-      // The same invalid call each step: fx validates it, runs nothing, and
-      // stops the subagent's tool loop after the second identical failure.
+      // The same invalid call each step: fx validates it and runs nothing.
+      // The second rejection goes back to the model, which then finishes.
       const invalidShell = (id: string) => toolCall(id, "shell", {
         request: { command: "printf unexpected > must-not-run.txt", tty: true, shell: { kind: "executable", path: "/bin/bash" } },
         yield_time_ms: "1000",
@@ -5754,7 +5759,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
           laneSteps += 1;
-          if (laneSteps > 2) return text("lane4_extra", "LANE4_ASKED_AGAIN");
+          if (laneSteps > 2) return text("lane4_done", "LANE4_RECOVERED");
           return invalidShell(`lane4_bad_${laneSteps}`);
         }
         if (latestUserText(body).includes('"child_id"')) {
@@ -5769,20 +5774,19 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendText("SWITCH_USER start lane4");
         await session.waitForText("MAIN_SAW_REPORT", 60_000);
         await session.waitForComposer(30_000);
-        expect(traceHas(tracePath, "terminal_validation_retry")).toBe(true);
-        // The subagent asked the model only for its two invalid calls.
-        expect(laneSteps).toBe(2);
+        expect(traceHas(tracePath, "terminal_validation_retry")).toBe(false);
+        // The subagent asked the model for its two invalid calls, then once
+        // more after the second rejection, which let it recover.
+        expect(laneSteps).toBe(3);
         const screen = await session.captureFullScrollback();
-        expect(screen).toContain("lane4 failed");
-        expect(screen).not.toContain("lane4 finished");
-        // Main's model hears that lane4 failed and why, so it can recover
-        // or tell the user.
+        expect(screen).toContain("lane4 finished");
+        expect(screen).not.toContain("lane4 failed");
+        // Main's model hears that lane4 completed.
         const fields = JSON.parse(report.slice(report.indexOf("{")));
-        expect(fields.outcome).toBe("failed");
-        expect(fields.output).toContain("Repeated shell validation failures stopped the tool loop.");
-        // lane4's own screen still says why it stopped.
+        expect(fields.outcome).toBe("completed");
+        expect(fields.output).toContain("LANE4_RECOVERED");
         await showAgent(session, "lane4");
-        await session.waitForText("Repeated shell validation failures stopped the tool loop.", 10_000);
+        await session.waitForText("LANE4_RECOVERED", 10_000);
       }, (home) => {
         tracePath = join(home, "fx-trace.log");
         env.FX_TRACE_LOG = tracePath;
@@ -5814,11 +5818,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     // The reports main has been told of, by the work they end.
     const reported = new Map<string, ReportSeen>();
     const steps = { broken: 0, typed: 0 };
-    // Two identical invalid calls make fx stop the tool loop: the turn fails.
-    const invalidShell = (id: string) => toolCall(id, "shell", {
-      request: { command: "printf unexpected > must-not-run.txt", tty: true, shell: { kind: "executable", path: "/bin/bash" } },
-      yield_time_ms: "1000",
-    });
+    // Three consecutive malformed calls make fx stop the tool loop: the turn
+    // fails. Validation failures no longer end the loop.
+    const failingCall = (id: string) => malformedToolCall(id, "shell");
     try {
       if (fifoPath) expect(Bun.spawnSync(["mkfifo", fifoPath]).exitCode).toBe(0);
       await withFx(async (body) => {
@@ -5830,12 +5832,12 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           }
           if (latest.includes("ENDED_TYPED")) {
             steps.typed += 1;
-            return steps.typed <= 2 ? invalidShell(`ended_typed_${steps.typed}`) : text("typed_extra", "ENDED_TYPED_ASKED_AGAIN");
+            return steps.typed <= 3 ? failingCall(`ended_typed_${steps.typed}`) : text("typed_extra", "ENDED_TYPED_ASKED_AGAIN");
           }
           const users = userTexts(body);
           if (users.some((value) => value.includes("ENDED_BROKEN"))) {
             steps.broken += 1;
-            return steps.broken <= 2 ? invalidShell(`ended_broken_${steps.broken}`) : text("broken_extra", "ENDED_BROKEN_ASKED_AGAIN");
+            return steps.broken <= 3 ? failingCall(`ended_broken_${steps.broken}`) : text("broken_extra", "ENDED_BROKEN_ASKED_AGAIN");
           }
           if (users.some((value) => value.includes("ENDED_CUT"))) {
             await gates.cut.promise;
