@@ -2172,6 +2172,7 @@ pub fn Runtime(comptime App: type) type {
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;
+                    if (comptime @hasDecl(App, "noteScreenRepainted")) app.noteScreenRepainted();
                 }
                 if (transcript_transition == null) {
                     presentation_shell.committed_frame_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(committed_layout);

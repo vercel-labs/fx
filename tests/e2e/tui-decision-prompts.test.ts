@@ -4903,6 +4903,74 @@ describe("terminal status signals on a direct PTY", () => {
   );
 
   test(
+    "an open question box, its footer, and its status report come back after Ctrl+L and a same-size SIGWINCH",
+    async () => {
+      // A terminal attached again, as by dtach, starts blank and asks fx to
+      // draw again with Ctrl+L or a SIGWINCH at the size fx already had.
+      const root = createIsolatedRoot("ask");
+      const gateway = startFakeGateway([
+        outerToolCalls([{ id: "redraw_question", name: "ask_user_question", input: JSON.parse(VALID_QUESTION_ARGUMENTS) }]),
+        outerText("redraw question answered"),
+      ]);
+      gateways.push(gateway);
+      const ptyDir = join(root.root, "pty");
+      mkdirSync(ptyDir, { recursive: true });
+      const pty = await PtySession.launch({
+        bin: FX_BIN,
+        cwd: root.workspace,
+        dir: ptyDir,
+        cols: 100,
+        rows: 30,
+        env: definedStringEnv({
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          TERM: "xterm-256color",
+          FX_SOUND: "0",
+          ...fakeGatewayEnv(root, gateway),
+        }),
+      });
+      const blocked = "\x1b]7501;state=blocked:kind=question:app=fx:msg=";
+      const footerHint = "enter answer";
+      const paintedAgain = async (from: number) =>
+        await pty.waitForOutput((out) => {
+          const after = out.slice(from);
+          return after.includes(QUESTION_PROMPT) && after.includes(footerHint) && after.includes(blocked);
+        }, TIMEOUT / 6);
+      try {
+        expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
+        pty.write("Ask the redraw question.\r");
+        expect(
+          await pty.waitForOutput((out) => out.includes(blocked) && out.includes(footerHint), TIMEOUT),
+        ).toBe(true);
+        expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+
+        const beforeCtrlL = pty.output().length;
+        pty.write("\x0c");
+        expect(await paintedAgain(beforeCtrlL)).toBe(true);
+        expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+
+        const beforeWinch = pty.output().length;
+        process.kill(pty.pid, "SIGWINCH");
+        expect(await paintedAgain(beforeWinch)).toBe(true);
+        expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+
+        // The question is still open and still answers.
+        pty.write("2");
+        expect(
+          await pty.waitForOutput((out) => out.includes("\x1b]7501;state=done:app=fx\x1b\\"), TIMEOUT),
+        ).toBe(true);
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[1]!.body).toContain("Run tests");
+        pty.write("/quit\r");
+        expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+        expect(pty.stderr()).toBe("");
+      } finally {
+        await pty.dispose();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "legacy iTerm2 PTY keeps the OSC 0 title plain without OSC 9;4 sequences",
     async () => {
       const root = createIsolatedRoot("ask");

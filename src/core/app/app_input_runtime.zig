@@ -563,12 +563,7 @@ pub fn Runtime(comptime App: type) type {
                 .redraw => {
                     if (!composerPickerSurfaceVisible(app, agent) or
                         activeCatalogMenuOwnsByte(app, agent, 12)) return;
-                    if (comptime @hasField(App, "pacer") and
-                        @hasField(App, "metrics") and
-                        @hasDecl(@TypeOf(app.pacer), "discardDeferredPresentationForVisualEpoch"))
-                    {
-                        _ = try app_render_runtime.Runtime(App).resetVisualEpoch(app, .ctrl_l);
-                    }
+                    try redrawScreen(app);
                 },
                 .history_next => {
                     try completion_rt.navigatePromptHistory(app, agent, 1);
@@ -1661,6 +1656,26 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// Ctrl+L: a new visual epoch, painted whole from the top.
+        fn redrawScreen(app: *App) !void {
+            if (comptime @hasField(App, "pacer") and
+                @hasField(App, "metrics") and
+                @hasDecl(@TypeOf(app.pacer), "discardDeferredPresentationForVisualEpoch"))
+            {
+                _ = try app_render_runtime.Runtime(App).resetVisualEpoch(app, .ctrl_l);
+            }
+        }
+
+        /// A question or approval prompt that fx draws in the inline
+        /// footer, not on a screen of its own such as the file review.
+        fn inlineDecisionPromptShows(app: *App, agent: *AppAgent) bool {
+            if (!agent.question_prompt.isActive() and !approvalOwnsCurrentSurface(app, agent)) return false;
+            if (comptime @hasField(App, "terminal")) {
+                if (app.terminal.alternate_screen_owner != .none) return false;
+            }
+            return true;
+        }
+
         fn composerPickerSurfaceVisible(app: *App, agent: *AppAgent) bool {
             if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return false;
             if (comptime @hasField(App, "terminal")) {
@@ -1689,6 +1704,14 @@ pub fn Runtime(comptime App: type) type {
             if (agentsMenuActive(app)) return false;
             if ((agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) and byte == ctrl_g_upgrade_byte) {
                 _ = try routeUpgradeShortcut(app, agent, byte);
+                return true;
+            }
+            // Ctrl+L draws the screen again under a decision prompt, as under
+            // the composer, so a terminal attached again, as by dtach, shows
+            // the prompt and the footer. The prompt and the draft stay.
+            const redraw_key = if (raw.composer_shortcut) |shortcut| shortcut == .redraw else false;
+            if (redraw_key and inlineDecisionPromptShows(app, agent)) {
+                try redrawScreen(app);
                 return true;
             }
             if (agent.question_prompt.isActive()) {

@@ -122,6 +122,13 @@ pub const Reporter = struct {
         if (self.settled_reported) self.settle(.idle);
     }
 
+    /// Sends the next report even when it matches the last one, and keeps
+    /// what it reports: fx drew the whole screen again, as for a terminal
+    /// that attached again, which holds none of fx's records yet.
+    pub fn resend(self: *Reporter) void {
+        self.last_len = 0;
+    }
+
     /// Returns the report to write when it differs from the last one. The
     /// slice borrows `self` until the next call.
     pub fn update(self: *Reporter, activity: Activity) ?[]const u8 {
@@ -486,6 +493,26 @@ test "program status writes only changed reports until invalidated" {
     try std.testing.expect(reporter.update(question) != null);
     try std.testing.expect(reporter.update(question) == null);
     try std.testing.expect(reporter.update(.{ .blocked = .{ .kind = .question, .message = "Second?" } }) != null);
+}
+
+test "program status reports the same state again after the screen was drawn again" {
+    var reporter = Reporter{};
+    const question: Activity = .{ .blocked = .{ .kind = .question, .message = "Which branch?" } };
+    const blocked = "\x1b]7501;state=blocked:kind=question:app=fx:msg=V2hpY2ggYnJhbmNoPw==\x1b\\";
+    try expectReport(&reporter, question, blocked);
+    try std.testing.expect(reporter.update(question) == null);
+    reporter.resend();
+    try expectReport(&reporter, question, blocked);
+    try std.testing.expect(reporter.update(question) == null);
+
+    // A result the user saw stays the result: a terminal attached again has
+    // not seen it.
+    reporter.noteTurnStarted();
+    reporter.noteTurnFinished(.completed);
+    try expectReport(&reporter, .settled, "\x1b]7501;state=done:app=fx\x1b\\");
+    reporter.resend();
+    try expectReport(&reporter, .settled, "\x1b]7501;state=done:app=fx\x1b\\");
+    try std.testing.expect(reporter.update(.settled) == null);
 }
 
 test "program status does not repeat a result the user already saw" {

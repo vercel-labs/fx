@@ -16,7 +16,10 @@
 # design-b then resumes past bytes of the old size; design-c, which also drops
 # the kept paint at every read that finds a new or unreadable size
 # (readTerminalLayout), must pass, and design-c-burst checks it settles after
-# a burst. Each mutant-*.cfg plants one bug: the stale copy of the queued-reset
+# a burst and that every readable signal leads to a reset that paints the
+# screen whole (RepaintsAfterSignal); current-no-repaint shows fx before
+# FXC-3524, which kept the screen on a signal at the size it already drew.
+# Each mutant-*.cfg plants one bug: the stale copy of the queued-reset
 # fact (#4694), the paint kept across a size change (#4694), the owed flag
 # read as the queued fact (#4665), a second reset for a queued one (before
 # #4694), and the settle's read keeping the paint (mutant-settle-keeps-cut,
@@ -42,6 +45,7 @@ ResizeLifecycle current-burst temporal
 ResizeLifecycle current-drift CutValid
 ResizeLifecycle design-c -
 ResizeLifecycle design-c-burst -
+ResizeLifecycle current-no-repaint temporal
 ResizeLifecycle mutant-stale-copy NoStuck
 ResizeLifecycle mutant-keep-cut CutValid
 ResizeLifecycle mutant-two-flags NoLightOverReset

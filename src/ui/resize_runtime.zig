@@ -476,7 +476,7 @@ fn observeDirtyResize(
             };
             if (queued_reset) return;
         } else {
-            shell.pending_resize_observation = null;
+            try queueRepaintAtSameSize(shell, metrics, next_layout);
         }
         shell.render_requests.completeResizeGeometry(false);
         logResizeBlockEnd(shell);
@@ -496,6 +496,33 @@ fn observeDirtyResize(
 
     try applyResizeWithLayoutResolved(shell, metrics, next_layout, false, null);
     logResizeBlockEnd(shell);
+}
+
+/// A resize signal at the size fx already drew, as a terminal that attached
+/// again sends (dtach's `winch` redraw), says the screen may hold none of
+/// fx's frame, so fx queues one reset that paints the transcript and the
+/// footer whole. A reset already waiting is that one reset
+/// (`tests/tla/resize_runtime/ResizeLifecycle.tla` OneReset).
+fn queueRepaintAtSameSize(shell: *TranscriptRuntime, metrics: *Metrics, layout: Layout) !void {
+    // Before its first frame fx drew nothing, and that frame paints whole.
+    if (!shell.has_committed_frame) {
+        shell.pending_resize_observation = null;
+        return;
+    }
+    shell.pending_resize_observation = .{
+        .layout = layout,
+        .apply_after_ms = shell.render_requests.resize_apply_after_ms,
+        .expected_row = null,
+        .result = .unavailable,
+        .phase = .reset_queued,
+    };
+    if (shell.terminal_reset_pending) {
+        try shell.rebaseTerminalResetAfterResize(metrics, null);
+    } else {
+        try shell.requestTerminalResetAfterResize(metrics, null);
+    }
+    try requestRedraw(shell, metrics, .replay_viewport);
+    debug_trace.logf("resize", "same_size_signal_reset layout={d}x{d}", .{ layout.cols, layout.rows });
 }
 
 fn prepareResizeObservation(
@@ -1387,6 +1414,34 @@ test "a live resize that recovers from an unreadable size at the same size commi
     // The recovery settled the resize and queued its reset; its commit ends
     // the lifecycle, so an approval can be answered again.
     try std.testing.expect(settledResetQueued(&shell));
+    try std.testing.expectEqual(FrameCommit.reset, pendingFrameCommit(&shell, true));
+    acknowledgeFrameCommit(&shell, .reset);
+    try std.testing.expect(lifecycleIdle(&shell));
+}
+
+test "a resize signal at the size fx already drew queues one reset that paints the screen whole" {
+    if (!supports_resize_signal) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    var shell = TranscriptRuntime{ .layout = launchTestLayout(), .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    var interlock = ResizeApprovalInterlock{};
+    const same = LiveResizeTerminal{ .layout = launchTestLayout() };
+
+    // A terminal attached again, as by dtach's `winch` redraw, signals at
+    // the size fx had, and its screen may hold none of fx's frame.
+    interlock.noteResizeSignal();
+    try collectResizeFacts(same, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try std.testing.expect(settledResetQueued(&shell));
+    try std.testing.expectEqual(launchTestLayout(), shell.layout);
+
+    // A second signal before the reset commits keeps that one reset
+    // (`tests/tla/resize_runtime/ResizeLifecycle.tla` OneReset).
+    interlock.noteResizeSignal();
+    try collectResizeFacts(same, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try std.testing.expectEqual(@as(usize, 1), QueuedResetTest.resetRequests());
     try std.testing.expectEqual(FrameCommit.reset, pendingFrameCommit(&shell, true));
     acknowledgeFrameCommit(&shell, .reset);
     try std.testing.expect(lifecycleIdle(&shell));
