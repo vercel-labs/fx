@@ -352,6 +352,7 @@ test {
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
     _ = @import("core/mcp/tool_words.zig");
+    _ = @import("core/mcp/workspace_config.zig");
     _ = @import("core/mcp_host/config.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/mcp_host/credentials.zig");
@@ -626,6 +627,7 @@ test {
     _ = @import("core/tool_bridge/capability.zig");
     _ = @import("core/tool_bridge/core.zig");
     _ = @import("core/tool_bridge/wire.zig");
+    _ = @import("core/tool_repair/tool_repair.zig");
     _ = @import("core/tooling/capability_retrieval.zig");
     _ = @import("core/tooling/captured_command.zig");
     _ = @import("core/tooling/command_output_content.zig");
@@ -643,6 +645,7 @@ test {
     _ = @import("core/tooling/tool_args.zig");
     _ = @import("core/tooling/tool_content.zig");
     _ = @import("core/tooling/tool_dispatch.zig");
+    _ = @import("core/tooling/tool_input_repair.zig");
     _ = @import("core/tooling/tool_mcp_registry.zig");
     _ = @import("core/tooling/tool_mcp_runtime.zig");
     _ = @import("core/tooling/tool_presentation.zig");

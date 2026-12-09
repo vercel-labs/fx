@@ -2780,7 +2780,12 @@ not drop the cached prompt):
   session the person opens gets it in its composer, unsent, as a picker
   that closes without an open does, and a restart into another session
   prints it to stderr instead of sending it, so nothing runs that the
-  person did not choose and the prompt is not lost. An update's restart
+  person did not choose and the prompt is not lost. A bare `fx -r -- <prompt>`
+  names no session, so its prompt is for none: it waits while the picker
+  shows and goes to the composer of the session the person opens, unsent.
+  A composer that already holds the person's own text, such as keys typed
+  before fx started, keeps it, and a notice says the prompt was not sent
+  (R3.8). An update's restart
   (`--upgrade-relaunch`) never asks: it resumes the session it handed over.
 
   **Why:** a resume from another folder ran the conversation against the

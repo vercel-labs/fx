@@ -1772,6 +1772,88 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
+    "a resize signal at fx's own size repaints a screen the terminal moved, so the footer stays on the last row",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resize-bounce-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      const markers = Array.from(
+        { length: 40 },
+        (_, index) => `BOUNCE_RESIZE_MARKER_${String(index).padStart(3, "0")}`,
+      );
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText(markers.map((marker) => `${marker} fills the screen above the footer.`).join("\n")),
+      ]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-bounce-resize-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "resize",
+          NO_COLOR: "1",
+        },
+        width: 100,
+        height: 30,
+        stderrPath,
+        remainOnExit: true,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("render the bounce transcript");
+      await session.waitForReplyAndTurnEnd(markers.at(-1)!, 30_000);
+      await session.waitForStableComposer(10_000);
+      const idle = await waitForSettledFooter(session);
+      const footerRow = idle.at(-1)!;
+      expect(footerRow.trim()).not.toBe("");
+
+      // A terminal that goes to fewer rows and back before fx reads its size,
+      // as a hidden tab of a terminal built on Ghostty can, leaves the screen
+      // moved up: its top rows in history and blank rows at the bottom. Move
+      // it the same way here.
+      const paneTty = session.run(
+        ["display-message", "-p", "-t", session.name, "#{pane_tty}"],
+        { encoding: "utf8", stdio: "pipe" },
+      ).trim();
+      writeFileSync(paneTty, "\x1b[30;1H\n\n");
+      await session.waitForPane((text) => {
+        const rows = text.replace(/\n$/, "").split("\n");
+        return rows.at(-3) === footerRow && rows.at(-1)!.trim() === "";
+      }, 10_000);
+
+      // fx reads one size, its own, for the signal.
+      const resetsBefore = countOccurrences(
+        readTraceLines(tracePath).join("\n"),
+        "settled_reset_committed",
+      );
+      process.kill(session.processPid(), "SIGWINCH");
+      await waitForTraceCount(tracePath, "settled_reset_committed", resetsBefore + 1, 10_000);
+      const repainted = (await session.waitForPane(
+        (text) => text.replace(/\n$/, "").split("\n").at(-1) === footerRow,
+        10_000,
+      )).replace(/\n$/, "").split("\n");
+      expect(findFooterBlocks(repainted)).toHaveLength(1);
+      expect(repainted.join("\n")).toContain(markers.at(-1)!);
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    60_000,
+  );
+
+  test(
     "live command resize preserves current grouped scrollback while output is folded",
     async () => {
       const root = realpathSync(
