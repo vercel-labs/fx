@@ -296,7 +296,7 @@ fn fuzzKeyBytes(_: void, smith: *std.testing.Smith) !void {
     var buffer: [key_bytes_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
-    const has_escape = std.mem.indexOfScalar(u8, input, 0x1b) != null;
+    const has_escape = std.mem.findScalar(u8, input, 0x1b) != null;
     var reader: KeyBytes = .{};
     for (input) |byte| {
         const was_refused = reader.refused;
