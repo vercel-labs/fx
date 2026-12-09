@@ -17015,7 +17015,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
 // keeps the GitHub tokens, the proxy settings, and the names the person keeps.
 describe("env_secrets", () => {
   const gatewayKey = "k13-fake-gateway-key-7d1f";
-  type Rule = { name: string; settings?: Record<string, unknown>; env?: Record<string, string> };
+  type Rule = { name: string; settings?: Record<string, unknown>; settingsText?: string; env?: Record<string, string> };
   const shellOptions = [{ profile: "clean" }, { profile: "user" }, { tty: true }] as const;
 
   // A terminal command needs a saved session, so these runs save one.
@@ -17024,6 +17024,7 @@ describe("env_secrets", () => {
     const out = join(home, "env-report.txt");
     mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
     if (rule.settings) writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(rule.settings));
+    if (rule.settingsText !== undefined) writeFileSync(join(home, ".fx", "settings.json"), rule.settingsText, { mode: 0o600 });
     const gateway = startFakeGateway([
       fakeGatewayToolCall("env_report", "shell", { request: { action: "run", command: envReportCommand(), ...options } }),
       fakeGatewayFinalText("ENV_REPORT_DONE\n"),
@@ -17073,6 +17074,55 @@ describe("env_secrets", () => {
       }
     }
   }, 300_000);
+
+  // The settings file holds at most 64 KiB (`max_settings_bytes` in
+  // src/core/config/settings_store.zig). The rule reads it as the rest of the
+  // config does (`loadProfileEnvSecrets` in src/core/config/config_runtime.zig),
+  // so a file of exactly that size is used, and a larger one is refused as the
+  // settings file, which leaves the rule at its default.
+  const settingsLimit = 64 * 1024;
+  function settingsOfSize(size: number, rest: Record<string, unknown> = {}): string {
+    const base = JSON.stringify({ ...rest, padding: "" });
+    const text = JSON.stringify({ ...rest, padding: "x".repeat(size - base.length) });
+    expect(text.length).toBe(size);
+    return text;
+  }
+
+  test("a settings file of exactly 64 KiB sets the rule as the rest of the config reads it", async () => {
+    const rules: Array<Rule & { on: boolean }> = [
+      { name: "no env_secrets", settingsText: settingsOfSize(settingsLimit), on: false },
+      { name: "remove true", settingsText: settingsOfSize(settingsLimit, { env_secrets: { remove: true, keep: [KEPT_BY_YOU] } }), on: true },
+    ];
+    for (const rule of rules) {
+      const label = rule.name;
+      const { result, report } = await runCommandUnder(rule, { profile: "clean" });
+      expect({ label, code: result.code, stderr: result.stderr }).toMatchObject({ label, code: 0 });
+      expect({ label, report: report !== null }).toEqual({ label, report: true });
+      if (rule.on) expectEnvSecretsRemoved(report!, label);
+      else expectEnvPassedOn(report!, gatewayKey, label);
+    }
+  }, 120_000);
+
+  test("a settings file over 64 KiB is reported as the settings file, and the rule stays off", async () => {
+    for (const rest of [{}, { env_secrets: { remove: true } }]) {
+      const label = JSON.stringify(rest);
+      const home = realpathSync(createIsolatedTestHome());
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        writeFileSync(join(home, ".fx", "settings.json"), settingsOfSize(settingsLimit + 1, rest), { mode: 0o600 });
+        const env = { HOME: home, FX_HOME: join(home, ".fx"), FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", AI_GATEWAY_API_KEY: gatewayKey, FX_ENV_SECRETS_REMOVE: undefined, FX_ENV_SECRETS_KEEP: undefined, ...envSecretSentinels() };
+        const status = await runFx(["status", "--json"], { cwd: home, env, timeoutMs: 20_000 });
+        expect({ label, code: status.code }).toEqual({ label, code: 0 });
+        expect({ label, rule: JSON.parse(status.stdout).env_secrets }).toEqual({ label, rule: { remove: false, origin: "default", removed: [], kept_by_you: [] } });
+        const doctor = await runFx(["doctor", "config"], { cwd: home, env, timeoutMs: 20_000 });
+        expect({ label, config: doctor.stdout.includes("settings.json is ignored: settings_too_large") }).toEqual({ label, config: true });
+        expect({ label, rule: doctor.stdout.includes("✓ env_secrets off (default)") }).toEqual({ label, rule: true });
+        expect({ label, blamed: doctor.stdout.includes("env_secrets in the settings file is not what fx takes") }).toEqual({ label, blamed: false });
+      } finally {
+        cleanupIsolatedTestHome(home);
+      }
+    }
+  }, 60_000);
 
   test("on, every command and terminal loses the secrets and keeps GitHub tokens, proxy settings, and the names the person keeps", async () => {
     const rules: Rule[] = [

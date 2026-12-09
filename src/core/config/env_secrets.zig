@@ -8,15 +8,17 @@
 //! The rule is one per process: it lives at the top of the profile, never in
 //! a workspace entry or a project `.fx.json`, so an ACP server with sessions
 //! in several folders gives each the same rule, and a repository cannot turn
-//! it off. A value fx cannot read fails closed: fx removes secrets and keeps
-//! no names of the person's until it is fixed, and startup and `fx doctor`
-//! name the problem.
+//! it off. A group or override that is present and bad fails closed: fx
+//! removes secrets and keeps no names of the person's until it is fixed, and
+//! startup and `fx doctor` name the problem. A settings file the config
+//! cannot use, such as one too big, leaves the rule at its default, as it
+//! leaves every other setting, and startup names the file.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const child_env = @import("../child_env/child_env.zig");
 const io_mod = @import("../shared/io.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const config_runtime = @import("config_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -50,9 +52,9 @@ pub const max_keep = 64;
 /// The longest variable name a keep entry may be.
 pub const max_name_bytes = 128;
 
-/// What `env_secrets.keep` and `FX_ENV_SECRETS_KEEP` take, for messages.
-pub const keep_rule = std.fmt.comptimePrint(
-    "variable names (letters, digits, and _, not starting with a digit), at most {d}",
+/// What `FX_ENV_SECRETS_KEEP` takes, for the message that refuses it.
+pub const keep_list_rule = std.fmt.comptimePrint(
+    "variable names joined by commas (letters, digits, and _, not starting with a digit), at most {d}",
     .{max_keep},
 );
 
@@ -358,25 +360,12 @@ fn readProcessRule(out: Allocator) !Resolved {
     return copy;
 }
 
-/// The profile file's group: absent when fx has no home, the file is missing,
-/// or it is not JSON, which startup already reports as malformed settings.
-fn readProfileSetting(arena: Allocator) !SettingInput {
+/// The profile file's group, read by the config's own settings reader
+/// (`config_runtime.loadProfileEnvSecrets`); absent when fx has no home.
+fn readProfileSetting(arena: Allocator) Allocator.Error!SettingInput {
     const home = io_mod.homeDir() orelse return .absent;
-    const path = try profile_paths.settingsPath(arena, home);
-    var file = io_mod.openExistingRegularFile(std.Io.Dir.cwd(), path, .read_only) catch |err| switch (err) {
-        error.FileNotFound => return .absent,
-        else => return err,
-    };
-    defer file.close(io_mod.getIo());
-    const bytes = try io_mod.readFileToEnd(arena, &file, max_settings_bytes);
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .absent,
-    };
-    return settingOf(arena, root);
+    return config_runtime.loadProfileEnvSecrets(arena, home);
 }
-
-const max_settings_bytes: usize = 64 * 1024;
 
 /// `current`'s rule, resolved once and then only read. The buffer holds the
 /// kept names: at most `max_keep` of at most `max_name_bytes` each, and their slices.
@@ -448,6 +437,19 @@ test "FX_ENV_SECRETS_KEEP splits at commas, trims, skips empty entries, and refu
     try testing.expectEqual(@as(usize, 0), (try parseKeepList(arena, ",")).?.len);
     try testing.expect(try parseKeepList(arena, "A,B C") == null);
     try testing.expect(try parseKeepList(arena, "A;B") == null);
+}
+
+test "the message that refuses FX_ENV_SECRETS_KEEP names the limit parseKeepList keeps" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var list: std.ArrayList(u8) = .empty;
+    for (0..max_keep) |index| try list.print(arena, "{s}N{d}", .{ if (index == 0) "" else ",", index });
+    try testing.expectEqual(@as(usize, max_keep), (try parseKeepList(arena, list.items)).?.len);
+    try list.appendSlice(arena, ",ONE_MORE");
+    try testing.expect(try parseKeepList(arena, list.items) == null);
+    const limit = std.fmt.comptimePrint("at most {d}", .{max_keep});
+    try testing.expect(std.mem.endsWith(u8, types.RefusedEnvOverride.env_secrets_keep.rule(), limit));
 }
 
 test "the rule is off by default, the file sets it, and a variable beats the file" {

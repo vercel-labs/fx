@@ -5,6 +5,7 @@ const durable_model = @import("durable_model.zig");
 const provider_order = @import("provider_order.zig");
 const agent_steps = @import("../config/agent_steps.zig");
 const auto_compact_percent = @import("../config/auto_compact_percent.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
@@ -622,7 +623,7 @@ pub const RefusedEnvOverride = enum {
             .max_agent_steps => agent_steps.rule,
             .auto_compact_percent => auto_compact_percent.rule,
             .env_secrets_remove => env_bool_words,
-            .env_secrets_keep => "variable names joined by commas (letters, digits, and _, not starting with a digit), at most 64",
+            .env_secrets_keep => env_secrets.keep_list_rule,
         };
     }
 
