@@ -259,9 +259,9 @@ pub fn loadHost(
     // leased calls (`tests/tla/mcp_host/HostSwap.tla` NoUseOfStoppedHost); when it
     // stops after its leases end, `Runtime.shutdown` collects its mod versions
     // (`tests/tla/mods/ModServe.tla` RemovedVersionsGo).
-    // Reading the config can wait on busy mod pins; a load cancelled by then
+    // Reading the config can wait on busy mod pins. A load cancelled by then
     // changes no host and leaves no pin held (`loaded` releases them).
-    if (extras.cancel) |cancel| if (cancel.load(.acquire)) return error.Canceled;
+    if (extras.before_change) |hook| try hook.wait(hook.context);
     if (loaded.configs.items.len == 0 and loaded.diagnostics.items.len == 0) return null;
     if (extras.reuse) |h| reuse: {
         // Only the servers whose config changed restart. The host owns the
@@ -289,7 +289,7 @@ pub fn loadHost(
         )) |_| return h else |err| {
             debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={s}", .{@errorName(err)});
         }
-        if (extras.cancel) |cancel| if (cancel.load(.acquire)) return error.Canceled;
+        if (extras.before_change) |hook| try hook.wait(hook.context);
     }
     const notes = try renderNotes(alloc, loaded.diagnostics.items);
     errdefer {
@@ -1796,7 +1796,7 @@ test "loadHost reuse when last mod server is removed clears pins so host stop co
     try std.testing.expect(collected);
 }
 
-test "a reload cancelled while it read the config fails with error.Canceled and changes no host" {
+test "a reload waits at its hook after it read the config, and one cancelled there fails with error.Canceled and changes no host" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -1818,20 +1818,32 @@ test "a reload cancelled while it read the config fails with error.Canceled and 
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"},\"b\":{\"command\":\"true\"}}}" });
 
-    // At exit: the cancel came while the load read the config, as while it waits on a busy mod pin.
-    var cancel: std.atomic.Value(bool) = .init(true);
-    try std.testing.expectError(error.Canceled, loadHost(alloc, workspace, @import("tools.zig").registry, .{ .reuse = h, .cancel = &cancel }));
+    // The hook a reload off the UI thread waits at: here it says fx closes, as it does once exit cancels the reload.
+    const Hook = struct {
+        cancelled: bool,
+        calls: usize = 0,
+
+        fn wait(context: *anyopaque) error{Canceled}!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            if (self.cancelled) return error.Canceled;
+        }
+    };
+    var hook: Hook = .{ .cancelled = true };
+    const extras: mcp_host.Extras = .{ .reuse = h, .before_change = .{ .context = &hook, .wait = Hook.wait } };
+    try std.testing.expectError(error.Canceled, loadHost(alloc, workspace, @import("tools.zig").registry, extras));
+    try std.testing.expectEqual(@as(usize, 1), hook.calls);
     try std.testing.expectEqual(@as(usize, 1), h.runtime.servers().len);
 
     // A config with no server left is not taken either.
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{}" });
-    try std.testing.expectError(error.Canceled, loadHost(alloc, workspace, @import("tools.zig").registry, .{ .reuse = h, .cancel = &cancel }));
+    try std.testing.expectError(error.Canceled, loadHost(alloc, workspace, @import("tools.zig").registry, extras));
     try std.testing.expectEqual(@as(usize, 1), h.runtime.servers().len);
 
-    // Without the cancel, the same reload takes the change in place.
+    // Once the hook lets it go, the same reload takes the change in place.
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"},\"b\":{\"command\":\"true\"}}}" });
-    cancel.store(false, .release);
-    const next = try loadHost(alloc, workspace, @import("tools.zig").registry, .{ .reuse = h, .cancel = &cancel });
+    hook.cancelled = false;
+    const next = try loadHost(alloc, workspace, @import("tools.zig").registry, extras);
     try std.testing.expect(next == h);
     try std.testing.expectEqual(@as(usize, 2), h.runtime.servers().len);
 }

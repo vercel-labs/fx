@@ -2,8 +2,8 @@
 //! installed mods, and a pin that another fx's mod command holds waits up to `pins.default_lock_deadline_ms`. Only then
 //! does it hand the config to the host's owner thread. The reload runs as one `std.Io` task, so neither the terminal's
 //! thread nor the owner thread, which runs the servers' calls, waits on the files or the pins. One reload runs at a
-//! time. `app_mcp_runtime.State` owns it: it starts it, takes its outcome on a later pass of the loop, and cancels and
-//! awaits it at exit (R3.9).
+//! time. `app_mcp_runtime.State` owns it: it starts it, lets it change the host, takes its outcome on a later pass of
+//! the loop, and cancels and awaits it at exit (R3.9). The model is `tests/tla/mcp_host/ConfigEdit.tla` (`Reload`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -12,6 +12,15 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 
+/// When a reload may change the host, once it has read the config.
+pub const Changes = enum {
+    /// At once, as for a `/mcp` command or the menu.
+    now,
+    /// Only once `State.letChange` says so: a reload a prompt started waits until no turn runs, so a turn keeps the
+    /// servers it started with.
+    between_turns,
+};
+
 /// What a reload loads with: the host's load function and its arguments. The caller keeps `extras.reuse` leased until
 /// it takes the outcome.
 pub const Request = struct {
@@ -19,6 +28,7 @@ pub const Request = struct {
     workspace_root: []const u8,
     registry: tool_dispatch.Registry,
     extras: mcp_host.Extras,
+    changes: Changes = .now,
 };
 
 /// How a reload ended.
@@ -32,12 +42,18 @@ pub const Outcome = union(enum) {
     cancelled,
 };
 
+/// The values of `Job.gate`. One word holds both the go-ahead and the cancel, so a wake for either is never lost.
+const gate_wait: u32 = 0;
+const gate_go: u32 = 1;
+const gate_cancelled: u32 = 2;
+
 const Job = struct {
     alloc: std.mem.Allocator,
     /// Its `workspace_root` is the job's own copy.
     request: Request,
-    /// Set by `State.cancel`. The load reads it after it read the config, before it changes a host.
-    cancel: std.atomic.Value(bool) = .init(false),
+    /// Whether the load may change the host (`gate_go`), waits (`gate_wait`), or must stop (`gate_cancelled`). The
+    /// terminal's thread sets it; the load reads it after it read the config, before it changes a host.
+    gate: std.atomic.Value(u32),
     /// Set by the job's task when it returns. The terminal's thread reads `outcome` only after this is set.
     done: std.atomic.Value(bool) = .init(false),
     outcome: Outcome = .cancelled,
@@ -49,14 +65,26 @@ const Job = struct {
     }
 
     fn load(self: *Job) Outcome {
-        if (self.cancel.load(.acquire)) return .cancelled;
+        if (self.gate.load(.acquire) == gate_cancelled) return .cancelled;
         var extras = self.request.extras;
-        extras.cancel = &self.cancel;
+        extras.before_change = .{ .context = self, .wait = beforeChange };
         const next = self.request.load(self.alloc, self.request.workspace_root, self.request.registry, extras) catch |err| {
             if (err == error.Canceled) return .cancelled;
             return .{ .failed = err };
         };
         return .{ .loaded = next };
+    }
+
+    /// The load's hook: waits until the host may change, and fails once fx closes. The task's cancel also ends the
+    /// wait.
+    fn beforeChange(context: *anyopaque) error{Canceled}!void {
+        const self: *Job = @ptrCast(@alignCast(context));
+        if (self.gate.load(.acquire) == gate_wait) debug_trace.logf("mcp", "MCP config reload read; it changes the host once no turn runs", .{});
+        while (true) switch (self.gate.load(.acquire)) {
+            gate_go => return,
+            gate_cancelled => return error.Canceled,
+            else => io_mod.getIo().futexWait(u32, &self.gate.raw, gate_wait) catch return error.Canceled,
+        };
     }
 
     fn destroy(self: *Job) void {
@@ -68,18 +96,23 @@ const Job = struct {
 pub const State = struct {
     /// The running or finished reload, or null. Only the terminal's thread sets it.
     job: ?*Job = null,
+    /// Set by the first `cancel`: fx closes, and no reload starts from then on.
+    stopped: bool = false,
 
     /// Starts a reload as an `std.Io` task. One runs at a time: the caller waits for `finished` before it starts
-    /// another. `alloc` must be thread-safe; the load builds a new host with it.
+    /// another. `alloc` must be thread-safe; the load builds a new host with it. After `cancel`, it starts none and
+    /// returns `error.Canceled`.
     pub fn start(self: *State, alloc: std.mem.Allocator, request: Request) !void {
         std.debug.assert(self.job == null);
+        if (self.stopped) return error.Canceled;
         const job = try alloc.create(Job);
         errdefer alloc.destroy(job);
-        job.* = .{ .alloc = alloc, .request = request };
+        // Without a thread the load runs here, so it must not wait for a go-ahead only this thread can give.
+        const go = request.changes == .now or builtin.single_threaded;
+        job.* = .{ .alloc = alloc, .request = request, .gate = .init(if (go) gate_go else gate_wait) };
         job.request.workspace_root = try alloc.dupe(u8, request.workspace_root);
         errdefer alloc.free(job.request.workspace_root);
         if (comptime builtin.single_threaded) {
-            // No thread to run it on: the reload runs here.
             job.run();
         } else {
             job.future = try io_mod.getIo().concurrent(Job.run, .{job});
@@ -90,6 +123,14 @@ pub const State = struct {
     /// Whether a reload runs, or has an outcome the loop has not taken yet.
     pub fn running(self: *const State) bool {
         return self.job != null;
+    }
+
+    /// Lets the running reload change the host once it has read the config: a person asked for MCP, or no turn runs.
+    pub fn letChange(self: *State) void {
+        const job = self.job orelse return;
+        if (job.gate.cmpxchgStrong(gate_wait, gate_go, .acq_rel, .acquire) == null) {
+            io_mod.getIo().futexWake(u32, &job.gate.raw, 1);
+        }
     }
 
     /// The finished reload's outcome, or null while it runs. Valid until `finish`.
@@ -114,11 +155,13 @@ pub const State = struct {
         job.destroy();
     }
 
-    /// Asks a running reload to stop, without waiting for it: once it has read the config, it changes no host.
-    /// `cancelAndAwait` ends a wait for a busy pin and awaits it.
+    /// At the start of exit: no reload starts from now on, and a running one changes no host once it has read the
+    /// config. It does not wait; `cancelAndAwait` ends a wait for a busy pin and awaits the reload.
     pub fn cancel(self: *State) void {
+        self.stopped = true;
         const job = self.job orelse return;
-        if (job.cancel.swap(true, .acq_rel) or job.done.load(.acquire)) return;
+        if (job.gate.swap(gate_cancelled, .acq_rel) == gate_cancelled or job.done.load(.acquire)) return;
+        io_mod.getIo().futexWake(u32, &job.gate.raw, 1);
         debug_trace.logf("shutdown", "event=mcp_reload_cancel", .{});
     }
 
@@ -126,8 +169,8 @@ pub const State = struct {
     /// (`pins.acquireSharedWithDeadline`), so exit waits for no pin. Returns how it ended, or null when none ran,
     /// so the caller can stop a host it built that nobody took.
     pub fn cancelAndAwait(self: *State) ?Outcome {
-        const job = self.job orelse return null;
         self.cancel();
+        const job = self.job orelse return null;
         if (job.future) |*future| future.cancel(io_mod.getIo());
         job.future = null;
         const outcome = job.outcome;
@@ -141,16 +184,19 @@ pub const State = struct {
 
 const testing = std.testing;
 
-/// A load that waits until the test lets it go or the reload is cancelled, as a busy pin does.
+/// A load that waits until the test lets it go or the reload is cancelled, as a busy pin does, then waits at the
+/// hook as `builtins/mcp.zig` `loadHost` does before it changes a host.
 const HeldLoad = struct {
     var release: std.atomic.Value(u32) = .init(0);
     var started: std.atomic.Value(u32) = .init(0);
+    var read: std.atomic.Value(u32) = .init(0);
     var fails: bool = false;
     var saw_cancel: std.atomic.Value(bool) = .init(false);
 
     fn reset() void {
         release.store(0, .release);
         started.store(0, .release);
+        read.store(0, .release);
         fails = false;
         saw_cancel.store(false, .release);
     }
@@ -160,20 +206,27 @@ const HeldLoad = struct {
         io_mod.getIo().futexWake(u32, &started.raw, 1);
         while (release.load(.acquire) == 0) {
             io_mod.getIo().futexWait(u32, &release.raw, 0) catch |err| switch (err) {
-                // As a busy pin's wait ends on the task's cancel, then reads the flag.
+                // As a busy pin's wait ends on the task's cancel.
                 error.Canceled => break,
             };
         }
-        if (extras.cancel) |flag| if (flag.load(.acquire)) {
-            saw_cancel.store(true, .release);
-            return error.Canceled;
-        };
         if (fails) return error.FileNotFound;
+        read.store(1, .release);
+        io_mod.getIo().futexWake(u32, &read.raw, 1);
+        const hook = extras.before_change.?;
+        hook.wait(hook.context) catch |err| {
+            saw_cancel.store(true, .release);
+            return err;
+        };
         return null;
     }
 
     fn waitStarted() !void {
         while (started.load(.acquire) == 0) try io_mod.getIo().futexWait(u32, &started.raw, 0);
+    }
+
+    fn waitRead() !void {
+        while (read.load(.acquire) == 0) try io_mod.getIo().futexWait(u32, &read.raw, 0);
     }
 
     fn letGo() void {
@@ -182,24 +235,37 @@ const HeldLoad = struct {
     }
 };
 
-fn heldRequest() Request {
-    return .{ .load = HeldLoad.load, .workspace_root = "/w", .registry = .{}, .extras = .{} };
+fn heldRequest(changes: Changes) Request {
+    return .{ .load = HeldLoad.load, .workspace_root = "/w", .registry = .{}, .extras = .{}, .changes = changes };
 }
 
 test "a reload runs as a task: nothing waits for it, and its outcome is there once it ends" {
     HeldLoad.reset();
     var state: State = .{};
-    try state.start(testing.allocator, heldRequest());
-    try HeldLoad.waitStarted();
+    try state.start(testing.allocator, heldRequest(.now));
     // The load waits, and the caller goes on.
     try testing.expect(state.running());
     try testing.expectEqual(@as(?Outcome, null), state.finished());
     HeldLoad.letGo();
-    if (state.job.?.future) |*future| future.await(io_mod.getIo());
-    state.job.?.future = null;
+    state.awaitForTest();
     try testing.expect(state.finished().? == .loaded);
     state.finish();
     try testing.expect(!state.running());
+}
+
+test "a reload a prompt started reads the config at once, and changes the host only once letChange says so" {
+    HeldLoad.reset();
+    HeldLoad.letGo();
+    var state: State = .{};
+    try state.start(testing.allocator, heldRequest(.between_turns));
+    try HeldLoad.waitRead();
+    // It has read the config and waits at the hook: no outcome yet, so no host changed.
+    try testing.expectEqual(@as(?Outcome, null), state.finished());
+    state.letChange();
+    state.awaitForTest();
+    try testing.expect(state.finished().? == .loaded);
+    try testing.expect(!HeldLoad.saw_cancel.load(.acquire));
+    state.finish();
 }
 
 test "a reload that fails to load says why, and changes no host" {
@@ -207,19 +273,18 @@ test "a reload that fails to load says why, and changes no host" {
     HeldLoad.fails = true;
     HeldLoad.letGo();
     var state: State = .{};
-    try state.start(testing.allocator, heldRequest());
-    if (state.job.?.future) |*future| future.await(io_mod.getIo());
-    state.job.?.future = null;
+    try state.start(testing.allocator, heldRequest(.now));
+    state.awaitForTest();
     const outcome = state.finished().?;
     try testing.expect(outcome == .failed);
     try testing.expectEqual(error.FileNotFound, outcome.failed);
     state.finish();
 }
 
-test "at exit, a reload that waits is cancelled and awaited at once, and applies nothing" {
+test "at exit, a reload that waits on a pin is cancelled and awaited at once, applies nothing, and none starts after" {
     HeldLoad.reset();
     var state: State = .{};
-    try state.start(testing.allocator, heldRequest());
+    try state.start(testing.allocator, heldRequest(.now));
     try HeldLoad.waitStarted();
     // Nothing lets the load go: only the cancel ends its wait.
     const outcome = state.cancelAndAwait().?;
@@ -227,4 +292,19 @@ test "at exit, a reload that waits is cancelled and awaited at once, and applies
     try testing.expect(HeldLoad.saw_cancel.load(.acquire));
     try testing.expect(!state.running());
     try testing.expectEqual(@as(?Outcome, null), state.cancelAndAwait());
+    try testing.expectError(error.Canceled, state.start(testing.allocator, heldRequest(.now)));
+    try testing.expect(!state.running());
+}
+
+test "at exit, a reload a prompt started that waits for the turn to end is cancelled at once and applies nothing" {
+    HeldLoad.reset();
+    HeldLoad.letGo();
+    var state: State = .{};
+    try state.start(testing.allocator, heldRequest(.between_turns));
+    try HeldLoad.waitRead();
+    // The first cancel, at the start of exit, ends the hook's wait; the one in the MCP stop awaits the task.
+    state.cancel();
+    const outcome = state.cancelAndAwait().?;
+    try testing.expect(outcome == .cancelled);
+    try testing.expect(HeldLoad.saw_cancel.load(.acquire));
 }

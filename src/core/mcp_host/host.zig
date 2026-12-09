@@ -39,9 +39,16 @@ pub const Extras = struct {
     /// The host the config changed under: it takes the new config in place
     /// (`Host.reload`) and is returned, unless no server is left.
     reuse: ?*Host = null,
-    /// Set when the load must stop, as at exit: once it is set, the load
-    /// applies nothing and returns `error.Canceled`.
-    cancel: ?*const std.atomic.Value(bool) = null,
+    /// Called after the config was read, right before the load changes a host
+    /// or builds one. A reload off the UI thread waits there until it may
+    /// change the host, and fails with `error.Canceled` once fx closes; the
+    /// load then returns that error and has changed no host.
+    before_change: ?BeforeChange = null,
+};
+
+pub const BeforeChange = struct {
+    context: *anyopaque,
+    wait: *const fn (context: *anyopaque) error{Canceled}!void,
 };
 
 /// Loads the host for a workspace, or null when there is no home folder or no

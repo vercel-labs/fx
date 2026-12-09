@@ -2745,27 +2745,40 @@ const App = struct {
         if (changed) self.shell.render_requests.request(.footer);
     }
 
-    /// Each pass of the loop: applies a reload that ended off this thread,
-    /// then starts the one a `/mcp` command asked for, or the one more that a
-    /// change during the last reload asked for.
+    /// Each pass of the loop: takes a reload that ended off this thread, then
+    /// starts the one a `/mcp` command asked for, or the one more that a
+    /// change during the last reload asked for. A reload a prompt started
+    /// changes the host only while no turn of any agent runs, so each turn
+    /// keeps the servers it started with.
     pub fn applyMcpHostReload(self: *App, agent: *agents.Agent) void {
+        if (self.noTurnGoing()) self.mcp.letReloadChange();
         if (self.mcp.takeReload()) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         _ = self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .requested);
         self.mcp.signInAfterAdd();
+    }
+
+    /// Whether no agent's turn runs, is queued, or waits to start, as a
+    /// prompt that waits for a skill refresh does. Main loop only.
+    fn noTurnGoing(self: *App) bool {
+        if (AgentsAppRuntime.anyWorkGoing(self)) return false;
+        if (self.main_agent.submission.pending != null) return false;
+        for (self.child_agents.items) |child| if (child.agent.submission.pending != null) return false;
+        return true;
     }
 
     pub fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
         return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .files);
     }
 
-    /// Before `agent`'s prompt: loads the MCP config again when it changed
-    /// outside this session, such as through `fx mcp add` in a shell or
-    /// another fx. Every agent uses the same servers, so a running or queued
-    /// turn of any of them keeps the servers it has; the next prompt after
-    /// it picks the change up. True when it loaded.
+    /// Before `agent`'s prompt: starts a reload of the MCP config when it
+    /// changed outside this session, such as through `fx mcp add` in a shell
+    /// or another fx. Every agent uses the same servers, so a running or
+    /// queued turn of any of them keeps the servers it has. The prompt goes
+    /// on at once with them too: the reload changes the host after its turn,
+    /// and a later turn has the change. True when a reload started.
     pub fn refreshMcpHostForPrompt(self: *App, agent: *agents.Agent) bool {
         if (AgentsAppRuntime.anyWorkGoing(self)) return false;
-        return self.refreshMcpHostFromFiles(agent);
+        return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .prompt);
     }
 
     pub fn mcpServerNames(self: *App, alloc: Allocator) ![]const []const u8 {

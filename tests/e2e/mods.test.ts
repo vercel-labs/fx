@@ -2351,9 +2351,18 @@ describe("mods change a running fx", () => {
     return Date.now() - pressed;
   }
 
-  test.skipIf(!tmuxAvailable())("a prompt sent while a changed MCP config waits on mod pin locks keeps typing live, goes with the servers fx has, and the next turn has the change", async () => {
+  test.skipIf(!tmuxAvailable())("a prompt sent while a changed MCP config waits on mod pin locks keeps typing live, its turn keeps the servers fx had, and the change lands after it", async () => {
+    const prompt = "prompt under locked pins";
+    let releaseFirst: (() => void) | null = null;
     let replies = 0;
-    const f = fixture(body => completion(body.model, `mcp reload reply ${++replies}`));
+    const f = fixture(body => {
+      const text = `mcp reload reply ${++replies}`;
+      // The prompt's reply waits until the test lets it go, so its turn runs while the reload reads the config.
+      if (releaseFirst === null && JSON.stringify(body.messages).includes(prompt)) {
+        return new Promise<Response>(resolve => { releaseFirst = () => resolve(completion(body.model, text)); });
+      }
+      return completion(body.model, text);
+    });
     const tracePath = join(f.home, "fx-trace.log");
     const mcpPath = join(f.home, ".fx", "mcp.json");
     writeFileSync(mcpPath, mcpServersJson("first-srv"));
@@ -2364,10 +2373,16 @@ describe("mods change a running fx", () => {
       writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
 
       // Before, the submit read the config on the terminal's thread, and the keys showed about 8 s later.
-      expect(await msUntilTypingShows(session, "prompt under locked pins")).toBeLessThan(3000);
+      expect(await msUntilTypingShows(session, prompt)).toBeLessThan(3000);
+      await session.sendKeys("BSpace");
+      await session.sendKeys("BSpace");
+
+      // The turn runs. Once the pins are free, the reload reads the config, and waits for the turn to end.
+      expect(await waitForCondition(() => releaseFirst !== null, TIMEOUT_MS)).toBe(true);
+      held.locks.release();
+      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("MCP config reload read; it changes the host once no turn runs"), TIMEOUT_MS)).toBe(true);
       expect(reloadsApplied(tracePath)).toEqual([]);
-      await session.sendKeys("BSpace");
-      await session.sendKeys("BSpace");
+      releaseFirst!();
       await session.waitForReplyAndTurnEnd("mcp reload reply 1", TIMEOUT_MS);
 
       expect(await waitForCondition(() => reloadsApplied(tracePath).length === 1, TIMEOUT_MS)).toBe(true);
