@@ -109,6 +109,25 @@ class ReportTests(unittest.TestCase):
         self.assertIn("passed on `def`", calls[-2][1])
         self.assertEqual(["issue", "close", "9", "--repo", "r"], calls[-1][0])
 
+    def test_two_open_issues_with_the_title_get_one_comment_on_a_failure_and_both_close_on_a_pass(self) -> None:
+        issues = [{"number": 12, "title": ISSUE_TITLE}, {"number": 5, "title": ISSUE_TITLE}]
+        gh, calls = fake_gh(issues)
+        self.assertEqual("commented on #5", report(self.FAILED, repo="r", run_url="u", commit="c", gh=gh))
+        self.assertEqual(2, len(calls))
+        self.assertEqual(["issue", "comment", "5"], calls[-1][0][:3])
+        gh, calls = fake_gh(issues)
+        self.assertEqual("closed #5, #12", report(PASSED, repo="r", run_url="u", commit="c", gh=gh))
+        self.assertEqual(
+            [["issue", "close", "5", "--repo", "r"], ["issue", "close", "12", "--repo", "r"]],
+            [args for args, _ in calls if args[1] == "close"],
+        )
+
+    def test_the_issue_list_reads_past_the_first_hundred_matches(self) -> None:
+        gh, calls = fake_gh([{"number": n, "title": f"{ISSUE_TITLE} {n}"} for n in range(1, 151)] + [{"number": 41, "title": ISSUE_TITLE}])
+        self.assertEqual("commented on #41", report(self.FAILED, repo="r", run_url="u", commit="c", gh=gh))
+        listed = calls[0][0]
+        self.assertGreaterEqual(int(listed[listed.index("--limit") + 1]), 1000)
+
     def test_a_pass_with_no_open_issue_changes_nothing(self) -> None:
         gh, calls = fake_gh([])
         self.assertIn("no issue is open", report(PASSED, repo="r", run_url="u", commit="c", gh=gh))
@@ -122,7 +141,7 @@ class ReportTests(unittest.TestCase):
 
 class GhErrorTests(unittest.TestCase):
     def test_a_list_that_is_not_issues_is_an_error_not_a_traceback(self) -> None:
-        for listed in ("not json", '{"number": 1}', '["text"]', '[{"title": "x"}, {"number": 1}]'):
+        for listed in ("not json", "{}", '{"number": 1}', '["text"]', '[{"title": "x"}, {"number": 1}]', "null"):
             with self.subTest(listed):
                 with self.assertRaisesRegex(ReleaseDryRunError, "gh issue list did not return"):
                     report(

@@ -22,6 +22,8 @@ from scripts import child_process
 from scripts.zig_imports import show_error
 
 ISSUE_TITLE = "Nightly release dry run failed"
+# gh pages through this many matches; a title search finds far fewer.
+ISSUE_LIST_LIMIT = 1000
 GH_SECONDS = 2 * 60
 
 GhRunner = Callable[[Sequence[str], str | None], str]
@@ -79,22 +81,25 @@ def run_gh(args: Sequence[str], stdin: str | None) -> str:
     return completed.stdout
 
 
-def open_issue_number(repo: str, gh: GhRunner) -> int | None:
+def open_issue_numbers(repo: str, gh: GhRunner) -> list[int]:
+    """The open issues titled exactly ISSUE_TITLE, oldest first. The search
+    also matches longer titles, so each title is compared whole."""
     listed = gh(
         [
             "issue", "list", "--repo", repo, "--state", "open",
-            "--search", f'"{ISSUE_TITLE}" in:title', "--json", "number,title", "--limit", "100",
+            "--search", f'"{ISSUE_TITLE}" in:title', "--json", "number,title",
+            "--limit", str(ISSUE_LIST_LIMIT),
         ],
         None,
     )
     try:
         issues = json.loads(listed or "[]")
-        for issue in issues:
-            if issue["title"] == ISSUE_TITLE:
-                return int(issue["number"])
+        if not isinstance(issues, list):
+            raise TypeError
+        numbers = sorted(int(issue["number"]) for issue in issues if issue["title"] == ISSUE_TITLE)
     except (json.JSONDecodeError, TypeError, KeyError, ValueError):
         raise ReleaseDryRunError("gh issue list did not return a list of issues") from None
-    return None
+    return numbers
 
 
 def report(
@@ -109,19 +114,20 @@ def report(
     state, failed = outcome(needs)
     if state == "incomplete":
         return "nothing to report: no job failed, but the run did not pass"
-    number = open_issue_number(repo, gh)
+    numbers = open_issue_numbers(repo, gh)
     if state == "failed":
         body = failure_body(failed, run_url, commit)
-        if number is None:
+        if not numbers:
             gh(["issue", "create", "--repo", repo, "--title", ISSUE_TITLE, "--body-file", "-"], body)
             return "opened an issue"
-        gh(["issue", "comment", str(number), "--repo", repo, "--body-file", "-"], body)
-        return f"commented on #{number}"
-    if number is None:
+        gh(["issue", "comment", str(numbers[0]), "--repo", repo, "--body-file", "-"], body)
+        return f"commented on #{numbers[0]}"
+    if not numbers:
         return "nothing to report: the run passed and no issue is open"
-    gh(["issue", "comment", str(number), "--repo", repo, "--body-file", "-"], passed_body(run_url, commit))
-    gh(["issue", "close", str(number), "--repo", repo], None)
-    return f"closed #{number}"
+    for number in numbers:
+        gh(["issue", "comment", str(number), "--repo", repo, "--body-file", "-"], passed_body(run_url, commit))
+        gh(["issue", "close", str(number), "--repo", repo], None)
+    return "closed " + ", ".join(f"#{number}" for number in numbers)
 
 
 def parse_needs(text: str | None) -> dict[str, dict[str, object]]:
