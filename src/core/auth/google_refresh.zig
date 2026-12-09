@@ -23,7 +23,28 @@ pub const Decision = union(enum) {
     adopt,
     refresh,
     sign_in_required,
+    /// The active account is not the one the caller holds: refuse before
+    /// any `/token` request.
+    account_changed,
 };
+
+/// Decides inside the refresh lock for a caller that holds the login of
+/// `expected_subject`, on the active account read inside that lock, so fx
+/// never redeems another account's refresh token for this caller
+/// (`tests/tla/gemini_auth/GoogleAccountRefresh.tla` NoForeignRedeem). A null
+/// `expected_subject` takes the active account.
+pub fn decideForAccount(
+    active_subject: []const u8,
+    active: SavedAccess,
+    expected_subject: ?[]const u8,
+    rejected_access_token: ?[]const u8,
+    now_s: i64,
+) Decision {
+    if (expected_subject) |expected| {
+        if (!std.mem.eql(u8, active_subject, expected)) return .account_changed;
+    }
+    return decide(active, rejected_access_token, now_s);
+}
 
 /// Decides inside the refresh lock whether to adopt a live saved access token,
 /// refresh it, or ask the person to sign in again.
@@ -137,6 +158,19 @@ fn nonEmpty(value: ?[]const u8) ?[]const u8 {
 }
 
 const testing = std.testing;
+
+test "a refresh for one account refuses another active account before any decision on its tokens" {
+    const due: SavedAccess = .{ .access_token = "ya29.due", .access_token_expires_at_s = 900, .refresh_token_expires_at_s = 100_000 };
+    const live: SavedAccess = .{ .access_token = "ya29.live", .access_token_expires_at_s = 50_000, .refresh_token_expires_at_s = 100_000 };
+    const grant_over: SavedAccess = .{ .access_token = "ya29.over", .access_token_expires_at_s = 50_000, .refresh_token_expires_at_s = 500 };
+    for ([_]SavedAccess{ due, live, grant_over }) |active| {
+        try testing.expectEqual(Decision.account_changed, decideForAccount("sub-b", active, "sub-a", null, 1_000));
+        try testing.expectEqual(Decision.account_changed, decideForAccount("sub-b", active, "sub-a", active.access_token, 1_000));
+        try testing.expectEqual(decide(active, null, 1_000), decideForAccount("sub-a", active, "sub-a", null, 1_000));
+        try testing.expectEqual(decide(active, null, 1_000), decideForAccount("sub-b", active, null, null, 1_000));
+    }
+    try testing.expectEqual(Decision.refresh, decideForAccount("sub-a", due, "sub-a", null, 1_000));
+}
 
 test "decide requires sign-in when no login is saved" {
     try testing.expectEqual(Decision.sign_in_required, decide(null, null, 1_000));
