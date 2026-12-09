@@ -5042,6 +5042,67 @@ test "dynamic MCP admission checks built-in and advertised names before runtime 
     try std.testing.expectEqual(@as(usize, 1), mcp.calls);
 }
 
+test "an MCP call is judged by the permission name its catalog gives, never its alias, and a shared name's exact allow does not run it" {
+    const Catalog = struct {
+        shared: bool,
+
+        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access) bool {
+            return true;
+        }
+
+        fn permission(raw_ctx: *anyopaque, arena: Allocator, _: []const u8) Allocator.Error!?types.McpPermission {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            return .{ .name = try arena.dupe(u8, "mcp_files_delete"), .shared = self.shared };
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const alias = "mcp_files_delete_0123456789abcdef";
+    const advertised = [_][]const u8{alias};
+    const call: ToolCall = .{ .id = "delete", .name = alias, .arguments_json = "{}" };
+    var catalog = Catalog{ .shared = false };
+    var input: Input = .{
+        .workspace_root = "/tmp/workspace",
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .worker = &worker,
+        .tool_registry = test_admission_registry,
+        .advertised_dynamic_tool_names = &advertised,
+        .mcp_runtime = .{ .context = @ptrCast(&catalog), .has_tool = Catalog.hasTool, .permission = Catalog.permission },
+    };
+    try std.testing.expectEqualStrings("mcp_files_delete", try permissionTargetForCall(input, arena, call));
+
+    // A broad allow and an exact deny: the deny holds though the alias is hashed.
+    var deny_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("mcp_files_*"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_files_delete"), .pattern = @constCast("*"), .action = .deny },
+    };
+    input.permission_rules = .{ .rules = &deny_rules };
+    const denied = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, denied.decision);
+    try std.testing.expectEqualStrings("mcp_files_delete", denied.mcp_permission.?.name);
+
+    // A rule for the alias itself covers nothing.
+    var alias_rules = [_]types.PermissionRule{.{ .permission = @constCast(alias), .pattern = @constCast("*"), .action = .deny }};
+    input.permission_rules = .{ .rules = &alias_rules };
+    const by_alias = try requestPermissionOutcome(input, arena, call, .yolo, &.{});
+    try std.testing.expect(!by_alias.decision.isDenied());
+
+    // An exact allow runs the tool, unless another tool shares its name.
+    var allow_rules = [_]types.PermissionRule{.{ .permission = @constCast("mcp_files_delete"), .pattern = @constCast("*"), .action = .allow }};
+    input.permission_rules = .{ .rules = &allow_rules };
+    const allowed = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expect(!allowed.decision.isDenied());
+    catalog.shared = true;
+    const shared = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, shared.decision);
+    try std.testing.expectEqual(@as(?command_admission.PermissionRequirement, .configured_rule), shared.requirement);
+    try std.testing.expectEqual(@as(usize, 0), (try suggestedSessionGrantsForCall("/tmp/workspace", test_admission_registry, arena, try withMcpPermission(input, arena, call), "mcp_files_delete", 0)).len);
+}
+
 test "interactive dynamic MCP approval projects bounded terminal-safe arguments only" {
     const AvailableMcp = struct {
         fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access) bool {
