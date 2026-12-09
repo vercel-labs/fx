@@ -18,7 +18,7 @@ comptime {
     }
 }
 
-pub const version = "0.0.19";
+pub const version = @import("version.zig").version;
 
 /// Panics save a crash record for `/trace`, except in tests, which keep the
 /// default handler. Debug and test builds keep formatted safety-panic messages;

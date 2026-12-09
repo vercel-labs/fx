@@ -143,9 +143,9 @@ function maxLineWidth(text: string): number {
 }
 
 function sourceVersion(): string {
-  const source = readFileSync(join(REPO_ROOT, "src/main.zig"), "utf8");
+  const source = readFileSync(join(REPO_ROOT, "src/version.zig"), "utf8");
   const match = source.match(/pub const version = "([^"]+)";/);
-  if (!match) throw new Error("src/main.zig version declaration not found");
+  if (!match) throw new Error("src/version.zig version declaration not found");
   return match[1];
 }
 
