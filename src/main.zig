@@ -3871,9 +3871,17 @@ const App = struct {
     fn replayNativeClearProbeInput(self: *App) !void {
         const retained = self.terminal_input_runtime.native_clear_probe.settle();
         defer self.terminal_input_runtime.native_clear_probe.clearSettledInput();
-        for (retained) |retained_byte| {
+        for (retained, 0..) |retained_byte, index| {
             try self.handleTerminalInputByte(retained_byte);
-            if (self.should_exit) return;
+            if (self.should_exit) {
+                const dropped = retained.len - index - 1;
+                if (dropped > 0) debug_trace.logf(
+                    "native_clear",
+                    "native_clear_probe held input dropped bytes={d} reason=exit_requested",
+                    .{dropped},
+                );
+                return;
+            }
         }
     }
 
@@ -6107,6 +6115,116 @@ test "deferred session input stops replay after quit" {
     try std.testing.expect(app.should_exit);
     try std.testing.expect(app.terminal_input_runtime.takeDeferredSessionInput() == null);
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "* status:") == null);
+}
+
+/// Fills the native clear probe with `/exit` and a tail, so the next byte
+/// overflows it while its cursor report is still outstanding.
+fn holdExitInFullNativeClearProbe(app: *App) !void {
+    const probe = &app.terminal_input_runtime.native_clear_probe;
+    try probe.begin(app.alloc, 23, '/');
+    try probe.retainBytes(app.alloc, "exit\r");
+    while (probe.canRetainBytes(1)) try probe.retainBytes(app.alloc, "f");
+    try app.terminal_input_runtime.terminal_cursor_probe.begin(.ansi_tagged, std.math.maxInt(i64));
+}
+
+fn nativeClearProbeExitTestApp(alloc: std.mem.Allocator, sink: std.Io.File) App {
+    return .{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = sink, .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 22,
+        } },
+    };
+}
+
+// The three "held /exit" tests below pin, from each path that replays held
+// input, that `handleTerminalByteAcrossSessionTransition` in
+// `src/core/app/app_input_runtime.zig` handles no byte once fx exits.
+
+test "a replayed /exit traces how many held bytes it drops" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "native-clear-exit.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "native_clear");
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+    const held_after_exit = app.terminal_input_runtime.native_clear_probe.retainedInput().len - "/exit\r".len;
+
+    try app.finishNativeClearProbe(false);
+    try std.testing.expect(app.should_exit);
+    debug_trace.shutdown();
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 8192);
+    defer alloc.free(trace);
+    var expected_buf: [96]u8 = undefined;
+    var expected: std.Io.Writer = .fixed(&expected_buf);
+    try expected.print("native_clear_probe held input dropped bytes={d} reason=exit_requested", .{held_after_exit});
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, expected.buffered()));
+    try std.testing.expect(std.mem.find(u8, trace, "ffff") == null);
+}
+
+test "a held /exit that a typed byte overflows handles no byte after it" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+
+    try app.handleNativeClearProbeInput('x');
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "a held /exit that overflows handles none of the cursor probe's deferred bytes" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+    // A cut cursor report: its first bytes go to input, and the Esc that may
+    // start the next report waits in the probe until it expires.
+    for ("\x1b[1") |byte| {
+        try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.feed(byte) == .pending);
+    }
+
+    try app.handleNativeClearProbeInput(0x1b);
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.hasPending());
+}
+
+test "a held /exit that a deferred byte overflows handles no byte after it" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+
+    try app.handleCursorDeferredInputByte('x');
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 test "active native turn cancels before resize-deferred session handoff" {
