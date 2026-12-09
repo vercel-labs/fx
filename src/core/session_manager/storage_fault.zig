@@ -29,6 +29,9 @@ pub const Fault = struct {
     fail_next_sync: bool = false,
     /// One-shot: the next read fails, so the reader gets `fail_error`.
     fail_next_read: bool = false,
+    /// One-shot: the next cut of a file's length fails with `fail_error`,
+    /// as when a log cut back after a failed write cannot be cut.
+    fail_next_set_length: bool = false,
     /// What a planned write failure or a failed sync reports: `Io` unless
     /// a test names an OS cause (D29).
     fail_error: storage.Error = error.Io,
@@ -184,6 +187,11 @@ pub const Fault = struct {
     pub fn takeReadFailure(f: *Fault) bool {
         defer f.fail_next_read = false;
         return f.fail_next_read;
+    }
+
+    pub fn takeSetLengthFailure(f: *Fault) bool {
+        defer f.fail_next_set_length = false;
+        return f.fail_next_set_length;
     }
 
     /// Before the first write to an inode, everything already in it is

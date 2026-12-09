@@ -142,6 +142,14 @@ OpenWriteFails ==
     /\ log' = log
     /\ down' = FALSE
 
+\* The snapshot after an append's or an import's batch fails to write. As
+\* the open's, it is cut back and the log stays up, so the batch already
+\* written stands and a later snapshot writes it (`session.zig`
+\* `writeSnapshot`).
+SnapshotWriteFails ==
+    /\ UNCHANGED log
+    /\ down' = FALSE
+
 \* An older fx's snapshot: everything but the open inputs.
 OldSnapshot ==
     /\ Len(log) < MaxLen
@@ -154,6 +162,7 @@ Next ==
     \/ Commit
     \/ \E i \in Ids : Accept(i) \/ Settle(i)
     \/ Snapshot
+    \/ SnapshotWriteFails
     \/ OldSnapshot
     \/ Open
     \/ OpenWriteFails

@@ -328,6 +328,7 @@ pub const Storage = struct {
     pub fn setLength(s: Storage, file: File, new_length: u64) Error!void {
         try s.alive();
         try s.mutate();
+        if (hooks) if (s.fault) |f| if (f.takeSetLengthFailure()) return f.fail_error;
         file.handle.setLength(s.io, new_length) catch |err| return translate(err);
         if (hooks) if (s.fault) |f| f.noteSetLength(file, new_length);
     }

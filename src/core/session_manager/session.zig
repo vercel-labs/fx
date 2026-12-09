@@ -917,32 +917,19 @@ pub const Session = struct {
         }
         if (!compacted and live.log.end - session.snapshot_base < session.env.options.snapshot_every_bytes) return;
         try session.writeSnapshot(live, ts);
-    }
-
-    /// A snapshot is a cache: one that does not fit in a line is skipped and
-    /// reported, never failing the append whose batch is already written.
-    fn writeSnapshot(session: *Session, live: *Live, ts: u64) AppendError!void {
-        const gpa = session.env.gpa;
-        var encoded: std.ArrayList(u8) = .empty;
-        defer encoded.deinit(gpa);
-        const body = try session.snapshotBody(&encoded);
-        session.writeBodies(live, &.{body}, ts, .snapshot) catch |err| switch (err) {
-            error.TooLarge => diag.report(session.env.diagnostics, .{
-                .kind = .snapshot_skipped,
-                .session_id = session.identity.id,
-                .count = encoded.items.len,
-            }),
-            else => return err,
-        };
+        // Written, skipped, or cut back: the next one waits as long again.
         session.snapshot_base = live.log.end;
     }
 
-    /// The snapshot an open writes for what an older one lacked (D114). A
-    /// cache, so a write that fails is cut back to where it began and
-    /// reported, and the session goes on as if it was never tried: the open
-    /// keeps what it counted, and the next open writes it. Fails only when
-    /// the cut fails too, since the log's end is then unknown.
-    fn writeOpenSnapshot(session: *Session, live: *Live, ts: u64) AppendError!void {
+    /// Writes a snapshot of the state folded so far: after an append's or an
+    /// import's batch, and the one an open writes for what an older one
+    /// lacked (D114). A snapshot is a cache, so one that does not fit in a
+    /// line is skipped and reported, and a write that fails is cut back to
+    /// where it began and reported. The session goes on as if it was never
+    /// tried: the batch already written stands, an open keeps what it
+    /// counted, and a later snapshot writes it. Fails only when the cut
+    /// fails too, since the log's end is then unknown.
+    fn writeSnapshot(session: *Session, live: *Live, ts: u64) AppendError!void {
         const gpa = session.env.gpa;
         const seq = live.log.next_seq;
         if (seq > schema.max_seq) return;
@@ -1507,7 +1494,7 @@ pub fn openResume(env: *const Env, options: ResumeOptions) OpenError!*Session {
     // no sync of its own: the next one, at the latest the close's, covers
     // it, and a crash before it leaves a cut line the next open repeats. A
     // write that fails is cut back and the open goes on.
-    if (upgrade) session.writeOpenSnapshot(&session.phase.live, session.timestamp()) catch |err| {
+    if (upgrade) session.writeSnapshot(&session.phase.live, session.timestamp()) catch |err| {
         session.abandon();
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -3864,6 +3851,182 @@ const session_tests = struct {
             }
             try closeAndDestroy(third);
         }
+    }
+
+    /// Whether all of `id`'s log would survive a power loss now.
+    fn logDurable(t: *TestEnv, id: []const u8) !bool {
+        var dir = try t.tmp.dir.openDir(io, id, .{});
+        defer dir.close(io);
+        return t.fault.isDurable(.{ .handle = dir }, "log.jsonl", try logLen(t, id));
+    }
+
+    test "a snapshot after an append's batch that fails to write, on a full disk, a quota or an I/O error, is cut back, and the batch stands, synced" {
+        if (!hooks) return error.SkipZigTest;
+        for ([_]storage.Error{ error.NoSpace, error.Io }) |cause| {
+            var t: TestEnv = undefined;
+            t.init(.{ .snapshot_every_bytes = 1 });
+            defer t.deinit();
+            const s = try newRoot(&t);
+            _ = try s.append(&.{ .turn_started, item, .turn_committed });
+            const id = try gpa.dupe(u8, s.id());
+            defer gpa.free(id);
+            const len = try logLen(&t, id);
+
+            // The batch lands whole; half the snapshot after it does, then
+            // the disk refuses the rest.
+            t.fault.fail_error = cause;
+            t.fault.next_write = .{ .after_calls = 1, .keep = 40, .then = .fail };
+            _ = try s.append(&.{ .turn_started, item, .turn_committed });
+            try testing.expectEqual(@as(?storage.Fault.WritePlan, null), t.fault.next_write);
+            try testing.expectEqual(@as(usize, 1), t.recorder.count(.snapshot_write_failed));
+            try testing.expectEqual(@as(?storage.IoFault, null), s.failedCause());
+            // Cut back to the batch's end, which the append synced.
+            try testing.expect(try logLen(&t, id) > len);
+            try testing.expect(try logDurable(&t, id));
+            {
+                var page = try session_mod.readPage(&t.env, gpa, id, .start, .forward, 1 << 20);
+                defer page.deinit();
+                try testing.expect(!page.damaged);
+                try testing.expectEqual(schema.Kind.turn_committed, page.entries[page.entries.len - 1].kind.?);
+            }
+            // The session still writes, and the next append writes the snapshot.
+            _ = try s.append(&.{ .turn_started, item, .turn_committed });
+            try closeAndDestroy(s);
+            const kinds = try t.kinds(id);
+            defer gpa.free(kinds);
+            try testing.expectEqualSlices(schema.Kind, &.{ .turn_committed, .snapshot, .closed }, kinds[kinds.len - 3 ..]);
+        }
+    }
+
+    test "an import whose snapshot fails to write, on a full disk, a quota or an I/O error, is cut back, and the import is published" {
+        if (!hooks) return error.SkipZigTest;
+        for ([_]storage.Error{ error.NoSpace, error.Io }) |cause| {
+            var t: TestEnv = undefined;
+            t.init(.{ .snapshot_every_bytes = 1 });
+            defer t.deinit();
+            const s = try session_mod.openNew(&t.env, .{ .workspace = "/w", .host = .app, .import = true });
+            _ = try s.append(&.{ .turn_started, item, .turn_committed });
+            _ = try s.append(&.{ .turn_started, item, .turn_committed });
+            const id = try gpa.dupe(u8, s.id());
+            defer gpa.free(id);
+
+            // The staged log lands whole; half the snapshot after it does.
+            t.fault.fail_error = cause;
+            t.fault.next_write = .{ .after_calls = 1, .keep = 40, .then = .fail };
+            try s.publishImport();
+            try testing.expectEqual(@as(?storage.Fault.WritePlan, null), t.fault.next_write);
+            try testing.expectEqual(@as(usize, 1), t.recorder.count(.snapshot_write_failed));
+            try testing.expectEqual(@as(?storage.IoFault, null), s.failedCause());
+            try testing.expect(try logDurable(&t, id));
+            {
+                // Cut back to the staged log's end: both turns, whole.
+                var page = try session_mod.readPage(&t.env, gpa, id, .start, .forward, 1 << 20);
+                defer page.deinit();
+                try testing.expect(!page.damaged);
+                try testing.expectEqual(schema.Kind.turn_committed, page.entries[page.entries.len - 1].kind.?);
+            }
+            _ = try s.append(&.{ .turn_started, item, .turn_committed });
+            try closeAndDestroy(s);
+        }
+    }
+
+    test "a snapshot after an append's batch that fails to write and cannot be cut back fails the append and the session" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = 1 });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        t.fault.fail_error = error.NoSpace;
+        t.fault.next_write = .{ .after_calls = 1, .keep = 40, .then = .fail };
+        t.fault.fail_next_set_length = true;
+        try testing.expectError(error.NoSpaceLeft, s.append(&.{ .turn_started, item, .turn_committed }));
+        try testing.expect(!t.fault.fail_next_set_length);
+        try testing.expectEqual(@as(?storage.IoFault, error.NoSpaceLeft), s.failedCause());
+        try testing.expectEqual(@as(usize, 0), t.recorder.count(.snapshot_write_failed));
+        // The torn snapshot stays on disk, so the session ends as a crash does.
+        crash(&t, s);
+    }
+
+    test "an open whose count of the lines before an older snapshot finds one damaged leaves the inputs unknown and writes no snapshot (D114)" {
+        var t: TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .{ .input_accepted = .{ .id = 1, .text = "one" } }, .turn_started, item, .turn_committed });
+        _ = try s.append(&.{ .turn_started, .{ .item = .{ .type = "turn_continued", .data = "{}" } }, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        try testing.expect(try asOlderFx(&t, id));
+        {
+            // One byte of the input's line, before the newest snapshot, goes
+            // bad: its CRC no longer matches.
+            var path_buffer: [300]u8 = undefined;
+            const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+            const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 24));
+            defer gpa.free(bytes);
+            const at = std.mem.find(u8, bytes, "\"text\":\"one\"").?;
+            try testing.expect(at < std.mem.findLast(u8, bytes, "\"kind\":\"snapshot\"").?);
+            bytes[at + "\"text\":\"o".len] = 'x';
+            try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+        }
+        const len = try logLen(&t, id);
+        t.env.options.snapshot_every_bytes = 1 << 30;
+
+        const before = recounts();
+        const opened = try resumeRoot(&t, id);
+        try testing.expectEqual(before + 1, recounts());
+        {
+            var state = try opened.stateCopy(gpa);
+            defer state.deinit(gpa);
+            try testing.expect(!state.inputs_known);
+        }
+        // No snapshot written back, and none tried.
+        try testing.expectEqual(len, try logLen(&t, id));
+        try testing.expectEqual(@as(usize, 0), t.recorder.count(.snapshot_write_failed));
+        try closeAndDestroy(opened);
+        // So the next open counts again.
+        const second = try resumeRoot(&t, id);
+        try testing.expectEqual(before + 2, recounts());
+        try closeAndDestroy(second);
+    }
+
+    test "an open whose upgrade snapshot fails to write and cannot be cut back gives up the open with the write's fault (D114)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .{ .input_accepted = .{ .id = 1, .text = "one" } }, .turn_started, item, .turn_committed });
+        _ = try s.append(&.{ .turn_started, .{ .item = .{ .type = "turn_continued", .data = "{}" } }, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        try testing.expect(try asOlderFx(&t, id));
+        const len = try logLen(&t, id);
+        t.env.options.snapshot_every_bytes = 1 << 30;
+
+        t.fault.fail_error = error.NoSpace;
+        t.fault.next_write = .{ .keep = 40, .then = .fail };
+        t.fault.fail_next_set_length = true;
+        try testing.expectError(error.NoSpaceLeft, resumeRoot(&t, id));
+        try testing.expect(!t.fault.fail_next_set_length);
+        try testing.expectEqual(@as(usize, 0), t.recorder.count(.snapshot_write_failed));
+        // The torn snapshot stays, as after a crash in its write.
+        try testing.expectEqual(len + 40, try logLen(&t, id));
+        t.crashed = true;
+        // The next open cuts the torn bytes, counts again, and writes it.
+        const before = recounts();
+        const second = try resumeRoot(&t, id);
+        try testing.expectEqual(before + 1, recounts());
+        {
+            var state = try second.stateCopy(gpa);
+            defer state.deinit(gpa);
+            try testing.expect(state.inputs_known);
+            try expectFullFold(&t, id, &state);
+        }
+        try closeAndDestroy(second);
     }
 
     test "a fork whose newest snapshot it copied forgets those inputs, counts its own from its lines on its first open, and writes them back (D114)" {
