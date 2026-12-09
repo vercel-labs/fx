@@ -4234,8 +4234,8 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
             .quiet, .json, .stream_events, .raw => {},
         },
-        // The answer after a cut reply starts its own paragraph, as after a
-        // tool start (`pushToolLifecycle`).
+        // The answer after a reply that ended starts its own paragraph, as
+        // after a tool start (`pushToolLifecycle`).
         .answer_break => if (ctx.raw_has_output) {
             ctx.raw_boundary_pending = true;
         },

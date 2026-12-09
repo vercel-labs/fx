@@ -15858,9 +15858,9 @@ test "processQueuedPrompt tells the host a cut reply's next answer is new, but n
     };
     const Case = struct { name: []const u8, replies: []const FakeCompletion, answer_break: bool };
     const cases = [_]Case{
-        .{ .name = "dropped tool call", .answer_break = true, .replies = &.{ dropped_call, .{ .content = "Wrote it in smaller steps." } } },
-        .{ .name = "cut text", .answer_break = false, .replies = &.{ cut_text, .{ .content = ", and the second half." } } },
-        .{ .name = "cut text, then an empty cut", .answer_break = false, .replies = &.{ cut_text, cut_empty, .{ .content = ", and the second half." } } },
+        .{ .name = "dropped tool call", .answer_break = true, .replies = &.{ dropped_call, .{ .chunks = &.{"Wrote it in smaller steps."}, .content = "Wrote it in smaller steps." } } },
+        .{ .name = "cut text", .answer_break = false, .replies = &.{ cut_text, .{ .chunks = &.{", and the second half."}, .content = ", and the second half." } } },
+        .{ .name = "cut text, then an empty cut", .answer_break = false, .replies = &.{ cut_text, cut_empty, .{ .chunks = &.{", and the second half."}, .content = ", and the second half." } } },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
@@ -15873,7 +15873,7 @@ test "processQueuedPrompt tells the host a cut reply's next answer is new, but n
         try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
         try std.testing.expectEqual(case.replies.len, gateway.request_bodies.items.len);
-        try std.testing.expectEqual(case.answer_break, logIndex(&hooks, "text:answer_break") != null);
+        try std.testing.expectEqual(case.answer_break, test_support.answerBreakBetweenTexts(&hooks));
     }
 }
 

@@ -557,6 +557,8 @@ pub const FakeAgentRuntimeDeps = struct {
     log: std.ArrayList([]u8) = .empty,
     texts: std.ArrayList([]u8) = .empty,
     assistant_sources: std.ArrayList([]u8) = .empty,
+    /// For each `answer_break`, how many `assistant_sources` came before it.
+    answer_break_at: std.ArrayList(usize) = .empty,
     system_notices: std.ArrayList([]u8) = .empty,
     /// Notices the core pushes as session notices, such as an effort the
     /// model does not offer. The CLI shows each one as a system notice.
@@ -911,6 +913,7 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.log);
         freeStringList(self.alloc, &self.texts);
         freeStringList(self.alloc, &self.assistant_sources);
+        self.answer_break_at.deinit(self.alloc);
         freeStringList(self.alloc, &self.system_notices);
         freeStringList(self.alloc, &self.session_notices);
         freeStringList(self.alloc, &self.session_notice_topics);
@@ -2180,6 +2183,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .assistant_started => return,
             .answer_break => {
                 try self.record("text:answer_break", .{});
+                try self.answer_break_at.append(self.alloc, self.assistant_sources.items.len);
                 return;
             },
             .assistant_source => |text| {
@@ -2744,6 +2748,15 @@ pub fn readTraceFile(alloc: Allocator, trace_path: []const u8, max_bytes: usize)
 pub fn textContains(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) bool {
     for (hooks.texts.items) |text| {
         if (std.mem.find(u8, text, needle) != null) return true;
+    }
+    return false;
+}
+
+/// Whether the host was told that later answer text starts a new answer
+/// between two pieces of answer text, not only after the last one.
+pub fn answerBreakBetweenTexts(hooks: *const FakeAgentRuntimeDeps) bool {
+    for (hooks.answer_break_at.items) |at| {
+        if (at > 0 and at < hooks.assistant_sources.items.len) return true;
     }
     return false;
 }
