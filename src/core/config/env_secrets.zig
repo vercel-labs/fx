@@ -603,6 +603,25 @@ test "a test build's process rule is the one the test gave" {
     try testing.expect(current().looks_secret("sk-abcdefghijklmnopqrstuvwxyz"));
 }
 
+const concurrent_rule_reads = 2000;
+
+fn readRuleOften() void {
+    for (0..concurrent_rule_reads) |_| _ = current();
+}
+
+// Every place that starts a program reads the rule, from any thread, while a
+// test build may set it; `holder.mutex` keeps each read whole. The nightly
+// ThreadSanitizer build (`.github/workflows/tsan.yml`) runs this test.
+test "the process rule reads whole while another thread sets it" {
+    defer setForTest(.{});
+    const io = testing.io;
+    var readers: std.Io.Group = .init;
+    defer readers.cancel(io);
+    for (0..4) |_| try readers.concurrent(io, readRuleOften, .{});
+    for (0..concurrent_rule_reads) |index| setForTest(.{ .remove = index % 2 == 0, .remove_origin = .env });
+    try readers.await(io);
+}
+
 test "a report names what the rule removes and keeps, sorted, and never a value" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
