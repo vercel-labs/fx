@@ -28,10 +28,11 @@ pub const Kind = enum {
     /// The folded state did not fit in one line, so no snapshot was written;
     /// resume folds from the previous one. `count`: the encoded state bytes.
     snapshot_skipped,
-    /// The snapshot an open writes for what an older one lacked could not
-    /// be written: the log was cut back to where it began, and the open
-    /// went on; the next open writes it again (D114). `count`: the line's
-    /// bytes. `err`: why the write failed.
+    /// A snapshot written only to keep what a load found (what an older one
+    /// lacked, D114, or where the report lines start, D115) could not be
+    /// written: the log was cut back to where it began, and the session went
+    /// on; a later load writes it again. `count`: the line's bytes. `err`:
+    /// why the write failed.
     snapshot_write_failed,
 };
 

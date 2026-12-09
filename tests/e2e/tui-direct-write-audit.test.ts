@@ -255,6 +255,29 @@ describe("tui: direct-write audit", () => {
           }
           fn leak() void { std.debug.print("leak", .{}); }`,
       },
+      {
+        name: "stdout in a function whose signature comment holds an open brace",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn rogue(
+            // returns {handle}
+            x: usize,
+          ) void {
+            _ = x;
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "debug print in a test whose name holds an escaped quote",
+        path: "src/core/shared/escaped_test.zig",
+        accepted: true,
+        source: `const std = @import("std");
+          test "checks \\"shared\\": false" {
+            std.debug.print("inside test\\n", .{});
+          }`,
+      },
     ];
 
     for (const fixture of fixtures) {

@@ -963,7 +963,9 @@ fn handleRestoreSession(
     defer alloc.free(run_pair.model);
     const effective_provider = run_pair.provider;
     const effective_model = run_pair.model;
-    var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {
+    // The launch credential read, while it runs, is this session's sign-in:
+    // the session opens now, and its first prompt waits for the read.
+    var staged_credential = if (server.startupCredentialCovers(state, effective_provider)) null else server.prepareCredentialForProvider(state, effective_provider) catch |err| {
         if (err == error.GoogleSignInRequired) {
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
@@ -1516,7 +1518,10 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
     try server.releaseActiveSession(state);
     const client_system_prompt: []u8 = activation.client_system_prompt orelse &.{};
     if (activation.workspace) |binding| try workspace_binding.commit(state, binding);
-    if (activation.credential) |credential| server.adoptServerCredential(state, credential);
+    if (activation.credential) |credential| {
+        server.supersedeStartupCredential(state);
+        server.adoptServerCredential(state, credential);
+    }
     const start = server.loadStartingMode(state, state.alloc);
     // Nothing after this load can fail before the session takes ownership.
     const tool_identities = try activation.sink.restoreToolIdentities(state.alloc);
@@ -2618,7 +2623,7 @@ pub fn writeProviderConfigOption(
     try writeJsonStr(current.label(), w);
     try w.writeAll(",\"options\":[");
     var first = true;
-    for (provider_picker_catalog.offeredProviders()) |id| {
+    for (provider_picker_catalog.visible_providers) |id| {
         try writeProviderChoice(w, &first, id.label(), provider_catalog.label(id));
     }
     if (comptime !host_target.is_wasm) {
@@ -2884,23 +2889,6 @@ test "provider option lists the catalog providers in order, then configured conn
     for (expected, options) |want, option| {
         try std.testing.expectEqualStrings(want[0], option.object.get("value").?.string);
         try std.testing.expectEqualStrings(want[1], option.object.get("name").?.string);
-    }
-}
-
-test "with experimental.google off, the ACP provider option lists no google" {
-    const experiments = @import("../core/config/experiments.zig");
-    const alloc = std.testing.allocator;
-    experiments.forceForTest(.google, false);
-    defer experiments.forceForTest(.google, true);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeProviderConfigOption(&out.writer, .gateway, &.{});
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
-    defer parsed.deinit();
-    const options = parsed.value.object.get("options").?.array.items;
-    try std.testing.expect(options.len > 0);
-    for (options) |option| {
-        try std.testing.expect(!std.mem.eql(u8, option.object.get("value").?.string, "google"));
     }
 }
 
