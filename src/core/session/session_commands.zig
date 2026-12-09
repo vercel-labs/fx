@@ -31,6 +31,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const render_request = @import("../../ui/render_request.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
+const session_persistence = @import("session_persistence.zig");
 const info_panel = @import("../input/info_panel.zig");
 
 const freeStringList = collections.freeStringList;
@@ -994,18 +995,23 @@ pub fn Commands(comptime App: type) type {
             try applyFastModeFrom(app, agent, enabled, fastAvailabilityOf(app, agent), announce, persist);
         }
 
-        /// Applies fast mode from `availability`, the one read its caller decided on.
+        /// Applies the person's fast mode from `availability`, the one read its
+        /// caller decided on, in place of what the launch chose for the speed.
         fn applyFastModeFrom(app: *App, agent: *AppAgent, enabled: bool, availability: model_capabilities.FastAvailability, announce: bool, persist: bool) !void {
+            personChose(app, agent, .fast_mode);
+            if (enabled) personChose(app, agent, .ultrafast_mode);
+            try changeFastModeFrom(app, agent, enabled, availability, announce, persist);
+        }
+
+        /// Changes fast mode from `availability` without taking it as the
+        /// person's choice, as for the start model fx picks for the person
+        /// (`adoptStartModel`): the launch's `--fast` and `--ultrafast` stay.
+        fn changeFastModeFrom(app: *App, agent: *AppAgent, enabled: bool, availability: model_capabilities.FastAvailability, announce: bool, persist: bool) !void {
             const previous = fastModeOf(app, agent);
             const previous_ultrafast = agent.worker.ultrafastMode();
             // Fast mode on turns ultrafast off.
             const ultrafast = previous_ultrafast and !enabled;
             storeFastMode(app, agent, enabled);
-            if (enabled) {
-                if (comptime agents.hasAgentField(App, "session_persistence")) {
-                    agent.session_persistence.process_ultrafast_override = false;
-                }
-            }
             agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
             if (previous_ultrafast != ultrafast) agent.worker.syncQueuedPromptUltrafastMode(ultrafast);
             debug_trace.logf(
@@ -1077,10 +1083,11 @@ pub fn Commands(comptime App: type) type {
 
             const previous_ultrafast = agent.worker.ultrafastMode();
             const previous_fast = fastModeOf(app, agent);
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                agent.session_persistence.process_ultrafast_override = enabled;
+            personChose(app, agent, .ultrafast_mode);
+            if (enabled) {
+                storeFastMode(app, agent, false);
+                personChose(app, agent, .fast_mode);
             }
-            if (enabled) storeFastMode(app, agent, false);
             agent.worker.syncQueuedPromptUltrafastMode(enabled);
             if (previous_fast != fastModeOf(app, agent)) agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
             debug_trace.logf(
@@ -1156,15 +1163,16 @@ pub fn Commands(comptime App: type) type {
             });
         }
 
+        /// The person chose `choice` for `agent` in the session, which replaces
+        /// what the launch chose for it (`Persistence.personChose`).
+        fn personChose(app: *App, agent: *AppAgent, choice: session_persistence.Persistence.PersonChoice) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
+            agent.session_persistence.personChose(app.alloc, choice);
+        }
+
         fn applyEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, report: EffortReport, persist: bool) !void {
             agent.effort = effort;
-            // The person's latest choice wins over a launch --effort, also
-            // in the sessions this launch opens later.
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                agent.session_persistence.process_effort_override = null;
-                agent.session_persistence.launch_effort_choice = null;
-                agent.session_persistence.launch_choices.effort = null;
-            }
+            personChose(app, agent, .effort);
             agent.worker.syncQueuedPromptEffort(agent.effort);
 
             if (persist) {
@@ -1311,6 +1319,18 @@ pub fn Commands(comptime App: type) type {
             fast_mode: bool,
             ultrafast_mode: bool,
         ) !void {
+            return selectPickFrom(app, agent, .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode }, picked, effort);
+        }
+
+        /// `selectModelFromPickerFrom` for `pick`. With `pick.effort_stands`, the
+        /// effort is checked and applied though `picked` lists no levels.
+        pub fn selectPickFrom(
+            app: *App,
+            agent: *AppAgent,
+            pick: setting_change.PickedModel,
+            picked: model_capabilities.Capabilities,
+            effort: types.ReasoningEffort,
+        ) !void {
             // The picker's choice belongs to the agent it was opened for: a
             // view changes a subagent's model without touching the screen's.
             const target = modelChoiceTarget(app) orelse agent;
@@ -1325,8 +1345,8 @@ pub fn Commands(comptime App: type) type {
             endPickerOnSubmit(app);
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
             // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
-            const pick: setting_change.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
-            if (picked.reasoning_efforts.len > 0 and try holdEffortChange(app, target, effort, .none, pick)) return;
+            const sets_effort = picked.reasoning_efforts.len > 0 or pick.effort_stands;
+            if (sets_effort and try holdEffortChange(app, target, effort, .none, pick)) return;
             try continuePickedModel(app, target, pick, effort, picked);
         }
 
@@ -1378,7 +1398,7 @@ pub fn Commands(comptime App: type) type {
                 .from = provider_runtime.modelOf(app, agent),
                 .to = pick.model,
                 .announce = false,
-                .picker = .{ .effort = effort, .fast_mode = pick.fast_mode, .ultrafast_mode = pick.ultrafast_mode },
+                .picker = .{ .effort = effort, .fast_mode = pick.fast_mode, .ultrafast_mode = pick.ultrafast_mode, .effort_stands = pick.effort_stands },
             }, picked);
         }
 
@@ -1735,6 +1755,7 @@ pub fn Commands(comptime App: type) type {
             const previous = try arena_state.allocator().dupe(u8, change.from);
             const model_changed = !std.mem.eql(u8, provider_runtime.modelOf(app, agent), change.to);
             try applyResolvedModel(app, agent, change.to);
+            personChose(app, agent, .pair);
             if (model_changed) app_agent_runtime.announceModelSwitch(app, agent, previous, change.to);
             settleStartModel(app, agent);
             if (change.picker) |choice| return finishPickerChoiceFrom(app, agent, change.to, choice, picked orelse model_capabilities.resolveForApp(App, app, change.to));
@@ -1772,7 +1793,7 @@ pub fn Commands(comptime App: type) type {
                 .model = model,
             };
             const provider = provider_runtime.providerOf(app, agent);
-            if (capabilities.reasoning_efforts.len > 0) {
+            if (capabilities.reasoning_efforts.len > 0 or choice.effort_stands) {
                 try applyEffort(app, agent, choice.effort, .none, false);
                 patch.effort = choice.effort;
             }
@@ -1785,7 +1806,7 @@ pub fn Commands(comptime App: type) type {
             }
             patch.fast_mode = fastModeOf(app, agent);
             patch.ultrafast_mode = agent.worker.ultrafastMode();
-            try announceModelSelectionFrom(app, agent, model, capabilities);
+            try announceModelSelectionFrom(app, agent, model, capabilities, choice.effort_stands);
             try persistPreferenceTargets(app, agent, patch, "model picker", false);
             // A view that changed a waiting subagent's model continues that
             // subagent's request with it, as its picker would on its own
@@ -1881,14 +1902,14 @@ pub fn Commands(comptime App: type) type {
         pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, fast_mode: bool) !void {
             // Not asked of the hooks or announced: the token-pass start model is picked for the person.
             try applyResolvedModel(app, agent, model);
-            if (fastModeOf(app, agent) != fast_mode) try applyFastMode(app, agent, fast_mode, false, false);
+            if (fastModeOf(app, agent) != fast_mode) try changeFastModeFrom(app, agent, fast_mode, fastAvailabilityOf(app, agent), false, false);
         }
 
         /// The line a model change writes: the view's own for the agent on
         /// screen, and the subagent's name for a change a view made for a
         /// subagent, since that choice never reaches the agent on screen.
-        /// Caller owns the returned text.
-        fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities) ![]u8 {
+        /// `effort_stands` is `PickerChoice.effort_stands`. Caller owns the returned text.
+        fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool) ![]u8 {
             const speed: []const u8 = if (agent.worker.ultrafastMode())
                 "ultrafast"
             else if (fastModeOf(app, agent) or capabilities.intrinsic_fast)
@@ -1897,7 +1918,9 @@ pub fn Commands(comptime App: type) type {
                 "normal";
             // The level the new model runs at: a saved effort it does not
             // list shows the level it fits to (`model_capabilities.effectiveEffort`).
-            const runs_at = model_capabilities.effectiveEffort(capabilities, agent.effort);
+            // A level that stands with no model list read shows as typed:
+            // its fit is known only once the list loads.
+            const runs_at = if (effort_stands) agent.effort else model_capabilities.effectiveEffort(capabilities, agent.effort);
             // A catalog's model id and a subagent's name are outside text, so
             // their escapes show as text (R4.6).
             if (agent != agents.screenAgentOf(app)) {
@@ -1921,12 +1944,13 @@ pub fn Commands(comptime App: type) type {
 
         fn announceModelSelection(app: *App, agent: *AppAgent) !void {
             const selected = provider_runtime.modelOf(app, agent);
-            try announceModelSelectionFrom(app, agent, selected, model_capabilities.resolveForApp(App, app, selected));
+            try announceModelSelectionFrom(app, agent, selected, model_capabilities.resolveForApp(App, app, selected), false);
         }
 
         /// The announcement of `selected`, from `capabilities`, the one read its caller made of `selected`.
-        fn announceModelSelectionFrom(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities) !void {
-            const line = try modelChangeLine(app, agent, selected, capabilities);
+        /// `effort_stands` is `PickerChoice.effort_stands`.
+        fn announceModelSelectionFrom(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool) !void {
+            const line = try modelChangeLine(app, agent, selected, capabilities, effort_stands);
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
             try announceTokenPass(app, agent, selected, capabilities);
@@ -2477,6 +2501,7 @@ const FakeApp = struct {
         effort: types.ReasoningEffort = .auto,
         session: FakeSession = .{},
         worker: FakeWorker = .{},
+        session_persistence: session_persistence.Persistence = .{},
     } = .{},
     cached_ids: ?[]const []const u8 = null,
     gateway_metadata_model: ?[]const u8 = null,
@@ -3834,6 +3859,32 @@ test "session_commands picker choice for a hidden subagent does not warn from th
     try std.testing.expect(std.mem.find(u8, app.text(), "Fast mode bills AI Gateway credits, not Token Pass.") == null);
 }
 
+test "session_commands a Token Pass start model keeps the launch's speed flags, and /fast replaces them" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    const persistence = &app.main_agent.session_persistence;
+    // `fx --fast --no-ultrafast`.
+    app.fast_mode = true;
+    persistence.process_fast_override = true;
+    persistence.process_ultrafast_override = false;
+    persistence.launch_choices = .{ .fast_mode = true, .ultrafast_mode = false };
+
+    // fx picks the start model for the person at standard speed.
+    try Commands(FakeApp).adoptStartModel(&app, &app.main_agent, "zai/glm-5.3", false);
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expectEqual(@as(?bool, true), persistence.launch_choices.fast_mode);
+    try std.testing.expectEqual(@as(?bool, true), persistence.process_fast_override);
+    try std.testing.expectEqual(@as(?bool, false), persistence.process_ultrafast_override);
+
+    // The person's `/fast on` replaces the launch's choice for the speed.
+    try Commands(FakeApp).setFastMode(&app, &app.main_agent, true);
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expect(persistence.launch_choices.fast_mode == null and persistence.process_fast_override == null);
+    try std.testing.expect(persistence.launch_choices.ultrafast_mode == null and persistence.process_ultrafast_override == null);
+}
+
 test "session_commands adoptStartModel keeps a hidden subagent's fast mode when it already matches" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
@@ -4758,13 +4809,13 @@ test "wait card: a model change for a subagent is told in its name and its own s
 
     // The subagent's choice is not the screen's: the line names it, and the
     // speed is the subagent's, not the screen's.
-    const line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
+    const line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
     defer alloc.free(line);
     try std.testing.expectEqualStrings("payer continues with openai/gpt-5-mini (effort: default, speed: fast)", line);
 
     // The screen's own notice keeps its wording and its speed.
     app.fast_mode = true;
-    const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
+    const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
 }
@@ -4791,11 +4842,11 @@ test "a model change's line draws escapes in the model id and the subagent's nam
     var app = HostileApp{ .alloc = alloc };
     const model = "acme/\x1b[31mred\x1b]0;owned\x07";
 
-    const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model));
+    const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false);
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", screen_line);
 
-    const child_line = try Commands(HostileApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model));
+    const child_line = try Commands(HostileApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false);
     defer alloc.free(child_line);
     try std.testing.expectEqualStrings("pay\\x1b[2Jer continues with acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", child_line);
 }

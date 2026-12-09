@@ -10608,7 +10608,7 @@ test.skipIf(!tmuxAvailable())(
         }
         return fakeGatewayFinalText("SOLO_DONE");
       }
-      if (body.includes("could not continue the turn that the upgrade restart stopped")) {
+      if (body.includes("could not continue the turn that fx stopped when it restarted or closed")) {
         failureAnswer ||= body.includes("fx could not start a thread for it. Send it a message to go on.") ? "cause and next step" : "other";
         return fakeGatewayFinalText("MAIN_SAW_FAILURE");
       }
@@ -15206,6 +15206,82 @@ test.skipIf(!tmuxAvailable())(
       expect(resumed).toBeTruthy();
       // The model sees the interrupted prompt before the note.
       expect(resumed!.body).toContain("Plan the trip.");
+      await active.waitForComposer(TIMEOUT);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// The parent's turn ended before the close, or it waits on the subagent and
+// the close stops both.
+for (const mainWaits of [false, true]) test.skipIf(!tmuxAvailable())(
+  `a subagent's turn that a closed window stopped goes on after -c from its saved work, and the parent gets its one report${mainWaits ? ", also when the parent's turn waited on it" : ""}`,
+  async () => {
+    const fixture = resumeFixture("fx-resume-hangup-child-");
+    const userTask = "Delegate the audit.";
+    const helperTask = "audit the repo for the helper";
+    let helperHeld: () => void = () => {};
+    const helperInFlight = new Promise<void>((resolve) => (helperHeld = resolve));
+    let closed = false;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes(userTask) && body.includes(helperTask)) {
+        if (!body.includes("helper-step-1")) return fakeShellRun("helper-step-1", "printf STEP_ONE_OUT_4D");
+        if (!closed) {
+          helperHeld();
+          return new Promise<Response>(() => {});
+        }
+        return fakeGatewayFinalText("HELPER_DONE_4D");
+      }
+      if (body.includes("HELPER_DONE_4D")) return fakeGatewayFinalText("MAIN_SAW_REPORT_4D");
+      if (body.includes(userTask)) {
+        if (!body.includes("subagent-call-4d")) {
+          return fakeGatewayToolCall("subagent-call-4d", "subagent", {
+            request: { action: "message", agent: "helper", message: helperTask },
+          });
+        }
+        if (mainWaits && !body.includes("wait-call-4d")) {
+          return fakeGatewayToolCall("wait-call-4d", "subagent", { request: { action: "wait" } });
+        }
+        return fakeGatewayFinalText("DELEGATED_4D");
+      }
+      return fakeGatewayFinalText("UNEXPECTED");
+    });
+    let active: TmuxSession | null = null;
+    try {
+      const first = await launchFx(fixture, gateway, "", "first");
+      active = first.session;
+      await active.sendText(userTask);
+      if (!mainWaits) await active.waitForText("DELEGATED_4D", TIMEOUT);
+      // The helper ran its first step, and its next request is in flight.
+      await helperInFlight;
+      await endFx(active, "SIGHUP");
+      active = null;
+      closed = true;
+
+      const before = gateway.requests.length;
+      const second = await launchFx(fixture, gateway, "-c", "second");
+      active = second.session;
+      const pane = await active.waitForText("MAIN_SAW_REPORT_4D", TIMEOUT);
+      expect(pane).not.toContain("helper was interrupted");
+      const helperRequests = gateway.requests
+        .slice(before)
+        .filter((request) => !request.body.includes(userTask) && request.body.includes(helperTask));
+      // The helper's turn goes on from its saved step: one request, which
+      // reads the step's output and fx's resume note, and the step does not
+      // run again.
+      expect(helperRequests.length).toBe(1);
+      expect(helperRequests[0]!.body).toContain("STEP_ONE_OUT_4D");
+      expect(helperRequests[0]!.body).toContain(RESUME_NOTE);
+      // The parent reads the report of the work that went on, and none that
+      // says the helper stopped.
+      const mainReads = gateway.requests.slice(before).filter((request) => request.body.includes(userTask));
+      expect(mainReads.some((request) => request.body.includes("HELPER_DONE_4D"))).toBe(true);
+      expect(mainReads.some((request) => request.body.includes("\\\"outcome\\\":\\\"interrupted\\\""))).toBe(false);
       await active.waitForComposer(TIMEOUT);
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
     } finally {
