@@ -14704,6 +14704,49 @@ describe("fx login Token Pass status", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "fx ask names its version and stable channel in turn context for dev-channel doc checks",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace);
+      const gateway = startFakeGateway([fakeGatewayFinalText("ASK_VERSION_OK")]);
+      try {
+        const ask = await runFx(["ask", "--json", "--no-save", "Which fx am I running?"], {
+          cwd: workspace,
+          env: {
+            AI_GATEWAY_API_KEY: "fake-ask-version-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            HOME: home,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+          timeoutMs: TIMEOUT,
+        });
+        expect(ask.code, ask.stderr).toBe(0);
+        expect(gateway.requests).toHaveLength(1);
+
+        const request = JSON.parse(gateway.requests[0]!.body) as { prompt: Array<{ role: string; content: unknown }> };
+        const system = request.prompt
+          .filter((message) => message.role === "system")
+          .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
+          .join("\n");
+        // The E2E binary is a stable build, as the --version test above expects.
+        expect(system).toContain(`<fx-turn-context>\nfx_version: ${sourceVersion()}\nfx_channel: stable\nworkspace_root: `);
+        expect(system).toContain("marked `(dev channel only, ships in v...)`");
+        expect(system).toContain("when `fx_channel` is `stable` and `fx_version` is older than that version");
+        expect(system).toContain("`fx upgrade --channel dev`");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
 });
 
 describe("fx ask --json recovery", () => {
