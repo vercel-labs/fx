@@ -63,11 +63,12 @@
 (* (tests/tla/recovery/HeadlessClose.tla CloseResumes, StopsByKind,       *)
 (* ChildrenStopped).                                                      *)
 (*                                                                         *)
-(* Time is in ticks of 250 ms, as in the code: Deadline is 6 (1500 ms),   *)
-(* when every wait ends, Handover is 4 (deadline - 500), and CutTime is 5 *)
-(* (deadline - 250). The budget of 2000 ms keeps 500 ms after Deadline    *)
-(* for what this model leaves out: the stop's floor of 100 ms, the last   *)
-(* words, and the process's own end.                                       *)
+(* Time is in ticks of 250 ms, as in the code: Deadline is 5 (1250 ms),   *)
+(* when every wait ends, Handover is 3 (deadline - 500), and CutTime is 4 *)
+(* (deadline - 250). The budget of 2000 ms keeps 750 ms after Deadline    *)
+(* for what this model leaves out: a closer that a loaded machine wakes   *)
+(* late, the servers' grace and the stop's floor, the last words, and the *)
+(* process's own end.                                                      *)
 (* A close signal with no exit running sets its own deadline in the code  *)
 (* (now + 2000); this model leaves that close untimed, as for designs "a" *)
 (* and "b": HeadlessClose.tla checks the close itself.                    *)
@@ -205,9 +206,9 @@ TimedOn == TRUE
 \* exit_budget_ms less after_waits_reserve_ms), the handover
 \* (exit_steps_reserve_ms before it), and the watchdog's cut
 \* (save_and_stop_reserve_ms before it).
-Deadline == 6
-Handover == 4
-CutTime == 5
+Deadline == 5
+Handover == 3
+CutTime == 4
 MaxClock == Deadline + 1
 
 \* Main waits on another thread, a hook, or a revocation: each wait ends

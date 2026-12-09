@@ -58,8 +58,10 @@ pub const exit_budget_ms: i64 = 2_000;
 /// The end of the budget that no wait takes: the end deadline that every
 /// wait shares (`close_latch.endDeadline`) is this long before the budget
 /// ends, so the stop's last pass, the last words, and the process's own end
-/// fit in it, also on a loaded machine.
-const after_waits_reserve_ms: i64 = 500;
+/// fit in it, also on a loaded machine. On a machine that gives fx almost no
+/// CPU, the closer woke up to 580 ms after its cut time, and the cut itself
+/// then took a few ms, so the waits end early enough for that wake.
+const after_waits_reserve_ms: i64 = 750;
 
 /// The least time the stop of every process waits for them to end, also when
 /// the deadline passed, so each child gets its stop and a moment to end
@@ -91,6 +93,12 @@ pub fn letSignalledChildrenEnd() void {
 
 /// The deadline every wait of an exit or a close shares when it begins at
 /// `now_ms`: the budget less what it keeps after the waits.
+/// How long the save waits of a close signal that cuts the host's exit, such
+/// as a third Ctrl+C, may take: the person asked fx to end now, so a lock is
+/// waited for only while a record that is being written finishes, and the
+/// servers get their grace in the rest.
+const signal_cut_waits_ms: i64 = 200;
+
 pub fn waitsEndFrom(now_ms: i64) i64 {
     return now_ms + exit_budget_ms - after_waits_reserve_ms;
 }
@@ -454,6 +462,11 @@ fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
         if (builtin.is_test) _ = exit_watches_left_for_test.fetchAdd(1, .seq_cst);
         return;
     }
+    // A signal that cuts the exit ends fx at once: its waits end soon, not at
+    // the exit's deadline.
+    if (claim != deadline_cut and exit_began.load(.acquire)) {
+        close_latch.pullEndDeadline(io_mod.awakeMilliTimestamp() + signal_cut_waits_ms);
+    }
     const saved = saveAndStop();
     if (claim == deadline_cut) {
         debug_trace.logf("app", "event=exit_cut reason=deadline records_saved={d}", .{saved});
@@ -751,6 +764,8 @@ test "a close signal during the host's exit cuts it: the closer saves, runs the 
     try std.testing.expectEqual(@as(i32, @backingInt(std.posix.SIG.INT)), TestFinish.waitForSignal());
     // The exit's last words, once, before the signal ends fx.
     try std.testing.expectEqual(@as(u32, 1), TestExitFinish.calls.load(.seq_cst));
+    // Its save waits ended soon after the signal, not at the exit's deadline.
+    try std.testing.expect(close_latch.endDeadline().? <= io_mod.awakeMilliTimestamp() + signal_cut_waits_ms);
     try std.testing.expect(close_latch.isClosing());
     // The exit's own end then waits for the closer.
     var claimer = Claimer{ .claim = .exit };

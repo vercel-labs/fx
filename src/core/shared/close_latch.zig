@@ -112,6 +112,18 @@ pub fn setEndDeadline(deadline_ms: i64) i64 {
     return deadlineFromLow(stands, io_mod.awakeMilliTimestamp());
 }
 
+/// Moves the deadline to `deadline_ms` when that is sooner, or sets it when
+/// none was set: a close signal that cuts an exit ends fx sooner than the
+/// exit's own deadline.
+pub fn pullEndDeadline(deadline_ms: i64) void {
+    const low = deadlineLow(deadline_ms);
+    var seen = end_deadline_low.load(.seq_cst);
+    while (true) {
+        if (seen != 0 and deadlineFromLow(seen, io_mod.awakeMilliTimestamp()) <= deadline_ms) return;
+        seen = end_deadline_low.cmpxchgWeak(seen, low, .seq_cst, .seq_cst) orelse return;
+    }
+}
+
 /// The deadline that `setEndDeadline` set, or null before one was set.
 pub fn endDeadline() ?i64 {
     const low = end_deadline_low.load(.seq_cst);
@@ -224,4 +236,16 @@ test "a deadline kept in 32 bits reads back whole, also across a wrap of the low
     // Low bits of 0 mean no deadline, so such a deadline is kept 1 ms early.
     try std.testing.expect(deadlineLow(3 * wrap) != 0);
     try std.testing.expectEqual(3 * wrap - 1, deadlineFromLow(deadlineLow(3 * wrap), 3 * wrap - 2_000));
+}
+
+test "pulling the deadline in moves it only to a sooner time" {
+    resetForTest();
+    defer resetForTest();
+    const now = io_mod.awakeMilliTimestamp();
+    pullEndDeadline(now + 5_000);
+    try std.testing.expectEqual(now + 5_000, endDeadline().?);
+    pullEndDeadline(now + 200);
+    try std.testing.expectEqual(now + 200, endDeadline().?);
+    pullEndDeadline(now + 1_000);
+    try std.testing.expectEqual(now + 200, endDeadline().?);
 }

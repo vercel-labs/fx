@@ -37,7 +37,7 @@
 (*   watchdog cuts it at CutTime, and the cut's saveAndStop marks each    *)
 (*   finished turn's open session turn closed, so the next launch resumes *)
 (*   it ("marked"). Time is in ticks of 250 ms, as in TuiClose.tla:       *)
-(*   Deadline 6 (1500 ms, when every wait ends), CutTime 5 (deadline -    *)
+(*   Deadline 5 (1250 ms, when every wait ends), CutTime 4 (deadline -    *)
 (*   250).                                                                 *)
 (*                                                                         *)
 (* Rules, checked once fx has ended:                                      *)
@@ -76,8 +76,8 @@ Outs == {"none", "clean", "cancelled", "crashed", "committed", "uncommitted", "m
 
 \* closer.zig in ticks of 250 ms: the waits' end (`waitsEndFrom`), and the
 \* watchdog's cut.
-Deadline == 6
-CutTime == 5
+Deadline == 5
+CutTime == 4
 
 VARIABLES
     phase,   \* "run", "exiting" (the bounded exit), or "ended"
