@@ -3591,10 +3591,10 @@ pub fn Runtime(comptime App: type) type {
             return if (app.agent_on_screen == child) &app.pacer else &child.screen.pacer;
         }
 
-        /// The app's subagents in the order they started, for `/trace`.
-        /// Main loop only. `alloc` owns each row's `status`. A crash report
-        /// (`crash_report`) never waits on a subagent's worker.
-        pub fn traceRows(app: *App, alloc: Allocator, out: *std.ArrayList(TraceRow), crash_report: bool) !void {
+        /// The app's subagents in the order they started, for `/trace` and a
+        /// crash report. Main loop only. `alloc` owns each row's `status`.
+        /// Neither waits on a subagent's worker.
+        pub fn traceRows(app: *App, alloc: Allocator, out: *std.ArrayList(TraceRow)) !void {
             for (app.child_agents.items) |child| {
                 const agent = &child.agent;
                 if (agent.role != .subagent) continue;
@@ -3604,7 +3604,7 @@ pub fn Runtime(comptime App: type) type {
                     .name = child.name,
                     .profile = if (child.profile.len > 0) child.profile else profiles.main_name,
                     .title = agent.session_title.items,
-                    .state = try traceState(app, child, alloc, crash_report),
+                    .state = try traceState(app, child, alloc),
                     .model = model,
                     .effort = effortLabel(app, agent, model),
                     .status = try statusText(app, child, alloc),
@@ -3613,12 +3613,11 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// What `child`'s trace row says it is doing. A crash report reads its
-        /// worker in one try of the worker lock, and says `unavailable` while
-        /// another thread holds it, so the save never waits on a worker
-        /// (`RULES.md` R2.3).
-        fn traceState(app: *App, child: *ChildAgent, alloc: Allocator, crash_report: bool) ![]const u8 {
-            if (!crash_report) return @tagName(stateOf(app, child));
+        /// What `child`'s trace row says it is doing. It reads the worker in
+        /// one try of the worker lock, and says `unavailable` while another
+        /// thread holds it, so a trace never waits on a worker (`RULES.md`
+        /// R2.1, R2.3).
+        fn traceState(app: *App, child: *ChildAgent, alloc: Allocator) ![]const u8 {
             const worker = (try child.agent.worker.trySnapshotState(alloc)) orelse return "unavailable";
             defer worker.deinit(alloc);
             return @tagName(stateRead(app, child, .{ .snapshot = &worker }));

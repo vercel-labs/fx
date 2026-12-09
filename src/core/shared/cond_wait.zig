@@ -85,9 +85,19 @@ pub const TestWaker = if (builtin.is_test) struct {
     /// Watches, and starts the waker on its own thread. The caller calls
     /// `finish` before `self` goes away.
     pub fn start(self: *TestWaker) !void {
+        return self.startWith(spawnRun);
+    }
+
+    /// `start`, with the thread started by `spawn`, so a test can make the
+    /// start fail.
+    fn startWith(self: *TestWaker, comptime spawn: fn (*TestWaker) std.Thread.SpawnError!std.Thread) !void {
         self.watch();
         errdefer self.unwatch();
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.thread = try spawn(self);
+    }
+
+    fn spawnRun(self: *TestWaker) std.Thread.SpawnError!std.Thread {
+        return std.Thread.spawn(.{}, run, .{self});
     }
 
     pub fn finish(self: *TestWaker) void {
@@ -184,4 +194,25 @@ test "waitUntil counts its limit from the call, not from each wake" {
     // The waker was still waking the wait when its limit ran out.
     try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
     try std.testing.expect(!waker.gave_up.load(.seq_cst));
+}
+
+test "a waker whose thread does not start leaves no wait watched" {
+    const io = std.testing.io;
+    var condition: std.Io.Condition = .init;
+    var mutex: std.Io.Mutex = .init;
+    var waker: TestWaker = .{ .condition = &condition, .mutex = &mutex };
+    const Refuse = struct {
+        fn spawn(_: *TestWaker) std.Thread.SpawnError!std.Thread {
+            return error.SystemResources;
+        }
+    };
+    try std.testing.expectError(error.SystemResources, waker.startWith(Refuse.spawn));
+    try std.testing.expect(test_before_wait.load(.acquire) == null);
+    try std.testing.expect(TestWaker.watched.load(.acquire) == null);
+    try std.testing.expect(waker.thread == null);
+    // A later wait runs with no waker watching it.
+    const set = false;
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    try std.testing.expect(!try waitUntil(io, &condition, &mutex, test_limit, Flag{ .value = &set }));
 }

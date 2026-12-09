@@ -11,6 +11,7 @@ const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
+const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -89,16 +90,23 @@ else
 
 const mcp_unavailable_notice = "MCP servers are unavailable in this host; the embedding app provides MCP tools.";
 
-fn finish_trace_notice(app: anytype, entry_id: u32, tone: types.NoticeTone, body: []const u8) !void {
-    const notice: types.SemanticNotice = .{
-        .topic = "",
-        .tone = tone,
-        .body = body,
-    };
-    if (!try app.replaceDomainNotice(entry_id, notice)) {
-        _ = try app.appendDomainNotice(notice);
-    }
+fn write_trace_notice(app: anytype, tone: types.NoticeTone, body: []const u8) !void {
+    try app.writeDomainNotice(.{ .topic = "", .tone = tone, .body = body }, true);
     app.shell.render_requests.request(.transcript);
+}
+
+/// Where a finished `/trace` job left the trace, as its notice says it.
+fn traceDisposition(outcome: app_trace_job_runtime.Outcome) ?TraceReportDisposition {
+    return switch (outcome) {
+        .cancelled, .build_failed => null,
+        .write_failed => .unavailable,
+        .written => |written| if (written.copied)
+            .{ .copied_file = written.path }
+        else if (@import("builtin").target.os.tag == .macos)
+            .{ .copy_failed = written.path }
+        else
+            .{ .saved = written.path },
+    };
 }
 
 const TraceReportDisposition = union(enum) {
@@ -539,42 +547,47 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
+        /// Takes the trace's snapshot here, with reads that never wait, and
+        /// starts the job that runs git and `ps`, writes the file, and copies
+        /// it, off the terminal's thread (app_trace_job_runtime.zig, R2.1).
+        /// The tick shows its result (`collectTraceFacts`).
         fn handleTraceReport(app: *App) !void {
-            const progress_entry_id = try app.appendReplaceableDomainNotice(.{
-                .topic = "",
-                .tone = .neutral,
-                .body = "Preparing trace...",
-            });
-            app.shell.render_requests.request(.transcript);
-            try app.flushBeforeBlockingExternalWork();
-
-            const built = trace_report.build(app) catch {
-                try finish_trace_notice(app, progress_entry_id, .@"error", "Failed to build trace.");
+            if (comptime !@hasField(App, "trace_job")) return;
+            if (app.trace_job.running()) {
+                try write_trace_notice(app, .warning, "/trace is still running. Wait for it to finish.");
+                return;
+            }
+            // The job frees the snapshot on its own thread, so both use an allocator any thread may use.
+            const alloc = std.heap.c_allocator;
+            var taken = trace_report.snapshot(alloc, app) catch {
+                try write_trace_notice(app, .@"error", "Failed to build trace.");
                 return;
             };
-            defer app.alloc.free(built.bytes);
-
-            const builtin = @import("builtin");
-            const report_path: ?[]u8 = trace_report.writeFile(app.alloc, built.bytes) catch null;
-            defer if (report_path) |path| app.alloc.free(path);
-            const disposition: TraceReportDisposition = if (report_path) |path| blk: {
-                const copied = if (comptime @hasDecl(App, "clipboard"))
-                    app.clipboard().copy_file(app.alloc, path) catch false
-                else
-                    false;
-                if (copied) break :blk .{ .copied_file = path };
-                if (builtin.target.os.tag == .macos) break :blk .{ .copy_failed = path };
-                break :blk .{ .saved = path };
-            } else blk: {
-                break :blk .unavailable;
+            const clipboard = if (comptime @hasDecl(App, "clipboard")) app.clipboard() else host.unavailable_clipboard;
+            app.trace_job.start(alloc, taken, app_trace_job_runtime.traceSteps(clipboard)) catch |err| {
+                taken.deinit(alloc);
+                debug_trace.logf("core", "trace job could not start err={s}", .{@errorName(err)});
+                try write_trace_notice(app, .@"error", "Failed to build trace.");
+                return;
             };
-            const body = try format_trace_notice(app.alloc, disposition, built.crash);
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Shows how a finished `/trace` job ended. The tick calls it.
+        pub fn collectTraceFacts(app: *App) !void {
+            if (comptime !@hasField(App, "trace_job")) return;
+            const result = app.trace_job.finished() orelse return;
+            defer app.trace_job.finish();
+            app.shell.render_requests.request(.footer);
+            if (result.outcome == .build_failed) return write_trace_notice(app, .@"error", "Failed to build trace.");
+            const disposition = traceDisposition(result.outcome) orelse return;
+            const body = try format_trace_notice(app.alloc, disposition, result.crash);
             defer app.alloc.free(body);
             const tone: types.NoticeTone = switch (disposition) {
                 .copied_file, .saved => .neutral,
                 .copy_failed, .unavailable => .@"error",
             };
-            try finish_trace_notice(app, progress_entry_id, tone, body);
+            try write_trace_notice(app, tone, body);
         }
 
         fn commandQuit(ctx: *anyopaque) !void {

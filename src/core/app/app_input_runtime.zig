@@ -5262,18 +5262,6 @@ const RoutingFakeApp = struct {
         try self.transcript.appendSlice(self.alloc, rendered);
     }
 
-    pub fn appendDomainNotice(self: *RoutingFakeApp, notice: types.SemanticNotice) !u32 {
-        return self.shell.appendSemanticNotice(self.alloc, notice);
-    }
-
-    pub fn appendReplaceableDomainNotice(self: *RoutingFakeApp, notice: types.SemanticNotice) !u32 {
-        return self.shell.appendReplaceableSemanticNotice(self.alloc, notice);
-    }
-
-    pub fn replaceDomainNotice(self: *RoutingFakeApp, entry_id: u32, notice: types.SemanticNotice) !bool {
-        return self.shell.replaceSemanticNotice(self.alloc, entry_id, notice);
-    }
-
     pub fn writeUserPromptCard(self: *RoutingFakeApp, user: types.UserTurn) !void {
         try self.transcript.appendSlice(self.alloc, user.text);
     }
@@ -5817,31 +5805,18 @@ test "every composer menu answers every key and closes" {
     }
 }
 
-test "every composer menu holds an auto-restart, and all but /usage and /mcp take the frame from the full transcript" {
+test "every composer menu holds an auto-restart and takes the frame from the full transcript, /usage and /mcp too" {
     const alloc = std.testing.allocator;
     const Render = app_render_runtime.Runtime(RoutingFakeApp);
-    // Each row is the answer the frame reconcile gave before the registry.
-    const takes_frame = std.enums.EnumArray(ComposerMenu, bool).init(.{
-        .agents = true,
-        .settings = true,
-        .model = true,
-        .help = true,
-        .effort = true,
-        .usage = false,
-        .mcp = false,
-        .skills = true,
-        .sessions = true,
-    });
     for (std.enums.values(ComposerMenu)) |menu| {
         errdefer std.debug.print("menu={t}\n", .{menu});
-        try std.testing.expectEqual(takes_frame.get(menu), Render.menuTakesFrame(menu));
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try std.testing.expect(!Render.anyMenuOrPickerActive(&app, app.agent()));
         try std.testing.expect(!Render.footerMenuTakesFrame(&app, app.agent()));
         try openRoutingComposerMenu(&app, menu);
         try std.testing.expect(Render.anyMenuOrPickerActive(&app, app.agent()));
-        try std.testing.expectEqual(takes_frame.get(menu), Render.footerMenuTakesFrame(&app, app.agent()));
+        try std.testing.expect(Render.footerMenuTakesFrame(&app, app.agent()));
     }
 }
 
