@@ -918,8 +918,8 @@ def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
         # A keyword's value is text too, but for `show`'s own `give_up`,
         # which is a callable, not text, whether `show` is called by its name
         # or through its module, as `runner.show`; another function's
-        # `give_up` counts.
-        is_show = (isinstance(function, ast.Name) and function.id == "show") or (isinstance(function, ast.Attribute) and function.attr == "show")
+        # `give_up` counts, also a method of another object named `show`.
+        is_show = (isinstance(function, ast.Name) and function.id == "show") or (isinstance(function, ast.Attribute) and function.attr == "show" and isinstance(function.value, ast.Name) and function.value.id == "runner")
         # A dict written after `**` counts by its entries, as for `print`.
         return texts + [value for name, value in keywords if not is_stderr(value) and not (is_show and name == "give_up")]
     if (isinstance(function, ast.Name) and function.id == "SystemExit") or ast.unparse(function) == "sys.exit":
@@ -1108,6 +1108,11 @@ class StderrTests(unittest.TestCase):
             # for any sink, and only the escaping modules are trusted.
             "show(sink=sys.stderr, **{'text': raw})": 'import sys\ndef f(raw):\n    show(sink=sys.stderr, **{"text": raw})\n',
             "print(other.display(raw), file=sys.stderr)": 'import sys\ndef f(other, raw):\n    print(other.display(raw), file=sys.stderr)\n',
+            # The deep review of #5113: a `show` method of another object
+            # gets no `give_up` exemption.
+            "other.show(sink=sys.stderr, text='plain', give_up=raw)": 'import sys\ndef f(other, raw):\n    other.show(sink=sys.stderr, text="plain", give_up=raw)\n',
+            "pgso.show(sys.stderr, 'plain', give_up=raw)": 'import sys\ndef f(raw):\n    pgso.show(sys.stderr, "plain", give_up=raw)\n',
+            "other.show(sys.stderr, 'plain', **{'give_up': raw})": 'import sys\ndef f(other, raw):\n    other.show(sys.stderr, "plain", **{"give_up": raw})\n',
             # The deep review of #4915: the stderr sink in a written dict, an
             # emit_progress of another object, display_line of another
             # object, and dict entries with no written key.
@@ -1132,9 +1137,10 @@ class StderrTests(unittest.TestCase):
             "emit_progress(raw, None, sys.stderr)": 'import sys\ndef f(raw):\n    emit_progress(raw, None, sys.stderr)\n',
             "print('ok', end='', file=sys.stderr, flush=True)": 'import sys\ndef f():\n    print("ok", end="", file=sys.stderr, flush=True)\n',
             # The #4831 gate: `show` called through its module keeps its
-            # `give_up` exemption.
-            "x.show(sink=sys.stderr, text='plain', give_up=stop)": 'import sys\ndef f(x, stop):\n    x.show(sink=sys.stderr, text="plain", give_up=stop)\n',
-            "pgso.show(sys.stderr, 'plain', give_up=stop)": 'import sys\ndef f(stop):\n    pgso.show(sys.stderr, "plain", give_up=stop)\n',
+            # `give_up` exemption; only `runner` is its module (the deep
+            # review of #5113).
+            "runner.show(sink=sys.stderr, text='plain', give_up=stop)": 'import sys\ndef f(stop):\n    runner.show(sink=sys.stderr, text="plain", give_up=stop)\n',
+            "runner.show(sys.stderr, 'plain', give_up=stop)": 'import sys\ndef f(stop):\n    runner.show(sys.stderr, "plain", give_up=stop)\n',
             # The deep review of #4831: emit_progress called through its module.
             "runner.emit_progress(f'{raw}', sink=sys.stderr)": 'import sys\ndef f(raw):\n    runner.emit_progress(f"{raw}", sink=sys.stderr)\n',
             "runner.emit_progress(raw, None, sys.stderr)": 'import sys\ndef f(raw):\n    runner.emit_progress(raw, None, sys.stderr)\n',
