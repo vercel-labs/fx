@@ -7960,6 +7960,82 @@ describe("cli: setup", () => {
     TIMEOUT,
   );
 
+  // A script that pastes the moment the prompt shows must never see its key
+  // echo. The terminal's output is stopped (`tcflow TCOOFF`), so fx's write of
+  // the prompt waits there; the helper reads the input mode while it waits,
+  // types the key, and starts the output again. On a fx that writes the prompt
+  // before it turns echo off, the key echoes and the raw mode's flush drops
+  // it, so the command waits for a key that never comes.
+  const HIDDEN_PASTE_HELPER = [
+    "import json, os, pty, select, subprocess, sys, termios, time",
+    "fx_bin, cwd, key = sys.argv[1], sys.argv[2], sys.argv[3].encode()",
+    "master, slave = pty.openpty()",
+    "termios.tcflow(slave, termios.TCOOFF)",
+    "def preexec():",
+    "    os.setsid()",
+    "    for fd in (0, 1, 2): os.dup2(slave, fd)",
+    "proc = subprocess.Popen([fx_bin] + sys.argv[4:], cwd=cwd, preexec_fn=preexec)",
+    "echo_off = False",
+    "deadline = time.monotonic() + 3.0",
+    "while time.monotonic() < deadline and proc.poll() is None:",
+    "    if not termios.tcgetattr(slave)[3] & termios.ECHO:",
+    "        echo_off = True",
+    "        break",
+    "    time.sleep(0.01)",
+    "os.write(master, key + b'\\r')",
+    "termios.tcflow(slave, termios.TCOON)",
+    "screen = bytearray()",
+    "deadline = time.monotonic() + 8.0",
+    "while time.monotonic() < deadline:",
+    "    r, _, _ = select.select([master], [], [], 0.05)",
+    "    if r: screen.extend(os.read(master, 4096))",
+    "    elif proc.poll() is not None: break",
+    "status = proc.poll()",
+    "if status is None:",
+    "    proc.kill()",
+    "    proc.wait()",
+    "print(json.dumps({'echo_off_before_prompt': echo_off, 'status': status, 'screen': screen.decode('utf-8', 'replace')}))",
+  ].join("\n");
+
+  test(
+    "fx login vercel --api-key hides a paste that follows its prompt at once",
+    async () => {
+      const home = createIsolatedTestHome();
+      const key = "vck_fxsentinel0d7paste0hidden01";
+      try {
+        const env: Record<string, string> = {};
+        for (const [name, value] of Object.entries(
+          fxChildEnv({ ...NO_GATEWAY_AUTH, HOME: home, FX_HOME: join(home, ".fx"), FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0" }),
+        )) {
+          if (value !== undefined) env[name] = value;
+        }
+        const helper = Bun.spawn(["python3", "-c", HIDDEN_PASTE_HELPER, FX_BIN, home, key, "login", "vercel", "--api-key"], {
+          cwd: home,
+          env,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [out, err, helperStatus] = await Promise.all([
+          new Response(helper.stdout).text(),
+          new Response(helper.stderr).text(),
+          helper.exited,
+        ]);
+        expect(err).toBe("");
+        expect(helperStatus).toBe(0);
+        const result = JSON.parse(out) as { echo_off_before_prompt: boolean; status: number | null; screen: string };
+        expect(result.screen).not.toContain(key);
+        expect(result.echo_off_before_prompt).toBe(true);
+        expect(result.screen).toContain("Paste AI Gateway API key (input hidden): ");
+        expect(result.screen).toContain("Saved API key to");
+        expect(result.status).toBe(0);
+        expect(readFileSync(join(home, ".fx", "api-key"), "utf8").trim()).toBe(key);
+      } finally {
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "fx setup never invokes the configured Vercel CLI",
     async () => {

@@ -633,6 +633,7 @@ const LoadCatalogStartupStateWithAuthModeFn = *const fn (Allocator, host.SecretS
 const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, []const u8, usize, credentials.AuthMode) anyerror!startup_state.StartupStatus;
 const EnvironMapFn = *const fn (?*anyopaque) ?*const std.process.Environ.Map;
 const ReadMaskedKeyFn = *const fn (?*anyopaque, Allocator, WriteFn, ?*anyopaque) anyerror![]u8;
+const HideTerminalInputFn = *const fn (?*anyopaque) anyerror!HiddenInput;
 const SetupTerminalAvailableFn = *const fn (?*anyopaque) error{TerminalHungUp}!bool;
 const StdioHungUpFn = *const fn () bool;
 const LoginProviderChoice = union(enum) {
@@ -661,6 +662,8 @@ const RunDeps = struct {
     summarize_hooks: doctor_runtime.HookSummaryFn = hook_verbs.loadSummary,
     environ_map: EnvironMapFn = environMapDefault,
     read_masked_key: ReadMaskedKeyFn = readMaskedKeyDefault,
+    /// Turns echo off before a hidden prompt shows. Tests stand in for it.
+    hide_terminal_input: HideTerminalInputFn = hideTerminalInputDefault,
     setup_terminal_available: SetupTerminalAvailableFn = setupTerminalAvailableDefault,
     /// Whether the terminal that stdout or stderr writes to hung up, asked before each `fx mod` change. Tests stand in for it.
     stdio_hung_up: StdioHungUpFn = stdioHungUpDefault,
@@ -3555,7 +3558,8 @@ fn runPasteSetup(
         return false;
     }
 
-    try writeStderr(deps, "Paste AI Gateway API key (input hidden): ");
+    const hidden = (try showHiddenPrompt(alloc, deps, command, "Paste AI Gateway API key (input hidden): ")) orelse return false;
+    defer hidden.show();
     const stored_interactively = secret_store.storeInteractive() catch |err| {
         if (isTerminalOrOutputGone(err)) return err;
         try writeStderr(deps, "\n");
@@ -3590,6 +3594,24 @@ fn runPasteSetup(
     defer alloc.free(message);
     try writeStdout(deps, message);
     return true;
+}
+
+/// Hides the terminal's input, then writes `prompt`, in that order, so a paste
+/// that follows the prompt at once never echoes (`tests/e2e/cli.test.ts`
+/// "fx login vercel --api-key hides a paste that follows its prompt at once").
+/// Null when the input cannot be hidden; the failure is written then, and no
+/// prompt shows. The caller calls `show` on what it returns.
+fn showHiddenPrompt(alloc: Allocator, deps: RunDeps, command: []const u8, prompt: []const u8) !?HiddenInput {
+    const hidden = deps.hide_terminal_input(deps.setup_ctx) catch |err| {
+        if (isTerminalOrOutputGone(err)) return err;
+        try writePasteFailure(alloc, deps, command, "API key was not saved");
+        return null;
+    };
+    writeStderr(deps, prompt) catch |err| {
+        hidden.show();
+        return err;
+    };
+    return hidden;
 }
 
 fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, problem: []const u8) !void {
@@ -3737,7 +3759,8 @@ fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bo
         return false;
     }
 
-    try writeStderr(deps, "Paste Gemini API key (input hidden): ");
+    const hidden = (try showHiddenPrompt(alloc, deps, command, "Paste Gemini API key (input hidden): ")) orelse return false;
+    defer hidden.show();
     const stored_interactively = deps.store_gemini_interactive(deps.setup_ctx) catch |err| {
         if (isTerminalOrOutputGone(err)) return err;
         try writeStderr(deps, "\n");
@@ -3893,6 +3916,35 @@ fn readMaskedKeyDefault(
     return error.SetupKeyTooLong;
 }
 
+fn hideTerminalInputDefault(_: ?*anyopaque) !HiddenInput {
+    return HiddenInput.begin(std.posix.STDIN_FILENO);
+}
+
+/// A terminal with echo off for a hidden prompt, until `show` puts its own
+/// settings back. Input typed before `begin` is dropped; input typed after it
+/// stays for the read, so the prompt may show at once.
+const HiddenInput = struct {
+    fd: std.posix.fd_t = std.posix.STDIN_FILENO,
+    original: ?std.posix.termios = null,
+
+    fn begin(fd: std.posix.fd_t) !HiddenInput {
+        const original = io_mod.tcgetattr(fd) catch |err| {
+            if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
+            return err;
+        };
+        var hidden = original;
+        hidden.lflag.ECHO = false;
+        try terminal_hangup.tcsetattrOrHangUp(fd, .FLUSH, hidden);
+        return .{ .fd = fd, .original = original };
+    }
+
+    fn show(self: HiddenInput) void {
+        const original = self.original orelse return;
+        // A terminal that hung up has no echo left to restore.
+        io_mod.tcsetattr(self.fd, .FLUSH, original) catch {};
+    }
+};
+
 const MaskedKeyRawMode = struct {
     original: std.posix.termios = undefined,
     stdin_fd: std.posix.fd_t = std.posix.STDIN_FILENO,
@@ -3934,7 +3986,9 @@ const MaskedKeyRawMode = struct {
             raw.cc[vmin_idx] = 1;
             raw.cc[vtime_idx] = 0;
         }
-        try terminal_hangup.tcsetattrOrHangUp(stdin_fd, .FLUSH, raw);
+        // `HiddenInput.begin` dropped what was typed before the prompt; what
+        // came after it is the key.
+        try terminal_hangup.tcsetattrOrHangUp(stdin_fd, .NOW, raw);
         self.active = true;
         return self;
     }
@@ -9009,6 +9063,44 @@ test "login --api-key is a paste-only stored-key adapter" {
     try std.testing.expect(std.mem.find(u8, capture.stdout.written(), cfg.secret_store.backend_label) != null);
 }
 
+test "login --api-key hides input before it writes the prompt, for AI Gateway and Gemini keys" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try putGeminiTestHome(&environ, home);
+    defer io_mod.resetEnvironForTest();
+
+    for ([_][]const [:0]const u8{
+        &.{ "login", "--api-key" },
+        &.{ "login", "google", "--api-key" },
+    }) |argv| {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        var cfg = testConfig();
+        cfg.secret_store = capture.secretStore();
+        try std.testing.expectEqual(RunResult.handled_success, try runIfRequestedWithDeps(alloc, argv, cfg, capture.deps()));
+        try std.testing.expectEqual(@as(?usize, 0), capture.stderr_bytes_at_hide);
+        try std.testing.expect(std.mem.startsWith(u8, capture.stderr.written(), "Paste "));
+    }
+}
+
+test "login --api-key writes no prompt and reads no key when it cannot hide input" {
+    var capture = CaptureOutput.init(std.testing.allocator);
+    defer capture.deinit();
+    capture.hide_fails = true;
+    var cfg = testConfig();
+    cfg.secret_store = capture.secretStore();
+    const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ "login", "--api-key" }, cfg, capture.deps());
+    try std.testing.expectEqual(RunResult.handled_failure, result);
+    try std.testing.expectEqual(@as(usize, 0), capture.setup_read_calls);
+    try std.testing.expectEqual(@as(usize, 0), capture.setup_store_calls);
+    try std.testing.expectEqualStrings("fx login: API key was not saved\n", capture.stderr.written());
+}
+
 test "login --api-key delegates secure input to an interactive host store" {
     var capture = CaptureOutput.init(std.testing.allocator);
     defer capture.deinit();
@@ -10361,6 +10453,9 @@ const CaptureOutput = struct {
     setup_interactive_store: bool = false,
     setup_terminal: bool = true,
     setup_terminal_hung_up: bool = false,
+    /// What stderr held when input was hidden, or null before it was.
+    stderr_bytes_at_hide: ?usize = null,
+    hide_fails: bool = false,
     gemini_interactive: bool = false,
     gemini_interactive_calls: usize = 0,
     login_choice: LoginProviderChoice = .no_terminal,
@@ -10386,6 +10481,7 @@ const CaptureOutput = struct {
             .write_stdout = captureStdout,
             .write_stderr = captureStderr,
             .read_masked_key = captureReadMaskedKey,
+            .hide_terminal_input = captureHideTerminalInput,
             .status_hooks = statusHooksNotChecked,
             .summarize_hooks = summarizeHooksNone,
             .setup_terminal_available = captureSetupTerminalAvailable,
@@ -10413,6 +10509,13 @@ fn captureStdout(ctx: ?*anyopaque, text: []const u8) !void {
 fn captureStderr(ctx: ?*anyopaque, text: []const u8) !void {
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
     try capture.stderr.writer.writeAll(text);
+}
+
+fn captureHideTerminalInput(ctx: ?*anyopaque) !HiddenInput {
+    const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
+    if (capture.hide_fails) return error.NotATerminal;
+    capture.stderr_bytes_at_hide = capture.stderr.written().len;
+    return .{};
 }
 
 fn captureSetupTerminalAvailable(ctx: ?*anyopaque) error{TerminalHungUp}!bool {
@@ -11101,6 +11204,37 @@ fn openTestPtyPair() !struct { master: std.posix.fd_t, slave: std.posix.fd_t } {
         0,
     ) catch return error.SkipZigTest;
     return .{ .master = master, .slave = slave };
+}
+
+/// How long a pty test waits for bytes it typed to reach the other side.
+const pty_wait_ms = 2_000;
+
+test "hidden input keeps what is typed after it from echo and from the raw mode's start, and show restores echo" {
+    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
+    const pty = try openTestPtyPair();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+
+    const hidden = try HiddenInput.begin(pty.slave);
+    try std.testing.expect(!(try io_mod.tcgetattr(pty.slave)).lflag.ECHO);
+    const typed = "vck_typed_after_the_prompt\r";
+    try std.testing.expectEqual(@as(isize, typed.len), std.c.write(pty.master, typed, typed.len));
+    // A pty hands typed bytes to the terminal later, so wait until they arrive:
+    // only then can starting raw mode drop them.
+    var key_in = [_]std.posix.pollfd{.{ .fd = pty.slave, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&key_in, pty_wait_ms));
+    var raw = try MaskedKeyRawMode.enableFds(pty.slave, pty.slave);
+    const kept = try std.posix.poll(&key_in, pty_wait_ms);
+    var read_buf: [64]u8 = undefined;
+    const got = if (kept == 1) std.c.read(pty.slave, &read_buf, read_buf.len) else 0;
+    raw.disable();
+    hidden.show();
+    try std.testing.expect(got > 0);
+    try std.testing.expectEqualStrings("vck_typed_after_the_prompt", std.mem.trimEnd(u8, read_buf[0..@intCast(got)], "\r\n"));
+    try std.testing.expect((try io_mod.tcgetattr(pty.slave)).lflag.ECHO);
+    // Nothing came back to the screen: the master has no echo to read.
+    var screen = [_]std.posix.pollfd{.{ .fd = pty.master, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&screen, 0));
 }
 
 fn readMaskedKeyHangup(_: ?*anyopaque, _: Allocator, _: WriteFn, _: ?*anyopaque) ![]u8 {
