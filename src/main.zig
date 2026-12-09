@@ -15262,6 +15262,49 @@ test "wait card: the sign-in wait is read for the subagent, not the screen" {
     try std.testing.expect(App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
 }
 
+test "Enter on a composer that sends nothing answers a request that waits for the user, and clears the blanks and a stray image" {
+    const alloc = std.testing.allocator;
+    const pasted = @import("core/input/pasted_blocks.zig");
+    // A blank paste shows as its placeholder, and an image staged without one shows nothing: neither sends anything.
+    for ([_]enum { blank_paste, stray_image }{ .blank_paste, .stray_image }) |case| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer app.main_agent.pending_images.deinit(alloc);
+        defer app.clearPendingImages(&app.main_agent);
+        app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user });
+        defer _ = app.shell.worker_status_state().clear();
+        switch (case) {
+            .blank_paste => {
+                var buf: [64]u8 = undefined;
+                const placeholder = try pasted.formatPlaceholder(&buf, 1, 3);
+                try app.input_runtime.edit_state.setText(alloc, placeholder);
+                try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+                    .id = 1,
+                    .text = try alloc.dupe(u8, "\n  \n\t\n"),
+                    .line_count = 3,
+                    .span = .{ .raw_start = 0, .raw_end = placeholder.len },
+                });
+            },
+            .stray_image => try app.main_agent.pending_images.append(alloc, .{
+                .id = 2,
+                .path = try alloc.dupe(u8, "/tmp/2.png"),
+                .media_type = try alloc.dupe(u8, "image/png"),
+            }),
+        }
+
+        try sendTerminalBytes(&app, "\r");
+
+        try std.testing.expect(app.main_agent.worker.recovery_continue_requested.load(.seq_cst));
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+    }
+}
+
 test "a hidden first instance reads and sets its own fast mode while another instance is on show" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };

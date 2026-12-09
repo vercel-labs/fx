@@ -1389,8 +1389,10 @@ pub fn Handlers(comptime App: type) type {
                     .ambiguous_name => {
                         closeFooterMenus(app);
                         // The name is the menu's query, so the draft is set
-                        // aside first and comes back when the menu closes.
+                        // aside first and comes back when the menu closes, or
+                        // at once when the menu does not open.
                         setDraftAsideForQueryMenu(app);
+                        errdefer _ = giveBackQueryMenuDraft(app, "menu_not_opened");
                         try app.input_runtime.textReplacementState().replace(app.alloc, name);
                         app.skills.openMenuAt(.command, null, app.input_runtime.edit_state.input.items);
                         app.shell.render_requests.request(.footer);
@@ -3645,6 +3647,41 @@ test "a typed /skills over the images a command kept searches with its own query
         try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
         try std.testing.expect(app.input_runtime.query_menu_draft == null);
+    }
+}
+
+test "an ambiguous /skills show that runs out of memory gives back the draft it set aside" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "review", .description = "managed review", .path = "/tmp/managed/review", .source = .global_fx },
+        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace/skills/review", .source = .workspace_shared },
+    };
+    // Each allocation the command makes is refused once, in turn.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+        const alloc = once.allocator();
+        var app = SkillsInstallReplayApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, "[Image #1] ");
+        try app.input_runtime.entities.image_tokens.append(alloc, .{ .id = 1, .span = .{ .raw_start = 0, .raw_end = "[Image #1]".len } });
+        once.fail_index = once.index + fail_index;
+
+        const result = Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "show review");
+        if (result) |_| {} else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+
+        // The draft is never lost: it waits aside while the menu is open, and is in the composer otherwise.
+        if (app.skills.menu.active) {
+            try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.query_menu_draft.?.edit.input.items);
+        } else {
+            try std.testing.expect(app.input_runtime.query_menu_draft == null);
+            try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+        }
+        if (!once.induced) {
+            try std.testing.expect(app.skills.menu.active);
+            break;
+        }
     }
 }
 

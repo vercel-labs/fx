@@ -1369,6 +1369,18 @@ pub fn SubmitRuntime(comptime App: type) type {
             return paste_blocks.expandsToBlank(app.input_runtime.edit_state.input.items, app.input_runtime.entities.pasted_blocks.items);
         }
 
+        /// When Enter on the composer sends nothing (`composerSendsNothing`),
+        /// clears its blanks and an image staged without a placeholder, as
+        /// `submit` does, and returns true. An Enter that answers something
+        /// else on an empty composer, such as a request that waits for the
+        /// user, asks this first.
+        pub fn clearComposerThatSendsNothing(app: *App, agent: *AppAgent) !bool {
+            if (!composerSendsNothing(app)) return false;
+            try clearComposerKeepingImagePrefix(app, agent, null);
+            app.shell.render_requests.request(.footer);
+            return true;
+        }
+
         fn shouldRouteUnknownSlashCommand(app: *App, text: []const u8) bool {
             if (text.len == 0 or text[0] != '/') return false;
             const command_end = std.mem.findAny(u8, text, " \t\r\n") orelse text.len;

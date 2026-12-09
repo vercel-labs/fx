@@ -2137,12 +2137,11 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         return;
                     }
-                    // Enter on an empty composer answers a request that waits
-                    // for the user, which resends it.
+                    // Enter on a composer that sends nothing answers a request
+                    // that waits for the user, which resends it. Its blanks and
+                    // a stray image leave, as when no request waits.
                     if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) {
-                        if (recoveryWaitsForUser(app) and
-                            std.mem.trim(u8, app.input_runtime.edit_state.input.items, " \t\r\n").len == 0)
-                        {
+                        if (recoveryWaitsForUser(app) and try submit_rt.clearComposerThatSendsNothing(app, agent)) {
                             agent.worker.requestRecoveryContinue();
                             debug_trace.logf("input", "event=recovery_continue", .{});
                             app.shell.render_requests.request(.footer);
@@ -3142,12 +3141,13 @@ pub fn Runtime(comptime App: type) type {
         /// Gives back the draft a menu that searches with the composer set
         /// aside (`app_commands.setDraftAsideForQueryMenu`) once no such menu
         /// is open, such as `/mcp` closed by its own key, outside
-        /// `app_commands.closeComposerMenu`. The query the menu left goes.
+        /// `app_commands.closeComposerMenu`. The query the menu left goes, and
+        /// the footer paints the draft, as `restoreModelPickerDraft` does.
         fn settleQueryMenuDraft(app: *App) void {
             if (comptime !@hasDecl(@TypeOf(app.input_runtime), "giveBackQueryMenuDraft")) return;
             if (app.input_runtime.query_menu_draft == null) return;
             if (composer_menus.active(app, agents.screenAgentOf(app)) != null) return;
-            _ = app_commands.Handlers(App).giveBackQueryMenuDraft(app, "menu_closed");
+            if (app_commands.Handlers(App).giveBackQueryMenuDraft(app, "menu_closed")) app.shell.render_requests.request(.footer);
         }
 
         /// A model picker still holds the composer until its draft comes
@@ -6070,8 +6070,11 @@ test "a menu that searches with the composer and closes by its own key gives bac
 
     // `/mcp` closes outside `app_commands.closeComposerMenu`; the filter goes and the draft comes back.
     app.mcp.host_menu_active = false;
+    app.shell.render_requests.clearReason(.footer);
     Runtime(RoutingFakeApp).settleModelPickerDraft(&app);
     try expectRoutingImageDraft(&app, "[Image #1] ");
+    // The composer changed, so the footer paints the draft at once.
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
 test "a skill picked from a typed /skills over a draft goes after the draft" {
