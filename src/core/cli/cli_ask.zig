@@ -893,6 +893,9 @@ const AskContext = struct {
     /// line of its own then. Atomic: tool progress, command output, and the
     /// MCP bridge write stderr from other tasks while the answer streams.
     answer_line_open: std.atomic.Value(bool) = .init(false),
+    /// fx's own text on stderr left its line open. Atomic for the same
+    /// writers as `answer_line_open`.
+    stderr_line_open: std.atomic.Value(bool) = .init(false),
     has_model_output: bool = false,
     /// A command's output on stderr left its line open. Guarded by
     /// `command_output_mutex`, which also holds each write that changes it:
@@ -1455,6 +1458,7 @@ const AskContext = struct {
             try self.deps.write_stderr(self.deps.stderr_ctx, "\n");
         }
         try self.deps.write_stderr(self.deps.stderr_ctx, text);
+        if (text.len > 0) self.stderr_line_open.store(text[text.len - 1] != '\n', .release);
     }
 
     /// The store's notice that converting a v1 session is slow (D61).
@@ -4234,7 +4238,13 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         },
         .operational, .turn_failure, .saved_reply => |text| switch (ctx.output_mode) {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
-            .quiet, .json, .stream_events, .raw => try ctx.writeStderr(text),
+            .raw => try ctx.writeStderr(text),
+            // The answer does not share stderr's lines here, so the break
+            // the runtime sends before a notice after open answer text ends
+            // no line; only a break that ends fx's own line is written.
+            .quiet, .json, .stream_events => if (!std.mem.eql(u8, text, "\n") or ctx.stderr_line_open.load(.acquire)) {
+                try ctx.writeStderr(text);
+            },
         },
     }
 }
@@ -11414,6 +11424,36 @@ test "fx ask starts a new paragraph only when a cut reply's next answer is new" 
 
         const answer = if (case.mode == .json) ctx.assistant_output.items else stdout_capture.bytes.items;
         try std.testing.expectEqualStrings(case.answer, answer);
+    }
+}
+
+test "fx ask --json, --quiet and --stream-events write no line break of the runtime's before a notice" {
+    const alloc = std.testing.allocator;
+    const notice = "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n";
+    for ([_]OutputMode{ .json, .quiet, .stream_events }) |mode| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(mode)});
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = "Writing numbers.txt now." });
+        // The runtime ends the stream's open line, then shows two notices.
+        try deps.push_text(deps.ctx, .{ .operational = "\n" });
+        try deps.push_text(deps.ctx, .{ .operational = notice });
+        try deps.push_text(deps.ctx, .{ .operational = "The reply reached the limit." });
+        try deps.push_text(deps.ctx, .{ .operational = "\n" });
+
+        try std.testing.expectEqualStrings(notice ++ "The reply reached the limit.\n", stderr_capture.bytes.items);
     }
 }
 

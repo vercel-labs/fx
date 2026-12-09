@@ -16700,14 +16700,13 @@ const ultrafast_unconfirmed_notice = "Ultrafast was requested, but Gateway did n
 
 /// Shows the notice that Gateway did not confirm Ultrafast once the reply it
 /// is about has shown: after each flush of the stream, and not while the
-/// reply's text is still held for the language check.
+/// reply's text is still held for the language check. The line break before
+/// it already records the ended line, and the notice ends its own.
 fn showPendingUltrafastNotice(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assistant_stream.StreamChunkContext, pending: *bool) !void {
-    if (!pending.* or stream_ctx.response_language_staging()) return;
+    if (!pending.* or stream_ctx.holdsTextForLanguageCheck()) return;
     pending.* = false;
     try breakOpenStreamLine(deps, stream_ctx);
     try deps.push_text(deps.ctx, .{ .operational = ultrafast_unconfirmed_notice });
-    // The notice ends its own line.
-    if (stream_ctx.saw_visible_text) stream_ctx.last_byte_was_newline = true;
 }
 
 fn finishFailedTurnWithNotice(
