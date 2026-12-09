@@ -2,15 +2,38 @@
 # Fails when a Codex or Grok client version that fx pins is behind the
 # provider's current stable release. fx sends these versions to ChatGPT and
 # Grok and pins them in each release, so it never looks them up at runtime
-# (RULES.md R4.7). The stable release runs this check before it publishes.
+# (RULES.md R4.7). The stable release runs this check before it builds.
+#
+# With --at-publish, a pin behind the current release, or a release that
+# cannot be read, only warns. The release runs it after the build, when the
+# pins are compiled in and the start of the run found them current: failing
+# then keeps the previous release, whose pins are older still.
 # scripts/tests/test_check_provider_versions.py pins its behavior.
 set -euo pipefail
+
+gap_level=error
+case "$#:${1-}" in
+  0:) ;;
+  1:--at-publish) gap_level=warning ;;
+  *)
+    echo "usage: scripts/check-provider-versions.sh [--at-publish]" >&2
+    exit 2
+    ;;
+esac
 
 CDPATH='' cd -- "$(dirname -- "$0")/.."
 pins_file="src/core/gateway/provider_versions.zig"
 version_pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
 max_shown_bytes=40
 status=0
+
+# Prints a gap annotation at gap_level; only an error fails the check.
+report_gap() {
+  echo "::$gap_level$1::$2"
+  if [ "$gap_level" = error ]; then
+    status=1
+  fi
+}
 
 pinned() {
   sed -n "s/^pub const $1 = \"\([0-9.]*\)\";\$/\1/p" "$pins_file"
@@ -37,11 +60,9 @@ check() {
     echo "::error file=$pins_file::Could not read $constant from $pins_file."
     status=1
   elif ! is_version "$latest"; then
-    echo "::error::Could not read the current $label release, got '$(printable "$latest")'."
-    status=1
+    report_gap "" "Could not read the current $label release, got '$(printable "$latest")'."
   elif is_behind "$pin" "$latest"; then
-    echo "::error file=$pins_file::$label client version $pin is behind the current release $latest. Set $constant to \"$latest\" in $pins_file."
-    status=1
+    report_gap " file=$pins_file" "$label client version $pin is behind the current release $latest. Set $constant to \"$latest\" in $pins_file."
   else
     echo "$label client version $pin is current."
   fi

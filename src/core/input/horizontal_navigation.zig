@@ -1,5 +1,4 @@
 const std = @import("std");
-const display_width = @import("../shared/display_width.zig");
 const editor_state = @import("editor_state.zig");
 const input_action = @import("input_action.zig");
 const registered_entities = @import("registered_entities.zig");
@@ -90,27 +89,10 @@ fn moveWordLeft(
     if (!extend_selection and edit.collapseSelection(.start)) return true;
     if (edit.cursor == 0) return false;
 
-    const input = edit.input.items;
-    var raw_offset = edit.cursor;
-    while (raw_offset > 0) {
-        if (entities.entityEndingAt(input, raw_offset)) |entity| {
-            return edit.moveCursorTo(entity.span.raw_start, extend_selection);
-        }
-        const previous = text_boundaries.previousCharacterStart(input, raw_offset);
-        const rune = display_width.decodeNextRune(input, previous);
-        if (text_boundaries.isWordCharacter(rune.codepoint)) break;
-        raw_offset = previous;
-    }
-    while (raw_offset > 0) {
-        if (entities.entityEndingAt(input, raw_offset)) |entity| {
-            return edit.moveCursorTo(entity.span.raw_start, extend_selection);
-        }
-        const previous = text_boundaries.previousCharacterStart(input, raw_offset);
-        const rune = display_width.decodeNextRune(input, previous);
-        if (!text_boundaries.isWordCharacter(rune.codepoint)) break;
-        raw_offset = previous;
-    }
-    return edit.moveCursorTo(raw_offset, extend_selection);
+    return edit.moveCursorTo(
+        previousWordStart(edit.input.items, edit.cursor, entities),
+        extend_selection,
+    );
 }
 
 fn moveWordRight(
@@ -119,25 +101,56 @@ fn moveWordRight(
     extend_selection: bool,
 ) bool {
     if (!extend_selection and edit.collapseSelection(.end)) return true;
-    const input = edit.input.items;
-    if (edit.cursor >= input.len) return false;
+    if (edit.cursor >= edit.input.items.len) return false;
 
-    var raw_offset = edit.cursor;
+    return edit.moveCursorTo(
+        nextWordEnd(edit.input.items, edit.cursor, entities),
+        extend_selection,
+    );
+}
+
+/// Where Alt+Left moves the cursor, and where Alt+Backspace deletes back to:
+/// the start of the word before `cursor`, or of a registered entity.
+pub fn previousWordStart(
+    input: []const u8,
+    cursor: usize,
+    entities: *const registered_entities.State,
+) usize {
+    var raw_offset = cursor;
+    while (raw_offset > 0) {
+        if (entities.entityEndingAt(input, raw_offset)) |entity| return entity.span.raw_start;
+        const previous = text_boundaries.previousCharacterStart(input, raw_offset);
+        if (text_boundaries.isWordCharacterAt(input, previous)) break;
+        raw_offset = previous;
+    }
+    while (raw_offset > 0) {
+        if (entities.entityEndingAt(input, raw_offset)) |entity| return entity.span.raw_start;
+        const previous = text_boundaries.previousCharacterStart(input, raw_offset);
+        if (!text_boundaries.isWordCharacterAt(input, previous)) break;
+        raw_offset = previous;
+    }
+    return raw_offset;
+}
+
+/// Where Alt+Right moves the cursor, and where Alt+Delete deletes up to:
+/// the end of the word after `cursor`, or of a registered entity.
+pub fn nextWordEnd(
+    input: []const u8,
+    cursor: usize,
+    entities: *const registered_entities.State,
+) usize {
+    var raw_offset = cursor;
     while (raw_offset < input.len) {
-        if (entities.entityStartingAt(input, raw_offset)) |entity| {
-            return edit.moveCursorTo(entity.span.raw_end, extend_selection);
-        }
-        const rune = display_width.decodeNextRune(input, raw_offset);
-        if (text_boundaries.isWordCharacter(rune.codepoint)) break;
+        if (entities.entityStartingAt(input, raw_offset)) |entity| return entity.span.raw_end;
+        if (text_boundaries.isWordCharacterAt(input, raw_offset)) break;
         raw_offset = text_boundaries.nextCharacterEnd(input, raw_offset);
     }
     while (raw_offset < input.len) {
         if (entities.entityStartingAt(input, raw_offset) != null) break;
-        const rune = display_width.decodeNextRune(input, raw_offset);
-        if (!text_boundaries.isWordCharacter(rune.codepoint)) break;
+        if (!text_boundaries.isWordCharacterAt(input, raw_offset)) break;
         raw_offset = text_boundaries.nextCharacterEnd(input, raw_offset);
     }
-    return edit.moveCursorTo(raw_offset, extend_selection);
+    return raw_offset;
 }
 
 test "horizontal character motion collapses selections at the matching edge" {
@@ -213,6 +226,31 @@ test "horizontal word motion preserves punctuation unicode and entity boundaries
     try std.testing.expectEqual(@as(usize, "h\u{e9}llo.a_b [Image #1]".len), edit.cursor);
     try std.testing.expect(moveIntent(.{ .kind = .word_left }, &edit, &entities, &vertical));
     try std.testing.expectEqual(@as(usize, "h\u{e9}llo.a_b ".len), edit.cursor);
+}
+
+test "horizontal word motion keeps apostrophes inside words and stops at dashes" {
+    const alloc = std.testing.allocator;
+    var edit: editor_state.State = .{};
+    defer edit.deinit(alloc);
+    try edit.setText(alloc, "don't—stop 🙂 now");
+
+    var entities: registered_entities.State = .{};
+    defer entities.deinit(alloc);
+    var vertical: vertical_navigation.State = .{};
+
+    _ = edit.setCursor(0);
+    try std.testing.expect(moveIntent(.{ .kind = .word_right }, &edit, &entities, &vertical));
+    try std.testing.expectEqual(@as(usize, "don't".len), edit.cursor);
+    try std.testing.expect(moveIntent(.{ .kind = .word_right }, &edit, &entities, &vertical));
+    try std.testing.expectEqual(@as(usize, "don't—stop".len), edit.cursor);
+    try std.testing.expect(moveIntent(.{ .kind = .word_right }, &edit, &entities, &vertical));
+    try std.testing.expectEqual(edit.input.items.len, edit.cursor);
+    try std.testing.expect(moveIntent(.{ .kind = .word_left }, &edit, &entities, &vertical));
+    try std.testing.expectEqual(@as(usize, "don't—stop 🙂 ".len), edit.cursor);
+    try std.testing.expect(moveIntent(.{ .kind = .word_left }, &edit, &entities, &vertical));
+    try std.testing.expectEqual(@as(usize, "don't—".len), edit.cursor);
+    try std.testing.expect(moveIntent(.{ .kind = .word_left }, &edit, &entities, &vertical));
+    try std.testing.expectEqual(@as(usize, 0), edit.cursor);
 }
 
 test "horizontal line and input motions keep distinct boundaries" {

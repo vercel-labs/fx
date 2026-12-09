@@ -476,13 +476,15 @@ test "Responses images remain on their owning users across tools and later promp
 test "Responses preverified image input rejects ambiguous message ownership" {
     const images = [_]image_attachments.VerifiedSnapshot{.{ .bytes = @constCast("verified"), .media_type = "image/png" }};
     const attachment = types.ImageAttachment{ .path = @constCast("must-not-read"), .media_type = @constCast("image/png") };
-    const cases = [_][]const types.ChatMessage{
-        &.{},
-        &.{.{ .role = .assistant, .content = "not a user" }},
-        &.{ .{ .role = .user, .content = "first" }, .{ .role = .user, .content = "second" } },
-        &.{.{ .role = .user, .content = "mixed", .images = &.{attachment} }},
+    const cases = [_]struct { name: []const u8, messages: []const types.ChatMessage }{
+        .{ .name = "no messages", .messages = &.{} },
+        .{ .name = "an assistant message", .messages = &.{.{ .role = .assistant, .content = "not a user" }} },
+        .{ .name = "two user messages", .messages = &.{ .{ .role = .user, .content = "first" }, .{ .role = .user, .content = "second" } } },
+        .{ .name = "a user message with an image of its own", .messages = &.{.{ .role = .user, .content = "mixed", .images = &.{attachment} }} },
     };
-    for (cases) |messages| {
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const messages = case.messages;
         var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer out.deinit();
         try std.testing.expectError(error.InvalidVerifiedImagePlacement, ImageInputTest.write(std.testing.allocator, &out.writer, messages, &images));
@@ -1202,11 +1204,16 @@ pub const Reducer = struct {
         self.failure_explained = true;
         const code = stringField(fields, "code") orelse "provider_error";
         const message = stringField(fields, "message") orelse "Provider response failed";
-        const bounded_code = types.ModelFailureDiagnostic.init(code);
-        const bounded_message = types.ModelFailureDiagnostic.init(message);
+        // Decoded text, which can quote the key, so each copy here is wiped.
+        var bounded_code = types.ModelFailureDiagnostic.init(code);
+        defer std.crypto.secureZero(u8, &bounded_code.bytes);
+        var bounded_message = types.ModelFailureDiagnostic.init(message);
+        defer std.crypto.secureZero(u8, &bounded_message.bytes);
         var buffer: [2 * types.ModelFailureDiagnostic.max_bytes + 2]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buffer);
         const text = try std.mem.print(&buffer, "{s}: {s}", .{ bounded_code.view(), bounded_message.view() });
-        const detail = types.ModelFailureDiagnostic.init(text);
+        var detail = types.ModelFailureDiagnostic.init(text);
+        defer std.crypto.secureZero(u8, &detail.bytes);
         self.provider_failure_detail = try alloc.dupe(u8, detail.view());
         self.provider_failure_cause = if (std.mem.eql(u8, code, "server_error"))
             null
@@ -1458,7 +1465,7 @@ const ToolRecordTest = struct {
         if (completion.content) |value| self.alloc.free(value);
         if (completion.provider_state_json) |value| self.alloc.free(value);
         if (completion.generation_id) |value| self.alloc.free(value);
-        if (completion.provider_failure_detail) |value| self.alloc.free(value);
+        if (completion.provider_failure_detail) |value| secret.zeroAndFree(self.alloc, @constCast(value));
         if (completion.served_model) |value| self.alloc.free(value);
     }
 
@@ -1583,6 +1590,7 @@ test "Responses typed deltas cannot target a different owned kind" {
 
 test "Responses non-null snapshot shapes remain invalid" {
     for ([_][]const u8{ "{}", "false", "0", "\"invalid\"" }) |snapshot| {
+        errdefer std.debug.print("failed case: output {s}\n", .{snapshot});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         const event = try stream.alloc.print("{{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":{s}}}}}", .{snapshot});
@@ -1687,6 +1695,7 @@ test "Responses message replay rejects ambiguous or invalid spans" {
         ,
     };
     for (cases) |parts_json| {
+        errdefer std.debug.print("failed case: {s}\n", .{parts_json});
         var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer out.deinit();
         const messages = [_]types.ChatMessage{.{ .role = .assistant, .content = "a\n\nbc", .provider_replay = .{ .source = .{ .provider = .codex, .model = "fixture-model" }, .parts_json = parts_json } }};
@@ -1962,6 +1971,19 @@ test "Responses reducer wipes the parse and the unmasked detail of a failure tha
         try stream.apply(event);
         stream.cancelled.store(true, .seq_cst);
         try std.testing.expectError(error.Cancelled, stream.finish());
+        stream.deinit();
+        try scan.expectWiped();
+    }
+}
+
+test "Responses reducer test streams give back a finished failure's detail wiped" {
+    for (test_quoting_failures) |event| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var stream = ToolRecordTest.init(scan.allocator());
+        try stream.apply(event);
+        const completion = try stream.finish();
+        try std.testing.expect(std.mem.find(u8, completion.provider_failure_detail.?, "SECRET_MARK") != null);
+        stream.freeCompletion(completion);
         stream.deinit();
         try scan.expectWiped();
     }
@@ -2540,6 +2562,7 @@ test "Responses rejects malformed supplied output indexes without requiring omit
         "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0.0,\"delta\":\"{}\"}",
     };
     for (cases) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(ToolRecordTest.start);

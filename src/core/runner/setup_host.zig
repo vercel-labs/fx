@@ -108,6 +108,8 @@ pub const Host = struct {
     home: []const u8,
     loaded: config.Fingerprint,
     base: vercel.BaseUrl,
+    /// A test sets `env.vercel_token` to give a fixed token. Null reads
+    /// VERCEL_TOKEN at each check (`loginEnv`), so the host holds no copy (R4.8).
     env: vercel.Env,
     os: std.Target.Os.Tag,
     files: vercel.Files,
@@ -249,9 +251,18 @@ fn needsFlight(decision: setup.Decision) bool {
     };
 }
 
+/// The login environment for one check. The token borrows the process
+/// environment, which libfx's host can change at any time, so it is read here
+/// and `vercel.load` copies it at once.
+fn loginEnv(host: *const Host) vercel.Env {
+    var env = host.env;
+    if (env.vercel_token == null) env.vercel_token = io_mod.getenv("VERCEL_TOKEN");
+    return env;
+}
+
 /// The login's token is a copy on the call's arena; the caller frees it with `Token.wipe`.
 fn localLogin(host: *Host, call: Call) std.mem.Allocator.Error!HostLogin {
-    const auth = try vercel.load(call.arena, host.env, host.os, host.files, host.trace, host.clock.unixS());
+    const auth = try vercel.load(call.arena, loginEnv(host), host.os, host.files, host.trace, host.clock.unixS());
     return switch (auth) {
         .missing => .{ .state = .none, .token = unused_token },
         .expired => .{ .state = .expired, .token = unused_token },
@@ -333,7 +344,7 @@ fn effectiveDestination(
 ) std.mem.Allocator.Error!EffectiveDestination {
     const team_ref: ?[]const u8 = if (intent.team) |slug|
         slug
-    else if (try vercel.loadCliTeamId(arena, host.env, host.os, host.files, host.trace)) |cli_id|
+    else if (try vercel.loadCliTeamId(arena, loginEnv(host), host.os, host.files, host.trace)) |cli_id|
         cli_id
     else if (token_hash) |hash|
         try host.slot.checkedDefaultTeam(hash, arena)

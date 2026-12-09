@@ -890,10 +890,7 @@ pub fn Runtime(comptime App: type) type {
             const file_anchor = if (file_query) |fq| fq.at_offset else 0;
             const file_selection = if (file_view.receipt) |receipt| receipt.selected else null;
             const file_status: ?[]const u8 = switch (file_view.status) {
-                .unavailable => if (app.input_runtime.picker.file_completion.indexed)
-                    "Files unavailable. tab to retry; esc to dismiss."
-                else
-                    "Directory unavailable. tab to retry; esc to dismiss.",
+                .unavailable => app.input_runtime.picker.file_completion.unavailableNotice(),
                 .stale => "Selection unavailable. navigate to choose; tab to retry.",
                 .loading, .ready, .empty => null,
             };
@@ -2426,11 +2423,6 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn modelMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "model_cache")) return app.model_cache.menu.active;
-            return false;
-        }
-
         fn agentsMenuActive(app: *const App) bool {
             if (comptime !@hasField(App, "instances")) return false;
             return app.instances.agents_menu.open;
@@ -2461,15 +2453,6 @@ pub fn Runtime(comptime App: type) type {
         fn forkMenuActive(_: *const App, agent: *const AppAgent) bool {
             if (comptime agents.hasAgentField(App, "session_persistence")) return agent.session_persistence.fork_menu.active();
             return false;
-        }
-
-        fn settingsMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "input_runtime")) return app.input_runtime.settings_menu.active;
-            return false;
-        }
-
-        fn catalogMenuActive(app: *const App) bool {
-            return modelMenuActive(app) and !settingsMenuActive(app);
         }
 
         /// Whether the footer shows a menu that a frame redraws after an
