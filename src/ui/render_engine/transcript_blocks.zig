@@ -949,6 +949,29 @@ fn sgrParameterValue(group: []const u8) u16 {
     return std.fmt.parseUnsigned(u16, head, 10) catch std.math.maxInt(u16);
 }
 
+/// Appends the SGR sequences in `trailing`, the sequences a cut takes off a
+/// row's end, that only end styles (`sgrEndsStyles`). They end what the text
+/// before them drew, so they stay, and the indent or the omission marker
+/// after them draws outside that style; the others open for text the cut
+/// leaves out (FXC-3392). The zero-width marks among them go too, and the
+/// ends after a mark still stay; the first character that draws ends the
+/// scan.
+pub fn appendStyleEnds(alloc: Allocator, out: *std.ArrayList(u8), trailing: []const u8) !void {
+    var index: usize = 0;
+    while (index < trailing.len) {
+        if (trailing[index] != 0x1b) {
+            const marks_end = display_width.zeroWidthMarksEnd(trailing, index);
+            if (marks_end == index) return;
+            index = marks_end;
+            continue;
+        }
+        const end = display_width.ansiSequenceEnd(trailing, index);
+        if (end <= index) return;
+        if (sgrEndsStyles(trailing[index..end])) try out.appendSlice(alloc, trailing[index..end]);
+        index = end;
+    }
+}
+
 /// Where the escape sequences at `text[start..end]`'s start end.
 fn leadingSequencesEnd(text: []const u8, start: usize, end: usize) usize {
     var index = start;
@@ -1161,11 +1184,12 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
         scanToolStatusLine(text, first.next, continuation_width - marker.len);
     // When the marker follows, the sequences at the row's end, before a
     // space or a line break that the cut leaves out, are for the text after
-    // it, so they stay out too.
+    // it, so they stay out too, but the ones that end a style stay.
+    const second_row = text[first.next..second.end];
     const second_text = if (second_fits)
-        text[first.next..second.end]
+        second_row
     else
-        display_width.withoutTrailingSequences(text[first.next..second.end]);
+        display_width.withoutTrailingSequences(second_row);
     // A row that draws no text of its own, only sequences or zero-width marks,
     // has no text for the link or the styles of the row above, so its indent
     // and marker are drawn plain, and its marks, which would join the indent,
@@ -1184,6 +1208,7 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
         return out.toOwnedSlice(alloc);
     }
 
+    if (has_text) try appendStyleEnds(alloc, &out, second_row[second_text.len..]);
     // A link that the cut leaves open would take in the marker and whatever
     // the terminal draws after it, so it closes first.
     if (has_text) updateNoticeHyperlinkState(second_text, &link);
@@ -1222,11 +1247,13 @@ pub fn formatCompactCommandStatus(
     }
 
     // When the first line fits, the marker stands for the lines after it, so
-    // the sequences at the line's end, which are for those lines, stay out.
+    // the sequences at the line's end, which are for those lines, stay out,
+    // but the ones that end a style stay.
     const prefix = display_width.withoutTrailingSequences(display_width.cutPrefixIgnoringAnsi(line, cols - 1));
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, prefix);
+    try appendStyleEnds(alloc, &out, line[prefix.len..]);
     // A link that the cut leaves open would take in the marker and whatever
     // the terminal draws after it, so it closes first.
     var link: ?[]const u8 = null;
@@ -5709,6 +5736,60 @@ test "compact tool status closes a link that its cut leaves open before the mark
         const out = try formatCompactCommandStatus(alloc, case.text, 6);
         defer alloc.free(out);
         try std.testing.expectEqualStrings(case.want, out);
+    }
+}
+
+/// Feeds `bytes`, rows that end with a line feed, into a grid of `cols` and
+/// `rows`, and checks whether every cell of the omission marker, the dots or
+/// the ellipsis, is plain: not bold, not italic, in the default foreground.
+fn expectToolStatusMarkerPlain(bytes: []const u8, cols: u16, rows: u16, plain: bool) !void {
+    const alloc = std.testing.allocator;
+    const fed = try std.mem.replaceOwned(u8, alloc, bytes, "\n", "\r\n");
+    defer alloc.free(fed);
+    var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer grid.deinit();
+    try grid.feed(fed);
+    var marker_cells: usize = 0;
+    for (1..rows + 1) |row| for (1..cols + 1) |col| {
+        const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+        if (cell.codepoint != '.' and cell.codepoint != 0x2026) continue;
+        marker_cells += 1;
+        const style = cell.style;
+        try std.testing.expectEqual(plain, !style.flags.bold and !style.flags.italic and style.fg.eql(.default));
+    };
+    try std.testing.expect(marker_cells > 0);
+}
+
+test "tool status cuts keep the style ends right before their marker" {
+    // From #5108's deep review: the cut took every sequence off the end of
+    // the row before the marker, so a 22, a 23, or a 39 that ended a style
+    // there was lost, and the marker drew bold, italic, or in the text's
+    // color.
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, plain: bool };
+    for ([_]Case{
+        .{ .text = "first\n\x1b[1maaaa\x1b[22m bbbb cccc", .plain = true },
+        .{ .text = "first\n\x1b[3maaaaaa\x1b[23mbbbbbbbb", .plain = true },
+        .{ .text = "first\n\x1b[38;5;75maaaa\x1b[39m\nthird", .plain = true },
+        .{ .text = "first\n\x1b[1maaaa\x1b[4m\u{0301}\x1b[22;24m bbbb cccc", .plain = true },
+        // A cut inside a styled run still draws the marker in its style.
+        .{ .text = "first\n\x1b[1maaaaaabbbbbbbb", .plain = false },
+    }) |case| {
+        errdefer std.debug.print("preview of {any}\n", .{case.text});
+        const out = try formatToolStatusPreview(alloc, case.text, 11);
+        defer alloc.free(out);
+        try expectToolStatusMarkerPlain(out, 11, 2, case.plain);
+    }
+    for ([_]Case{
+        .{ .text = "\x1b[1mabcde\x1b[22mfghij", .plain = true },
+        .{ .text = "\x1b[38;5;75mab\x1b[39m\ncd", .plain = true },
+        .{ .text = "\x1b[3mabcde\x1b[4m\u{0301}\x1b[23;24mfghij", .plain = true },
+        .{ .text = "\x1b[1mabcdefghij", .plain = false },
+    }) |case| {
+        errdefer std.debug.print("compact row of {any}\n", .{case.text});
+        const out = try formatCompactCommandStatus(alloc, case.text, 6);
+        defer alloc.free(out);
+        try expectToolStatusMarkerPlain(out, 6, 1, case.plain);
     }
 }
 

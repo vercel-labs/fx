@@ -71,7 +71,7 @@ fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u1
     // style stay, as on a wrapped label's last row (FXC-3392).
     var ends: std.ArrayList(u8) = .empty;
     defer ends.deinit(alloc);
-    try appendStyleEnds(alloc, &ends, row[prefix.len..]);
+    try transcript_blocks.appendStyleEnds(alloc, &ends, row[prefix.len..]);
     // A link that the cut leaves open would take in the marker, so it closes
     // first, and the marker draws outside the text's blank-cell styles, as a
     // wrapped label's does.
@@ -187,39 +187,17 @@ fn appendStaticActivityLine(
 /// Ends the rows above a last row that draws no text of the label before
 /// its marker. The sequences at the end of the row above that open are for
 /// the text after its break, which the cut leaves out, so they stay out; the
-/// ones that end a style stay (`appendStyleEnds`). A link that the row above
-/// leaves open closes at its end, so the indent and the marker stay out of
-/// it.
+/// ones that end a style stay (`transcript_blocks.appendStyleEnds`). A link
+/// that the row above leaves open closes at its end, so the indent and the
+/// marker stay out of it.
 fn endRowsAboveMarker(alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
     const kept = display_width.withoutTrailingSequences(out.items).len;
     var ends: std.ArrayList(u8) = .empty;
     defer ends.deinit(alloc);
-    try appendStyleEnds(alloc, &ends, out.items[kept..]);
+    try transcript_blocks.appendStyleEnds(alloc, &ends, out.items[kept..]);
     out.shrinkRetainingCapacity(kept);
     try out.appendSlice(alloc, ends.items);
     if (transcript_blocks.linkOpenAfter(out.items)) try out.appendSlice(alloc, transcript_blocks.link_close);
-}
-
-/// Appends the SGR sequences in `trailing`, the sequences a cut takes off a
-/// row's end, that only end styles. They end what the text before them drew,
-/// so they stay, and the indent and the marker after them draw outside that
-/// style; the others open for text the cut leaves out (FXC-3392). The
-/// zero-width marks among them go too, and the ends after a mark still stay;
-/// the first character that draws ends the scan.
-fn appendStyleEnds(alloc: std.mem.Allocator, out: *std.ArrayList(u8), trailing: []const u8) !void {
-    var index: usize = 0;
-    while (index < trailing.len) {
-        if (trailing[index] != 0x1b) {
-            const marks_end = display_width.zeroWidthMarksEnd(trailing, index);
-            if (marks_end == index) return;
-            index = marks_end;
-            continue;
-        }
-        const end = display_width.ansiSequenceEnd(trailing, index);
-        if (end <= index) return;
-        if (transcript_blocks.sgrEndsStyles(trailing[index..end])) try out.appendSlice(alloc, trailing[index..end]);
-        index = end;
-    }
 }
 
 fn wrappedStaticActivityLabel(
@@ -293,7 +271,7 @@ fn wrappedStaticActivityLabel(
                     try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first, row, drawn.len);
                 } else {
                     try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first, row, drawn.len);
-                    try appendStyleEnds(alloc, &out, cut[chunk.len..]);
+                    try transcript_blocks.appendStyleEnds(alloc, &out, cut[chunk.len..]);
                     const through_chunk = row[0 .. drawn.len + chunk.len];
                     if (transcript_blocks.linkOpenAfter(through_chunk)) {
                         try out.appendSlice(alloc, transcript_blocks.link_close);
@@ -987,8 +965,9 @@ test "a wrapped activity label draws its indent and marker outside the text's re
 }
 
 /// Feeds `bytes`, rows that end with a line feed, into a grid of `cols` and
-/// `rows`, and checks that no cell of the omission marker is bold or in
-/// reverse video. The labels that use it have no dot of their own.
+/// `rows`, and checks that every cell of the omission marker is plain: not
+/// bold, italic, or in reverse video, and in the default foreground. The
+/// labels that use it have no dot of their own.
 fn expectPlainMarker(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, rows: u16) !void {
     const fed = try std.mem.replaceOwned(u8, alloc, bytes, "\n", "\r\n");
     defer alloc.free(fed);

@@ -581,9 +581,14 @@ fn clipSummary(
     if (cols == 0) return try alloc.dupe(u8, "");
     if (cols == 1) return try alloc.dupe(u8, "…");
     const prefix = display_width.cutPrefixIgnoringAnsi(text, cols - 1);
+    // The cut takes the sequences off the text's end; the ones that end a
+    // style stay, so the marker draws outside it.
+    var ends: std.ArrayList(u8) = .empty;
+    defer ends.deinit(alloc);
+    try transcript_blocks.appendStyleEnds(alloc, &ends, text[prefix.len..]);
     // A cut inside a file link closes it, so the rest of the screen does not
     // link to the file.
-    const clipped = try std.mem.concat(alloc, u8, &.{ prefix, if (transcript_blocks.linkOpenAfter(prefix)) link_close else "", "…" });
+    const clipped = try std.mem.concat(alloc, u8, &.{ prefix, ends.items, if (transcript_blocks.linkOpenAfter(prefix)) link_close else "", "…" });
     // A cut inside a styled run can leave the final SGR open; close it so the
     // accent cannot bleed into whatever the terminal paints next.
     if (std.mem.find(u8, clipped, "\x1b") == null or std.mem.endsWith(u8, clipped, "\x1b[0m"))
@@ -11642,6 +11647,33 @@ test "clipSummary clips styled text by visible width and closes open SGR" {
     defer alloc.free(inside_style);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(inside_style) <= 13);
     try std.testing.expect(std.mem.endsWith(u8, inside_style, "\x1b[0m"));
+}
+
+test "clipSummary keeps the style ends right before its cut" {
+    // From #5108's deep review: the cut took every sequence off the end of
+    // the text before it, so a 22, a 23, or a 39 that ended a style there
+    // was lost, and the marker drew bold, italic, or in the text's color.
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, plain: bool };
+    for ([_]Case{
+        .{ .text = "\x1b[1mabcde\x1b[22mfghij", .plain = true },
+        .{ .text = "\x1b[3mabcde\x1b[23mfghij", .plain = true },
+        .{ .text = "\x1b[38;5;252mabcde\x1b[39m fghij", .plain = true },
+        .{ .text = "\x1b[1mabcde\x1b[4m\u{0301}\x1b[22;24mfghij", .plain = true },
+        // A cut inside a styled run still draws the marker in its style.
+        .{ .text = "\x1b[1mabcdefghij\x1b[22m", .plain = false },
+    }) |case| {
+        errdefer std.debug.print("text {any}\n", .{case.text});
+        const clipped = try clipSummary(alloc, case.text, 6);
+        defer alloc.free(clipped);
+        var grid = try vt_emulator.Grid.init(alloc, 6, 1);
+        defer grid.deinit();
+        try grid.feed(clipped);
+        const marker = grid.cellAt(1, 6).?;
+        try std.testing.expectEqual(@as(u21, 0x2026), marker.codepoint);
+        const style = marker.style;
+        try std.testing.expectEqual(case.plain, !style.flags.bold and !style.flags.italic and style.fg.eql(.default));
+    }
 }
 
 test "minimal tool groups keep instruction refresh neutral and denials visible" {
