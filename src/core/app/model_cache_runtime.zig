@@ -451,13 +451,16 @@ fn modelMenuRanking(
     };
 }
 
-/// The catalog's ids matched the same way, for inline `/model` suggestions.
+/// The catalog's ids matched the same way, for inline `/model` suggestions,
+/// with the rows the Models menu has (`model_catalog.isModelChoice`).
 const CatalogIdMatches = struct {
     entries: []const model_catalog.ModelCatalogEntry,
     query: []const u8,
 
     pub fn matchAt(self: CatalogIdMatches, position: usize) ?fuzzy_match.Match {
-        return modelIdMatch(self.query, self.entries[position].id);
+        const entry = self.entries[position];
+        if (!model_catalog.isModelChoice(entry)) return null;
+        return modelIdMatch(self.query, entry.id);
     }
 };
 
@@ -1393,7 +1396,7 @@ fn appendMenuItem(alloc: Allocator, items: *std.ArrayList(ModelMenuItem), entry:
 /// Fills `menu` from `catalog`, in catalog order. With `token_pass_first`,
 /// for a team that has Token Pass, the models the catalog marks as paid by
 /// its Token Pass lead the list, in catalog order. A model that Fast mode on
-/// another listed model runs gets no row; see `model_catalog.foldsIntoFastMode`.
+/// another listed model runs gets no row; see `model_catalog.isModelChoice`.
 fn hydrateMenuSnapshot(
     alloc: Allocator,
     menu: *ModelMenu,
@@ -1412,13 +1415,12 @@ fn hydrateMenuSnapshot(
 
     if (token_pass_first) {
         for (catalog) |entry| {
-            if (entry.token_pass and !model_catalog.foldsIntoFastMode(entry, catalog)) try appendMenuItem(alloc, &items, entry, provider);
+            if (entry.token_pass and model_catalog.isModelChoice(entry)) try appendMenuItem(alloc, &items, entry, provider);
         }
     }
     for (catalog) |entry| {
         if (token_pass_first and entry.token_pass) continue;
-        // Fast mode on the base model's row already selects this model.
-        if (model_catalog.foldsIntoFastMode(entry, catalog)) continue;
+        if (!model_catalog.isModelChoice(entry)) continue;
         try appendMenuItem(alloc, &items, entry, provider);
     }
 
@@ -2622,7 +2624,7 @@ test "model menu leaves out a fast variant that Fast mode on a listed model runs
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
 
-    const entries = [_]model_catalog.ModelCatalogEntry{
+    var entries = [_]model_catalog.ModelCatalogEntry{
         .{ .id = @constCast("anthropic/claude-opus-5"), .model_type = @constCast("language"), .supports_fast_mode = true },
         .{
             .id = @constCast("anthropic/claude-opus-5-fast"),
@@ -2636,6 +2638,8 @@ test "model menu leaves out a fast variant that Fast mode on a listed model runs
             .fast_variant_of = @constCast("provider/plain"),
         },
     };
+    // The Gateway parser marks every catalog this way.
+    try model_catalog.markFastVariantFolds(alloc, &entries);
     runtime.state = .ready;
     try hydrateMenuSnapshot(alloc, &runtime.menu, "", &entries, false, false, .gateway);
     runtime.menu.active = true;
@@ -2658,6 +2662,48 @@ test "model menu leaves out a fast variant that Fast mode on a listed model runs
     for (runtime.menu.items.items) |item| {
         try std.testing.expect(!std.mem.eql(u8, item.id, "anthropic/claude-opus-5-fast"));
     }
+}
+
+test "model completions leave out a fast variant that Fast mode on a listed model runs" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+
+    const entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("anthropic/claude-opus-5"), .model_type = @constCast("language"), .supports_fast_mode = true },
+        .{
+            .id = @constCast("anthropic/claude-opus-5-fast"),
+            .model_type = @constCast("language"),
+            .fast_variant_of = @constCast("anthropic/claude-opus-5"),
+        },
+        .{ .id = @constCast("provider/plain"), .model_type = @constCast("language") },
+        .{
+            .id = @constCast("provider/plain-fast"),
+            .model_type = @constCast("language"),
+            .fast_variant_of = @constCast("provider/plain"),
+        },
+    };
+    runtime.catalog = try model_catalog.cloneModelCatalog(alloc, &entries);
+    // The Gateway parser marks every catalog this way.
+    try model_catalog.markFastVariantFolds(alloc, runtime.catalog.items);
+    runtime.state = .ready;
+
+    var completions: [4][]const u8 = undefined;
+    const all = completions[0..runtime.modelCompletions("", &completions)];
+    try std.testing.expectEqual(@as(usize, 3), all.len);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-5", all[0]);
+    try std.testing.expectEqualStrings("provider/plain", all[1]);
+    try std.testing.expectEqualStrings("provider/plain-fast", all[2]);
+
+    const opus = completions[0..runtime.modelCompletions("opus-5", &completions)];
+    try std.testing.expectEqual(@as(usize, 1), opus.len);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-5", opus[0]);
+
+    // Its id still names it, so `/model <id>` and a saved session run it.
+    try std.testing.expectEqualStrings("anthropic/claude-opus-5-fast", runtime.catalogModelCompletion("anthropic/claude-opus-5-fast").?);
+    var ids = (try runtime.snapshotCachedModelIds(alloc)).?;
+    defer collections.freeStringList(alloc, &ids);
+    try std.testing.expect(modelIdListContains(ids.items, "anthropic/claude-opus-5-fast"));
 }
 
 test "model menu leads with the models the catalog marks as Token Pass, for a team with Token Pass" {

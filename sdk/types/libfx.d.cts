@@ -1157,7 +1157,10 @@ export declare function encodeXtermKeyEvent(event: FxKeyEventLike): string | nul
 /** Whether this JavaScript runtime provides JavaScript Promise Integration (JSPI). */
 export declare function supportsJspi(): boolean;
 
-/** Sorted, unique language-model IDs from one bounded Gateway request. */
+/**
+ * Sorted, unique language-model IDs from one bounded Gateway request, without
+ * a fast copy whose base model is listed and offers Fast mode.
+ */
 export declare function listModels(options: FxListModelsOptions): Promise<string[]>;
 
 /** The version of the WebAssembly SDK API. */

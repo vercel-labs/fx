@@ -666,15 +666,40 @@ export async function listModels(options = {}) {
     throw new RangeError(`model catalog exceeds the ${maxModelCatalogEntries} entry libfx limit`);
   }
 
-  const ids = new Set();
+  const entries = new Map();
   for (const entry of catalog.data) {
     if (!entry || typeof entry !== "object") continue;
     if (typeof entry.type === "string" && !chatModelTypes.has(entry.type.toLowerCase())) continue;
     if (typeof entry.id !== "string" || entry.id.length === 0) continue;
     if (encoder.encode(entry.id).length > maxModelBytes) continue;
-    ids.add(entry.id);
+    if (!entries.has(entry.id)) entries.set(entry.id, entry);
   }
-  return [...ids].sort();
+  return [...entries.values()].filter((entry) => isModelChoice(entry, entries)).map((entry) => entry.id).sort();
+}
+
+// The rule of `markFastVariantFolds` in src/core/gateway/model_catalog.zig: a
+// fast variant whose base model is listed and offers Fast mode gets no id,
+// because the base with `fast: true` runs it. `supportsFastMode` copies the
+// test in src/builtins/gateway.zig. Both read
+// src/core/gateway/testdata/fast-variant-catalog.json in their tests, so the
+// two copies cannot drift.
+function isModelChoice(entry, entries) {
+  const baseId = entry.fast_variant_of;
+  if (typeof baseId !== "string" || baseId.length === 0 || baseId === entry.id) return true;
+  const base = entries.get(baseId);
+  return base === undefined || !supportsFastMode(base);
+}
+
+function supportsFastMode(entry) {
+  if (Array.isArray(entry.fast_options) && entry.fast_options.some((option) => isJsonObject(option) && option.type === "toggle")) return true;
+  const pricing = isJsonObject(entry.pricing) ? entry.pricing : {};
+  if (isJsonObject(pricing.fast)) return true;
+  if (typeof entry.owned_by !== "string" || entry.owned_by.toLowerCase() !== "openai") return false;
+  return isJsonObject(pricing.service_tiers) && isJsonObject(pricing.service_tiers.priority);
+}
+
+function isJsonObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function utf8Prefix(value, limit) {

@@ -3486,6 +3486,7 @@ fn parseSortedModelCatalog(alloc: std.mem.Allocator, json_text: []const u8) !std
     }
 
     sort_utils.sort(ModelCatalogEntry, candidates.items, {}, model_catalog.compareModelCatalogEntries);
+    try model_catalog.markFastVariantFolds(alloc, candidates.items);
 
     return candidates;
 }
@@ -4115,6 +4116,31 @@ test "gateway catalog keeps the base model a fast variant names through the pick
             try std.testing.expect(entry.fast_variant_of == null);
         }
     }
+}
+
+// libfx's `listModels` in `sdk/engine.js` copies this rule, and
+// `sdk/tests/test-list-models.mjs` reads the same fixture, so the two agree.
+test "gateway catalog choices leave out the fast variants in the shared fixture" {
+    const alloc = std.testing.allocator;
+    const json_text = @embedFile("../core/gateway/testdata/fast-variant-catalog.json");
+
+    var catalog = try parseModelCatalogForView(alloc, json_text, .full);
+    defer freeModelCatalog(alloc, &catalog);
+    var ids = try model_catalog.projectModelIds(alloc, catalog.items);
+    defer collections.freeStringList(alloc, &ids);
+    var kept = try model_catalog.choiceIds(alloc, ids.items, catalog.items);
+    defer kept.deinit(alloc);
+    sort_utils.sort([]const u8, kept.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    var fixture = try std.json.parseFromSlice(std.json.Value, alloc, json_text, .{});
+    defer fixture.deinit();
+    const want = fixture.value.object.get("fx_test_choices").?.array.items;
+    try std.testing.expectEqual(want.len, kept.items.len);
+    for (want, kept.items) |expected, actual| try std.testing.expectEqualStrings(expected.string, actual);
 }
 
 test "gateway catalog controls are explicit ordered and bounded" {

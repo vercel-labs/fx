@@ -4474,6 +4474,83 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "model completion leaves out a fast variant that Fast mode on a listed model runs",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const baseModel = "anthropic/claude-opus-5";
+      const foldedModel = `${baseModel}-fast`;
+      const plainModel = "provider/plain";
+      const keptModel = `${plainModel}-fast`;
+      gateway = startFakeGateway([], {
+        models: [
+          { id: baseModel, type: "language", released: 400, tags: ["tool-use"], fast_options: [{ type: "toggle" }], context_window: 1_000_000 },
+          { id: foldedModel, type: "language", released: 400, tags: ["tool-use"], context_window: 1_000_000, fast_variant_of: baseModel },
+          { id: plainModel, type: "language", released: 200, tags: ["tool-use"], context_window: 128_000 },
+          // Its base has no Fast mode, so this row is the only way to run it.
+          { id: keptModel, type: "language", released: 200, tags: ["tool-use"], context_window: 128_000, fast_variant_of: plainModel },
+        ],
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-model-completion-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: plainModel,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+      });
+      await session.waitForComposer(10_000);
+
+      const modelRows = (pane: string) =>
+        pane
+          .split("\n")
+          .filter((line) => !isComposerLine(line))
+          .map((line) => line.trim().split(/\s+/)[0] ?? "")
+          .filter((id) => id.startsWith("anthropic/") || id.startsWith("provider/"));
+
+      // Tab on a bare /model opens the picker on the model in use.
+      await session.sendLiteralText("/model");
+      await session.sendKeys("Tab");
+      let pane = await session.waitForPane((current) => modelRows(current).length >= 3, 10_000);
+      expect(modelRows(pane)).toEqual([baseModel, plainModel, keptModel]);
+
+      await session.sendLiteralText("opus");
+      pane = await session.waitForPane((current) => modelRows(current).length === 1, 5_000);
+      expect(modelRows(pane)).toEqual([baseModel]);
+
+      // Its full id still selects the left-out model: Space takes an exact id.
+      await session.sendKeys("C-u");
+      await session.sendLiteralText(`/model ${foldedModel}`);
+      await session.sendKeys("Space");
+      await session.waitForText(`* Switched to ${foldedModel}`, 5_000);
+      expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).models.gateway).toBe(foldedModel);
+
+      // The picker opened on the model in use lists that model, so a session
+      // that runs the left-out model sees what runs.
+      await session.sendLiteralText("/model");
+      await session.sendKeys("Tab");
+      pane = await session.waitForPane((current) => modelRows(current).length >= 4, 10_000);
+      expect(modelRows(pane)).toEqual([baseModel, plainModel, keptModel, foldedModel]);
+      await session.sendKeys("C-u");
+      await session.waitForPane((current) => hasEmptyComposer(current) && modelRows(current).length === 0, 5_000);
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "model picker skips effort stage for reasoning models without declared tiers",
     async () => {
       const fixture = createModelsMenuFixture();
