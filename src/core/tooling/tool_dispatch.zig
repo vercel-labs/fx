@@ -279,7 +279,10 @@ pub const DispatchContext = struct {
     permission_decider: ?PermissionDecider = null,
     execution_authority: ?command_admission.ToolExecutionAuthority = null,
     /// The sandbox policy a shell run is placed with. Null runs every command here.
-    sandbox_policy: ?*const sandbox_policy.Policy = null,
+    sandbox_policy: ?*sandbox_policy.Policy = null,
+    /// Borrowed copy-consent context (person-only asker, subagent flag, turn id).
+    /// Defaults fail closed so uncovered remote runs refuse unless wired by a person host.
+    copy_consent: sandbox_policy.CopyConsent.Context = .{},
     /// What a remote run needs to set up remote. The default fails closed: no setup, so a run that needs it is refused (E10).
     remote_setup: RemoteSetupContext = .{},
     workspace_root: []const u8 = "",

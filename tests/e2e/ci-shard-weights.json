@@ -99,5 +99,6 @@
   { "file": "web-search-live.test.ts", "weight": 1 },
   { "file": "web-search-permission-progress.test.ts", "weight": 1 },
   { "file": "yolo-permission-mode.test.ts", "weight": 20 },
-  { "file": "agent-profile-escalation.test.ts", "weight": 1 }
+  { "file": "agent-profile-escalation.test.ts", "weight": 1 },
+  { "file": "sandbox-copy-consent.test.ts", "weight": 15 }
 ]

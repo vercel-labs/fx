@@ -51,6 +51,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const diff = @import("../output/diff.zig");
 const tool_args = @import("../tooling/tool_args.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
+const sandbox_policy = @import("../runner/runner.zig");
 const tool_projection_mod = @import("../tooling/tool_projection.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
@@ -368,6 +369,7 @@ pub fn Runtime(comptime App: type) type {
         /// outside the admission.
         fn applyChildToolContext(app: *App, ctx: *tool_runtime.Context, run: *agents.ChildRun) void {
             ctx.remote_setup_allowed = false;
+            ctx.copy_consent_asker = null;
             ctx.session_grants = run.admission.grants;
             ctx.permission_state_override = &run.admission.permission_state;
             ctx.advertised_dynamic_tool_names = run.admission.integration_names;
@@ -526,6 +528,7 @@ pub fn Runtime(comptime App: type) type {
             var ctx: tool_runtime.Context = .{
                 .workspace_root = workspace.root,
                 .sandbox_policy = if (comptime @hasField(App, "sandbox_policy")) app.sandbox_policy else null,
+                .copy_consent_asker = if (childRun(agent) == null) tuiCopyConsentAsker(agent) else null,
                 .access_scope = workspace.access_scope,
                 .ignored_list_entries = ignored_list_entries,
                 .max_list_entries = max_list_entries,
@@ -1353,6 +1356,37 @@ pub fn Runtime(comptime App: type) type {
         ) anyerror!permission_request.OwnedPermissionResponse {
             const agent: *AppAgent = @ptrCast(@alignCast(raw));
             return agent.worker.requestPermissionAnyTime(alloc, request, review);
+        }
+
+        /// Person-only copy-consent asker for the TUI main agent. Subagents
+        /// never receive this capability (`applyChildToolContext` clears it).
+        fn tuiCopyConsentAsker(agent: *AppAgent) sandbox_policy.CopyConsent.Asker {
+            return .{ .context = @ptrCast(agent), .ask_fn = askTuiCopyConsent };
+        }
+
+        fn askTuiCopyConsent(raw: *anyopaque, question: sandbox_policy.CopyConsent.Question) sandbox_policy.CopyConsent.Answer {
+            const agent: *AppAgent = @ptrCast(@alignCast(raw));
+            var stack_buf: [8192]u8 = undefined;
+            var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+            const alloc = fba.allocator();
+            const command: ?[]const u8 = if (question.display_root.len <= diff.max_encoded_path_bytes)
+                question.display_root
+            else
+                null;
+            const request: permission_request.PermissionRequest = .{
+                .label = question.prompt,
+                .explanation = question.explanation,
+                .command = command,
+                .amendment_allowed = false,
+                .confirmation_only = true,
+                .yes_no = true,
+            };
+            var response = agent.worker.requestPermissionAnyTime(alloc, request, null) catch return .unavailable;
+            defer response.deinit();
+            if (agent.worker.worker_cancel_requested.load(.seq_cst) or agent.worker.worker_stop_requested) {
+                return .cancelled;
+            }
+            return if (response.decision == .once) .yes else .no;
         }
 
         /// On the request's bridge thread: records the approval on the

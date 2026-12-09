@@ -1293,6 +1293,7 @@ const AskContext = struct {
         var tc: tool_runtime.Context = .{
             .workspace_root = self.workspace_root,
             .sandbox_policy = self.sandbox_policy,
+            .copy_consent_asker = self.copyConsentAsker(),
             .access_scope = self.workspace_access.scope(self.workspace_root),
             .ignored_list_entries = self.cfg.ignored_list_entries,
             .max_list_entries = self.cfg.max_list_entries,
@@ -1366,6 +1367,34 @@ const AskContext = struct {
         tc.mcp_input_responder = askInputResponder(@ptrCast(self), self.mcp_elicitation_capabilities, &self.mcp_terminal_hung_up);
         tc.mcp_call_agent = self.mcpCallAgent();
         return tc;
+    }
+
+    fn copyConsentAsker(self: *AskContext) ?sandbox_policy.CopyConsent.Asker {
+        const stdin_tty = self.deps.stdin_is_tty(self.deps.stdin_ctx);
+        const stderr_tty = self.deps.stderr_is_tty(self.deps.stderr_ctx);
+        if (!stdin_tty or !stderr_tty) return null;
+        if (!cliContextPermissionPromptAllowed(self)) return null;
+        return .{ .context = @ptrCast(self), .ask_fn = askCliCopyConsent };
+    }
+
+    fn askCliCopyConsent(raw_ctx: *anyopaque, question: sandbox_policy.CopyConsent.Question) sandbox_policy.CopyConsent.Answer {
+        const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+        var label_buf: [2048]u8 = undefined;
+        const label = std.mem.print(
+            &label_buf,
+            "{s}\n  {s}\n  {s}",
+            .{ question.prompt, question.display_root, question.explanation },
+        ) catch question.prompt;
+        const decision = promptCliPermissionApproval(ctx, label) catch |err| return switch (err) {
+            error.TerminalHungUp => .hung_up,
+            error.Cancelled => .cancelled,
+            else => .unavailable,
+        };
+        return switch (decision) {
+            .approve => .yes,
+            .deny => .no,
+            .unavailable => .unavailable,
+        };
     }
 
     /// What this run's agent lends its commands' `fx mcp call` for their whole
@@ -13455,4 +13484,72 @@ test "fx ask reads the fx login from the store once, and every later read still 
     const reads_before_logout_read = keychain.load_calls;
     try std.testing.expect(try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null) == null);
     try std.testing.expect(keychain.load_calls > reads_before_logout_read);
+}
+
+test "copy_consent_cli_ask requires terminal stdin and stderr and keeps person_answers off prompter" {
+    const FakePrompt = struct {
+        calls: usize = 0,
+        result: PermissionApprovalPromptResult = .approve,
+
+        fn prompt(
+            raw: ?*anyopaque,
+            _: ?*anyopaque,
+            _: WriteFn,
+            _: []const u8,
+            _: ?*anyopaque,
+            _: NotifyAttentionFn,
+        ) !PermissionApprovalPromptResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            return self.result;
+        }
+    };
+    const TtyFns = struct {
+        fn yes(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn no(_: ?*anyopaque) bool {
+            return false;
+        }
+        fn noopWrite(_: ?*anyopaque, _: []const u8) !void {}
+    };
+
+    var prompt_state: FakePrompt = .{ .result = .approve };
+    var ctx: AskContext = undefined;
+    ctx.deps = .{
+        .context_registry = undefined,
+        .tool_set = undefined,
+        .stdin_is_tty = TtyFns.no,
+        .stderr_is_tty = TtyFns.yes,
+        .write_stderr = TtyFns.noopWrite,
+        .permission_approval_prompt_ctx = @ptrCast(&prompt_state),
+        .permission_approval_prompt = FakePrompt.prompt,
+    };
+    ctx.output_mode = .terminal;
+    ctx.prompt_permissions = false;
+    ctx.cli_prompt_mutex = .init;
+    ctx.presenter = null;
+    // Without stdin TTY: no copy consent asker.
+    try std.testing.expect(ctx.copyConsentAsker() == null);
+
+    // Without stderr TTY: no copy consent asker.
+    ctx.deps.stdin_is_tty = TtyFns.yes;
+    ctx.deps.stderr_is_tty = TtyFns.no;
+    try std.testing.expect(ctx.copyConsentAsker() == null);
+
+    // Both stdin and stderr TTY: returns asker and maps approve/deny to yes/no.
+    ctx.deps.stderr_is_tty = TtyFns.yes;
+    const asker = ctx.copyConsentAsker() orelse return error.TestExpectedAsker;
+    const q = sandbox_policy.CopyConsent.buildQuestion("~/repo");
+    try std.testing.expectEqual(sandbox_policy.CopyConsent.Answer.yes, asker.ask(q));
+    prompt_state.result = .deny;
+    try std.testing.expectEqual(sandbox_policy.CopyConsent.Answer.no, asker.ask(q));
+    try std.testing.expectEqual(@as(usize, 2), prompt_state.calls);
+
+    // fx ask's permission prompter never sets person_answers.
+    const ask_prompter: @import("../permissions/permission_prompter.zig").Prompter = .{
+        .context = @ptrCast(&ctx),
+        .request_fn = requestCliPermission,
+    };
+    try std.testing.expect(!ask_prompter.person_answers);
 }

@@ -86,6 +86,7 @@ const CommandOutputText = command_output_text.CommandOutputText;
 const tool_projection_mod = @import("../core/tooling/tool_projection.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const tool_admission = @import("../core/tooling/tool_admission.zig");
+const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_set_contract = @import("../core/tooling/tool_set.zig");
 const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
@@ -1193,6 +1194,7 @@ const AcpContext = struct {
             .observer = self.observer,
             .workspace_root = self.state.workspace_root,
             .sandbox_policy = if (comptime !host_target.is_wasm) self.state.sandbox_policy else null,
+            .copy_consent_asker = if (comptime !host_target.is_wasm) acpCopyConsentAsker(self) else null,
             .access_scope = self.state.workspace_access.scope(self.state.workspace_root),
             .ignored_list_entries = self.state.cfg.ignored_list_entries,
             .max_list_entries = self.state.cfg.max_list_entries,
@@ -4137,6 +4139,99 @@ fn requestAcpPermission(
     return askAcpPermission(ctx, alloc, request, call, null);
 }
 
+const copy_consent_timeout_ms: i64 = 15 * 60 * 1000;
+const copy_consent_schema_json =
+    "{\"type\":\"object\",\"properties\":{\"copy\":{\"type\":\"string\",\"title\":\"Copy this repository to a Vercel Sandbox?\",\"enum\":[\"Yes\",\"No\"]}},\"required\":[\"copy\"]}";
+
+fn acpCopyConsentAsker(self: *AcpContext) ?sandbox_policy.CopyConsent.Asker {
+    if (comptime host_target.is_wasm) return null;
+    if (!self.state.initialized or !self.state.client_elicitation.form) return null;
+    return .{ .context = @ptrCast(self), .ask_fn = askAcpCopyConsent };
+}
+
+fn askAcpCopyConsent(raw_ctx: *anyopaque, question: sandbox_policy.CopyConsent.Question) sandbox_policy.CopyConsent.Answer {
+    if (comptime host_target.is_wasm) return .unavailable;
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    if (!ctx.state.initialized or !ctx.state.client_elicitation.form) return .unavailable;
+    if (server.outboundClosedOrCancelled(ctx.state)) return .cancelled;
+
+    var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const message = arena.print("{s}\n\n{s}\n\n{s}", .{
+        question.prompt,
+        question.display_root,
+        question.explanation,
+    }) catch return .unavailable;
+
+    var raw_params: std.Io.Writer.Allocating = .init(arena);
+    raw_params.writer.writeAll("{\"mode\":\"form\",\"message\":") catch return .unavailable;
+    jsonrpc.writeJsonStr(message, &raw_params.writer) catch return .unavailable;
+    raw_params.writer.writeAll(",\"requestedSchema\":") catch return .unavailable;
+    raw_params.writer.writeAll(copy_consent_schema_json) catch return .unavailable;
+    raw_params.writer.writeByte('}') catch return .unavailable;
+
+    const parsed_request = mcp_elicitation.parseRequest(
+        arena,
+        .modern_mcp,
+        raw_params.written(),
+        .{},
+    ) catch return .unavailable;
+
+    const cancel_flag: ?*std.atomic.Value(bool) = if (ctx.state.active_session) |*active| &active.cancel_flag else null;
+    var responder = AcpElicitationResponderContext{
+        .acp = ctx,
+        .tool_call_id = "",
+        .operation_cancel_flag = cancel_flag,
+    };
+    defer responder.deinit();
+
+    const deadline_ms = acpAwakeMillis() + copy_consent_timeout_ms;
+    const origin: tool_mcp_runtime.InputOrigin = .{
+        .kind = .host,
+        .wire = .modern_mcp,
+        .server_name = "",
+        .operation = .{ .tools_call = "" },
+        .runtime_generation = 0,
+        .connection_generation = 0,
+        .client_generation = 0,
+        .catalog_generation = 0,
+        .request_generation = 0,
+        .auth_generation = 0,
+        .deadline_ms = deadline_ms,
+        .lifecycle_cancel_flag = cancel_flag,
+    };
+
+    const canonical = requestAcpElicitation(&responder, arena, origin, parsed_request) catch |err| switch (err) {
+        error.Cancelled => {
+            const cancelled_flag = server.outboundClosedOrCancelled(ctx.state) or
+                (cancel_flag != null and cancel_flag.?.load(.acquire));
+            return if (!cancelled_flag and acpAwakeMillis() >= deadline_ms) .timed_out else .cancelled;
+        },
+        error.Timeout, error.McpOperationTimedOut => return .timed_out,
+        else => return .unavailable,
+    };
+    return parseAcpCopyConsentAnswer(arena, canonical);
+}
+
+fn parseAcpCopyConsentAnswer(arena: Allocator, canonical_json: []const u8) sandbox_policy.CopyConsent.Answer {
+    if (comptime host_target.is_wasm) return .unavailable;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, canonical_json, .{}) catch return .unavailable;
+    if (parsed != .object) return .unavailable;
+    const action_val = parsed.object.get("action") orelse return .unavailable;
+    if (action_val != .string) return .unavailable;
+    if (std.mem.eql(u8, action_val.string, "cancel")) return .cancelled;
+    if (std.mem.eql(u8, action_val.string, "decline")) return .no;
+    if (!std.mem.eql(u8, action_val.string, "accept")) return .unavailable;
+    const content_val = parsed.object.get("content") orelse return .no;
+    if (content_val != .object) return .no;
+    const copy_val = content_val.object.get("copy") orelse return .no;
+    if (copy_val != .string) return .no;
+    if (std.mem.eql(u8, copy_val.string, "Yes")) return .yes;
+    return .no;
+}
+
 /// The prompter a prompt turn lends its session's commands' `fx mcp call`
 /// for the turn (`mcp_call_lease.zig`): it asks in this turn, as the turn's
 /// own prompts do, and the turn's end takes its question back.
@@ -5769,7 +5864,7 @@ fn requestAcpElicitation(
         input_request,
         .{ .session = .{
             .session_id = responder.acp.session_id,
-            .tool_call_id = responder.tool_call_id,
+            .tool_call_id = if (responder.tool_call_id.len > 0) responder.tool_call_id else null,
         } },
         url_id,
         display_message,
@@ -10978,4 +11073,45 @@ test "FXC-2262: grantsForAdmission matches inline session-grant merge for null a
     try std.testing.expectEqual(@as(usize, 1), kept_live.len);
     try std.testing.expectEqualStrings("read", kept_live[0].tool_name);
     try std.testing.expectEqualStrings("/tmp/local.txt", kept_live[0].target_path);
+}
+
+test "copy_consent_acp requires form elicitation and parses Yes/No/decline/cancel" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqual(
+        sandbox_policy.CopyConsent.Answer.yes,
+        parseAcpCopyConsentAnswer(arena, "{\"action\":\"accept\",\"content\":{\"copy\":\"Yes\"}}"),
+    );
+    try std.testing.expectEqual(
+        sandbox_policy.CopyConsent.Answer.no,
+        parseAcpCopyConsentAnswer(arena, "{\"action\":\"accept\",\"content\":{\"copy\":\"No\"}}"),
+    );
+    try std.testing.expectEqual(
+        sandbox_policy.CopyConsent.Answer.no,
+        parseAcpCopyConsentAnswer(arena, "{\"action\":\"decline\"}"),
+    );
+    try std.testing.expectEqual(
+        sandbox_policy.CopyConsent.Answer.cancelled,
+        parseAcpCopyConsentAnswer(arena, "{\"action\":\"cancel\"}"),
+    );
+    try std.testing.expectEqual(
+        sandbox_policy.CopyConsent.Answer.unavailable,
+        parseAcpCopyConsentAnswer(arena, "not-json"),
+    );
+
+    var state: server.ServerState = undefined;
+    state.initialized = true;
+    state.client_elicitation = .{ .form = false, .url = false };
+    var acp_ctx: AcpContext = .{
+        .alloc = std.testing.allocator,
+        .state = &state,
+        .session_id = "s1",
+    };
+    try std.testing.expect(acpCopyConsentAsker(&acp_ctx) == null);
+
+    state.client_elicitation = .{ .form = true, .url = false };
+    try std.testing.expect(acpCopyConsentAsker(&acp_ctx) != null);
 }

@@ -40,6 +40,7 @@ pub const PermissionRequest = struct {
     file: ?FileApprovalRequest = null,
     amendment_allowed: bool = true,
     confirmation_only: bool = false,
+    yes_no: bool = false,
 
     pub fn eql(a: PermissionRequest, b: PermissionRequest) bool {
         if (a.id != b.id) return false;
@@ -53,6 +54,7 @@ pub const PermissionRequest = struct {
         if (a.command) |command| if (!std.mem.eql(u8, command, b.command.?)) return false;
         if (a.amendment_allowed != b.amendment_allowed) return false;
         if (a.confirmation_only != b.confirmation_only) return false;
+        if (a.yes_no != b.yes_no) return false;
         if (a.file) |a_file| {
             const b_file = b.file orelse return false;
             return fileApprovalRequestEql(a_file, b_file);
@@ -189,6 +191,7 @@ pub const OwnedPermissionRequest = struct {
     file: ?FileApprovalRequest = null,
     amendment_allowed: bool = true,
     confirmation_only: bool = false,
+    yes_no: bool = false,
 
     pub fn dupe(
         alloc: Allocator,
@@ -224,6 +227,7 @@ pub const OwnedPermissionRequest = struct {
             .file = file,
             .amendment_allowed = request.amendment_allowed,
             .confirmation_only = request.confirmation_only,
+            .yes_no = request.yes_no,
         };
     }
 
@@ -238,6 +242,7 @@ pub const OwnedPermissionRequest = struct {
             .file = self.file,
             .amendment_allowed = self.amendment_allowed,
             .confirmation_only = self.confirmation_only,
+            .yes_no = self.yes_no,
         };
     }
 

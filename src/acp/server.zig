@@ -1170,6 +1170,7 @@ fn destroyActiveSession(state: *ServerState) void {
     // SessionEnd hooks see it while its id is still alive.
     if (comptime !host_target.is_wasm) {
         if (state.hooksRuntime()) |rt| rt.endSession(active.session_id, if (state.ending) "exit" else "other");
+        if (state.sandbox_policy) |policy| policy.forgetSession(active.session_id);
     }
     if (active.title_task) |task| {
         debug_trace.logf("session", "event=title_generation_dropped reason=session_release", .{});

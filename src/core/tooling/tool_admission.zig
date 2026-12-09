@@ -130,7 +130,9 @@ pub const Input = struct {
     host_sandbox_default: HostSandboxDefault = .none,
     /// The sandbox policy for shell commands. Null when sandbox execution is
     /// off, and then every command runs here, as before.
-    sandbox_policy: ?*const sandbox_policy.Policy = null,
+    sandbox_policy: ?*sandbox_policy.Policy = null,
+    /// Copy-consent context (person-only asker, subagent flag, session/turn).
+    copy_consent: sandbox_policy.CopyConsent.Context = .{},
 };
 
 fn registeredTool(input: Input, name: []const u8) ?*const tool_dispatch.Tool {
@@ -3105,8 +3107,9 @@ pub fn runCommandContext(
         .workspace_clean => .workspace_clean,
         .native => try nativeCommandEnvironment(arena, args, execution_mode),
     };
+    const is_monitor = std.mem.eql(u8, call.name, "monitor");
     const placed = try placeShellCommand(
-        input.sandbox_policy,
+        if (is_monitor) null else input.sandbox_policy,
         arena,
         input.workspace_root,
         command,
@@ -3184,15 +3187,16 @@ fn cwdInsideRoot(arena: Allocator, workspace_root: []const u8, cwd_arg: ?[]const
 /// then for a terminal (E12), then for a cwd outside the workspace (E13).
 pub fn shellRunRefusalTexts(
     arena: Allocator,
-    sandbox: ?*const sandbox_policy.Policy,
+    sandbox: ?*sandbox_policy.Policy,
     workspace_root: []const u8,
     command: []const u8,
     fields: RunFields,
     native: bool,
-) Allocator.Error!?model_context_encoding.ModelAndDisplay {
+    consent_ctx: sandbox_policy.CopyConsent.Context,
+) sandbox_policy.ConsentError!?model_context_encoding.ModelAndDisplay {
     if (comptime host_target.is_wasm) return null;
     const active = sandbox orelse return null;
-    const placed = placeShellCommand(sandbox, arena, workspace_root, command, native, fields.runner) catch |err| {
+    const placed = placeShellCommand(active, arena, workspace_root, command, native, fields.runner) catch |err| {
         return try placeErrorText(arena, active, err, fields.tty);
     };
     if (placed.placement == .local) return null;
@@ -3207,7 +3211,10 @@ pub fn shellRunRefusalTexts(
             .{ refusal_prefix, model_context_encoding.scalar(workspace_root) },
         );
     }
-    return null;
+    return switch (try active.ensureCopyConsent(arena, workspace_root, consent_ctx)) {
+        .refused => |texts| texts,
+        .allowed => .{ .model = try arena.dupe(u8, remote_not_in_build_text) },
+    };
 }
 
 /// The refusal for a placement error from `sandbox`: `.model` for the model,
@@ -3283,6 +3290,8 @@ pub fn traceRefusal(site: []const u8, text: []const u8) void {
 /// config is invalid or its provider cannot run.
 fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_context_encoding.ModelAndDisplay {
     if (comptime host_target.is_wasm) return null;
+    // Monitors always run locally and never trigger sandbox placement or copy consent.
+    if (std.mem.eql(u8, call.name, "monitor")) return null;
     const active = input.sandbox_policy orelse return null;
     const tool = registeredTool(input, call.name) orelse return null;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
@@ -3295,7 +3304,7 @@ fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_co
         .runner = runnerRequest(args),
         .cwd = tool_args.nullablePlaceholderStringArg(args, "cwd"),
     };
-    const refusal = try shellRunRefusalTexts(arena, active, input.workspace_root, command, fields, tool.captured_command_host == .native);
+    const refusal = try shellRunRefusalTexts(arena, active, input.workspace_root, command, fields, tool.captured_command_host == .native, input.copy_consent);
     if (refusal) |texts| traceRefusal("admission", texts.display orelse texts.model);
     return refusal;
 }
@@ -10916,7 +10925,7 @@ test "FXC-2113: SandboxConfigInvalid refusal keeps the plain config path for dis
     const invalid = try sandbox_policy.load(std.testing.allocator, bad_home, "/Users/example");
     defer invalid.destroy();
 
-    const texts = (try shellRunRefusalTexts(arena, invalid, "/Users/example", "ls", .{}, true)) orelse return error.TestExpectedRefusal;
+    const texts = (try shellRunRefusalTexts(arena, invalid, "/Users/example", "ls", .{}, true, .{})) orelse return error.TestExpectedRefusal;
     try std.testing.expect(std.mem.find(u8, texts.model, "bad&#x1b;[31m&#x07;&#x0a;&quot;cfg/sandbox/config.json") != null);
     try expectPlainDisplay(texts, "bad\x1b[31m\x07\n\"cfg/sandbox/config.json");
 }
@@ -11089,6 +11098,239 @@ test "a tty shell run that the rules place in a sandbox is refused before any pr
         text,
     );
     try std.testing.expect(outcome.execution_authority == null);
+}
+
+const TestCopyAsker = struct {
+    calls: usize = 0,
+    reply: sandbox_policy.CopyConsent.Answer = .yes,
+
+    fn asker(self: *TestCopyAsker) sandbox_policy.CopyConsent.Asker {
+        return .{ .context = @ptrCast(self), .ask_fn = ask };
+    }
+
+    fn ask(raw: *anyopaque, _: sandbox_policy.CopyConsent.Question) sandbox_policy.CopyConsent.Answer {
+        const self: *TestCopyAsker = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        return self.reply;
+    }
+};
+
+const CountingClearClassifier = struct {
+    calls: usize = 0,
+
+    fn classifier(self: *CountingClearClassifier) permission_auto_classifier.Classifier {
+        return permission_auto_classifier.Classifier.withOverride(@ptrCast(self), review);
+    }
+
+    fn review(raw: *anyopaque, alloc: Allocator, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+        const self: *CountingClearClassifier = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        return .{ .valid = .{
+            .risk = .low,
+            .decision = .clear,
+            .rationale = try alloc.dupe(u8, "test clear"),
+        } };
+    }
+};
+
+test "copy_consent_admission covered worktree ends in PR 1 refusal without asking" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const cfg = try arena.print("{{\"copy\":[\"{s}\"]}}", .{repo});
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, cfg);
+    defer policy.destroy();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake_asker: TestCopyAsker = .{ .reply = .no };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = repo;
+    input.sandbox_policy = policy;
+    input.copy_consent = .{ .asker = fake_asker.asker(), .session_key = "s1", .turn_id = 1 };
+
+    const outcome = try requestPermissionOutcome(input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .ask, &.{});
+    const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings(remote_not_in_build_text, text);
+    try std.testing.expectEqual(@as(usize, 0), fake_asker.calls);
+}
+
+test "copy_consent_admission auto mode reviewer never answers copy consent" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
+    const policy = try sandbox_policy.load(std.testing.allocator, fx_home, "/Users/example");
+    defer policy.destroy();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var reviewer: CountingClearClassifier = .{};
+    var input = testInputWithClassifier(&worker, reviewer.classifier());
+    input.workspace_root = repo;
+    input.sandbox_policy = policy;
+    // Headless (no copy_consent.asker): auto reviewer must never answer.
+    input.copy_consent = .{ .asker = null, .session_key = "s1", .turn_id = 1 };
+
+    const outcome = try requestPermissionOutcome(input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .auto, &.{});
+    const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
+    try std.testing.expect(std.mem.find(u8, text, repo) != null);
+    try std.testing.expect(std.mem.find(u8, text, "cannot ask here") != null);
+}
+
+test "copy_consent_admission full-access still requires copy consent and asks the person" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
+    const policy = try sandbox_policy.load(std.testing.allocator, fx_home, "/Users/example");
+    defer policy.destroy();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+
+    // Without asker, full-access refuses with E7 naming the folder.
+    var no_asker_input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    no_asker_input.workspace_root = repo;
+    no_asker_input.sandbox_policy = policy;
+    no_asker_input.copy_consent = .{ .asker = null, .session_key = "s1", .turn_id = 1 };
+    const refused = try requestPermissionOutcome(no_asker_input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .yolo, &.{});
+    const refused_text = refused.tool_failure orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, refused_text, repo) != null);
+    try std.testing.expect(std.mem.find(u8, refused_text, "cannot ask here") != null);
+
+    // With asker, full-access asks; Yes writes copy and then hits PR 1 refusal.
+    var fake_asker: TestCopyAsker = .{ .reply = .yes };
+    var ask_input = no_asker_input;
+    ask_input.copy_consent = .{ .asker = fake_asker.asker(), .session_key = "s1", .turn_id = 1 };
+    const allowed = try requestPermissionOutcome(ask_input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .yolo, &.{});
+    const allowed_text = allowed.tool_failure orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqual(@as(usize, 1), fake_asker.calls);
+    try std.testing.expectEqualStrings(remote_not_in_build_text, allowed_text);
+    try std.testing.expect((try policy.coversWorktree(arena, repo)).covered);
+}
+
+test "copy_consent_admission subagent refuses E10 and parent_checks prompter is never called" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
+    const policy = try sandbox_policy.load(std.testing.allocator, fx_home, "/Users/example");
+    defer policy.destroy();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var parent_prompter: RecordingPrompter = .{};
+    var prompter = parent_prompter.prompter();
+    prompter.parent_checks = true;
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = repo;
+    input.sandbox_policy = policy;
+    input.permission_prompter = prompter;
+    input.copy_consent = .{ .is_subagent = true, .asker = null, .session_key = "sub-1", .turn_id = 1 };
+
+    const outcome = try requestPermissionOutcome(input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .ask, &.{});
+    const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqual(@as(usize, 0), parent_prompter.calls);
+    try std.testing.expect(std.mem.find(u8, text, repo) != null);
+    try std.testing.expect(std.mem.find(u8, text, "sub-agent cannot ask") != null);
+}
+
+test "copy_consent_admission chat text yes does not grant copy consent" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
+    const policy = try sandbox_policy.load(std.testing.allocator, fx_home, "/Users/example");
+    defer policy.destroy();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = repo;
+    input.sandbox_policy = policy;
+    var review_turn = testReviewTurn();
+    review_turn.trusted_root_context = "yes";
+    input.permission_review_turn = review_turn;
+    input.copy_consent = .{ .asker = null, .session_key = "s1", .turn_id = 1 };
+
+    const outcome = try requestPermissionOutcome(input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .ask, &.{});
+    const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, text, repo) != null);
+    try std.testing.expect(std.mem.find(u8, text, "cannot ask here") != null);
+}
+
+test "copy_consent_admission remote tty run is refused without asking copy consent" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{\"rules\":[{\"command\":\"zig build*\",\"runner\":\"remote\"}]}");
+    defer policy.destroy();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake_asker: TestCopyAsker = .{ .reply = .yes };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = repo;
+    input.sandbox_policy = policy;
+    input.copy_consent = .{ .asker = fake_asker.asker(), .session_key = "s1", .turn_id = 1 };
+
+    const outcome = try requestPermissionOutcome(input, arena, try shellRunCall(arena, "zig build test", true), .ask, &.{});
+    const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqual(@as(usize, 0), fake_asker.calls);
+    try std.testing.expectEqualStrings(refusal_prefix ++ tty_sandbox_reason, text);
+}
+
+test "copy_consent_admission monitor always stays local and never triggers copy consent" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{\"rules\":[{\"command\":\"*\",\"runner\":\"remote\"}]}");
+    defer policy.destroy();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake_asker: TestCopyAsker = .{ .reply = .no };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = repo;
+    input.sandbox_policy = policy;
+    input.copy_consent = .{ .asker = fake_asker.asker(), .session_key = "s1", .turn_id = 1 };
+
+    const monitor_call: ToolCall = .{
+        .id = "mon-1",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"command\":\"gh pr checks 1 --watch\"}",
+    };
+    const refusal = try commandCallRefusal(input, arena, monitor_call);
+    try std.testing.expect(refusal == null);
+    try std.testing.expectEqual(@as(usize, 0), fake_asker.calls);
+    const cmd_ctx = try runCommandContext(input, arena, monitor_call);
+    try std.testing.expectEqual(command_environment.Placement.local, cmd_ctx.placement);
 }
 
 test "without a sandbox policy every shell run stays local, as before" {

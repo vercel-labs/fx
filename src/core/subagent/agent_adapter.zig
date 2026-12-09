@@ -150,6 +150,7 @@ const Context = struct {
         result.interactive = false;
         result.questions_go_to_parent = true;
         result.remote_setup_allowed = false;
+        result.copy_consent_asker = null;
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
         // A child's tool calls are no rows of the parent's, so neither are
@@ -839,8 +840,9 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
     // (D108).
     try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &work_cancel), deps.cancel_intent);
     try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &work_cancel), child.cancel_intent.load(.acquire));
-    // A child's tool context never starts remote setup (spec U2).
+    // A child's tool context never starts remote setup or asks copy consent (spec U2).
     try std.testing.expect(!context.toolContext().remote_setup_allowed);
+    try std.testing.expect(context.toolContext().copy_consent_asker == null);
     const fallback = model_capabilities.capabilitiesForModel("legacy-fast");
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, deps.available_model_capabilities(deps.ctx, "legacy-fast"));
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, try deps.resolve_model_capabilities(deps.ctx, alloc, "legacy-fast"));

@@ -1820,6 +1820,27 @@ fn placeRunStart(
         tool_admission.traceRefusal("placement_changed", tool_admission.placement_changed_refusal);
         return .{ .refused = .{ .failure = try ctx.allocator.dupe(u8, tool_admission.placement_changed_refusal) } };
     };
+    if (comptime !host_target.is_wasm) {
+        if (placed.ctx.placement == .remote) {
+            if (ctx.sandbox_policy) |sandbox| {
+                const consent = sandbox.ensureCopyConsent(arena, ctx.workspace_root, ctx.copy_consent) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Cancelled, error.TerminalHungUp => return error.Cancelled,
+                };
+                switch (consent) {
+                    .refused => |texts| {
+                        tool_admission.traceRefusal("sandbox_consent", texts.display orelse texts.model);
+                        if (texts.display) |plain| {
+                            tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
+                        }
+                        return .{ .refused = .{ .failure = try ctx.allocator.dupe(u8, texts.model) } };
+                    },
+                    .allowed => {},
+                }
+            }
+            return .{ .refused = try placementFailure(ctx, error.RemoteRunnerUnavailable) };
+        }
+    }
     return .{ .placed = placed };
 }
 
@@ -1833,14 +1854,18 @@ fn sandboxRefusal(
     const sandbox = ctx.sandbox_policy orelse return null;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
-    const refusal = (try tool_admission.shellRunRefusalTexts(
+    const refusal = (tool_admission.shellRunRefusalTexts(
         arena_state.allocator(),
         sandbox,
         ctx.workspace_root,
         command,
         .{ .tty = true },
         true,
-    )) orelse return null;
+        ctx.copy_consent,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Cancelled, error.TerminalHungUp => return error.Cancelled,
+    }) orelse return null;
     tool_admission.traceRefusal("sandbox", refusal.display orelse refusal.model);
     if (refusal.display) |plain| {
         tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
