@@ -2456,6 +2456,33 @@ describe("fx ask presentation", () => {
     TIMEOUT,
   );
 
+  test("a gateway error that quotes Vercel and Google tokens shows each one masked, in text and JSON", async () => {
+    const root = createRoot();
+    const tokens = [
+      "vck_fxsentinel0d7e2e0gatewaykey01",
+      "vca_fxsentinel0d7e2e0accesstoken02",
+      "AIzaSyfxsentinel0d7e2e0googlekey0003",
+      "ya29.a0fxsentinel0d7e2e0googleaccess04",
+      "1//0gfxsentinel0d7e2e0googlerefresh05",
+    ];
+    const refusal = () =>
+      Response.json({ error: { message: `rejected ${tokens.join(" ")}`, type: "invalid_request_error" } }, { status: 400 });
+    const gateway = startFakeGateway([refusal, refusal]);
+    gateways.push(gateway);
+    const masked = "rejected [redacted] [redacted] [redacted] [redacted] [redacted]";
+    const env = gatewayEnv(root.home, gateway);
+
+    const text = await runFx(["ask", "--no-save", "--no-color", "Trigger the gateway error."], { cwd: root.workspace, env, timeoutMs: TIMEOUT });
+    const json = await runFx(["ask", "--json", "--no-save", "--no-color", "Trigger the gateway error."], { cwd: root.workspace, env, timeoutMs: TIMEOUT });
+
+    expect(gateway.requests.length).toBe(2);
+    for (const token of tokens) expect(text.stdout + text.stderr + json.stdout + json.stderr).not.toContain(token);
+    expect(text.code).toBe(1);
+    expect(text.stderr).toContain(`fx ask: API request failed · HTTP 400 · invalid_request_error: ${masked}`);
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.stdout).output).toContain(masked);
+  }, TIMEOUT);
+
   test.skipIf(!tmuxAvailable())(
     "TTY clears Thinking indicator before printing HTTP error to stderr",
     async () => {
