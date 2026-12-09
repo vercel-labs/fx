@@ -14,6 +14,11 @@ on:
         options:
           - dev
           - stable
+      tag:
+        description: Release tag to publish from, such as v0.0.19 (stable only; empty uses main)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -51,13 +56,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.event.workflow_run.head_sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || 'main') || github.event.workflow_run.head_sha }}
 
       - name: Resolve channel and version
         id: metadata
         env:
           EVENT_NAME: ${{ github.event_name }}
           REQUESTED_CHANNEL: ${{ inputs.channel }}
+          REQUESTED_TAG: ${{ inputs.tag }}
           WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
           WORKFLOW_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
@@ -79,6 +85,16 @@ jobs:
           if ! [[ "$BASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::src/main.zig version is not strict SemVer"
             exit 1
+          fi
+          if [ -n "${REQUESTED_TAG:-}" ]; then
+            if [ "$CHANNEL" != "stable" ]; then
+              echo "::error::The tag input is only for the stable channel"
+              exit 1
+            fi
+            if [ "$REQUESTED_TAG" != "v${BASE_VERSION}" ]; then
+              echo "::error::Tag ${REQUESTED_TAG} does not match src/main.zig version ${BASE_VERSION}"
+              exit 1
+            fi
           fi
           SHOULD_PUBLISH=true
           if [ "$CHANNEL" = "stable" ]; then

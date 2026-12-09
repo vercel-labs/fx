@@ -82,8 +82,6 @@ pub const SessionPicker = struct {
     selected: usize = 0,
     window_start: usize = 0,
     scope: SessionPickerScope = .current_workspace,
-    query_buf: [256]u8 = undefined,
-    query_len: usize = 0,
     selection_failure: ?session_catalog.ResumeFailure = null,
 
     pub fn deinit(self: *SessionPicker, alloc: Allocator) void {
@@ -105,10 +103,10 @@ pub const SessionPicker = struct {
         try self.summaries.append(alloc, summary);
     }
 
-    pub fn selectedId(self: *const SessionPicker) ?[]const u8 {
+    pub fn selectedId(self: *const SessionPicker, query: []const u8) ?[]const u8 {
         if (!self.active or self.load_state != .ready) return null;
-        if (self.selected >= self.filteredItemCount()) return null;
-        const summary = session_catalog.summaryAt(self.summaries.items, self.query(), self.selected) orelse return null;
+        if (self.selected >= self.filteredItemCount(query)) return null;
+        const summary = session_catalog.summaryAt(self.summaries.items, query, self.selected) orelse return null;
         return summary.id;
     }
 
@@ -116,40 +114,34 @@ pub const SessionPicker = struct {
         return self.active and self.load_state == .loading;
     }
 
-    pub fn query(self: *const SessionPicker) []const u8 {
-        return self.query_buf[0..self.query_len];
-    }
-
-    pub fn setQuery(self: *SessionPicker, query_text: []const u8) void {
-        const len = @min(query_text.len, self.query_buf.len);
-        if (len > 0) @memmove(self.query_buf[0..len], query_text[0..len]);
-        self.query_len = len;
+    /// The search changed, so the highlight goes back to the first match.
+    pub fn resetForQuery(self: *SessionPicker) void {
         self.selected = 0;
         self.window_start = 0;
         self.selection_failure = null;
     }
 
-    pub fn filteredItemCount(self: *const SessionPicker) usize {
-        return session_catalog.filteredCount(self.summaries.items, self.query());
+    pub fn filteredItemCount(self: *const SessionPicker, query: []const u8) usize {
+        return session_catalog.filteredCount(self.summaries.items, query);
     }
 
-    pub fn navigationItemCount(self: *const SessionPicker) usize {
-        return self.filteredItemCount() + @intFromBool(self.has_more);
+    pub fn navigationItemCount(self: *const SessionPicker, query: []const u8) usize {
+        return self.filteredItemCount(query) + @intFromBool(self.has_more);
     }
 
-    pub fn isLoadMoreSelected(self: *const SessionPicker) bool {
+    pub fn isLoadMoreSelected(self: *const SessionPicker, query: []const u8) bool {
         return self.active and self.load_state == .ready and self.has_more and
-            self.selected == self.filteredItemCount();
+            self.selected == self.filteredItemCount(query);
     }
 
-    pub fn moveVisibleItems(self: *SessionPicker, delta: i32, visible_items: u16) bool {
+    pub fn moveVisibleItems(self: *SessionPicker, query: []const u8, delta: i32, visible_items: u16) bool {
         if (!self.active or self.load_state != .ready) return false;
         self.selection_failure = null;
-        const count = self.navigationItemCount();
+        const count = self.navigationItemCount(query);
         if (count == 0) return true;
         // The move starts from the window these rows draw, which differs
         // from `window_start` when it was set for more rows.
-        self.syncWindowStart(visible_items);
+        self.syncWindowStart(query, visible_items);
         // Clamp at both ends instead of wrapping: at the top the selection
         // stays on the first session, at the bottom on the last row.
         const current: i32 = @intCast(self.selected % count);
@@ -157,12 +149,12 @@ pub const SessionPicker = struct {
         if (next < 0) next = 0;
         if (next >= @as(i32, @intCast(count))) next = @as(i32, @intCast(count)) - 1;
         self.selected = @intCast(next);
-        self.syncWindowStart(visible_items);
+        self.syncWindowStart(query, visible_items);
         return true;
     }
 
-    pub fn syncWindowStart(self: *SessionPicker, visible_items: u16) void {
-        const session_count = self.filteredItemCount();
+    pub fn syncWindowStart(self: *SessionPicker, query: []const u8, visible_items: u16) void {
+        const session_count = self.filteredItemCount(query);
         const action_items: u16 = @intFromBool(self.has_more and visible_items > 0);
         const visible_sessions = visible_items -| action_items;
         if (session_count == 0 or visible_sessions == 0) {
@@ -358,19 +350,20 @@ pub fn applySessionPickerCatalogPage(
     alloc: Allocator,
     cache: *const SessionPickerCatalogCache,
     workspace_root: []const u8,
+    query: []const u8,
     continuation: ?session_store.ResumableSessionContinuation,
     limit: usize,
     append: bool,
 ) !void {
     const workspace = if (picker.scope == .current_workspace) workspace_root else null;
-    // Pages hold only the sessions the search lists, so the search reaches
-    // the whole catalog and "Load more" appears only while matches remain.
-    const query = picker.query();
+    // Pages hold only the sessions `query`, the composer text, lists, so the
+    // search reaches the whole catalog and "Load more" appears only while
+    // matches remain.
     var selected_index: ?usize = null;
     var page_limit = limit;
     if (!append) {
         page_limit = @max(page_limit, picker.summaries.items.len);
-        if (picker.selectedId()) |selected_id| {
+        if (picker.selectedId(query)) |selected_id| {
             var index: usize = 0;
             const listed = session_catalog.pickerFilter(cache.catalog.summaries.items, workspace, query, .resumable);
             for (cache.catalog.summaries.items, 0..) |summary, position| {
@@ -401,7 +394,7 @@ pub fn applySessionPickerCatalogPage(
         };
     } else null;
     defer if (next) |*value| value.deinit(alloc);
-    const previous_filtered_count = picker.filteredItemCount();
+    const previous_filtered_count = picker.filteredItemCount(query);
     const selected_load_more = append and
         picker.selected == previous_filtered_count;
     if (append) {
@@ -417,12 +410,12 @@ pub fn applySessionPickerCatalogPage(
     picker.load_state = .ready;
     if (!append) {
         if (selected_index) |index| picker.selected = index;
-        picker.selected = @min(picker.selected, picker.filteredItemCount() -| 1);
+        picker.selected = @min(picker.selected, picker.filteredItemCount(query) -| 1);
         picker.window_start = @min(picker.window_start, picker.selected);
     } else if (selected_load_more) {
         picker.selected = selectionAfterLoadedPage(
             previous_filtered_count,
-            picker.filteredItemCount(),
+            picker.filteredItemCount(query),
             picker.has_more,
         );
     }
@@ -1215,12 +1208,15 @@ pub const FolderRelaunch = struct {
     }
 
     /// The restarted fx's flags: this launch's own (`launch_args`, such as
-    /// `--ask` or `--model=x`), then the permission mode the person works in
-    /// now, which wins. A restart then never trades a stricter mode, from a
-    /// flag or from this session, for a saved or inherited one. Caller owns
-    /// the words.
-    pub fn restartArgs(alloc: Allocator, launch_args: []const []const u8, mode: types.PermissionMode) ![][]u8 {
-        const words = try alloc.alloc([]u8, launch_args.len + 1);
+    /// `--ask` or `--model=x`), then `chosen_mode`, the mode the person
+    /// chose in this run, which wins. A chosen mode then survives the
+    /// restart. When the person chose none, the restart names none, and the
+    /// new fx takes the mode as `fx --resume <id>` there would, with the
+    /// session's own profile: a mode fx only started in never overrides
+    /// that profile's. Caller owns the words.
+    pub fn restartArgs(alloc: Allocator, launch_args: []const []const u8, chosen_mode: ?types.PermissionMode) ![][]u8 {
+        const mode_words: usize = if (chosen_mode != null) 1 else 0;
+        const words = try alloc.alloc([]u8, launch_args.len + mode_words);
         var filled: usize = 0;
         errdefer {
             for (words[0..filled]) |word| alloc.free(word);
@@ -1230,8 +1226,10 @@ pub const FolderRelaunch = struct {
             words[filled] = try alloc.dupe(u8, arg);
             filled += 1;
         }
-        words[filled] = try std.mem.concat(alloc, u8, &.{ "--permission-mode=", mode.label() });
-        filled += 1;
+        if (chosen_mode) |mode| {
+            words[filled] = try std.mem.concat(alloc, u8, &.{ "--permission-mode=", mode.label() });
+            filled += 1;
+        }
         return words;
     }
 
@@ -1273,7 +1271,7 @@ test "the folder restart waits for no work: it is refused while another instance
     try std.testing.expectError(error.NameTooLong, FolderRelaunch.init(&long, "abc123"));
 }
 
-test "the folder restart starts fx with the launch's flags and the permission mode in use now, which wins (D112)" {
+test "the folder restart starts fx with the launch's flags and the mode the person chose, which wins (D112)" {
     const alloc = std.testing.allocator;
     var relaunch = try FolderRelaunch.init("/a/b", "abc123");
     defer relaunch.deinit(alloc);
@@ -1284,15 +1282,15 @@ test "the folder restart starts fx with the launch's flags and the permission mo
     try std.testing.expectEqual(expected.len, argv.len);
     for (expected, argv) |want, got| try std.testing.expectEqualStrings(want, got);
 
-    // A launch with no flags still names the mode, so a saved full access
-    // never replaces the ask the person works in.
+    // A mode the person did not choose is not named, so the session's own
+    // profile decides it in the new fx, as `fx --resume <id>` there would.
     var bare = try FolderRelaunch.init("/a/b", "abc123");
     defer bare.deinit(alloc);
-    bare.args = try FolderRelaunch.restartArgs(alloc, &.{}, .auto);
+    bare.args = try FolderRelaunch.restartArgs(alloc, &.{}, null);
     const bare_argv = try bare.argv(alloc, "/bin/fx");
     defer alloc.free(bare_argv);
-    try std.testing.expectEqual(@as(usize, 4), bare_argv.len);
-    try std.testing.expectEqualStrings("--permission-mode=auto", bare_argv[1]);
+    try std.testing.expectEqual(@as(usize, 3), bare_argv.len);
+    try std.testing.expectEqualStrings("--resume", bare_argv[1]);
 }
 
 pub const TitleGenerationLoad = struct {
@@ -2263,6 +2261,26 @@ pub const Persistence = struct {
         return owned;
     }
 };
+
+test "the session picker filters with the whole composer text, past 256 bytes" {
+    const workspace = "/w/" ++ text_utils.repeat("a", 300);
+    var picker: SessionPicker = .{ .active = true, .load_state = .ready };
+    try picker.summaries.append(std.testing.allocator, .{
+        .id = try std.testing.allocator.dupe(u8, "long"),
+        .workspace_root = try std.testing.allocator.dupe(u8, workspace),
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+        .conversation_language = .literal("en"),
+        .history_len = 1,
+    });
+    defer picker.deinit(std.testing.allocator);
+
+    const prefix = workspace[0..256];
+    try std.testing.expectEqual(@as(usize, 1), picker.filteredItemCount(prefix));
+    try std.testing.expectEqualStrings("long", picker.selectedId(prefix).?);
+    try std.testing.expectEqual(@as(usize, 0), picker.filteredItemCount(prefix ++ "zz"));
+    try std.testing.expect(picker.selectedId(prefix ++ "zz") == null);
+}
 
 test "persistence in-place initialization preserves empty ownership" {
     var persistence: Persistence = undefined;

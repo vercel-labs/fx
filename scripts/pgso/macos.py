@@ -14,7 +14,7 @@ import posixpath
 import re
 from collections.abc import Mapping, Sequence
 
-from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, resolved, sha256_file
 from scripts.pgso.pipeline import (
     _OUTLINED_IR_CALL,
     PipelinePaths,
@@ -39,6 +39,12 @@ CONTROL_BUILD_FLAGS: tuple[str, ...] = ()
 # Apple ld's dead-code stripping for `zig cc` links.
 ZIG_CC_LINK_FLAGS = ("-Wl,-dead_strip",)
 STARTUP_SCENARIOS: tuple[str, ...] = ()
+STARTUP_EXCLUDE_SCENARIOS: tuple[str, ...] = (
+    "direct-help",
+    "direct-version",
+    "direct-status",
+    "direct-sessions",
+)
 
 
 def external_control_strip_argv(
@@ -84,7 +90,7 @@ def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
         raise PgsoError("invalid Zig library directory") from error
     if not lib_dir.is_absolute():
         raise PgsoError("Zig library directory must be absolute")
-    sdk = (lib_dir / "libc" / "darwin").resolve()
+    sdk = resolved(lib_dir / "libc" / "darwin", "Zig macOS libc folder")
     stub = sdk / "libSystem.tbd"
     try:
         missing = not checked_is_file(stub) or stub.stat().st_size == 0
@@ -133,7 +139,7 @@ def discover_tools(zig_path: pathlib.Path, clang: pathlib.Path) -> tuple[Tools, 
         (str(xcrun), "--sdk", "macosx", "--show-sdk-path"),
         "macOS SDK path",
     )
-    sdk = pathlib.Path(sdk_output).expanduser().resolve()
+    sdk = resolved(pathlib.Path(sdk_output).expanduser(), "macOS SDK")
     try:
         found = checked_is_dir(sdk)
     except OSError as error:
@@ -352,6 +358,11 @@ def map_temporal_symbols(
     addresses: set[int] = set()
     bindings: list[dict[str, object]] = []
     unmapped: list[str] = []
+    # Apple ld matches an order file line to a symbol only when the name is
+    # printable ASCII; it lays out any other ordered name last, after every
+    # ordered function, and the order check then fails. Such a name, like a
+    # cold_blob instance that holds raw blob bytes, keeps its normal place.
+    unorderable: list[str] = []
     for name in names:
         candidates = tuple(
             value for value in ("_" + name, "l_" + name) if value in symbols
@@ -365,6 +376,9 @@ def map_temporal_symbols(
         selected = candidates[0]
         if any(character in selected for character in ("\r", "\n", "\0")):
             raise PgsoError("unrepresentable temporal symbol")
+        if not (selected.isascii() and selected.isprintable()):
+            unorderable.append(selected)
+            continue
         address = symbols[selected]
         bindings.append({
             "profile_name": name,
@@ -381,6 +395,7 @@ def map_temporal_symbols(
         "profile_functions": len(names),
         "bindings": bindings,
         "unmapped_symbols": unmapped,
+        "unorderable_symbols": unorderable,
     }
 
 
@@ -944,7 +959,7 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 
 def public_api_flags(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
     """The symbols the outlined-IR cleanup keeps external."""
-    return ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",)
+    return ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro",)
 
 
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:

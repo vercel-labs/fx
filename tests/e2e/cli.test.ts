@@ -10685,7 +10685,7 @@ describe("cli: ask input validation", () => {
       });
     });
     try {
-      const env = fxChildEnv({
+      const env = {
         HOME: home,
         FX_HOME: join(home, ".fx"),
         AI_GATEWAY_API_KEY: "override-fake-gateway-key",
@@ -10697,7 +10697,7 @@ describe("cli: ask input validation", () => {
         FX_GATEWAY_BASE_URL: gateway.baseUrl,
         FX_GATEWAY_CHAT_URL: gateway.chatUrl,
         FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
-      });
+      };
       const result = await runFx(["ask", "--json", "Delegate one reply."], { cwd: home, env, timeoutMs: 60_000 });
       expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
       expect(gateway.requests.filter((request) => request.body.includes("You are the subagent"))).toHaveLength(0);
@@ -10722,7 +10722,7 @@ describe("cli: ask input validation", () => {
       return fakeGatewayToolCall("refused_write_1", "write_file", { path: target, content: "written\n" });
     });
     try {
-      const env = fxChildEnv({
+      const env = {
         HOME: home,
         FX_HOME: join(home, ".fx"),
         AI_GATEWAY_API_KEY: "refused-write-fake-gateway-key",
@@ -10736,7 +10736,7 @@ describe("cli: ask input validation", () => {
         FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
         // Every write of the turn's running tool calls fails as a full disk fails it.
         FX_TEST_SESSION_TOOL_CALLS_FAIL: "1",
-      });
+      };
       const result = await runFx(["ask", "--json", "Write the file."], { cwd: home, env, timeoutMs: 60_000 });
       expect(existsSync(target)).toBe(false);
       expect(gateway.requests.filter((request) => request.body.includes("refused_write_1"))).toHaveLength(0);
@@ -10766,7 +10766,7 @@ describe("cli: ask input validation", () => {
       });
     });
     try {
-      const env = fxChildEnv({
+      const env = {
         HOME: home,
         FX_HOME: join(home, ".fx"),
         AI_GATEWAY_API_KEY: "profile-fake-gateway-key",
@@ -10778,7 +10778,7 @@ describe("cli: ask input validation", () => {
         FX_GATEWAY_BASE_URL: gateway.baseUrl,
         FX_GATEWAY_CHAT_URL: gateway.chatUrl,
         FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
-      });
+      };
       const result = await runFx(["ask", "--json", "Delegate one reply."], { cwd: home, env, timeoutMs: 60_000 });
       expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
       expect(gateway.requests.filter((request) => request.body.includes("You are the subagent"))).toHaveLength(0);
@@ -10803,7 +10803,7 @@ describe("cli: ask input validation", () => {
       });
     });
     try {
-      const env = fxChildEnv({
+      const env = {
         HOME: home,
         FX_HOME: join(home, ".fx"),
         AI_GATEWAY_API_KEY: "trace-fake-gateway-key",
@@ -10815,7 +10815,7 @@ describe("cli: ask input validation", () => {
         FX_GATEWAY_BASE_URL: gateway.baseUrl,
         FX_GATEWAY_CHAT_URL: gateway.chatUrl,
         FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
-      });
+      };
       const result = await runFx(["ask", "--json", "Delegate one reply."], { cwd: home, env, timeoutMs: 60_000 });
       expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
       const parsed = JSON.parse(result.stdout);
@@ -10870,7 +10870,7 @@ describe("cli: ask input validation", () => {
         return fakeGatewayToolCall("main_ids", "shell", { request: report });
       });
       try {
-        const env = fxChildEnv({
+        const env = {
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "ids-fake-gateway-key",
@@ -10887,7 +10887,7 @@ describe("cli: ask input validation", () => {
           FX_SESSION_ID: "outer-session",
           FX_AGENT: "outer-agent",
           FX_PARENT_SESSION_ID: "outer-parent",
-        });
+        };
         const result = await runFx(["ask", "--json", "Report the ids, then delegate."], { cwd: home, env, timeoutMs: 60_000 });
         expect({ code: result.code, stderr: result.stderr, options }).toMatchObject({ code: 0 });
         const mainId: string = JSON.parse(result.stdout).session_id;
@@ -10922,7 +10922,7 @@ describe("cli: ask input validation", () => {
         fakeGatewayFinalText("PARENT_IDS_DONE\n"),
       ]);
       try {
-        const env = fxChildEnv({
+        const env = {
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "parent-ids-fake-gateway-key",
@@ -10935,7 +10935,7 @@ describe("cli: ask input validation", () => {
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
           ...inherited,
-        });
+        };
         const result = await runFx(["ask", "--json", "Report the outer chat."], { cwd: home, env, timeoutMs: 60_000 });
         expect({ name, code: result.code, stderr: result.stderr }).toMatchObject({ name, code: 0 });
         const bodies = gateway.requests.map((request) => request.body).join("\n");
@@ -10965,7 +10965,7 @@ describe("cli: ask input validation", () => {
         fakeGatewayFinalText("FX_BIN_DONE\n"),
       ]);
       try {
-        const env = fxChildEnv({
+        const env = {
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "fx-bin-fake-gateway-key",
@@ -10979,7 +10979,7 @@ describe("cli: ask input validation", () => {
           FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
           // The outer fx's, which no command may see.
           FX_BIN: "/outer/fx",
-        });
+        };
         const result = await runFx(["ask", "--json", "Report the fx binary."], { cwd: home, env, timeoutMs: 60_000 });
         expect({ options, code: result.code, stderr: result.stderr }).toMatchObject({ options, code: 0 });
         const output = readFileSync(report, "utf8");

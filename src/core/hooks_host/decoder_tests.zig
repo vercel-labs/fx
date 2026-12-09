@@ -99,7 +99,7 @@ fn fuzzCompile(_: void, smith: *testing.Smith) !void {
 test "a hook's stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes" {
     const fuzz_seed = @import("fuzz_seed");
     // Each stdout with no stderr and the first of each choice, then with stderr, a block on failure,
-    // exit code 2 and one level less, then with empty stderr, a Stop and the larger limit.
+    // exit code 2 and the engine's default limit, then with empty stderr, a Stop and the larger limit.
     const tails: []const []const fuzz_seed.Read = comptime &.{ &.{}, &.{ .{ .bytes = "oops\nmore" }, fuzz_seed.value(u8, 0), fuzz_seed.value(u8, 1), fuzz_seed.value(u8, 2), fuzz_seed.value(u8, 1) }, &.{ .{ .bytes = "" }, fuzz_seed.value(u8, 1), fuzz_seed.value(u8, 0), fuzz_seed.value(u8, 0), fuzz_seed.value(u8, 2) } };
     const seeds = fuzz_seed.slicesThen(.{ "", "{\"decision\":\"block\",\"reason\":\"no\"}", "plain context" }, tails);
     try fuzz_seed.expectSeedsReadWhole({}, fuzzReadOutput, &seeds);
@@ -123,7 +123,7 @@ fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
     const name = names[smith.value(u8) % names.len];
     const on_failure: answer.OnFailure = if ((smith.value(u8) & 1) == 0) .proceed else .block;
     const code = smith.value(u8);
-    // The caller's limit: the engine's default, one level less, or a larger one that the engine must clamp.
+    // The caller's limit: one level less than the engine's default, the default, or a larger one that the engine must clamp.
     const depth_limits = [_]usize{ 255, 256, 300 };
     const updated_input_max_depth = depth_limits[smith.value(u8) % depth_limits.len];
 

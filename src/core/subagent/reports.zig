@@ -295,6 +295,15 @@ pub fn traceTaken(alloc: Allocator, ctx: debug_trace.TraceContext, text: []const
     debug_trace.eventf("mailbox", "deliver", ctx, "from={s} kind=report work={s}", .{ parsed.value.child_id, parsed.value.work_id });
 }
 
+/// Frees a sender that the text should not name before the test fails, so
+/// the failure is not hidden in a leak report.
+fn expectNoSender(alloc: Allocator, text: []const u8) !void {
+    if (try agent_frame.reportSender(alloc, text)) |sender| {
+        sender.deinit();
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "a report's sender is read back from its frame, and other text has none" {
     const alloc = std.testing.allocator;
     const text = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .completed, .output = "done" }, 4096);
@@ -311,13 +320,13 @@ test "a report's sender is read back from its frame, and other text has none" {
     defer alloc.free(notice);
     try std.testing.expect(agent_frame.isFrame(notice));
     try std.testing.expect(std.mem.find(u8, notice, "\"dropped\":2") != null);
-    try std.testing.expect((try agent_frame.reportSender(alloc, notice)) == null);
+    try expectNoSender(alloc, notice);
 
     const note = try messageText(alloc, "reviewer", "c1", "a question", 4096, null, &.{});
     defer alloc.free(note);
     try std.testing.expect(agent_frame.isFrame(note));
-    try std.testing.expect((try agent_frame.reportSender(alloc, note)) == null);
-    try std.testing.expect((try agent_frame.reportSender(alloc, "typed by the user")) == null);
+    try expectNoSender(alloc, note);
+    try expectNoSender(alloc, "typed by the user");
 }
 
 test "traceTaken skips report frame parsing when mailbox scope is disabled or filtered out" {
@@ -451,8 +460,8 @@ test "a frame whose agent, outcome, output or message is an array of numbers dra
     // A report's sender reads the same way.
     const sender = (try agent_frame.reportSender(alloc, header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n")).?;
     sender.deinit();
-    try std.testing.expect(try agent_frame.reportSender(alloc, header ++ "{\"child_id\":[99,49],\"work_id\":\"w1\"}\n") == null);
-    try std.testing.expect(try agent_frame.reportSender(alloc, header ++ "{\"child_id\":\"c1\",\"work_id\":[119,49]}\n") == null);
+    try expectNoSender(alloc, header ++ "{\"child_id\":[99,49],\"work_id\":\"w1\"}\n");
+    try expectNoSender(alloc, header ++ "{\"child_id\":\"c1\",\"work_id\":[119,49]}\n");
 }
 
 test "a monitor's event draws as a message from the monitor" {
@@ -692,11 +701,11 @@ fn fuzzSender(_: void, smith: *std.testing.Smith) !void {
     if (std.mem.trim(u8, after, " \t\r\n").len > 0) {
         const extended = try std.mem.concat(alloc, u8, &.{ report, after });
         defer alloc.free(extended);
-        try std.testing.expect(try agent_frame.reportSender(alloc, extended) == null);
+        try expectNoSender(alloc, extended);
     }
     const sent = try messageText(alloc, "reviewer", child_id, output, 4096, null, &.{});
     defer alloc.free(sent);
-    try std.testing.expect(try agent_frame.reportSender(alloc, sent) == null);
+    try expectNoSender(alloc, sent);
 }
 
 /// Inputs that read to their last byte: the report fx writes, read back for

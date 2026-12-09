@@ -34,7 +34,6 @@ pub const top_level_keys = shared_theme.top_level_keys;
 pub const color_slot_names = shared_theme.color_slot_names;
 pub const syntax_slot_names = shared_theme.syntax_slot_names;
 pub const writeSchema = schema.write;
-pub const schema_url = schema.url;
 pub const Found = source.Found;
 pub const resolveNamedFound = source.resolveNamedFound;
 pub const Catalog = catalog.Snapshot;

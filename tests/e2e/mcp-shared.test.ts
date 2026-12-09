@@ -137,11 +137,11 @@ function idleGateway(): Gateway {
 }
 
 /**
- * The owner lock's file name for a test build, as `names` in
+ * The owner's lock or socket file name for a test build, as `names` in
  * src/core/mcp_host/owner.zig makes it: the first 5 bytes of SHA-256 over the
  * wire version and the build, each after its length as 4 little-endian bytes.
  */
-function ownerLockName(build: string): string {
+function ownerFileName(build: string, ending: "lock" | "sock"): string {
   const wireSource = readFileSync(join(import.meta.dirname, "..", "..", "src", "core", "mcp_host", "owner_wire.zig"), "utf8");
   const wireVersion = /pub const version: u32 = (\d+);/.exec(wireSource)?.[1];
   if (!wireVersion) throw new Error("owner_wire.zig names no wire version");
@@ -152,7 +152,7 @@ function ownerLockName(build: string): string {
     hash.update(length);
     hash.update(part);
   }
-  return `mcp-owner-${hash.digest("hex").slice(0, 10)}.lock`;
+  return `mcp-owner-${hash.digest("hex").slice(0, 10)}.${ending}`;
 }
 
 /** Messages that start a server: its first request, in either protocol. */
@@ -603,7 +603,7 @@ describe("shared MCP servers", () => {
     const runDir = join(root.fxHome, "run");
     mkdirSync(runDir, { recursive: true, mode: 0o700 });
     const holder = Bun.spawn(
-      ["python3", "-c", "import fcntl, sys, time\nf = open(sys.argv[1], 'a')\nfcntl.flock(f, fcntl.LOCK_EX)\nprint('held', flush=True)\ntime.sleep(60)", join(runDir, ownerLockName(build))],
+      ["python3", "-c", "import fcntl, sys, time\nf = open(sys.argv[1], 'a')\nfcntl.flock(f, fcntl.LOCK_EX)\nprint('held', flush=True)\ntime.sleep(60)", join(runDir, ownerFileName(build, "lock"))],
       { stdout: "pipe", stderr: "inherit" },
     );
     cleanupPids.add(holder.pid);
@@ -681,6 +681,38 @@ describe("shared MCP servers", () => {
     expect(ownerPids(root.fxHome)).toEqual(owners);
     expect(serverStarts(root.wire).length).toBe(startsBefore);
   }, 60_000);
+
+  test("fx mcp list gives up on an owner that sends part of a frame and stalls, by its 500 ms, and starts no owner", async () => {
+    const root = createRoot("list-stall");
+    const build = "partial-frame";
+    const runDir = join(root.fxHome, "run");
+    mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    // A peer at this build's owner socket: it sends one byte of a frame's
+    // 4-byte header and then nothing, and holds the connection open.
+    let asked = 0;
+    const peer = Bun.listen({
+      unix: join(runDir, ownerFileName(build, "sock")),
+      socket: { open(socket) { asked += 1; socket.write(new Uint8Array([0])); }, data() {} },
+    });
+    try {
+      const listed = await runFx(["mcp", "list", "--json"], {
+        cwd: root.workspace,
+        env: { ...envFor(root, idleGateway()), FX_TEST_MCP_OWNER_BUILD: build },
+        timeoutMs: 10_000,
+      });
+      expect(listed.timedOut).toBe(false);
+      expect(listed.code, listed.stderr || listed.stdout).toBe(0);
+      expect(asked).toBe(1);
+      // The 500 ms peek, plus the list's own start, on a loaded runner.
+      expect(listed.elapsedMs).toBeLessThan(2_500);
+      const fixture = (JSON.parse(listed.stdout) as { servers: Array<{ name: string; status: string; tools: number | null }> }).servers.find((s) => s.name === "fixture");
+      expect(fixture).toMatchObject({ status: "idle", tools: null });
+      expect(ownerPids(root.fxHome)).toEqual([]);
+      expect(serverStarts(root.wire)).toHaveLength(0);
+    } finally {
+      peer.stop(true);
+    }
+  }, 30_000);
 
   test("the session connects as soon as the owner signals ready on its pipe", async () => {
     const root = createRoot("ready-trace");
