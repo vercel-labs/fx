@@ -124,6 +124,22 @@ pub fn toolCount(s: Status) ?usize {
     };
 }
 
+/// Whether the activity row counts the server: its row says "connecting", in its first connect attempt since fx
+/// loaded its config (`Status.first_connect`). An idle server, which fx connects on demand, does not count, nor one
+/// that waits to retry, needs a login, or failed, nor an attempt after a failed one: `/mcp` shows those.
+pub fn connecting(s: Status) bool {
+    return s.first_connect and wordOf(s) == .connecting;
+}
+
+/// How many of `statuses` fx is connecting now (`connecting`), for the activity row.
+pub fn connectingCount(statuses: []const Status) u16 {
+    var count: u16 = 0;
+    for (statuses) |s| {
+        if (connecting(s)) count +|= 1;
+    }
+    return count;
+}
+
 /// The status line's words for a server that waits on the person: its row words, the reason a login is needed
 /// included. Null when it waits on no one.
 pub fn attention(s: Status) ?Attention {
@@ -319,7 +335,37 @@ test "each status has one row, one JSON status, a login only when idle with one 
         try testing.expectEqualStrings(case.token, token(case.s));
         try testing.expectEqual(case.login, login(case.s));
         try testing.expectEqual(case.tools, toolCount(case.s));
+        // The activity row counts a server exactly when its row says "connecting", in its first attempt only.
+        var first = case.s;
+        first.first_connect = true;
+        try testing.expectEqual(std.mem.eql(u8, case.row, "connecting"), connecting(first));
+        var later = case.s;
+        later.first_connect = false;
+        try testing.expect(!connecting(later));
     }
+}
+
+test "the servers in their first connect attempt are counted, and an idle one or a later attempt is not" {
+    const statuses = [_]Status{
+        with(stdio, .{ .state = .connecting, .first_connect = true }),
+        with(http, .{ .state = .connecting, .signed_in = true, .first_connect = true }),
+        // An attempt after a failed one: /mcp still says connecting, and the row has left the server.
+        with(stdio, .{ .state = .connecting }),
+        // Idle: fx connects it on demand, so nothing waits for it now.
+        with(stdio, .{ .tools = 3, .tools_known = true }),
+        http,
+        // Kept by the shared owner, which this session joins on demand.
+        with(stdio, .{ .share_key = @as(?[32]u8, @splat(7)) }),
+        // It needs a login, waits to retry, failed, or config holds it: /mcp and the status line say so.
+        with(http, .{ .state = .connecting, .needs_login = true, .first_connect = true }),
+        with(stdio, .{ .state = .retrying }),
+        with(stdio, .{ .state = .failed, .last_error = "exited" }),
+        with(stdio, .{ .state = .waiting_for_approval }),
+        with(stdio, .{ .state = .ready, .tools = 1, .tools_known = true }),
+    };
+    try testing.expectEqual(@as(u16, 2), connectingCount(&statuses));
+    try testing.expectEqual(@as(u16, 0), connectingCount(statuses[2..]));
+    try testing.expectEqual(@as(u16, 0), connectingCount(&.{}));
 }
 
 test "no status says not started, and no JSON status is not_started or saved_login" {
