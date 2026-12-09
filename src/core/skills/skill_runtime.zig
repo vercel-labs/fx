@@ -3186,15 +3186,17 @@ pub const Runtime = struct {
         self.menu.close();
     }
 
-    /// Makes a `$` mention's menu follow the mention in `text`, the
-    /// composer after an edit: the menu searches with the name there now,
-    /// or closes when no `$` starts the mention any more. A menu that
-    /// `/skills` opened is left alone.
+    /// Makes a `$` mention's menu follow the mention in `text` and the
+    /// `cursor`, the composer after an edit or a cursor move: the menu
+    /// searches with the name there now, or closes when no `$` starts the
+    /// mention any more. A menu that `/skills` opened is left alone.
     ///
-    /// A `cursor` inside the name ends the query and the text a pick
-    /// replaces there, as the `@` query ends at the cursor, so a `$` typed
-    /// right before a word keeps that word. Elsewhere, as after a paste, the
-    /// whole name is the query (`SkillMenu.query`).
+    /// A `cursor` in the name ends the query and the text a pick replaces
+    /// there, as the `@` query ends at the cursor, so a `$` typed right
+    /// before a word keeps that word. A typed `$` list closes once the
+    /// cursor leaves the name, as the `@` list does. A pasted one keeps the
+    /// whole name as its query with the cursor elsewhere, as the paste
+    /// leaves it (`SkillMenu.query`).
     pub fn syncMentionMenu(self: *Runtime, text: []const u8, cursor: usize) void {
         if (!self.menu.active or !self.menu.origin.isMention()) return;
         const target = self.menu.target orelse return;
@@ -3204,8 +3206,12 @@ pub const Runtime = struct {
         }
         const name_start = target.start + 1;
         const name_end = skillTokenEnd(text, name_start);
-        const end = if (cursor >= name_start and cursor < name_end) cursor else name_end;
-        self.menu.target = .{ .start = target.start, .end = end };
+        const cursor_in_name = cursor >= name_start and cursor <= name_end;
+        if (!cursor_in_name and self.menu.origin == .dollar) {
+            self.closeMenu();
+            return;
+        }
+        self.menu.target = .{ .start = target.start, .end = if (cursor_in_name) cursor else name_end };
         self.menuTextChanged(text);
     }
 
@@ -5212,7 +5218,7 @@ test "a skills menu searches with the whole composer text, past 256 bytes" {
 
     // A `$` mention searches with the word after its `$` only.
     runtime.openMenuAt(.dollar, .{ .start = 4, .end = 5 }, "use $sho rest");
-    runtime.syncMentionMenu("use $sho rest", "use $sho rest".len);
+    runtime.syncMentionMenu("use $sho rest", "use $sho".len);
     try std.testing.expectEqualStrings("sho", runtime.menu.query("use $sho rest"));
     try std.testing.expectEqualStrings("short", runtime.selectedMenuSkill("use $sho rest").?.name);
 }
@@ -5267,6 +5273,27 @@ test "a mention menu's name ends at a cursor inside it, and is the whole name wi
         try std.testing.expectEqualStrings(case.query, runtime.menu.query(text));
         try std.testing.expectEqual("use $".len + case.query.len, runtime.menu.target.?.end);
     }
+}
+
+test "a typed $ list closes once the cursor leaves its name, and a pasted one keeps its whole name there" {
+    const skills = [_]Skill{staticSkill("managed", "managed skill", .global_fx)};
+    var runtime = Runtime{ .items = @constCast(&skills) };
+    const text = "use $man now";
+    for ([_]usize{ 0, "use ".len, "use $man ".len, text.len }) |cursor| {
+        runtime.openMenuAt(.dollar, .{ .start = "use ".len, .end = "use $man".len }, text);
+        runtime.syncMentionMenu(text, cursor);
+        try std.testing.expect(!runtime.menu.active);
+
+        runtime.openMenuAt(.paste, .{ .start = "use ".len, .end = "use $man".len }, text);
+        runtime.syncMentionMenu(text, cursor);
+        try std.testing.expectEqualStrings("man", runtime.menu.query(text));
+        try std.testing.expect(runtime.menuVisible(text));
+    }
+    runtime.openMenuAt(.dollar, .{ .start = "use ".len, .end = "use $".len }, text);
+    runtime.syncMentionMenu(text, "use $ma".len);
+    try std.testing.expectEqualStrings("ma", runtime.menu.query(text));
+    runtime.syncMentionMenu(text, "use $man".len);
+    try std.testing.expectEqualStrings("man", runtime.menu.query(text));
 }
 
 test "a mention menu closes once its query holds a byte that ends the mention" {

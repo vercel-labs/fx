@@ -410,6 +410,7 @@ pub fn Runtime(comptime App: type) type {
             }
             switch (action) {
                 .move => |intent| {
+                    const cursor_before = app.input_runtime.edit_state.cursor;
                     switch (intent.kind) {
                         .character_left => {
                             app.input_runtime.vertical_navigation.reset();
@@ -500,6 +501,8 @@ pub fn Runtime(comptime App: type) type {
                             if (app.input_runtime.edit_state.text_revision != revision) syncCatalogMenus(app, agent);
                         },
                     }
+                    // The cursor can enter or leave a `$` word.
+                    if (app.input_runtime.edit_state.cursor != cursor_before) syncSkillsMenu(app);
                     app.shell.render_requests.request(.footer);
                 },
                 .select_all => {
@@ -3771,15 +3774,23 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.help_menu.resetForQuery();
         }
 
+        /// The skills menu follows the composer. A `$` or pasted mention list
+        /// follows its text, its cursor, and the list hidden for it, after
+        /// every edit and cursor move, as the `@` list does, so the rows on
+        /// screen are the rows Enter takes from.
         fn syncSkillsMenu(app: *App) void {
             if (comptime !@hasField(App, "skills")) return;
-            if (openSkillMentionFromText(app)) return;
-            if (!app.skills.menu.active) return;
-            if (!app.skills.menu.origin.isMention()) {
-                app.skills.menuTextChanged(app.input_runtime.edit_state.input.items);
+            const editor = &app.input_runtime.edit_state;
+            if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
+                app.skills.menuTextChanged(editor.input.items);
                 return;
             }
-            app.skills.syncMentionMenu(app.input_runtime.edit_state.input.items, app.input_runtime.edit_state.cursor);
+            if (app.input_runtime.picker.isInlinePickerHidden(editor)) {
+                app.skills.closeMenu();
+                return;
+            }
+            if (openSkillMentionFromText(app)) return;
+            app.skills.syncMentionMenu(editor.input.items, editor.cursor);
         }
 
         /// The `$` word at the cursor shows the skill list, as an `@` path
@@ -7499,6 +7510,115 @@ test "app_input_runtime a $ draft that Down brings back after Up shows its skill
     try std.testing.expectEqualStrings("$sc", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expectEqualStrings("sc", app.skills.menu.query(app.input_runtime.edit_state.input.items));
+}
+
+const cursor_mention_skills = [_]skill_runtime.Skill{
+    .{ .name = "alpha-skill", .description = "", .path = "/tmp/alpha-skill/SKILL.md", .source = .global_fx },
+    .{ .name = "zig-best-practices", .description = "", .path = "/tmp/zig-best-practices/SKILL.md", .source = .global_fx },
+};
+
+/// Types `typed` into a composer that holds `tail` with the cursor at its start.
+fn typeMentionBefore(app: *RoutingFakeApp, typed: []const u8, tail: []const u8) !void {
+    app.skills.items = @constCast(&cursor_mention_skills);
+    try app.input_runtime.textReplacementState().replace(app.alloc, tail);
+    _ = app.input_runtime.edit_state.setCursor(0);
+    try feedRoutingBytes(app, typed);
+}
+
+test "app_input_runtime a history recall shows no $ list over a $ word, even while a $ list with no rows is open" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.skills.items = @constCast(&cursor_mention_skills);
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"$zig"});
+
+    try feedRoutingBytes(&app, "$zzzz");
+    try std.testing.expect(app.skills.menu.active);
+    try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+
+    try feedRoutingBytes(&app, "\x1b[H\x1b[A");
+    try std.testing.expectEqualStrings("$zig", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.edit_state.hiddenListReason().? == .history_recall);
+    try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
+    try std.testing.expectEqualStrings("$zig", app.submitted_prompt[0..app.submitted_prompt_len]);
+}
+
+test "app_input_runtime a $ list closes once the cursor leaves its word, and Enter sends the text" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    try typeMentionBefore(&app, "$z", " fix this");
+    try std.testing.expect(app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+
+    try feedRoutingBytes(&app, "\x1b[F!");
+    try std.testing.expectEqualStrings("$z fix this!", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
+    try std.testing.expectEqualStrings("$z fix this!", app.submitted_prompt[0..app.submitted_prompt_len]);
+}
+
+test "app_input_runtime a cursor move in a $ word moves the list's query with it, so Enter takes the row the list shows" {
+    const alloc = std.testing.allocator;
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try typeMentionBefore(&app, "$zig", "s tail");
+        const text = &app.input_runtime.edit_state.input;
+        try std.testing.expectEqualStrings("zig", app.skills.menu.query(text.items));
+        try std.testing.expectEqual(@as(usize, 1), app.skills.menuItemCount(text.items));
+
+        try feedRoutingBytes(&app, "\x1b[D\x1b[D\x1b[D");
+        try std.testing.expectEqualStrings("", app.skills.menu.query(text.items));
+        try std.testing.expectEqualStrings("alpha-skill", app.skills.selectedMenuSkill(text.items).?.name);
+
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
+        try std.testing.expectEqualStrings("$alpha-skill zigs tail", text.items);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try typeMentionBefore(&app, "$zig", "x tail");
+        try std.testing.expect(app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+
+        try feedRoutingBytes(&app, "\x1b[C");
+        try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+        try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
+        try std.testing.expectEqualStrings("$zigx tail", app.submitted_prompt[0..app.submitted_prompt_len]);
+    }
+    for ([_][]const u8{ "\x1b[H", "\x1b[F" }) |key| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try typeMentionBefore(&app, "$zig", "s tail");
+
+        try feedRoutingBytes(&app, key);
+        try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+    }
+}
+
+test "app_input_runtime a $ list Esc hid stays hidden while the cursor moves in its word" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try typeMentionBefore(&app, "$zig", "s tail");
+    try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 101);
+    try std.testing.expect(!app.skills.menu.active);
+
+    try feedRoutingBytes(&app, "\x1b[D\x1b[D\x1b[C");
+    try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 }
 
 test "app_input_runtime Tab and Right Arrow accept visible inline skill completions" {

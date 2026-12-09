@@ -7442,9 +7442,18 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
     { id: "openai/gpt-5.4", type: "language", released: 300, tags: ["tool-use"], context_window: 400_000 },
   ];
 
-  async function start(withGateway: boolean) {
+  async function start(withGateway: boolean, options: { replies?: string[]; history?: string } = {}) {
     const fixture = createSkillRankingFixture();
     writeFileSync(join(fixture.workspace, "notes-alpha.md"), "alpha\n");
+    if (options.history !== undefined) {
+      // Prompt history reads only a private profile folder and file.
+      chmodSync(join(fixture.home, ".fx"), 0o700);
+      writeFileSync(
+        join(fixture.home, ".fx", "history.jsonl"),
+        `${JSON.stringify({ schema_version: 1, timestamp_ms: 1, workspace_root: fixture.workspace, text: options.history })}\n`,
+        { mode: 0o600 },
+      );
+    }
     const env: Record<string, string | undefined> = {
       HOME: fixture.home,
       AI_GATEWAY_API_KEY: undefined,
@@ -7452,7 +7461,7 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
       FX_AUTO_UPGRADE: "0",
     };
     if (withGateway) {
-      gateway = startFakeGateway([], { models: escModels });
+      gateway = startFakeGateway((options.replies ?? []).map((reply) => fakeGatewayFinalText(reply)), { models: escModels });
       Object.assign(env, {
         AI_GATEWAY_API_KEY: "fake-esc-key",
         FX_GATEWAY_BASE_URL: gateway.baseUrl,
@@ -7595,6 +7604,161 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
       await open.waitForPane((pane) => composerContains(pane, "ESC_HISTORY_ENTRY"), 5_000);
       await open.sendKeys("Down");
       await open.waitForPane((pane) => composerContains(pane, "$zig") && listRow(pane, "zig-best-practices"), 5_000);
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  const skillNames = ["zig-best-practices", "workflow-helper"];
+
+  // The skill whose row draws in the selected style. tmux carries a style
+  // from one line to the next, so it is read from every SGR since a reset.
+  function highlightedSkill(escapes: string): string {
+    let style = "";
+    for (const line of escapes.split("\n")) {
+      for (const part of line.split(/(\x1b\[[0-9;]*m)/)) {
+        if (part.startsWith("\x1b[")) {
+          style = part === "\x1b[0m" || part === "\x1b[m" ? "" : style + part;
+          continue;
+        }
+        const name = skillNames.find((candidate) => part.trimStart().startsWith(candidate));
+        if (name && style.includes("\x1b[1m") && style.includes("38;5;255")) return name;
+      }
+    }
+    return "";
+  }
+
+  const firstListedSkill = (pane: string) =>
+    pane
+      .split("\n")
+      .filter((line) => !isComposerLine(line))
+      .map((line) => skillNames.find((name) => line.trimStart().startsWith(name)))
+      .find((name) => name !== undefined);
+
+  // The list reorders for its query in the frame that moves the highlight.
+  async function waitForListHighlighting(open: TmuxSession, expected: string) {
+    await open.waitForPane((pane) => firstListedSkill(pane) === expected, 5_000);
+    expect(highlightedSkill(await open.capturePaneEscapes())).toBe(expected);
+  }
+
+  // The prompt the fake gateway was sent, after the turn that answers it ends.
+  async function waitForSentPrompt(open: TmuxSession, reply: string, prompt: string) {
+    await open.waitForReplyAndTurnEnd(reply, 15_000);
+    expect(gateway!.requests.map((request) => gatewayPromptText(request.body)).some((text) => text.includes(prompt))).toBe(true);
+  }
+
+  test(
+    "a history recall shows no $ list until an edit, even while a $ list with no rows is open",
+    async () => {
+      const { fixture, open } = await start(true, { replies: ["RECALL_SENT"], history: "$zig" });
+      await open.sendLiteralText("$zzzz");
+      await open.waitForPane((pane) => composerContains(pane, "$zzzz"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendKeys("Up");
+      const recalled = await open.waitForPane((pane) => composerContains(pane, "$zig") && !composerContains(pane, "$zzzz"), 5_000);
+      expect(listRow(recalled, "zig-best-practices")).toBe(false);
+      await open.sendKeys("Enter");
+      await waitForSentPrompt(open, "RECALL_SENT", "$zig");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a $ list typed before text closes once the cursor leaves its word, and Enter sends the text",
+    async () => {
+      const { fixture, open } = await start(true, { replies: ["MID_TEXT_SENT"] });
+      await open.sendLiteralText(" fix this");
+      await open.waitForPane((pane) => composerContains(pane, " fix this"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$z");
+      await open.waitForPane((pane) => composerContains(pane, "$z fix this") && listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("End");
+      await open.sendLiteralText("!");
+      await open.waitForPane((pane) => composerContains(pane, "$z fix this!") && !listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("Enter");
+      await waitForSentPrompt(open, "MID_TEXT_SENT", "$z fix this!");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a cursor move in a $ word moves the list's query with it, so Enter takes the row it highlights",
+    async () => {
+      const { fixture, open } = await start(false);
+      await open.sendLiteralText("s tail");
+      await open.waitForPane((pane) => composerContains(pane, "s tail"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$zig");
+      await open.waitForPane((pane) => composerContains(pane, "$zigs tail"), 5_000);
+      await waitForListHighlighting(open, "zig-best-practices");
+      // `$|zigs tail`: the query is empty, so the list starts at the fx skill.
+      for (let step = 0; step < 3; step += 1) await open.sendKeys("Left");
+      await waitForListHighlighting(open, "workflow-helper");
+      // The bound skill draws as its name, without the `$`.
+      await open.sendKeys("Enter");
+      await open.waitForPane(
+        (pane) => composerContains(pane, "workflow-helper zigs tail") && !listRow(pane, "workflow-helper"),
+        5_000,
+      );
+      // Ctrl+U in `quit` clears only the text before the cursor.
+      await open.sendKeys("End");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a cursor move that leaves a $ word's matches closes the list, so Enter sends the text",
+    async () => {
+      const { fixture, open } = await start(true, { replies: ["RIGHT_SENT"] });
+      await open.sendLiteralText("x tail");
+      await open.waitForPane((pane) => composerContains(pane, "x tail"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$zig");
+      await open.waitForPane((pane) => composerContains(pane, "$zigx tail") && listRow(pane, "zig-best-practices"), 5_000);
+      // `$zigx| tail` matches no skill.
+      await open.sendKeys("Right");
+      await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("Enter");
+      await waitForSentPrompt(open, "RIGHT_SENT", "$zigx tail");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "the $ list follows the cursor as the @ list does, and a list Esc hid stays hidden while the cursor moves",
+    async () => {
+      const { fixture, open } = await start(false);
+      await open.sendLiteralText("x tail");
+      await open.waitForPane((pane) => composerContains(pane, "x tail"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$zig");
+      await open.waitForPane((pane) => listRow(pane, "zig-best-practices"), 5_000);
+      for (const [leave, back] of [["Home", "Right"], ["End", "C-a"], ["C-e", "C-a"]] as const) {
+        await open.sendKeys(leave);
+        await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
+        await open.sendKeys(back);
+        if (back === "C-a") await open.sendKeys("Right");
+        await open.waitForPane((pane) => listRow(pane, "zig-best-practices"), 5_000);
+      }
+      // `$|zigx tail`
+      const afterDollar = await open.waitForCursor(() => true);
+      await open.sendKeys("Escape");
+      await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("Right");
+      await open.sendKeys("Right");
+      await open.sendKeys("Left");
+      // fx draws the frame before it places the cursor.
+      await open.waitForCursor((at) => at.row === afterDollar.row && at.col === afterDollar.col + 1);
+      expect(listRow(await open.capturePane(), "zig-best-practices")).toBe(false);
+      // `$|igx tail`: the edit shows the list again.
+      await open.sendKeys("BSpace");
+      await open.waitForPane((pane) => composerContains(pane, "$igx tail") && listRow(pane, "zig-best-practices"), 5_000);
+      // Ctrl+U in `quit` clears only the text before the cursor.
+      await open.sendKeys("End");
       await quit(open, fixture);
     },
     TEST_TIMEOUT,
