@@ -850,6 +850,22 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             allowed_in=tuple(("src/ui/transcript/runtime.zig", name) for name in TRANSCRIPT_DETAIL_SETTERS),
         ),
     ),
+    "transcript-derived": (
+        FrontDoor(
+            "src/ui/transcript/derived",
+            "derived.zig",
+            "Only src/ui/transcript/derived/derived.zig may be imported from outside the transcript's derived state:",
+        ),
+        OwnImports(
+            "src/ui/transcript/derived",
+            "The transcript's derived state may import only std, the transcript entries, and the tool-group projection:",
+            paths=(
+                "src/ui/render_engine/transcript_blocks.zig",
+                "src/ui/transcript/tool_group_projection.zig",
+                "src/core/shared/testing_allocator.zig",
+            ),
+        ),
+    ),
     "capability-resolver": (
         Scan(
             "src",

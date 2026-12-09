@@ -21,6 +21,7 @@ const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
 const render_engine = @import("../render_engine.zig");
 const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+const derived = @import("derived/derived.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -297,7 +298,17 @@ pub fn removeFoldedCommandBlock(shell: anytype, alloc: Allocator, index: usize) 
     }
 }
 
+/// Notes that the block at `index` changes, and with it the entries it shows
+/// (`derived/derived.zig`).
+fn noteBlock(shell: anytype, index: usize) void {
+    const block = &shell.notebook.command_output_blocks.items[index];
+    if (block.entry_id) |id| derived.noteEntryId(&shell.notebook, id);
+    if (block.live_entry_ids.items.len > 0) derived.noteEntryId(&shell.notebook, block.live_entry_ids.items[0]);
+    if (block.source_entry_ids.items.len > 0) derived.noteEntryId(&shell.notebook, block.source_entry_ids.items[0]);
+}
+
 pub fn removeCommandOutputBlock(shell: anytype, alloc: Allocator, index: usize) void {
+    noteBlock(shell, index);
     var block = shell.notebook.command_output_blocks.orderedRemove(index);
     block.deinit(alloc);
 
@@ -532,6 +543,7 @@ fn applyPreparedCommandOutputMutationAt(
         ),
         .overflow_fragment => |block_index| blk: {
             std.debug.assert(block_index < shell.notebook.command_output_blocks.items.len);
+            noteBlock(shell, block_index);
             shell.notebook.command_output_blocks.items[block_index]
                 .overflow_record_visible[commandStreamIndex(stream)] = true;
             requestTranscriptPaint(
@@ -542,6 +554,7 @@ fn applyPreparedCommandOutputMutationAt(
         },
         .count_only => |prepared| blk: {
             std.debug.assert(prepared.block_index < shell.notebook.command_output_blocks.items.len);
+            noteBlock(shell, prepared.block_index);
             shell.notebook.command_output_blocks.items[prepared.block_index].total_lines +|=
                 prepared.record_count;
             requestTranscriptPaint(
@@ -574,6 +587,7 @@ fn applyDecodedCommandOutputMutation(
     setCommandOutputRenderPolicy(shell, styles);
 
     const command_block_index = try ensureOpenCommandOutputBlock(shell, alloc, lifecycle_id);
+    noteBlock(shell, command_block_index);
     const Shell = @TypeOf(shell.*);
     var sink = CommandOutputRecordSink(Shell){
         .shell = shell,
@@ -618,6 +632,8 @@ fn applyCanonicalCommandOutputBatch(
     try shell.notebook.entries.ensureUnusedCapacity(alloc, retained_count);
 
     setCommandOutputRenderPolicy(shell, styles);
+    noteBlock(shell, batch.block_index);
+    derived.noteAppend(&shell.notebook, .command_output);
     var block = &shell.notebook.command_output_blocks.items[batch.block_index];
     var first_entry_id: ?u32 = null;
     const first_record_ordinal = block.total_lines;
@@ -915,6 +931,7 @@ fn finishCommandOutputBlock(
     created_at_ms: ?i64,
 ) !void {
     const Shell = @TypeOf(shell.*);
+    noteBlock(shell, block_index);
     inline for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
         var sink = CommandOutputRecordSink(Shell){
             .shell = shell,
@@ -940,6 +957,7 @@ fn finishCommandOutputBlock(
             block_index,
             stream_index,
         );
+        noteBlock(shell, block_index);
         var block = &shell.notebook.command_output_blocks.items[block_index];
         block.open_line_indices[stream_index] = null;
         if (block.overflow_open_records[stream_index] and
@@ -958,6 +976,7 @@ fn discardEmptyProvisionalRecord(
     block_index: usize,
     stream_index: usize,
 ) !void {
+    noteBlock(shell, block_index);
     var block = &shell.notebook.command_output_blocks.items[block_index];
     const line_index = block.open_line_indices[stream_index] orelse return;
     const line = block.lines.items[line_index];
@@ -1009,6 +1028,7 @@ pub fn trimRetainedCommandOutputLine(
     for (block.open_line_indices) |open_index| {
         if (open_index == line_index) return false;
     }
+    noteBlock(shell, block_index);
     const line = block.lines.items[line_index];
     const entry_id = line.entry_id;
     var empty_anchor_bytes: ?[]u8 = null;
@@ -1439,6 +1459,7 @@ fn sealCommandOutputBlock(
     alloc: Allocator,
     index: usize,
 ) !void {
+    noteBlock(shell, index);
     var block = &shell.notebook.command_output_blocks.items[index];
     try block.source_entry_ids.appendSlice(alloc, block.live_entry_ids.items);
     block.live_entry_ids.clearRetainingCapacity();
@@ -1483,6 +1504,7 @@ fn removeRawEntriesByIds(shell: anytype, alloc: Allocator, ids: []const u32) voi
     while (i < shell.notebook.entries.items.len) {
         const entry = shell.notebook.entries.items[i];
         if (entry == .raw_bytes and containsEntryId(ids, entry.raw_bytes.id)) {
+            derived.noteMoved(&shell.notebook, i);
             var removed = shell.notebook.entries.orderedRemove(i);
             removed.deinit(alloc);
             shell.notebook.replaceable_last_line = false;
@@ -1544,12 +1566,14 @@ fn retargetCommandOutputEntryIdentity(
     removed_entry_id: u32,
     retained_entry_id: u32,
 ) void {
+    noteBlock(shell, block_index);
     var block = &shell.notebook.command_output_blocks.items[block_index];
     if (block.entry_id == removed_entry_id) block.entry_id = retained_entry_id;
     const Shell = @TypeOf(shell.*);
     if (comptime hasNotebookField(Shell, "tool_details")) {
         for (shell.notebook.tool_details.items) |*detail| {
             if (detail.command_output_entry_id == removed_entry_id) {
+                derived.noteEntryId(&shell.notebook, detail.entry_id);
                 detail.command_output_entry_id = retained_entry_id;
             }
         }
@@ -1601,6 +1625,7 @@ pub fn coalesceCommandOutputPrunedRanges(
             const merged_start = @min(left.start_record, right.start_record);
             const merged_end = @max(left.end_record, right.end_record);
 
+            noteBlock(shell, block_index);
             var mutable_block = &shell.notebook.command_output_blocks.items[block_index];
             mutable_block.pruned_ranges.items[left_index] = .{
                 .anchor_entry_id = retained_entry_id,
@@ -2277,6 +2302,7 @@ test "compact process row names timeout and output capture causes" {
 
 pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: usize) !bool {
     if (index >= shell.notebook.command_output_blocks.items.len) return false;
+    noteBlock(shell, index);
     var block = &shell.notebook.command_output_blocks.items[index];
     var visible_seen: usize = 0;
     var keep_end: usize = block.lines.items.len;
@@ -2398,8 +2424,10 @@ fn syncCommandOutputEntry(
     const desired = projection.bytesForEntry(entry_id) orelse "";
     const entry_index = entry_indices.get(entry_id) orelse return false;
     var raw = &shell.notebook.entries.items[entry_index].raw_bytes;
+    if (raw.class != .command_output) derived.noteMoved(&shell.notebook, entry_index);
     raw.class = .command_output;
     if (std.mem.eql(u8, raw.bytes, desired)) return false;
+    derived.noteAt(&shell.notebook, entry_index);
     const replacement = try alloc.dupe(u8, desired);
     alloc.free(raw.bytes);
     raw.bytes = replacement;

@@ -203,6 +203,9 @@ jobs:
       - name: Check transcript write boundary
         run: ./scripts/check-transcript-write-boundary.sh
 
+      - name: Check transcript derived state boundary
+        run: ./scripts/check-transcript-derived-boundary.sh
+
       - name: Check turn settings boundary
         run: ./scripts/check-turn-settings-boundary.sh
 
@@ -1802,6 +1805,7 @@ jobs:
             scripts/check-tmux-door-boundary.sh
             scripts/check-tool-bridge-boundary.sh
             scripts/check-toolbox-boundary.sh
+            scripts/check-transcript-derived-boundary.sh
             scripts/check-transcript-write-boundary.sh
             scripts/check-turn-settings-boundary.sh
             scripts/check-unused-imports.sh

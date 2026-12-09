@@ -1,14 +1,18 @@
-//! Differential tests for the frozen prefix (`frozen_prefix.zig`): a runtime
-//! that resumes after it must prepare exactly what the same runtime prepares
-//! when it renders every entry.
+//! Differential tests for the frozen prefix (`frozen_prefix.zig`) and the
+//! projection memo (`derived/derived.zig`): a runtime that reuses them must
+//! prepare exactly what the same runtime prepares when it renders and projects
+//! every entry, and a write must make it rebuild only from what it changed.
 
 const std = @import("std");
 const runtime_mod = @import("runtime.zig");
 const transcript_store = @import("store.zig");
 const source_preparation = @import("source_preparation.zig");
 const frozen_prefix = @import("frozen_prefix.zig");
+const derived = @import("derived/derived.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
 const types = @import("../../core/shared/types.zig");
+const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 
 const TranscriptRuntime = runtime_mod.TranscriptRuntime;
 const Allocator = std.mem.Allocator;
@@ -54,6 +58,12 @@ fn expectSameAsFull(alloc: Allocator, runtime: *TranscriptRuntime) !bool {
     const previous = runtime.frozen_prefix_source;
     runtime.frozen_prefix_source = &empty;
     defer runtime.frozen_prefix_source = previous;
+    // It projects every entry too: it reads an empty memo.
+    var empty_derived: derived.Derived = .{};
+    defer empty_derived.deinit();
+    const previous_derived = runtime.derived_source;
+    runtime.derived_source = &empty_derived;
+    defer runtime.derived_source = previous_derived;
     var full = try source_preparation.prepareTranscriptSource(runtime, alloc, null);
     defer full.deinit(alloc);
     const plain_full = try transcript_blocks.renderEntriesToBytes(
@@ -279,4 +289,352 @@ test "a runtime resuming after its frozen prefix matches a full render on arbitr
 test "a runtime resuming after its frozen prefix matches a full render on seeded random edits" {
     var prng: std.Random.DefaultPrng = .init(20261030);
     for (0..150) |_| try driveRuntime(std.testing.allocator, SeededDraws{ .random = prng.random() });
+}
+
+/// The tool-group projection builds since `start`, and the entries they read.
+const Builds = struct {
+    builds: usize,
+    entries: usize,
+
+    fn start() Builds {
+        return .{
+            .builds = source_preparation.projection_builds_for_test,
+            .entries = source_preparation.projection_entries_built_for_test,
+        };
+    }
+
+    fn count(self: Builds) usize {
+        return source_preparation.projection_builds_for_test - self.builds;
+    }
+
+    fn entriesRead(self: Builds) usize {
+        return source_preparation.projection_entries_built_for_test - self.entries;
+    }
+};
+
+fn prepare(alloc: Allocator, runtime: *TranscriptRuntime) !void {
+    var source = try source_preparation.prepareTranscriptSource(runtime, alloc, null);
+    source.deinit(alloc);
+}
+
+/// The entries of the running turn's newest step.
+fn runningStepLength(runtime: *const TranscriptRuntime) usize {
+    const entries = runtime.notebook.entries.items;
+    return entries.len - frozen_prefix.boundary(entries);
+}
+
+/// A prompt and `steps` steps, each a reply and a pinned tool row. Returns
+/// the last row's entry id.
+fn longTurn(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metrics, steps: usize) !u32 {
+    const text = try alloc.dupe(u8, "Run the long job");
+    defer alloc.free(text);
+    _ = try runtime.writeUserPromptCard(alloc, metrics, .{ .text = text }, false, &.{});
+    var row: u32 = 0;
+    for (0..steps) |step| row = try addStep(alloc, runtime, metrics, step);
+    return row;
+}
+
+/// A step: a reply and a pinned tool row. Returns the row's entry id.
+fn addStep(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metrics, step: usize) !u32 {
+    var buffer: [96]u8 = undefined;
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, metrics, try std.mem.print(&buffer, "Step {d} reads one more **file** and goes on.", .{step}));
+    return transcript_store.appendPinnedToolStatusAtomic(runtime, alloc, try std.mem.print(&buffer, "● Read file{d}.txt\n", .{step}));
+}
+
+fn addSteps(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metrics, count: usize) !void {
+    for (0..count) |step| _ = try addStep(alloc, runtime, metrics, 100 + step);
+}
+
+/// `bytes` with its escape sequences taken out.
+fn shownText(alloc: Allocator, bytes: []const u8) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    var index: usize = 0;
+    while (index < bytes.len) {
+        if (bytes[index] == 0x1b and index + 1 < bytes.len and bytes[index + 1] == '[') {
+            index += 2;
+            while (index < bytes.len and (bytes[index] < 0x40 or bytes[index] > 0x7e)) index += 1;
+            index += 1;
+            continue;
+        }
+        try text.append(alloc, bytes[index]);
+        index += 1;
+    }
+    return text.toOwnedSlice(alloc);
+}
+
+fn preparedText(alloc: Allocator, runtime: *TranscriptRuntime) ![]u8 {
+    var source = try source_preparation.prepareTranscriptSource(runtime, alloc, null);
+    defer source.deinit(alloc);
+    return shownText(alloc, source.bytes);
+}
+
+fn stageWord(alloc: Allocator, runtime: *TranscriptRuntime, word: []const u8) !void {
+    const events = try alloc.alloc(assistant_presentation.Event, 1);
+    errdefer alloc.free(events);
+    events[0] = .{ .text = try alloc.dupe(u8, word) };
+    runtime.applyStagedAssistantTail(alloc, runtime.stageAssistantTail(alloc, events));
+}
+
+test "a streamed word does not rebuild the projection" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    _ = try longTurn(alloc, &runtime, &metrics, 30);
+    try prepare(alloc, &runtime);
+
+    const builds = Builds.start();
+    for ([_][]const u8{ "The", "The next", "The next word" }) |tail| {
+        try stageWord(alloc, &runtime, tail);
+        try prepare(alloc, &runtime);
+    }
+    try std.testing.expectEqual(@as(usize, 0), builds.entriesRead());
+}
+
+test "a new tool row rebuilds only the running step" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    _ = try longTurn(alloc, &runtime, &metrics, 30);
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "The last step reads one more file.");
+    try prepare(alloc, &runtime);
+
+    const builds = Builds.start();
+    _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Read last.txt\n");
+    try prepare(alloc, &runtime);
+    // The store's commit prepares the new row once, and the frame once more.
+    try std.testing.expect(builds.count() > 0);
+    try std.testing.expect(builds.entriesRead() <= builds.count() * runningStepLength(&runtime));
+}
+
+test "a write that changes nothing does not move the floor" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const row = try longTurn(alloc, &runtime, &metrics, 20);
+    try addSteps(alloc, &runtime, &metrics, 10);
+    try prepare(alloc, &runtime);
+
+    // The same status bytes, twice, on a row ten steps back, then a new step:
+    // a floor the writes moved would project every step from that row on.
+    _ = try runtime.updateRawBytesEntry(alloc, row, "● Read file19.txt\n");
+    _ = try runtime.updateRawBytesEntry(alloc, row, "● Read file19.txt\n");
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "A new step.");
+    const builds = Builds.start();
+    try prepare(alloc, &runtime);
+    try std.testing.expectEqual(@as(usize, 1), builds.count());
+    try std.testing.expect(builds.entriesRead() <= runningStepLength(&runtime));
+}
+
+test "a focused frame and an unfocused commit share the memo" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    _ = try longTurn(alloc, &runtime, &metrics, 30);
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "The last step runs make.");
+    const running = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Running make\n");
+    try prepare(alloc, &runtime);
+
+    const builds = Builds.start();
+    for (0..2) |_| {
+        var frame = try runtime.prepareTranscriptSourceForFrameInterruptible(alloc, running, null, null);
+        frame.deinit(alloc);
+        try prepare(alloc, &runtime);
+    }
+    try std.testing.expectEqual(@as(usize, 4), builds.count());
+    try std.testing.expect(builds.entriesRead() <= builds.count() * runningStepLength(&runtime));
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "a cancelled turn re-marks a waiting check row in an earlier step" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    _ = try longTurn(alloc, &runtime, &metrics, 10);
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    const check = types.ToolLifecycleId{ .turn_id = 7, .call_id = "check" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = check,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-4\"}",
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = check,
+        .outcome = .{ .kind = .completed, .summary = "Observed make" },
+    } });
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "A later step goes on.");
+    {
+        const text = try preparedText(alloc, &runtime);
+        defer alloc.free(text);
+        errdefer std.debug.print("{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "Waiting for make") != null);
+    }
+
+    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    {
+        const text = try preparedText(alloc, &runtime);
+        defer alloc.free(text);
+        errdefer std.debug.print("{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "Waited for make") != null);
+        try std.testing.expect(std.mem.find(u8, text, "Waiting for make") == null);
+    }
+    _ = try expectSameAsFull(alloc, &runtime);
+    // The turn's end rebuilt the turn once; the next frame reuses it.
+    const builds = Builds.start();
+    try prepare(alloc, &runtime);
+    try std.testing.expectEqual(@as(usize, 0), builds.entriesRead());
+}
+
+test "a mutation that fails after its shadow prepared leaves the projection memo as it was" {
+    // Each run refuses one allocation of the mutation, so it can fail after
+    // its shadow prepared the new row; the next frame must not show that row.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+        const alloc = once.allocator();
+        var runtime = testRuntime();
+        defer runtime.deinit(alloc);
+        var metrics: types.Metrics = .{};
+        _ = try longTurn(alloc, &runtime, &metrics, 4);
+        try prepare(alloc, &runtime);
+
+        once.index = 0;
+        once.fail_index = fail_index;
+        const appended = transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Read late.txt\n");
+        once.fail_index = std.math.maxInt(usize);
+        _ = try expectSameAsFull(alloc, &runtime);
+        // A refused allocation fails the mutation; its error does not matter here.
+        if (appended) |_| {
+            if (!once.induced) break;
+        } else |_| {}
+    }
+}
+
+/// Drives `runtime` through up to 60 operations on every input the projection
+/// reads: rows and their details, command output, focus, width, collapse,
+/// turn ends, and the other agent's transcript. Each step is checked against
+/// a full render, and a second preparation with no write in between must
+/// build nothing.
+fn driveDerived(alloc: Allocator, random: std.Random) !void {
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(std.testing.io);
+    var runtime = testRuntime();
+    runtime.stdout_file = sink;
+    defer runtime.deinit(alloc);
+    var other: runtime_mod.TranscriptSlot = .{};
+    defer TranscriptRuntime.deinitSlot(&other, alloc);
+    var metrics: types.Metrics = .{};
+    var rows: [64]u32 = undefined;
+    var row_count: usize = 0;
+    var turn: u64 = 1;
+    var calls: usize = 0;
+    var open_call: ?types.ToolLifecycleId = null;
+    var call_names: [64][16]u8 = undefined;
+    const styles: transcript_blocks.Styles = .{};
+    const steps = 1 + random.uintLessThan(usize, 60);
+    for (0..steps) |step| {
+        var line_buffer: [96]u8 = undefined;
+        var focus: ?u32 = null;
+        switch (random.uintLessThan(usize, 16)) {
+            0 => {
+                const owned = try alloc.dupe(u8, try std.mem.print(&line_buffer, "Prompt number {d}", .{step}));
+                defer alloc.free(owned);
+                _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = owned }, runtime.notebook.entries.items.len > 0, &.{});
+                turn += 1;
+                open_call = null;
+            },
+            1 => {
+                const id = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, try std.mem.print(&line_buffer, "● Read file{d}.txt\n", .{step}));
+                if (row_count < rows.len) {
+                    rows[row_count] = id;
+                    row_count += 1;
+                }
+            },
+            2 => {
+                _ = try runtime.appendAssistantTurnEntry(alloc);
+                _ = try runtime.streamAssistantChunk(alloc, &metrics, try std.mem.print(&line_buffer, "word{d} and **bold** text that runs on ", .{step}));
+            },
+            3 => _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = step * 100 }),
+            4 => if (row_count > 0) {
+                const id = rows[random.uintLessThan(usize, row_count)];
+                // Half the writes change nothing.
+                const text = if (random.boolean()) try std.mem.print(&line_buffer, "● Edited file{d}.txt +{d}\n", .{ step, step }) else for (runtime.notebook.entries.items) |entry| {
+                    if (entry.id() == id) break entry.raw_bytes.bytes;
+                } else continue;
+                const copy = try alloc.dupe(u8, text);
+                defer alloc.free(copy);
+                _ = try runtime.updateRawBytesEntry(alloc, id, copy);
+            },
+            5 => _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "version", .tone = .neutral, .body = "0.0.16" }),
+            6 => runtime.layout.cols = @intCast(30 + random.uintLessThan(usize, 90)),
+            7 => if (open_call) |id| {
+                try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, styles, id, .stdout, try std.mem.print(&line_buffer, "line {d}\n", .{step}), true);
+            } else {
+                const name = &call_names[calls % call_names.len];
+                const call_id = try std.mem.print(name, "call-{d}", .{calls});
+                calls += 1;
+                const id = types.ToolLifecycleId{ .turn_id = turn, .call_id = call_id };
+                _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                    .id = id,
+                    .reconciles_provisional_call_id = null,
+                    .tool_name = "shell",
+                    .activity_kind = .command,
+                    .arguments_json = if (random.boolean()) "{\"command\":\"make\"}" else "{\"action\":\"interact\",\"session_id\":\"shell-4\"}",
+                } });
+                open_call = id;
+            },
+            8 => if (open_call) |id| {
+                _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = id,
+                    .outcome = .{ .kind = if (random.boolean()) .completed else .failed, .summary = "Observed make" },
+                } });
+                open_call = null;
+            },
+            9 => if (row_count > 0) {
+                focus = rows[random.uintLessThan(usize, row_count)];
+            },
+            10 => runtime.collapse_tool_calls = !runtime.collapse_tool_calls,
+            11 => {
+                _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = turn, .outcome = .interrupted } });
+                try runtime.writeTurnCancellation(alloc, &metrics, true);
+                open_call = null;
+            },
+            12 => {
+                runtime.swapSlot(&other);
+                _ = try runtime.appendRawTranscriptEntryClassified(alloc, "● Other agent's row\n", .tool_status);
+                try prepare(alloc, &runtime);
+                runtime.swapSlot(&other);
+            },
+            13 => runtime.markOperationalText(),
+            14 => if (row_count > 0) {
+                _ = runtime.hideEntryInline(rows[random.uintLessThan(usize, row_count)]);
+            },
+            else => _ = try runtime.appendRawTranscriptEntryClassified(alloc, "hello\nworld\n", .command_output),
+        }
+        if (focus) |id| {
+            var frame = try runtime.prepareTranscriptSourceForFrameInterruptible(alloc, id, null, null);
+            frame.deinit(alloc);
+        }
+        _ = try expectSameAsFull(alloc, &runtime);
+        const builds = Builds.start();
+        try prepare(alloc, &runtime);
+        try std.testing.expectEqual(@as(usize, 0), builds.entriesRead());
+    }
+}
+
+test "a runtime reusing its projection memo matches a full render on seeded random edits" {
+    var prng: std.Random.DefaultPrng = .init(20261209);
+    for (0..150) |_| try driveDerived(std.testing.allocator, prng.random());
 }

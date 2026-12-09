@@ -110,6 +110,8 @@ Key rules:
 
 * A transcript notebook's entries, tool details, and command output blocks change only in `src/ui/transcript/store.zig`, `src/ui/transcript/command_output_runtime.zig`, and the detail door of `src/ui/transcript/runtime.zig`, its named setters and list functions, and in the fixtures that build a notebook before its first preparation, `src/ui/transcript/runtime_tests.zig` and `benchmarks/approval_review.zig`; other code reads a tool detail with `toolDetailForEntry`. `scripts/check-transcript-write-boundary.sh` enforces this in CI for `src/` and `benchmarks/`, also for a write through a local name for a list. It reads names and lines, not types, so a review still checks a write through a pointer that a function hands to another.
 
+* `src/ui/transcript/derived/` keeps what a notebook's preparations derive from its content, the tool-group projection, and the first entry a write changed since; every write path notes that entry there, and a write that changes nothing notes nothing. Outside code imports only its front door, `derived.zig`, and `scripts/check-transcript-derived-boundary.sh` enforces this in CI.
+
 * Every tmux command fx runs goes through `src/ui/tmux_command.zig`. In a test build it reaches only a server of the test's own, by a socket in the test's tmp folder, and never the default server or the one `TMUX` names, so a test never touches the developer's tmux. `scripts/check-tmux-door-boundary.sh` enforces in CI that no other file under `src/`, tests included, names tmux as a command.
 
 * `src/gateway/` owns provider transport. It must not absorb product-state logic.

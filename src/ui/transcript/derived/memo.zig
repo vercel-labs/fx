@@ -1,0 +1,200 @@
+//! The tool-group projection of a notebook's entries, with the command output
+//! overrides applied, as the last preparation that kept it built it, and what
+//! it was built for: the width, the collapse setting, the styles, the focus,
+//! and the allocator.
+
+const std = @import("std");
+const transcript_blocks = @import("../../render_engine/transcript_blocks.zig");
+const tool_group_projection = @import("../tool_group_projection.zig");
+
+const Allocator = std.mem.Allocator;
+const TranscriptEntry = transcript_blocks.TranscriptEntry;
+const EntryRenderAction = transcript_blocks.EntryRenderAction;
+const Projection = tool_group_projection.Projection;
+
+pub const Key = struct {
+    cols: u16 = 0,
+    collapse: bool = false,
+    /// A hash of every style the projection and the overrides write.
+    styles: u64 = 0,
+};
+
+/// A command output override: the bytes the entry at `index` shows.
+pub const Override = struct {
+    index: usize,
+    kind: transcript_blocks.TranscriptBlockKind,
+    bytes: []u8,
+};
+
+pub fn freeOverrides(alloc: Allocator, overrides: *std.ArrayList(Override)) void {
+    for (overrides.items) |override| alloc.free(override.bytes);
+    overrides.deinit(alloc);
+}
+
+pub const Memo = struct {
+    /// The allocator of every list and byte slice below; null before the
+    /// first projection is kept.
+    alloc: ?Allocator = null,
+    key: Key = .{},
+    projection: Projection = .{},
+    /// The bytes of the command output overrides the actions point at.
+    overrides: std.ArrayList(Override) = .empty,
+    /// The id of each entry the projection holds an action for.
+    ids: std.ArrayList(u32) = .empty,
+    focus: ?usize = null,
+
+    pub fn deinit(self: *Memo) void {
+        if (self.alloc) |alloc| {
+            self.projection.deinit(alloc);
+            freeOverrides(alloc, &self.overrides);
+            self.ids.deinit(alloc);
+        }
+        self.* = .{};
+    }
+
+    pub fn actions(self: *const Memo) []EntryRenderAction {
+        return self.projection.entry_actions.items;
+    }
+
+    /// The leading entries of `entries` the memo holds actions for, kept
+    /// with `alloc` for `key`; 0 when it was kept for anything else. The last
+    /// one must still be the same entry, which a notebook swapped in whole
+    /// would not have.
+    pub fn covered(self: *const Memo, alloc: Allocator, key: Key, entries: []const TranscriptEntry) usize {
+        const own = self.alloc orelse return 0;
+        if (own.ptr != alloc.ptr or own.vtable != alloc.vtable or !std.meta.eql(self.key, key)) return 0;
+        const count = @min(self.ids.items.len, entries.len);
+        if (count > 0 and self.ids.items[count - 1] != entries[count - 1].id()) return 0;
+        return count;
+    }
+
+    /// Replaces the actions from entry `start` on with `suffix`, built for
+    /// `entries[start..]` with `overrides` applied, and takes both. `start` is
+    /// at most what `covered` returned for `alloc` and `key`. On an error the
+    /// memo is empty and the caller still owns `suffix` and `overrides`.
+    pub fn replaceFrom(
+        self: *Memo,
+        alloc: Allocator,
+        key: Key,
+        start: usize,
+        entries: []const TranscriptEntry,
+        suffix: *Projection,
+        overrides: *std.ArrayList(Override),
+        focus: ?usize,
+    ) !void {
+        if (start == 0) {
+            self.deinit();
+            self.alloc = alloc;
+            self.key = key;
+        }
+        std.debug.assert(start <= self.ids.items.len);
+        errdefer self.deinit();
+        try self.ids.ensureTotalCapacity(alloc, entries.len);
+        var kept: usize = 0;
+        for (self.overrides.items) |override| {
+            if (override.index < start) kept += 1;
+        }
+        try self.overrides.ensureTotalCapacity(alloc, kept + overrides.items.len);
+        // Nothing below fails: replaceSuffix reserves before it moves.
+        try self.projection.replaceSuffix(alloc, start, suffix);
+
+        var write: usize = 0;
+        for (self.overrides.items) |override| {
+            if (override.index < start) {
+                self.overrides.items[write] = override;
+                write += 1;
+            } else alloc.free(override.bytes);
+        }
+        self.overrides.items.len = write;
+        self.overrides.appendSliceAssumeCapacity(overrides.items);
+        overrides.clearRetainingCapacity();
+
+        self.ids.items.len = start;
+        for (entries[start..]) |entry| self.ids.appendAssumeCapacity(entry.id());
+        self.focus = focus;
+    }
+
+    /// A projection of the memo's actions before `start`, then `suffix`'s,
+    /// for a preparation that may not keep its own, such as a mutation
+    /// shadow's. It takes `suffix`, and its first actions point at the memo's
+    /// bytes, so it must not outlive the memo or its next replace.
+    pub fn borrowBefore(self: *const Memo, alloc: Allocator, start: usize, suffix: *Projection) !Projection {
+        var projection: Projection = .{};
+        errdefer projection.deinit(alloc);
+        try projection.entry_actions.appendSlice(alloc, self.actions()[0..start]);
+        try projection.replaceSuffix(alloc, start, suffix);
+        return projection;
+    }
+};
+
+test "a memo keeps its actions before the start and takes the new ones after it" {
+    const alloc = std.testing.allocator;
+    var memo: Memo = .{};
+    defer memo.deinit();
+    const key: Key = .{ .cols = 80 };
+    const entries = rawEntries(&.{ 1, 2, 3, 4 });
+
+    var first = try keepProjection(alloc, 4);
+    defer first.deinit(alloc);
+    var first_overrides: std.ArrayList(Override) = .empty;
+    defer freeOverrides(alloc, &first_overrides);
+    try first_overrides.append(alloc, .{ .index = 1, .kind = .command_output, .bytes = try alloc.dupe(u8, "old") });
+    try memo.replaceFrom(alloc, key, 0, &entries, &first, &first_overrides, null);
+    try std.testing.expectEqual(@as(usize, 4), memo.covered(alloc, key, &entries));
+    try std.testing.expectEqual(@as(usize, 0), memo.covered(alloc, .{ .cols = 60 }, &entries));
+
+    var second = try keepProjection(alloc, 2);
+    defer second.deinit(alloc);
+    second.entry_actions.items[0] = .hide;
+    var second_overrides: std.ArrayList(Override) = .empty;
+    defer freeOverrides(alloc, &second_overrides);
+    try second_overrides.append(alloc, .{ .index = 3, .kind = .command_output, .bytes = try alloc.dupe(u8, "new") });
+    try memo.replaceFrom(alloc, key, 2, &entries, &second, &second_overrides, 3);
+
+    try std.testing.expectEqual(@as(usize, 4), memo.actions().len);
+    try std.testing.expect(memo.actions()[2] == .hide);
+    try std.testing.expectEqual(@as(usize, 2), memo.overrides.items.len);
+    try std.testing.expectEqualStrings("new", memo.overrides.items[1].bytes);
+    try std.testing.expectEqual(@as(?usize, 3), memo.focus);
+
+    // A notebook whose entries differ at the end of what the memo holds.
+    const other = rawEntries(&.{ 1, 2, 3, 9 });
+    try std.testing.expectEqual(@as(usize, 0), memo.covered(alloc, key, &other));
+}
+
+fn rawEntries(comptime ids: []const u32) [ids.len]TranscriptEntry {
+    var entries: [ids.len]TranscriptEntry = undefined;
+    for (ids, &entries) |id, *entry| entry.* = .{ .raw_bytes = .{ .id = id, .bytes = "", .class = .tool_status } };
+    return entries;
+}
+
+fn keepProjection(alloc: Allocator, count: usize) !Projection {
+    var projection: Projection = .{};
+    errdefer projection.deinit(alloc);
+    try projection.entry_actions.appendNTimes(alloc, .keep, count);
+    return projection;
+}
+
+test "a memo whose replace runs out of memory is empty and leaves the caller its parts" {
+    const Run = struct {
+        fn run(alloc: Allocator) !void {
+            var memo: Memo = .{};
+            defer memo.deinit();
+            const entries = rawEntries(&.{ 1, 2, 3 });
+            var projection = try keepProjection(alloc, 3);
+            defer projection.deinit(alloc);
+            var overrides: std.ArrayList(Override) = .empty;
+            defer freeOverrides(alloc, &overrides);
+            const bytes = try alloc.dupe(u8, "out");
+            overrides.append(alloc, .{ .index = 0, .kind = .command_output, .bytes = bytes }) catch |err| {
+                alloc.free(bytes);
+                return err;
+            };
+            memo.replaceFrom(alloc, .{}, 0, &entries, &projection, &overrides, null) catch |err| {
+                try std.testing.expectEqual(@as(?Allocator, null), memo.alloc);
+                return err;
+            };
+        }
+    };
+    try std.testing.checkAllAllocationFailures(@import("../../../core/shared/testing_allocator.zig").no_resize, Run.run, .{});
+}

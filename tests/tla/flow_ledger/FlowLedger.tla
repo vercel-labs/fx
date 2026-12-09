@@ -10,7 +10,9 @@
 \* `installed_flow_unwritten` marks a flow none of whose rows is written yet.
 \* A slice is `history_bytes_per_frame` of the flow (`historySliceRows`).
 \* The code meets L7 only for frames without a content change: a content
-\* change still prepares the whole store again (FXC-1862).
+\* change projects the tool groups again only from the first one it changed
+\* (`src/ui/transcript/derived/`), but its commit still copies the store and
+\* the frozen prefix's key still reads every entry (FXC-1862).
 \*
 \* Rows are whole terminal rows; columns, colors and wrapping are left to the
 \* transcript window model. `screen` is S rows. A row reaches native
