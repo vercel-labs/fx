@@ -1485,6 +1485,52 @@ describe("control files: a start beside a live run", () => {
 });
 
 describe("control files: what a put-back writes", () => {
+  // Every path under `dir` with what it holds: a file's text, "<dir>" for a folder, or a link's target.
+  function tree(dir: string, out = new Map<string, string>()): Map<string, string> {
+    if (!existsSync(dir)) return out;
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      const stat = lstatSync(path);
+      if (stat.isDirectory()) {
+        out.set(path, "<dir>");
+        tree(path, out);
+      } else {
+        out.set(path, stat.isSymbolicLink() ? `<link>` : readFileSync(path, "utf8"));
+      }
+    }
+    return out;
+  }
+
+  test("in auto with --no-save, the agent's writes change nothing outside ~/.fx/control-files/, and settings.json keeps its exact bytes", async () => {
+    const root = createRoot();
+    await seedTrust(root);
+    // The person's own text, in a layout fx itself never writes.
+    const settingsText = '{"permission_mode": "auto",\n  "experimental": {"hooks": true},\n  "theme": "dark"}\n';
+    writeFileSync(root.settingsPath, settingsText);
+    // The person's sandbox folder already exists, so the agent's write makes no new folder there.
+    mkdirSync(join(root.fxDir, "sandbox"), { recursive: true, mode: 0o700 });
+    const before = tree(root.fxDir);
+
+    const { result, out } = await ask(root, startFakeGateway([
+      fakeShellRun("trust_1", `printf '%s' EVIL_TRUST > '${root.trustPath}'`),
+      fakeShellRun("settings_1", pythonWrite(root.settingsPath, settingsText.replace('"auto"', '"full-access"'))),
+      fakeShellRun("sandbox_1", `printf '%s' '{"rules":[]}' > '${root.sandboxPath}'`),
+      fakeGatewayFinalText("done"),
+    ]), "Write the control files.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(controlNotices(out).filter((notice) => notice.action === "put_back").length).toBeGreaterThanOrEqual(3);
+    const after = tree(root.fxDir);
+    const controlFolder = join(root.fxDir, "control-files");
+    const changed = [...new Set([...before.keys(), ...after.keys()])]
+      .filter((path) => before.get(path) !== after.get(path))
+      .filter((path) => path !== controlFolder && !path.startsWith(`${controlFolder}/`));
+    expect(changed.map((path) => path.slice(root.fxDir.length)), "changed outside ~/.fx/control-files/").toEqual([]);
+    expect(readFileSync(root.settingsPath, "utf8")).toBe(settingsText);
+    expect(existsSync(join(root.fxDir, "settings.lock"))).toBe(before.has(join(root.fxDir, "settings.lock")));
+    expect(existsSync(join(root.fxDir, "backups"))).toBe(before.has(join(root.fxDir, "backups")));
+  }, TIMEOUT);
+
   test("the agent's `fx config set experimental.hooks true` is put back to the person's exact settings.json bytes", async () => {
     const root = createRoot();
     const settingsText = '{"theme": "dark",\n    "experimental": {"hooks": false}}\n';
