@@ -241,7 +241,7 @@ inside fx's `usage` value; the index and `fx sessions` do not list them
 | `prefs`, `title`, `permissions`, `usage`, current `workspace`, `language` | newest `set` per key |
 | `children` | one record per child, in first-spawn order, counting only lines after `forked_from.seq`: the newest `work_id`, whether that work is unfinished, the newest finished work's `outcome`, the newest `child_spawned` and `child_finished` `data`, and the seq of the child's newest line, which fx uses as a generation (D22) |
 | `last_compaction_seq`, `compaction_offset` | newest `compacted` and its byte offset; fx's `data` may keep a tail of earlier lines, which the adapter reads back to |
-| `open_inputs` | each `input_accepted` that no `input_delivered` or `input_withdrawn` names, with its seq and byte offset, and the newest accepted id; at most 256. A snapshot an older fx wrote has none, and a state resumed from it, or past the cap, doesn't know them, so readers scan the log, as before |
+| `open_inputs` | each `input_accepted` that no `input_delivered` or `input_withdrawn` names, with its seq and byte offset, and the newest accepted id; at most 256. A snapshot an older fx wrote has none: an open for writing folds them from the lines before it and writes the state back once (D114). Past the cap, or after a settle of an id no line accepted, the fold gives up on them and its snapshots say so (`open_inputs_unknown`), so readers scan the log, as before |
 | `clean_exit` | the last line is `closed` |
 | `last_seq` | last good line |
 | `created_ms`, `updated_ms` | `ts` of line 1 and of the newest message, an item of a type the host names as one, else `created_ms`; 0 before the publish (D20, D110) |
@@ -2797,6 +2797,35 @@ not drop the cached prompt):
   key that says its absence means no move, which saves some bytes per line
   for one more rule; or a separate index record, which an older fx reads as
   damage and deletes.
+
+- **D114 Decision:** an open for writing counts what an older fx's newest
+  snapshot lacks once, and writes it back. A snapshot without `continued`
+  (D111) or without the open inputs, or a fork's copied one, made every
+  open read the lines before it again, and every pending-input read scan
+  the whole log, since a load writes no snapshot of its own.
+  - **Count:** one forward read of the lines before the snapshot counts the
+    continued turns and folds the input lines with the fold's own rules. A
+    list read counts only the continued turns, as before; it never writes.
+    Damage among those lines gives the older counts and no inputs, writes
+    nothing, and leaves the scan to readers, as before (D37).
+  - **Write:** `openResume` writes the state it opened as a snapshot right
+    after the crash repair, under the flock and before any other thread has
+    the session. A snapshot is a cache, so it takes no sync of its own; the
+    close's covers it. A crash before that leaves a cut line, which the next
+    open cuts and counts again. A second fx waits on the flock (D38).
+  - **Gave up:** a fold that gives up on the inputs (past the cap, or a
+    settle of an id no line accepted) writes `open_inputs_unknown: true`, so
+    an open does not count them again for nothing. An older fx ignores the
+    field.
+  - **History:** the snapshot line sends nothing and starts no page, as a
+    `closed` line, so pages, cursors and the newest-end marker are as before.
+  - **Model:** `ResumeSnapshot.tla` `OpenEqualsFullReplay` and
+    `UpgradesOnce`.
+
+  **Why:** a long chat opened with three reads of its whole log, two of
+  them for fields its snapshot lacked, on every open. **Alternative:** count
+  without writing, which pays on every open; or write at the next append,
+  which a chat that is only opened never makes.
 
 ## Design Risks And Failure Behavior
 
