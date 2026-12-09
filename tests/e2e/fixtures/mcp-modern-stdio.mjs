@@ -128,6 +128,13 @@ if (environmentCapturePath) {
     httpsProxy: process.env.HTTPS_PROXY,
   }));
 }
+// The values of only the variables FX_MCP_ENV_VALUES_NAMES names, so a
+// test sees exactly what reached the server and nothing else of its
+// environment lands in the file.
+if (process.env.FX_MCP_ENV_VALUES_CAPTURE) {
+  const names = (process.env.FX_MCP_ENV_VALUES_NAMES ?? "").split(",").filter((name) => name.length > 0);
+  writeFileSync(process.env.FX_MCP_ENV_VALUES_CAPTURE, JSON.stringify(Object.fromEntries(names.map((name) => [name, process.env[name] ?? null]))));
+}
 if (process.env.FX_MCP_ENV_NAMES_CAPTURE) {
   writeFileSync(process.env.FX_MCP_ENV_NAMES_CAPTURE, JSON.stringify(Object.keys(process.env).sort()));
 }

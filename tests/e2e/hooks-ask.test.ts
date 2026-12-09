@@ -16,6 +16,14 @@ import {
   type FakeGatewayResponse,
 } from "./tmux-helpers";
 import { spawnFx } from "./fx-spawn";
+import {
+  envReportCommand,
+  envSecretSentinels,
+  expectEnvPassedOn,
+  expectEnvSecretsRemoved,
+  KEPT_BY_YOU,
+  readEnvReport,
+} from "./env-secrets-fixture";
 
 // Hooks inside a real `fx ask` turn against a fake model. Each test checks what fx sent to the
 // model (the request bodies) and what it did (files on disk), not internal state.
@@ -1403,4 +1411,35 @@ describe("fx ask with a deep updatedInput", () => {
     expect(sent).toContain(OTHER_MARK);
     expect(sent).not.toContain("hello world");
   }, TIMEOUT);
+});
+
+// `env_secrets` (src/core/config/env_secrets.zig): a hook gets fx's
+// environment as it is when the rule is off, and loses the secrets when it
+// is on, as every program fx starts does.
+describe("fx ask hooks and env_secrets", () => {
+  const cases = [
+    { name: "off", settings: {}, on: false },
+    { name: "on", settings: { env_secrets: { remove: true, keep: [KEPT_BY_YOU] } }, on: true },
+  ];
+  for (const rule of cases) {
+    test(`a UserPromptSubmit hook's environment with env_secrets ${rule.name}`, async () => {
+      const root = createRoot({ experimental: { hooks: true }, ...rule.settings });
+      const out = join(root.workspace, "hook-env-report.txt");
+      writeProjectHooks(root, {
+        hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: envReportCommand() }] }] },
+      });
+      const gatewayKey = "fake-hooks-ask-key";
+      const { result } = await runAsk(root, "Say hello.", startFakeGateway([fakeGatewayFinalText("hello")]), ["--yolo", "--no-save"], true, true, {
+        K13_OUT: out,
+        FX_ENV_SECRETS_REMOVE: undefined,
+        FX_ENV_SECRETS_KEEP: undefined,
+        ...envSecretSentinels(),
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(existsSync(out)).toBe(true);
+      const report = readEnvReport(out);
+      if (rule.on) expectEnvSecretsRemoved(report, `hook ${rule.name}`);
+      else expectEnvPassedOn(report, gatewayKey, `hook ${rule.name}`);
+    }, TIMEOUT);
+  }
 });

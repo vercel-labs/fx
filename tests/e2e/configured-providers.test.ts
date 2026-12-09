@@ -14,6 +14,7 @@ import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote, answere
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
 import { bunSpawnFx } from "./fx-spawn";
+import { envReportCommand, envSecretSentinels, expectEnvPassedOn, expectEnvSecretsRemoved, KEPT_BY_YOU, readEnvReport } from "./env-secrets-fixture";
 
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
@@ -3413,4 +3414,52 @@ describe("a custom connection as a run's choice", () => {
       expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
     } finally { f.close(); }
   }, 60_000);
+});
+
+// `env_secrets` (src/core/config/env_secrets.zig): a custom connection's
+// command helper gets fx's environment as it is when the rule is off, and
+// loses the secrets when it is on; a helper that then fails says so.
+describe("custom connection command auth and env_secrets", () => {
+  for (const rule of [{ name: "off", on: false }, { name: "on", on: true }]) {
+    test(`the command helper's environment with env_secrets ${rule.name}`, async () => {
+      const f = fixture(body => completion(body.model, "done"));
+      try {
+        const out = join(f.home, "helper-env-report.txt");
+        const helper = installCommandHelper(f.home, "report.sh", `${envReportCommand()}\nprintf '{"token":"tok-env"}\\n'`);
+        connection(f).auth = { type: "command", command: [helper] };
+        if (rule.on) (f.settings as Record<string, unknown>).env_secrets = { remove: true, keep: [KEPT_BY_YOU] };
+        f.save();
+        const env = { ...f.env, K13_OUT: out, FX_ENV_SECRETS_REMOVE: undefined, FX_ENV_SECRETS_KEEP: undefined, ...envSecretSentinels() };
+        const result = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env, timeoutMs: 20000 });
+        if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+        expect(f.requests[0]!.authorization).toBe("Bearer tok-env");
+        const report = readEnvReport(out);
+        if (rule.on) expectEnvSecretsRemoved(report, "helper on");
+        else expectEnvPassedOn(report, f.env.AI_GATEWAY_API_KEY, "helper off");
+      } finally { f.close(); }
+    }, 25000);
+  }
+
+  test("a helper that fails while env_secrets removed variables says a name it needs may be missing", async () => {
+    const f = fixture(body => completion(body.model, "done"));
+    try {
+      const helper = installCommandHelper(f.home, "needs-token.sh", `[ -n "$K13_SENTINEL_TOKEN" ] || { echo 'no K13_SENTINEL_TOKEN' >&2; exit 4; }\nprintf '{"token":"tok-env"}\\n'`);
+      connection(f).auth = { type: "command", command: [helper] };
+      (f.settings as Record<string, unknown>).env_secrets = { remove: true };
+      f.save();
+      const env = { ...f.env, FX_ENV_SECRETS_REMOVE: undefined, FX_ENV_SECRETS_KEEP: undefined, ...envSecretSentinels() };
+      const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("no K13_SENTINEL_TOKEN");
+      expect(result.stderr).toContain("env_secrets.remove is on, so a variable the helper needs may be missing; add its name to env_secrets.keep");
+      expect(f.requests).toHaveLength(0);
+
+      // Kept by name, the helper gets it and the request goes out.
+      (f.settings as Record<string, unknown>).env_secrets = { remove: true, keep: ["K13_SENTINEL_TOKEN"] };
+      f.save();
+      const kept = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      if (kept.code !== 0) throw new Error(kept.stdout + kept.stderr);
+      expect(f.requests[0]!.authorization).toBe("Bearer tok-env");
+    } finally { f.close(); }
+  }, 30000);
 });

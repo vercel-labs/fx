@@ -69,6 +69,15 @@ import {
   writeUsageClock,
 } from "./usage-fakes";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
+import {
+  envReportCommand,
+  envSecretSentinels,
+  expectEnvPassedOn,
+  expectEnvSecretsRemoved,
+  KEPT_BY_YOU,
+  readEnvReport,
+  REMOVED_VALUES,
+} from "./env-secrets-fixture";
 
 /** The Google provider ships dark; this turns it on in `home`'s profile (`src/core/config/experiments.zig`). */
 function turnOnGoogle(home: string): void {
@@ -16995,6 +17004,151 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
       expect(trace).not.toContain("the presentation was freed before the ask's subagents were joined");
     } finally {
       gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+});
+
+// `env_secrets` (src/core/config/env_secrets.zig, src/core/child_env/child_env.zig):
+// off by default, every command and terminal gets fx's environment as it is;
+// on, fx removes the variables whose name or value looks like a secret, and
+// keeps the GitHub tokens, the proxy settings, and the names the person keeps.
+describe("env_secrets", () => {
+  const gatewayKey = "k13-fake-gateway-key-7d1f";
+  type Rule = { name: string; settings?: Record<string, unknown>; env?: Record<string, string> };
+  const shellOptions = [{ profile: "clean" }, { profile: "user" }, { tty: true }] as const;
+
+  // A terminal command needs a saved session, so these runs save one.
+  async function runCommandUnder(rule: Rule, options: (typeof shellOptions)[number], json = true) {
+    const home = realpathSync(createIsolatedTestHome());
+    const out = join(home, "env-report.txt");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    if (rule.settings) writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(rule.settings));
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("env_report", "shell", { request: { action: "run", command: envReportCommand(), ...options } }),
+      fakeGatewayFinalText("ENV_REPORT_DONE\n"),
+    ]);
+    try {
+      const env = {
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: gatewayKey,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+        FX_ENV_SECRETS_REMOVE: undefined,
+        FX_ENV_SECRETS_KEEP: undefined,
+        K13_OUT: out,
+        ...envSecretSentinels(),
+        ...rule.env,
+      };
+      const result = await runFx(["ask", ...(json ? ["--json"] : []), "Report the environment."], { cwd: home, env, timeoutMs: 60_000 });
+      const bodies = gateway.requests.map((request) => request.body).join("\n");
+      return { result, report: existsSync(out) ? readEnvReport(out) : null, bodies };
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  test("off by default and with remove false, every command and terminal gets fx's environment as it is", async () => {
+    const rules: Rule[] = [
+      { name: "no setting" },
+      { name: "remove false", settings: { env_secrets: { remove: false, keep: [KEPT_BY_YOU] } } },
+      { name: "FX_ENV_SECRETS_REMOVE=0 over the file", settings: { env_secrets: { remove: true } }, env: { FX_ENV_SECRETS_REMOVE: "0" } },
+    ];
+    for (const rule of rules) {
+      for (const options of shellOptions) {
+        const label = `${rule.name} ${JSON.stringify(options)}`;
+        const { result, report } = await runCommandUnder(rule, options);
+        expect({ label, code: result.code, stderr: result.stderr }).toMatchObject({ label, code: 0 });
+        expect({ label, report: report !== null }).toEqual({ label, report: true });
+        expectEnvPassedOn(report!, gatewayKey, label);
+      }
+    }
+  }, 300_000);
+
+  test("on, every command and terminal loses the secrets and keeps GitHub tokens, proxy settings, and the names the person keeps", async () => {
+    const rules: Rule[] = [
+      { name: "settings", settings: { env_secrets: { remove: true, keep: [KEPT_BY_YOU] } } },
+      { name: "FX_ENV_SECRETS_REMOVE and FX_ENV_SECRETS_KEEP", env: { FX_ENV_SECRETS_REMOVE: "1", FX_ENV_SECRETS_KEEP: ` ${KEPT_BY_YOU} ,` } },
+    ];
+    for (const rule of rules) {
+      for (const options of shellOptions) {
+        const label = `${rule.name} ${JSON.stringify(options)}`;
+        const { result, report, bodies } = await runCommandUnder(rule, options);
+        expect({ label, code: result.code, stderr: result.stderr }).toMatchObject({ label, code: 0 });
+        expect({ label, report: report !== null }).toEqual({ label, report: true });
+        expectEnvSecretsRemoved(report!, label);
+        for (const value of REMOVED_VALUES) expect({ label, leaked: bodies.includes(value) }).toEqual({ label, leaked: false });
+      }
+    }
+  }, 300_000);
+
+  test("a bad FX_ENV_SECRETS_REMOVE or FX_ENV_SECRETS_KEEP value stops fx ask before any command runs, and names the fix", async () => {
+    const cases: Array<Rule & { message: string }> = [
+      { name: "bad switch", env: { FX_ENV_SECRETS_REMOVE: "maybe" }, message: "FX_ENV_SECRETS_REMOVE accepts 1, true, on, yes, 0, false, off, or no" },
+      { name: "bad keep", env: { FX_ENV_SECRETS_REMOVE: "1", FX_ENV_SECRETS_KEEP: "NOT A NAME" }, message: "FX_ENV_SECRETS_KEEP accepts variable names" },
+    ];
+    for (const rule of cases) {
+      const { result, report } = await runCommandUnder(rule, { profile: "clean" }, false);
+      expect({ name: rule.name, code: result.code }).toEqual({ name: rule.name, code: 1 });
+      expect({ name: rule.name, stderr: result.stderr.includes(rule.message) }).toEqual({ name: rule.name, stderr: true });
+      expect({ name: rule.name, ran: report !== null }).toEqual({ name: rule.name, ran: false });
+    }
+  }, 120_000);
+
+  test("fx status and fx doctor config name the rule and the variables it removes, never a value", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    try {
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      const env = { HOME: home, FX_HOME: join(home, ".fx"), FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", AI_GATEWAY_API_KEY: gatewayKey, FX_ENV_SECRETS_REMOVE: undefined, FX_ENV_SECRETS_KEEP: undefined, ...envSecretSentinels() };
+      const off = await runFx(["status", "--json"], { cwd: home, env, timeoutMs: 20_000 });
+      expect(off.code).toBe(0);
+      expect(JSON.parse(off.stdout).env_secrets).toEqual({ remove: false, origin: "default", removed: [], kept_by_you: [] });
+      const offDoctor = await runFx(["doctor", "config"], { cwd: home, env, timeoutMs: 20_000 });
+      expect(offDoctor.stdout).toContain("env_secrets off (default): programs fx starts get fx's environment as it is");
+      expect(offDoctor.stdout).toContain("to remove them, set env_secrets.remove to true in");
+
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ env_secrets: { remove: true, keep: [KEPT_BY_YOU] } }));
+      const on = await runFx(["status", "--json"], { cwd: home, env, timeoutMs: 20_000 });
+      expect(on.code).toBe(0);
+      const status = JSON.parse(on.stdout).env_secrets;
+      expect(status.remove).toBe(true);
+      expect(status.origin).toBe("settings");
+      for (const name of ["AI_GATEWAY_API_KEY", "K13_DB_URL", "K13_PLAIN_AWS", "K13_SENTINEL_TOKEN", "OPENAI_API_KEY"]) expect(status.removed).toContain(name);
+      expect(status.kept_by_you).toEqual([KEPT_BY_YOU]);
+      const text = await runFx(["status"], { cwd: home, env, timeoutMs: 20_000 });
+      expect(text.stdout).toContain("[status] env_secrets_remove=true\n[status] env_secrets_origin=settings\n");
+      const doctor = await runFx(["doctor", "config"], { cwd: home, env, timeoutMs: 20_000 });
+      expect(doctor.stdout).toContain("env_secrets on (settings): programs fx starts lose");
+      expect(doctor.stdout).toContain(`kept by env_secrets.keep: ${KEPT_BY_YOU}`);
+      for (const output of [off.stdout, offDoctor.stdout, on.stdout, text.stdout, doctor.stdout, doctor.stderr]) {
+        for (const value of [...REMOVED_VALUES, gatewayKey]) expect(output).not.toContain(value);
+      }
+    } finally {
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  test("fx config refuses to change env_secrets and names the settings file and the variables", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    try {
+      const env = { HOME: home, FX_HOME: join(home, ".fx"), FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1" };
+      for (const args of [["set", "env_secrets.remove", "false"], ["unset", "env_secrets.keep"], ["set", "env_secrets.keep", "A"]]) {
+        const result = await runFx(["config", ...args], { cwd: home, env, timeoutMs: 20_000 });
+        expect({ args, code: result.code }).toEqual({ args, code: 2 });
+        expect(result.stderr).toContain(`can't change ${args[1]} with fx config; edit `);
+        expect(result.stderr).toContain("FX_ENV_SECRETS_REMOVE or FX_ENV_SECRETS_KEEP for one run");
+      }
+      expect(existsSync(join(home, ".fx", "settings.json")) ? readFileSync(join(home, ".fx", "settings.json"), "utf8") : "").not.toContain("env_secrets");
+    } finally {
       cleanupIsolatedTestHome(home);
     }
   }, 60_000);
