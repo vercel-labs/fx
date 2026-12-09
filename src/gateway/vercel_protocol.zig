@@ -753,6 +753,7 @@ test "non-object provider-owned arguments retain their Gateway representation" {
 
 test "non-object function arguments cannot enter a Gateway request" {
     for ([_][]const u8{ "[]", "42", "null", "true", "\"text\"" }) |arguments| {
+        errdefer std.debug.print("failed case: arguments {s}\n", .{arguments});
         const calls = [_]ToolCall{.{ .id = "call", .name = "read_file", .arguments_json = arguments }};
         const messages = [_]ChatMessage{
             .{ .role = .user, .content = "read" },
@@ -1103,7 +1104,10 @@ test "only one provider compaction block counts as a block" {
         "[{\"type\":\"reasoning\",\"text\":\"r\",\"providerOptions\":{\"anthropic\":{\"signature\":\"s\"}}}]",
         "[{\"type\":\"custom\",\"kind\":\"openai.other\",\"providerOptions\":{\"openai\":{\"itemId\":\"x\"}}}]",
         "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"a\"}}},{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"b\"}}}]",
-    }) |parts| try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, parts));
+    }) |parts| {
+        errdefer std.debug.print("failed case: {s}\n", .{parts});
+        try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, parts));
+    }
 }
 
 test "a provider compaction block fx accepts goes back whole on fuzzed parts" {

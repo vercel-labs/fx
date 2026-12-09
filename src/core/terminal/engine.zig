@@ -30,8 +30,9 @@ pub const max_reply_effect_bytes: usize = 256;
 pub const max_reply_effect_total_bytes: usize = 4096;
 const max_csi_params: usize = 16;
 const max_csi_intermediates: usize = 2;
-/// The longest OSC or DCS payload the engine reads; a longer one fails the
-/// feed with `error.ControlStringTooLarge`.
+/// The longest OSC or DCS payload the engine reads. A longer one fails the
+/// feed with `error.ControlStringTooLarge` under `Grid.over_limit = .fail`,
+/// and under `.drop` the engine drops it (`Grid.appendStringByte`).
 pub const max_string_bytes: usize = 4096;
 
 /// Whether an OSC 8 link to `uri` with `params` fits the payload the engine

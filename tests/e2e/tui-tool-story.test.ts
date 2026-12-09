@@ -799,6 +799,9 @@ test.skipIf(!tmuxAvailable())(
     mkdirSync(join(other, "real"), { recursive: true });
     writeFileSync(join(other, "run.command"), "#!/bin/sh\necho ran\n", { mode: 0o755 });
     symlinkSync("../run.command", join(other, "real", "real.md"));
+    // A resume goes back to the session's own folder while it exists
+    // (D112), so the session works in the other folder once its own is gone.
+    rmSync(root.workspace, { recursive: true, force: true });
     const [id] = rootSessionIds(root.home);
     const resumedTape = join(root.root, "resumed.fxtape");
     const { lines: resumedLines } = await resumeStory(root, gateway, "Read the note.", resumedTape, { ready, cwd: other, target: id });
@@ -1305,8 +1308,8 @@ test.skipIf(!tmuxAvailable())(
     });
     const expectReason = (lines: string[]) => {
       // Like any failure a turn ends on, its row says why, as core counted
-      // it, but not the error the model got.
-      expect(lines).toContain("└ Couldn't run ls, printf · 2 invalid fields");
+      // it, but not the error the model got. The conflict is one problem.
+      expect(lines).toContain("└ Couldn't run ls, printf · 1 invalid field");
       expect(lines.some((line) => /Choose either|Failed /.test(line))).toBe(false);
     };
     expectReason(paneLines(pane));

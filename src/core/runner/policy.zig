@@ -344,8 +344,8 @@ pub fn load(alloc: Allocator, fx_home: []const u8, home: []const u8, path_env: ?
 
 /// The remote setup host of `self`: its slot, the fx home and the config
 /// fingerprint that this load read, and the login sources this process has. The
-/// strings it keeps live in the policy's arena. It holds no token: the token is
-/// read from the environment for each check.
+/// strings it keeps live in the policy's arena. It holds no token: its
+/// `env.vercel_token` stays null, so each check reads VERCEL_TOKEN then.
 fn hostFor(self: *Policy, home: []const u8) Allocator.Error!setup_host.Host {
     const owned = self.arena.allocator();
     const home_copy = try owned.dupe(u8, home);
@@ -358,7 +358,6 @@ fn hostFor(self: *Policy, home: []const u8) Allocator.Error!setup_host.Host {
         .loaded = self.config_fingerprint,
         .base = .{ .kind = base.kind, .origin = try owned.dupe(u8, base.origin) },
         .env = .{
-            .vercel_token = try ownedEnv(owned, "VERCEL_TOKEN"),
             .home = home_copy,
             .xdg_data_home = try ownedEnv(owned, "XDG_DATA_HOME"),
         },
@@ -615,6 +614,7 @@ fn notReady(provider: *Provider, comptime format: []const u8, args: anytype) All
 }
 
 const testing = std.testing;
+const testing_allocator = @import("../shared/testing_allocator.zig");
 
 /// Creates `fxhome` under `dir` and returns its absolute path.
 fn makeFxHome(alloc: Allocator, dir: std.Io.Dir) ![]u8 {
@@ -1279,4 +1279,49 @@ test "ensureRemote refuses headless without consent, and accepts isolated once r
     const isolated = try policy.place(arena, repo, "zig build test", null, null);
     try testing.expectEqual(command_environment.Placement.isolated, isolated.placement);
     try testing.expect(isolated.launch != null);
+}
+
+test "the policy keeps no copy of VERCEL_TOKEN: a check reads it, and no block the policy or the call gives back holds it" {
+    const probe = "vca_policy_scan_probe_3550";
+    var environ = std.process.Environ.Map.init(testing.allocator);
+    defer environ.deinit();
+    try environ.put("VERCEL_TOKEN", probe);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx_home = try makeFxHome(testing.allocator, tmp.dir);
+    defer testing.allocator.free(fx_home);
+    try writeConfigFile(tmp.dir, "{\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"acme\",\"project_id\":\"prj_1\",\"project_name\":\"fx-sandbox\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"}}");
+    const repo = try makeRepo(testing.allocator, tmp.dir);
+    defer testing.allocator.free(repo);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = probe };
+    const policy = try load(scan.allocator(), fx_home, "/Users/example", null);
+    var policy_live = true;
+    defer if (policy_live) policy.destroy();
+    try policy.remote.setDestination(.{
+        .team_id = "team_1",
+        .team_slug = "acme",
+        .project_id = "prj_1",
+        .project_name = "fx-sandbox",
+        .user_id = "usr_1",
+    });
+    // The user check passed for this login before, so the check makes no request.
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(probe, &digest, .{});
+    try policy.remote_host.user_check.storeWithTeam(testing.allocator, digest, "usr_1", "team_1");
+
+    // Without consent, a check that found the login refuses with E7; one that found none refuses with E5.
+    var cancel = std.atomic.Value(bool).init(false);
+    var call_arena = std.heap.ArenaAllocator.init(scan.allocator());
+    const result = try policy.ensureRemote(setup_host.callFor(call_arena.allocator(), repo, .{}, true, "session-a", 5, null, &cancel));
+    const found_login = result == .refused and std.mem.eql(u8, setup_host.e7_text, result.refused.model);
+    call_arena.deinit();
+    policy_live = false;
+    policy.destroy();
+
+    try testing.expect(found_login);
+    try scan.expectWiped();
 }
