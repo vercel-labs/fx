@@ -4,7 +4,6 @@ const build_options = @import("build_options");
 const browser_callback = @import("browser_callback.zig");
 const credentials = @import("credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const experiments = @import("../config/experiments.zig");
 const dpop = @import("dpop.zig");
 const google_refresh = @import("google_refresh.zig");
 const google_session = @import("google_session.zig");
@@ -1357,14 +1356,12 @@ pub fn disconnectAccount(
     };
 }
 
-/// Revokes kept Google sign-outs queued in `pending_revocation`. While
-/// `experimental.google` is off they stay queued and nothing reaches Google.
+/// Revokes kept Google sign-outs queued in `pending_revocation`.
 pub fn retryKeptSignOuts(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     before_revocation: ?oauth.BeforeRevocation,
 ) pending_revocation.RetryOutcome {
-    if (!experiments.on(.google)) return .{};
     return pending_revocation.retry(alloc, .google, .{ .context = &transport, .run = revokeKept }, before_revocation);
 }
 
