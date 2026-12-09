@@ -157,9 +157,9 @@ describe("a subagent's fx mcp call", () => {
   // `linear_dev`'s list lacks could be a tool of either by its spelling, and no list or alias binds it, so neither is blamed.
   test("blames no server for a name that two servers' names could own, and the one that could only be one's", async () => {
     const ghost = "mcp_linear_dev_ghost";
-    // The two names overlap, so linear_dev's echo has its hashed alias: the plain name, "_", and 8 hex digits of the
+    // The two names overlap, so linear_dev's echo has its hashed alias: the plain name, "_", and 16 hex digits of the
     // SHA-256 of its identity (src/core/mcp/tool_names.zig).
-    const twinEcho = `mcp_linear_dev_echo_${createHash("sha256").update("10:linear_devecho").digest("hex").slice(0, 8)}`;
+    const twinEcho = `mcp_linear_dev_echo_${createHash("sha256").update("10:linear_devecho").digest("hex").slice(0, 16)}`;
     const run = await runPaths({
       bin: FX_BIN, mode: "full", agent: "main", only: [], label: "prefix-twins", rules: {}, extraServers: ["linear", "linear_dev"],
       extra: [

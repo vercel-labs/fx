@@ -7,20 +7,27 @@ const core_types = @import("../shared/types.zig");
 const max_mcp_tool_tags: usize = 16;
 /// The most bytes in an alias, the most a provider takes in a function's name.
 pub const max_alias_bytes = 64;
-/// A hashed alias ends in `_` and 8 lowercase hex digits.
-const hash_end_bytes = 9;
+/// A hashed alias ends in `_` and 16 lowercase hex digits.
+const hash_hex_digits = 16;
+const hash_end_bytes = 1 + hash_hex_digits;
 
 /// One alias authority for a session. Retired names remain reserved so a later
 /// catalog cannot silently assign an advertised name to a different tool.
 ///
 /// A tool's alias is `mcp_<server>_<tool>` only when that name needs no change:
 /// the server and the tool are only letters, digits, `-`, and `_`, the name
-/// fits in 64 bytes, it is no built-in's, and no other configured server's
-/// name overlaps the server's (`serversOverlap`), so no other tool could have
-/// the same name. Every other tool's alias is the start of that name, `_`, and
-/// 8 hex digits of the SHA-256 of its identity (`hashedAlias`). Neither depends
-/// on the order fx saw tools in, the process, or the host, so no tool takes
-/// another's name, and a tool whose hashed alias another holds gets none.
+/// fits in 64 bytes, it does not end the way a hashed alias does, it is no
+/// built-in's, and no other configured server's name overlaps the server's
+/// (`serversOverlap`), so no other tool could have the same name. Every other
+/// tool's alias is the start of that name, `_`, and 16 hex digits of the
+/// SHA-256 of its identity (`hashedAlias`). So a plain alias never has a hashed
+/// alias's shape, and neither depends on the order fx saw tools in, the
+/// process, or the host: no tool takes another's name, and a tool whose hashed
+/// alias another holds gets none.
+///
+/// The alias is only what the model calls. The rules, grants, and hooks match
+/// a tool's permission name (`permissionNameOf`), which comes from its
+/// identity alone and never changes with the other servers.
 ///
 /// When the configured servers change (`setServers`), a tool's alias can
 /// change: its old name stays reserved for it, so it names that tool or none.
@@ -99,7 +106,7 @@ pub const Registry = struct {
         defer self.alloc.free(identity);
         const base = buildBaseToolName(self.alloc, server, tool) catch return error.OutOfMemory;
         defer self.alloc.free(base);
-        const candidate = if (plainFits(server, tool) and !self.overlapsLocked(server) and builtins.lookup(base) == null)
+        const candidate = if (plainFits(server, tool, base) and !self.overlapsLocked(server) and builtins.lookup(base) == null)
             try self.alloc.dupe(u8, base)
         else
             try hashedAlias(self.alloc, base, identity);
@@ -149,6 +156,28 @@ pub const Registry = struct {
         return true;
     }
 
+    /// The permission name of the tool `alias` names (`permissionNameOf`), in
+    /// `alloc`, and whether another tool this registry named has the same
+    /// one, as `a`'s `b_c` and `a_b`'s `c` do. Null for a name it never gave.
+    pub fn permissionOf(self: *Registry, alloc: Allocator, alias: []const u8) Allocator.Error!?Permission {
+        const io = @import("../shared/io.zig").getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const owner = self.aliases.get(alias) orelse return null;
+        const own = splitIdentity(owner.identity);
+        const permission_name = try permissionNameOf(alloc, own.server, own.tool);
+        var shared = false;
+        for (self.by_identity.keys()) |identity| {
+            if (std.mem.eql(u8, identity, owner.identity)) continue;
+            const other = splitIdentity(identity);
+            if (permissionNameIs(permission_name, other.server, other.tool)) {
+                shared = true;
+                break;
+            }
+        }
+        return .{ .name = permission_name, .shared = shared };
+    }
+
     /// Locked by the caller.
     fn overlapsLocked(self: *const Registry, server: []const u8) bool {
         for (self.servers.items) |other| {
@@ -159,14 +188,52 @@ pub const Registry = struct {
     }
 };
 
-/// Whether `mcp_<server>_<tool>` is the name as it is, with no byte changed
-/// and in 64 bytes.
-fn plainFits(server: []const u8, tool: []const u8) bool {
+/// A tool's permission name (`permissionNameOf`), and whether another tool
+/// the host knows has the same one.
+pub const Permission = struct {
+    /// Owned by the caller.
+    name: []u8,
+    shared: bool,
+};
+
+/// The server and tool of an identity key, `{len}:{server}{tool}`.
+fn splitIdentity(identity: []const u8) struct { server: []const u8, tool: []const u8 } {
+    const colon = std.mem.findScalar(u8, identity, ':').?;
+    const server_len = std.fmt.parseUnsigned(usize, identity[0..colon], 10) catch unreachable;
+    const rest = identity[colon + 1 ..];
+    return .{ .server = rest[0..server_len], .tool = rest[server_len..] };
+}
+
+/// Whether `name` is `permissionNameOf(server, tool)`, without allocating.
+fn permissionNameIs(name: []const u8, server: []const u8, tool: []const u8) bool {
+    const server_segment = if (server.len == 0) "server" else server;
+    const tool_segment = if (tool.len == 0) "tool" else tool;
+    const prefix = core_types.mcp_tool_prefix;
+    if (name.len != prefix.len + server_segment.len + 1 + tool_segment.len) return false;
+    if (!std.mem.startsWith(u8, name, prefix)) return false;
+    var at = prefix.len;
+    for (server_segment) |byte| {
+        if (name[at] != segmentByte(byte)) return false;
+        at += 1;
+    }
+    if (name[at] != '_') return false;
+    at += 1;
+    for (tool_segment) |byte| {
+        if (name[at] != segmentByte(byte)) return false;
+        at += 1;
+    }
+    return true;
+}
+
+/// Whether `mcp_<server>_<tool>` is the name as it is, with no byte changed,
+/// in 64 bytes, and not shaped like a hashed alias, which a plain alias then
+/// could equal.
+fn plainFits(server: []const u8, tool: []const u8, base: []const u8) bool {
     if (server.len == 0 or tool.len == 0) return false;
-    if (core_types.mcp_tool_prefix.len + server.len + 1 + tool.len > max_alias_bytes) return false;
+    if (base.len > max_alias_bytes) return false;
     for (server) |byte| if (!isIdentifierByte(byte)) return false;
     for (tool) |byte| if (!isIdentifierByte(byte)) return false;
-    return true;
+    return !isHashedAlias(base);
 }
 
 /// Whether the plain aliases of two servers' tools could be the same name:
@@ -186,12 +253,12 @@ fn segmentByte(byte: u8) u8 {
     return if (isIdentifierByte(byte)) byte else '_';
 }
 
-/// The start of `base`, `_`, and 8 hex digits of the SHA-256 of `identity`;
+/// The start of `base`, `_`, and 16 hex digits of the SHA-256 of `identity`;
 /// at most `max_alias_bytes`. Owned by `alloc`.
 fn hashedAlias(alloc: Allocator, base: []const u8, identity: []const u8) Allocator.Error![]u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(identity, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest[0..4].*, .lower);
+    const hex = std.fmt.bytesToHex(digest[0 .. hash_hex_digits / 2].*, .lower);
     const start = base[0..@min(base.len, max_alias_bytes - hash_end_bytes)];
     return std.mem.concat(alloc, u8, &.{ start, "_", &hex });
 }
@@ -208,7 +275,7 @@ pub fn hashedAliasOf(alloc: Allocator, server: []const u8, tool: []const u8) All
 }
 
 /// Whether `alias` has the shape of a hashed alias: `mcp_`, a start, `_`, and
-/// 8 lowercase hex digits, in at most `max_alias_bytes`.
+/// 16 lowercase hex digits, in at most `max_alias_bytes`.
 pub fn isHashedAlias(alias: []const u8) bool {
     if (!core_types.isMcpToolName(alias) or alias.len > max_alias_bytes) return false;
     if (alias.len < core_types.mcp_tool_prefix.len + hash_end_bytes) return false;
@@ -231,12 +298,20 @@ pub fn matchesServer(name: []const u8, server_name: []const u8) bool {
     return segment.len > source.len and segment[source.len] == '_';
 }
 
-/// `mcp_<server>_<tool>` with every byte that is not a letter, a digit, `-`,
-/// or `_` written as `_`: the name an older fx gave, and the alias a tool
-/// still has when `Registry` lets it keep it. Owned by `alloc`.
-pub fn plainAliasOf(alloc: Allocator, server: []const u8, tool: []const u8) Allocator.Error![]u8 {
+/// A tool's permission name: `mcp_<server>_<tool>` with every byte that is
+/// not a letter, a digit, `-`, or `_` written as `_`, never cut, hashed, or
+/// numbered, and the same whatever other servers are configured. The
+/// permission rules, session grants, admission, the safety review's target,
+/// and hooks match it, so a rule matches what it matched when an older fx gave
+/// a tool this name as its alias. It is also the plain alias a tool keeps when
+/// `Registry` lets it. Owned by `alloc`.
+pub fn permissionNameOf(alloc: Allocator, server: []const u8, tool: []const u8) Allocator.Error![]u8 {
     return buildBaseToolName(alloc, server, tool) catch error.OutOfMemory;
 }
+
+/// The plain alias `tool` on `server` keeps when `Registry` lets it:
+/// `permissionNameOf`.
+pub const plainAliasOf = permissionNameOf;
 
 /// A loaded tool whose plain alias it no longer has: its name or its
 /// server's needs a change to fit, so it has its hashed alias. All borrowed.
@@ -361,7 +436,7 @@ test "session tool aliases survive replacement and cannot retarget a collision" 
 const long_server = "alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx";
 
 /// The hashed alias the tests expect for an identity, computed here apart
-/// from the code under test: the start of the plain name, `_`, and 8 hex
+/// from the code under test: the start of the plain name, `_`, and 16 hex
 /// digits of the SHA-256 of `{len}:{server}{tool}`.
 fn expectedHashedAlias(buf: []u8, plain: []const u8, server: []const u8, tool: []const u8) []const u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -371,12 +446,12 @@ fn expectedHashedAlias(buf: []u8, plain: []const u8, server: []const u8, tool: [
     hasher.update(tool);
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
-    const start = plain[0..@min(plain.len, 64 - 9)];
-    const hex = std.fmt.bytesToHex(digest[0..4].*, .lower);
+    const start = plain[0..@min(plain.len, 64 - 17)];
+    const hex = std.fmt.bytesToHex(digest[0..8].*, .lower);
     @memcpy(buf[0..start.len], start);
     buf[start.len] = '_';
-    @memcpy(buf[start.len + 1 ..][0..8], &hex);
-    return buf[0 .. start.len + 9];
+    @memcpy(buf[start.len + 1 ..][0..16], &hex);
+    return buf[0 .. start.len + 17];
 }
 
 test "a long server's tool gets the same alias whatever order the registry sees its tools in" {
@@ -478,18 +553,44 @@ test "a tool whose name is another's gets none, and is told once" {
     const alloc = std.testing.allocator;
     var registry = Registry.init(alloc);
     defer registry.deinit();
-    // Another tool's plain alias is the hashed alias `alpha` would get.
-    var buf: [64]u8 = undefined;
-    const hashed = expectedHashedAlias(&buf, "mcp_" ++ long_server ++ "_alpha", long_server, "alpha");
-    const holder = try registry.name(alloc, .{}, hashed["mcp_".len .. hashed.len - 9], hashed[hashed.len - 8 ..]);
+    // `a`'s `b_c` took `mcp_a_b_c` while `a` was the only server; when only
+    // `a_b` is left, its `c` would take that name, which stays `a`'s.
+    try registry.setServers(&.{"a"});
+    const holder = try registry.name(alloc, .{}, "a", "b_c");
     defer alloc.free(holder);
-    try std.testing.expectEqualStrings(hashed, holder);
-    try std.testing.expectError(error.McpToolNameTaken, registry.name(alloc, .{}, long_server, "alpha"));
-    try std.testing.expectError(error.McpToolNameTaken, registry.name(alloc, .{}, long_server, "alpha"));
-    try std.testing.expect(try registry.firstRefusal(long_server, "alpha"));
-    try std.testing.expect(!try registry.firstRefusal(long_server, "alpha"));
+    try std.testing.expectEqualStrings("mcp_a_b_c", holder);
+    try registry.setServers(&.{"a_b"});
+    try std.testing.expectError(error.McpToolNameTaken, registry.name(alloc, .{}, "a_b", "c"));
+    try std.testing.expectError(error.McpToolNameTaken, registry.name(alloc, .{}, "a_b", "c"));
+    try std.testing.expect(try registry.firstRefusal("a_b", "c"));
+    try std.testing.expect(!try registry.firstRefusal("a_b", "c"));
     // The holder keeps its name.
-    try std.testing.expectEqualStrings("alias-cut-repro-server-name-that-is-longer-than-six", registry.serverName(hashed).?);
+    try std.testing.expectEqualStrings("a", registry.serverName("mcp_a_b_c").?);
+}
+
+test "a plain alias never has a hashed alias's shape, so no tool's plain name is another's hashed one" {
+    const alloc = std.testing.allocator;
+    var registry = Registry.init(alloc);
+    defer registry.deinit();
+    // A tool whose plain name ends in `_` and 16 hex digits is hashed too.
+    const shaped = try registry.name(alloc, .{}, "s", "x_0123456789abcdef");
+    defer alloc.free(shaped);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(expectedHashedAlias(&buf, "mcp_s_x_0123456789abcdef", "s", "x_0123456789abcdef"), shaped);
+    try std.testing.expect(!std.mem.eql(u8, shaped, "mcp_s_x_0123456789abcdef"));
+    // A long server's hashed tool, and the tool of the server its start
+    // spells that is named by the hash: two names, each its own tool's.
+    const long = long_server ++ "-and-more";
+    const hashed = try registry.name(alloc, .{}, long, "send_message");
+    defer alloc.free(hashed);
+    try std.testing.expect(isHashedAlias(hashed));
+    const short = hashed["mcp_".len .. hashed.len - 17];
+    const lookalike = try registry.name(alloc, .{}, short, hashed[hashed.len - 16 ..]);
+    defer alloc.free(lookalike);
+    try std.testing.expect(isHashedAlias(lookalike));
+    try std.testing.expect(!std.mem.eql(u8, hashed, lookalike));
+    try std.testing.expectEqualStrings(long, registry.serverName(hashed).?);
+    try std.testing.expectEqualStrings(short, registry.serverName(lookalike).?);
 }
 
 test "an older fx's cut or numbered alias is never another tool's name now" {
@@ -540,23 +641,53 @@ test "a server added later that overlaps changes its tools' aliases, and the old
     try std.testing.expectEqualStrings("mcp_a_b_c", again);
 }
 
+test "a tool's permission name is its plain name whatever its alias, and two tools that share one are told apart" {
+    const alloc = std.testing.allocator;
+    var registry = Registry.init(alloc);
+    defer registry.deinit();
+    try registry.setServers(&.{ "a", "a_b", "files" });
+    const a = try registry.name(alloc, .{}, "a", "b_c");
+    defer alloc.free(a);
+    const files = try registry.name(alloc, .{}, "files", "read.page");
+    defer alloc.free(files);
+    try std.testing.expect(isHashedAlias(a) and isHashedAlias(files));
+    // Only `a`'s tool is named yet, so its name is its own.
+    const alone = (try registry.permissionOf(alloc, a)).?;
+    defer alloc.free(alone.name);
+    try std.testing.expectEqualStrings("mcp_a_b_c", alone.name);
+    try std.testing.expect(!alone.shared);
+    const a_b = try registry.name(alloc, .{}, "a_b", "c");
+    defer alloc.free(a_b);
+    for ([_][]const u8{ a, a_b }) |alias| {
+        const permission = (try registry.permissionOf(alloc, alias)).?;
+        defer alloc.free(permission.name);
+        try std.testing.expectEqualStrings("mcp_a_b_c", permission.name);
+        try std.testing.expect(permission.shared);
+    }
+    const dotted = (try registry.permissionOf(alloc, files)).?;
+    defer alloc.free(dotted.name);
+    try std.testing.expectEqualStrings("mcp_files_read_page", dotted.name);
+    try std.testing.expect(!dotted.shared);
+    try std.testing.expect(try registry.permissionOf(alloc, "mcp_a_b_c") == null);
+}
+
 test "a hashed alias is known by its shape, and belongs only to a server whose name its start agrees with" {
-    const hashed = "mcp_alias-cut-repro-server-name-that-is-longer-than-six_9b9218b0";
+    const hashed = "mcp_alias-cut-repro-server-name-that-is-longer-_9b9218b0a64d282f";
     try std.testing.expect(isHashedAlias(hashed));
-    try std.testing.expect(isHashedAlias("mcp_files_read_page_0b1c2d3e"));
+    try std.testing.expect(isHashedAlias("mcp_files_read_page_1ab767d02ee36b6a"));
     try std.testing.expect(!isHashedAlias("mcp_alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-"));
     try std.testing.expect(!isHashedAlias("mcp_a_b_c_2"));
-    try std.testing.expect(!isHashedAlias("mcp_files_read_page_0B1C2D3E"));
-    try std.testing.expect(!isHashedAlias("read_file_0b1c2d3e"));
+    try std.testing.expect(!isHashedAlias("mcp_files_read_page_1AB767D02EE36B6A"));
+    try std.testing.expect(!isHashedAlias("read_file_1ab767d02ee36b6a"));
 
     try std.testing.expect(couldOwn(hashed, long_server));
     try std.testing.expect(couldOwn(hashed, "alias-cut-repro-server-name-that-is-longer-than-six"));
     try std.testing.expect(!couldOwn(hashed, "alias-cut-repro"));
     try std.testing.expect(!couldOwn(hashed, "other"));
-    try std.testing.expect(couldOwn("mcp_files_read_page_0b1c2d3e", "files"));
-    try std.testing.expect(couldOwn("mcp_files_read_page_0b1c2d3e", "files_read"));
-    try std.testing.expect(!couldOwn("mcp_files_read_page_0b1c2d3e", "file"));
-    try std.testing.expect(!couldOwn("mcp_files_read_page_0b1c2d3e", "filesystem"));
+    try std.testing.expect(couldOwn("mcp_files_read_page_1ab767d02ee36b6a", "files"));
+    try std.testing.expect(couldOwn("mcp_files_read_page_1ab767d02ee36b6a", "files_read"));
+    try std.testing.expect(!couldOwn("mcp_files_read_page_1ab767d02ee36b6a", "file"));
+    try std.testing.expect(!couldOwn("mcp_files_read_page_1ab767d02ee36b6a", "filesystem"));
     // A plain alias still needs the whole server name and "_".
     try std.testing.expect(couldOwn("mcp_fixture_echo", "fixture"));
     try std.testing.expect(!couldOwn("mcp_fixture_echo", "fix"));
@@ -570,14 +701,14 @@ test "a name only an older fx gave has that shape, and a name fx gives now does 
     try std.testing.expect(!hasOlderFxAliasShape("mcp_a_b_c_1"));
     try std.testing.expect(!hasOlderFxAliasShape("mcp_a_b_c_02"));
     try std.testing.expect(!hasOlderFxAliasShape("mcp_fixture_echo"));
-    try std.testing.expect(!hasOlderFxAliasShape("mcp_alias-cut-repro-server-name-that-is-longer-than-six_9b9218b0"));
+    try std.testing.expect(!hasOlderFxAliasShape("mcp_alias-cut-repro-server-name-that-is-longer-_9b9218b0a64d282f"));
     try std.testing.expect(!hasOlderFxAliasShape("shell_2"));
     try std.testing.expect(!hasOlderFxAliasShape("mcp_2"));
 }
 
 test "a rule's name is known to name a tool fx names another way now, for each reason, and not otherwise" {
     const servers = [_][]const u8{ "a", "a_b", "Team notes", "fixture" };
-    const renamed = [_]RenamedTool{.{ .plain = "mcp_fixture_get_item", .server = "fixture", .tool = "get.item", .alias = "mcp_fixture_get_item_0b1c2d3e" }};
+    const renamed = [_]RenamedTool{.{ .plain = "mcp_fixture_get_item", .server = "fixture", .tool = "get.item", .alias = "mcp_fixture_get_item_8010c6f790f03b57" }};
     try std.testing.expectEqualStrings("get.item", ruleRename("mcp_fixture_get_item", &servers, &renamed).?.tool_changed.tool);
     const overlap = ruleRename("mcp_a_b_c", &servers, &renamed).?.server_overlaps;
     try std.testing.expectEqualStrings("a", overlap.server);
@@ -586,7 +717,7 @@ test "a rule's name is known to name a tool fx names another way now, for each r
     try std.testing.expect(ruleRename("mcp_alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-", &servers, &renamed).? == .older_shape);
     try std.testing.expect(ruleRename("mcp_fixture_get_item_2", &servers, &renamed).? == .older_shape);
     try std.testing.expect(ruleRename("mcp_fixture_echo", &servers, &renamed) == null);
-    try std.testing.expect(ruleRename("mcp_fixture_get_item_0b1c2d3e", &servers, &renamed) == null);
+    try std.testing.expect(ruleRename("mcp_fixture_get_item_8010c6f790f03b57", &servers, &renamed) == null);
     try std.testing.expect(ruleRename("shell", &servers, &renamed) == null);
 }
 
@@ -617,6 +748,8 @@ const mcp_tool_alias_buffer_bytes = 512;
 /// and the rest name the tool. Two registries with those servers, one fresh,
 /// give the identity the same alias, of at most 64 letters, digits, `-`, and
 /// `_`, that its server could own, and hashed whenever the servers overlap.
+/// The alias is hashed exactly when it is not the plain name, and the
+/// permission name is the plain name.
 fn fuzzAlias(_: void, smith: *std.testing.Smith) !void {
     var buffer: [mcp_tool_alias_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -662,6 +795,15 @@ fn fuzzAlias(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqualStrings(server, one.serverName(first).?);
     if (!std.mem.eql(u8, server, other) and serversOverlap(server, other)) try std.testing.expect(isHashedAlias(first));
     if (neighbor) |name| if (!std.mem.eql(u8, server, other)) try std.testing.expect(!std.mem.eql(u8, name, first));
+    // An alias is the plain name and not hashed-shaped, or hashed-shaped and
+    // not the plain name, so a plain alias never equals a hashed one.
+    const plain = try permissionNameOf(alloc, server, tool);
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.eql(u8, first, plain) != isHashedAlias(first));
+    // The permission name is the identity's, whatever the alias is.
+    const permission = (try one.permissionOf(alloc, first)).?;
+    defer alloc.free(permission.name);
+    try std.testing.expectEqualStrings(plain, permission.name);
 }
 
 pub fn tagsFor(alloc: Allocator, server_name: []const u8, tool_name: []const u8) ![]const []u8 {

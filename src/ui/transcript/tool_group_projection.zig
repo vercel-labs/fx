@@ -6324,7 +6324,7 @@ test "MCP rows name the server and tool core named for the call, in every state"
         .{ .alias = "mcp_fixture_caf___list", .phrase = "● Used an MCP tool\n", .server = "fixture", .tool = "café_list", .outcome = .completed, .row = "● Used Fixture to café list" },
         // A hashed alias, and from an older fx, an alias cut at 64 bytes and
         // one with the "_2" of a name another tool had first.
-        .{ .alias = "mcp_alias-cut-repro-server-name-that-is-longer-than-six_9b9218b0", .phrase = "● Used an MCP tool\n", .server = "alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx", .tool = "alpha", .outcome = .completed, .row = "● Used Alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx to alpha" },
+        .{ .alias = "mcp_alias-cut-repro-server-name-that-is-longer-_9b9218b0a64d282f", .phrase = "● Used an MCP tool\n", .server = "alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx", .tool = "alpha", .outcome = .completed, .row = "● Used Alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx to alpha" },
         .{ .alias = "mcp_fixture_a_very_long_tool_name_that_goes_well_beyond_the_sixt", .phrase = "● Used an MCP tool\n", .server = "fixture", .tool = "a_very_long_tool_name_that_goes_well_beyond_the_sixty_four_byte_alias_limit", .outcome = .completed, .row = "● Used Fixture to a very long tool name that goes well beyond the sixty four byte alias limit" },
         .{ .alias = "mcp_a_b_c_2", .phrase = "● Used an MCP tool\n", .server = "a", .tool = "b_c", .outcome = .completed, .row = "● Used A to b c" },
         // A name the terminal would act on shows escaped.

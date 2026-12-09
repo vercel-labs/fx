@@ -11403,10 +11403,10 @@ describe("acp: model-independent", () => {
       // my_srv's echo could be my's srv_echo, and ünï's alias spells no
       // server at all, so only the catalog's names say which tool an open
       // opens. ünï's name needs a change to fit, so its echo has the hashed
-      // alias: the start of mcp___n___echo, "_", and 8 hex digits of the
+      // alias: the start of mcp___n___echo, "_", and 16 hex digits of the
       // SHA-256 of its identity (src/core/mcp/tool_names.zig).
       const servers = ["my_srv", "ünï"].map((name) => ({ name, command: process.execPath, args: [MCP_STDIO_FIXTURE], env: [] }));
-      const uniEcho = `mcp___n___echo_${createHash("sha256").update(`${Buffer.byteLength("ünï")}:ünïecho`).digest("hex").slice(0, 8)}`;
+      const uniEcho = `mcp___n___echo_${createHash("sha256").update(`${Buffer.byteLength("ünï")}:ünïecho`).digest("hex").slice(0, 16)}`;
       const gateway = startFakeGateway([
         fakeGatewayToolCall("search_us", "toolbox", { search: "echo", server: "my_srv" }),
         fakeGatewayToolCall("search_uni", "toolbox", { search: "echo", server: "ünï" }),
@@ -11514,11 +11514,11 @@ describe("acp: model-independent", () => {
         const root = createIsolatedRoot("fx-acp-gone-named-");
         const releasePath = join(root.root, "list-change-release");
         // fx keeps `mcp_<server>_echo` when it fits in 64 bytes; a longer one
-        // is its start, "_", and 8 hex digits of the SHA-256 of the identity
+        // is its start, "_", and 16 hex digits of the SHA-256 of the identity
         // (src/core/mcp/tool_names.zig).
         const plain = `mcp_${named.server}_echo`;
         const identity = `${Buffer.byteLength(named.server)}:${named.server}echo`;
-        const alias = plain.length <= 64 ? plain : `${plain.slice(0, 55)}_${createHash("sha256").update(identity).digest("hex").slice(0, 8)}`;
+        const alias = plain.length <= 64 ? plain : `${plain.slice(0, 47)}_${createHash("sha256").update(identity).digest("hex").slice(0, 16)}`;
         const words = `${named.server.charAt(0).toUpperCase()}${named.server.slice(1)} to echo`;
         const servers = [{
           name: named.server,

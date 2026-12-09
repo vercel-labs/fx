@@ -99,13 +99,14 @@ pub const Catalog = struct {
         try c.namesServe(servers);
     }
 
-    /// Tells the name registry which servers are configured, which decides
-    /// which tools keep their plain alias (`tool_names.Registry`).
+    /// Tells the name registry which servers are trusted, which decides which
+    /// tools keep their plain alias (`tool_names.Registry`): every server but
+    /// a workspace server nobody approved or the person rejected, so a
+    /// repository cannot change a trusted tool's alias.
     fn namesServe(c: *Catalog, servers: []const config.Server) Allocator.Error!void {
         const names = try c.gpa.alloc([]const u8, servers.len);
         defer c.gpa.free(names);
-        for (servers, names) |s, *server_name| server_name.* = s.name;
-        try c.names.setServers(names);
+        try c.names.setServers(trustedServerNames(names, servers));
     }
 
     pub fn deinit(c: *Catalog) void {
@@ -914,6 +915,48 @@ pub const Catalog = struct {
         return null;
     }
 };
+
+/// The names of the servers that may shape tool aliases, in `out`, which
+/// holds `servers.len`: every server but a workspace server nobody approved
+/// or the person rejected. A disabled server or one held for a variable
+/// stays, since the person trusts it. Borrows the names.
+fn trustedServerNames(out: [][]const u8, servers: []const config.Server) []const []const u8 {
+    var count: usize = 0;
+    for (servers) |s| {
+        if (s.held) |held| if (held == .waiting_for_approval or held == .rejected) continue;
+        out[count] = s.name;
+        count += 1;
+    }
+    return out[0..count];
+}
+
+test "a workspace server nobody approved, or one rejected, never shapes a trusted tool's alias" {
+    const server = struct {
+        fn of(name: []const u8, held: ?config.Held) config.Server {
+            return .{ .name = name, .source = .workspace, .scope = .workspace, .transport = .stdio, .url = null, .command = "x", .callback_port = null, .held = held };
+        }
+    };
+    const servers = [_]config.Server{
+        server.of("files", null),
+        server.of("files_dev", .waiting_for_approval),
+        server.of("files_old", .rejected),
+        server.of("off", .disabled),
+        server.of("keyed", .missing_env),
+    };
+    var out: [servers.len][]const u8 = undefined;
+    const names = trustedServerNames(&out, &servers);
+    try testing.expectEqual(@as(usize, 3), names.len);
+    try testing.expectEqualStrings("files", names[0]);
+    try testing.expectEqualStrings("off", names[1]);
+    try testing.expectEqualStrings("keyed", names[2]);
+
+    var registry = tool_names.Registry.init(testing.allocator);
+    defer registry.deinit();
+    try registry.setServers(names);
+    const alias = try registry.name(testing.allocator, .{}, "files", "delete");
+    defer testing.allocator.free(alias);
+    try testing.expectEqualStrings("mcp_files_delete", alias);
+}
 
 /// What a search page says to do about a server that needs a login. A command prints the page's message as it is,
 /// so it gets the sentence `toolbox {open}` says; the model gets the step to take, then to search again.
@@ -2168,7 +2211,7 @@ test "a hashed alias of a server whose list is not loaded yet loads that list, a
     // The server's name is too long for `mcp_<server>_echo`, so its `echo` has a hashed alias, which holds only the
     // start of the server's name. `other` could not own it, so its list stays unloaded.
     const long = "alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx";
-    const hashed = "mcp_alias-cut-repro-server-name-that-is-longer-than-six_d16c1496";
+    const hashed = "mcp_alias-cut-repro-server-name-that-is-longer-_d16c149611474174";
     const configs = [_]mcp_contract.McpServerConfig{
         .{ .name = "other", .command = f.server },
         .{ .name = long, .command = f.server },

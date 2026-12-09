@@ -3113,15 +3113,16 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
   // gives it (src/core/mcp/tool_names.zig): `mcp_<server>_<tool>` when both
   // are only letters, digits, "_", and "-" and it fits in 64 bytes, and
   // otherwise the start of that name, with every other byte written "_",
-  // then "_" and 8 hex digits of the SHA-256 of `<server's byte
-  // length>:<server><tool>`.
+  // then "_" and 16 hex digits of the SHA-256 of `<server's byte
+  // length>:<server><tool>`. A plain name that ends in "_" and 16 hex digits
+  // is hashed too.
   function aliasOf(server: string, tool: string): string {
     const safe = /^[A-Za-z0-9_-]+$/;
     const plain = `mcp_${server}_${tool}`;
-    if (safe.test(server) && safe.test(tool) && plain.length <= 64) return plain;
+    if (safe.test(server) && safe.test(tool) && plain.length <= 64 && !/_[0-9a-f]{16}$/.test(plain)) return plain;
     const spell = (text: string) => Array.from(new TextEncoder().encode(text)).map((byte) => (byte < 128 && /[A-Za-z0-9_-]/.test(String.fromCharCode(byte)) ? String.fromCharCode(byte) : "_")).join("");
     const identity = Buffer.concat([Buffer.from(`${Buffer.byteLength(server)}:`), Buffer.from(server), Buffer.from(tool)]);
-    return `${`mcp_${spell(server)}_${spell(tool)}`.slice(0, 55)}_${createHash("sha256").update(identity).digest("hex").slice(0, 8)}`;
+    return `${`mcp_${spell(server)}_${spell(tool)}`.slice(0, 47)}_${createHash("sha256").update(identity).digest("hex").slice(0, 16)}`;
   }
 
   // Serves the fixture as `server`, with `environment` added to its own.

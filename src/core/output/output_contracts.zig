@@ -5967,7 +5967,7 @@ test "a rule that names an MCP tool by a name that may cover no tool now is warn
         .{ .permission = @constCast("mcp_Team_notes_echo"), .pattern = @constCast("*"), .action = .deny },
         .{ .permission = @constCast("mcp_fixture_get_item"), .pattern = @constCast("*"), .action = .allow },
         .{ .permission = @constCast("mcp_fixture_echo"), .pattern = @constCast("*"), .action = .deny },
-        .{ .permission = @constCast("mcp_fixture_get_item_0b1c2d3e"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_fixture_get_item_8010c6f790f03b57"), .pattern = @constCast("*"), .action = .allow },
         .{ .permission = @constCast("mcp_a_*"), .pattern = @constCast("*"), .action = .deny },
     };
     const snapshot = PermissionsSnapshot{
@@ -5976,13 +5976,13 @@ test "a rule that names an MCP tool by a name that may cover no tool now is warn
         .grants = &.{},
         .rules = .{ .rules = @constCast(&rules) },
         .mcp_servers = &.{ "a", "a_b", "Team notes", "fixture" },
-        .mcp_renamed = &.{.{ .plain = "mcp_fixture_get_item", .server = "fixture", .tool = "get.item", .alias = "mcp_fixture_get_item_0b1c2d3e" }},
+        .mcp_renamed = &.{.{ .plain = "mcp_fixture_get_item", .server = "fixture", .tool = "get.item", .alias = "mcp_fixture_get_item_8010c6f790f03b57" }},
     };
     const text = try snapshot.renderText(arena);
     try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow " ++ cut ++ " names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, the tool has another name now and this rule no longer covers it. Add the rule again with the tool's new name.\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny mcp_a_b_c names a tool of the MCP server a by its plain name, but that server's name overlaps a_b's, so fx gives its tools other names now and this rule no longer covers them. Add the rule again with the tool's new name.\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny mcp_Team_notes_echo names a tool of the MCP server Team notes by its plain name, but fx has to change that server's name to fit, so fx gives its tools other names now and this rule no longer covers them. Add the rule again with the tool's new name.\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names the MCP tool get.item of fixture by its plain name, but fx has to change that tool's name to fit, so it is mcp_fixture_get_item_0b1c2d3e now and this rule no longer covers it. Add the rule again for mcp_fixture_get_item_0b1c2d3e.\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names the MCP tool get.item of fixture by its plain name, but fx has to change that tool's name to fit, so it is mcp_fixture_get_item_8010c6f790f03b57 now and this rule no longer covers it. Add the rule again for mcp_fixture_get_item_8010c6f790f03b57.\n") != null);
     try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, text, "[permissions] warning:"));
     const rows = try snapshot.panelRows(arena);
     var warned: usize = 0;

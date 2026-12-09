@@ -1193,7 +1193,7 @@ describe("MCP tool names", () => {
     ], ["--resume", session, "Get the item again."]);
     expect(second.result.code).toBe(0);
     expect(names.get_item).toBe("mcp_fixture_get_item");
-    expect(names["get.item"]).toMatch(/^mcp_fixture_get_item_[0-9a-f]{8}$/);
+    expect(names["get.item"]).toMatch(/^mcp_fixture_get_item_[0-9a-f]{16}$/);
     expect(resultValue(second.requests.at(-1)!, "run_again")).toContain("RAN_get_item");
     expect(calledTools(listed, "fixture")).toEqual(["get_item", "get_item"]);
   }, 120_000);
@@ -1223,8 +1223,8 @@ describe("MCP tool names", () => {
     }
     for (const names of seen) {
       expect(names.a).not.toBe(names.a_b);
-      expect(names.a).toMatch(/^mcp_a_b_c_[0-9a-f]{8}$/);
-      expect(names.a_b).toMatch(/^mcp_a_b_c_[0-9a-f]{8}$/);
+      expect(names.a).toMatch(/^mcp_a_b_c_[0-9a-f]{16}$/);
+      expect(names.a_b).toMatch(/^mcp_a_b_c_[0-9a-f]{16}$/);
     }
     expect(seen[1]).toEqual(seen[0]!);
     expect(calledTools(listed, "a")).toEqual(["b_c", "b_c"]);

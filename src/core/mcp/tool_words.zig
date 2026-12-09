@@ -184,7 +184,7 @@ test "known names win over the alias, whatever the alias spells" {
         .{ .alias = "mcp_fixture_caf___list", .server = "fixture", .tool = "café_list", .words = "Fixture to café list" },
         // A hashed alias, and from an older fx, an alias cut at 64 bytes and
         // one with the "_2" of a name another tool had first.
-        .{ .alias = "mcp_files_read_page_0b1c2d3e", .server = "files", .tool = "read_page", .words = "Files to read page" },
+        .{ .alias = "mcp_files_read_page_1ab767d02ee36b6a", .server = "files", .tool = "read_page", .words = "Files to read page" },
         .{ .alias = "mcp_fixture_a_very_long_tool_name_that_goes_well_beyond_the_sixt", .server = "fixture", .tool = "a_very_long_tool_name_that_goes_well_beyond_the_sixty_four_byte_alias_limit", .words = "Fixture to a very long tool name that goes well beyond the sixty four byte alias limit" },
         .{ .alias = "mcp_a_b_c_2", .server = "a", .tool = "b_c", .words = "A to b c" },
         // A name the terminal would act on shows escaped.
@@ -225,7 +225,7 @@ test "with no names, the alias names a tool only when it can be no other" {
         // of the tool's name, even when the hint names the server, and a
         // hashed alias ends in hex digits, not the tool's name.
         .{ .alias = "mcp_slack_list_every_channel_message_in_the_workspace_since_last", .hint = "slack", .words = unnamed },
-        .{ .alias = "mcp_files_read_page_0b1c2d3e", .hint = "files", .words = unnamed },
+        .{ .alias = "mcp_files_read_page_1ab767d02ee36b6a", .hint = "files", .words = unnamed },
         // An alias that spells no server, as a unicode server's does, or no
         // tool still reads in words, never as the alias.
         .{ .alias = "mcp__filesystem__read_text_file", .words = unnamed },
