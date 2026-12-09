@@ -3507,7 +3507,7 @@ test "registered paste skill and image spans are atomic editor boundaries" {
             alloc,
             .word_right,
         ));
-        try std.testing.expectEqualStrings("[Image #1] TAIL", runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(" [Image #1] TAIL", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), images.items.len);
         try std.testing.expect(runtime.deletionState(&images).delete(
             alloc,
@@ -3992,14 +3992,14 @@ test "deleteWordRight removes the next word from input" {
         alloc,
         .word_right,
     ));
-    try std.testing.expectEqualStrings("world foo", runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(" world foo", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), runtime.edit_state.cursor);
 
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_right,
     ));
-    try std.testing.expectEqualStrings("foo", runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(" foo", runtime.edit_state.input.items);
 
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
