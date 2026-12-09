@@ -182,15 +182,18 @@ def remove_file(path: pathlib.Path, what: str, *, missing_ok: bool = False) -> N
         raise PgsoError(f"could not remove {what}: {path_error(path, error)}") from error
 
 
-def remove_left_file(path: pathlib.Path, what: str, error: BaseException) -> None:
+def remove_left_file(path: pathlib.Path, what: str, error: BaseException, *, made: bool = False) -> None:
     """After `error`, removes the temporary file `path` that the failed step
-    may have made, also on Ctrl+C. The removal always runs. A file that is
-    there and stays gets a note on `error`; a file that was never made, or
-    one in a folder that cannot be searched, gets none."""
+    may have made, also on Ctrl+C. The removal always runs. A file that
+    stays gets a note on `error` when the caller knows it was `made`, such
+    as after the step that writes it ended, or when it is still to be seen.
+    A file that was never made gets none: in a folder that cannot be
+    searched, its removal fails too. lexists cannot see a file in such a
+    folder, so only `made` tells that one."""
     try:
         path.unlink(missing_ok=True)
     except OSError:
-        if os.path.lexists(path):
+        if made or os.path.lexists(path):
             error.add_note(f"the temporary {what} {display(str(path))} could not be removed")
 
 

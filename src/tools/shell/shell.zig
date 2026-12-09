@@ -906,7 +906,7 @@ fn callRun(
         const policy = ctx.sandbox_policy orelse break :blk null;
         break :blk @intCast(policy.graceMs());
     } else null;
-    const bridge_registration = registerWithBridge(ctx);
+    const bridge_registration = if (bridgeServes(placed_ctx.placement)) registerWithBridge(ctx) else null;
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var prepared = runtime.startCaptured(ctx.allocator, .{
         .execution_id = execution_id,
@@ -1046,6 +1046,20 @@ fn joinedNotice(alloc: Allocator, lines: []const ?[]const u8) Allocator.Error!?[
 /// token ends with it rather than with the shell call that started it.
 fn bridgeEndNotice(registration: *const mcp_call_bridge.Registration) managed_execution.EndNotice {
     return .{ .id = mcp_call_bridge.commandId(registration), .notify = mcp_call_bridge.commandEnded };
+}
+
+/// Whether a command placed at `placement` can reach the bridge. Its socket
+/// is a path on this machine, so only a local command is registered. A remote
+/// or isolated one gets no access, and loses any it would inherit
+/// (`child_env.bridge_socket_name`). A tty run is always local.
+fn bridgeServes(placement: command_environment.Placement) bool {
+    return placement == .local;
+}
+
+test "only a command that runs on this machine reaches the fx mcp call bridge" {
+    try std.testing.expect(bridgeServes(.local));
+    try std.testing.expect(!bridgeServes(.isolated));
+    try std.testing.expect(!bridgeServes(.remote));
 }
 
 /// Registers the command this `run` is about to start, captured or in a

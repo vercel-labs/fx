@@ -495,4 +495,66 @@ describe("sandbox copy consent E2E", () => {
     },
     TIMEOUT * 2,
   );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI (tmux): monitor follows placement rules (unmatched runs locally; remote-rule asks copy consent then PR 1 refusal)",
+    async () => {
+      const root = createRoot(
+        { rules: [{ command: "zig build*", runner: "remote" }] },
+        "full-access",
+      );
+      writeFileSync(
+        join(root.fxHome, "settings.json"),
+        JSON.stringify({
+          permission_mode: "full-access",
+          experimental: { sandbox_execution: true, monitor: true },
+        }),
+      );
+      const gw = startFakeGateway([
+        // Unmatched monitor runs locally with no copy prompt.
+        toolCall("mon_local", "monitor", {
+          action: "start",
+          command: "echo MON_LOCAL_OK",
+          description: "local check",
+        }),
+        // Remote-rule monitor triggers copy consent; Yes writes copy then hits PR 1 refusal.
+        toolCall("mon_remote", "monitor", {
+          action: "start",
+          command: "zig build test",
+          description: "remote build check",
+        }),
+        finalText("MON_TURN_DONE"),
+      ]);
+      const stderrPath = join(root.root, "tui-monitor-stderr.log");
+      writeFileSync(stderrPath, "");
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gw, { FX_PERMISSION_MODE: "full-access" }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+
+      await activeSession.sendText("start monitors");
+      await activeSession.waitForText("Copy this repository to a Vercel Sandbox?", TIMEOUT);
+      // Local monitor already ran and returned before the remote monitor asked.
+      const localOut = toolResultTextFromRequest(gw.requests[1]!.body, "mon_local");
+      expect(localOut).toContain("MON_LOCAL_OK");
+      expect(localOut).not.toContain("remote runs are not in this build yet.");
+      expect(localOut).not.toContain("cannot ask here");
+
+      await activeSession.sendKeys("1");
+      await activeSession.sendKeys("Enter");
+      await activeSession.waitForReplyAndTurnEnd("MON_TURN_DONE", TIMEOUT);
+
+      const remoteOut = toolResultTextFromRequest(gw.requests[2]!.body, "mon_remote");
+      expect(remoteOut).toContain(REMOTE_NOT_IN_BUILD);
+      const saved = JSON.parse(readFileSync(join(root.fxHome, "sandbox", "config.json"), "utf8"));
+      expect(saved.copy).toEqual([root.workspace]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
 });

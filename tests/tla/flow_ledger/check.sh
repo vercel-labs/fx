@@ -4,6 +4,8 @@
 # config's verdict. The design-* configs must pass; current shows the
 # catch-up before this design hiding the live turn, main shows the older
 # one-frame write, and each mutant-* plants one bug its property must catch.
+# launch-design must pass and launch-main, the launch cursor wait before the
+# design, must invent blank rows above fx (NoInventedRows).
 # OwedQueue checks the bytes fx owes a busy terminal: owed-design must pass,
 # and each owed-mutant-* plants one bug its property must catch.
 set -eu
@@ -63,6 +65,9 @@ FlowLedger mutant-cut-defer-trusted ScrollbackOrdered
 FlowLedger mutant-cut-top-trusted ScrollbackOrdered
 FlowLedger mutant-shadow-lost-trusted ScrollbackOrdered
 FlowLedger mutant-rebase-keeps-top ScrollbackOrdered
+FlowLedger launch-design -
+FlowLedger launch-main NoInventedRows
+FlowLedger mutant-launch-silent NoInventedRows
 OwedQueue owed-design -
 OwedQueue owed-mutant-replace OwedInOrder
 OwedQueue owed-mutant-progress-appends ProgressBounded

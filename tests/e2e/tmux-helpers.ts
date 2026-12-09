@@ -240,6 +240,54 @@ export function isVolatileTokenStatusRow(line: string): boolean {
   );
 }
 
+/// A process tool, such as ps, pgrep or lsof, that failed in a way that says
+/// nothing about the process, such as a missing tool or exit status 2. A
+/// caller must not read that as "no process", because a check that must
+/// fail would then pass at once.
+export class ProcessToolFailed extends Error {}
+
+/// A process tool that did not answer: its deadline ended it, or a signal did.
+export class ProcessToolDidNotAnswer extends ProcessToolFailed {}
+
+/// One run of a process tool, from Bun.spawnSync or node's spawnSync.
+type ToolRun = {
+  exitCode?: number | null;
+  signalCode?: string | null;
+  status?: number | null;
+  signal?: string | null;
+  error?: Error;
+};
+
+/// `run` when the tool answered with 0 or 1: pgrep's 1 for no match and
+/// ps's 1 for no such process keep their meaning. Throws
+/// ProcessToolDidNotAnswer, naming `label`, when it timed out or a signal
+/// ended it, and ProcessToolFailed for any other failure, such as a missing
+/// tool or exit status 2, which say nothing about the process either.
+export function answeredToolRun<T extends ToolRun>(run: T, label: string): T {
+  const failure = (run.error as NodeJS.ErrnoException | undefined)?.code;
+  const signal = run.signalCode ?? run.signal ?? null;
+  const status = "exitCode" in run ? run.exitCode : run.status;
+  if (failure === "ETIMEDOUT" || signal || (!failure && (status === null || status === undefined))) {
+    throw new ProcessToolDidNotAnswer(`${label} did not answer: ${failure ?? (signal ? `ended by ${signal}` : "no exit status")}`);
+  }
+  if (failure || (status !== 0 && status !== 1)) throw new ProcessToolFailed(`${label} failed: ${failure ?? `exit status ${status}`}`);
+  return run;
+}
+
+/// For an execFileSync whose catch reads a failed run as "nothing found":
+/// returns only for the tool's own "nothing found", exit status 1, so the
+/// catch keeps its meaning. Throws ProcessToolDidNotAnswer when the run
+/// timed out (ETIMEDOUT) or a signal ended it, and ProcessToolFailed for any
+/// other failure, such as a missing tool (ENOENT) or exit status 2.
+export function rethrowUnlessNothingFound(error: unknown, label: string): void {
+  const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
+  if (status === 1) return;
+  if (code === "ETIMEDOUT" || signal) {
+    throw new ProcessToolDidNotAnswer(`${label} did not answer: ${code === "ETIMEDOUT" ? "ETIMEDOUT" : `ended by ${signal}`}`);
+  }
+  throw new ProcessToolFailed(`${label} failed: ${code ?? `exit status ${status}`}`, { cause: error });
+}
+
 export function parseSingleChildPid(output: string, parentPid: number): number {
   const lines = output.trim().length === 0 ? [] : output.trim().split(/\s+/);
   if (lines.length !== 1) {
@@ -261,8 +309,11 @@ function processCommandLine(pid: number): string {
     return execFileSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
     });
-  } catch {
+  } catch (error) {
+    // ps exits 1 for a process that is gone; any other failure throws.
+    rethrowUnlessNothingFound(error, `ps -ww -o args= -p ${pid}`);
     return "";
   }
 }
@@ -1695,8 +1746,12 @@ export class TmuxSession {
         children = execFileSync("pgrep", ["-P", String(parent)], {
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
+          timeout: 10_000,
         });
-      } catch {}
+      } catch (error) {
+        // pgrep exits 1 for no child; any other failure throws.
+        rethrowUnlessNothingFound(error, `pgrep -P ${parent}`);
+      }
       const child = parseSingleChildPid(children, parent);
       const childCmd = processCommandLine(child);
       if (!childCmd.includes(this.exitStatusPath) && !childCmd.includes(this.launchScriptPath)) return child;

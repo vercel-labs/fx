@@ -205,6 +205,10 @@ pub const LaunchModifiers = struct {
     /// `--control-key-fd <n>`: the inherited file descriptor fx reads the
     /// control dir's signing key from, once, at startup.
     control_key_fd: ?i32 = null,
+    /// What fx read from `control_key_fd`, read once before the app starts,
+    /// since an app start can run twice and the fd is closed after the read.
+    /// Owned; zeroed when freed.
+    control_key_input: ?[]u8 = null,
     /// The launch flags again, as argv words (`--ask`, `--model=x`) in the
     /// order given, for the restart in a session's folder (D112), which must
     /// keep every choice of this launch. A relative `--add-dir` is made
@@ -222,6 +226,10 @@ pub const LaunchModifiers = struct {
         if (self.provider_order_override) |order| provider_order.free(alloc, order);
         if (self.profile_name) |name| alloc.free(name);
         if (self.control_dir) |dir| alloc.free(dir);
+        if (self.control_key_input) |input| {
+            std.crypto.secureZero(u8, input);
+            alloc.free(input);
+        }
         self.* = .{};
     }
 
@@ -775,8 +783,9 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
         };
         const value = match.value orelse "";
         const flag_id = launch_flag_ids[match.index].?;
-        // The control flags are not kept for a restart: its key fd is read
-        // and closed at startup, so a restarted fx could not read it again.
+        // The control flags are not kept for a restart in a session's folder:
+        // its key fd is read and closed at startup. An upgrade relaunch hands
+        // the control dir over itself (`app_control_runtime.prepareHandoff`).
         if (flag_id != .instances and flag_id != .control_dir and flag_id != .control_key_fd) {
             const path_flag = flag_id == .add_dir;
             if (path_flag and launch_folder == null and !std.Io.Dir.path.isAbsolute(value)) {
@@ -3401,7 +3410,7 @@ fn runNonInteractiveWithDeps(
             };
             return switch (opts.action) {
                 .list, .get => runConfig(alloc, cfg, deps, opts),
-                .set, .unset => runConfigWrite(alloc, deps, opts),
+                .set, .unset => runConfigWrite(alloc, deps, opts, "config"),
                 .schema => runConfigSchema(alloc, deps, opts),
             };
         },
@@ -3410,6 +3419,7 @@ fn runNonInteractiveWithDeps(
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .theme, "theme", err, rest);
                 return usage_failure;
             };
+            if (opts.verb == .set) return runConfigWrite(alloc, deps, cli_theme.configSetOptions(opts), "theme");
             return runTheme(alloc, cfg, deps, opts);
         },
         .replay => |rest| {
@@ -5012,12 +5022,7 @@ fn writeFlagFailure(alloc: Allocator, deps: RunDeps, kind: TopLevelKind, args: a
 /// Null when the flags are fine. The caller frees the result.
 fn flagProblem(alloc: Allocator, kind: TopLevelKind, args: anytype) !?[]u8 {
     const docs = parsedOptions(kind) orelse return null;
-    // `fx session` and `fx config` read operands that may start with a dash,
-    // such as an ID or `-5`; report what their parsers hit.
-    const parser: cli_flags.Parser = switch (kind) {
-        .session, .config => .initDashOperands(docs, args),
-        else => .init(docs, args),
-    };
+    const parser = commandParser(kind, docs, args);
     var writer: std.Io.Writer.Allocating = .init(alloc);
     defer writer.deinit();
     if (cli_flags.failureOf(parser)) |failure| {
@@ -5130,10 +5135,17 @@ fn writeWorkspaceIndeterminateError(
 
 fn argsContainJson(kind: TopLevelKind, args: []const [:0]const u8) bool {
     const docs = parsedOptions(kind) orelse return false;
-    return cli_flags.hasJsonFlag(switch (kind) {
-        .session, .config => .initDashOperands(docs, args),
+    return cli_flags.hasJsonFlag(commandParser(kind, docs, args));
+}
+
+/// The parser a command reads its words with, so a usage error reports what
+/// that parser hit. `fx session`, `fx config`, and `fx theme` take operands
+/// that may start with a dash, such as an ID, `-5`, or a theme named `-dark`.
+fn commandParser(kind: TopLevelKind, docs: command_specs.PackedOptionList, args: []const [:0]const u8) cli_flags.Parser {
+    return switch (kind) {
+        .session, .config, .theme => .initDashOperands(docs, args),
         else => .init(docs, args),
-    });
+    };
 }
 
 test "argsContainJson uses cli_flags and skips flag values and operands after --" {
@@ -6459,24 +6471,27 @@ const workspace_write_message = "preferences apply to every workspace, so set an
 
 /// Saves what `fx config set` or `fx config unset` asks for to the profile's
 /// top level and prints one line naming the key, the value, and the file.
-fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !RunResult {
+/// `command` is the group the person typed, `config` or `theme` for
+/// `fx theme set`, and names it in each message.
+fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, comptime command: []const u8) !RunResult {
+    const message_line = "fx " ++ command ++ ": {s}\n";
     var problem: cli_config.WriteProblem = .none;
     const planned = cli_config.change(opts, &problem) catch |err| {
-        const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx config");
+        const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx " ++ command);
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", err, message);
+            try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return usage_failure;
     };
     if (try cli_config.checkThemeValue(alloc, planned.patch)) |message| {
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", error.InvalidConfigValue, message);
+            try writeJsonCommandFailure(alloc, deps, command, error.InvalidConfigValue, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return usage_failure;
     }
@@ -6485,9 +6500,9 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !Ru
         const message = try alloc.print("failed to save {s}/settings.json: {s}", .{ profile_paths.displayRoot(), cli_config.saveFailureReason(err) });
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", err, message);
+            try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return .handled_failure;
     };
@@ -6504,7 +6519,7 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !Ru
     try writeFormattedOutput(deps, text, opts.format);
     if (try cli_config.themeWarning(alloc, planned.patch)) |warning| {
         defer alloc.free(warning);
-        try writeStderrLine(alloc, deps, "fx config: {s}\n", warning);
+        try writeStderrLine(alloc, deps, message_line, warning);
     }
     return .handled_success;
 }
@@ -7019,19 +7034,19 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     var unconfirmed: ?[]u8 = null;
     defer if (unconfirmed) |detail| alloc.free(detail);
     try mergeDoctorChecks(alloc, local.items, probe_checks.items, probes.catalog != null, &checks, &unconfirmed);
-    // An area the person named always gets a line, so the report says it was
-    // checked. MCP has none of its own when no server is configured, or when
-    // the configured servers were never checked, as with no HOME, where fx
-    // starts no MCP server.
+    // Each configured server gets a line, and so does an MCP area with none.
+    // When servers are configured but doctor checked none of them, as with no
+    // HOME, where fx starts no MCP server, one line says so, whatever other
+    // MCP lines, such as a skipped entry, the area already has.
     var unchecked_mcp: ?[]u8 = null;
     defer if (unchecked_mcp) |detail| alloc.free(detail);
+    var unreadable_mcp: ?[]u8 = null;
+    defer if (unreadable_mcp) |detail| alloc.free(detail);
     if (opts.areas.contains(.mcp)) {
         var mcp_lines = false;
         for (checks.items) |entry| mcp_lines = mcp_lines or entry.name.area() == .mcp;
         const configured = mcp_inspection.snapshot.servers.len;
-        if (!mcp_lines and configured == 0) {
-            try checks.append(alloc, .{ .name = .mcp_config, .status = .ok, .detail = "no MCP server is configured" });
-        } else if (!mcp_lines) {
+        if (configured > 0 and !probes.mcp_checked) {
             const no_home = io_mod.homeDir() == null;
             unchecked_mcp = try alloc.print("{d} MCP server{s} not checked: {s}", .{
                 configured,
@@ -7044,6 +7059,20 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
                 .detail = unchecked_mcp.?,
                 .fix = if (no_home) "set HOME, then " ++ doctor_areas.Area.again(.mcp) else "fx mcp list",
             });
+        } else if (!mcp_lines) {
+            // A config fx could not read lists no server, but that does not
+            // mean none is configured.
+            if (mcp_inspection.inspection_error) |reason| {
+                unreadable_mcp = try alloc.print("the MCP config could not be read: {s}", .{reason});
+                try checks.append(alloc, .{
+                    .name = .mcp_config,
+                    .status = .fail,
+                    .detail = unreadable_mcp.?,
+                    .fix = profile_paths.displayText("check that .mcp.json and ~/.fx/mcp.json can be read, then " ++ doctor_areas.Area.again(.mcp)),
+                });
+            } else if (configured == 0) {
+                try checks.append(alloc, .{ .name = .mcp_config, .status = .ok, .detail = "no MCP server is configured" });
+            }
         }
     }
 
@@ -10565,6 +10594,71 @@ test "doctor mcp warns that configured servers were not checked when the MCP hos
         capture.stdout.written(),
         "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"",
     ) != null);
+}
+
+test "doctor mcp still names the servers it did not check when a config issue shares the area" {
+    const alloc = std.testing.allocator;
+    const out = try doctorMcpJsonForTest(alloc, oneServerAndIssueMcpLocalInspectionForTest);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.find(u8, out, "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"~/.fx/mcp.json server 'bad' was skipped") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"") != null);
+}
+
+test "doctor mcp says the MCP config could not be read, not that no server is configured" {
+    const alloc = std.testing.allocator;
+    const out = try doctorMcpJsonForTest(alloc, unreadableWorkspaceMcpLocalInspectionForTest);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.find(u8, out, "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"the MCP config could not be read: AccessDenied\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "no MCP server is configured") == null);
+}
+
+/// Runs `fx doctor mcp --json` with HOME set, the inspection `inspect`, and a
+/// host load that fails. The caller frees the stdout it returns.
+fn doctorMcpJsonForTest(alloc: Allocator, inspect: mcp_health.InspectLocalConfigFn) ![]u8 {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("PATH", "");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var cfg = testConfig();
+    cfg.inspect_mcp_local_config = inspect;
+    cfg.load_mcp_host = failingMcpHostLoadForTest;
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    _ = try runIfRequestedWithDeps(alloc, &.{ @constCast("doctor"), @constCast("mcp"), @constCast("--json") }, cfg, capture.deps());
+    return alloc.dupe(u8, capture.stdout.written());
+}
+
+/// One configured server, `docs`, and one profile entry fx skipped.
+fn oneServerAndIssueMcpLocalInspectionForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try oneServerMcpLocalInspectionForTest(alloc, workspace_root);
+    errdefer inspection.deinit(alloc);
+    alloc.free(inspection.snapshot.configuration_issues);
+    inspection.snapshot.configuration_issues = &.{};
+    const issues = try alloc.alloc(mcp_health.ConfigurationIssue, 1);
+    errdefer alloc.free(issues);
+    issues[0] = .{ .message = try alloc.dupe(u8, "~/.fx/mcp.json server 'bad' was skipped: fx can't read it."), .profile = true };
+    inspection.snapshot.configuration_issues = issues;
+    return inspection;
+}
+
+/// No server listed, because the project's MCP config could not be read.
+fn unreadableWorkspaceMcpLocalInspectionForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try mcp_health.inspectLocalConfigUnavailable(alloc, workspace_root);
+    inspection.inspection_error = "AccessDenied";
+    return inspection;
 }
 
 /// One configured server, `docs`, and nothing wrong with the config.

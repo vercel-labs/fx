@@ -6708,7 +6708,7 @@ test "fx ask deps validate malformed registered calls" {
 
     const deps = agentRuntimeDeps(&ctx);
     try deps.finalize_turn(deps.ctx, 8, .completed, null);
-    try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.pending().len);
     const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
     const texts = try validate(deps.ctx, alloc, .{
         .id = "fetch",
@@ -7072,7 +7072,7 @@ test "fx ask finalization fails every failed turn" {
         try deps.finalize_turn(deps.ctx, 8, case.outcome, case.disposition);
 
         try std.testing.expectEqual(case.expected_failed, ctx.failed);
-        try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.pending().len);
     }
 }
 

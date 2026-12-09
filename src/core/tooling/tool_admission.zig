@@ -3634,13 +3634,15 @@ fn interactivePermissionRequest(
         );
         break :blk encoded.bytes;
     } else null;
+    const named = try tool_mcp_runtime.withToolName(input.mcp_runtime, arena, call);
     return .{
         .label = label_override orelse try tool_presentation.formatPermissionLabel(
             arena,
             input.tool_registry,
-            try tool_mcp_runtime.withToolName(input.mcp_runtime, arena, call),
+            named,
         ),
         .tool_arguments_preview = tool_arguments_preview,
+        .mcp_tool = permission_request.boundedMcpToolName(named.mcp_tool),
     };
 }
 
@@ -4942,6 +4944,18 @@ test "interactive dynamic MCP approval projects bounded terminal-safe arguments 
         .arguments_json = "{\"pattern\":\"*\"}",
     }, null);
     try std.testing.expectEqual(@as(?[]const u8, null), non_dynamic.tool_arguments_preview);
+    try std.testing.expectEqual(@as(?types.McpToolName, null), non_dynamic.mcp_tool);
+
+    // A call its host named carries the server and the tool's own name.
+    const named = try interactivePermissionRequest(input, arena, .{
+        .id = "named",
+        .name = "mcp_example",
+        .arguments_json = "{\"text\":\"hi\"}",
+        .mcp_tool = .{ .server = "example", .tool = "echo" },
+    }, null);
+    try std.testing.expectEqualStrings("example", named.mcp_tool.?.server);
+    try std.testing.expectEqualStrings("echo", named.mcp_tool.?.tool);
+    try std.testing.expectEqualStrings("{\"text\":\"hi\"}", named.tool_arguments_preview.?);
 
     const oversized = try arena.alloc(
         u8,
@@ -11373,7 +11387,7 @@ test "copy_consent_admission remote tty run is refused without asking copy conse
     try std.testing.expectEqualStrings(refusal_prefix ++ tty_sandbox_reason, text);
 }
 
-test "copy_consent_admission monitor always stays local and never triggers copy consent" {
+test "copy_consent_admission monitor follows placement rules and copy consent, and stays local with no matching rule" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -11382,27 +11396,47 @@ test "copy_consent_admission monitor always stays local and never triggers copy 
     try tmp.dir.createDirPath(io_mod.getIo(), "repo");
     const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
     const fx_home = try sandboxTestHome(arena, tmp.dir, true);
-    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{\"rules\":[{\"command\":\"*\",\"runner\":\"remote\"}]}");
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{\"rules\":[{\"command\":\"zig build*\",\"runner\":\"remote\"}]}");
     defer policy.destroy();
     var worker: WorkerRuntime = .{};
     defer worker.deinit(std.testing.allocator);
-    var fake_asker: TestCopyAsker = .{ .reply = .no };
+    var fake_asker: TestCopyAsker = .{ .reply = .yes };
     var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
     input.workspace_root = repo;
     input.sandbox_policy = policy;
-    input.copy_consent = .{ .asker = fake_asker.asker(), .session_key = "s1", .turn_id = 1 };
 
-    const monitor_call: ToolCall = .{
-        .id = "mon-1",
+    // 1. Monitor command matching no remote rule stays local and does not ask.
+    input.copy_consent = .{ .asker = fake_asker.asker(), .session_key = "s1", .turn_id = 1 };
+    const local_monitor: ToolCall = .{
+        .id = "mon-local",
         .name = "monitor",
         .arguments_json = "{\"action\":\"start\",\"command\":\"gh pr checks 1 --watch\"}",
     };
-    // Monitors follow the same placement and copy-consent rules as shell runs.
-    const refusal = try commandCallRefusal(input, arena, monitor_call);
-    try std.testing.expect(refusal != null);
+    try std.testing.expect((try commandCallRefusal(input, arena, local_monitor)) == null);
+    try std.testing.expectEqual(@as(usize, 0), fake_asker.calls);
+    const local_ctx = try runCommandContext(input, arena, local_monitor);
+    try std.testing.expectEqual(command_environment.Placement.local, local_ctx.placement);
+
+    // 2. Monitor command matching a remote rule without asker refuses E7 naming the folder.
+    input.copy_consent = .{ .asker = null, .session_key = "s1", .turn_id = 1 };
+    const remote_monitor: ToolCall = .{
+        .id = "mon-remote",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"command\":\"zig build test\"}",
+    };
+    const e7 = (try commandCallRefusal(input, arena, remote_monitor)) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, e7.model, repo) != null);
+    try std.testing.expect(std.mem.find(u8, e7.model, "cannot ask here") != null);
+
+    // 3. With asker: asks once, Yes writes copy, then hits unlinked setup refusal; runCommandContext places remote.
+    input.copy_consent = .{ .asker = fake_asker.asker(), .session_key = "s1", .turn_id = 1 };
+    const after_yes = (try commandCallRefusal(input, arena, remote_monitor)) orelse return error.TestExpectedRefusal;
     try std.testing.expectEqual(@as(usize, 1), fake_asker.calls);
-    const cmd_ctx = try runCommandContext(input, arena, monitor_call);
-    try std.testing.expectEqual(command_environment.Placement.remote, cmd_ctx.placement);
+    try std.testing.expect(std.mem.find(u8, after_yes.model, "vercel link") != null);
+    try std.testing.expect((try policy.coversWorktree(arena, repo)).covered);
+
+    const remote_ctx = try runCommandContext(input, arena, remote_monitor);
+    try std.testing.expectEqual(command_environment.Placement.remote, remote_ctx.placement);
 }
 
 test "without a sandbox policy every shell run stays local, as before" {

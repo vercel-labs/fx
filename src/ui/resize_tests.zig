@@ -6418,6 +6418,83 @@ test "settled resize emits a replay_viewport pass" {
     try std.testing.expectEqual(before_replays + 1, h.metrics.debounced_resizes);
 }
 
+/// A shell printed one line on row 1 and left the cursor on the row below
+/// it; fx starts where `launch` puts it, or at the footer row without an
+/// answer, as `app_lifecycle.finishLaunchViewport` does. The empty rows
+/// between the shell's line and fx's first row, counting the rows that
+/// scrolled above the screen.
+fn emptyRowsBelowShellLine(h: *Harness, launch: *const shell_runtime.launch_cursor.LaunchCursor) !usize {
+    const shell_line = "$ fx --resume last";
+    h.vt.cursor_row = 1;
+    h.vt.cursor_col = 1;
+    try h.vt.feed(shell_line ++ "\r\n");
+    const start_row = if (launch.position) |position| position.row else h.shell.layout.content_bottom;
+    try h.initStartupViewport(start_row, 0);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "resumed turn\n", .subagent_status);
+    try h.renderTranscriptFrame();
+    const scrolled = try flushCountingScrolls(h);
+
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(h.alloc);
+    var row: u16 = 1;
+    while (row <= h.shell.layout.rows) : (row += 1) {
+        row_text.clearRetainingCapacity();
+        try h.vt.rowTextTrimmed(row, &row_text);
+        if (std.mem.find(u8, row_text.items, "resumed turn") != null) {
+            // The shell's line moved up by the rows that scrolled.
+            return @as(usize, row) + scrolled - 2;
+        }
+        if (row == 1 and scrolled == 0) {
+            try std.testing.expectEqualStrings(shell_line, row_text.items);
+        } else {
+            try std.testing.expectEqualStrings("", row_text.items);
+        }
+    }
+    return error.TestExpectedFxRow;
+}
+
+/// `Harness.flush`, and how many rows the bytes scrolled off the screen.
+fn flushCountingScrolls(h: *Harness) !u16 {
+    const total = try h.file.length(io_mod.getIo());
+    if (total <= h.read_offset) return 0;
+    const buf = try h.alloc.alloc(u8, @intCast(total - h.read_offset));
+    defer h.alloc.free(buf);
+    const n = try h.file.readPositionalAll(io_mod.getIo(), buf, h.read_offset);
+    var stats: vt_emulator.FeedStats = .{};
+    try h.vt.feedWithStats(buf[0..n], &stats);
+    h.read_offset += n;
+    try std.testing.expectEqual(@as(u16, 1), h.vt.scroll_top);
+    return stats.scroll_rows;
+}
+
+test "a launch cursor answer that comes 600 ms after the query puts fx right below the shell's text" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    var launch: shell_runtime.launch_cursor.LaunchCursor = .{};
+    const asked_ms: i64 = 50_000;
+    launch.noteAsked(asked_ms);
+    // The terminal answers 600 ms after the query, later than fx used to
+    // wait; fx gives up only when no time is left.
+    if (launch.remainingMs(asked_ms + 600) == 0) launch.giveUp(.no_answer);
+    for ("\x1b[2;1R\x1b[2;2R") |byte| launch.feed(byte);
+
+    try std.testing.expectEqual(@as(usize, 0), try emptyRowsBelowShellLine(&h, &launch));
+}
+
+test "a terminal that never answers the launch cursor query leaves fx at the footer row, and says why" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    var launch: shell_runtime.launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(50_000);
+    try std.testing.expectEqual(@as(i32, 0), launch.remainingMs(50_000 + shell_runtime.launch_cursor.cursor_reply_deadline_ms));
+    launch.giveUp(.no_answer);
+
+    // The one case where fx writes rows it did not mean, which it traces as
+    // `launch_cursor_unknown` with this reason.
+    try std.testing.expectEqual(shell_runtime.launch_cursor.Miss.no_answer, launch.miss.?);
+    try std.testing.expectEqual(@as(usize, h.shell.layout.content_bottom - 2), try emptyRowsBelowShellLine(&h, &launch));
+}
+
 test "settled resize reflows recorded entries instead of a poisoned cache" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 48, 16, 4);

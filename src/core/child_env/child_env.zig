@@ -95,6 +95,15 @@ pub const agent_name = "FX_AGENT";
 pub const parent_session_id_name = "FX_PARENT_SESSION_ID";
 /// The variable that holds `Identity.executable`. fx never reads it.
 pub const executable_name = "FX_BIN";
+/// The variables that hold a command's access to its chat through the `fx mcp
+/// call` bridge: the socket and the command's own token. Only a command that
+/// the bridge registered gets them, from `tool_bridge` `Registration.environment`,
+/// set after `apply`. Every other program loses the ones it would inherit, so
+/// a program of an fx that an outer fx's command started never reaches the
+/// outer chat as that command.
+pub const bridge_socket_name = "FX_MCP_CALL_SOCKET";
+pub const bridge_token_name = "FX_MCP_CALL_TOKEN";
+
 /// The variable that holds `Identity.terminal_light`, as "foreground;
 /// background" palette numbers, the form vim, bat, delta, and fx read.
 pub const colorfgbg_name = "COLORFGBG";
@@ -103,7 +112,7 @@ pub const sandbox_owner_name = "FX_SANDBOX_OWNER";
 
 /// Every variable a program of fx's agent gets, in the order a shell sets them.
 /// The values borrow from `identity`.
-pub fn variables(identity: Identity) [7]Variable {
+pub fn variables(identity: Identity) [9]Variable {
     return .{
         // Tells a program that fx's agent started it. fx reads the same name to
         // tell its own agent from another one (`hooks_host/trust.zig` `refusedForAgent`).
@@ -118,6 +127,8 @@ pub fn variables(identity: Identity) [7]Variable {
             .{ .name = colorfgbg_name, .value = if (light) "0;15" else "15;0" }
         else
             .{ .name = colorfgbg_name, .value = null, .keep_inherited = true },
+        .{ .name = bridge_socket_name, .value = null },
+        .{ .name = bridge_token_name, .value = null },
         .{ .name = sandbox_owner_name, .value = nonEmpty(identity.sandbox_owner) },
     };
 }
@@ -239,6 +250,20 @@ test "a program gets the fx that runs it, and no inherited one when fx cannot na
     try environment.put("FX_BIN", "/outer/fx");
     try apply(&environment, .{ .executable = "" });
     try std.testing.expect(environment.get("FX_BIN") == null);
+}
+
+test "a program loses the fx mcp call names it would inherit" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
+    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
+    try environment.put("PATH", "/usr/bin");
+
+    try apply(&environment, .{ .session_id = "inner-chat" });
+
+    try std.testing.expect(environment.get("FX_MCP_CALL_SOCKET") == null);
+    try std.testing.expect(environment.get("FX_MCP_CALL_TOKEN") == null);
+    try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
 }
 
 test "an identity's copy owns its names and equals the original" {
