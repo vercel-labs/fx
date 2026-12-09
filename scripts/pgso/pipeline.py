@@ -19,6 +19,7 @@ from scripts.pgso.model import (
     checked_is_dir,
     checked_is_file,
     copy_file,
+    is_scenario_name,
     make_folder,
     move_file,
     path_error,
@@ -1240,7 +1241,7 @@ def collect_instrumented_profile(
     training_name: str,
     timeout_s: float = 60,
 ) -> tuple[pathlib.Path, ...]:
-    if re.fullmatch(r"[a-z0-9][a-z0-9-]*", training_name) is None:
+    if not is_scenario_name(training_name):
         raise PgsoError(f"invalid instrumented training name: {training_name}")
     _require_nonempty_file(paths.instrumented_binary, "instrumented executable")
     before = raw_profiles(paths.raw_profiles)
