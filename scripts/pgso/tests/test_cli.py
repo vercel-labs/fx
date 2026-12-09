@@ -5,6 +5,7 @@ import dataclasses
 import io
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -216,7 +217,11 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("validate", payload["stage"])
         self.assertFalse(payload["eligible"])
 
-    def test_all_command_supplies_hyperfine_to_heavy_measurement(self) -> None:
+    def run_all_command(self, around=contextlib.nullcontext):
+        """Runs the `all` command with every build step faked, inside
+        `around()`. Returns the arguments, the manifest, the arguments the
+        heavy measurement got, and the hyperfine it was given."""
+
         @dataclasses.dataclass(frozen=True)
         class ToolchainInfo:
             host_arch: str = "arm64"
@@ -270,11 +275,13 @@ class PgsoCliTests(unittest.TestCase):
             opt_size_functions,
             no_outline_functions,
             no_merge_functions=None,
+            cold_rodata_exclude_functions=None,
         ):
             # macOS has no startup exemption, so nothing gets optsize or is kept out of outlining.
             self.assertIsNone(opt_size_functions)
             self.assertIsNone(no_outline_functions)
             self.assertIsNone(no_merge_functions)
+            self.assertIsNone(cold_rodata_exclude_functions)
             paths.profile_use_ir.write_text("ir\n", encoding="utf-8")
 
         def link_candidate(_toolchain, paths):
@@ -286,6 +293,13 @@ class PgsoCliTests(unittest.TestCase):
         def capture_heavy(**kwargs):
             heavy_kwargs.append(kwargs)
             return ()
+
+        def fake_run_corpus(*_args, **kwargs):
+            startup_dir = kwargs.get("startup_profile_dir")
+            for scenario in kwargs.get("startup_scenarios", ()):
+                startup_dir.mkdir(parents=True, exist_ok=True)
+                (startup_dir / f"{scenario}.profdata").write_bytes(b"prof")
+            return CorpusResult()
 
         toolchain = ToolchainInfo()
         corpus = CorpusInfo(self.root / "corpus.json", "c" * 64)
@@ -300,12 +314,14 @@ class PgsoCliTests(unittest.TestCase):
             load_corpus=mock.Mock(return_value=corpus),
             _git_output=mock.Mock(side_effect=["a" * 40, ""]),
             build_control=mock.Mock(return_value=control),
-            sha256_file=mock.Mock(return_value="s" * 64),
+            read_sha256=mock.Mock(return_value="s" * 64),
             emit_bitcode=mock.Mock(return_value="b" * 64),
             build_instrumented=mock.Mock(return_value=()),
             merge_profile_batch=mock.Mock(side_effect=merge_profile),
             profile_evidence=mock.Mock(return_value={}),
-            run_corpus=mock.Mock(return_value=CorpusResult()),
+            run_corpus=mock.Mock(side_effect=fake_run_corpus),
+            collect_no_merge_functions=mock.Mock(return_value=None),
+            collect_cold_rodata_exclude_functions=mock.Mock(return_value=None),
             _profile_summary=mock.Mock(return_value={}),
             build_profile_linked_benchmarks=mock.Mock(return_value=linked),
             apply_profile=mock.Mock(side_effect=write_profile_use_ir),
@@ -322,8 +338,42 @@ class PgsoCliTests(unittest.TestCase):
             return_value={"minimum_macos": "15.0"},
         ):
             mocks["Toolchain"].discover.return_value = toolchain
-            manifest_path = run_command(arguments)
+            with around():
+                manifest_path = run_command(arguments)
+        return arguments, manifest_path, heavy_kwargs, hyperfine
 
+    def test_the_all_command_names_a_record_it_cannot_read(self) -> None:
+        # The deep review of #4965: the control binary and merged profile
+        # records were a bare sha256_file and stat(), and the profile-use IR
+        # and candidate layout a bare read_text, each a raw OSError.
+        from scripts.pgso.tests.test_unreadable_paths import denied
+
+        layout = PipelinePaths.create(self.root / "layout")
+        output = (self.root / "output").resolve()
+
+        def under_output(path: pathlib.Path) -> pathlib.Path:
+            return output / path.relative_to(layout.root)
+
+        control = self.root / "control"
+        merged = under_output(layout.merged_profile)
+        ir = under_output(layout.profile_use_ir)
+        linker = under_output(layout.logs / "candidate-layout.json")
+        for what, method, path in (
+            ("control binary", "stat", control),
+            ("merged profile", "stat", merged),
+            ("production profile-use IR", "read_text", ir),
+            ("candidate layout", "read_text", linker),
+        ):
+            with self.subTest(what=what):
+                shutil.rmtree(output, ignore_errors=True)
+                with self.assertRaises(PgsoError) as raised:
+                    self.run_all_command(lambda: denied(method, path))
+                self.assertEqual(f"could not read {what}: {path}: Permission denied", str(raised.exception))
+                payload = json.loads((output / "manifest.json").read_text())
+                self.assertEqual("failed", payload["status"])
+
+    def test_all_command_supplies_hyperfine_to_heavy_measurement(self) -> None:
+        arguments, manifest_path, heavy_kwargs, hyperfine = self.run_all_command()
         self.assertEqual(
             (arguments.output_dir / "manifest.json").resolve(),
             manifest_path.resolve(),

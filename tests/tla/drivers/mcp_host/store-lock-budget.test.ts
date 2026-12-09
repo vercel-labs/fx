@@ -24,6 +24,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { artifacts, binary, repetitions } from "../lib/context";
 import { fixture, save, writeProfile, type Fixture } from "./driver";
+import { pastRecords, traceOrder } from "./lock-trace";
 import { checkTrace, type TraceRecord, type Verdict } from "./trace";
 
 const SERVICE = "FX_MCP_OAUTH_CREDENTIALS_V3";
@@ -120,7 +121,7 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
           if (only) {
             // Stopped before it reads its stdin, then told apart by its argv.
             try { process.kill(pid, "SIGSTOP"); } catch { continue; }
-            const argv = spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8" }).stdout;
+            const argv = answered(spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -ww -o args= -p ${pid}`).stdout;
             if (!argv.includes(` ${only} `)) {
               try { process.kill(pid, "SIGCONT"); } catch {}
               continue;
@@ -145,9 +146,22 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
 /** How long a stop the harness sends may take to land. */
 const STOP_LANDS_MS = 2_000;
 
+/**
+ * `run` when ps answered with 0 or 1 (1 is a process that is gone). A ps
+ * that timed out, that a signal ended, or that failed any other way throws,
+ * so "" never stands for a ps that did not answer.
+ */
+function answered<T extends { status: number | null; signal: string | null; error?: Error }>(run: T, label: string): T {
+  if (run.error || run.signal || (run.status !== 0 && run.status !== 1)) {
+    const code = (run.error as NodeJS.ErrnoException | undefined)?.code;
+    throw new Error(`${label} ${code === "ETIMEDOUT" || run.signal ? "did not answer" : "failed"}: ${code ?? (run.signal ? `ended by ${run.signal}` : `exit status ${run.status}`)}`);
+  }
+  return run;
+}
+
 /** The process's state letters from `ps`, "" once it is gone. */
 function processState(pid: number): string {
-  return spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
+  return answered(spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pid}`).stdout.trim();
 }
 
 /**
@@ -300,23 +314,33 @@ async function holdWithoutStamp(s: Scene, seconds: number) {
   return holder;
 }
 
-interface Seen { label: string; takes: { at: number; started: number }[]; stamps: number[]; releases: number[]; giveups: { at: number; started: number }[]; readFailed: boolean }
+interface Seen { label: string; takes: { at: number; started: number }[]; stamps: number[]; releases: number[]; giveups: { at: number; started: number }[]; readFailed: boolean; events: { event: string; at: number; started?: number }[] }
 
-/** The process's lock trace lines, on the scene's clock. */
+/** The process's lock trace lines, on the scene's clock, also in the order it wrote them. */
 function seen(s: Scene, p: Proc): Seen {
   const text = existsSync(p.trace) ? readFileSync(p.trace, "utf8") : "";
-  const out: Seen = { label: p.label, takes: [], stamps: [], releases: [], giveups: [], readFailed: /\[keychain\] load failed/.test(text) };
+  const out: Seen = { label: p.label, takes: [], stamps: [], releases: [], giveups: [], readFailed: /\[keychain\] load failed/.test(text), events: [] };
   for (const line of text.split("\n")) {
     let m = /MCP store lock taken stamp=(\d+) started=(\d+)/.exec(line);
-    if (m) out.takes.push({ at: Number(m[1]) - s.t0, started: Number(m[2]) - s.t0 });
+    if (m) out.events.push({ event: "take", at: Number(m[1]) - s.t0, started: Number(m[2]) - s.t0 });
     m = /MCP store lock stamped stamp=(\d+)/.exec(line);
-    if (m) out.stamps.push(Number(m[1]) - s.t0);
+    if (m) out.events.push({ event: "stamp", at: Number(m[1]) - s.t0 });
     m = /MCP store lock released stamp=\d+ at=(\d+)/.exec(line);
-    if (m) out.releases.push(Number(m[1]) - s.t0);
+    if (m) out.events.push({ event: "release", at: Number(m[1]) - s.t0 });
     m = /MCP store lock given up stamp=\S+ started=(\d+) at=(\d+)/.exec(line);
-    if (m) out.giveups.push({ at: Number(m[2]) - s.t0, started: Number(m[1]) - s.t0 });
+    if (m) out.events.push({ event: "giveup", at: Number(m[2]) - s.t0, started: Number(m[1]) - s.t0 });
+  }
+  for (const e of out.events) {
+    if (e.event === "take") out.takes.push({ at: e.at, started: e.started! });
+    else if (e.event === "giveup") out.giveups.push({ at: e.at, started: e.started! });
+    else ({ stamp: out.stamps, release: out.releases } as Record<string, number[]>)[e.event]!.push(e.at);
   }
   return out;
+}
+
+/** Waits until the scene's clock is past every record that `procs`, which have ended, wrote (`pastRecords`). */
+async function afterRecordsOf(s: Scene, procs: Proc[]) {
+  await pastRecords(procs.flatMap((p) => seen(s, p).events.map((e) => e.at)), () => awakeMs() - s.t0);
 }
 
 /** Waits for every process, folds their lines into the trace, and has TLC check it. */
@@ -330,16 +354,12 @@ async function finish(s: Scene): Promise<{ verdict: Verdict; seen: Seen[]; resul
       expect(t.at + s.t0).toBeGreaterThanOrEqual(p.started - 5);
       expect(t.at + s.t0).toBeLessThanOrEqual(results[k]!.ended + 5);
     }
-    for (const t of v.takes) s.records.push({ event: "take", data: { p: p.label, at: t.at, started: t.started }, at: t.at });
-    for (const at of v.stamps) s.records.push({ event: "stamp", data: { p: p.label, at }, at });
-    for (const at of v.releases) s.records.push({ event: "release", data: { p: p.label, at }, at });
-    for (const g of v.giveups) s.records.push({ event: "giveup", data: { p: p.label, at: g.at, started: g.started }, at: g.at });
+    for (const e of v.events) {
+      s.records.push({ event: e.event, data: { p: p.label, at: e.at, ...(e.started === undefined ? {} : { started: e.started }) }, at: e.at });
+    }
   }
-  // Time order; at the same millisecond a release comes before a take.
-  const rank: Record<string, number> = { kill: 0, release: 0, foreign_release: 0, thaw: 1, scribble: 1, freeze: 2, giveup: 3, take: 4, foreign: 4, stamp: 5 };
-  s.records.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || (rank[a.event] ?? 5) - (rank[b.event] ?? 5));
   const verdict = await checkTrace({
-    module: "StoreLockBudget", records: s.records, dir: join(s.f.base, "trace"),
+    module: "StoreLockBudget", records: traceOrder(s.records), dir: join(s.f.base, "trace"),
     constants: { ObsBudget: BUDGET, ObsSlack: SLACK, ObsTolerance: TOLERANCE },
   });
   save(join(s.f.base, "seen.json"), { seen: all, results: results.map((r) => ({ code: r.code, err: r.err })) });
@@ -473,8 +493,10 @@ test.skipIf(!darwin)("a frozen holder: waiters give up 12 s after they start wai
     for (const k of [1, 2]) start(s, `waiter${k}`);
     const waiters = s.procs.slice(1);
     await Promise.all(waiters.map((w) => w.done));
-    process.kill(holder.child.pid, "SIGCONT");
+    // Noted before the holder runs again, so its release never comes first.
+    await afterRecordsOf(s, waiters);
     note(s, "thaw", { p: "holder" });
+    process.kill(holder.child.pid, "SIGCONT");
     const { verdict, seen: all } = await finish(s);
     expect(totals(all).giveups).toBe(2);
     expect(verdict.verdict).toBe("ACCEPTED");
@@ -492,8 +514,9 @@ test.skipIf(!darwin)("a holder killed mid-hold: the next waiter takes the lock a
     await Bun.sleep(2_000);
     // Its Keychain child stays behind, still paused, as after a crash: the
     // lock must go with fx itself, not wait for the child.
-    holder.child.kill("SIGKILL");
+    // Noted before it is sent: the kill frees the lock at once, and a waiter's take must not come first.
     note(s, "kill", { p: "holder" });
+    holder.child.kill("SIGKILL");
     const killedAt = awakeMs() - s.t0;
     await Promise.all(s.procs.slice(1).map((p) => p.done));
     // The store is left readable: one more list reads it.
@@ -520,8 +543,9 @@ test.skipIf(!darwin)("an older fx holds the lock with no stamp: waiters give up 
     note(s, "foreign", { p: "older" });
     for (const k of [1, 2]) start(s, `waiter${k}`);
     await Promise.all(s.procs.slice(1).map((p) => p.done));
-    holder.kill();
+    await afterRecordsOf(s, s.procs.slice(1));
     note(s, "foreign_release", { p: "older" });
+    holder.kill();
     const { verdict, seen: all } = await finish(s);
     expect(totals(all).giveups).toBe(2);
     expect(verdict.verdict).toBe("ACCEPTED");
@@ -539,8 +563,9 @@ test.skipIf(!darwin)("garbage in the lock file counts as no stamp", async () => 
     note(s, "foreign", { p: "older" });
     start(s, "waiter");
     await s.procs[0]!.done;
-    holder.kill();
+    await afterRecordsOf(s, [s.procs[0]!]);
     note(s, "foreign_release", { p: "older" });
+    holder.kill();
     const { verdict, seen: all } = await finish(s);
     const g = all[0]!.giveups[0]!;
     expect(g.at - g.started).toBeGreaterThanOrEqual(BUDGET + SLACK - TOLERANCE);

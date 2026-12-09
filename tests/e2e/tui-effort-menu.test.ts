@@ -22,7 +22,7 @@ import {
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
-import { catalogMenuItemCount } from "./tui-render-assertions";
+import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
 
 const TIMEOUT = 60_000;
 const MODEL = "acme/thinker";
@@ -449,6 +449,8 @@ test.skipIf(!tmuxAvailable())("a launch --effort waits for a catalog that is sti
   // The turn waits for the catalog, so no request has gone out.
   await session.waitForPane(() => existsSync(current.trace) && readFileSync(current.trace, "utf8").includes("launch effort catalog wait begin"), 10_000);
   expect(requestEffort(current, "first question")).toEqual([]);
+  // The turn's row says what it waits for.
+  await session.waitForPane((pane) => /^\s*\u2022? ?Loading models \(\d+s\)/m.test(pane), 10_000);
   release();
   await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
   await session.waitForText(unlistedNotice, 5_000);
@@ -1838,7 +1840,7 @@ const COMPOSER_MENUS: { menu: string; open: string; shown: (pane: string) => boo
   { menu: "model", open: "/model", shown: (pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null },
   { menu: "skills", open: "/skills", shown: (pane) => catalogMenuItemCount(pane.split("\n"), "skills") !== null },
   { menu: "sessions", open: "/resume", shown: (pane) => pane.includes("Sessions") },
-  { menu: "mcp", open: "/mcp", shown: (pane) => pane.includes("MCP servers") },
+  { menu: "mcp", open: "/mcp", shown: (pane) => catalogMenuShown(pane, "MCP servers") },
 ];
 
 /// A demo skill for `/skills`, and a project MCP server for `/mcp` that
@@ -1970,10 +1972,10 @@ test.skipIf(!tmuxAvailable())("/mcp filter stays literal on inline slash text, T
   const { session } = current;
   const composerLine = (pane: string) => pane.split("\n").find((line) => line.startsWith("┃")) ?? "";
   await session.sendText("/mcp");
-  await session.waitForPane((pane) => pane.includes("MCP servers"), 10_000);
+  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers"), 10_000);
   await session.sendLiteral("explain /he");
   const typed = await session.waitForPane(
-    (pane) => pane.includes("MCP servers") && /^┃ explain \/he$/m.test(pane),
+    (pane) => catalogMenuShown(pane, "MCP servers") && /^┃ explain \/he$/m.test(pane),
     5_000,
   );
   expect(composerLine(typed)).toBe("┃ explain /he");
@@ -1981,33 +1983,33 @@ test.skipIf(!tmuxAvailable())("/mcp filter stays literal on inline slash text, T
   await session.sendKeys("Tab");
   await session.sendLiteral("!");
   const afterExplainTab = await session.waitForPane(
-    (pane) => pane.includes("MCP servers") && /^┃ explain \/he!$/m.test(pane),
+    (pane) => catalogMenuShown(pane, "MCP servers") && /^┃ explain \/he!$/m.test(pane),
     5_000,
   );
   expect(composerLine(afterExplainTab)).toBe("┃ explain /he!");
 
   await session.sendKeys("C-u");
-  await session.waitForPane((pane) => pane.includes("MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers") && /^┃ *$/m.test(pane), 5_000);
   await session.sendLiteral("/he");
-  await session.waitForPane((pane) => pane.includes("MCP servers") && /^┃ \/he$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers") && /^┃ \/he$/m.test(pane), 5_000);
   await session.sendKeys("Tab");
   await session.sendLiteral("!");
   const afterSlashTab = await session.waitForPane(
-    (pane) => pane.includes("MCP servers") && /^┃ \/he!$/m.test(pane),
+    (pane) => catalogMenuShown(pane, "MCP servers") && /^┃ \/he!$/m.test(pane),
     5_000,
   );
   expect(composerLine(afterSlashTab)).toBe("┃ /he!");
 
   await session.sendKeys("C-u");
-  await session.waitForPane((pane) => pane.includes("MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers") && /^┃ *$/m.test(pane), 5_000);
   await session.sendLiteral("@mcp-filter");
   const afterAt = await session.waitForPane(
-    (pane) => pane.includes("MCP servers") && /^┃ @mcp-filter$/m.test(pane),
+    (pane) => catalogMenuShown(pane, "MCP servers") && /^┃ @mcp-filter$/m.test(pane),
     5_000,
   );
   expect(afterAt).not.toContain("mcp-filter-note.txt");
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => !pane.includes("MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && /^┃ *$/m.test(pane), 5_000);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
   const trace = readFileSync(current.trace, "utf8");

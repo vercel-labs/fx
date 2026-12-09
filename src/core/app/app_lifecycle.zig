@@ -30,20 +30,22 @@ const Metrics = types.Metrics;
 const PermissionMode = types.PermissionMode;
 const CursorPosition = shell_runtime.CursorPosition;
 const TerminalState = shell_runtime.TerminalState;
+const launch_cursor = shell_runtime.launch_cursor;
+const LaunchCursor = launch_cursor.LaunchCursor;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 pub const ResizeHandler = shell_runtime.ResizeHandler;
 pub const default_permission_mode = config_runtime.default_permission_mode;
 
 /// Compile-time terminal restoration for one async-signal-safe `write(2)` call.
-/// Resets terminal modes and the default text color a theme may have set,
+/// Resets terminal modes and the text color and background a theme may have set,
 /// clears fx's terminal title and program status (plus OSC 9;4 progress when
 /// the terminal supports it), and ends with a newline before the next shell
 /// prompt.
-const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_render.terminal_title_clear_sequence ++ program_status.clear_sequence;
+const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ ui_render.terminal_title_clear_sequence ++ program_status.clear_sequence;
 const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const progress_abnormal_exit_restore = abnormal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n";
-const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ program_status.clear_sequence;
+const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ program_status.clear_sequence;
 const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const progress_normal_exit_restore = normal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
@@ -220,12 +222,10 @@ pub const BootstrapConfig = struct {
     metrics: *Metrics,
     terminal_title: host.TerminalTitle,
     footer_rows: u16,
-    startup_min_body_rows: u16 = 0,
-    /// The terminal still shows the screen of the fx build this launch
-    /// replaces after an update, and the first frame clears it and draws the
-    /// conversation from the top. Startup leaves that screen where it is
-    /// instead of scrolling it to keep rows free for the welcome.
-    takes_over_screen: bool = false,
+    /// Gets the launch cursor query and its answer
+    /// (`shell_runtime.launch_cursor`); `finishLaunchViewport` reads the
+    /// answer. Null sends no query.
+    launch_cursor: ?*LaunchCursor = null,
     default_model: []const u8,
     default_agent_step_limit: usize,
     secret_store: host.SecretStore,
@@ -293,6 +293,20 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     // surface against it and records the accepted terminal state.
     try cfg.shell.enableShadowVt(cfg.alloc);
 
+    // Enable keyboard/paste protocol modes and disable autowrap for the
+    // interactive session, before any query, so every key and paste the
+    // terminal sends from here on comes in the form the input loop reads:
+    // a paste typed while fx waits for the cursor answer comes bracketed,
+    // not as keys whose line breaks press Enter. Shutdown restores each
+    // mode.
+    try enableInteractiveTerminalModes(cfg.shell, cfg.metrics, true);
+
+    // Asked before theme detection and the session load, so the terminal
+    // answers while fx does them; `finishLaunchViewport` reads the answer.
+    if (cfg.launch_cursor) |launch| cfg.terminal.askLaunchCursor(launch) catch |err| {
+        debug_trace.logf("render", "launch_cursor_query_failed err={s}", .{@errorName(err)});
+    };
+
     const truecolor = ui_render.truecolorSupportedForValues(
         io_mod.getenv("COLORTERM"),
         io_mod.getenv("TERM_PROGRAM"),
@@ -316,8 +330,8 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         },
         .named => |name| {
             shared_theme.setSource(name, .none);
-            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
-            ui_render.noteTerminalMode(detected.light);
+            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal, cfg.launch_cursor);
+            if (detected.known) ui_render.noteTerminalMode(detected.light);
             const resolved = state.theme_source.resolve(cfg.alloc, cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
                 debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
                 break :blk null;
@@ -332,8 +346,8 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         },
         .fx => {
             shared_theme.setSource(null, .none);
-            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
-            ui_render.noteTerminalMode(detected.light);
+            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal, cfg.launch_cursor);
+            if (detected.known) ui_render.noteTerminalMode(detected.light);
             ui_render.initTheme(detected.light, detected.rgb);
         },
     }
@@ -341,12 +355,32 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     // theme pair. Only a configured light/dark pin locks updates out.
     state.theme_monitor_enabled = !ui_render.themeInputLocked();
 
-    const cursor = cfg.terminal.queryCursorPosition() catch blk: {
-        break :blk CursorPosition{
-            .row = cfg.shell.layout.content_bottom,
-            .col = 1,
-        };
-    };
+    return state;
+}
+
+pub const LaunchViewportConfig = struct {
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    /// The launch cursor that `bootstrapInteractiveApp` asked with, or null.
+    launch_cursor: ?*LaunchCursor,
+    startup_min_body_rows: u16 = 0,
+    /// The terminal still shows the screen of the fx build this launch
+    /// replaces after an update, and the first frame clears it and draws the
+    /// conversation from the top. Startup leaves that screen where it is
+    /// instead of scrolling it to keep rows free for the welcome.
+    takes_over_screen: bool = false,
+};
+
+/// Places fx's first row, right before the first frame: where the launch
+/// cursor answer puts it, the row below the shell's text. Only when the
+/// terminal did not answer within `launch_cursor.cursor_reply_deadline_ms`
+/// of the query does fx put it at the footer row, and it traces
+/// `launch_cursor_unknown` (`tests/tla/flow_ledger/FlowLedger.tla`
+/// `NoInventedRows`). The interactive terminal modes are already on
+/// (`bootstrapInteractiveApp`).
+pub fn finishLaunchViewport(cfg: LaunchViewportConfig) !void {
+    const cursor = launchCursorPosition(cfg);
     const start_row = shell_runtime.normalizeStartCursor(cfg.shell.layout, cursor).row;
     if (cursor.row == 0 or cursor.row > cfg.shell.layout.rows) {
         debug_trace.logf("render", "launch_cursor_clamped raw_row={d} raw_col={d} clamped_row={d} rows={d}", .{
@@ -368,12 +402,29 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         &launch_start_row,
         cfg.startup_min_body_rows,
     );
-    // Enable keyboard/paste protocol modes and disable autowrap for the
-    // interactive session. Shutdown restores each mode.
-    try enableInteractiveTerminalModes(cfg.shell, cfg.metrics, true);
     try cfg.shell.initViewportWithReservedRows(cfg.metrics, launch_start_row, effective_startup_min_body_rows);
+}
 
-    return state;
+/// The launch cursor answer, read until it comes or its deadline passes, or
+/// the footer row when there is none.
+fn launchCursorPosition(cfg: LaunchViewportConfig) CursorPosition {
+    const fallback: CursorPosition = .{ .row = cfg.shell.layout.content_bottom, .col = 1 };
+    const launch = cfg.launch_cursor orelse {
+        debug_trace.logf("render", "launch_cursor_unknown reason=not_asked fallback_row={d}", .{fallback.row});
+        return fallback;
+    };
+    if (launch.waiting()) cfg.terminal.awaitLaunchCursorAnswer(launch);
+    if (!launch.asked and launch.position == null) launch.giveUp(.not_asked);
+    // The input loop reads these bytes before any it reads itself.
+    record_tape.recordStdin(launch.heldBytes());
+    if (launch.position) |position| return position;
+    debug_trace.logf("render", "launch_cursor_unknown reason={s} deadline_ms={d} fallback_row={d} held_bytes={d}", .{
+        @tagName(launch.miss.?),
+        launch_cursor.cursor_reply_deadline_ms,
+        fallback.row,
+        launch.heldBytes().len,
+    });
+    return fallback;
 }
 
 fn prepareStartupViewport(
@@ -620,10 +671,11 @@ fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTra
     );
 }
 
-/// Reads the persisted shutdown breakdown for the /trace report. A home folder
-/// that is not known reads as missing; the bytes are allocated in `alloc`.
-pub fn readLastShutdownReport(alloc: Allocator) io_mod.FileRead {
-    const home = io_mod.homeDir() orelse return .missing;
+/// Reads the persisted shutdown breakdown under `home` for the /trace report.
+/// A home folder that is not known reads as missing; the bytes are allocated
+/// in `alloc`.
+pub fn readLastShutdownReportIn(alloc: Allocator, home_dir: ?[]const u8) io_mod.FileRead {
+    const home = home_dir orelse return .missing;
     const path = profile_paths.lastShutdownReportPath(alloc, home) catch return .unreadable;
     defer alloc.free(path);
     return readLastShutdownReportAt(alloc, path);
@@ -1941,6 +1993,46 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
     std.posix.sigaction(std.posix.SIG.HUP, null, &hup_end);
     try std.testing.expectEqual(saved_term.handler.handler, term_end.handler.handler);
     try std.testing.expectEqual(saved_hup.handler.handler, hup_end.handler.handler);
+}
+
+test "every exit and suspend gives the terminal its own background back" {
+    for ([_][]const u8{
+        normal_exit_restore,
+        progress_normal_exit_restore,
+        tmux_normal_exit_restore,
+        abnormal_exit_restore,
+        progress_abnormal_exit_restore,
+        tmux_abnormal_exit_restore,
+    }) |restore| {
+        try std.testing.expect(std.mem.find(u8, restore, ui_terminal.background_reset_sequence) != null);
+    }
+}
+
+test "a suspend gives the terminal its own colors back and the shadow forgets them, so resume sets them again" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "suspend.out", .{ .truncate = true, .read = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{ .rows = 4, .cols = 16, .content_bottom = 1, .divider_top_row = 1, .input_row = 2, .divider_bottom_row = 3, .hint_row = 4 },
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+    // What a committed frame of a theme with both colors gave the terminal.
+    try shell.shadow_vt.?.feed("\x1b]10;#c80df5\x1b\\\x1b]11;#0b3d0b\x1b\\");
+    var terminal = TerminalState{};
+    var metrics = Metrics{};
+
+    suspendTerminalForJobControl(&terminal, &shell, &metrics);
+
+    var bytes: [4096]u8 = undefined;
+    const written = bytes[0..try out_file.readPositionalAll(io_mod.getIo(), &bytes, 0)];
+    try std.testing.expect(std.mem.find(u8, written, ui_terminal.foreground_reset_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, written, ui_terminal.background_reset_sequence) != null);
+    try std.testing.expectEqual(@as(?u24, null), shell.shadow_vt.?.default_foreground);
+    try std.testing.expectEqual(@as(?u24, null), shell.shadow_vt.?.default_background);
 }
 
 test "exit and suspend restoration clear the program status record" {

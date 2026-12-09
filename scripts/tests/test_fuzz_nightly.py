@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import pathlib
 import posixpath
 import subprocess
@@ -32,6 +33,21 @@ from scripts.fuzz_nightly import (
     run_counts,
 )
 from scripts import unit_test_shards, zig_facts, zig_text
+
+# CI sets ZIG_LOCAL_CACHE_DIR to the checkout's .zig-cache (mlugg/setup-zig),
+# and fuzz_nightly reads its cache from there, so each test runs without it
+# and sets the folder it needs.
+_environment = mock.patch.dict(os.environ)
+
+
+def setUpModule() -> None:
+    _environment.start()
+    os.environ.pop("ZIG_LOCAL_CACHE_DIR", None)
+
+
+def tearDownModule() -> None:
+    _environment.stop()
+
 
 TARGET = Target(
     name="sse_framing",
@@ -338,8 +354,8 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertEqual(2, len(runner.calls))
 
     def test_a_build_whose_test_ran_nothing_is_missing_test(self) -> None:
-        # A test that returns before it fuzzes exits 0 with an empty report
-        # and leaves the run counts as they were, here one an earlier run left.
+        # A test that skips in fuzz mode (`error.SkipZigTest`) and never runs
+        # leaves the run counts as they were, here one an earlier run left.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             add_runs(root / ".zig-cache", 5)
@@ -478,14 +494,26 @@ class DebugFuzzCheckTests(unittest.TestCase):
             calls,
         )
 
+    def test_reads_the_run_counts_from_the_zig_local_cache_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other:
+            root = pathlib.Path(tmp)
+            for folder, cache in ((other, pathlib.Path(other)), ("cache", root / "cache")):
+                with self.subTest(folder=folder), mock.patch.dict(os.environ, {"ZIG_LOCAL_CACHE_DIR": folder}):
+
+                    def runner(command, cwd, timeout, cache=cache):
+                        add_runs(cache, 1000)
+                        return Outcome(self.GOOD_DEBUG_ROUND, 0)
+
+                    status, _ = check_debug_fuzz(TARGET, root, iterations=1000, runner=runner)
+                    self.assertEqual("ok", status)
+
     def test_rejects_failing_input_even_when_zig_exits_zero(self) -> None:
         outcome = Outcome(FAILED_ROUND + "Coverage: 0/25057 -> 904/25057 (3.61%)\n", 0)
         # Old workflow step only checked returncode == 0 and would pass here.
         self.assertEqual(0, outcome.returncode)
 
-        status, _ = check_debug_fuzz(
-            TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            status, _ = check_debug_fuzz(TARGET, pathlib.Path(tmp), iterations=1000, runner=lambda *_: outcome)
 
         self.assertEqual("failure", status)
 
@@ -494,9 +522,13 @@ class DebugFuzzCheckTests(unittest.TestCase):
         # Old workflow step only checked returncode == 0 and would pass here.
         self.assertEqual(0, outcome.returncode)
 
-        status, _ = check_debug_fuzz(
-            TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
-        )
+        # The test ran, so only the report, which names no test, decides.
+        def runner(command, cwd, timeout):
+            add_runs(cwd / ".zig-cache", 1000)
+            return outcome
+
+        with tempfile.TemporaryDirectory() as tmp:
+            status, _ = check_debug_fuzz(TARGET, pathlib.Path(tmp), iterations=1000, runner=runner)
 
         self.assertEqual("missing-test", status)
 
@@ -571,6 +603,8 @@ class DebugFuzzCheckTests(unittest.TestCase):
                 "run_process",
                 return_value=Outcome("Build Summary: 1/1\n", 0),
             ),
+            # No run counts change, so the check reads none from this checkout.
+            mock.patch.object(fuzz_nightly, "run_counts", return_value={}),
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):

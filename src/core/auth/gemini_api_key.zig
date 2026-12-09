@@ -16,11 +16,11 @@ pub const max_key_file_bytes: usize = 8 * 1024;
 fn usesKeychain() bool {
     if (comptime host_target.is_wasm) return false;
     if (comptime builtin.is_test) return false;
-    return selectUsesKeychain(builtin.target.os.tag, native_keychain.isDisabled());
+    return native_keychain.mayUseKeychain();
 }
 
-fn selectUsesKeychain(os_tag: std.Target.Os.Tag, keychain_disabled: bool) bool {
-    return os_tag == .macos and !keychain_disabled;
+fn selectUsesKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
+    return native_keychain.mayUseKeychainFor(os_tag, disable_switch);
 }
 
 pub const keychain_label = "macOS Keychain";
@@ -342,10 +342,12 @@ test "gemini key save trims the key and refuses an empty or whitespace-only valu
 }
 
 test "gemini key backend selection uses keychain on macos only when enabled" {
-    try std.testing.expect(selectUsesKeychain(.macos, false));
-    try std.testing.expect(!selectUsesKeychain(.macos, true));
-    try std.testing.expect(!selectUsesKeychain(.linux, false));
-    try std.testing.expect(!selectUsesKeychain(.linux, true));
+    try std.testing.expect(selectUsesKeychain(.macos, null));
+    try std.testing.expect(selectUsesKeychain(.macos, "0"));
+    try std.testing.expect(!selectUsesKeychain(.macos, "1"));
+    try std.testing.expect(!selectUsesKeychain(.macos, "true"));
+    try std.testing.expect(!selectUsesKeychain(.linux, null));
+    try std.testing.expect(!selectUsesKeychain(.linux, "1"));
 }
 
 test "gemini key backend label names the store that keeps the key" {

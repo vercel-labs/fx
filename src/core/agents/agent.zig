@@ -41,6 +41,10 @@ pub const CancelNotice = struct {
         /// The question the turn waited on, as its resolution.
         question,
     },
+    /// What the main loop did with the turn's finish: saved its end in the
+    /// session's log, or did not, as after a failed write or a finish it
+    /// dropped. Only a saved end keeps the cancel without its mark.
+    end: enum { waiting, saved, not_saved } = .waiting,
 };
 
 pub const Agent = struct {
@@ -69,6 +73,11 @@ pub const Agent = struct {
     /// until chosen on its screen. Written under the app's permission
     /// authority lock, which its readers on other threads take.
     permission_mode: ?types.PermissionMode = null,
+    /// Whether the person chose this instance's mode in this run, with
+    /// `/permissions` or its key, rather than startup or a profile setting
+    /// it. The folder restart names only a chosen mode (D112). Written
+    /// under the same lock as `permission_mode`.
+    permission_mode_chosen: bool = false,
     /// An instance's session approvals: what "always" allowed in its current
     /// session. A subagent records none; its go to the instance at the
     /// top of its tree (`root_instance`). Each entry owns its strings,

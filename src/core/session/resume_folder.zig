@@ -29,6 +29,8 @@ pub const Choice = union(enum) {
 /// missing folder as it would without a resume.
 pub fn choose(saved: ?[]const u8, saved_real: ?[]const u8, here: ?[]const u8) Choice {
     const folder = saved orelse return .here;
+    // The folder fx works in is here, even when it is gone since fx started.
+    if (here) |current| if (std.mem.eql(u8, folder, current)) return .here;
     const real = saved_real orelse return if (here != null) .{ .gone = folder } else .here;
     if (here) |current| if (std.mem.eql(u8, real, current)) return .here;
     return .{ .elsewhere = folder };
@@ -39,6 +41,11 @@ pub fn writeWentBack(writer: *std.Io.Writer, saved: []const u8) std.Io.Writer.Er
     try writer.print("working in {f}, this session's folder", .{text_utils.terminalSafe(saved)});
 }
 
+/// The line that says a session now works in `here` instead of `saved`.
+pub fn writeMoved(writer: *std.Io.Writer, saved: []const u8, here: []const u8) std.Io.Writer.Error!void {
+    try writer.print("this session worked in {f} · it now works in {f}", .{ text_utils.terminalSafe(saved), text_utils.terminalSafe(here) });
+}
+
 /// The warning that a session's folder is gone, so it now works in `here`.
 pub fn writeGone(writer: *std.Io.Writer, saved: []const u8, here: []const u8) std.Io.Writer.Error!void {
     try writer.print("{f} no longer exists · this session now works in {f}", .{ text_utils.terminalSafe(saved), text_utils.terminalSafe(here) });
@@ -47,6 +54,10 @@ pub fn writeGone(writer: *std.Io.Writer, saved: []const u8, here: []const u8) st
 test "a session goes back to the folder it last worked in while that folder exists" {
     try std.testing.expectEqualDeep(Choice.here, choose("/w", "/w", "/w"));
     try std.testing.expectEqualDeep(Choice{ .elsewhere = "/a" }, choose("/a", "/a", "/b"));
+}
+
+test "the folder fx works in is here, even when it is gone since fx started" {
+    try std.testing.expectEqualDeep(Choice.here, choose("/w", null, "/w"));
 }
 
 test "a saved folder that is a link to the folder fx runs in is here" {
