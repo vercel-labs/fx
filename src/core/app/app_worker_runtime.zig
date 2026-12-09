@@ -1222,11 +1222,13 @@ pub fn Runtime(comptime App: type) type {
         /// showed.
         fn finishCancelNotice(app: *App, agent: *AppAgent) !void {
             if (comptime !@hasField(AppAgent, "cancel_notice") or
-                !@hasDecl(@TypeOf(agent.worker), "cancelMarkSynced")) return;
+                !@hasDecl(@TypeOf(agent.worker), "cancelMarkSyncedFor")) return;
             const notice = agent.cancel_notice orelse return;
             // A failed or dropped save of the turn's end keeps nothing, so
-            // only its synced mark keeps the cancel then.
-            const kept = agent.worker.cancelMarkSynced() or notice.end == .saved;
+            // only the turn's own synced mark keeps the cancel then; a later
+            // turn's mark says nothing for it (`tests/tla/subagent/TurnStop.tla`
+            // ShownCancelKept).
+            const kept = agent.worker.cancelMarkSyncedFor(notice.turn_id) or notice.end == .saved;
             if (!kept) {
                 // Each turn's start clears the cancel's flag, so once a later
                 // turn began no mark comes for this one: the line keeps
@@ -1249,10 +1251,12 @@ pub fn Runtime(comptime App: type) type {
                 // The rows can end on their own before the cancel is kept,
                 // and then the turn's own line says it.
                 .tool_rows => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "finishToolCancelling")) {
-                    try app.shell.finishToolCancelling(app.alloc, &app.metrics, notice.turn_id);
+                    const question: transcript_runtime.CancelQuestion = if (notice.asks) .ask else .none;
+                    try app.shell.finishToolCancelling(app.alloc, &app.metrics, notice.turn_id, question);
                 },
                 .line => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "finishTurnCancelling")) {
-                    try app.shell.finishTurnCancelling(app.alloc, &app.metrics);
+                    const question: transcript_runtime.CancelQuestion = if (notice.asks) .ask else .none;
+                    try app.shell.finishTurnCancelling(app.alloc, &app.metrics, question);
                 },
                 .question => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "replaceTrailingTranscriptLine") and
                     @hasDecl(App, "appendReplaceableTranscriptLineClassified"))
@@ -6818,7 +6822,7 @@ const NoticeApp = struct {
             fn request(_: *@This(), _: anytype) void {}
         } = .{},
 
-        pub fn finishTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype) !void {
+        pub fn finishTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype, _: anytype) !void {
             self.cancelled_lines += 1;
         }
     } = .{},
@@ -6861,6 +6865,32 @@ test "a cancel whose mark is not synced says Cancelled once the loop saved its t
     try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_lines);
 }
 
+test "a later turn's synced mark never says Cancelled for an earlier cancel whose end failed to save (D108)" {
+    var app: NoticeApp = .{ .alloc = std.testing.allocator };
+    const agent = app.agent();
+    defer agent.worker.deinit(std.heap.c_allocator);
+    agent.worker.enableCommitGate();
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+    agent.cancel_notice = .{ .turn_id = 41, .shown_on = .line };
+    // `tests/tla/subagent/TurnStop.tla` ShownCancelKept: turn 41's end failed
+    // to save, and its mark never synced.
+    try app.endCancelledTurn(41);
+    // Turn 42 begins, and its own cancel's mark syncs, as a parent's stop
+    // of the next work does, before the loop looks at turn 41's notice.
+    try std.testing.expect(agent.worker.beginDirectProcessing(42));
+    agent.worker.noteDurableCancel();
+    noteMarkSyncedForTest(agent, 42);
+    try Runtime(NoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expectEqual(@as(usize, 0), app.shell.cancelled_lines);
+    agent.worker.finishProcessing();
+}
+
+/// The session's report that the cancel mark of turn `turn_id` is synced
+/// (`Session.watchCancelSynced`).
+fn noteMarkSyncedForTest(agent: anytype, turn_id: u64) void {
+    agent.worker.cancel_mark_synced.store(turn_id, .seq_cst);
+}
+
 test "a cancel whose turn's end failed to save never says Cancelled without its synced mark (D108)" {
     var app: NoticeApp = .{ .alloc = std.testing.allocator };
     const agent = app.agent();
@@ -6884,7 +6914,7 @@ test "a cancel whose turn's end failed to save never says Cancelled without its 
 
     // A cancel of turn 42 whose mark is synced says it at once.
     agent.cancel_notice = .{ .turn_id = 42, .shown_on = .line };
-    agent.worker.cancel_mark_synced.store(true, .seq_cst);
+    noteMarkSyncedForTest(agent, 42);
     try Runtime(NoticeApp).finishCancelNotice(&app, agent);
     try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_lines);
     agent.worker.finishProcessing();
@@ -7068,7 +7098,7 @@ test "a settle that names no turn writes no line above the turn's later rows" {
     defer app.deinit();
     try app.startAndCancel();
     try app.endCall(.completed, "Ran head");
-    try app.shell.finishToolCancelling(app.alloc, &app.metrics, 0);
+    try app.shell.finishToolCancelling(app.alloc, &app.metrics, 0, .ask);
     try std.testing.expectEqual(@as(usize, 0), try app.cancelNoticeCount());
 }
 

@@ -12,7 +12,10 @@
 # folder that still exists, and that no other fx has open, asks first: "n"
 # opens it here and moves it, "y" restarts fx in that folder or, while other
 # agents are busy, marks the question refused and keeps it, and Esc or an
-# arrow key drops the question. Each mutant-*.cfg plants one bug in design-b:
+# arrow key drops the question. A launch that names such a session
+# (`fx --resume <id>`) opens its row once a listing shows it, which asks, and
+# opens it here only when no listing can. Each mutant-*.cfg plants one bug in
+# design-b:
 #
 #   install-after-cancel    a finished open installs after Esc     NoHalfOpen
 #   second-enter            Enter while opening starts another     OneOpen
@@ -53,6 +56,9 @@
 #                           keeps it while the question shows      AskHoldsNothing
 #   ask-while-held          the read skips the busy check and asks
 #                           about a session another fx holds       AskOnlyWhenFree
+#   launch-skips-question   a launch that names a session of
+#                           another folder opens it here though a
+#                           listing shows its row                  LaunchAsksWhenShown
 #
 # current.cfg, design-a.cfg, and each mutant check only TypeOK and the rule
 # they must break, so the verdict does not depend on which TLC worker finds a
@@ -91,6 +97,7 @@ SessionOpen mutant-check-after-open NoMoveBeforeAnswer
 SessionOpen mutant-restart-over-work NoRestartOverWork
 SessionOpen mutant-ask-keeps-lock AskHoldsNothing
 SessionOpen mutant-ask-while-held AskOnlyWhenFree
+SessionOpen mutant-launch-skips-question LaunchAsksWhenShown
 SessionOpen simulate-ideal simulate $sim
 SessionOpen simulate-nonideal simulate $sim
 EOF2

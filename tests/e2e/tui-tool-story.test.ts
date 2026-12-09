@@ -799,6 +799,9 @@ test.skipIf(!tmuxAvailable())(
     mkdirSync(join(other, "real"), { recursive: true });
     writeFileSync(join(other, "run.command"), "#!/bin/sh\necho ran\n", { mode: 0o755 });
     symlinkSync("../run.command", join(other, "real", "real.md"));
+    // A resume goes back to the session's own folder while it exists
+    // (D112), so the session works in the other folder once its own is gone.
+    rmSync(root.workspace, { recursive: true, force: true });
     const [id] = rootSessionIds(root.home);
     const resumedTape = join(root.root, "resumed.fxtape");
     const { lines: resumedLines } = await resumeStory(root, gateway, "Read the note.", resumedTape, { ready, cwd: other, target: id });

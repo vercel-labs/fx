@@ -73,6 +73,12 @@ NAMED_FILES = (
     *dict.fromkeys(path for path, _function in check_boundaries.THREAD_STARTS_BEFORE),
     # A file of src/acp, the folder the session-store rule scans.
     "src/acp/server.zig",
+    # The transcript's write door and the files the transcript-write rule allows.
+    "src/ui/transcript/store.zig",
+    "src/ui/transcript/command_output_runtime.zig",
+    "src/ui/transcript/runtime_tests.zig",
+    "src/ui/transcript/runtime.zig",
+    "benchmarks/approval_review.zig",
     # The std-only regex front door that src/hooks/match.zig imports.
     "src/core/regex/regex.zig",
 )
@@ -800,6 +806,145 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b"src/tools/filesystem/glob_files.zig:1: const c = std.process.Child;", result.stderr)
 
 
+    def test_only_the_transcript_store_and_the_detail_door_change_a_notebook_s_lists(self) -> None:
+        # The incremental transcript's spike missed a detail write that went
+        # around toolDetailPtr: a change that passes no door is one that
+        # nothing can know of.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/ui/transcript/runtime.zig": (
+                    "const T = struct {\n"
+                    "    fn toolDetailPtr(self: *T, id: u32) ?*D {\n"
+                    "        return &self.notebook.tool_details.items[id];\n"
+                    "    }\n"
+                    "    fn nameMcpTool(self: *T, id: u32) void {\n"
+                    "        const detail = self.toolDetailPtr(id) orelse return;\n"
+                    "        detail.mcp_tool = null;\n"
+                    "    }\n"
+                    "    fn attachCommandOutputEntryForLifecycle(self: *T) void {\n"
+                    "        for (self.notebook.tool_details.items) |*detail| detail.x = 1;\n"
+                    "    }\n"
+                    "    fn attachAroundTheDoor(self: *T) void {\n"
+                    "        for (self.notebook.tool_details.items, 0..) |*detail, i| detail.x = i;\n"
+                    "    }\n"
+                    "    fn readsThenWrites(self: *T, id: u32) void {\n"
+                    "        const detail = self.toolDetailPtr(id) orelse return;\n"
+                    "        detail.x = 2;\n"
+                    "    }\n"
+                    "};\n"
+                    'test "t" {\n'
+                    "    try runtime.notebook.entries.append(alloc, entry);\n"
+                    "    _ = runtime.toolDetailPtr(1);\n"
+                    "}\n"
+                ),
+                "src/ui/transcript/painter.zig": (
+                    "fn drop(shell: *S, index: usize) void {\n"
+                    "    var removed = shell.notebook.entries.orderedRemove(index);\n"
+                    "    _ = &removed;\n"
+                    "}\n"
+                    "fn set(shell: *S) !void {\n"
+                    '    shell.notebook.entries.items[0].raw_bytes.bytes = "";\n'
+                    "    const block = &shell.notebook.command_output_blocks.items[0];\n"
+                    "    _ = block;\n"
+                    "    try shell.notebook.command_output_blocks\n"
+                    "        .append(alloc, b);\n"
+                    "}\n"
+                    "fn read(shell: *S) usize {\n"
+                    "    for (shell.notebook.entries.items) |entry| _ = entry;\n"
+                    "    if (shell.notebook.tool_details.items[0].x == 1) return 0;\n"
+                    "    return shell.notebook.tool_details.items.len;\n"
+                    "}\n"
+                    "// shell.notebook.entries.append(alloc, e) in a note\n"
+                    'const note = "&shell.notebook.entries";\n'
+                ),
+                "src/ui/transcript/store.zig": "fn add(self: *S) !void {\n    try self.notebook.entries.append(alloc, e);\n}\n",
+            }
+        )
+        result = repo.check("transcript-write")
+        self.assertEqual(1, result.returncode, result.stderr)
+        found = [line for line in result.stderr.splitlines() if line.startswith(b"src/")]
+        self.assertEqual(
+            [
+                b"src/ui/transcript/painter.zig:2:     var removed = shell.notebook.entries.orderedRemove(index);",
+                b'src/ui/transcript/painter.zig:6:     shell.notebook.entries.items[0].raw_bytes.bytes = "";',
+                b"src/ui/transcript/painter.zig:7:     const block = &shell.notebook.command_output_blocks.items[0];",
+                b"src/ui/transcript/painter.zig:9:     try shell.notebook.command_output_blocks",
+                b"src/ui/transcript/runtime.zig:13:         for (self.notebook.tool_details.items, 0..) |*detail, i| detail.x = i;",
+                b"src/ui/transcript/runtime.zig:16:         const detail = self.toolDetailPtr(id) orelse return;",
+            ],
+            found,
+        )
+
+    def test_a_write_through_a_local_name_for_a_notebook_list_fails_the_transcript_write_rule(self) -> None:
+        # The ship gate of #5047: two writes went through a local name for
+        # the entries, a pointer into them and a method that hides one, and
+        # the rule saw neither.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/ui/ask_presentation.zig": (
+                    "fn markTurnEnd(self: *R) void {\n"
+                    "    const entries = self.shell.notebook.entries.items;\n"
+                    "    entries[entries.len - 1].hideInline();\n"
+                    "}\n"
+                ),
+                "src/ui/transcript/painter.zig": (
+                    "fn mark(self: *T) void {\n"
+                    "    const entries = self.notebook.entries.items;\n"
+                    "    const last = &entries[entries.len - 1];\n"
+                    "    last.operational = true;\n"
+                    "}\n"
+                    "fn forms(self: *T) void {\n"
+                    "    var details = self.notebook.tool_details.items;\n"
+                    "    details[0].x = 1;\n"
+                    "    for (details) |*detail| detail.x = 2;\n"
+                    "    @memset(details, undefined);\n"
+                    "    const list = &self.notebook.command_output_blocks;\n"
+                    "    list.clearRetainingCapacity();\n"
+                    "    self.notebook.entries.items[0].assistant_turn.segments.text.appendSlice(alloc, t);\n"
+                    "    self.notebook.entries.items[1].hideInline();\n"
+                    "    self.notebook.entries.items.len = 0;\n"
+                    "}\n"
+                    "fn reads(self: *T, into: *O) !usize {\n"
+                    "    const entries = self.notebook.entries.items;\n"
+                    "    for (entries) |entry| _ = entry.id();\n"
+                    "    try into.entries.appendSlice(alloc, entries);\n"
+                    "    if (entries[0].id() == 1) return entries.len;\n"
+                    "    return self.notebook.entries.items.len;\n"
+                    "}\n"
+                ),
+                "src/ui/transcript/store.zig": (
+                    "fn hide(self: *S) void {\n"
+                    "    const entries = self.notebook.entries.items;\n"
+                    "    entries[0].hideInline();\n"
+                    "}\n"
+                ),
+                "benchmarks/approval_review.zig": "fn fill(r: *R) !void {\n    try r.notebook.entries.append(alloc, e);\n}\n",
+                "benchmarks/other.zig": "fn fill(r: *R) !void {\n    const entries = &r.notebook.entries;\n    try entries.append(alloc, e);\n}\n",
+            }
+        )
+        result = repo.check("transcript-write")
+        self.assertEqual(1, result.returncode, result.stderr)
+        found = [line for line in result.stderr.splitlines() if line.startswith((b"src/", b"benchmarks/"))]
+        self.assertEqual(
+            [
+                b"src/ui/ask_presentation.zig:3:     entries[entries.len - 1].hideInline();",
+                b"src/ui/transcript/painter.zig:3:     const last = &entries[entries.len - 1];",
+                b"src/ui/transcript/painter.zig:8:     details[0].x = 1;",
+                b"src/ui/transcript/painter.zig:9:     for (details) |*detail| detail.x = 2;",
+                b"src/ui/transcript/painter.zig:10:     @memset(details, undefined);",
+                b"src/ui/transcript/painter.zig:11:     const list = &self.notebook.command_output_blocks;",
+                b"src/ui/transcript/painter.zig:12:     list.clearRetainingCapacity();",
+                b"src/ui/transcript/painter.zig:13:     self.notebook.entries.items[0].assistant_turn.segments.text.appendSlice(alloc, t);",
+                b"src/ui/transcript/painter.zig:14:     self.notebook.entries.items[1].hideInline();",
+                b"src/ui/transcript/painter.zig:15:     self.notebook.entries.items.len = 0;",
+                b"benchmarks/other.zig:2:     const entries = &r.notebook.entries;",
+                b"benchmarks/other.zig:3:     try entries.append(alloc, e);",
+            ],
+            found,
+        )
+
     def test_only_the_worker_reads_or_writes_its_turn_settings_outside_tests(self) -> None:
         # The deep review of #4531: hosts changed agent_turn_settings with no
         # lock while the worker thread read them, also in code below a test.
@@ -1192,6 +1337,8 @@ class SessionStoreTests(unittest.TestCase):
                     "        inline else => |x| _ = x,\n"
                     "    }\n"
                     "}\n"
+                    # The names in a string are text, not code.
+                    'const words = "extern @extern( durable_sessions has_v2_session_store";\n'
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1217,7 +1364,7 @@ class SessionStoreTests(unittest.TestCase):
         # keeps, and the sink itself are not. Nor is a reach into the
         # journal's or the snapshot store's case: those cases are opaque, so
         # the build refuses it.
-        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"new.zig:28:", b"new.zig:60:", b"new.zig:61:", b"new.zig:62:", b"new.zig:78:", b"snapshot.zig:3:", b"session_sink.zig:"):
+        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"new.zig:28:", b"new.zig:60:", b"new.zig:61:", b"new.zig:62:", b"new.zig:78:", b"new.zig:87:", b"snapshot.zig:3:", b"session_sink.zig:"):
             self.assertNotIn(line, result.stderr)
 
 
