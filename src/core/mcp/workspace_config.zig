@@ -3,7 +3,9 @@ const io_mod = @import("../shared/io.zig");
 const mcp_contract = @import("mcp_contract.zig");
 const project_config = @import("project_config.zig");
 
-const max_config_bytes: usize = 1024 * 1024;
+/// The largest MCP config file fx reads, in bytes; a file of exactly this
+/// size is read.
+pub const max_config_bytes: usize = 1024 * 1024;
 
 /// The workspace's `.mcp.json` bytes: a regular file of at most 1 MiB, never
 /// through a symlink or a hard link, so a FIFO or a device in a cloned repo
