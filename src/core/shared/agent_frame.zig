@@ -51,6 +51,15 @@ pub fn reportSender(alloc: Allocator, text: []const u8) error{OutOfMemory}!?std.
     return parsed;
 }
 
+/// Frees a sender that the text should not name before the test fails, so
+/// the failure is not hidden in a leak report.
+fn expectNoSender(alloc: Allocator, text: []const u8) !void {
+    if (try reportSender(alloc, text)) |sender| {
+        sender.deinit();
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "frames are told from other text, and a report names its sender" {
     const alloc = std.testing.allocator;
     const report = report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\"}\n";
@@ -65,7 +74,7 @@ test "frames are told from other text, and a report names its sender" {
     try std.testing.expectEqualStrings("c1", sender.value.child_id);
     try std.testing.expectEqualStrings("w1", sender.value.work_id);
 
-    try std.testing.expect((try reportSender(alloc, message_header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n")) == null);
-    try std.testing.expect((try reportSender(alloc, report_header ++ "{\"child_id\":\"c1\"}\n")) == null);
-    try std.testing.expect((try reportSender(alloc, report_header ++ "not json")) == null);
+    try expectNoSender(alloc, message_header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n");
+    try expectNoSender(alloc, report_header ++ "{\"child_id\":\"c1\"}\n");
+    try expectNoSender(alloc, report_header ++ "not json");
 }

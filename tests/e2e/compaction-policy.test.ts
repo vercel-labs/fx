@@ -2,13 +2,13 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { compactionRecordPath, endedLogLines, logLines, rebuildLog, sessionDir } from "./saved-sessions";
 import { createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway } = await import("./tmux-helpers");
-const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
+const { bunSpawnFx } = await import("./fx-spawn");
 const checkpointMarker = "fx-compactor-v1\n";
 
 // A final reply with no usage. fakeGatewayFinalText reports 3 input tokens,
@@ -54,7 +54,7 @@ for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? 
     const stdout = join(root, `${label}.stdout`), stderr = join(root, `${label}.stderr`);
     const input = join(root, `${label}.input`);
     if (prompt !== undefined) writeFileSync(input, prompt);
-    const child = Bun.spawn([binary, "ask", "--json", ...args], { cwd, env, stdin: prompt === undefined ? "ignore" : Bun.file(input), stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+    const child = bunSpawnFx(["ask", "--json", ...args], { cwd, env, stdin: prompt === undefined ? "ignore" : Bun.file(input), stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
     const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
     try {
       expect(await child.exited).toBe(0);
@@ -174,7 +174,7 @@ async function toolboxRun(model: string, label: string, phases: { phase: string;
       phase = step.phase;
       const out = join(root, `${step.phase}.stdout`), err = join(root, `${step.phase}.stderr`);
       const args = ["ask", "--json", "--full-access", ...(step.resume ? ["--resume", sessionId] : []), step.prompt];
-      const child = Bun.spawn([binary, ...args], { cwd, env: { ...env, ...step.env }, stdin: "ignore", stdout: Bun.file(out), stderr: Bun.file(err) });
+      const child = bunSpawnFx(args, { cwd, env: { ...env, ...step.env }, stdin: "ignore", stdout: Bun.file(out), stderr: Bun.file(err) });
       const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
       try { expect(await child.exited).toBe(exitCode); } finally { clearTimeout(timer); }
       const answer = JSON.parse(readFileSync(out, "utf8"));
@@ -472,7 +472,7 @@ for (const testCase of followUpCancelCases) test(`a cancel during the compaction
   const cwd = join(home, "workspace");
   mkdirSync(cwd, { recursive: true });
   writeFileSync(join(cwd, "note.txt"), "a short note\n");
-  const ask = (percent: number, args: string[], prompt: string) => Bun.spawn([binary, "ask", "--json", "--auto", ...args, prompt], { cwd, env: { ...env, FX_AUTO_COMPACT_PERCENT: String(percent) }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const ask = (percent: number, args: string[], prompt: string) => bunSpawnFx(["ask", "--json", "--auto", ...args, prompt], { cwd, env: { ...env, FX_AUTO_COMPACT_PERCENT: String(percent) }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   try {
     const seed = ask(80, [], "Read note.txt, then write the long reply.");
     const seedOut = await new Response(seed.stdout).text();
@@ -555,7 +555,7 @@ function followUpSession(label: string, reply: (request: any) => Response) {
   let asks = 0;
   async function ask(args: string[], prompt: string): Promise<{ session_id: string; output: string }> {
     const name = `ask-${++asks}`, stdout = join(root, `${name}.stdout`), stderr = join(root, `${name}.stderr`);
-    const child = Bun.spawn([binary, "ask", "--json", ...args, prompt], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+    const child = bunSpawnFx(["ask", "--json", ...args, prompt], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
     const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
     try {
       expect(await child.exited, readFileSync(stdout, "utf8")).toBe(0);
@@ -701,7 +701,7 @@ async function compactedRuleAfterAnswers(answers: string, quoted: string): Promi
     const stdout = join(root, `${label}.stdout`), stderr = join(root, `${label}.stderr`);
     const input = join(root, `${label}.input`);
     if (prompt !== undefined) writeFileSync(input, prompt);
-    const child = Bun.spawn([binary, "ask", "--json", ...args], { cwd, env, stdin: prompt === undefined ? "ignore" : Bun.file(input), stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+    const child = bunSpawnFx(["ask", "--json", ...args], { cwd, env, stdin: prompt === undefined ? "ignore" : Bun.file(input), stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
     const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
     try {
       expect(await child.exited).toBe(0);

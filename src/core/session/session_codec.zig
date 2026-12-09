@@ -95,6 +95,10 @@ pub fn isNoModel(model: []const u8) bool {
 pub const RunChoices = struct {
     /// The provider and model the session keeps, set only as a pair.
     pair: ?ProviderModel = null,
+    /// Whether `pair`'s model is a flagged `--model`, which a run's catalog
+    /// must list or be unable to judge. A `--provider` alone pairs with its
+    /// provider's own model, which no catalog check refuses.
+    pair_model_flagged: bool = false,
     effort: ?types.ReasoningEffort = null,
     fast_mode: ?bool = null,
     ultrafast_mode: ?bool = null,
@@ -229,6 +233,7 @@ pub fn runChoices(values: RunValues) RunChoices {
                 choices.model_not_kept = .{ .model = model, .provider = provider.value, .why = .not_served };
             } else {
                 choices.pair = .{ .provider = provider.value, .model = model };
+                choices.pair_model_flagged = true;
             }
         } else {
             debug_trace.logf("session", "run choice dropped model reason=no_provider", .{});
@@ -246,6 +251,36 @@ pub fn runChoices(values: RunValues) RunChoices {
     choices.fast_mode = flagValue(bool, values.fast_mode);
     choices.ultrafast_mode = flagValue(bool, values.ultrafast_mode);
     return choices;
+}
+
+/// The provider and model this run's process gives a resumed session, from
+/// a flag or the environment (`resumedRunPair`).
+pub const ProcessPair = struct {
+    /// The provider the process gives, with the model the run resolved for
+    /// it from the settings.
+    provider: ?ProviderModel = null,
+    /// The model the process gives (`--model`, `FX_MODEL`).
+    model: ?[]const u8 = null,
+};
+
+/// The provider and model a resumed session runs with, on every host. What
+/// the run's process gives applies to the run, over the pair the session
+/// saved, and is never kept (`RunChoices`): a provider the process gives
+/// runs with its own model, and a model the process gives replaces the
+/// model. Borrows the models.
+pub fn resumedRunPair(saved: ProviderModel, process: ProcessPair) ProviderModel {
+    var pair = process.provider orelse saved;
+    if (process.model) |model| pair.model = model;
+    return pair;
+}
+
+test "a resumed session runs with the process's provider and model over its own pair" {
+    const saved: ProviderModel = .{ .provider = .gateway, .model = "openai/saved" };
+    try expectPair(saved, resumedRunPair(saved, .{}));
+    try expectPair(.{ .provider = .gateway, .model = "openai/env" }, resumedRunPair(saved, .{ .model = "openai/env" }));
+    const process_provider: ProviderModel = .{ .provider = .codex, .model = "gpt-settings" };
+    try expectPair(process_provider, resumedRunPair(saved, .{ .provider = process_provider }));
+    try expectPair(.{ .provider = .codex, .model = "gpt-env" }, resumedRunPair(saved, .{ .provider = process_provider, .model = "gpt-env" }));
 }
 
 fn flagValue(comptime T: type, value: ?Sourced(T)) ?T {
@@ -286,6 +321,9 @@ test "a run keeps only its flags, and a flagged provider only with a model of it
         .model = .{ .value = "gpt-flagged", .source = .flag },
     });
     try expectPair(.{ .provider = .codex, .model = "gpt-flagged" }, both_flags.pair);
+    // Only a flagged model waits for a catalog to list it.
+    try std.testing.expect(both_flags.pair_model_flagged);
+    try std.testing.expect(!with_env.pair_model_flagged and !with_profile.pair_model_flagged);
 
     // A flagged provider with no model of its own but FX_MODEL is not kept,
     // and the person is told so.
@@ -398,6 +436,18 @@ test "a catalog that does not list the flagged model keeps the session's pair" {
         .model = .{ .value = "remote-model", .source = .flag },
     });
     try expectPair(.{ .provider = .gateway, .model = "remote-model" }, unknown.pair);
+}
+
+test "the note for a provider that is not kept holds no escape byte from its name" {
+    var name: @FieldType(@FieldType(model_provider.ProviderId, "configured"), "bytes") = @splat(0);
+    const raw = "corp\x1b[2Jlab";
+    @memcpy(name[0..raw.len], raw);
+    const not_kept = ProviderNotKept{ .provider = .{ .configured = .{ .bytes = name, .len = raw.len } }, .model_source = .env };
+    const text = try not_kept.text(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.startsWith(u8, text, "--provider corp"));
+    try std.testing.expect(std.mem.endsWith(u8, text, "outside FX_MODEL"));
 }
 
 test "a run's choices replace only what it chose, and Fast and Ultrafast exclude each other" {
@@ -7622,8 +7672,8 @@ test "durable session optional fields handle fuzzed ownership paths" {
     }) ++ @import("fuzz_corpus").session_optional_fields.*) });
 }
 
-test "every saved input of the session_optional_fields fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_optional_fields);
+test "every saved input of the session_optional_fields fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_optional_fields, session_optional_fields_buffer_bytes);
 }
 
 test "per-turn work provenance parser handles fuzzed ownership paths" {
@@ -7641,12 +7691,16 @@ test "per-turn work provenance parser handles fuzzed ownership paths" {
     }) ++ @import("fuzz_corpus").session_work_provenance.*) });
 }
 
-test "every saved input of the session_work_provenance fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_work_provenance);
+test "every saved input of the session_work_provenance fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_work_provenance, session_work_provenance_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzWorkProvenanceHistoryTurn` reads. A saved input past it
+/// reads as empty.
+const session_work_provenance_buffer_bytes = 4096;
+
 fn fuzzWorkProvenanceHistoryTurn(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [session_work_provenance_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     var parsed = std.json.parseFromSlice(
         std.json.Value,
@@ -7659,8 +7713,12 @@ fn fuzzWorkProvenanceHistoryTurn(_: void, smith: *std.testing.Smith) !void {
     session.freeHistoryTurn(std.testing.allocator, turn);
 }
 
+/// The most bytes of an input that `fuzzDurableSessionOptionalFields` reads. A saved input past it
+/// reads as empty.
+const session_optional_fields_buffer_bytes = 8192;
+
 fn fuzzDurableSessionOptionalFields(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [8192]u8 = undefined;
+    var buffer: [session_optional_fields_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     var source = std.Io.Reader.fixed(buffer[0..len]);
     var state = decodeState(std.testing.allocator, &source, .{

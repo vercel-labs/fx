@@ -1056,8 +1056,8 @@ test "a remote section parses or is refused on fuzzed bytes, and a parsed remote
     });
 }
 
-test "every saved input of the vercel_config_remote fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_config_remote);
+test "every saved input of the vercel_config_remote fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_config_remote, max_bytes);
 }
 
 test "a full config uses every key" {

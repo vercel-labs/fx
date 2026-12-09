@@ -29,6 +29,13 @@ pub const ToolPresentationRecord = struct {
     cancellation_presentation: CancellationPresentation = .none,
     phase: ToolLifecyclePhase,
     focus_seq: u64,
+
+    /// Whether the row shows the call's end: the call ended, or the cancel
+    /// key showed it cancelled. A shown end never changes, so a late start,
+    /// progress, or name leaves the row as it is.
+    pub fn showsEnd(self: ToolPresentationRecord) bool {
+        return self.phase == .terminal or self.cancellation_presentation == .tool_status;
+    }
 };
 
 pub const ActivityProjection = union(enum) {

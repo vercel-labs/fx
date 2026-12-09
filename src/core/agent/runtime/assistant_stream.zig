@@ -285,6 +285,16 @@ pub const StreamChunkContext = struct {
         self.interrupted_source.clearRetainingCapacity();
     }
 
+    /// The text the request's attempts wrote joined the turn, as steering
+    /// that joins a request waiting to be sent again does
+    /// (`orchestrator.zig` `StepCancel.waitForResend`), so the stream holds
+    /// none of it: the next attempt neither restarts that text nor saves it
+    /// again.
+    pub fn forgetAttemptText(self: *StreamChunkContext) void {
+        self.raw_text.clearRetainingCapacity();
+        self.interrupted_source.clearRetainingCapacity();
+    }
+
     pub fn beginRecoveryAttempt(self: *StreamChunkContext) !void {
         if (self.response_language_staging()) {
             self.drop_staged_response_language_candidate();
@@ -381,7 +391,8 @@ pub const StreamChunkContext = struct {
         };
     }
 
-    fn response_language_staging(self: *const StreamChunkContext) bool {
+    /// Text of the reply is held for the language check and has not shown yet.
+    pub fn response_language_staging(self: *const StreamChunkContext) bool {
         return self.response_language_expected != null and
             !self.response_language_accepted;
     }
@@ -1437,7 +1448,7 @@ const StreamCapture = struct {
     fn captureText(raw: *anyopaque, emission: runtime_deps.TextEmission) !void {
         const self: *StreamCapture = @ptrCast(@alignCast(raw));
         switch (emission) {
-            .assistant_started => return,
+            .assistant_started, .answer_break => return,
             .assistant_source => |text| {
                 self.source_calls += 1;
                 if (self.source_error) |err| return err;
@@ -1453,7 +1464,7 @@ const StreamCapture = struct {
         if (self.text_error) |err| return err;
 
         const text = switch (emission) {
-            .assistant_started => unreachable,
+            .assistant_started, .answer_break => unreachable,
             .assistant_source => unreachable,
             .assistant_rendered => |text| text,
             .assistant_restarted => |text| text,

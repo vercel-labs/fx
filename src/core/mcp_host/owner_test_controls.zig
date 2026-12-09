@@ -12,7 +12,7 @@ pub const SpawnHook = *const fn (
     io: std.Io,
     fx_home: []const u8,
     ready_write_fd: std.posix.fd_t,
-) ?std.c.pid_t;
+) void;
 
 /// Test builds only: overrides `Client.spawn` so unit tests can drive an
 /// in-process owner thread with a real ready pipe.

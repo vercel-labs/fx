@@ -336,6 +336,11 @@ pub const TurnContext = struct {
     /// Null where no slot owns the turn.
     begin_context: ?*anyopaque = null,
     begin_fn: ?*const fn (*anyopaque) bool = null,
+    /// Called by that host as it builds the hosted turn's prompt, before
+    /// the child's worker can take it, with the prompt's turn: from then on
+    /// a stop of the work stops that turn alone. Shares `begin_context`;
+    /// null where no slot owns the turn.
+    named_fn: ?*const fn (*anyopaque, u64) void = null,
     /// Called by that host once the child's worker took the hosted turn, and
     /// never for a start that failed: from then on the turn has begun.
     /// Shares `begin_context`; null where no slot owns the turn.
@@ -345,6 +350,12 @@ pub const TurnContext = struct {
     approval_note_context: ?*anyopaque = null,
     approval_note_fn: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) bool = null,
     live_metrics: ?*live_metrics.LiveMetrics = null,
+    /// The flag that a stop, a cancel, or a close of this turn's work sets,
+    /// never a shutdown. No turn's start clears it, as each clears the
+    /// worker's own. The child's log keeps the cancel by it (D108). Borrowed
+    /// from the work's slot, which outlives the turn and the child's session;
+    /// null where no slot owns the turn.
+    durable_cancel: ?*const std.atomic.Value(bool) = null,
     /// This child's event queue, which only the main loop drains.
     /// Borrowed from the subagent host for the turn.
     failure_diagnostic: ?types.ModelFailureDiagnostic = null,
@@ -436,6 +447,13 @@ pub const TurnContext = struct {
     pub fn hostedTurnBegins(self: *TurnContext) bool {
         const begin = self.begin_fn orelse return true;
         return begin(self.begin_context orelse return true);
+    }
+
+    /// The hosted turn's prompt is built as turn `prompt_turn_id`, and the
+    /// child's worker does not have it yet (`named_fn`).
+    pub fn hostedPromptNamed(self: *TurnContext, prompt_turn_id: u64) void {
+        const named = self.named_fn orelse return;
+        named(self.begin_context orelse return, prompt_turn_id);
     }
 
     /// The child's worker took the hosted turn (`taken_fn`).
@@ -608,11 +626,10 @@ pub const TurnContext = struct {
                 const child_id = self.turn.child_id orelse return;
                 const context = self.turn.approval_note_context orelse return;
                 if (!note(context, child_id, self.turn.child_name orelse child_id, request.label)) {
-                    // Not `resolve` here: this observer runs under the worker's
-                    // mutex, which resolving takes again, so it would deadlock.
-                    // Withdrawing and failing clears the worker's request before
-                    // it waits, and `requestChildPermission` answers it with the
-                    // refusal the subagent reads.
+                    // Not `resolve` here: withdrawing and failing clears the
+                    // worker's request before it waits, and
+                    // `requestChildPermission` answers it with the refusal the
+                    // subagent reads.
                     self.note_failed = true;
                     if (self.turn.approval_registry) |registry| registry.withdraw(&self.stable_id);
                     return error.PermissionRegistrationFailed;

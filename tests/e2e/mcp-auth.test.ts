@@ -17,13 +17,13 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { traceReportNames, waitForNewTraceReport, type TraceReport } from "./trace-report";
-import { catalogMenuItemCount } from "./tui-render-assertions";
+import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
 import { spawnSync } from "node:child_process";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { startIdleDropProxy } from "./fixtures/idle-drop-proxy";
 import { runUntilTerminalHangsUp } from "./fixtures/pty-hangup";
-import { startLegacyStreamableHttpFixture } from "./fixtures/mcp-legacy-remote";
+import { LEGACY_REMOTE_TOOL_RESULT, startLegacyStreamableHttpFixture } from "./fixtures/mcp-legacy-remote";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { PtySession, revokeAvailable } from "./pty-session";
 import { stdoutFrames } from "./render-lab/tape";
@@ -34,8 +34,10 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  type FakeGatewayResponse,
 } from "./tmux-helpers";
 import { zigGlobalCacheDir } from "./zig-build";
+import { bunSpawnFx } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
@@ -289,6 +291,9 @@ function startAuthFixture(
   const validTokens = new Set([ACCESS_INITIAL, ACCESS_REFRESHED]);
   // A scope the server asks for on top of a valid token: a step-up.
   let moreScopes: string | null = null;
+  let refreshHold: { arrived: () => void; released: Promise<void> } | null = null;
+  // The next request to the MCP server waits here before its answer, while a test acts.
+  let serverHold: { match: string; arrived: () => void; released: Promise<void> } | null = null;
   let authorizationRequests = 0;
   let tokenExchanges = 0;
   let refreshes = 0;
@@ -302,11 +307,16 @@ function startAuthFixture(
   };
   let refreshCancellations = 0;
   let revocations = 0;
+  const revocationWaiters: Array<() => void> = [];
   let registrations = 0;
   let protectedToolCalls = 0;
   let expectedChallenge = "";
   let expectedScope = "tools.read offline_access";
   let requestedScope: string | null = null;
+  // The next tool call waits here before its answer, while a test acts.
+  let callHold: { arrived: () => void; released: Promise<void> } | null = null;
+  // The MCP server is down: its sessions are gone, and it refuses every new start.
+  let down = false;
 
   // The answer that carries tokens; `tokenTypeJson` writes its `token_type` as raw text, which
   // JSON.stringify can't, since it never escapes a letter.
@@ -341,6 +351,12 @@ function startAuthFixture(
       const origin = `http://127.0.0.1:${server.port}`;
       const resource = `${origin}${metadataResourcePath}`;
       const protectedRoute = url.pathname === resourcePath;
+      if (serverHold && protectedRoute && body.includes(serverHold.match)) {
+        const hold = serverHold;
+        serverHold = null;
+        hold.arrived();
+        await hold.released;
+      }
 
       if (url.pathname === "/api/slack/install/config" && options.slackBridgeClientId) {
         expect(url.searchParams.get("flow")).toBe("auth");
@@ -351,9 +367,16 @@ function startAuthFixture(
         });
       }
 
+      if (protectedRoute && down) return new Response("", { status: request.headers.get("mcp-session-id") ? 404 : 503 });
       if (protectedRoute) {
         const bearer = request.headers.get("authorization");
         const token = bearer?.startsWith("Bearer ") ? bearer.slice(7) : "";
+        if (callHold && body.includes("\"tools/call\"")) {
+          const hold = callHold;
+          callHold = null;
+          hold.arrived();
+          await hold.released;
+        }
         if (options.checkBarrierStartedPath && options.checkBarrierReleasePath && token === ACCESS_REFRESHED) {
           writeFileSync(options.checkBarrierStartedPath, "check-started");
           if (!await waitForFile(options.checkBarrierReleasePath, options.checkBarrierMs ?? 20_000)) return new Response("", { status: 504 });
@@ -471,6 +494,12 @@ function startAuthFixture(
         expect(form.get("resource")).toBe(new URL(resource).href);
         if (form.get("grant_type") === "refresh_token") {
           refreshes += 1;
+          if (refreshHold) {
+            const hold = refreshHold;
+            refreshHold = null;
+            hold.arrived();
+            await hold.released;
+          }
           const rule = options.singleUseRefresh;
           if (rule) {
             const sent = form.get("refresh_token") ?? "";
@@ -560,6 +589,7 @@ function startAuthFixture(
       }
       if (url.pathname === "/revoke") {
         revocations += 1;
+        for (const wake of revocationWaiters.splice(0)) wake();
         if (options.revokeDelayMs) await Bun.sleep(options.revokeDelayMs);
         return new Response("", { status: options.revokeStatus ?? 200 });
       }
@@ -586,9 +616,40 @@ function startAuthFixture(
     requests,
     /** The access tokens the server takes; a test may withdraw them. */
     validTokens,
+    /** Holds the next request to the MCP server whose body holds `match` before it is answered: `arrived` resolves once it comes in, and its answer goes out at `release()`. */
+    holdNextServerRequest(match: string) {
+      let arrived = () => {};
+      let release = () => {};
+      const came = new Promise<void>((resolve) => { arrived = resolve; });
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      serverHold = { match, arrived, released };
+      return { arrived: came, release };
+    },
+    /** Holds the answer to the next refresh: `arrived` resolves once it comes in, and the answer goes out at `release()`. */
+    holdNextRefresh() {
+      let arrived = () => {};
+      let release = () => {};
+      const came = new Promise<void>((resolve) => { arrived = resolve; });
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      refreshHold = { arrived, released };
+      return { arrived: came, release };
+    },
+    /** Takes the MCP server down, or brings it back: while down, a request in a session gets 404 and any other 503. */
+    setDown(on: boolean) {
+      down = on;
+    },
     /** From now on, a valid token gets a 403 asking for `scope` too; null stops it. */
     askForMoreScopes(scope: string | null) {
       moreScopes = scope;
+    },
+    /** Holds the next tool call before it is answered: `arrived` resolves once it comes in, and its answer goes out at `release()`. */
+    holdNextToolCall() {
+      let arrived = () => {};
+      let release = () => {};
+      const came = new Promise<void>((resolve) => { arrived = resolve; });
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      callHold = { arrived, released };
+      return { arrived: came, release };
     },
     get authorizationRequests() {
       return authorizationRequests;
@@ -615,6 +676,11 @@ function startAuthFixture(
     },
     get revocations() {
       return revocations;
+    },
+    /** Resolves once a revocation request has arrived, before it is answered. */
+    revocationArrived(): Promise<void> {
+      if (revocations > 0) return Promise.resolve();
+      return new Promise((resolve) => revocationWaiters.push(resolve));
     },
     get protectedToolCalls() {
       return protectedToolCalls;
@@ -1015,10 +1081,12 @@ describe("MCP login", () => {
     SSH_CONNECTION: undefined,
     FX_NO_OPEN_BROWSER: undefined,
   });
+  /** The first server's `status` and `login` in `fx mcp list --json`: `["idle", "saved"]` for one that holds a saved login. */
   const statusOf = async (root: ReturnType<typeof createRoot>) => {
     const list = await runFx(["mcp", "list", "--json"], { cwd: root.workspace, env: v2Env(root) });
     expect(list.code).toBe(0);
-    return JSON.parse(list.stdout).servers[0].status;
+    const server = JSON.parse(list.stdout).servers[0];
+    return [server.status, server.login];
   };
   // What the model is told to ask for depends on where the user is.
   const searchNeedingLogin = () => startFakeGateway([
@@ -1124,7 +1192,7 @@ describe("MCP login", () => {
     auth = startAuthFixture(upstream.url, { revokeDelayMs: 500 });
     const root = createRoot(auth);
     const env = v2Env(root);
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
 
     const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
     expect(login.stderr).toBe("");
@@ -1136,7 +1204,7 @@ describe("MCP login", () => {
     expect(new URL(opened.searchParams.get("redirect_uri")!).hostname).toBe("127.0.0.1");
     expect(auth.tokenExchanges).toBe(1);
     expect(login.stdout).not.toContain(ACCESS_INITIAL);
-    expect(await statusOf(root)).toBe("saved_login");
+    expect(await statusOf(root)).toEqual(["idle", "saved"]);
 
     const show = await runFx(["mcp", "show", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
     expect(show.stderr).toBe("");
@@ -1153,7 +1221,7 @@ describe("MCP login", () => {
     // exits: hanging up loses the revocation on a real network.
     expect(auth.revocations).toBe(1);
     expect(logoutMs).toBeGreaterThanOrEqual(500);
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 60_000);
 
   // Before, a logout that sent no revocation, as for a server whose
@@ -1165,14 +1233,14 @@ describe("MCP login", () => {
     const root = createRoot(auth);
     const env = v2Env(root);
     seedV2Credential(root, auth, { revocation_endpoint: null });
-    expect(await statusOf(root)).toBe("saved_login");
+    expect(await statusOf(root)).toEqual(["idle", "saved"]);
 
     const logout = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
     expect(logout.stdout).toBe("Signed out of fixture here, but the login wasn't revoked at its server, so its tokens stay valid until they expire.\n");
     expect(logout.stderr).toBe("");
     expect(logout.code).toBe(0);
     expect(auth.revocations).toBe(0);
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 60_000);
 
   test("a saved login whose server name, address or credential is a list of bytes is never read, and the store stays", async () => {
@@ -1180,7 +1248,7 @@ describe("MCP login", () => {
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth);
     const path = seedV2Credential(root, auth);
-    expect(await statusOf(root)).toBe("saved_login");
+    expect(await statusOf(root)).toEqual(["idle", "saved"]);
     const saved = readFileSync(path, "utf8");
     const store = JSON.parse(saved);
     // Each as an array of its bytes, which fx never writes.
@@ -1189,11 +1257,11 @@ describe("MCP login", () => {
       const damaged = JSON.stringify({ ...store, servers: [{ ...server, [key]: [...Buffer.from(server[key])] }] });
       writeFileSync(path, damaged, { mode: 0o600 });
       // fx reads no login there, and never writes over a store it can't read.
-      expect(await statusOf(root)).toBe("not_started");
+      expect(await statusOf(root)).toEqual(["idle", null]);
       expect(readFileSync(path, "utf8")).toBe(damaged);
     }
     writeFileSync(path, saved, { mode: 0o600 });
-    expect(await statusOf(root)).toBe("saved_login");
+    expect(await statusOf(root)).toEqual(["idle", "saved"]);
   }, 60_000);
 
   // A revocation the server refused, or didn't answer before fx stopped
@@ -1219,7 +1287,7 @@ describe("MCP login", () => {
       expect(logout.stderr).toBe("");
       expect(logout.code).toBe(0);
       expect(auth.revocations).toBe(1);
-      expect(await statusOf(root)).toBe("not_started");
+      expect(await statusOf(root)).toEqual(["idle", null]);
       // Kept in a private file, with the refresh token the revocation sent.
       expect(statSync(keptSignOuts(root)).mode & 0o777).toBe(0o600);
       expect(readFileSync(keptSignOuts(root), "utf8")).toContain(`"refresh_token":"${REFRESH_INITIAL}"`);
@@ -1240,7 +1308,7 @@ describe("MCP login", () => {
     expect(logout.stderr).toBe("");
     expect(logout.code).toBe(0);
     expect(auth.revocations).toBe(0);
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
     expect(existsSync(keptSignOuts(root))).toBe(true);
   }, 60_000);
 
@@ -1299,6 +1367,48 @@ describe("MCP login", () => {
     expect(other.stdout).toBe("fixture wasn't signed in.\n");
     expect(other.stderr).toBe("");
     expect(other.code).toBe(0);
+    expect(revokedTokens(auth)).toEqual([REFRESH_INITIAL, REFRESH_INITIAL]);
+    expect(existsSync(keptSignOuts(root))).toBe(false);
+  }, 60_000);
+
+  // A shell's `/mcp logout` stops waiting for its revocation when the shell's
+  // MCP host closes (`Runtime.logout` takes the host's close as its cancel), so
+  // quitting during that wait neither stalls nor loses the revocation.
+  test.skipIf(!tmuxAvailable())("a shell that quits while its /mcp logout waits for the revocation exits at once, and the next logout sends the kept revocation", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    // Much longer than the 2 s a logout waits for its revocation's answer.
+    const options: { revokeDelayMs?: number } = { revokeDelayMs: 30_000 };
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    seedV2Credential(root, auth);
+    gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 110, height: 34,
+      env: { ...v2Env(root), FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp logout fixture");
+    await auth.revocationArrived();
+    const revocationSeenAt = Date.now();
+    expect(auth.revocations).toBe(1);
+
+    await tui.sendText("/quit");
+    expect(await tui.waitForSessionEnd(15_000)).toBe(true);
+    const exitedAfterMs = Date.now() - revocationSeenAt;
+    expect(tui.recordedExitStatus()).toBe(0);
+    // Before the logout's own 2 s wait for the answer would have ended.
+    expect(exitedAfterMs).toBeLessThan(2_000);
+
+    // Signed out, and the revocation kept with the refresh token it sent.
+    expect(await statusOf(root)).toEqual(["idle", null]);
+    expect(readFileSync(keptSignOuts(root), "utf8")).toContain(`"refresh_token":"${REFRESH_INITIAL}"`);
+
+    // The server answers again: the next logout sends the kept revocation and forgets it.
+    delete options.revokeDelayMs;
+    const next = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(next.stdout).toBe("fixture wasn't signed in.\n");
+    expect(next.stderr).toBe("");
+    expect(next.code).toBe(0);
     expect(revokedTokens(auth)).toEqual([REFRESH_INITIAL, REFRESH_INITIAL]);
     expect(existsSync(keptSignOuts(root))).toBe(false);
   }, 60_000);
@@ -1364,7 +1474,7 @@ describe("MCP login", () => {
       holdMs: 1_500,
     });
     expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 30_000);
 
   test("FXC-2568: fx mcp login waiting for a pasted address exits 129 when its terminal hangs up, with /dev/null on stdin", async () => {
@@ -1380,7 +1490,7 @@ describe("MCP login", () => {
       stdin: "devnull",
     });
     expect(run).toMatchObject({ needleSeen: true, killed: false, status: 129, stderr: "" });
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 30_000);
 
   for (const stdin of ["devnull", "pipe"] as const) {
@@ -1398,7 +1508,7 @@ describe("MCP login", () => {
         holdMs: 1_500,
       });
       expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
-      expect(await statusOf(root)).toBe("not_started");
+      expect(await statusOf(root)).toEqual(["idle", null]);
     }, 30_000);
   }
 
@@ -1416,7 +1526,7 @@ describe("MCP login", () => {
       holdMs: 1_500,
     });
     expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 30_000);
 
   // `add` waits for the browser when it signs in, so a terminal that hangs up
@@ -1459,7 +1569,7 @@ describe("MCP login", () => {
     // After the sign-in, the kept revocation goes, and nothing stays kept.
     expect(revokedTokens(auth)).toEqual([REFRESH_INITIAL, REFRESH_INITIAL]);
     expect(existsSync(keptSignOuts(root))).toBe(false);
-    expect(await statusOf(root)).toBe("saved_login");
+    expect(await statusOf(root)).toEqual(["idle", "saved"]);
   }, 60_000);
 
   // The kept sign-outs go before the sign-in starts, as for fx login, so a
@@ -1520,7 +1630,7 @@ describe("MCP login", () => {
 
   // `list` never connects: a login it finds saved is only saved, so it says that. A server fx connected, and
   // that took the login, is ready.
-  test("fx mcp list says saved login for a server it hasn't started, and show says ready once it connected", async () => {
+  test("fx mcp list says idle with a saved login for a server it hasn't started, and show says ready once it connected", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth);
@@ -1528,20 +1638,20 @@ describe("MCP login", () => {
     seedV2Credential(root, auth);
     const list = await runFx(["mcp", "list"], { cwd: root.workspace, env });
     expect(list.code).toBe(0);
-    expect(list.stdout).toMatch(/^fixture +~\/\.fx\/mcp\.json +http +saved login$/m);
+    expect(list.stdout).toMatch(/^fixture +~\/\.fx\/mcp\.json +http +idle · saved login$/m);
     expect(list.stdout).not.toContain("signed in");
     const listJson = await runFx(["mcp", "list", "--json"], { cwd: root.workspace, env });
     expect(listJson.code).toBe(0);
     expect(JSON.parse(listJson.stdout).servers).toHaveLength(1);
-    expect(JSON.parse(listJson.stdout).servers[0]).toMatchObject({ name: "fixture", transport: "http", status: "saved_login" });
+    expect(JSON.parse(listJson.stdout).servers[0]).toMatchObject({ name: "fixture", transport: "http", status: "idle", login: "saved", tools: null });
     expect(auth.protectedToolCalls).toBe(0);
     // The same saved login, once fx connected and the server accepted it.
     const show = await runFx(["mcp", "show", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
     expect(show.code).toBe(0);
-    expect(show.stdout).toMatch(/^ {2}status {5}ready, 1 tool$/m);
+    expect(show.stdout).toMatch(/^ {2}status {5}ready · 1 tool$/m);
     expect(show.stdout).not.toContain("saved login");
     const showJson = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
-    expect(JSON.parse(showJson.stdout)).toMatchObject({ name: "fixture", status: "ready" });
+    expect(JSON.parse(showJson.stdout)).toMatchObject({ name: "fixture", status: "ready", login: null });
   }, 60_000);
 
   test("fx mcp login says why the server refused the sign-in, in its words", async () => {
@@ -1554,7 +1664,7 @@ describe("MCP login", () => {
     expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
     // The one exchange, refused.
     expect(auth.tokenExchanges).toBe(1);
-    expect(await statusOf(root)).not.toBe("saved_login");
+    expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
   }, 30_000);
 
   // A token endpoint may write `token_type` with a JSON escape, which is the same string. The
@@ -1569,7 +1679,7 @@ describe("MCP login", () => {
       expect(login.stderr).toBe("");
       expectExit0(login);
       expect(login.stdout).toContain("Signed in to fixture.");
-      expect(await statusOf(root)).toBe("saved_login");
+      expect(await statusOf(root)).toEqual(["idle", "saved"]);
     }, 60_000);
   }
 
@@ -1591,7 +1701,7 @@ describe("MCP login", () => {
     const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
     expect(login.code).toBe(1);
     expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant: expired).\n");
-    expect(await statusOf(root)).not.toBe("saved_login");
+    expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
   }, 60_000);
 
   test("fx mcp login shows no error code that an escape spells as a control character", async () => {
@@ -1763,6 +1873,85 @@ describe("MCP login", () => {
     }, 60_000);
   }
 
+  // A refused refresh says why, when, and what to do, and the reason outlives the process that
+  // saw it: the next fx reads it from `dropped-v1.json` until a login is saved again.
+  const DROPPED = (root: ReturnType<typeof createRoot>) => join(root.home, ".fx", "mcp-credentials", "dropped-v1.json");
+  const RENEWAL_REFUSED = /^The sign-in server refused to renew the saved login \(invalid_grant\) on [A-Z][a-z]{2} \d{1,2} at \d{2}:\d{2}\.$/;
+  test("a refused refresh says why in show and its JSON, a new process still says it, and a login clears it", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { refreshAnswer: { status: 400, body: { error: "invalid_grant" } } });
+    const root = createRoot(auth);
+    seedV2Credential(root, auth, { expires_at_ms: 0 });
+    const env = v2Env(root);
+    const json = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    const shownJson = JSON.parse(json.stdout);
+    expect(shownJson.status).toBe("needs_login");
+    expect(shownJson.error).toMatch(RENEWAL_REFUSED);
+    expect(auth.refreshes).toBe(1);
+
+    // The record is private and holds no token.
+    const record = readFileSync(DROPPED(root), "utf8");
+    expect(statSync(DROPPED(root)).mode & 0o777).toBe(0o600);
+    for (const token of [ACCESS_INITIAL, REFRESH_INITIAL]) expect(record).not.toContain(token);
+
+    // Each run is a new process: none of them asks the server, and each says why.
+    const text = await runFx(["mcp", "show", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(text.stdout).toContain("  status     needs login · renewal refused\n");
+    expect(text.stdout.match(/^ {2}error {6}(.*)$/m)?.[1]).toMatch(RENEWAL_REFUSED);
+    // What to do is the next line's, not the sentence's.
+    expect(text.stdout).toContain("  next       fx mcp login fixture\n");
+    const list = await runFx(["mcp", "list"], { cwd: root.workspace, env });
+    expect(list.stdout).toMatch(/^fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused$/m);
+    const listed = JSON.parse((await runFx(["mcp", "list", "--json"], { cwd: root.workspace, env })).stdout).servers[0];
+    expect(listed).toMatchObject({ status: "needs_login", login: null });
+    expect(listed.error).toMatch(RENEWAL_REFUSED);
+    expect(auth.refreshes).toBe(1);
+
+    // A new login clears the record.
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    expect(readFileSync(DROPPED(root), "utf8")).not.toContain("refresh_refused");
+    const after = await runFx(["mcp", "list"], { cwd: root.workspace, env });
+    expect(after.stdout).toMatch(/^fixture +~\/\.fx\/mcp\.json +http +idle · saved login$/m);
+  }, 90_000);
+
+  // The user logs out in one fx while another's refresh is out. When that refresh is refused, the login
+  // it would renew is gone already: the logout stays a logout, with no record of a drop.
+  test("a refresh refused after a logout in another fx records no drop", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { refreshAnswer: { status: 400, body: { error: "invalid_grant" } } });
+    const root = createRoot(auth);
+    seedV2Credential(root, auth, { expires_at_ms: 0 });
+    const env = v2Env(root);
+    // The refresh's refusal waits for the logout to end, so the logout always comes first.
+    const hold = auth.holdNextRefresh();
+    const showing = runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+    try {
+      await hold.arrived;
+      expect(auth.refreshes).toBe(1);
+      expectExit0(await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    } finally {
+      hold.release();
+    }
+    await showing;
+    expect(existsSync(DROPPED(root)) ? readFileSync(DROPPED(root), "utf8") : "").not.toContain("refresh_refused");
+    const listed = JSON.parse((await runFx(["mcp", "list", "--json"], { cwd: root.workspace, env })).stdout).servers[0];
+    expect(listed.status).not.toBe("needs_login");
+    expect(listed.error).toBeNull();
+  }, 60_000);
+
+  test("a refresh the token endpoint can't answer now keeps the login and records no drop", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { refreshAnswer: { status: 503, body: { error: "temporarily_unavailable" } } });
+    const root = createRoot(auth);
+    seedV2Credential(root, auth, { expires_at_ms: 0 });
+    const env = v2Env(root);
+    const show = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(JSON.parse(show.stdout).status).not.toBe("needs_login");
+    expect(auth.refreshes).toBe(1);
+    expect(existsSync(DROPPED(root))).toBe(false);
+    expect(await statusOf(root)).toEqual(["idle", "saved"]);
+  }, 60_000);
+
   test("a refresh whose error code is written with an escape but names nothing fatal keeps the login", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url, { refreshAnswer: { status: 400, body: '{"error":"temporarily_\\u0075navailable"}' } });
@@ -1809,7 +1998,7 @@ describe("MCP login", () => {
       expect(login.code).toBe(1);
       expect(login.stdout).not.toContain("Signed in");
       expect(auth.authorizationRequests).toBe(0);
-      expect(await statusOf(root)).not.toBe("saved_login");
+      expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
     }, 60_000);
   }
 
@@ -1843,7 +2032,7 @@ describe("MCP login", () => {
       const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
       expect(login.code).toBe(1);
       expect(login.stderr).toBe(`Couldn't sign in to fixture: it didn't accept the sign-in (${words}).\n`);
-      expect(await statusOf(root)).not.toBe("saved_login");
+      expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
     }, 60_000);
   }
 
@@ -1863,7 +2052,7 @@ describe("MCP login", () => {
       expect(login.code).toBe(1);
       expect(login.stderr).toBe(`Couldn't sign in to fixture: it didn't accept the sign-in (${words}).\n`);
       expect(auth.tokenExchanges).toBe(1);
-      expect(await statusOf(root)).not.toBe("saved_login");
+      expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
     }, 60_000);
   }
 
@@ -1896,7 +2085,7 @@ describe("MCP login", () => {
     expect(login.stdout + login.stderr).not.toContain("Signed out");
     // The server was asked once with the new token, and the refused token was never saved.
     expect(auth.requests.filter((r) => r.authorization === `Bearer ${ACCESS_INITIAL}`).length).toBeGreaterThan(0);
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 60_000);
 
   // The server refuses the new token with a 401, and the token endpoint then fails the refresh that
@@ -1918,7 +2107,7 @@ describe("MCP login", () => {
       expect(login.stdout).not.toContain("Signed in");
       // The store holds nothing: the refused token was never written.
       expect(existsSync(store)).toBe(false);
-      expect(await statusOf(root)).toBe("not_started");
+      expect(await statusOf(root)).toEqual(["idle", null]);
       expect(login.stderr).toBe(`Couldn't sign in to fixture: ${REFUSED_NEW}.\n`);
       // The 401 did start a refresh, and it was the one that failed.
       expect(auth.refreshes).toBe(1);
@@ -1955,7 +2144,7 @@ describe("MCP login", () => {
     expect(auth.refreshes).toBe(1);
     expect(auth.revocations).toBe(0);
     expect(existsSync(store)).toBe(false);
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 150_000);
 
   test("a new login the server refuses, whose refresh then fails, leaves the saved login as it was", async () => {
@@ -2346,7 +2535,7 @@ describe("MCP login", () => {
     });
     await tui.waitForComposer(15_000);
     // The shell starts the server on its own; the status line says why it needs a login.
-    await tui.waitForText("fixture refused the saved login · /mcp", 20_000);
+    await tui.waitForText("fixture needs login · login refused · /mcp", 20_000);
     const before = new Set(traceReportNames(traceDir));
     await tui.sendText("/trace");
     const report = await waitForNewTraceReport(traceDir, before);
@@ -2367,16 +2556,22 @@ describe("MCP login", () => {
   // server sent goes in.
   const HOSTILE = "token=sk-live-0123456789abcdef";
 
-  /** A TUI with the debug trace off, driven by `drive`, then the `/trace` report it writes: the report is all there is to read. */
-  const traceOfSignIn = async (root: ReturnType<typeof createRoot>, drive: (session: TmuxSession) => Promise<void>): Promise<TraceReport> => {
+  /** A TUI with the debug trace off, driven by `drive`, then the `/trace` report it writes: the report is all there is to read. The model gives `replies`. */
+  const traceOfSignIn = async (
+    root: ReturnType<typeof createRoot>,
+    drive: (session: TmuxSession) => Promise<void>,
+    replies: FakeGatewayResponse[] = [],
+    width = 140,
+  ): Promise<TraceReport> => {
     const traceDir = join(root.home, "tmp");
     mkdirSync(traceDir, { recursive: true });
-    gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateway = startFakeGateway(replies, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
-      isolated: true, cwd: root.workspace, width: 140, height: 36,
+      isolated: true, cwd: root.workspace, width, height: 36,
       env: {
         ...v2Env(root), TMPDIR: traceDir, FX_TRACE_LOG: undefined, FX_TRACE_SCOPES: undefined,
         FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: replies.length > 0 ? MODEL : undefined,
       },
     });
     await tui.waitForComposer(15_000);
@@ -2406,6 +2601,242 @@ describe("MCP login", () => {
     expect(problem?.issue).toBe("needs_login");
     expect(problem?.reason).toBe(problemReason);
   };
+
+  /** The report's `refresh_refused` events of `fixture`: one drop leaves exactly one. */
+  const refusedRefreshEvents = (report: TraceReport) =>
+    signInEvents(report).filter((event) => event.server === "fixture" && event.reason === "refresh_refused");
+
+  // A shell that needed a login for no known reason learns why when another fx leaves the record of a drop:
+  // its `/mcp list` takes the reason, and `/trace` names that reason, not the older event with none.
+  test.skipIf(!tmuxAvailable())("/trace names the reason a record of a drop gives a server that needed a login for none known", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const report = await traceOfSignIn(root, async (session) => {
+      await session.waitForText("fixture needs login · /mcp", 15_000);
+      // Another fx's refresh of the login was refused, and it left the record of why.
+      const key = createHash("sha256").update(`fixture\0${auth.url}\0\0`).digest("hex");
+      const dir = join(root.home, ".fx", "mcp-credentials");
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const record = { key, kind: "refresh_refused", code: "invalid_grant", status: 400, at_ms: 1_765_045_200_000 };
+      writeFileSync(join(dir, "dropped-v1.json"), JSON.stringify({ version: 1, dropped: [record] }), { mode: 0o600 });
+      await session.sendText("/mcp list");
+      await session.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused/, 10_000);
+      await session.waitForComposer(10_000);
+    });
+    expect(problemOf(report)?.issue).toBe("needs_login");
+    expect(problemOf(report)?.reason).toBe("refresh_refused");
+    expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
+    expect(signInEvents(report).at(-1)).toEqual({ server: "fixture", kind: "needs_login", reason: "refresh_refused" });
+  }, 90_000);
+
+  // The shell's refresh finds the login gone, and another fx's record says why (`Runtime.tryRefresh`): the
+  // record's reason is the one event, and the refusal the waiting call then gets adds none. `/trace` names
+  // that reason, once.
+  test.skipIf(!tmuxAvailable())("/trace names, once, the reason a refresh that finds the login dropped by another fx reads from its record", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rejectRefresh?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    const replies = [
+      fakeGatewayToolCall("select", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("first", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "first" } }),
+      fakeGatewayFinalText("First call done."),
+      fakeGatewayToolCall("select2", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("second", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "second" } }),
+      fakeGatewayFinalText("Second call done."),
+    ];
+    const report = await traceOfSignIn(root, async (session) => {
+      await session.sendText("Call the fixture.");
+      await session.waitForReplyAndTurnEnd("First call done.", 20_000);
+      // The token stops working for both, and the other fx's refresh is refused: it drops the login and records why.
+      auth.validTokens.clear();
+      options.rejectRefresh = true;
+      const other = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+      expect(JSON.parse(other.stdout).error).toMatch(RENEWAL_REFUSED);
+      await session.waitForComposer(5_000);
+      await session.sendText("Call it again.");
+      await session.waitForReplyAndTurnEnd("Second call done.", 20_000);
+      await session.waitForComposer(5_000);
+      await session.sendText("/mcp list");
+      await session.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused/, 10_000);
+      await session.waitForComposer(10_000);
+    }, replies);
+    // The shell sent no refresh of its own: it found the login gone.
+    expect(auth.refreshes).toBe(1);
+    expect(problemOf(report)?.reason).toBe("refresh_refused");
+    expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
+  }, 90_000);
+
+  // A server a reload adds back with no login saved reads why from the record of a drop (`Runtime.adoptSaved`):
+  // the record's reason is the one event, and the 401 its first request gets adds none. `/trace` names that
+  // reason, not the server's older event with none, and names it once.
+  test.skipIf(!tmuxAvailable())("/trace names, once, the reason a record of a drop gives a server a reload adds back", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    // Another server stays, so the reload changes the host in place and does not replace it.
+    const profilePath = join(root.home, ".fx", "mcp.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    profile.mcp.other = { type: "http", url: upstream.url, startup_timeout_ms: 5_000 };
+    writeFileSync(profilePath, JSON.stringify(profile));
+    const report = await traceOfSignIn(root, async (session) => {
+      await session.waitForText("fixture needs login · /mcp", 15_000);
+      await session.sendText("/mcp remove fixture");
+      await session.waitForText("Removed fixture from ~/.fx/mcp.json.", 10_000);
+      await session.waitForComposer(10_000);
+      // A remove ends the record of a drop, so another fx writes it after the remove.
+      const key = createHash("sha256").update(`fixture\0${auth.url}\0\0`).digest("hex");
+      const record = { key, kind: "refresh_refused", code: "invalid_grant", status: 400, at_ms: 1_765_045_200_000 };
+      mkdirSync(join(root.home, ".fx", "mcp-credentials"), { recursive: true, mode: 0o700 });
+      writeFileSync(DROPPED(root), JSON.stringify({ version: 1, dropped: [record] }), { mode: 0o600 });
+      await session.sendText(`/mcp add --no-login fixture ${auth.url}`);
+      await session.waitForText("Added fixture to ~/.fx/mcp.json.", 10_000);
+      await session.waitForComposer(10_000);
+      await session.sendText("/mcp list");
+      await session.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused/, 10_000);
+      await session.waitForComposer(10_000);
+    });
+    expect(signInEvents(report).filter((event) => event.server === "fixture")[0]?.reason).toBe("no_login");
+    expect(problemOf(report)?.reason).toBe("refresh_refused");
+    expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
+  }, 90_000);
+
+  /** The record another fx leaves when it drops the fixture's login after a refused refresh. */
+  const writeDropRecord = (root: ReturnType<typeof createRoot>) => {
+    const key = createHash("sha256").update(`fixture\0${auth!.url}\0\0`).digest("hex");
+    const record = { key, kind: "refresh_refused", code: "invalid_grant", status: 400, at_ms: 1_765_045_200_000 };
+    mkdirSync(join(root.home, ".fx", "mcp-credentials"), { recursive: true, mode: 0o700 });
+    writeFileSync(DROPPED(root), JSON.stringify({ version: 1, dropped: [record] }), { mode: 0o600 });
+  };
+
+  // The shell's call waits for a renewal another fx holds the refresh lock for, and the person cancels it. That
+  // fx's refresh is then refused and drops the login. The shell's refresh finds the login gone with no call
+  // waiting, so no refusal follows: the record's reason must reach `/trace` by itself (`Runtime.tryRefresh`).
+  test.skipIf(!tmuxAvailable())("/trace names, once, the reason a refresh that finds the login dropped reads from its record when no call waits", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rejectRefresh?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    // The other fx waits for its held refresh well past the default start timeout.
+    const profilePath = join(root.home, ".fx", "mcp.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    profile.mcp.fixture.startup_timeout_ms = 30_000;
+    writeFileSync(profilePath, JSON.stringify(profile));
+    const replies = [
+      fakeGatewayToolCall("select", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("first", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "first" } }),
+      fakeGatewayFinalText("First call done."),
+      fakeGatewayToolCall("select2", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("second", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "second" } }),
+      fakeGatewayFinalText("Second call done."),
+    ];
+    const report = await traceOfSignIn(root, async (session) => {
+      // No login at the start. Another fx signs in, and `/mcp list` takes its login.
+      await session.waitForText("fixture needs login · /mcp", 15_000);
+      expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+      await session.sendText("/mcp list");
+      await session.waitForComposer(10_000);
+      await session.sendText("Call the fixture.");
+      await session.waitForReplyAndTurnEnd("First call done.", 20_000);
+      expect(await session.captureFullScrollback()).toContain("Used Fixture to echo");
+      // The token stops working for both. The other fx refreshes first and holds the refresh lock.
+      auth!.validTokens.clear();
+      options.rejectRefresh = true;
+      const renewal = auth!.holdNextRefresh();
+      const other = runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      try {
+        await renewal.arrived;
+        // The shell's call is refused, waits for that renewal, and is cancelled.
+        const call = auth!.holdNextServerRequest('"tools/call"');
+        await session.waitForComposer(10_000);
+        await session.sendText("Call it again.");
+        await call.arrived;
+        call.release();
+        await session.sendInterruptEscapePair(10_000);
+        await session.waitForText(`Cancelled using ${TOOL_ROW}`, 10_000);
+        await session.waitForComposer(10_000);
+      } finally {
+        renewal.release();
+      }
+      expect(JSON.parse((await other).stdout).error).toMatch(RENEWAL_REFUSED);
+      await session.waitForText("fixture needs login · renewal refused · /mcp", 15_000);
+      await session.waitForComposer(10_000);
+    }, replies);
+    // The shell sent no refresh of its own: it found the login gone.
+    expect(auth.refreshes).toBe(1);
+    expect(problemOf(report)?.reason).toBe("refresh_refused");
+    expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
+  }, 90_000);
+
+  // A reload adds the server back with no login saved and a record of why another fx dropped it. Before the
+  // server answers anything, `/trace` names that reason, not the server's older event with none: in place,
+  // where another server stays (`Runtime.adoptSaved`), and on a new host (`Runtime.restoreCredentials`).
+  for (const [how, keepAnother] of [["in place", true], ["on a new host", false]] as const) {
+    test.skipIf(!tmuxAvailable())(`/trace names the reason a record of a drop gives a server a reload adds back ${how}, before the server answers`, async () => {
+      upstream = startModernMcpHttpFixture("json");
+      auth = startAuthFixture(upstream.url);
+      const root = createRoot(auth);
+      if (keepAnother) {
+        const profilePath = join(root.home, ".fx", "mcp.json");
+        const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+        profile.mcp.other = { type: "http", url: upstream.url, startup_timeout_ms: 5_000 };
+        writeFileSync(profilePath, JSON.stringify(profile));
+      }
+      let hold: { arrived: Promise<void>; release: () => void } | null = null;
+      try {
+        const report = await traceOfSignIn(root, async (session) => {
+          await session.waitForText("fixture needs login · /mcp", 15_000);
+          await session.sendText("/mcp remove fixture");
+          await session.waitForText("Removed fixture from ~/.fx/mcp.json.", 10_000);
+          await session.waitForComposer(10_000);
+          // A remove ends the record of a drop, so another fx writes it after the remove.
+          writeDropRecord(root);
+          hold = auth!.holdNextServerRequest('"jsonrpc"');
+          await session.sendText(`/mcp add --no-login fixture ${auth!.url}`);
+          await session.waitForText("Added fixture to ~/.fx/mcp.json.", 10_000);
+          // The server got its first request, and hasn't answered it.
+          await hold.arrived;
+          await session.waitForComposer(10_000);
+        });
+        expect(signInEvents(report).filter((event) => event.server === "fixture")[0]?.reason).toBe("no_login");
+        expect(problemOf(report)?.reason).toBe("refresh_refused");
+        expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
+      } finally {
+        (hold as { release: () => void } | null)?.release();
+      }
+    }, 90_000);
+  }
+
+  // The saved logins can't be read at the start. Before the server's first refusal, the store reads again, with no
+  // login saved and a record of why another fx dropped it: that refusal names the record's reason, once.
+  test.skipIf(!tmuxAvailable())("/trace names, once, the reason of a drop that saved logins read again at the server's first refusal give", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    // A newer fx saved the store, so this one can't read it.
+    const storePath = seedV2Credential(root, auth);
+    writeFileSync(storePath, JSON.stringify({ ...JSON.parse(readFileSync(storePath, "utf8")), version: 3 }), { mode: 0o600 });
+    const hold = auth.holdNextServerRequest('"jsonrpc"');
+    let report: TraceReport;
+    try {
+      report = await traceOfSignIn(root, async (session) => {
+        await hold.arrived;
+        writeFileSync(storePath, JSON.stringify({ version: 1, servers: [] }), { mode: 0o600 });
+        writeDropRecord(root);
+        hold.release();
+        await session.waitForText("fixture needs login · renewal refused · /mcp", 15_000);
+        await session.waitForComposer(10_000);
+      });
+    } finally {
+      hold.release();
+    }
+    expect(problemOf(report)?.reason).toBe("refresh_refused");
+    expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
+  }, 90_000);
 
   for (const [what, notice, reason, setup] of [
     ["the server publishes no sign-in metadata", "Couldn't sign in to fixture: fx couldn't find how to sign in to it", "discovery",
@@ -2461,13 +2892,13 @@ describe("MCP login", () => {
     auth = startAuthFixture(upstream.url, { rejectRefresh: true });
     const root = createRoot(auth);
     seedV2Credential(root, auth, { expires_at_ms: 0 });
-    const report = await traceOfSignIn(root, (session) => session.waitForText("fixture needs login · /mcp", 20_000));
+    const report = await traceOfSignIn(root, (session) => session.waitForText("fixture needs login · renewal refused · /mcp", 20_000));
     expectEndedIn(report, { kind: "needs_login", reason: "refresh_refused" }, "refresh_refused");
   }, 90_000);
 
   test.skipIf(!tmuxAvailable())("/trace says why a server needs a login with FX_TRACE off: the server refuses the saved login", async () => {
     const root = await refusedSavedLogin();
-    const report = await traceOfSignIn(root, (session) => session.waitForText("fixture refused the saved login · /mcp", 20_000));
+    const report = await traceOfSignIn(root, (session) => session.waitForText("fixture needs login · login refused · /mcp", 20_000));
     expectEndedIn(report, { kind: "needs_login", reason: "login_refused" }, "login_refused");
     // The words the server named are still in the problem's error, as before; the event holds only the fixed word.
     expect(problemOf(report)?.error).toContain(REFUSED_SAVED);
@@ -2559,7 +2990,7 @@ describe("MCP login", () => {
     const refused = await refusedSavedLogin({ error: "invalid_token", description: HOSTILE });
     await tui!.kill();
     tui = null;
-    const again = await traceOfSignIn(refused, (session) => session.waitForText("fixture refused the saved login · /mcp", 20_000));
+    const again = await traceOfSignIn(refused, (session) => session.waitForText("fixture needs login · login refused · /mcp", 20_000));
     for (const event of again.all("mcp_sign_in_event")) expect(JSON.stringify(event)).not.toContain("sk-live");
     expect(problemOf(again)?.reason).toBe("login_refused");
     expect(JSON.stringify(again.all("mcp_sign_ins"))).not.toContain("sk-live");
@@ -2716,7 +3147,7 @@ describe("MCP login", () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth, true, "http", auth.url, false);
-    const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+    const child = bunSpawnFx(["mcp", "login", "--no-browser", "fixture"], {
       cwd: root.workspace,
       env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
       stdin: "pipe",
@@ -2807,7 +3238,7 @@ describe("MCP login", () => {
       expect(auth.authorizationRequests).toBe(0);
       expect(auth.tokenExchanges).toBe(0);
       expect(existsSync(root.openLog)).toBe(false);
-      expect(await statusOf(root)).not.toBe("saved_login");
+      expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
     } finally {
       await pty.dispose();
     }
@@ -2870,7 +3301,7 @@ describe("MCP login", () => {
       expect(auth.authorizationRequests).toBe(0);
       expect(auth.tokenExchanges).toBe(0);
       expect(existsSync(root.openLog)).toBe(false);
-      expect(await statusOf(root)).not.toBe("saved_login");
+      expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
     } finally {
       await pty.dispose();
     }
@@ -2880,7 +3311,7 @@ describe("MCP login", () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth, true, "http", auth.url, false);
-    const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+    const child = bunSpawnFx(["mcp", "login", "--no-browser", "fixture"], {
       cwd: root.workspace,
       env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
       stdin: "pipe",
@@ -2928,7 +3359,7 @@ describe("MCP login", () => {
     const config = JSON.parse(readFileSync(profile, "utf8"));
     config.mcp.fixture.oauth.scopes = ["custom.scope", "other.scope"];
     writeFileSync(profile, JSON.stringify(config));
-    const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+    const child = bunSpawnFx(["mcp", "login", "--no-browser", "fixture"], {
       cwd: root.workspace,
       env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
       stdin: "pipe",
@@ -3037,7 +3468,7 @@ describe("MCP login", () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth, true, "http", auth.url, false);
-    const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+    const child = bunSpawnFx(["mcp", "login", "--no-browser", "fixture"], {
       cwd: root.workspace,
       env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
       stdin: "pipe",
@@ -3074,7 +3505,7 @@ describe("MCP login", () => {
       [".", "access_denied"],
       ["User denied access", "User denied access"],
     ] as const) {
-      const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+      const child = bunSpawnFx(["mcp", "login", "--no-browser", "fixture"], {
         cwd: root.workspace,
         env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
         stdin: "pipe",
@@ -3110,7 +3541,7 @@ describe("MCP login", () => {
       ["\x0baccess_denied", undefined, "the sign-in page returned an error (access_denied)."],
       ["access_denied", `${kept} more words`, `the sign-in page returned an error (${kept}).`],
     ] as const) {
-      const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+      const child = bunSpawnFx(["mcp", "login", "--no-browser", "fixture"], {
         cwd: root.workspace,
         env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
         stdin: "pipe",
@@ -3147,7 +3578,7 @@ describe("MCP login", () => {
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth, true, "http", auth.url, false);
     // A server that isn't configured: fx says so on stderr and exits 1, with nothing on stdout.
-    const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "nosuchserver"], {
+    const child = bunSpawnFx(["mcp", "login", "--no-browser", "nosuchserver"], {
       cwd: root.workspace,
       env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
       stdin: "pipe",
@@ -3217,7 +3648,7 @@ describe("MCP login", () => {
     expect(auth.tokenExchanges).toBe(1);
     await tui.sendText("/mcp list");
     // The sign-in ended when the server answered a request with the new login, so it is up.
-    await tui.waitForText("ready, 1 tool", 10_000);
+    await tui.waitForText("ready · 1 tool", 10_000);
     const pane = await tui.captureFullScrollback();
     expect(pane).not.toContain(ACCESS_INITIAL);
   }, 60_000);
@@ -3343,7 +3774,7 @@ describe("MCP login", () => {
 
     // /trace reports the MCP servers, and the one that waits for a login.
     await tui.sendKeys("C-c");
-    await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("esc back"), 5_000);
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("esc back"), 5_000);
     const waiting = await captureTrace();
     expect(waiting.problems("mcp_server").find((problem) => problem.name === "fixture")?.issue).toBe("needs_login");
     expect(waiting.one("runtime_context").mcp_servers).toBe(1);
@@ -3753,7 +4184,7 @@ describe("MCP login", () => {
     expect(login.code).toBe(1);
     expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (its token has characters OAuth doesn't allow).\n");
     expect(auth.tokenExchanges).toBe(1);
-    expect(await statusOf(root)).not.toBe("saved_login");
+    expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
     const show = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
     expect(show.signal).toBeNull();
     expect(JSON.parse(show.stdout).status).toBe("needs_login");
@@ -3848,6 +4279,53 @@ describe("MCP login", () => {
     expect(await tui.capturePane()).not.toContain("web needs login");
     expect(auth.authorizationRequests).toBe(0);
   }, 60_000);
+
+  // Only the server whose saved login couldn't be read reads the store again before it asks for a login. Here a
+  // reload adds `web` while the store can't be read; the store then reads again, and the fixture's own refresh is
+  // refused. That is the fixture's own drop, said once with its notice, not a record another fx left; and `web`
+  // still takes the login saved for it when it reads the store.
+  test.skipIf(!tmuxAvailable())("a server's own refused refresh says so once while another server's saved login went unread, and that one takes its login later", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rejectRefresh?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    const storePath = join(root.home, ".fx", "mcp-credentials", "credentials-v3.json");
+    let notices = -1;
+    const report = await traceOfSignIn(root, async (session) => {
+      await callNumber(1);
+      // A newer fx saves the store: the reload that adds `web` can't read it, and `web` is down for that.
+      const saved = JSON.parse(readFileSync(storePath, "utf8"));
+      writeFileSync(storePath, JSON.stringify({ ...saved, version: 3 }), { mode: 0o600 });
+      await session.waitForComposer(5_000);
+      await session.sendText(`/mcp add --no-login web ${auth!.url}`);
+      await session.waitForText("Added web to ~/.fx/mcp.json.", 10_000);
+      await session.waitForText("web failed · /mcp", 15_000);
+      // The store reads again, and holds a login for `web` too, with a token the server takes.
+      const own = JSON.parse(saved.servers[0].credential);
+      const webCredential = { ...own, access: own.access === ACCESS_INITIAL ? ACCESS_REFRESHED : ACCESS_INITIAL };
+      saved.servers.push({ name: "web", url: auth!.url, credential: JSON.stringify(webCredential) });
+      writeFileSync(storePath, JSON.stringify(saved), { mode: 0o600 });
+      // The fixture's own token stops working, and its refresh is refused.
+      auth!.validTokens.delete(own.access);
+      options.rejectRefresh = true;
+      await callNumber(2);
+      // `web` reads the store now, and takes its login.
+      await session.waitForComposer(5_000);
+      await session.sendText("/mcp list");
+      await session.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused/, 10_000);
+      await session.waitForText(/web +~\/\.fx\/mcp\.json +http +(connecting|ready)/, 15_000);
+      await session.waitForComposer(10_000);
+      notices = await noticesIn(session);
+    }, callScript(2), 200);
+    expect(auth.refreshes).toBe(1);
+    expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
+    // The login worked until its refresh was refused: one drop notice.
+    expect(notices).toBe(1);
+    expect(problemOf(report)?.reason).toBe("refresh_refused");
+    expect(signInEvents(report).filter((event) => event.server === "web").at(-1)).toEqual({ server: "web", kind: "signed_in", reason: "none" });
+  }, 120_000);
 
   test.skipIf(!tmuxAvailable())("a login made by another fx process reaches a running shell", async () => {
     upstream = startModernMcpHttpFixture("json");
@@ -4066,8 +4544,384 @@ describe("MCP login", () => {
     const screen = await tui.capturePane();
     expect(screen).toMatch(/ status +needs login/);
     expect(screen).not.toContain("signed in");
-    expect(screen).not.toContain("saved login");
+    // The transcript's notice names the refused saved login; the screen's status doesn't hold one.
+    expect(screen).not.toMatch(/ status +.*saved login/);
     expect(screen).not.toContain("Log out");
+  }, 90_000);
+
+  // A login that asked for more access still works for what it had, so when it drops later, that is news:
+  // the transcript says so once, as for any other drop.
+  test.skipIf(!tmuxAvailable())("a login that asked for more access and then drops says so once", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rejectRefresh?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    rmSync(root.openLog, { force: true });
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("select", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("first", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "first" } }),
+      fakeGatewayFinalText("First call done."),
+      fakeGatewayToolCall("select2", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("second", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "second" } }),
+      fakeGatewayFinalText("Second call done."),
+      fakeGatewayToolCall("select3", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("third", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "third" } }),
+      fakeGatewayFinalText("Third call done."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 200, height: 50,
+      env: { ...env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: MODEL },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("Call the fixture.");
+    await tui.waitForReplyAndTurnEnd("First call done.", 20_000);
+    // The server asks for more access: the login stays, and no drop is said.
+    auth.askForMoreScopes("tools.write");
+    await tui.waitForComposer(5_000);
+    await tui.sendText("Call it again.");
+    await tui.waitForReplyAndTurnEnd("Second call done.", 20_000);
+    await tui.waitForText("fixture needs login · more access needed · /mcp", 10_000);
+    const notice = /fixture needs login: The sign-in server refused to renew the saved login \(invalid_grant\) on [A-Z][a-z]{2} \d{1,2} at \d{2}:\d{2}\. To log in again, run \/mcp login fixture\./;
+    expect(await tui.captureFullScrollback()).not.toMatch(notice);
+    // Then its token stops working and the refresh is refused: the login drops.
+    auth.validTokens.clear();
+    options.rejectRefresh = true;
+    await tui.waitForComposer(5_000);
+    await tui.sendText("Call it a third time.");
+    await tui.waitForReplyAndTurnEnd("Third call done.", 20_000);
+    await tui.waitForText(notice, 10_000);
+    await tui.waitForText("fixture needs login · renewal refused · /mcp", 10_000);
+    expect((await tui.captureFullScrollback()).match(new RegExp(notice.source, "g"))?.length).toBe(1);
+    expect(existsSync(root.openLog)).toBe(false);
+  }, 120_000);
+
+  /** A model that makes one tool call of the fixture for each prompt, and says "Call N done." after call N. */
+  const callScript = (calls: number) => {
+    const script: FakeGatewayResponse[] = [];
+    for (let n = 1; n <= calls; n++) {
+      script.push(fakeGatewayToolCall(`select${n}`, "toolbox", { open: "mcp_fixture_echo" }));
+      script.push(fakeGatewayToolCall(`call${n}`, "toolbox", { run: "mcp_fixture_echo", arguments: { text: `call ${n}` } }));
+      script.push(fakeGatewayFinalText(`Call ${n} done.`));
+    }
+    return script;
+  };
+  /** Asks the shell for call `n` of `callScript`, and waits for its turn to end. */
+  const callNumber = async (n: number) => {
+    await tui!.waitForComposer(10_000);
+    await tui!.sendText(`Call number ${n}.`);
+    await tui!.waitForReplyAndTurnEnd(`Call ${n} done.`, 20_000);
+  };
+  /** A shell signed in to the fixture whose model makes `callScript(calls)`'s calls. */
+  const shellWithCalls = async (root: ReturnType<typeof createRoot>, env: ReturnType<typeof v2Env>, calls: number) => {
+    gateway = startFakeGateway(callScript(calls), { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 200, height: 50,
+      env: { ...env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: MODEL },
+    });
+    await tui.waitForComposer(15_000);
+    return callNumber;
+  };
+  /** The fixture's sign-in events in `report`: after a step-up and then a drop, the drop's reason is the last, and named once. */
+  const expectDropNamedOnce = (report: TraceReport) => {
+    const events = signInEvents(report).filter((event) => event.server === "fixture");
+    expect(events.filter((event) => event.reason === "refresh_refused")).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
+    expect(events.at(-1)).toEqual({ server: "fixture", kind: "needs_login", reason: "refresh_refused" });
+    expect(problemOf(report)?.reason).toBe("refresh_refused");
+  };
+  const RENEWAL_REFUSED_NOTICE = /fixture needs login: The sign-in server refused to renew the saved login \(invalid_grant\) on [A-Z][a-z]{2} \d{1,2} at \d{2}:\d{2}\. To log in again, run \/mcp login fixture\./;
+  const noticesIn = async (session: TmuxSession) =>
+    (await session.captureFullScrollback()).match(new RegExp(RENEWAL_REFUSED_NOTICE.source, "g"))?.length ?? 0;
+  const toolCalls = () => auth!.requests.filter((r) => r.body.includes("\"tools/call\"")).length;
+
+  // A login that asked for more access is still the shell's own. When another fx drops it, `/mcp list`
+  // finds it gone and says why, once, with no call needed (`Runtime.pickUpLogin`, `lostHeldLogin`).
+  // No request follows, so the drop's reason reaches `/trace` from the record (`Runtime.sayDropReason`).
+  test.skipIf(!tmuxAvailable())("a login that asked for more access, then another fx dropped it, says why at /mcp list, once and with no call", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rejectRefresh?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    let callsBefore = 0;
+    const report = await traceOfSignIn(root, async (session) => {
+      await callNumber(1);
+      auth!.askForMoreScopes("tools.write");
+      await callNumber(2);
+      await session.waitForText("fixture needs login · more access needed · /mcp", 10_000);
+      // Another fx's refresh is refused, and it drops the login both hold, with the record of why.
+      auth!.validTokens.clear();
+      options.rejectRefresh = true;
+      const other = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+      expect(JSON.parse(other.stdout).error).toMatch(RENEWAL_REFUSED);
+      callsBefore = toolCalls();
+      await session.waitForComposer(5_000);
+      await session.sendText("/mcp list");
+      await session.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused/, 10_000);
+      await session.waitForText(RENEWAL_REFUSED_NOTICE, 10_000);
+      await session.waitForText("fixture needs login · renewal refused · /mcp", 10_000);
+      expect(await noticesIn(session)).toBe(1);
+      // `/mcp` then names the drop, not the step-up.
+      await session.waitForComposer(5_000);
+      await session.sendText("/mcp");
+      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+      await session.waitForText(/ fixture +needs login · renewal refused/, 10_000);
+      expect(await session.capturePane()).not.toContain("more access needed");
+      await session.sendKeys("C-c");
+      await session.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+      await session.waitForComposer(5_000);
+    }, callScript(2), 200);
+    expect(toolCalls()).toBe(callsBefore);
+    expect(auth.refreshes).toBe(1);
+    expectDropNamedOnce(report);
+  }, 120_000);
+
+  // A login that asked for more access is still the shell's own. When another fx drops it while a call is
+  // out, that call's refresh finds it gone and says why, once (`Runtime.tryRefresh`).
+  test.skipIf(!tmuxAvailable())("a shell whose login asked for more access, then another fx dropped it during a call, says so once", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rejectRefresh?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    const report = await traceOfSignIn(root, async (session) => {
+      await callNumber(1);
+      auth!.askForMoreScopes("tools.write");
+      await callNumber(2);
+      await session.waitForText("fixture needs login · more access needed · /mcp", 10_000);
+      expect(await noticesIn(session)).toBe(0);
+      // The token stops working. The shell's next call goes out while the login is still saved, and waits;
+      // meanwhile another fx's refresh is refused, and it drops the login both hold.
+      auth!.validTokens.clear();
+      options.rejectRefresh = true;
+      const hold = auth!.holdNextToolCall();
+      await session.waitForComposer(10_000);
+      await session.sendText("Call number 3.");
+      try {
+        await hold.arrived;
+        const other = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+        expect(JSON.parse(other.stdout).error).toMatch(RENEWAL_REFUSED);
+      } finally {
+        hold.release();
+      }
+      await session.waitForReplyAndTurnEnd("Call 3 done.", 20_000);
+      await session.waitForText(RENEWAL_REFUSED_NOTICE, 10_000);
+      await session.waitForText("fixture needs login · renewal refused · /mcp", 10_000);
+      // The shell sent no refresh of its own: it found the login gone.
+      expect(auth!.refreshes).toBe(1);
+      expect(await noticesIn(session)).toBe(1);
+      await callNumber(4);
+      expect(await noticesIn(session)).toBe(1);
+      await session.waitForComposer(5_000);
+    }, callScript(4), 200);
+    // The record named the drop when the refresh found the login gone; the refusal the call got after adds none.
+    expectDropNamedOnce(report);
+  }, 120_000);
+
+  // A logout ends what a drop said: once the shell is signed out, the server's next refusal asks for a login again.
+  test.skipIf(!tmuxAvailable())("a logout after a dropped login needs a login again at the server's next refusal", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rejectRefresh?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    const call = await shellWithCalls(root, env, 2);
+    // The token stops working and its refresh is refused: the login drops.
+    auth.validTokens.clear();
+    options.rejectRefresh = true;
+    await call(1);
+    await tui!.waitForText(RENEWAL_REFUSED_NOTICE, 10_000);
+    await tui!.waitForComposer(10_000);
+    await tui!.sendText("/mcp logout fixture");
+    await tui!.waitForText("fixture wasn't signed in.", 10_000);
+    // The next call goes out with no login, and the server refuses it.
+    await call(2);
+    await tui!.waitForText("fixture needs login · /mcp", 10_000);
+    await tui!.waitForComposer(10_000);
+    await tui!.sendText("/mcp list");
+    await tui!.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login/, 10_000);
+    expect(await tui!.capturePane()).not.toMatch(/fixture +~\/\.fx\/mcp\.json +http +ready/);
+    expect(await noticesIn(tui!)).toBe(1);
+  }, 120_000);
+
+  // The next call after another fx drops a stepped-up login finds it gone (`Runtime.pickUpLogin`), and goes out
+  // with no login. The refusal it gets names no reason of its own, so `/trace` still names the drop once,
+  // whether `/mcp list` found the drop first or the call did.
+  for (const [how, listFirst] of [["a call", false], ["/mcp list and then a call", true]] as const) {
+    test.skipIf(!tmuxAvailable())(`a login that asked for more access, then another fx dropped it, names the drop once in /trace after ${how}`, async () => {
+      upstream = startModernMcpHttpFixture("json");
+      const options: { rejectRefresh?: boolean } = {};
+      auth = startAuthFixture(upstream.url, options);
+      const root = createRoot(auth);
+      const env = v2Env(root);
+      expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+      const report = await traceOfSignIn(root, async (session) => {
+        await callNumber(1);
+        auth!.askForMoreScopes("tools.write");
+        await callNumber(2);
+        await session.waitForText("fixture needs login · more access needed · /mcp", 10_000);
+        // Another fx's refresh is refused, and it drops the login both hold, with the record of why.
+        auth!.validTokens.clear();
+        options.rejectRefresh = true;
+        const other = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+        expect(JSON.parse(other.stdout).error).toMatch(RENEWAL_REFUSED);
+        if (listFirst) {
+          await session.waitForComposer(5_000);
+          await session.sendText("/mcp list");
+          await session.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused/, 10_000);
+        }
+        await callNumber(3);
+        await session.waitForText(RENEWAL_REFUSED_NOTICE, 10_000);
+        await session.waitForText("fixture needs login · renewal refused · /mcp", 10_000);
+        expect(await noticesIn(session)).toBe(1);
+        await session.waitForComposer(5_000);
+      }, callScript(3), 200);
+      // The shell sent no refresh of its own: the other fx's refusal dropped the login.
+      expect(auth.refreshes).toBe(1);
+      expectDropNamedOnce(report);
+    }, 120_000);
+  }
+
+  // Another fx logs out of a login that asked for more access. The shell signs out too, and needs no login it
+  // knows of yet, so `/mcp show` shows the server ready with its tools, as its status says
+  // (`Runtime.needsLoginAfterPickUp`), not an empty list for a login it doesn't need.
+  test.skipIf(!tmuxAvailable())("a login that asked for more access, then another fx logged out of it, still shows the server's tools in /mcp show", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    const call = await shellWithCalls(root, env, 2);
+    await call(1);
+    auth.askForMoreScopes("tools.write");
+    await call(2);
+    await tui!.waitForText("fixture needs login · more access needed · /mcp", 10_000);
+    expectExit0(await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    await tui!.waitForComposer(5_000);
+    await tui!.sendText("/mcp show fixture");
+    const shown = await tui!.waitForText(/tools +1\n/, 15_000);
+    expect(shown).toMatch(/status +ready/);
+    expect(shown).toMatch(/\becho\b/);
+  }, 120_000);
+
+  // A login that drops while the shell runs: one notice in the transcript, a status line hint that
+  // stays until the login is fixed, and `/mcp`, Enter, Enter to log in again. No browser opens unasked.
+  test.skipIf(!tmuxAvailable())("a login dropped mid-session says so once, keeps its hint, and is first in /mcp", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rejectRefresh?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    // A working server whose name sorts first, so the list's order shows.
+    const profilePath = join(root.home, ".fx", "mcp.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    profile.mcp.alpha = { type: "http", url: upstream.url };
+    writeFileSync(profilePath, JSON.stringify(profile));
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    rmSync(root.openLog, { force: true });
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("select", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("first", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "first" } }),
+      fakeGatewayFinalText("First call done."),
+      fakeGatewayToolCall("select2", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("second", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "second" } }),
+      fakeGatewayFinalText("Second call done."),
+      fakeGatewayToolCall("select3", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("third", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "third" } }),
+      fakeGatewayFinalText("Third call done."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 200, height: 50,
+      env: { ...env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: MODEL },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("Call the fixture.");
+    await tui.waitForReplyAndTurnEnd("First call done.", 20_000);
+    // The token stops working and its refresh is refused: the login drops.
+    auth.validTokens.clear();
+    options.rejectRefresh = true;
+    await tui.waitForComposer(5_000);
+    await tui.sendText("Call it again.");
+    await tui.waitForReplyAndTurnEnd("Second call done.", 20_000);
+    const notice = /fixture needs login: The sign-in server refused to renew the saved login \(invalid_grant\) on [A-Z][a-z]{2} \d{1,2} at \d{2}:\d{2}\. To log in again, run \/mcp login fixture\./;
+    await tui.waitForText(notice, 10_000);
+    await tui.waitForText("fixture needs login · renewal refused · /mcp", 10_000);
+    // The next prompt doesn't clear the hint, and a call that needs the login again adds no notice.
+    await tui.waitForComposer(5_000);
+    await tui.sendText("Call it a third time.");
+    await tui.waitForReplyAndTurnEnd("Third call done.", 20_000);
+    await tui.waitForComposer(5_000);
+    expect(await tui.capturePane()).toContain("fixture needs login · renewal refused · /mcp");
+    const scrollback = await tui.captureFullScrollback();
+    expect(scrollback.match(new RegExp(notice.source, "g"))?.length).toBe(1);
+    expect(existsSync(root.openLog)).toBe(false);
+    // `/mcp` lists the server that needs the login first, and selects it: Enter opens its screen,
+    // whose first choice, Log in, Enter runs.
+    await tui.sendText("/mcp");
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 2, 10_000);
+    const list = await tui.capturePane();
+    expect(list.indexOf("  Needs attention")).toBeGreaterThan(-1);
+    expect(list.indexOf("  Needs attention")).toBeLessThan(list.search(/ fixture +needs login · renewal refused/));
+    expect(list.search(/ fixture +needs login · renewal refused/)).toBeLessThan(list.search(/ alpha +ready/));
+    await tui.sendKeys("Enter");
+    await tui.waitForText("  Log in        /mcp login fixture", 15_000);
+    // The new login's token works again.
+    auth.validTokens.add(ACCESS_INITIAL);
+    await tui.sendKeys("Enter");
+    await tui.waitForText("  Log out       /mcp logout fixture", 20_000);
+    expect(existsSync(root.openLog)).toBe(true);
+    await tui.sendKeys("Escape");
+    await tui.sendKeys("Escape");
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("needs login · renewal refused · /mcp"), 10_000);
+  }, 120_000);
+
+  // Another fx's refresh is refused and it drops the login both hold. The shell then finds the
+  // login gone when it refreshes, and says why from the record that fx left, as that fx does.
+  test.skipIf(!tmuxAvailable())("a shell whose login another fx dropped after a refused refresh says why", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rejectRefresh?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("select", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("first", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "first" } }),
+      fakeGatewayFinalText("First call done."),
+      fakeGatewayToolCall("select2", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("second", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "second" } }),
+      fakeGatewayFinalText("Second call done."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 200, height: 40,
+      env: { ...env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: MODEL },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("Call the fixture.");
+    await tui.waitForReplyAndTurnEnd("First call done.", 20_000);
+    // The access token stops working for both, and the other fx's refresh is refused.
+    auth.validTokens.clear();
+    options.rejectRefresh = true;
+    const other = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(JSON.parse(other.stdout).error).toMatch(RENEWAL_REFUSED);
+    expect(auth.refreshes).toBe(1);
+    // The shell needs a token too: its login is gone from the store, with the record of why.
+    await tui.waitForComposer(5_000);
+    await tui.sendText("Call it again.");
+    await tui.waitForReplyAndTurnEnd("Second call done.", 20_000);
+    expect(auth.refreshes).toBe(1);
+    await tui.waitForComposer(5_000);
+    await tui.sendText("/mcp list");
+    await tui.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused/, 10_000);
+    await tui.sendText("/mcp show fixture");
+    await tui.waitForText(/error +The sign-in server refused to renew the saved login \(invalid_grant\) on /, 10_000);
+    // The shell held that login, so its transcript says once that it dropped.
+    const notice = /fixture needs login: The sign-in server refused to renew the saved login \(invalid_grant\) on [A-Z][a-z]{2} \d{1,2} at \d{2}:\d{2}\. To log in again, run \/mcp login fixture\./g;
+    expect((await tui.captureFullScrollback()).match(notice)?.length).toBe(1);
   }, 90_000);
 
   // Every fx holding a login refreshes it from memory. Where a refresh
@@ -4132,6 +4986,55 @@ describe("MCP login", () => {
     expect(readFileSync(storePath, "utf8")).toContain(`${REFRESH_ROTATED}-3`);
     expect(auth.replays).toBe(0);
   }, 90_000);
+
+  // A running fx whose server was down until fx gave up on it, and whose login
+  // another fx replaced meanwhile, needs no restart and no reconnect: the next
+  // call starts the server once more, takes the login the store holds now, and
+  // is answered (tests/tla/mcp/Engine.tla Rejoin, GaveUpTakesDemand).
+  test.skipIf(!tmuxAvailable())("a shell's next call works again once a server it gave up on is back, with the login another fx saved meanwhile", async () => {
+    legacyStreamable = startLegacyStreamableHttpFixture("2025-06-18");
+    const options: { rotateAuthorizationToken?: boolean } = {};
+    auth = startAuthFixture(legacyStreamable.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("select", "toolbox", { open: TOOL_NAME }),
+      fakeGatewayToolCall("first", "toolbox", { run: TOOL_NAME, arguments: { text: "first" } }),
+      fakeGatewayFinalText("First call done."),
+      fakeGatewayToolCall("down", "toolbox", { run: TOOL_NAME, arguments: { text: "down" } }),
+      fakeGatewayFinalText("Down call done."),
+      fakeGatewayToolCall("back", "toolbox", { run: TOOL_NAME, arguments: { text: "back" } }),
+      fakeGatewayFinalText("Back call done."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 120, height: 40,
+      env: { ...env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: MODEL },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("Call the fixture.");
+    await tui.waitForReplyAndTurnEnd("First call done.", 20_000);
+    // Another fx signs in again, so the store holds a new login.
+    options.rotateAuthorizationToken = true;
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    // The server goes down: the shell's session is gone, and every start fails
+    // until the shell gives up on the server.
+    auth.setDown(true);
+    await tui.sendText("Call it while it is down.");
+    await tui.waitForReplyAndTurnEnd("Down call done.", 20_000);
+    await tui.waitForText("fixture failed · /mcp", 150_000);
+    // It comes back, and the shell's own login no longer works there.
+    auth.validTokens.delete(ACCESS_INITIAL);
+    auth.setDown(false);
+    await tui.sendText("Call it again.");
+    await tui.waitForReplyAndTurnEnd("Back call done.", 30_000);
+    expect(toolResultText(gateway.requests.at(-1)?.body ?? "", "back")).toContain(LEGACY_REMOTE_TOOL_RESULT);
+    const calls = auth.requests.filter((r) => r.body.includes("\"tools/call\""));
+    expect(calls.at(-1)?.authorization).toBe(`Bearer ${ACCESS_REFRESHED}`);
+    expect(auth.refreshes).toBe(0);
+    // The status line no longer names the server as failed.
+    await tui.waitForPane((pane) => !pane.includes("fixture failed · /mcp"), 5_000);
+  }, 240_000);
 
   // One fx refreshes a login at a time. Another that needs it meanwhile
   // waits for as long as the refresh is still going, here a token endpoint
@@ -4588,7 +5491,7 @@ describe("MCP login", () => {
     expect(login.stderr).toBe("");
     expectExit0(login);
     expect(auth.tokenExchanges).toBe(1);
-    expect(await statusOf(root)).toBe("saved_login");
+    expect(await statusOf(root)).toEqual(["idle", "saved"]);
   }, 60_000);
 
   test("fx mcp login explains servers it can't sign in to", async () => {
@@ -4754,7 +5657,7 @@ describe("MCP login", () => {
     expect(auth.refreshes).toBe(0);
     expect(auth.protectedToolCalls).toBe(0);
     expect(readFileSync(store, "utf8")).not.toContain("\"name\":\"fixture\"");
-    expect(await statusOf(root)).not.toBe("saved_login");
+    expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp logout with no saved login says so and leaves the running server alone", async () => {

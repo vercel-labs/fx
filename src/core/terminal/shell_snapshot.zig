@@ -1413,12 +1413,16 @@ test "alias line reading stays bounded on fuzzed bytes" {
     });
 }
 
-test "every saved input of the snapshot_alias_lines fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").snapshot_alias_lines);
+test "every saved input of the snapshot_alias_lines fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").snapshot_alias_lines, snapshot_alias_lines_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzAliasLines` reads. A saved input past it
+/// reads as empty.
+const snapshot_alias_lines_buffer_bytes = 512;
+
 fn fuzzAliasLines(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [snapshot_alias_lines_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     var lines = std.mem.splitScalar(u8, buffer[0..len], '\n');
     while (lines.next()) |line| {

@@ -12,11 +12,13 @@ const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
 const clipboard_protocol = @import("../terminal/clipboard_protocol.zig");
 const cursor_probe = @import("../terminal/cursor_probe.zig");
+const launch_cursor = @import("../terminal/launch_cursor.zig");
 const mode_rearm = @import("../terminal/mode_rearm.zig");
 const theme_monitor = @import("../terminal/theme_monitor.zig");
 const gesture_state = @import("../../core/input/gesture_state.zig");
 const horizontal_navigation = @import("../../core/input/horizontal_navigation.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
+const picker_columns = @import("../../core/input/picker_columns.zig");
 const composer_history = @import("../../core/input/composer_history.zig");
 const composer_insertion = @import("../../core/input/composer_insertion.zig");
 const kill_ring = @import("../../core/input/kill_ring.zig");
@@ -447,7 +449,6 @@ test "backspace and forward delete remove input selection first" {
     try std.testing.expect(backward.deletionState(null).delete(
         alloc,
         .character_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("abf", backward.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), backward.edit_state.cursor);
@@ -460,7 +461,6 @@ test "backspace and forward delete remove input selection first" {
     try std.testing.expect(forward.deletionState(null).delete(
         alloc,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings("abf", forward.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), forward.edit_state.cursor);
@@ -493,7 +493,6 @@ test "word and line deletion families remove forward and reverse selections firs
                 .word_left => runtime.deletionState(null).delete(
                     alloc,
                     .word_left,
-                    .clear,
                 ),
                 .whitespace_word_left => try runtime.killRingState(null).delete(
                     alloc,
@@ -502,7 +501,6 @@ test "word and line deletion families remove forward and reverse selections firs
                 .word_right => runtime.deletionState(null).delete(
                     alloc,
                     .word_right,
-                    .clear,
                 ),
                 .line_start => try runtime.killRingState(null).delete(alloc, .line_start),
                 .line_end => try runtime.killRingState(null).delete(alloc, .line_end),
@@ -532,7 +530,6 @@ test "history allocation failure preserves deletion and replacement edits" {
     try std.testing.expect(runtime.deletionState(null).delete(
         delete_failing.allocator(),
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings("b", runtime.edit_state.input.items);
 
@@ -578,8 +575,8 @@ test "text edits undo and redo without snapshotting structured state" {
     var runtime: InputRuntime = .{};
     defer runtime.deinit(alloc);
 
-    try runtime.insertionState().insertByte(alloc, 'a', .clear);
-    try runtime.insertionState().insertByte(alloc, 'b', .clear);
+    try runtime.insertionState().insertByte(alloc, 'a');
+    try runtime.insertionState().insertByte(alloc, 'b');
     try std.testing.expect(try runtime.undoState().undo(alloc));
     try std.testing.expectEqualStrings("a", runtime.edit_state.input.items);
     try std.testing.expect(try runtime.undoState().redo(alloc));
@@ -612,6 +609,9 @@ pub const PendingClipboardRead = union(enum) {
 
 pub const Runtime = struct {
     terminal_cursor_probe: cursor_probe.Parser = .{},
+    /// The launch cursor answer, and the bytes read at launch that were not
+    /// part of it (`launch_cursor.zig`).
+    terminal_launch_cursor: launch_cursor.LaunchCursor = .{},
     terminal_theme_monitor: theme_monitor.Monitor = .{},
     /// When fx next turns bracketed paste (DEC mode 2004) on again. Without
     /// it, the terminal sends a paste as typed keys, and each line break in
@@ -755,7 +755,18 @@ pub const Runtime = struct {
             self.deferred_terminal_input_source = .cursor_probe;
             return byte;
         }
-        return null;
+        // A byte read at launch that no launch reader owned, such as a key
+        // typed while fx waited for the cursor answer. It came before every
+        // byte still in the terminal, and no reader has seen it, so it goes
+        // through every one as a fresh byte (no deferred source).
+        return self.terminal_launch_cursor.takeHeldByte();
+    }
+
+    /// Whether the byte `takeDeferredTerminalInputByte` gave last was a
+    /// launch byte that ended a delivery, once: the input loop then settles
+    /// that delivery before the next byte, as after a read.
+    pub fn takeLaunchDeliveryEnd(self: *Runtime) bool {
+        return self.terminal_launch_cursor.takeDeliveryEnd();
     }
 
     pub fn takeDeferredThemeMonitorByte(self: *Runtime) ?u8 {
@@ -1001,75 +1012,64 @@ pub const consumeInputEscapeByte = escape_parser.consumeInputEscapeByte;
 pub const consumeInputEscapeByteWithMouse = escape_parser.consumeInputEscapeByteWithMouse;
 pub const controlByteFeatureAction = escape_parser.controlByteFeatureAction;
 
-test "model picker flow stores pending model and selections" {
+test "an edit keeps the model picker highlights until the text is no longer the command" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
-    try runtime.picker.beginModelPickerFlow(std.testing.allocator, "openai/gpt-5", 4, true, false, .effort);
-
-    try std.testing.expectEqual(picker_state.ModelPickerStage.effort, runtime.picker.model_picker_stage);
-    try std.testing.expectEqualStrings("openai/gpt-5", runtime.picker.model_picker_pending_model.items);
-    try std.testing.expectEqual(@as(usize, 4), runtime.picker.selectedModelPickerEffortIndex());
-    try std.testing.expect(runtime.picker.selectedModelPickerFast());
-}
-
-test "model picker flow accepts aliased pending model slice" {
-    var runtime = InputRuntime{};
-    defer runtime.deinit(std.testing.allocator);
-
-    try runtime.picker.beginModelPickerFlow(std.testing.allocator, "anthropic/claude-opus-4.6", 2, false, false, .effort);
-    const aliased_model = runtime.picker.model_picker_pending_model.items;
-
-    try runtime.picker.beginModelPickerFlow(std.testing.allocator, aliased_model, 3, true, false, .fast);
-
-    try std.testing.expectEqual(picker_state.ModelPickerStage.fast, runtime.picker.model_picker_stage);
-    try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", runtime.picker.model_picker_pending_model.items);
-    try std.testing.expectEqual(@as(usize, 3), runtime.picker.selectedModelPickerEffortIndex());
-    try std.testing.expect(runtime.picker.selectedModelPickerFast());
-}
-
-test "editing input clears model picker flow" {
-    var runtime = InputRuntime{};
-    defer runtime.deinit(std.testing.allocator);
-
-    try runtime.picker.beginModelPickerFlow(std.testing.allocator, "openai/gpt-5", 3, false, false, .fast);
+    runtime.picker.effort_highlight = .auto;
+    runtime.picker.speed_highlight = "fast";
     try runtime.edit_state.input.appendSlice(std.testing.allocator, "/model ");
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
 
-    try runtime.insertionState().insertByte(std.testing.allocator, 'x', .clear);
+    try runtime.insertionState().insertByte(std.testing.allocator, 'x');
+    try std.testing.expect(runtime.picker.effort_highlight != null);
+    try std.testing.expect(runtime.picker.speed_highlight != null);
 
-    try std.testing.expectEqual(picker_state.ModelPickerStage.model, runtime.picker.model_picker_stage);
-    try std.testing.expect(!runtime.picker.hasPendingModelPickerSelection());
+    _ = runtime.edit_state.setCursor(0);
+    try runtime.insertionState().insertByte(std.testing.allocator, 'x');
+    try std.testing.expect(runtime.picker.effort_highlight == null);
+    try std.testing.expect(runtime.picker.speed_highlight == null);
 }
 
-test "preserving picker edit keeps effort flow" {
+/// The column of the `/model` command in `runtime`, for a catalog that names
+/// every model and level, so only the words decide.
+fn modelPlaceForTest(runtime: *const InputRuntime) picker_columns.ModelPlace {
+    const command = runtime.picker.activeModelCommand(&runtime.edit_state).?;
+    var words: [picker_columns.model_word_count]picker_columns.Word = undefined;
+    const count = picker_columns.leadingWords(runtime.edit_state.input.items, command.args_start, &words);
+    return picker_columns.modelPlace(command.args_start, words[0..count], .{
+        .model_known = true,
+        .has_effort = true,
+        .has_speed = true,
+        .effort_known = true,
+    });
+}
+
+test "typing after a picked model stays in the effort column" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
     try runtime.edit_state.input.appendSlice(std.testing.allocator, "/model openai/gpt-5 ");
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
-    try runtime.picker.beginModelPickerFlow(std.testing.allocator, "openai/gpt-5", 2, false, false, .effort);
 
-    try runtime.insertionState().insertByte(std.testing.allocator, 'h', .preserve);
+    try runtime.insertionState().insertByte(std.testing.allocator, 'h');
 
-    const query = runtime.picker.activeModelPickerQuery(&runtime.edit_state).?;
-    try std.testing.expectEqual(picker_state.ModelPickerStage.effort, query.stage);
-    try std.testing.expectEqualStrings("h", query.query);
-    try std.testing.expectEqualStrings("openai/gpt-5", runtime.picker.model_picker_pending_model.items);
+    const place = modelPlaceForTest(&runtime);
+    try std.testing.expectEqual(picker_state.ModelPickerStage.effort, place.stage);
+    try std.testing.expectEqualStrings("h", runtime.edit_state.input.items[place.query_start..]);
 }
 
-test "active model picker query tracks fast token start" {
+test "model picker speed column starts after the picked level" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
     try runtime.edit_state.input.appendSlice(std.testing.allocator, "/model anthropic/claude-opus-4.6 high f");
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
-    try runtime.picker.beginModelPickerFlow(std.testing.allocator, "anthropic/claude-opus-4.6", 3, true, false, .fast);
 
-    const query = runtime.picker.activeModelPickerQuery(&runtime.edit_state).?;
-    try std.testing.expectEqual(picker_state.ModelPickerStage.fast, query.stage);
-    try std.testing.expectEqualStrings("f", query.query);
-    try std.testing.expectEqual("/model anthropic/claude-opus-4.6 high ".len, query.token_start);
+    const place = modelPlaceForTest(&runtime);
+    try std.testing.expectEqual(picker_state.ModelPickerStage.fast, place.stage);
+    try std.testing.expectEqualStrings("f", runtime.edit_state.input.items[place.query_start..]);
+    try std.testing.expectEqual("/model anthropic/claude-opus-4.6 high ".len, place.query_start);
 }
 
 test "bare model command at cursor is detected before submission" {
@@ -1103,7 +1103,7 @@ test "model command with trailing picker space is not bare" {
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
 
     try std.testing.expect(!picker_state.isBareModelCommandAtCursor(&runtime.edit_state));
-    try std.testing.expect(runtime.picker.activeModelPickerQuery(&runtime.edit_state) != null);
+    try std.testing.expect(runtime.picker.activeModelCommand(&runtime.edit_state) != null);
     try std.testing.expect(runtime.picker.isModelShapedInput(&runtime.edit_state));
 }
 
@@ -1245,7 +1245,7 @@ test "active file picker query defers to model picker when active" {
     try runtime.edit_state.input.appendSlice(std.testing.allocator, "/model @foo");
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
 
-    try std.testing.expect(runtime.picker.activeModelPickerQuery(&runtime.edit_state) != null);
+    try std.testing.expect(runtime.picker.activeModelCommand(&runtime.edit_state) != null);
     try std.testing.expectEqual(@as(?picker_state.FilePickerQuery, null), runtime.picker.activeFilePickerQuery(&runtime.edit_state));
 }
 
@@ -1280,12 +1280,40 @@ test "active inline skill query accepts root empty and embedded tokens" {
     defer terminated.deinit(std.testing.allocator);
     try terminated.textReplacementState().replace(std.testing.allocator, "explain $man ");
     try std.testing.expectEqual(@as(?picker_state.InlineSkillQuery, null), terminated.picker.activeInlineSkillQuery(&terminated.edit_state));
+}
 
-    var mid_cursor = InputRuntime{};
-    defer mid_cursor.deinit(std.testing.allocator);
-    try mid_cursor.textReplacementState().replace(std.testing.allocator, "explain $managed later");
-    mid_cursor.edit_state.cursor = "explain $man".len;
-    try std.testing.expectEqual(@as(?picker_state.InlineSkillQuery, null), mid_cursor.picker.activeInlineSkillQuery(&mid_cursor.edit_state));
+test "active inline skill query reads the $ word at the cursor, as the @ query does" {
+    const Case = struct { text: []const u8, cursor: usize, query: []const u8, dollar_offset: usize };
+    const cases = [_]Case{
+        .{ .text = "$z fix this", .cursor = "$z".len, .query = "z", .dollar_offset = 0 },
+        .{ .text = "$ fix this", .cursor = "$".len, .query = "", .dollar_offset = 0 },
+        .{ .text = "explain $managed later", .cursor = "explain $man".len, .query = "man", .dollar_offset = "explain ".len },
+        .{ .text = "a $one b $two", .cursor = "a $one".len, .query = "one", .dollar_offset = "a ".len },
+    };
+    for (cases) |case| {
+        var runtime = InputRuntime{};
+        defer runtime.deinit(std.testing.allocator);
+        try runtime.textReplacementState().replace(std.testing.allocator, case.text);
+        runtime.edit_state.cursor = case.cursor;
+        const query = runtime.picker.activeInlineSkillQuery(&runtime.edit_state) orelse return error.TestExpectedSkillQuery;
+        try std.testing.expectEqualStrings(case.query, query.query);
+        try std.testing.expectEqual(case.dollar_offset, query.dollar_offset);
+        try std.testing.expectEqual(picker_state.InlinePickerKind.skill, runtime.picker.inlinePickerTriggerKind(&runtime.edit_state).?);
+    }
+
+    // The cursor after the word's space, or before its `$`, is not in it.
+    const outside = [_]Case{
+        .{ .text = "$zig fix", .cursor = "$zig ".len, .query = "", .dollar_offset = 0 },
+        .{ .text = "fix $zig", .cursor = "fix ".len, .query = "", .dollar_offset = 0 },
+        .{ .text = "@src/$x later", .cursor = "@src/$x".len, .query = "", .dollar_offset = 0 },
+    };
+    for (outside) |case| {
+        var runtime = InputRuntime{};
+        defer runtime.deinit(std.testing.allocator);
+        try runtime.textReplacementState().replace(std.testing.allocator, case.text);
+        runtime.edit_state.cursor = case.cursor;
+        try std.testing.expectEqual(@as(?picker_state.InlineSkillQuery, null), runtime.picker.activeInlineSkillQuery(&runtime.edit_state));
+    }
 }
 
 test "active inline slash query recognizes a later whitespace-delimited prefix" {
@@ -1330,18 +1358,18 @@ test "active inline slash query preserves leading menu and rejects incomplete to
     try std.testing.expectEqual(@as(?picker_state.InlineSlashQuery, null), mid_cursor.picker.activeInlineSlashQuery(&mid_cursor.edit_state));
 }
 
-test "inline skill dismissal persists for its token episode and resets after whitespace" {
+test "an inline skill list that Esc hid shows again on the next edit of its word" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
     try runtime.textReplacementState().replace(std.testing.allocator, "explain $man");
 
-    runtime.picker.dismissInlinePicker(.skill);
-    try runtime.insertionState().insertByte(std.testing.allocator, 'a', .clear);
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.skill));
+    runtime.picker.dismissInlinePicker(&runtime.edit_state, .skill);
+    try std.testing.expect(runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
     try std.testing.expectEqual(@as(?picker_state.InlineSkillQuery, null), runtime.picker.activeInlineSkillQuery(&runtime.edit_state));
 
-    try runtime.insertionState().insertByte(std.testing.allocator, ' ', .clear);
-    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(.skill));
+    try runtime.insertionState().insertByte(std.testing.allocator, 'a');
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
+    try std.testing.expectEqualStrings("mana", runtime.picker.activeInlineSkillQuery(&runtime.edit_state).?.query);
 }
 
 test "filter completion labels matches query case-insensitively" {
@@ -1764,7 +1792,7 @@ test "prompt history restores the saved draft after editing a recalled entry" {
     try runtime.edit_state.input.appendSlice(alloc, "unsent draft");
 
     try navigateComposerHistoryForTest(&runtime, alloc, -1);
-    try runtime.insertionState().insertSlice(alloc, "_edited", .preserve);
+    try runtime.insertionState().insertSlice(alloc, "_edited");
     try std.testing.expectEqualStrings("historical prompt_edited", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.activeIndex());
     try std.testing.expectEqualStrings("unsent draft", runtime.composer_history.draftText().?);
@@ -2052,7 +2080,6 @@ test "backspace removes full utf8 rune from input" {
     try std.testing.expect(runtime.deletionState(null).delete(
         std.testing.allocator,
         .character_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("a", runtime.edit_state.input.items);
 }
@@ -2063,25 +2090,24 @@ test "composer movement and deletion keep terminal characters atomic" {
     {
         var runtime = InputRuntime{};
         defer runtime.deinit(alloc);
-        try runtime.insertionState().insertSlice(alloc, "Ae\u{301}B", .preserve);
+        try runtime.insertionState().insertSlice(alloc, "Ae\u{301}B");
         _ = moveHorizontalForTest(&runtime, .character_left);
         _ = moveHorizontalForTest(&runtime, .character_left);
         try std.testing.expectEqual(@as(usize, 1), runtime.edit_state.cursor);
-        try runtime.insertionState().insertSlice(alloc, "X", .preserve);
+        try runtime.insertionState().insertSlice(alloc, "X");
         try std.testing.expectEqualStrings("AXe\u{301}B", runtime.edit_state.input.items);
     }
 
     for ([_][]const u8{ "🇺🇸", "👍🏽", "👨‍👩‍👧‍👦" }) |character| {
         var runtime = InputRuntime{};
         defer runtime.deinit(alloc);
-        try runtime.insertionState().insertSlice(alloc, "A", .preserve);
-        try runtime.insertionState().insertSlice(alloc, character, .preserve);
-        try runtime.insertionState().insertSlice(alloc, "B", .preserve);
+        try runtime.insertionState().insertSlice(alloc, "A");
+        try runtime.insertionState().insertSlice(alloc, character);
+        try runtime.insertionState().insertSlice(alloc, "B");
         _ = moveHorizontalForTest(&runtime, .character_left);
         try std.testing.expect(runtime.deletionState(null).delete(
             alloc,
             .character_left,
-            .clear,
         ));
         try std.testing.expectEqualStrings("AB", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), runtime.edit_state.cursor);
@@ -2090,12 +2116,11 @@ test "composer movement and deletion keep terminal characters atomic" {
     {
         var runtime = InputRuntime{};
         defer runtime.deinit(alloc);
-        try runtime.insertionState().insertSlice(alloc, "A👨‍👩‍👧‍👦B", .preserve);
+        try runtime.insertionState().insertSlice(alloc, "A👨‍👩‍👧‍👦B");
         runtime.edit_state.cursor = 1;
         try std.testing.expect(runtime.deletionState(null).delete(
             alloc,
             .character_right,
-            .clear,
         ));
         try std.testing.expectEqualStrings("AB", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), runtime.edit_state.cursor);
@@ -2142,7 +2167,6 @@ test "backspace removes image placeholder atomically and frees its attachment" {
     try std.testing.expect(runtime.deletionState(&blocks).delete(
         alloc,
         .character_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("abcd", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), runtime.edit_state.cursor);
@@ -2188,7 +2212,6 @@ test "backspace image placeholder removal preserves sorted attachment ids" {
     try std.testing.expect(runtime.deletionState(&blocks).delete(
         alloc,
         .character_left,
-        .clear,
     ));
     try std.testing.expectEqual(@as(usize, 2), blocks.items.len);
     try std.testing.expect(image_attachments.imageAttachmentsSortedById(blocks.items));
@@ -3379,18 +3402,17 @@ test "input cursor movement edits inside line" {
     try std.testing.expectEqualStrings("ab😀c", runtime.edit_state.input.items);
     try std.testing.expect(runtime.edit_state.cursor < runtime.edit_state.input.items.len);
 
-    try runtime.insertionState().insertByte(std.testing.allocator, 'X', .clear);
+    try runtime.insertionState().insertByte(std.testing.allocator, 'X');
     try std.testing.expectEqualStrings("ab😀Xc", runtime.edit_state.input.items);
 
     try std.testing.expect(runtime.deletionState(null).delete(
         std.testing.allocator,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings("ab😀X", runtime.edit_state.input.items);
 }
 
-test "slash completion dismissal survives edits until the slash trigger is removed" {
+test "a slash list that Esc hid stays hidden while the cursor moves and shows again on the next edit" {
     const alloc = std.testing.allocator;
     var runtime = InputRuntime{};
     defer runtime.deinit(alloc);
@@ -3398,44 +3420,44 @@ test "slash completion dismissal survives edits until the slash trigger is remov
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
     runtime.picker.slash_completion_index = 2;
     runtime.picker.slash_completion_window_start = 1;
-    runtime.picker.dismissInlinePicker(.slash);
+    runtime.picker.dismissInlinePicker(&runtime.edit_state, .slash);
 
     _ = moveHorizontalForTest(&runtime, .character_left);
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
 
-    try runtime.insertionState().insertByte(alloc, 'd', .clear);
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.slash));
+    try runtime.insertionState().insertByte(alloc, 'd');
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
     try std.testing.expectEqual(@as(usize, 0), runtime.picker.slash_completion_index);
     try std.testing.expectEqual(@as(usize, 0), runtime.picker.slash_completion_window_start);
 
     runtime.inputResetState().clearCurrent(alloc);
-    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
 }
 
-test "inline picker dismissal follows the active trigger kind" {
+test "Esc hides the model and file lists until the next edit that keeps their kind" {
     const alloc = std.testing.allocator;
     var runtime = InputRuntime{};
     defer runtime.deinit(alloc);
 
     try runtime.textReplacementState().replace(alloc, "/model gpt");
-    runtime.picker.dismissInlinePicker(.model);
-    try std.testing.expect(runtime.picker.activeModelPickerQuery(&runtime.edit_state) == null);
+    runtime.picker.dismissInlinePicker(&runtime.edit_state, .model);
+    try std.testing.expect(runtime.picker.activeModelCommand(&runtime.edit_state) == null);
 
-    try runtime.insertionState().insertByte(alloc, '-', .clear);
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.model));
-    try std.testing.expect(runtime.picker.activeModelPickerQuery(&runtime.edit_state) == null);
+    try runtime.insertionState().insertByte(alloc, '-');
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
+    try std.testing.expect(runtime.picker.activeModelCommand(&runtime.edit_state) != null);
 
     try runtime.textReplacementState().replace(alloc, "@src");
-    runtime.picker.dismissInlinePicker(.file);
+    runtime.picker.dismissInlinePicker(&runtime.edit_state, .file);
     try std.testing.expect(runtime.picker.activeFilePickerQuery(&runtime.edit_state) == null);
 
-    try runtime.insertionState().insertByte(alloc, '/', .clear);
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.file));
-    try std.testing.expect(runtime.picker.activeFilePickerQuery(&runtime.edit_state) == null);
+    try std.testing.expect(runtime.deletionState(null).delete(alloc, .character_left));
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
+    try std.testing.expectEqualStrings("sr", runtime.picker.activeFilePickerQuery(&runtime.edit_state).?.query);
 
     runtime.inputResetState().clearCurrent(alloc);
-    try runtime.insertionState().insertSlice(alloc, "/", .preserve);
-    try std.testing.expect(runtime.picker.inline_picker_suppression == null);
+    try runtime.insertionState().insertSlice(alloc, "/");
+    try std.testing.expect(!runtime.picker.isInlinePickerHidden(&runtime.edit_state));
 }
 
 test "registered paste skill and image spans are atomic editor boundaries" {
@@ -3463,7 +3485,6 @@ test "registered paste skill and image spans are atomic editor boundaries" {
         try std.testing.expect(runtime.deletionState(null).delete(
             alloc,
             .character_left,
-            .clear,
         ));
         try std.testing.expectEqualStrings("AB", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), runtime.entities.pasted_blocks.items.len);
@@ -3483,7 +3504,6 @@ test "registered paste skill and image spans are atomic editor boundaries" {
         try std.testing.expect(runtime.deletionState(null).delete(
             alloc,
             .character_right,
-            .clear,
         ));
         try std.testing.expectEqualStrings(" hello", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), runtime.entities.skill_tokens.items.len);
@@ -3501,14 +3521,12 @@ test "registered paste skill and image spans are atomic editor boundaries" {
         try std.testing.expect(runtime.deletionState(&images).delete(
             alloc,
             .word_right,
-            .clear,
         ));
-        try std.testing.expectEqualStrings("[Image #1] TAIL", runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(" [Image #1] TAIL", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), images.items.len);
         try std.testing.expect(runtime.deletionState(&images).delete(
             alloc,
             .word_right,
-            .clear,
         ));
         try std.testing.expectEqualStrings(" TAIL", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), images.items.len);
@@ -3526,7 +3544,6 @@ test "registered paste skill and image spans are atomic editor boundaries" {
         try std.testing.expect(runtime.deletionState(&images).delete(
             alloc,
             .word_left,
-            .clear,
         ));
         try std.testing.expectEqual(@as(usize, 0), runtime.edit_state.input.items.len);
         try std.testing.expectEqual(@as(usize, 0), images.items.len);
@@ -3546,7 +3563,7 @@ test "forward delete removes a skill token with its owned separator" {
         "/tmp/review/SKILL.md",
         null,
     );
-    try runtime.insertionState().insertSlice(alloc, "hello", .preserve);
+    try runtime.insertionState().insertSlice(alloc, "hello");
 
     try std.testing.expectEqualStrings("$review hello", runtime.edit_state.input.items);
     try std.testing.expect(runtime.entities.skill_tokens.items[0].owns_trailing_separator);
@@ -3554,7 +3571,6 @@ test "forward delete removes a skill token with its owned separator" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings("hello", runtime.edit_state.input.items);
 }
@@ -3572,13 +3588,12 @@ test "forward word delete removes a skill token with its owned separator" {
         "/tmp/review/SKILL.md",
         null,
     );
-    try runtime.insertionState().insertSlice(alloc, "hello", .preserve);
+    try runtime.insertionState().insertSlice(alloc, "hello");
 
     runtime.edit_state.cursor = 0;
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings("hello", runtime.edit_state.input.items);
 }
@@ -3599,7 +3614,7 @@ test "typing a separator claims the skill token gap as user input" {
 
     try std.testing.expectEqual(
         InsertResult.inserted,
-        try runtime.insertionState().insertByteBounded(alloc, ' ', 4096, .clear),
+        try runtime.insertionState().insertByteBounded(alloc, ' ', 4096),
     );
     try std.testing.expectEqualStrings("$review ", runtime.edit_state.input.items);
     try std.testing.expect(!runtime.entities.skill_tokens.items[0].owns_trailing_separator);
@@ -3607,7 +3622,6 @@ test "typing a separator claims the skill token gap as user input" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings(" ", runtime.edit_state.input.items);
 }
@@ -3628,7 +3642,7 @@ test "typing a text scalar claims the skill token gap as user input" {
 
     try std.testing.expectEqual(
         InsertResult.inserted,
-        try runtime.insertionState().insertSliceBounded(alloc, " ", 4096, .preserve),
+        try runtime.insertionState().insertSliceBounded(alloc, " ", 4096),
     );
     try std.testing.expectEqualStrings("$review ", runtime.edit_state.input.items);
     try std.testing.expect(!runtime.entities.skill_tokens.items[0].owns_trailing_separator);
@@ -3636,7 +3650,6 @@ test "typing a text scalar claims the skill token gap as user input" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings(" ", runtime.edit_state.input.items);
 }
@@ -3658,15 +3671,13 @@ test "replacing a removed skill gap makes the new separator user owned" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .character_left,
-        .clear,
     ));
-    try runtime.insertionState().insertByte(alloc, ' ', .clear);
+    try runtime.insertionState().insertByte(alloc, ' ');
     try std.testing.expect(!runtime.entities.skill_tokens.items[0].owns_trailing_separator);
     runtime.edit_state.cursor = 0;
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings(" ", runtime.edit_state.input.items);
 }
@@ -3689,11 +3700,10 @@ test "typing a separator claims the file completion gap without duplication" {
             alloc,
             ' ',
             runtime.edit_state.input.items.len,
-            .clear,
         ),
     );
     try std.testing.expectEqualStrings("@AGENTS.md ", runtime.edit_state.input.items);
-    try runtime.insertionState().insertByte(alloc, '@', .clear);
+    try runtime.insertionState().insertByte(alloc, '@');
     try std.testing.expectEqualStrings("@AGENTS.md @", runtime.edit_state.input.items);
 }
 
@@ -3709,13 +3719,12 @@ test "unrelated file input clears the pending separator claim" {
         runtime.edit_state.input.items.len - 1,
     );
 
-    try runtime.insertionState().insertByte(alloc, 'x', .clear);
+    try runtime.insertionState().insertByte(alloc, 'x');
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .character_left,
-        .clear,
     ));
-    try runtime.insertionState().insertByte(alloc, ' ', .clear);
+    try runtime.insertionState().insertByte(alloc, ' ');
     try std.testing.expectEqualStrings("@AGENTS.md  ", runtime.edit_state.input.items);
 }
 
@@ -3830,7 +3839,6 @@ test "deleteWordLeft removes preceding word from input" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("hello world ", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, "hello world ".len), runtime.edit_state.cursor);
@@ -3838,21 +3846,18 @@ test "deleteWordLeft removes preceding word from input" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("hello ", runtime.edit_state.input.items);
 
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("", runtime.edit_state.input.items);
 
     try std.testing.expect(!runtime.deletionState(null).delete(
         alloc,
         .word_left,
-        .clear,
     ));
 }
 
@@ -3897,11 +3902,11 @@ test "bounded composer inserts and yank reject without changing owner state" {
 
     try std.testing.expectEqual(
         InsertResult.limit_exceeded,
-        try runtime.insertionState().insertByteBounded(alloc, '!', 4, .clear),
+        try runtime.insertionState().insertByteBounded(alloc, '!', 4),
     );
     try std.testing.expectEqual(
         InsertResult.limit_exceeded,
-        try runtime.insertionState().insertSliceBounded(alloc, "XY", 5, .preserve),
+        try runtime.insertionState().insertSliceBounded(alloc, "XY", 5),
     );
     try std.testing.expectEqual(
         kill_ring.YankResult{ .limit_exceeded = 2 },
@@ -3934,7 +3939,6 @@ test "bounded composer edits count registered paste backing text" {
             alloc,
             '!',
             "expanded".len,
-            .clear,
         ),
     );
     try std.testing.expectEqualStrings(placeholder, insertion.edit_state.input.items);
@@ -3987,7 +3991,6 @@ test "deleteWordLeft preserves punctuation boundaries" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("foo-", runtime.edit_state.input.items);
 }
@@ -4003,29 +4006,25 @@ test "deleteWordRight removes the next word from input" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_right,
-        .clear,
     ));
-    try std.testing.expectEqualStrings("world foo", runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(" world foo", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), runtime.edit_state.cursor);
 
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_right,
-        .clear,
     ));
-    try std.testing.expectEqualStrings("foo", runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(" foo", runtime.edit_state.input.items);
 
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings("", runtime.edit_state.input.items);
 
     try std.testing.expect(!runtime.deletionState(null).delete(
         alloc,
         .word_right,
-        .clear,
     ));
 }
 
@@ -4460,7 +4459,6 @@ test "deleteToLineStart removes only the current logical line prefix" {
     try runtime.insertionState().insertSlice(
         std.testing.allocator,
         "alpha\nleftMIDright\ngamma",
-        .preserve,
     );
     runtime.edit_state.cursor = "alpha\nleftMID".len;
 
@@ -4480,7 +4478,6 @@ test "deleteToLineEnd removes only the current logical line suffix" {
     try runtime.insertionState().insertSlice(
         std.testing.allocator,
         "alpha\nleftMIDright\ngamma",
-        .preserve,
     );
     runtime.edit_state.cursor = "alpha\nleftMID".len;
 
@@ -4497,7 +4494,7 @@ test "line deletion boundary no-ops preserve the kill ring" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
-    try runtime.insertionState().insertSlice(std.testing.allocator, "alpha\nbeta", .preserve);
+    try runtime.insertionState().insertSlice(std.testing.allocator, "alpha\nbeta");
     try runtime.kill_ring.text.appendSlice(std.testing.allocator, "existing kill");
 
     runtime.edit_state.cursor = 0;
@@ -4522,7 +4519,6 @@ test "deleteToLineEnd at non-final eol joins the next logical line" {
     try runtime.insertionState().insertSlice(
         std.testing.allocator,
         "alpha\nbeta\ngamma",
-        .preserve,
     );
     runtime.edit_state.cursor = "alpha\nbeta".len;
 
@@ -4606,19 +4602,19 @@ test "line deletion no-op preserves input state and metadata" {
     try runtime.kill_ring.text.appendSlice(alloc, "existing kill");
     try appendPastedBlockForTest(&runtime, alloc, 7, "pasted");
     try appendImageBlockForTest(&runtime, &images, alloc, 8);
-    try runtime.picker.beginModelPickerFlow(alloc, "openai/gpt-5", 3, true, false, .effort);
+    runtime.picker.effort_highlight = .auto;
+    runtime.picker.speed_highlight = "fast";
     runtime.picker.slash_completion_index = 4;
-    runtime.picker.model_completion_index = 5;
+    try runtime.picker.highlightModel(alloc, "a/model");
     runtime.picker.file_completion_index = 6;
     try std.testing.expect(!try runtime.killRingState(&images).delete(alloc, .line_start));
     try std.testing.expectEqualStrings("alpha\n[Pasted text #7, 1 line]\n[Image #8]", runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("existing kill", runtime.kill_ring.text.items);
     try std.testing.expectEqual(@as(usize, 1), runtime.entities.pasted_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 1), images.items.len);
-    try std.testing.expectEqual(picker_state.ModelPickerStage.effort, runtime.picker.model_picker_stage);
-    try std.testing.expectEqualStrings("openai/gpt-5", runtime.picker.model_picker_pending_model.items);
+    try std.testing.expect(runtime.picker.effort_highlight != null);
     try std.testing.expectEqual(@as(usize, 4), runtime.picker.slash_completion_index);
-    try std.testing.expectEqual(@as(usize, 5), runtime.picker.model_completion_index);
+    try std.testing.expect(runtime.picker.modelHighlight() != null);
     try std.testing.expectEqual(@as(usize, 6), runtime.picker.file_completion_index);
     try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.activeIndex());
     try std.testing.expectEqualStrings("draft", runtime.composer_history.draftText().?);
@@ -4668,11 +4664,11 @@ test "successful line deletion resets picker state and preserves history draft" 
     try primeComposerHistoryDraftForTest(&runtime, alloc, "draft");
     try runtime.textReplacementState().replace(alloc, "alpha\nleftMIDright\ngamma");
     runtime.edit_state.cursor = "alpha\nleftMID".len;
-    try runtime.picker.beginModelPickerFlow(alloc, "openai/gpt-5", 3, true, false, .fast);
+    runtime.picker.effort_highlight = .auto;
+    runtime.picker.speed_highlight = "fast";
     runtime.picker.file_completion_index = 6;
     try std.testing.expect(try runtime.killRingState(null).delete(alloc, .line_start));
-    try std.testing.expectEqual(picker_state.ModelPickerStage.model, runtime.picker.model_picker_stage);
-    try std.testing.expect(!runtime.picker.hasPendingModelPickerSelection());
+    try std.testing.expect(runtime.picker.effort_highlight == null);
     try std.testing.expectEqual(@as(usize, 0), runtime.picker.file_completion_index);
     try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.activeIndex());
     try std.testing.expectEqualStrings("draft", runtime.composer_history.draftText().?);
@@ -5003,12 +4999,12 @@ test "composer insertion inserts at cursor and advances" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
-    try runtime.insertionState().insertSlice(std.testing.allocator, "abc", .preserve);
+    try runtime.insertionState().insertSlice(std.testing.allocator, "abc");
     try std.testing.expectEqualStrings("abc", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 3), runtime.edit_state.cursor);
 
     runtime.edit_state.cursor = 2;
-    try runtime.insertionState().insertSlice(std.testing.allocator, "xy", .preserve);
+    try runtime.insertionState().insertSlice(std.testing.allocator, "xy");
     try std.testing.expectEqualStrings("abxyc", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 4), runtime.edit_state.cursor);
 }

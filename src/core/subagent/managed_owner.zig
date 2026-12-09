@@ -40,6 +40,18 @@ const Slot = struct {
     metrics: live_metrics.LiveMetrics = .{},
     cancel: std.atomic.Value(bool) = .init(false),
     shutdown: std.atomic.Value(bool) = .init(false),
+    /// Set by a stop, a cancel, or a close of the slot's work, never by a
+    /// shutdown, and cleared only when the host chooses the next work
+    /// (`markNext`). Each turn of the work keeps it, also one that begins
+    /// after it, while the worker's own flag clears as each turn begins; the
+    /// child's log keeps the cancel by it (D108). The slot outlives every
+    /// session and turn of its works, which read it (`TurnContext.durable_cancel`).
+    durable_cancel: std.atomic.Value(bool) = .init(false),
+    /// Where a hosted work's own prompt turn is, which a stop of the work
+    /// stops, and no other turn of the child's agent (`stopHostedTurn`).
+    /// A plain run's worker runs only its work, so it is not used there.
+    /// Guarded by the owner's lock.
+    prompt_turn: PromptTurn = .not_queued,
     /// Set by the parent's `stop`, so the end owes no report.
     stopped_by_parent: bool = false,
     /// Set when the user stops the turn on the child's screen, so its
@@ -210,8 +222,8 @@ pub const WorkEnd = struct {
     }
 
     /// How many of the parent's messages a work that never began carried: 0
-    /// for a continuation of a turn the upgrade restart stopped, which
-    /// carries none.
+    /// for a continuation of a turn that fx's restart or close stopped,
+    /// which carries none.
     pub fn startMessages(self: *const WorkEnd) usize {
         return self.end.unrun_messages orelse 1;
     }
@@ -627,6 +639,8 @@ pub const Owner = struct {
             if (!std.mem.eql(u8, slot.child_id, child_id) or slot.completion != .running) continue;
             self.dropSettledFeedbackLocked(slot.child_id);
             slot.cancel.store(false, .seq_cst);
+            slot.durable_cancel.store(false, .seq_cst);
+            slot.prompt_turn = .not_queued;
             slot.stopped_by_parent = false;
             slot.stopped_by_user = false;
             slot.closed_by_user = false;
@@ -838,7 +852,7 @@ pub const Owner = struct {
             slot.stopped_by_user = true;
             slot.closed_by_user = true;
             slot.cancel.store(true, .seq_cst);
-            stopTurn(slot, .cancel);
+            stopTurn(slot, .cancel, true);
             return true;
         }
         return false;
@@ -872,7 +886,7 @@ pub const Owner = struct {
             // unread messages dropped, so it counts none of them here.
             slot.stopped_by_parent = true;
             slot.cancel.store(true, .seq_cst);
-            stopTurn(slot, .cancel);
+            stopTurn(slot, .cancel, true);
             // Dropped and counted after the cancel, in the worker's one hold of
             // its lock, so no step of the turn reads one of them any more
             // (`StopMessage.tla` CountedNeverRead), and a user's stop that comes
@@ -944,7 +958,7 @@ pub const Owner = struct {
             if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
             if (slot.completion != .running) return;
             slot.cancel.store(true, .seq_cst);
-            stopTurn(slot, .cancel);
+            stopTurn(slot, .cancel, true);
             return;
         }
         return error.ChildUnavailable;
@@ -999,7 +1013,7 @@ pub const Owner = struct {
                     candidate.cancel.store(true, .seq_cst);
                     if (end == .interrupted) candidate.shutdown.store(true, .seq_cst);
                     // Stop approval waits without changing explicit cancellation to interruption.
-                    stopTurn(candidate, .shutdown);
+                    stopTurn(candidate, .shutdown, end == .cancelled);
                 }
                 candidate.waiters += 1;
                 self.waiters_changed.broadcast(io_mod.getIo());
@@ -1044,7 +1058,7 @@ pub const Owner = struct {
         for (self.slots.items) |slot| {
             slot.shutdown.store(true, .seq_cst);
             slot.cancel.store(true, .seq_cst);
-            stopTurn(slot, .shutdown);
+            stopTurn(slot, .shutdown, false);
         }
         self.mutex.unlock(io_mod.getIo());
 
@@ -1244,19 +1258,6 @@ fn waitForCancel(slot: *Slot) !void {
     }
 }
 
-/// Waits until `worker` was asked to stop, on its own signal:
-/// `WorkerRuntime.requestStop` sets `worker_stop_requested` under the
-/// worker's lock and broadcasts `worker_cond`.
-fn waitForStopRequest(worker: *worker_runtime.WorkerRuntime) !void {
-    const io = io_mod.getIo();
-    const deadline = test_wait_limit.toDeadline(io);
-    worker.worker_mutex.lockUncancelable(io);
-    defer worker.worker_mutex.unlock(io);
-    while (!worker.worker_stop_requested) {
-        worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch return waitRanOut(error.StopNeverRequested, "the slot's worker was asked to stop");
-    }
-}
-
 /// Waits until `slot` has `count` waiters, on `Owner.waiters_changed`.
 fn waitForWaiters(slot: *Slot, count: usize) !void {
     const owner = slot.owner;
@@ -1354,18 +1355,158 @@ test "a stop or cancel of a child's work keeps its cancel in the child's log, an
         var cancelled = worker_runtime.WorkerRuntime{};
         defer cancelled.deinit(alloc);
         var child_id = "child".*;
-        var slot: Slot = .{ .owner = &owner, .child_id = &child_id, .worker = &cancelled, .work_id = "work", .hosted = hosted };
-        stopTurn(&slot, .cancel);
+        // A hosted work's stop reaches its own named turn, which runs.
+        var slot: Slot = .{ .owner = &owner, .child_id = &child_id, .worker = &cancelled, .work_id = "work", .hosted = hosted, .prompt_turn = .{ .id = 9 } };
+        if (hosted) try std.testing.expect(cancelled.beginDirectProcessing(9));
+        stopTurn(&slot, .cancel, true);
         try std.testing.expect(cancelled.cancel_intent.load(.seq_cst));
         try std.testing.expect(cancelled.isTurnCancelRequested());
 
         var shut = worker_runtime.WorkerRuntime{};
         defer shut.deinit(alloc);
         slot.worker = &shut;
-        stopTurn(&slot, .shutdown);
+        if (hosted) try std.testing.expect(shut.beginDirectProcessing(9));
+        stopTurn(&slot, .shutdown, false);
         try std.testing.expect(!shut.cancel_intent.load(.seq_cst));
         try std.testing.expect(shut.isCancelRequested());
     }
+}
+
+test "a stop of a child's work that lands before its turn begins is kept for that turn, until the next work (D108)" {
+    const alloc = std.testing.allocator;
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    defer owner.deinit();
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .worker = &worker, .work_id = "work" };
+    try owner.slots.append(alloc, slot);
+
+    // The worker attached, and the parent's stop came before the turn began.
+    try std.testing.expect(owner.stop("child") != null);
+    try std.testing.expect(worker.beginDirectProcessing(1));
+    // The turn's start clears the worker's own flag; the work's, which the
+    // child's session marks by (`TurnContext.durable_cancel`), stays.
+    try std.testing.expect(!worker.cancel_intent.load(.seq_cst));
+    try std.testing.expect(slot.durable_cancel.load(.seq_cst));
+    worker.finishProcessing();
+
+    // The work ended, and the host chose the slot's next work.
+    slot.ended = true;
+    owner.markNext("child", 1);
+    try std.testing.expect(!slot.durable_cancel.load(.seq_cst));
+
+    // A shutdown is not the work's cancel.
+    slot.shutdown.store(true, .seq_cst);
+    slot.cancel.store(true, .seq_cst);
+    owner.mutex.lockUncancelable(io_mod.getIo());
+    stopTurn(slot, .shutdown, false);
+    owner.mutex.unlock(io_mod.getIo());
+    try std.testing.expect(!slot.durable_cancel.load(.seq_cst));
+}
+
+fn postTestPrompt(alloc: Allocator, worker: *worker_runtime.WorkerRuntime, text: []const u8, turn_id: u64) !void {
+    try worker.postMail(alloc, .{
+        .author = .parent,
+        .prompt = try alloc.dupe(u8, text),
+        .images = &.{},
+        .model = try alloc.dupe(u8, "test-model"),
+        .api_key = try alloc.dupe(u8, "test-key"),
+        .permission_mode = .auto,
+        .history = try alloc.alloc(types.HistoryTurn, 0),
+        .grants = try alloc.alloc(types.PermissionGrant, 0),
+        .turn_id = turn_id,
+    });
+}
+
+test "a stop of a hosted work whose start failed before its prompt was queued leaves the child's next turn alone (R2.4)" {
+    const alloc = std.testing.allocator;
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    defer owner.deinit();
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .worker = &worker, .work_id = "work", .hosted = true, .unstarted = 1 };
+    try owner.slots.append(alloc, slot);
+
+    // `tests/tla/subagent/TurnStop.tla` StopOnlyItsTurn: the host begins the
+    // work's start, the parent stops it, and the start fails before the
+    // work's prompt is queued.
+    try std.testing.expect(hostedTurnBegins(slot));
+    try std.testing.expect(owner.stop("child") != null);
+    // The child's next turn is another work's, or one the person typed.
+    try postTestPrompt(alloc, &worker, "a later work", 12);
+    const later = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer worker_runtime.freeWorkItem(alloc, later);
+    try std.testing.expect(!worker.isCancelRequested());
+    try std.testing.expect(!worker.cancel_intent.load(.seq_cst));
+    worker.finishProcessing();
+}
+
+test "a parent's stop of a hosted work stops the work's own prompt turn from its take, and no other turn of the child's (R2.4, D108)" {
+    const alloc = std.testing.allocator;
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    defer owner.deinit();
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .worker = &worker, .work_id = "work", .hosted = true, .unstarted = 1 };
+    try owner.slots.append(alloc, slot);
+
+    // `tests/tla/subagent/TurnStop.tla` StopOnlyItsTurn, StopReachesItsTurn.
+    // The person's own turn runs on the child's agent.
+    try postTestPrompt(alloc, &worker, "the person's turn", 10);
+    const typed = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer worker_runtime.freeWorkItem(alloc, typed);
+    // The host starts the work, the parent's stop comes while the start
+    // builds its prompt, and the start queues it behind that turn.
+    try std.testing.expect(hostedTurnBegins(slot));
+    try std.testing.expect(owner.stop("child") != null);
+    hostedPromptNamed(slot, 11);
+    try postTestPrompt(alloc, &worker, "the work", 11);
+    hostedTurnTaken(slot);
+    // The person's turn goes on.
+    try std.testing.expect(!worker.isCancelRequested());
+    worker.finishProcessing();
+    const taken = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer worker_runtime.freeWorkItem(alloc, taken);
+    // The work's turn is cancelled from its first step, before any request,
+    // and its log keeps the stop.
+    try std.testing.expect(worker.isCancelRequested());
+    try std.testing.expect(worker.isTurnCancelRequested());
+    try std.testing.expect(worker.cancel_intent.load(.seq_cst));
+    worker.finishProcessing();
+
+    // The next turn is not the stopped work's, and begins as any turn does.
+    try postTestPrompt(alloc, &worker, "a later turn", 12);
+    const later = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer worker_runtime.freeWorkItem(alloc, later);
+    try std.testing.expect(!worker.isCancelRequested());
+    try std.testing.expect(!worker.cancel_intent.load(.seq_cst));
+    worker.finishProcessing();
+}
+
+test "a parent's stop of a hosted work whose prompt turn runs cancels that turn (R2.4, D108)" {
+    const alloc = std.testing.allocator;
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    defer owner.deinit();
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .worker = &worker, .work_id = "work", .hosted = true, .unstarted = 1 };
+    try owner.slots.append(alloc, slot);
+
+    try std.testing.expect(hostedTurnBegins(slot));
+    hostedPromptNamed(slot, 11);
+    try postTestPrompt(alloc, &worker, "the work", 11);
+    hostedTurnTaken(slot);
+    const taken = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer worker_runtime.freeWorkItem(alloc, taken);
+    try std.testing.expect(!worker.isCancelRequested());
+    try std.testing.expect(owner.stop("child") != null);
+    try std.testing.expect(worker.isTurnCancelRequested());
+    try std.testing.expect(worker.cancel_intent.load(.seq_cst));
+    worker.finishProcessing();
 }
 
 test "child feedback deduplicates operations and bounds queued receipts" {
@@ -1537,6 +1678,7 @@ test "a work's start is in flight from the host's choice until its turn begins o
     // it, a start that fails is still in flight.
     try std.testing.expect(hostedTurnBegins(slot));
     try std.testing.expect(owner.startInFlight());
+    hostedPromptNamed(slot, 5);
     hostedTurnTaken(slot);
     try std.testing.expect(!owner.startInFlight());
 
@@ -1810,6 +1952,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     turn.phase_fn = Owner.phaseTransition;
     turn.begin_context = slot;
     turn.begin_fn = hostedTurnBegins;
+    turn.named_fn = hostedPromptNamed;
     turn.taken_fn = hostedTurnTaken;
     // A run main started is noted, whether this host runs the turn in a session
     // of its own (fx ask, ACP) or on the child's agent (the app). A turn the
@@ -1822,6 +1965,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
         }
     }
     turn.live_metrics = &slot.metrics;
+    turn.durable_cancel = &slot.durable_cancel;
     // The interactive app runs the turn on the child's own agent. Bound before
     // `slot.worker` is read, so cancel, steering, and approvals reach it.
     owner.services.bind(&turn, &slot.cancel) catch |err| return if (err == error.Cancelled) .{
@@ -1849,7 +1993,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     slot.begun_messages = 0;
     slot.work_id = turn.active_work_id;
     owner.noteStartChange();
-    if (slot.cancel.load(.seq_cst)) stopTurn(slot, .shutdown);
+    if (slot.cancel.load(.seq_cst)) stopTurn(slot, .shutdown, false);
     owner.mutex.unlock(io_mod.getIo());
     turn.approval_worker_route = workerRoute(slot);
     defer detachWorker(slot, &snapshot.active);
@@ -2185,9 +2329,13 @@ fn detachWorker(slot: *Slot, active: *const child_state.ActiveWork) void {
     if (slot.worker) |worker| {
         keepLeftovers(owner.alloc, slot, worker, active);
         worker.watchTurnBegins(null);
+        // A stop of a turn that never began, as when the start failed after
+        // its prompt was queued, stops no later turn.
+        if (slot.prompt_turn == .id) worker.forgetTurnStop(slot.prompt_turn.id);
     }
     slot.worker = null;
     slot.hosted = false;
+    slot.prompt_turn = .not_queued;
     slot.work_id = null;
     owner.noteStartChange();
     owner.mutex.unlock(io_mod.getIo());
@@ -2207,36 +2355,100 @@ fn hostedTurnBegins(raw: *anyopaque) bool {
     if (slot.cancel.load(.seq_cst)) return false;
     slot.begun_messages = slot.unstarted;
     slot.unstarted = 0;
+    // The host queues the work's prompt next: a stop until it names that
+    // prompt waits for it (`hostedTurnTaken`).
+    slot.prompt_turn = .queueing;
     return true;
 }
 
+/// The host built the hosted work's prompt as turn `prompt_turn_id`, and the
+/// child's worker does not have it yet (`execution.TurnContext.hostedPromptNamed`):
+/// from here on a stop of the work stops that turn and no other. The first
+/// prompt the start builds is the work's. A stop that came while the start
+/// queued it makes that turn begin stopped.
+fn hostedPromptNamed(raw: *anyopaque, prompt_turn_id: u64) void {
+    const slot: *Slot = @ptrCast(@alignCast(raw));
+    const owner = slot.owner;
+    owner.mutex.lockUncancelable(io_mod.getIo());
+    defer owner.mutex.unlock(io_mod.getIo());
+    if (slot.prompt_turn != .queueing) return;
+    slot.prompt_turn = .{ .id = prompt_turn_id };
+    const worker = slot.worker orelse return;
+    if (slot.cancel.load(.seq_cst)) stopHostedTurn(slot, worker, slot.durable_cancel.load(.seq_cst));
+}
+
 /// The child's worker took the hosted turn
-/// (`execution.TurnContext.hostedTurnTaken`), so it has begun.
+/// (`execution.TurnContext.hostedTurnTaken`), so it has begun. A host that
+/// named no prompt leaves the turn unnamed: a stop then cancels the turn
+/// that runs, and one that came first does so now.
 fn hostedTurnTaken(raw: *anyopaque) void {
     const slot: *Slot = @ptrCast(@alignCast(raw));
     const owner = slot.owner;
     owner.mutex.lockUncancelable(io_mod.getIo());
     defer owner.mutex.unlock(io_mod.getIo());
     slot.turn_begun = true;
+    if (slot.prompt_turn != .queueing) return;
+    slot.prompt_turn = .unnamed;
+    const worker = slot.worker orelse return;
+    if (slot.cancel.load(.seq_cst)) stopHostedTurn(slot, worker, slot.durable_cancel.load(.seq_cst));
 }
 
+/// Where a hosted work's own prompt turn is on the child's agent.
+const PromptTurn = union(enum) {
+    /// No prompt of the work's is queued: the start reads `cancel` before
+    /// it queues one (`hostedTurnBegins`).
+    not_queued,
+    /// The start is building the prompt: it reads `cancel` once it names
+    /// the prompt (`hostedPromptNamed`).
+    queueing,
+    /// The work's prompt turn.
+    id: u64,
+    /// The host started the turn but named no prompt: a stop cancels the
+    /// running turn, as it did before turns had names.
+    unnamed,
+};
+
 /// Stops the slot's turn: `.cancel` interrupts it, and `.shutdown` also ends
-/// its approval waits. A hosted turn's worker runs the child's later turns
-/// too, so either one cancels the turn and declines a pending approval
-/// instead.
+/// its approval waits. `durable` is a stop, a cancel, or a close of the work,
+/// which the child's own log keeps, never a shutdown (D108). A plain run's
+/// worker runs only this work, and its turn reads `cancel` as it begins
+/// (`agent_adapter.run`). A hosted work's turn is one of the child's agent's
+/// turns, so the stop reaches that turn alone (`stopHostedTurn`).
 /// Call with the owner's lock held.
-fn stopTurn(slot: *Slot, how: enum { cancel, shutdown }) void {
+fn stopTurn(slot: *Slot, how: enum { cancel, shutdown }, durable: bool) void {
     // Every stop changes what a message waiting for this work's start reads,
     // a work with no worker yet too.
     slot.owner.noteStartChange();
+    if (durable) slot.durable_cancel.store(true, .seq_cst);
     const worker = slot.worker orelse return;
-    // A stop or a cancel of the child's work is one the child's own log
-    // keeps, so no later start continues the turn; a shutdown is not (D108).
-    if (how == .cancel) worker.noteDurableCancel();
-    if (slot.hosted) return worker.requestTurnCancel();
+    if (slot.hosted) return stopHostedTurn(slot, worker, durable);
+    if (durable) worker.noteDurableCancel();
     switch (how) {
         .cancel => worker.requestCancel(),
         .shutdown => worker.requestShutdown(),
+    }
+}
+
+/// Stops a hosted work's own prompt turn: cancels it while it runs, or makes
+/// it, and no other turn, begin stopped (`WorkerRuntime.stopTurnById`). A
+/// cancel declines the turn's pending approval too. Before the work's prompt
+/// is named, its start reads `cancel` instead (`tests/tla/subagent/TurnStop.tla`
+/// StopOnlyItsTurn, StopReachesItsTurn). Call with the owner's lock held.
+fn stopHostedTurn(slot: *Slot, worker: *worker_runtime.WorkerRuntime, durable: bool) void {
+    const turn_id = switch (slot.prompt_turn) {
+        .not_queued, .queueing => return,
+        .unnamed => {
+            if (durable) worker.noteDurableCancel();
+            return worker.requestTurnCancel();
+        },
+        .id => |id| id,
+    };
+    switch (worker.stopTurnById(turn_id, if (durable) .kept_in_log else .not_kept)) {
+        .before_start => {},
+        .running => {
+            if (durable) worker.noteDurableCancel();
+            worker.requestTurnCancel();
+        },
     }
 }
 
@@ -2438,6 +2650,21 @@ test "managed owner cancellation join reaches worker attached after cancellation
     try testCancellationJoin(.before_attachment, .cancel);
 }
 
+/// Waits until `worker` was asked to stop, on its own signal:
+/// `WorkerRuntime.requestStop` sets `worker_stop_requested` under the
+/// worker's lock and broadcasts `worker_cond`. It waits on the condition
+/// itself, as a test may (`scripts/check-worker-wait-boundary.sh`), so it
+/// stays below the file's first test.
+fn waitForStopRequest(worker: *worker_runtime.WorkerRuntime) !void {
+    const io = io_mod.getIo();
+    const deadline = test_wait_limit.toDeadline(io);
+    worker.worker_mutex.lockUncancelable(io);
+    defer worker.worker_mutex.unlock(io);
+    while (!worker.worker_stop_requested) {
+        worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch return waitRanOut(error.StopNeverRequested, "the slot's worker was asked to stop");
+    }
+}
+
 test "managed owner interrupts a turn that waits on an approval, which ends the work interrupted" {
     try testCancellationJoin(.pending, .interrupt);
 }
@@ -2536,7 +2763,7 @@ const CancellationJoinTest = struct {
         self.owner.mutex.lockUncancelable(io_mod.getIo());
         defer self.owner.mutex.unlock(io_mod.getIo());
         self.slot.cancel.store(true, .seq_cst);
-        stopTurn(self.slot, .shutdown);
+        stopTurn(self.slot, .shutdown, false);
     }
 
     fn wait(event: *std.Io.Event) !void {

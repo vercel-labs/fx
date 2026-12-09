@@ -417,9 +417,13 @@ test "a dev manifest keeps the largest u32 build number and ignores one past i64
     try std.testing.expectEqual(@as(u32, 0), past_i64.build());
 }
 
+/// The most bytes of an input that `fuzzDevManifest` reads. A saved input past it
+/// reads as empty.
+const dev_manifest_buffer_bytes = max_manifest_bytes + 64;
+
 fn fuzzDevManifest(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [max_manifest_bytes + 64]u8 = undefined;
+    var buffer: [dev_manifest_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var target = Target.parseDevManifest(alloc, bytes) catch |err| switch (err) {
         error.ManifestTooLarge => return std.testing.expect(bytes.len > max_manifest_bytes),
@@ -480,8 +484,8 @@ test "a stable latest.txt parses into a safe target or is refused on fuzzed byte
     });
 }
 
-test "every saved input of the stable_target fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").stable_target);
+test "every saved input of the stable_target fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").stable_target, max_latest_version_bytes);
 }
 
 test "a dev manifest parses into a safe target or is refused on fuzzed bytes" {
@@ -498,6 +502,6 @@ test "a dev manifest parses into a safe target or is refused on fuzzed bytes" {
     });
 }
 
-test "every saved input of the dev_manifest fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").dev_manifest);
+test "every saved input of the dev_manifest fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").dev_manifest, dev_manifest_buffer_bytes);
 }

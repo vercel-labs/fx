@@ -31,6 +31,7 @@ const permissions = @import("../permissions/permissions.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const types = @import("../shared/types.zig");
+const session_codec = @import("../session/session_codec.zig");
 const auto_upgrade = @import("../upgrade/auto_upgrade.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const core_input_runtime = @import("../input/runtime.zig");
@@ -152,6 +153,7 @@ fn BootstrapDeps(comptime App: type) type {
         const WelcomeMessageFn = *const fn (Allocator) anyerror![]u8;
         const BeginFreshPersistedSessionFn = *const fn (*App) anyerror!void;
         const EnableSessionStoresFn = *const fn (*App) void;
+        const FinishLaunchViewportFn = *const fn (*App, LaunchRows) anyerror!void;
         bootstrap_interactive_app: BootstrapInteractiveAppFn,
         configure_session_preferences: ConfigureSessionPreferencesFn,
         initialize_persistence: InitializePersistenceFn,
@@ -161,8 +163,24 @@ fn BootstrapDeps(comptime App: type) type {
         welcome_message: WelcomeMessageFn,
         begin_fresh_persisted_session: BeginFreshPersistedSessionFn,
         enable_session_stores: EnableSessionStoresFn,
+        /// Places fx's first row right before the first frame
+        /// (`app_lifecycle.finishLaunchViewport`).
+        finish_launch_viewport: FinishLaunchViewportFn,
         terminal_title: host.TerminalTitle,
     };
+}
+
+/// The rows the launch keeps free below fx's first row.
+const LaunchRows = struct {
+    startup_min_body_rows: u16,
+    takes_over_screen: bool,
+};
+
+/// The input runtime's launch cursor, for an app that has one.
+fn launchCursorOf(app: anytype) ?*shell_runtime.launch_cursor.LaunchCursor {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "terminal_input_runtime")) return null;
+    return &app.terminal_input_runtime.terminal_launch_cursor;
 }
 
 pub fn Runtime(comptime App: type) type {
@@ -223,12 +241,24 @@ pub fn Runtime(comptime App: type) type {
                 .welcome_message = welcomeMessageDefault,
                 .begin_fresh_persisted_session = beginFreshPersistedSessionDefault,
                 .enable_session_stores = enableSessionStoresDefault,
+                .finish_launch_viewport = finishLaunchViewportDefault,
                 .terminal_title = capability_providers.terminal_title,
             };
         }
 
         fn bootstrapInteractiveAppDefault(cfg: app_lifecycle.BootstrapConfig) !startup_state.StartupState {
             return app_lifecycle.bootstrapInteractiveApp(cfg);
+        }
+
+        fn finishLaunchViewportDefault(app: *App, rows: LaunchRows) !void {
+            try app_lifecycle.finishLaunchViewport(.{
+                .terminal = &app.terminal,
+                .shell = &app.shell,
+                .metrics = &app.metrics,
+                .launch_cursor = launchCursorOf(app),
+                .startup_min_body_rows = rows.startup_min_body_rows,
+                .takes_over_screen = rows.takes_over_screen,
+            });
         }
 
         fn initializePersistenceDefault(
@@ -427,6 +457,10 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             errdefer app.deinit();
 
+            const launch_rows: LaunchRows = .{
+                .startup_min_body_rows = if (app.requested_resume != null) 0 else ui_render.welcome_message_reserved_rows,
+                .takes_over_screen = launch_overrides.upgrade_relaunch,
+            };
             var startup = try deps.bootstrap_interactive_app(.{
                 .alloc = app.alloc,
                 .terminal = &app.terminal,
@@ -434,8 +468,7 @@ pub fn Runtime(comptime App: type) type {
                 .metrics = &app.metrics,
                 .terminal_title = deps.terminal_title,
                 .footer_rows = footer_rows,
-                .startup_min_body_rows = if (app.requested_resume != null) 0 else ui_render.welcome_message_reserved_rows,
-                .takes_over_screen = launch_overrides.upgrade_relaunch,
+                .launch_cursor = launchCursorOf(app),
                 .default_model = default_model,
                 .default_agent_step_limit = default_agent_step_limit,
                 .secret_store = if (comptime @hasDecl(App, "secretStore"))
@@ -512,6 +545,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
                 // Own theme protocol bytes even under FX_THEME; probing stays gated.
                 app.terminal_input_runtime.terminal_theme_monitor.start();
+                // tmux answers the color-scheme report from its pane's
+                // background, which fx's own OSC 11 sets.
+                app.terminal_input_runtime.terminal_theme_monitor.report_follows_background = shared_io.getenv("TMUX") != null;
                 if (startup.theme_monitor_enabled) {
                     app.terminal.enableThemeNotifications() catch |err| {
                         debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
@@ -543,8 +579,12 @@ pub fn Runtime(comptime App: type) type {
                 try provider_runtime.replaceModel(app, selected_model);
             }
             const active_model = provider_runtime.modelOf(app, agent);
-            // Per-launch --effort/--fast flags shape runtime state only; the
-            // configured and stored preferences keep their pre-flag values.
+            // What the launch's flags chose is the person's choice for every
+            // session it starts or resumes, and each saves it, as fx ask's
+            // flags are (`session_codec.runChoices`). Borrows the models.
+            const launch_choices = session_codec.runChoices(launchRunValues(launch_overrides, &startup, active_model));
+            // The configured preferences keep their pre-flag values; the flags
+            // reach the sessions through `launch_choices`.
             const persisted_effort = startup.effort;
             const persisted_fast_mode = startup.fast_mode;
             const persisted_ultrafast_mode = startup.configured_ultrafast_mode;
@@ -567,11 +607,15 @@ pub fn Runtime(comptime App: type) type {
                 launch_overrides.fast,
                 launch_overrides.provider,
             );
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                try app_session_runtime.Runtime(App).adoptLaunchChoices(app, agent, launch_choices);
+            }
             if (comptime @hasField(App, "token_pass_check")) {
                 app.token_pass_check.start_model_source = startup.model_source;
             }
             // Every later instance starts from what the first did.
             if (comptime @hasField(App, "instances")) {
+                try app.instances.seed.captureLaunchChoices(app.alloc, launch_choices);
                 try app.instances.seed.capturePreferences(
                     app.alloc,
                     startup.provider,
@@ -738,6 +782,16 @@ pub fn Runtime(comptime App: type) type {
             if (startup.theme_notice) |body| {
                 try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
             }
+            if (launch_choices.provider_not_kept) |not_kept| {
+                const body = try not_kept.text(app.alloc);
+                defer app.alloc.free(body);
+                try app.writeDomainNotice(.{ .topic = "session", .tone = .warning, .body = body }, true);
+            }
+            if (launch_choices.model_not_kept) |not_kept| {
+                const body = try not_kept.text(app.alloc);
+                defer app.alloc.free(body);
+                try app.writeDomainNotice(.{ .topic = "session", .tone = .warning, .body = body }, true);
+            }
             {
                 var detail_writer: std.Io.Writer.Allocating = .init(app.alloc);
                 defer detail_writer.deinit();
@@ -806,9 +860,42 @@ pub fn Runtime(comptime App: type) type {
                 app_session_runtime.Runtime(App).syncTerminalTitleWith(app, agent, deps.terminal_title);
             }
 
+            // Read only now, so the terminal answers the launch cursor query
+            // while the session loads (`app_lifecycle.finishLaunchViewport`).
+            try deps.finish_launch_viewport(app, launch_rows);
             app.shell.render_requests.request(.first_frame);
         }
     };
+}
+
+/// What a terminal launch runs with, each value with where it came from, for
+/// `session_codec.runChoices`: a flag, the launch profile, or the
+/// environment. `overrides` is the bootstrap's `LaunchOverrides`. Borrows from
+/// `overrides`, `startup`, and `active_model`.
+fn launchRunValues(overrides: anytype, startup: *const startup_state.StartupState, active_model: []const u8) session_codec.RunValues {
+    var values: session_codec.RunValues = .{ .durable_provider_model = startup.durable_provider_model };
+    // The run's provider always goes with its source, as fx ask's does: a
+    // flagged model is kept only with the provider it runs on. A session the
+    // launch resumes runs on its own provider instead (`resumedLaunchChoices`).
+    values.provider = .{
+        .value = startup.provider,
+        .source = if (overrides.provider != null)
+            .flag
+        else if (config_runtime.providerEnvOverride() != null)
+            .env
+        else
+            // The settings files' provider, or fx's default when they name none.
+            .settings,
+    };
+    if (overrides.model != null) {
+        values.model = .{ .value = active_model, .source = if (overrides.model_from_profile) .profile else .flag };
+    } else if (startup.model_source == .process_override) {
+        values.model = .{ .value = active_model, .source = .env };
+    }
+    if (overrides.effort) |effort| values.effort = .{ .value = effort, .source = if (overrides.effort_from_profile) .profile else .flag };
+    if (overrides.fast) |fast| values.fast_mode = .{ .value = fast, .source = .flag };
+    if (overrides.ultrafast) |ultrafast| values.ultrafast_mode = .{ .value = ultrafast, .source = .flag };
+    return values;
 }
 
 const TestCapture = struct {
@@ -1007,6 +1094,7 @@ fn testDeps() BootstrapDeps(TestApp) {
         .welcome_message = welcomeMessageForTest,
         .begin_fresh_persisted_session = beginFreshPersistedSessionForTest,
         .enable_session_stores = enableSessionStoresForTest,
+        .finish_launch_viewport = finishLaunchViewportForTest,
         .terminal_title = .{
             .set_fn = setTerminalTitleLabelForTest,
             .clear_fn = clearTerminalTitleForTest,
@@ -1018,7 +1106,6 @@ fn bootstrapInteractiveAppForTest(cfg: app_lifecycle.BootstrapConfig) !startup_s
     const capture = active_capture.?;
     capture.bootstrap_calls += 1;
     capture.footer_rows = cfg.footer_rows;
-    capture.startup_min_body_rows = cfg.startup_min_body_rows;
     capture.default_model = cfg.default_model;
     capture.default_agent_step_limit = cfg.default_agent_step_limit;
     capture.fx_version = cfg.fx_version;
@@ -1103,6 +1190,14 @@ fn initializePersistenceForTest(
 ) !void {
     _ = app;
     active_capture.?.initialize_required = required;
+    active_capture.?.recordEvent("persistence");
+}
+
+fn finishLaunchViewportForTest(app: *TestApp, rows: LaunchRows) !void {
+    _ = app;
+    const capture = active_capture.?;
+    capture.startup_min_body_rows = rows.startup_min_body_rows;
+    capture.recordEvent("launch_viewport");
 }
 
 fn loadSkillsForTest(
@@ -1282,6 +1377,17 @@ test "app_bootstrap_runtime applies interactive launch flag overrides" {
     try std.testing.expect(capture.effort_process_override.?.eql(types.ReasoningEffort.literal("low")));
     try std.testing.expectEqual(@as(?bool, true), capture.fast_process_override);
     try std.testing.expectEqual(@as(?model_provider.ProviderId, null), capture.provider_process_override);
+    // The flags are the person's choices for the sessions this launch opens;
+    // its --effort waits for a turn's check, and its --model for the
+    // catalog, before a session keeps them.
+    const persistence = &app.agent().session_persistence;
+    try std.testing.expect(persistence.launch_choices.pair == null);
+    try std.testing.expectEqualStrings("launch-model", persistence.launch_pair_choice.?.model);
+    try std.testing.expectEqual(@as(?bool, true), persistence.launch_choices.fast_mode);
+    try std.testing.expectEqual(@as(?bool, false), persistence.launch_choices.ultrafast_mode);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), persistence.launch_choices.effort);
+    try std.testing.expect(persistence.launch_effort_choice.?.eql(types.ReasoningEffort.literal("low")));
+    try std.testing.expectEqualStrings("launch-model", app.instances.seed.launch_choices.pair.?.model);
 }
 
 test "app_bootstrap_runtime applies provider routing launch overrides" {
@@ -1377,14 +1483,17 @@ test "app_bootstrap_runtime transfers startup state and starts a fresh session" 
     try std.testing.expectEqual(@as(usize, 1), capture.load_skills_workspace_root_count);
     try std.testing.expectEqual(@as(usize, 1), capture.load_skills_global_root_count);
     const events = capture.eventSlice();
-    try std.testing.expectEqual(@as(usize, 6), events.len);
-    try std.testing.expectEqualStrings("load_skills", events[0]);
-    try std.testing.expectEqualStrings("welcome", events[1]);
-    // The session's full-only assembly notice, right after the welcome.
+    try std.testing.expectEqual(@as(usize, 8), events.len);
+    try std.testing.expectEqualStrings("persistence", events[0]);
+    try std.testing.expectEqualStrings("load_skills", events[1]);
     try std.testing.expectEqualStrings("welcome", events[2]);
-    try std.testing.expectEqualStrings("begin_fresh", events[3]);
-    try std.testing.expectEqualStrings("enable_stores", events[4]);
-    try std.testing.expectEqualStrings("title", events[5]);
+    // The session's full-only assembly notice, right after the welcome.
+    try std.testing.expectEqualStrings("welcome", events[3]);
+    try std.testing.expectEqualStrings("begin_fresh", events[4]);
+    try std.testing.expectEqualStrings("enable_stores", events[5]);
+    try std.testing.expectEqualStrings("title", events[6]);
+    // fx's first row is placed last, right before the first frame.
+    try std.testing.expectEqualStrings("launch_viewport", events[7]);
     try std.testing.expectEqual(@as(usize, 1), capture.begin_calls);
     try std.testing.expectEqual(@as(usize, 1), capture.enable_calls);
     try std.testing.expectEqualStrings("fx v" ++ build_options.app_version ++ " | workspace", capture.titleText());
@@ -1486,9 +1595,11 @@ test "app_bootstrap_runtime defers requested session loading until after bootstr
     try std.testing.expectEqualStrings("", app.transcript.items);
     try std.testing.expect(!app.transcript_recorded);
     const events = capture.eventSlice();
+    // The launch cursor answer is read after the session loads, so the
+    // terminal answers while it does.
     try std.testing.expectEqualSlices(
         []const u8,
-        &.{"load_skills"},
+        &.{ "persistence", "load_skills", "launch_viewport" },
         events,
     );
 }
@@ -1506,8 +1617,10 @@ test "app_bootstrap_runtime renders startup notices without a resume cache" {
     try std.testing.expectEqualSlices(
         []const u8,
         &.{
+            "persistence",
             "load_skills",
             "welcome",
+            "launch_viewport",
         },
         capture.eventSlice(),
     );
@@ -1678,4 +1791,8 @@ test "app_bootstrap_runtime keeps launch profile model for main agent while keep
     try std.testing.expectEqual(config_runtime.ModelSource.compiled_default, app.instances.seed.model_source);
     try std.testing.expectEqualStrings("model-x", app.instances.seed.selected_model);
     try std.testing.expectEqual(@as(?[]const u8, null), app.instances.seed.launchDefaults().model_override);
+    // A launch profile's model is a setting, so no session keeps it.
+    try std.testing.expect(app.agent().session_persistence.launch_choices.pair == null);
+    try std.testing.expect(app.agent().session_persistence.launch_pair_choice == null);
+    try std.testing.expect(app.instances.seed.launch_choices.pair == null);
 }

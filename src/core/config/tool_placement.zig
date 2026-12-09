@@ -233,11 +233,15 @@ const fuzz_names = [_][]const u8{ "shell", "install_skill", "read_tool_result", 
 const fuzz_values = [_][]const u8{ "toolbox", "direct", "DIRECT", " Toolbox\n", "toolboxx", "", "\"direct\"", "true" };
 const fuzz_separators = [_][]const u8{ "=", " = ", "==", "" };
 
+/// The most bytes of an input that `fuzzParse` reads. A saved input past it
+/// reads as empty.
+const tool_placement_parse_buffer_bytes = 48;
+
 /// Byte triples pick a tool name, a separator, and a value, built into one
 /// `--tool-placement` value and a settings object; a first byte of 0xff
 /// takes the rest as both texts.
 fn fuzzParse(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [48]u8 = undefined;
+    var buffer: [tool_placement_parse_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var flag: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer flag.deinit();
@@ -291,6 +295,6 @@ test "tool placement parsing reads a placement or an error from any text" {
     });
 }
 
-test "every saved input of the tool_placement_parse fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_placement_parse);
+test "every saved input of the tool_placement_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_placement_parse, tool_placement_parse_buffer_bytes);
 }

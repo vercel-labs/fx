@@ -320,13 +320,17 @@ test "decide and warningText keep their rules on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzGatewayBaseUrl, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gateway_base_url.*) });
 }
 
-test "every saved input of the gateway_base_url fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_base_url);
+test "every saved input of the gateway_base_url fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gateway_base_url, gateway_base_url_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzGatewayBaseUrl` reads. A saved input past it
+/// reads as empty.
+const gateway_base_url_buffer_bytes = 256;
 
 fn fuzzGatewayBaseUrl(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [256]u8 = undefined;
+    var buffer: [gateway_base_url_buffer_bytes]u8 = undefined;
     const raw = buffer[0..smith.slice(&buffer)];
 
     switch (decide(raw)) {

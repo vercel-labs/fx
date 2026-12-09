@@ -384,12 +384,16 @@ test "certificateFits accepts only DER that std parses without a panic, for fuzz
     });
 }
 
-test "every saved input of the cert_der_check fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").cert_der_check);
+test "every saved input of the cert_der_check fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").cert_der_check, cert_der_check_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzCertificate` reads. A saved input past it
+/// reads as empty.
+const cert_der_check_buffer_bytes = 4096;
+
 fn fuzzCertificate(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [cert_der_check_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     try expectParsesWhenFits(bytes);
 }

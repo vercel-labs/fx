@@ -104,7 +104,8 @@ pub fn parseArgs(
         return options;
     }
 
-    const key = words[1];
+    // An older name, such as `statusLine.context`, means its current one.
+    const key = settings_keys.currentPath(words[1]);
     if (key.len == 0) return wordsProblem(problem, "the key is empty");
     if (settings_keys.unknownPart(key)) |part| {
         unknown_key.* = part;
@@ -477,7 +478,7 @@ pub fn checkThemeValue(alloc: Allocator, patch: settings_store.UserSettingsPatch
     switch (result) {
         .broken => |*broken| {
             try themes.writeBroken(&message.writer, broken);
-            try message.writer.writeAll("; fix the file, or use another theme)");
+            try message.writer.print("; fx theme check {s} says where, or use another theme)", .{value.named});
         },
         else => {
             var list = try themes.scanProfile(alloc);
@@ -488,6 +489,30 @@ pub fn checkThemeValue(alloc: Allocator, patch: settings_store.UserSettingsPatch
         },
     }
     return try message.toOwnedSlice();
+}
+
+/// What `fx config set theme` says after it saves a theme whose files hold
+/// keys fx ignores, or null when they hold none. The caller owns the message.
+pub fn themeWarning(alloc: Allocator, patch: settings_store.UserSettingsPatch) !?[]u8 {
+    const raw = patch.theme orelse return null;
+    const value = themes.parseValue(raw) orelse return null;
+    if (value != .named) return null;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const files = switch (try themes.checkName(arena_state.allocator(), value.named)) {
+        .files => |files| files,
+        .missing, .shipped, .in_two_mods => return null,
+    };
+    // A sibling for the other mode that does not load leaves that mode
+    // with fx's own colors.
+    for (files) |*file| {
+        if (file.loads()) continue;
+        return try alloc.print("{s} is saved, but {f} does not load, so a terminal in its mode shows fx's own colors · fx theme check {s} says where", .{ value.named, text_utils.terminalSafe(file.file), value.named });
+    }
+    var ignored: usize = 0;
+    for (files) |file| ignored += file.report.warningCount();
+    if (ignored == 0) return null;
+    return try alloc.print("{s} loads, but fx ignores {d} of its keys · fx theme check {s} names them", .{ value.named, ignored, value.named });
 }
 
 pub fn formatWriteProblem(alloc: Allocator, key: []const u8, value: ?[]const u8, problem: WriteProblem, via: []const u8) ![]u8 {
@@ -531,10 +556,10 @@ fn oneRunOverrideRefusal(key: []const u8) ?[]const u8 {
 
 /// Parses one `--config key=value` for `fx ask`, with the keys, values, and
 /// checks of `fx config set`. On failure, `problem` says why. Slices borrow
-/// from `text`.
+/// from `text` or the settings list.
 pub fn parseOverride(text: []const u8, problem: *OverrideProblem) error{InvalidConfigOverride}!config_runtime.SettingOverride {
     const at = std.mem.findScalar(u8, text, '=') orelse return overrideProblem(problem, .malformed);
-    const key = text[0..at];
+    const key = settings_keys.currentPath(text[0..at]);
     const value = text[at + 1 ..];
     if (key.len == 0) return overrideProblem(problem, .malformed);
     if (settings_keys.unknownPart(key)) |part| return overrideProblem(problem, .{ .unknown = part });
@@ -1000,8 +1025,8 @@ test "config args default to list and take scope, origin, and json flags" {
     try std.testing.expect(listed.show_origin);
     try std.testing.expectEqual(output_contracts.OutputFormat.json, listed.format);
 
-    // Keys are the current names.
-    const got = try parseForTest(&.{ "get", "status_line.context", "--global" });
+    // An older name means its current one.
+    const got = try parseForTest(&.{ "get", "statusLine.context", "--global" });
     try std.testing.expectEqualStrings("status_line.context", got.key.?);
     try std.testing.expectEqual(settings_entries.Scope.global, got.scope);
 }
@@ -1169,6 +1194,8 @@ test "--config takes key=value with the keys and checks of config set" {
     try std.testing.expect(fast.value.bool);
     const status = try parseOverride("status_line.context=false", &problem);
     try std.testing.expectEqualStrings("status_line.context", status.key);
+    const older = try parseOverride("notifications.max=true", &problem);
+    try std.testing.expectEqualStrings("sound.max", older.key);
 
     const cases = [_]struct { text: []const u8, message: []const u8 }{
         .{ .text = "fast_mode", .message = "--config needs key=value, such as --config fast_mode=on" },
@@ -1191,7 +1218,7 @@ test "every key config set writes is a plain setting in the list" {
         try std.testing.expect(settings_keys.unknownPart(name) == null);
         const dot = comptime std.mem.findScalar(u8, name, '.');
         const key = settings_keys.find(name[0 .. dot orelse name.len]).?;
-        try std.testing.expect(!key.map and key.where != .retired);
+        try std.testing.expect(!key.map and key.where != .retired and key.renamedTo() == null);
     }
 }
 
@@ -1449,7 +1476,7 @@ test "every plain setting is resolved or deliberately shown from the files" {
             .retired => continue,
             else => {},
         }
-        if (key.kind == .refused) continue;
+        if (key.kind == .refused or key.renamedTo() != null) continue;
         if (key.kind == .switches) {
             for (key.children()) |child| {
                 var buf: [96]u8 = undefined;

@@ -9,6 +9,7 @@ const session_permission_state = @import("../../permissions/session_permission_s
 const command_replay_store = @import("../../session/command_replay_store.zig");
 const result_commit = @import("../../tooling/result_commit.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
+const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
 pub const vision = @import("vision_contracts.zig");
 
@@ -175,7 +176,11 @@ pub const ToolExecutionRequest = struct {
     expected_mcp_runtime_generation: ?u64 = null,
     expected_mcp_binding: ?types.McpToolBinding = null,
     advertised_dynamic_tool_names: []const []const u8,
-    max_tool_result_bytes: usize,
+    /// The turn's settings, borrowed from its job (`QueuedPrompt.agent_settings`).
+    /// The executor gives them to the tool context for this call, so a tool
+    /// reads the result limit, a subagent's starting settings, the reviewer's
+    /// model and the routing from the job, never from a copy of its own.
+    agent_settings: AgentTurnSettings,
     /// The built-in tools this agent offers through toolbox, which
     /// `toolbox {search}` finds by name and description.
     toolbox_behind: []const []const u8 = &.{},

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
@@ -24,6 +24,7 @@ import {
   tmuxAvailable,
 } from "./tmux-helpers";
 import { endedLogLines, holdChildAnswer } from "./saved-sessions";
+import { spawnFx } from "./fx-spawn";
 
 const TIMEOUT = 20_000;
 const ULTRA_MODEL = "openai/gpt-6-astra";
@@ -236,7 +237,7 @@ class AcpClient {
         (entry): entry is [string, string] => entry[1] !== undefined,
       ),
     );
-    return new AcpClient(nodeSpawn(FX_BIN, ["acp", ...args], {
+    return new AcpClient(spawnFx(["acp", ...args], {
       cwd,
       env: processEnv,
       stdio: ["pipe", "pipe", "pipe"],
@@ -1491,6 +1492,56 @@ describe("ultrafast fake Gateway", () => {
           expect(scrollback).toContain(
             "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.",
           );
+          await session.sendText("/ultrafast status");
+          await session.waitForText("requested: on", TIMEOUT);
+          expect(session.paneStatus()).toEqual({ dead: false, status: null });
+          expect(gateway.requests).toHaveLength(1);
+          expectUltrafastRequest(gateway.requests[0]!.body);
+          await session.sendText("/quit");
+          await session.waitForSessionEnd(TIMEOUT);
+          expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "an unconfirmed Ultrafast notice shows on a line of its own after the answer it is about",
+      async () => {
+        const root = createIsolatedRoot();
+        const gateway = startFakeGateway(
+          [finishWithServiceTier("Here is the downgraded answer", "standard")],
+          { models: [ultrafastCatalogModel()] },
+        );
+        const stderrPath = join(root.root, "stderr.txt");
+        let session: TmuxSession | null = null;
+        try {
+          session = await TmuxSession.create({
+            cwd: root.workspace,
+            isolated: true,
+            width: 40,
+            height: 20,
+            minimumHistoryLines: 320,
+            stderrPath,
+            env: fakeGatewayEnv(root, gateway, { FX_ULTRAFAST: "1" }),
+          });
+          await session.waitForComposer(TIMEOUT);
+          await waitForGatewayModelCatalog(gateway);
+          await session.sendText("Return the downgrade sentinel.");
+          await session.waitForReplyAndTurnEnd("downgraded answer", TIMEOUT);
+          // The reply's last line is held until the stream's flush, and
+          // the notice waits for it.
+          const lines = (await session.captureFullScrollback()).split("\n");
+          const answerRow = lines.findIndex((line) => line.includes("Here is the downgraded answer"));
+          const noticeRow = lines.findIndex((line) => line.includes("Ultrafast was requested"));
+          expect(answerRow).toBeGreaterThanOrEqual(0);
+          expect(noticeRow).toBeGreaterThan(answerRow);
+          expect(lines[answerRow]).not.toContain("Ultrafast");
           await session.sendText("/ultrafast status");
           await session.waitForText("requested: on", TIMEOUT);
           expect(session.paneStatus()).toEqual({ dead: false, status: null });

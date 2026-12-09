@@ -51,6 +51,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const diff = @import("../output/diff.zig");
 const tool_args = @import("../tooling/tool_args.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
+const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const tool_projection_mod = @import("../tooling/tool_projection.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
@@ -67,7 +68,7 @@ else
     struct {};
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
-const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const permission_prompter = @import("../permissions/permission_prompter.zig");
 const permission_request = @import("../permissions/permission_request.zig");
@@ -332,7 +333,19 @@ pub fn Runtime(comptime App: type) type {
         fn requestForExecution(app: *App, agent: *AppAgent, arena: Allocator, request: agent_runtime.ToolExecutionRequest) agent_runtime.ToolExecutionRequest {
             var execution = request;
             execution.session_grants = mergeLiveGrants(app, agent, arena, request.session_grants);
+            execution.call.mcp_tool = request.call.mcp_tool orelse executionMcpToolName(app, agent, arena, request.call);
             return execution;
+        }
+
+        /// The names of the MCP tool `call` runs, from the catalog or the
+        /// session's record of the tools it called
+        /// (`app_session_runtime.Runtime.liveMcpToolName`), so its result
+        /// names it for the person even when the tool went away. Only the
+        /// person's line reads them, so a failed lookup leaves the guess from
+        /// the alias. Lives in `arena`.
+        fn executionMcpToolName(app: *App, agent: *AppAgent, arena: Allocator, call: types.ToolCall) ?types.McpToolName {
+            if (comptime !@hasField(App, "main_agent")) return null;
+            return app_session_runtime.Runtime(App).liveMcpToolName(app, agent, arena, call.name, call.arguments_json) catch null;
         }
 
         /// A subagent's tools work under its run's admission, never main's
@@ -521,8 +534,7 @@ pub fn Runtime(comptime App: type) type {
                 .max_read_file_lines = max_read_file_lines,
                 .max_read_file_line_len = max_read_file_line_len,
                 .max_command_output_bytes = max_command_output_bytes,
-                .max_tool_result_bytes = agent_settings.max_tool_result_bytes,
-                .auto_compact_percent = agent_settings.auto_compact_percent,
+                .agent_settings = agent_settings,
                 // The call's own sign-in comes from its lease
                 // (`applyCredentialLease`): the app replaces and frees the one
                 // it holds on its own thread (`src/core/app/app_agent_runtime.zig`
@@ -544,17 +556,10 @@ pub fn Runtime(comptime App: type) type {
                 else
                     host.unavailable_secret_store,
                 .model = provider_runtime.modelOf(app, agent),
-                .reviewer_model = agent_settings.review_model,
                 .gateway_retry_count = gateway_retry_count,
                 .gateway_chat_url = gateway_chat_url,
                 .gateway_models_path = if (comptime @hasField(App, "web_search_models_path")) app.web_search_models_path else "/v1/models",
                 .agent_step_limit = app.agent_step_limit,
-                .fast_mode = agent_settings.fast_mode,
-                .ultrafast_mode = agent_settings.ultrafast_mode,
-                .effort = agent_settings.effort,
-                .provider_order = agent_settings.provider_order,
-                .provider_strict = agent_settings.provider_strict,
-                .first_call_tool_choice = agent_settings.first_call_tool_choice,
                 .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
                 .subagent_host = if (comptime agents.hasAgentField(App, "session_persistence"))
                     app_session_runtime.Runtime(App).ownSubagentHost(agent)
@@ -1180,8 +1185,14 @@ pub fn Runtime(comptime App: type) type {
             var copy = std.heap.ArenaAllocator.init(app.alloc);
             defer copy.deinit();
             ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
-            ctx.max_tool_result_bytes = request.max_tool_result_bytes;
-            return tool_runtime.executeToolCallAuthorized(ctx, requestForExecution(app, agent, copy.allocator(), request));
+            ctx.agent_settings = request.agent_settings;
+            const result = try tool_runtime.executeToolCallAuthorized(ctx, requestForExecution(app, agent, copy.allocator(), request));
+            // A server starts on its first call, so only now may its list,
+            // and with it the names the session records for the tool, be
+            // known: a later call of a tool that went away, and a resume,
+            // read them from that record.
+            _ = executionMcpToolName(app, agent, copy.allocator(), request.call);
+            return result;
         }
 
         fn applyCredentialLease(
@@ -1273,10 +1284,7 @@ pub fn Runtime(comptime App: type) type {
         fn ownMcpCallContext(app: *App, agent: *AppAgent, arena: Allocator, base: tool_runtime.Context) !*tool_runtime.BridgeContext {
             var ctx = base;
             ctx.model = try arena.dupe(u8, ctx.model);
-            ctx.reviewer_model = try arena.dupe(u8, ctx.reviewer_model);
-            const order = try arena.alloc([]const u8, ctx.provider_order.len);
-            for (ctx.provider_order, order) |name, *copy| copy.* = try arena.dupe(u8, name);
-            ctx.provider_order = order;
+            ctx.agent_settings = try ctx.agent_settings.clone(arena);
             ctx.permission_rules = try types.dupePermissionRuleSet(arena, ctx.permission_rules);
             ctx.permission_grants = try types.dupePermissionGrantSlice(arena, ctx.permission_grants);
             // The instance's approvals now, as every direct call of the agent
@@ -1565,7 +1573,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "providerSet")) deps.agent_stream_provider = app.providerSet().select(job.provider).agent_stream_or_unavailable();
             deps.cache_warmer = cacheWarmerFor(app, agent);
             deps.compaction_failure = failure_provenance;
-            watchPersonCancel(agent, &deps);
+            watchPersonCancel(agent, &deps, job.turn_id);
             // Hiding a tool does not stop a call to it: a subagent's calls are
             // decided against its admission, so `subagent` and any tool or
             // integration outside it are refused.
@@ -1640,12 +1648,13 @@ pub fn Runtime(comptime App: type) type {
         /// the worker once it is synced, and gives the turn's request the
         /// same flag, so a close saves no clean record for it (D108). Main's
         /// agent and each subagent's have a worker and a session of their
-        /// own, so a child's mark goes in the child's own log.
-        fn watchPersonCancel(agent: *AppAgent, deps: *runtime_deps.AgentRuntimeDeps) void {
+        /// own, so a child's mark goes in the child's own log. The mark names
+        /// turn `turn_id`, so it settles that turn's cancel and no other.
+        fn watchPersonCancel(agent: *AppAgent, deps: *runtime_deps.AgentRuntimeDeps, turn_id: u64) void {
             if (comptime !agents.hasAgentField(App, "session_persistence") or
                 !@hasField(@TypeOf(agent.worker), "cancel_intent")) return;
             const v2 = agent.session_persistence.v2 orelse return;
-            v2.watchCancelSynced(&agent.worker.cancel_intent, &agent.worker.cancel_mark_synced);
+            v2.watchCancelSynced(&agent.worker.cancel_intent, &agent.worker.cancel_mark_synced, turn_id);
             deps.cancel_intent = &agent.worker.cancel_intent;
         }
 
@@ -2164,19 +2173,11 @@ pub fn Runtime(comptime App: type) type {
                     .{},
                 .custom_tool_guidance = tool_projection.custom_guidance,
                 .agent_step_limit = app.agent_step_limit,
-                .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes,
-                .auto_compact_percent = job.agent_settings.auto_compact_percent,
                 .cancel_flag = &agent.worker.worker_cancel_requested,
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,
                 .recovery_sign_in_closed_flag = &agent.worker.recovery_sign_in_closed,
                 .yield_flag = agent.worker.restartFlag(),
                 .review_enabled = false,
-                .fast_mode = job.agent_settings.fast_mode,
-                .ultrafast_mode = job.agent_settings.ultrafast_mode,
-                .effort = job.agent_settings.effort,
-                .effort_if_unlisted = job.agent_settings.effort_if_unlisted,
-                .gateway_routing = .on(job.provider, job.agent_settings.provider_order, job.agent_settings.provider_strict),
-                .first_call_tool_choice = job.agent_settings.first_call_tool_choice,
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .session_child_capability = session_child_capability,
@@ -2203,18 +2204,14 @@ fn formatToolAction(
 ) ![]const u8 {
     // A toolbox run of a built-in tool reads as a direct call of that tool,
     // as a saved call does on resume and the call fx runs for it does live.
-    const call = try toolbox.shownBuiltinRun(arena, ctx.tool_registry, model_call) orelse model_call;
-    if (std.mem.eql(u8, call.name, "web_search") or tool_presentation.isProviderSearchAlias(call.name)) {
-        return formatWebSearchAction(arena, call, state, denied_label);
+    const shown = try toolbox.shownBuiltinRun(arena, ctx.tool_registry, model_call) orelse model_call;
+    if (std.mem.eql(u8, shown.name, "web_search") or tool_presentation.isProviderSearchAlias(shown.name)) {
+        return formatWebSearchAction(arena, shown, state, denied_label);
     }
-    const spec = ctx.tool_registry.lookup(call.name) orelse {
-        if (dynamicMcpActionLabel(state)) |label| {
-            if (mcpToolAvailable(ctx, call.name)) {
-                return formatToolActionValue(arena, label, call.name);
-            }
-        }
+    const call = try tool_runtime.withMcpToolName(ctx, arena, shown);
+    if (try mcpCallAction(ctx.tool_registry, arena, call, state, denied_label)) |line| return line;
+    const spec = ctx.tool_registry.lookup(call.name) orelse
         return formatMissingSpecToolAction(arena, state, denied_label, call.name);
-    };
     if (try tool_presentation.formatRunCommandActivity(arena, ctx.tool_registry, ctx.workspace_root, call)) |activity| {
         defer arena.free(activity.detail);
         const base_label = if (activity.compatibility_tool) |compatibility_tool|
@@ -2236,9 +2233,7 @@ fn formatToolAction(
             activity.detail,
         );
     }
-    if (std.mem.eql(u8, call.name, "write_file") or
-        std.mem.eql(u8, call.name, "edit_file"))
-    {
+    if (file_mutation_contract.isToolName(call.name)) {
         return formatToolActionValue(
             arena,
             specLabel(spec, state, denied_label),
@@ -2264,9 +2259,23 @@ fn formatToolAction(
     const presentation = tool_dispatch.presentationForArgs(spec.*, args);
     const value = display_target orelse
         call.resolved_display_target orelse
-        try tool_presentation.statusLabelValue(arena, presentation, args) orelse
+        try tool_presentation.shownStatusLabelValue(arena, presentation, args, call.mcp_tool) orelse
         presentation.label_arg_default;
     return formatToolActionValue(arena, presentationLabel(presentation, state, denied_label), value);
+}
+
+/// The line of a call of an MCP tool, made directly or through a toolbox
+/// run, in its words (`tool_presentation.mcpCallLine`). Null for any other
+/// call.
+fn mcpCallAction(registry: tool_dispatch.Registry, arena: Allocator, call: ToolCall, state: ToolActionState, denied_label: ?[]const u8) !?[]const u8 {
+    if (registry.lookup(call.name) != null and !toolbox.isCall(call.name)) return null;
+    const words = try tool_presentation.mcpRunWords(arena, call) orelse return null;
+    const line = try tool_presentation.mcpCallLine(arena, switch (state) {
+        .active => .active,
+        .completed => .completed,
+        .denied => .{ .ended = denied_label.? },
+    }, words);
+    return try formatToolActionValue(arena, line.label, line.value);
 }
 
 /// The path a write or edit call names, as its live row names it: relative
@@ -2361,28 +2370,6 @@ fn presentationLabel(presentation: tool_dispatch.CallPresentation, state: ToolAc
         .completed => presentation.completed_action_label,
         .denied => denied_label.?,
     };
-}
-
-fn dynamicMcpActionLabel(state: ToolActionState) ?[]const u8 {
-    return switch (state) {
-        .active => tool_presentation.mcp_running_label,
-        .completed => tool_presentation.mcp_ran_label,
-        .denied => null,
-    };
-}
-
-fn mcpToolAvailable(ctx: tool_runtime.Context, name: []const u8) bool {
-    var advertised = false;
-    for (ctx.advertised_dynamic_tool_names) |advertised_name| {
-        if (std.mem.eql(u8, advertised_name, name)) {
-            advertised = true;
-            break;
-        }
-    }
-    if (!advertised) return false;
-    const raw_ctx = ctx.mcp_ctx orelse return false;
-    const has_tool = ctx.mcp_has_tool orelse return false;
-    return has_tool(raw_ctx, name, ctx.mcp_access);
 }
 
 const test_ignored_list_entries = [_][]const u8{ ".git", "zig-out" };
@@ -2626,6 +2613,8 @@ const FakeApp = struct {
     snapshot_custom_guidance: []const u8 = "",
     mcp_name: []const u8 = "mcp_lookup",
     mcp_has_tool_calls: usize = 0,
+    /// What the fake catalog names `mcp_name` as; null when it names nothing.
+    mcp_tool_name: ?types.McpToolName = null,
     mcp_result: []const u8 = "{\"ok\":true}",
     diff_blocks: usize = 0,
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
@@ -2696,6 +2685,12 @@ const FakeApp = struct {
         tc.mcp_ctx = @ptrCast(self);
         tc.mcp_has_tool = fakeHasTool;
         tc.mcp_call_tool = fakeCallTool;
+        tc.mcp_tool_name = fakeToolName;
+    }
+
+    fn fakeToolName(raw: *anyopaque, _: Allocator, name: []const u8) Allocator.Error!?types.McpToolName {
+        const self: *FakeApp = @ptrCast(@alignCast(raw));
+        return if (std.mem.eql(u8, name, self.mcp_name)) self.mcp_tool_name else null;
     }
 
     fn fakeHasTool(raw: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access) bool {
@@ -2965,7 +2960,7 @@ fn callsAgainstTurnArena(count: usize, limit: usize) !void {
             .authority = .ordinary,
             .session_grants = &.{},
             .advertised_dynamic_tool_names = &.{},
-            .max_tool_result_bytes = 2048,
+            .agent_settings = .{ .max_tool_result_bytes = 2048 },
         });
     }
 }
@@ -2991,7 +2986,7 @@ test "the request an execution runs under holds the call's approvals, then the i
         .authority = .ordinary,
         .session_grants = &own,
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 2048,
+        .agent_settings = .{ .max_tool_result_bytes = 2048 },
     };
     var copy = std.heap.ArenaAllocator.init(alloc);
     defer copy.deinit();
@@ -3001,7 +2996,7 @@ test "the request an execution runs under holds the call's approvals, then the i
     try std.testing.expect(!permissions.sessionGrantAllowed(execution.session_grants, "skill", "other"));
     // Nothing else of the request changes.
     try std.testing.expectEqualStrings("shell", execution.call.name);
-    try std.testing.expectEqual(@as(usize, 2048), execution.max_tool_result_bytes);
+    try std.testing.expectEqual(@as(usize, 2048), execution.agent_settings.max_tool_result_bytes);
     // A copy that cannot be made leaves the call's own approvals alone, so what
     // only the instance holds is asked for.
     var no_memory = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
@@ -3071,8 +3066,8 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     const alone = Runtime(FakeApp).mergeLiveGrants(&app, app.agent(), no_memory.allocator(), &own);
     try std.testing.expectEqual(@as(usize, 1), alone.len);
     try std.testing.expect(alone.ptr == &own);
-    try std.testing.expect(ctx.fast_mode);
-    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), ctx.effort);
+    try std.testing.expect(ctx.agent_settings.fast_mode);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), ctx.agent_settings.effort);
     try std.testing.expect(!ctx.web_search_runtime_ready);
     try std.testing.expect(ctx.web_search_backend != null);
     try std.testing.expect(ctx.web_fetch_runtime.? == &app.web_fetch_runtime);
@@ -3088,8 +3083,8 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     try std.testing.expectEqual(web_search_before.gateway_retry_count, web_search_after.gateway_retry_count);
     try std.testing.expectEqualStrings(web_search_before.gateway_chat_url, web_search_after.gateway_chat_url);
     try std.testing.expectEqualStrings("/models", ctx.gateway_models_path);
-    try std.testing.expectEqual(@as(usize, 4096), ctx.max_tool_result_bytes);
-    try std.testing.expectEqual(types.ToolChoice.none, ctx.first_call_tool_choice);
+    try std.testing.expectEqual(@as(usize, 4096), ctx.agent_settings.max_tool_result_bytes);
+    try std.testing.expectEqual(types.ToolChoice.none, ctx.agent_settings.first_call_tool_choice);
     try std.testing.expect(ctx.cancel_flag.? == &app.agent().worker.worker_cancel_requested);
     try std.testing.expectEqual(&app.agent().worker, ctx.worker);
     try std.testing.expect(!@hasField(tool_runtime.Context, "background"));
@@ -3106,7 +3101,7 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
         alloc,
         "mcp_lookup",
         "{}",
-        ctx.max_tool_result_bytes,
+        ctx.agent_settings.max_tool_result_bytes,
         .{},
     );
     defer alloc.free(result.?.model_output);
@@ -3265,7 +3260,7 @@ test "app prompt projection configures web search then blocks native execution" 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 2048,
+        .agent_settings = .{ .max_tool_result_bytes = 2048 },
         .credential = .{ .direct = .{ .secret_bytes = turn_key, .source = .ai_gateway_api_key } },
     });
     {
@@ -3390,10 +3385,10 @@ test "app agent runtime tool context combines active settings with live permissi
 
     const ctx = testToolContext(&app);
 
-    try std.testing.expectEqual(@as(usize, 8192), ctx.max_tool_result_bytes);
-    try std.testing.expectEqual(types.ToolChoice.none, ctx.first_call_tool_choice);
-    try std.testing.expect(ctx.fast_mode);
-    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), ctx.effort);
+    try std.testing.expectEqual(@as(usize, 8192), ctx.agent_settings.max_tool_result_bytes);
+    try std.testing.expectEqual(types.ToolChoice.none, ctx.agent_settings.first_call_tool_choice);
+    try std.testing.expect(ctx.agent_settings.fast_mode);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), ctx.agent_settings.effort);
     try std.testing.expectEqual(PermissionMode.auto, ctx.permission_mode);
 }
 
@@ -3467,36 +3462,29 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     const historical_memory_completed = try app.describeToolActionCompleted(app.agent(), arena, historical_memory);
     try std.testing.expect(std.mem.find(u8, historical_memory_completed, "memory") != null);
 
+    // An MCP tool's line names it in words, by the names its catalog gives,
+    // whatever its alias spells, and in every state.
     const mcp_call: ToolCall = .{ .id = "mcp", .name = "mcp_lookup", .arguments_json = "{}" };
+    app.mcp_tool_name = .{ .server = "fixture", .tool = "lookup" };
+    try std.testing.expectEqualStrings("● Using\x1b[0m \x1b[38;5;245mFixture to lookup\x1b[0m", try app.describeToolAction(app.agent(), arena, mcp_call));
+    try std.testing.expectEqualStrings("● Used\x1b[0m \x1b[38;5;245mFixture to lookup\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, mcp_call));
+    const ended = [_]struct { label: []const u8, line: []const u8 }{
+        .{ .label = "Failed", .line = "● Couldn't use\x1b[0m \x1b[38;5;245mFixture to lookup\x1b[0m" },
+        .{ .label = "Cancelled", .line = "● Cancelled using\x1b[0m \x1b[38;5;245mFixture to lookup\x1b[0m" },
+        .{ .label = "Denied", .line = "● Didn't use\x1b[0m \x1b[38;5;245mFixture to lookup · denied\x1b[0m" },
+        .{ .label = "Safety caution", .line = "● Didn't use\x1b[0m \x1b[38;5;245mFixture to lookup · safety caution\x1b[0m" },
+    };
+    for (ended) |case| try std.testing.expectEqualStrings(case.line, try app.describeToolActionDenied(app.agent(), arena, mcp_call, case.label));
+
+    // With no names, the alias names the tool when it can be no other one,
+    // and a name that is no alias stays as it is.
+    app.mcp_tool_name = null;
+    const guessed: ToolCall = .{ .id = "guessed", .name = "mcp_fixture_echo", .arguments_json = "{}" };
+    try std.testing.expectEqualStrings("● Used\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, guessed));
+    const unsure: ToolCall = .{ .id = "unsure", .name = "mcp_my_srv_echo", .arguments_json = "{}" };
+    try std.testing.expectEqualStrings("● Didn't use\x1b[0m \x1b[38;5;245man MCP tool · denied\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unsure, "Denied"));
     const mcp_action = try app.describeToolActionCompleted(app.agent(), arena, mcp_call);
-    try std.testing.expect(std.mem.find(u8, mcp_action, "Completed") != null);
-    try std.testing.expect(std.mem.find(u8, mcp_action, "MCP") == null);
-    try std.testing.expect(std.mem.find(u8, mcp_action, "mcp_lookup") != null);
-
-    const advertised = [_][]const u8{"mcp_lookup"};
-    const advertised_mcp_active = try Runtime(FakeApp).describeToolAction(&app, (&app).agent(), arena, mcp_call, null, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
-    try std.testing.expectEqualStrings(
-        "● Running MCP\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m",
-        advertised_mcp_active,
-    );
-    const advertised_mcp_action = try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, mcp_call, null, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
-    try std.testing.expectEqualStrings(
-        "● Ran MCP\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m",
-        advertised_mcp_action,
-    );
-    app.mcp_has_tool_calls = 0;
-    const advertised_mcp_denied = try Runtime(FakeApp).describeToolActionDenied(&app, (&app).agent(), arena, mcp_call, null, "Denied", &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
-    try std.testing.expectEqualStrings(
-        "● Denied\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m",
-        advertised_mcp_denied,
-    );
-    try std.testing.expectEqual(@as(usize, 0), app.mcp_has_tool_calls);
-
-    app.mcp_name = "mcp_other";
-    app.mcp_has_tool_calls = 0;
-    const unavailable_mcp_action = try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, mcp_call, null, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
-    try std.testing.expect(std.mem.find(u8, unavailable_mcp_action, "MCP") == null);
-    try std.testing.expectEqual(@as(usize, 1), app.mcp_has_tool_calls);
+    try std.testing.expectEqualStrings("● Completed\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m", mcp_action);
 
     app.mcp_has_tool_calls = 0;
     const builtin_advertised = [_][]const u8{"shell"};
@@ -3569,8 +3557,12 @@ test "a toolbox run of a built-in tool reads as a direct call of it in every sta
     // An MCP tool's run reads as a direct call of it already, and a name fx
     // doesn't hold keeps toolbox's own row, which names it.
     const mcp: ToolCall = .{ .id = "mcp", .name = "toolbox", .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}" };
-    try std.testing.expectEqualStrings("● Running MCP\x1b[0m \x1b[38;5;245mmcp_fixture_echo\x1b[0m", try app.describeToolAction(app.agent(), arena, mcp));
-    try std.testing.expectEqualStrings("● Ran MCP\x1b[0m \x1b[38;5;245mmcp_fixture_echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, mcp));
+    try std.testing.expectEqualStrings("● Using\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolAction(app.agent(), arena, mcp));
+    try std.testing.expectEqualStrings("● Used\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, mcp));
+    try std.testing.expectEqualStrings("● Couldn't use\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, mcp, "Failed"));
+    // An open of an MCP tool names it the same way.
+    const open: ToolCall = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\"}" };
+    try std.testing.expectEqualStrings("● Opened\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, open));
     const unknown: ToolCall = .{ .id = "unknown", .name = "toolbox", .arguments_json = "{\"run\":\"no_such_tool\",\"arguments\":{}}" };
     try std.testing.expectEqualStrings("● Running\x1b[0m \x1b[38;5;245mno_such_tool\x1b[0m", try app.describeToolAction(app.agent(), arena, unknown));
     try std.testing.expectEqualStrings("● Failed\x1b[0m \x1b[38;5;245mno_such_tool\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unknown, "Failed"));
@@ -4006,7 +3998,7 @@ test "manual compaction worker call commits a checkpoint without a continuation"
             runtime: *const worker_runtime.WorkerRuntime,
             worker: *const Worker,
             pub fn done(ready: @This()) bool {
-                return ready.runtime.worker_events.items.len > 0 or ready.worker.returned.load(.acquire);
+                return ready.runtime.worker_events.pending().len > 0 or ready.worker.returned.load(.acquire);
             }
         };
         const woke = cond_wait.waitUntil(io_mod.getIo(), &runtime.worker_cond, &runtime.worker_mutex, timeout, EventOrReturn{ .runtime = runtime, .worker = &worker }) catch false;
@@ -4142,7 +4134,7 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
             runtime: *const worker_runtime.WorkerRuntime,
             worker: *const Worker,
             pub fn done(ready: @This()) bool {
-                return ready.runtime.worker_events.items.len > 0 or ready.worker.returned;
+                return ready.runtime.worker_events.pending().len > 0 or ready.worker.returned;
             }
         };
         const woke = cond_wait.waitUntil(io_mod.getIo(), &runtime.worker_cond, &runtime.worker_mutex, timeout, EventOrReturn{ .runtime = runtime, .worker = &worker }) catch false;
@@ -4565,6 +4557,29 @@ test "a command's fx mcp call of main reviews with main's sign-in and its accoun
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(app.agent())), built.ctx.permission_prompter.?.context);
 }
 
+test "a command's fx mcp call keeps its own copy of the turn's settings" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var slug = "azure".*;
+    const order = [_][]const u8{&slug};
+    var review_model = "openai/test-review-model".*;
+    var ctx = testToolContext(&app);
+    ctx.agent_settings.provider_order = &order;
+    ctx.agent_settings.provider_strict = true;
+    ctx.agent_settings.review_model = &review_model;
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), ctx);
+    // The app can change or free the turn's lists while the request runs.
+    @memset(&slug, 'x');
+    @memset(&review_model, 'x');
+    try std.testing.expectEqualStrings("azure", built.ctx.agent_settings.provider_order[0]);
+    try std.testing.expect(built.ctx.agent_settings.provider_strict);
+    try std.testing.expectEqualStrings("openai/test-review-model", built.ctx.agent_settings.review_model);
+}
+
 test "a cancel during a child's expired Codex login refresh ends the child's run as a cancel" {
     const alloc = std.testing.allocator;
     const authority = @import("../subagent/authority.zig");
@@ -4721,7 +4736,7 @@ test "app agent runtime discards every snapshot in a failed multi-image prefligh
     );
 }
 
-test "app agent runtime queued prompt config uses captured job settings over stale live app state" {
+test "app agent runtime queued prompt config builds from the captured job, not stale live app state" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc);
     defer app.deinit();
@@ -4753,10 +4768,6 @@ test "app agent runtime queued prompt config uses captured job settings over sta
     defer tool_projection.deinit(alloc);
     const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
 
-    try std.testing.expect(config.fast_mode);
-    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), config.effort);
-    try std.testing.expectEqual(@as(usize, 8192), config.max_tool_result_bytes);
-    try std.testing.expectEqual(types.ToolChoice.none, config.first_call_tool_choice);
     try std.testing.expectEqualSlices([]const u8, tool_projection.advertised_names, config.advertised_tool_names);
     try std.testing.expectEqualSlices(model_tool_schema.FunctionSchema, tool_projection.advertised_functions, config.advertised_functions);
     try std.testing.expectEqualStrings(tool_projection.custom_guidance, config.custom_tool_guidance);

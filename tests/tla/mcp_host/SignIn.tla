@@ -32,10 +32,12 @@
 \*     sees first, `checkFailed` takes it as a refusal too (refuse_unrenewed). A `.credential`
 \*     meanwhile is held. PickUp is pickUpLogin in another fx process.
 \*   - src/core/mcp_host/runtime.zig, the read again for an unreadable store (PR #1793):
-\*     `store_unread` (restoreCredentials, adoptSaved) is StoreUnreadable; pickUpLogin
-\*     (takeSaved clears it on a read that works) is Reread, and skips a server with a
-\*     login under way; the `.auth_required` handler answers a sign-in's check request
-\*     (concludeSignIn) before its `store_unread` branch (UnreadFirst FALSE).
+\*     the server's `Flags.unread` (restoreCredentials, adoptSaved) is StoreUnreadable;
+\*     pickUpLogin (takeSaved clears it on a read of that server's login that works) is
+\*     Reread, and skips a server with a login under way; the `.auth_required` handler
+\*     answers a sign-in's check request (concludeSignIn) before its unread branch
+\*     (UnreadFirst FALSE). The model has one server, so a marker per server is the
+\*     host's one marker here.
 \*   - src/core/mcp_host/login.zig: Listener.accept, takeReturn, takeForm
 \*     (any other return gets a 404 and the wait goes on).
 \*   - src/core/app/app_mcp_runtime.zig HostSink: `.authorize` sets the
@@ -143,8 +145,8 @@ VARIABLES
                 \* request with that login's token; notified: `.signed_in` was sent;
                 \* asked: that request got its answer; taken: another fx took the saved login
     next,       \* the next login's number
-    unread,     \* the host's `store_unread`: the store of saved logins couldn't be read, at the start or
-                \* for a server a reload added; a read that works clears it
+    unread,     \* the server's `Flags.unread`: its saved login couldn't be read, at the start or
+                \* when a reload added it; a read of it that works clears it
     swapped,    \* ghost: the host took a saved login in place of the one a sign-in holds
     gone,       \* the logins a logout cut off while they waited for their check request
     badRedeem,      \* ghost: a code was redeemed for a state not the live flow's
@@ -346,8 +348,8 @@ PickUp(k) ==
     /\ ck' = [ck EXCEPT ![k].taken = TRUE]
     /\ UNCHANGED <<cur, alive, retired, leases, phase, hostOf, got, live, flow, shownUrl, indicator, saved, next, badRedeem, foreignTaken, unread, swapped, gone, events>>
 
-\* The host's read of the store of saved logins failed (restoreCredentials at the
-\* start, adoptSaved for a server a reload added): `store_unread`.
+\* The host's read of the server's saved login failed (restoreCredentials at the
+\* start, adoptSaved for a server a reload added): `Flags.unread`.
 StoreUnreadable ==
     /\ alive[cur] /\ ~unread
     /\ unread' = TRUE

@@ -98,7 +98,10 @@ const QuotaDimensions = struct {
 /// The `model` and `upgrade_url` slices borrow either `body` or static storage,
 /// so they live as long as `body`.
 pub fn classify(status: u16, body: []const u8, retry_after_header: ?[]const u8) Classification {
+    // The parse decodes escaped text of the body here, which can quote the
+    // credential; no result points into it (`borrowedFromBody`, `upgradeUrl`).
     var parse_buffer: [parse_buffer_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &parse_buffer);
     const root = parseErrorBody(body, &parse_buffer) orelse ErrorBody{};
     const err = root.@"error" orelse ErrorObject{};
     const message = err.message orelse "";

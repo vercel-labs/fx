@@ -1,0 +1,271 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, type FSWatcher, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { FX_BIN, runFx } from "../evals/eval-helpers";
+import {
+  FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
+  shellQuote,
+  startFakeGateway,
+  TmuxSession,
+  tmuxAvailable,
+} from "./tmux-helpers";
+
+const TIMEOUT = 20_000;
+const MARKER = "MARKER_ABOVE";
+// Runs fx on a terminal that answers late (`fixtures/slowtty.py`).
+const SLOWTTY = join(import.meta.dir, "fixtures", "slowtty.py");
+// Later than fx used to wait for the launch cursor answer, and well within
+// the time it waits now.
+const ANSWER_DELAY_MS = 600;
+
+function gatewayEnv(home: string, gateway: ReturnType<typeof startFakeGateway>) {
+  return {
+    HOME: home,
+    AI_GATEWAY_API_KEY: "fake-tui-slow-terminal-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    NO_COLOR: "1",
+  };
+}
+
+// The empty rows between the shell's marker line and the first row fx wrote.
+function emptyRowsBelowMarker(scrollback: string): number {
+  const rows = scrollback.split("\n");
+  const marker = rows.findIndex((row) => row.includes(MARKER));
+  if (marker < 0) throw new Error(`no ${MARKER} row in:\n${scrollback}`);
+  let empty = 0;
+  for (const row of rows.slice(marker + 1)) {
+    if (row.trim() !== "") return empty;
+    empty += 1;
+  }
+  return empty;
+}
+
+type SlowTerminal = {
+  delayMs?: number;
+  // Only the cursor answers are late; keys and pastes reach fx at once.
+  answersOnly?: boolean;
+  // Gets the line "answer" each time the terminal answers a cursor query.
+  log?: string;
+};
+
+// The shell prints the marker, then starts fx through the slow terminal.
+function slowLaunch(args: string, terminal: SlowTerminal = {}): string {
+  const options = [
+    `--delay-ms ${terminal.delayMs ?? ANSWER_DELAY_MS}`,
+    ...(terminal.answersOnly ? ["--answers-only"] : []),
+    ...(terminal.log ? [`--log ${shellQuote(terminal.log)}`] : []),
+  ].join(" ");
+  const launch = `printf '${MARKER}\\n'; exec python3 ${shellQuote(SLOWTTY)} ${options} -- ${shellQuote(FX_BIN)}${args}`;
+  return `/bin/sh -c ${shellQuote(launch)}`;
+}
+
+// Resolves once the terminal answered fx's cursor query: it has then read
+// every byte fx wrote before the query, and fx waits for that late answer.
+// It waits on the log's change events, not on a timer; the test's own time
+// limit bounds it.
+function cursorAnswered(log: string): { answered: Promise<void>; close: () => void } {
+  const done = () => existsSync(log) && readFileSync(log, "utf8").includes("answer");
+  let watcher: FSWatcher | undefined;
+  const answered = new Promise<void>((resolve) => {
+    watcher = watch(dirname(log), () => {
+      if (done()) resolve();
+    });
+    if (done()) resolve();
+  });
+  return { answered, close: () => watcher?.close() };
+}
+
+// The text of each prompt fx sent, in order.
+function promptsSent(gateway: ReturnType<typeof startFakeGateway>): string[] {
+  return gateway.requests.map((request) => {
+    const body = JSON.parse(request.body);
+    const user = [...body.prompt].reverse().find((message: { role: string }) => message.role === "user");
+    const parts = Array.isArray(user.content) ? user.content : [{ text: user.content }];
+    return parts.filter((part: { text?: unknown }) => typeof part.text === "string").map((part: { text: string }) => part.text).join("");
+  });
+}
+
+function hexBytes(text: string): string[] {
+  return [...Buffer.from(text, "utf8")].map((byte) => byte.toString(16).padStart(2, "0"));
+}
+
+describe("a terminal that answers fx's launch cursor query late", () => {
+  test.skipIf(!tmuxAvailable())(
+    "a fresh launch starts right below the shell's text, with no empty rows",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-launch-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      writeFileSync(stderrPath, "");
+      const gateway = startFakeGateway([]);
+      let session: TmuxSession | null = null;
+      try {
+        session = await TmuxSession.create({
+          cmd: slowLaunch(""),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway),
+          stderrPath,
+          width: 100,
+          height: 40,
+        });
+        await session.waitForComposer(TIMEOUT);
+        await session.waitForText("Run /help for commands", TIMEOUT);
+        expect(emptyRowsBelowMarker(await session.captureFullScrollback())).toBe(0);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a resume starts right below the shell's text, with no empty rows",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-resume-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      writeFileSync(stderrPath, "");
+      const answer = "SLOW_TERMINAL_SAVED_ANSWER";
+      const askGateway = startFakeGateway([fakeGatewayFinalText(answer)]);
+      const resumeGateway = startFakeGateway([]);
+      let session: TmuxSession | null = null;
+      try {
+        const ask = await runFx(["ask", "--json", "--auto", "Save this session."], {
+          cwd: workspace,
+          env: gatewayEnv(home, askGateway),
+          timeoutMs: TIMEOUT,
+        });
+        expect(ask.code).toBe(0);
+
+        session = await TmuxSession.create({
+          cmd: slowLaunch(" --resume last"),
+          cwd: workspace,
+          env: gatewayEnv(home, resumeGateway),
+          stderrPath,
+          width: 100,
+          height: 40,
+        });
+        await session.waitForComposer(TIMEOUT);
+        await session.waitForText(answer, TIMEOUT);
+        expect(emptyRowsBelowMarker(await session.captureFullScrollback())).toBe(0);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) await session.kill();
+        askGateway.stop();
+        resumeGateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a multi-line paste while fx waits for the answer arrives as one prompt",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-paste-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const log = join(root, "terminal.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      writeFileSync(stderrPath, "");
+      const gateway = startFakeGateway([fakeGatewayFinalText("PASTE_ONE_PROMPT"), fakeGatewayFinalText("PASTE_SECOND_PROMPT")]);
+      const terminal = cursorAnswered(log);
+      let session: TmuxSession | null = null;
+      try {
+        session = await TmuxSession.create({
+          cmd: slowLaunch("", { log }),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway),
+          stderrPath,
+          width: 100,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        // The terminal pastes as the person asks while fx waits: bracketed
+        // only if fx turned bracketed paste on before its query.
+        await terminal.answered;
+        await session.pasteText("pre L1\nL2 post");
+        await session.waitForPane((pane) => pane.includes("L2 post"), TIMEOUT);
+        await session.sendKeys("Enter");
+        await session.waitForText("PASTE_ONE_PROMPT", TIMEOUT);
+        const prompts = promptsSent(gateway);
+        expect(prompts[0]!.slice(0, "pre L1\nL2 post".length)).toBe("pre L1\nL2 post");
+        expect(prompts).toHaveLength(1);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        terminal.close();
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "keys typed right after a paste while fx waits for the answer arrive",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-after-paste-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const log = join(root, "terminal.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      writeFileSync(stderrPath, "");
+      const gateway = startFakeGateway([fakeGatewayFinalText("AFTER_PASTE_ANSWER")]);
+      const terminal = cursorAnswered(log);
+      let session: TmuxSession | null = null;
+      try {
+        // Only the answer is late, so the keys and the paste reach fx while it waits.
+        session = await TmuxSession.create({
+          cmd: slowLaunch("", { delayMs: 900, answersOnly: true, log }),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway),
+          stderrPath,
+          width: 100,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        await terminal.answered;
+        await session.sendLiteralText("hello");
+        // A bracketed paste, as the terminal sends it with bracketed paste on.
+        await session.sendHexBytes(hexBytes("\x1b[200~PASTE-A line\rPASTE-B line\x1b[201~"));
+        await session.sendLiteralText("world");
+        await session.waitForPane((pane) => pane.includes("lineworld"), TIMEOUT);
+        await session.sendKeys("Enter");
+        await session.waitForText("AFTER_PASTE_ANSWER", TIMEOUT);
+        const pane = await session.capturePane();
+        expect(pane).not.toContain("Input that arrived right after the paste was ignored.");
+        const prompts = promptsSent(gateway);
+        expect(prompts[0]!.slice(0, "helloPASTE-A line\nPASTE-B lineworld".length)).toBe("helloPASTE-A line\nPASTE-B lineworld");
+        expect(prompts).toHaveLength(1);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        terminal.close();
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+});

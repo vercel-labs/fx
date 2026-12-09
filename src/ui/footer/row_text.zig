@@ -43,6 +43,7 @@ pub fn appendClipped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u
     const width_usize: usize = width;
     if (width_usize == 0) return;
 
+    const start_len = out.items.len;
     var visible: usize = 0;
     var i: usize = 0;
     // The escape sequences after the last drawn character start here.
@@ -71,6 +72,10 @@ pub fn appendClipped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u
         escapes_start = i;
     }
     if (i >= bytes.len) return out.appendSlice(alloc, bytes[escapes_start..]);
+    // A cut that draws no column draws nothing: a style or a link that opens
+    // before a zero-width mark, and the mark, would reach what the caller
+    // writes next.
+    if (visible == 0) return out.shrinkRetainingCapacity(start_len);
 
     // A style off ends a style of the drawn text; with none drawn, it would
     // end the caller's own style instead.
@@ -280,14 +285,15 @@ test "a single line's measured width matches the drawn text" {
     }
 }
 
-/// A dim label, then its value from `value_col`; both untrusted text.
-pub fn composeFactRow(alloc: Allocator, label: []const u8, value: []const u8, width: u16, value_col: usize, value_style: []const u8) !std.ArrayList(u8) {
+/// A dim label after `indent`, then its value from `value_col`; both
+/// untrusted text.
+pub fn composeFactRow(alloc: Allocator, label: []const u8, value: []const u8, width: u16, value_col: usize, value_style: []const u8, indent: usize) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     try row.appendSlice(alloc, ui_render.dim_style);
-    if (width > 4) try row.appendSlice(alloc, "  ");
+    if (width > 4) try row.appendNTimes(alloc, ' ', indent);
     const col = @min(value_col, width);
-    try appendTerminalSafeSingleLine(alloc, &row, label, col -| 2);
+    try appendTerminalSafeSingleLine(alloc, &row, label, col -| indent);
     try appendSpacesToColumn(alloc, &row, col);
     try row.appendSlice(alloc, ui_render.reset_style);
     try row.appendSlice(alloc, value_style);
@@ -419,6 +425,12 @@ test "a cut that draws nothing writes nothing, not even a style off" {
     // caller's own style before what the caller writes next.
     try expectClipped("\x1b[0m\u{754c}", 1, "");
     try expectClipped("\x1b[22m\x1b]8;;https://fx.sh/a\x1b\\\u{754c}", 1, "");
+    // From #4712's deep review: a zero-width mark fits any width, so the cut
+    // wrote the style or link before it, and the mark, with no column drawn.
+    try expectClipped("\x1b[1m\u{0301}\u{754c}", 1, "");
+    try expectClipped("\x1b]8;;https://fx.sh/a\x1b\\\u{0301}\u{754c}", 1, "");
+    // A mark after a drawn character stays with it.
+    try expectClipped("a\u{0301}\u{754c}", 2, "a\u{0301}");
 }
 
 test "a cut closes the link that the drawn text leaves open, once" {

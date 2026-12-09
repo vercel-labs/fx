@@ -1617,6 +1617,13 @@ test("a turn cancelled after a tool step keeps its id, so retrying its prompt do
     await drained;
     assert.equal((await turn.result).stopReason, "cancelled");
     for (const response of hold.responses.splice(0)) response.destroy();
+    // Retried on the same agent, as on a new one below, the cancelled turn
+    // does not run again; the web core answers its cancel with an error.
+    const sentBefore = requests.length;
+    const again = agent.prompt("use the tool, then hold", { turnId: "turn-cancelled-after-tool" });
+    for await (const _ of again) {}
+    await again.result;
+    assert.equal(requests.length - sentBefore, 0, `${backend}: the same agent ran the cancelled turn again`);
     await agent.close();
     const types = `${backend}: ${journal.events.map((event) => event.type).join(",")}`;
     assert.equal(journal.events.filter((event) => event.type === "turn_committed").length, 1, types);
@@ -1832,15 +1839,23 @@ test("a cancel that comes after the turn yielded ends the turn before the result
   for (const backend of [sourceBackend, targetBackend]) {
     const journal = eventJournal();
     let turn;
+    let yieldedUsage;
     const onEvent = (event) => {
-      if (event.type === "acp.receive" && event.message?.result?.stopReason === "yielded") turn.cancel();
+      if (event.type !== "acp.receive" || event.message?.result?.stopReason !== "yielded") return;
+      yieldedUsage = event.message.result.usage;
+      turn.cancel();
     };
     // The tool asks the turn to stop at its next safe point.
     const yielding = { ...lookup, execute: async (input) => { void turn.yield(); return lookup.execute(input); } };
     const agent = await createFxEngine(options(backend, journal, { onEvent, tools: [yielding] }));
     turn = agent.prompt("use the tool");
     const drained = (async () => { for await (const _ of turn) {} })();
-    assert.equal((await turn.result).stopReason, "cancelled");
+    const result = await turn.result;
+    assert.equal(result.stopReason, "cancelled");
+    // The end asks the model nothing, so the turn's usage is that of its
+    // steps before the yield.
+    assert.ok(yieldedUsage?.inputTokens > 0, `${backend}: the yielded turn reported its usage`);
+    assert.deepEqual(result.usage, { inputTokens: yieldedUsage.inputTokens, outputTokens: yieldedUsage.outputTokens }, `${backend}: the cancelled turn keeps its usage`);
     await drained;
     await agent.close();
     const types = `${backend}: ${journal.events.map((event) => event.type).join(",")}`;
@@ -1942,6 +1957,72 @@ test("a resume of a turn whose cancel only the host holds ends it cancelled with
   await resumed.close();
   assert.equal(crashed.events.some((event) => event.type === "turn_resumed"), false, "nothing was resumed");
   assertContiguous(crashed.events);
+});
+
+// The same turn cut off during a call: a cancelled turn runs no call again,
+// so it asks `onAmbiguous` about none and shows none ended, as when the
+// journal holds the cancel (`sdk/README.md`).
+test("a resume of a turn whose cancel only the host holds asks about no running call and shows none ended", async () => {
+  const seen = [];
+  const send = { ...lookup, execute: async (input, { executionId: callId }) => { seen.push(callId); return lookup.execute(input); } };
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal, { tools: [send] }));
+  await run(agent, "use the tool");
+  await agent.close();
+  const intent = journal.events.findIndex((event) => event.type === "tool_intent");
+  const crashed = eventJournal(journal.events.slice(0, intent + 1));
+  const resumed = await createFxEngine(options(targetBackend, crashed, { tools: [send] }));
+  const before = requests.length;
+  const asked = [];
+  const turn = resumed.resume({ [Symbol.for("libfx.resumeCancelled")]: true, onAmbiguous: (call) => { asked.push(call.name); return "rerun"; } });
+  const events = [];
+  for await (const event of turn) events.push(event);
+  assert.equal((await turn.result).stopReason, "cancelled");
+  await resumed.close();
+  assert.deepEqual(asked, [], "the host is asked about no call");
+  assert.deepEqual(events.filter((event) => event.type === "tool_end"), [], "the turn shows no call ended");
+  assert.deepEqual(seen, ["call-1"], "the call ran only before the crash");
+  assert.equal(requests.length - before, 0, "the cancelled resume sends no model request");
+  const committed = crashed.events.filter((event) => event.type === "turn_committed").at(-1);
+  assert.equal(committed?.data?.terminal_reason, "cancelled", JSON.stringify(committed).slice(0, 300));
+  assertContiguous(crashed.events);
+});
+
+// A steer sent to a cancelled resume as it starts: the native core can accept
+// it while the turn ends, and the end hands it back as withdrawn before its
+// commit, as every turn's end does with the steers it never placed, so the
+// host can run it next. The steer races the end, so several trials make the
+// order where the core accepts it show. The web core takes a steer only at a
+// boundary, which a cancelled resume never reaches.
+test("a steer a cancelled resume accepted is withdrawn before the turn's end on the native core", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options("native", journal));
+  await run(agent, "first");
+  await run(agent, "remember plums");
+  await agent.close();
+  const crashedEvents = crashDuringRequest(journal.events);
+  let accepted = 0;
+  for (let trial = 0; trial < 5; trial += 1) {
+    const crashed = eventJournal(crashedEvents);
+    const resumed = await createFxEngine(options("native", crashed));
+    const turn = resumed.resume({ [Symbol.for("libfx.resumeCancelled")]: true });
+    const id = `steer-${trial}`;
+    const steered = turn.steer("and pears", id).then(() => "accepted", () => "refused");
+    for await (const _ of turn) {}
+    assert.equal((await turn.result).stopReason, "cancelled");
+    await steered;
+    await resumed.close();
+    const added = crashed.events.slice(crashedEvents.length);
+    const types = `trial ${trial}: ${added.map((event) => event.type).join(",")}`;
+    const end = added.findIndex((event) => event.type === "turn_committed");
+    const acceptedAt = added.findIndex((event) => event.type === "input_accepted" && event.data.id === id);
+    const withdrawnAt = added.findIndex((event) => event.type === "input_withdrawn" && event.data.id === id);
+    assert.ok(end >= 0, types);
+    if (acceptedAt >= 0) accepted += 1;
+    assert.ok(acceptedAt < 0 || (acceptedAt < withdrawnAt && withdrawnAt < end), `an accepted steer goes back before the turn's end; ${types}`);
+    assertContiguous(crashed.events);
+  }
+  assert.ok(accepted > 0, "the core accepted the steer in no trial, so the test proved nothing");
 });
 
 const pngData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII=";

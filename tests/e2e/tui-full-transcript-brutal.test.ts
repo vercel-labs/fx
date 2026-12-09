@@ -648,6 +648,7 @@ function fxProcessId(session: TmuxSession): number {
   ).trim().replace(/^\/dev\//, "");
   const rows = execFileSync("ps", ["-t", tty, "-o", "pid=,comm="], {
     encoding: "utf8",
+    timeout: 10_000,
   }).trim().split("\n");
   const pid = findFxProcessId(rows);
   if (pid !== undefined) return pid;
@@ -674,6 +675,7 @@ test("fx process discovery accepts basename and path process names", () => {
 function residentKib(pid: number): number {
   const value = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], {
     encoding: "utf8",
+    timeout: 10_000,
   }).trim();
   const parsed = Number.parseInt(value, 10);
   if (!Number.isFinite(parsed)) throw new Error(`Invalid RSS for pid ${pid}: ${value}`);

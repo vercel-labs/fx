@@ -244,9 +244,13 @@ pub inline fn composeModelMenuRow(
 }
 
 fn composeHeaderRow(alloc: Allocator, projection: ModelMenuProjection, width: u16) !std.ArrayList(u8) {
+    return menu_frame.composeTitleRow(alloc, "models", activeProviderLabel(projection), width);
+}
+
+/// The name of the provider tab the menu lists, which Tab changes.
+pub fn activeProviderLabel(projection: ModelMenuProjection) []const u8 {
     const tabs = ProviderTabs.build(projection.items);
-    const active_index = tabs.indices[tabs.activePosition(projection.provider_index)];
-    return menu_frame.composeTitleRow(alloc, "models", providerTabLabel(active_index), width);
+    return providerTabLabel(tabs.indices[tabs.activePosition(projection.provider_index)]);
 }
 
 /// Whether Tab can move the model menu to another provider.

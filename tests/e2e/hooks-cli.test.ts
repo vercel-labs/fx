@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
 import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
+import { spawnFx } from "./fx-spawn";
 
 // `fx hook`, run against the built binary. Each test has its own HOME, with a profile folder and a
 // workspace inside it. The person runs the commands unless a test sets AI_AGENT=fx, so AI_AGENT is
@@ -80,7 +81,7 @@ function startFx(root: Root, args: string[], options: { ignoreInt?: boolean } = 
       stdio: ["ignore", "pipe", "pipe"],
     });
   }
-  return nodeSpawn(FX_BIN, args, { cwd: root.workspace, env, stdio: ["ignore", "pipe", "pipe"] });
+  return spawnFx(args, { cwd: root.workspace, env, stdio: ["ignore", "pipe", "pipe"] });
 }
 
 // The number of lines in a file, or 0 while the file does not exist.

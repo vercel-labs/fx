@@ -6,6 +6,7 @@ another way."""
 from __future__ import annotations
 
 import argparse
+import array
 import ast
 import contextlib
 import gc
@@ -26,6 +27,7 @@ from unittest import mock
 
 from scripts import check_boundaries, check_unused_imports, child_process, fuzz_nightly, zig_facts
 from scripts.pgso import distributed
+from scripts.tests import process_state
 from scripts.zig_imports import display
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -112,13 +114,8 @@ def to_main(signum: int) -> None:
 
 def alive(pid: int) -> bool:
     """Whether `pid` runs. A zombie counts as gone, since some sandboxes have
-    no first process that reaps orphans."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.strip()
-    return state != "" and not state.startswith("Z")
+    no first process that reaps orphans (scripts/tests/process_state.py)."""
+    return process_state.running(pid)
 
 
 def gone(pid: int) -> bool:
@@ -230,10 +227,11 @@ class ChildProcessTests(Scratch):
         # The #4586 gate (M1): the refused str took the pipe, so the bytes
         # that followed were refused too and cat never saw its input end.
         # Then (run 2): a number or a list took the pipe before memoryview
-        # refused it.
+        # refused it. A view whose bytes are not in one piece could not be
+        # written, and took the pipe too.
         seen = []
         with child_process.started(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
-            for refused in ("in", 123, ["x"]):
+            for refused in ("in", 123, ["x"], memoryview(b"abcd")[::2]):
                 with self.subTest(refused=refused), self.assertRaises(TypeError):
                     child.feed(refused)
             child.feed(b"in")
@@ -241,6 +239,20 @@ class ChildProcessTests(Scratch):
             self.assertTrue(child.wait(10))
             child.finish()
         self.assertEqual(b"in", b"".join(seen))
+
+    def test_a_feed_of_a_buffer_that_is_not_bytes_sends_all_its_bytes(self) -> None:
+        # The #4586 gate (N4): an array of 4-byte items sent a quarter of its
+        # bytes, because each write's byte count cut the view by items. The
+        # array is four writes of items long, so this holds whatever the
+        # platform's write size is.
+        data = array.array("i", range(4 * child_process.WRITE_BYTES))
+        seen = []
+        with child_process.started(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            child.feed(data)
+            child.read("stdout", seen.append)
+            self.assertTrue(child.wait(10))
+            child.finish()
+        self.assertEqual(data.tobytes(), b"".join(seen))
 
     def test_run_needs_a_time_limit(self) -> None:
         with self.assertRaises(TypeError):

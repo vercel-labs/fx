@@ -11,7 +11,7 @@
 const std = @import("std");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const mcp_call_capability = @import("mcp_call_capability.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const core_types = @import("../shared/types.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -54,6 +54,44 @@ pub const replaced = [_][]const u8{ "capability_search", "mcp_select_tool", "ski
 /// Built-in tools fx lists in the menu and runs through toolbox instead of
 /// sending them, unless settings say otherwise.
 pub const default_behind = [_][]const u8{"install_skill"};
+
+/// What a search that names no server looks through, as its row says it.
+pub const all_searched = "skills and tools";
+/// What a list of one server's tools shows when its server has no name.
+pub const unnamed_server_tools = "an MCP server's tools";
+/// What an open shows when it names nothing.
+pub const unnamed_opened = "a skill or tool";
+
+/// The server a search names, without spaces around it, or null for none
+/// or only spaces.
+fn searchedServer(args: std.json.ObjectMap) ?[]const u8 {
+    const server = tool_args.optionalStringArg(args, "server") orelse return null;
+    const name = std.mem.trim(u8, server, " \t\r\n");
+    return if (name.len == 0) null else name;
+}
+
+fn searchWords(args: std.json.ObjectMap) []const u8 {
+    const words = tool_args.optionalStringArg(args, "search") orelse "";
+    return std.mem.trim(u8, words, " \t\r\n");
+}
+
+/// Whether a search lists one server's tools: it names a server and no words.
+pub fn listsServer(args: std.json.ObjectMap) bool {
+    return searchedServer(args) != null and searchWords(args).len == 0;
+}
+
+/// What a search's row names after its verb, in the words a person knows:
+/// "skills and tools for review", "fixture's tools for echo", or, for a
+/// list, "fixture's tools". The caller owns the result.
+pub fn searchTarget(alloc: Allocator, args: std.json.ObjectMap) Allocator.Error![]u8 {
+    const words = searchWords(args);
+    const server = searchedServer(args) orelse {
+        if (words.len == 0) return alloc.dupe(u8, all_searched);
+        return std.mem.concat(alloc, u8, &.{ all_searched, " for ", words });
+    };
+    if (words.len == 0) return std.mem.concat(alloc, u8, &.{ server, "'s tools" });
+    return std.mem.concat(alloc, u8, &.{ server, "'s tools for ", words });
+}
 
 /// What a toolbox open or search stands for, so the permission rules and a
 /// subagent's profile decide it as the tool it replaced: reading a skill is
@@ -185,6 +223,21 @@ pub fn mcpToolAlias(arena: Allocator, name: []const u8, arguments_json: ?[]const
     return if (core_types.isMcpToolName(run.name)) run.name else null;
 }
 
+/// `mcpToolAlias`, or the MCP tool a `toolbox {open}` opens. Null for any
+/// other call. Borrows `name` or `arena`.
+pub fn mcpToolTarget(arena: Allocator, name: []const u8, arguments_json: ?[]const u8) Allocator.Error!?[]const u8 {
+    if (try mcpToolAlias(arena, name, arguments_json)) |alias| return alias;
+    if (!isCall(name)) return null;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json orelse return null, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (parsed != .object) return null;
+    const target = parsed.object.get("open") orelse return null;
+    if (target != .string or !core_types.isMcpToolName(target.string)) return null;
+    return target.string;
+}
+
 test "the MCP tool a call runs is its own name or the one its toolbox run carries" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -203,6 +256,10 @@ test "the MCP tool a call runs is its own name or the one its toolbox run carrie
             try std.testing.expectEqualStrings(expected, alias orelse return error.TestExpectedAlias);
         } else try std.testing.expect(alias == null);
     }
+    // An open of an MCP tool names it as a target, not as a run.
+    try std.testing.expectEqualStrings("mcp_slack_read_thread", (try mcpToolTarget(a, tool_name, "{\"open\":\"mcp_slack_read_thread\"}")).?);
+    try std.testing.expectEqualStrings("mcp_slack_read_thread", (try mcpToolTarget(a, "mcp_slack_read_thread", null)).?);
+    try std.testing.expect(try mcpToolTarget(a, tool_name, "{\"open\":\"demo-review\"}") == null);
 }
 
 /// The call a `toolbox {run}` of a built-in tool shows as on its rows: the
@@ -876,8 +933,12 @@ test "a short line trims vertical tabs and form feeds as the rest of the menu do
     try std.testing.expectEqualStrings("Reads a file.", shortLine("Reads a file.", 80).text);
 }
 
+/// The most bytes of an input that `fuzzMenu` reads. A saved input past it
+/// reads as empty.
+const toolbox_menu_buffer_bytes = 2048;
+
 fn fuzzMenu(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [2048]u8 = undefined;
+    var buffer: [toolbox_menu_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
     var entries: [32]Entry = undefined;
@@ -955,6 +1016,6 @@ test "toolbox menu stays bounded and well formed on fuzzed entries" {
     });
 }
 
-test "every saved input of the toolbox_menu fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").toolbox_menu);
+test "every saved input of the toolbox_menu fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").toolbox_menu, toolbox_menu_buffer_bytes);
 }

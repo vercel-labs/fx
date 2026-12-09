@@ -1103,7 +1103,10 @@ test "only one provider compaction block counts as a block" {
         "[{\"type\":\"reasoning\",\"text\":\"r\",\"providerOptions\":{\"anthropic\":{\"signature\":\"s\"}}}]",
         "[{\"type\":\"custom\",\"kind\":\"openai.other\",\"providerOptions\":{\"openai\":{\"itemId\":\"x\"}}}]",
         "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"a\"}}},{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"b\"}}}]",
-    }) |parts| try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, parts));
+    }) |parts| {
+        errdefer std.debug.print("failed case: {s}\n", .{parts});
+        try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, parts));
+    }
 }
 
 test "a provider compaction block fx accepts goes back whole on fuzzed parts" {
@@ -1119,9 +1122,13 @@ test "a provider compaction block fx accepts goes back whole on fuzzed parts" {
     });
 }
 
-test "every saved input of the provider_compaction_block fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_compaction_block);
+test "every saved input of the provider_compaction_block fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").provider_compaction_block, provider_compaction_block_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzCompactionBlock` reads. A saved input past it
+/// reads as empty.
+const provider_compaction_block_buffer_bytes = 2048;
 
 /// A reply fx takes for a block goes back to its provider as that block,
 /// with the identity the provider gave it, or fx refuses the parts as it
@@ -1130,7 +1137,7 @@ fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [2048]u8 = undefined;
+    var buffer: [provider_compaction_block_buffer_bytes]u8 = undefined;
     const parts = buffer[0..@intCast(smith.slice(&buffer))];
     if (!holdsCompactionBlock(arena, parts)) return;
     const block = (try std.json.parseFromSliceLeaky(std.json.Value, arena, parts, .{})).array.items[0].object;
@@ -1658,21 +1665,23 @@ test "writeChatMessageJson maps tool result status to the Vercel output variant"
     const review_hold = "{\"error\":{\"type\":\"tool_review_held\",\"reason\":\"review_caution\"}}";
     const malformed_denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"review_caution\"}}";
     const cases = [_]struct {
+        name: []const u8,
         status: ?types.PersistedToolStatus,
         content: []const u8,
         output_type: []const u8,
         content_field: []const u8,
     }{
-        .{ .status = null, .content = "untyped result", .output_type = "text", .content_field = "value" },
-        .{ .status = .success, .content = "successful result", .output_type = "text", .content_field = "value" },
-        .{ .status = .failure, .content = "ordinary failure", .output_type = "error-text", .content_field = "value" },
-        .{ .status = .failure, .content = denial, .output_type = "execution-denied", .content_field = "reason" },
-        .{ .status = .failure, .content = review_hold, .output_type = "execution-denied", .content_field = "reason" },
-        .{ .status = .success, .content = denial, .output_type = "text", .content_field = "value" },
-        .{ .status = .failure, .content = malformed_denial, .output_type = "error-text", .content_field = "value" },
+        .{ .name = "no status", .status = null, .content = "untyped result", .output_type = "text", .content_field = "value" },
+        .{ .name = "a success", .status = .success, .content = "successful result", .output_type = "text", .content_field = "value" },
+        .{ .name = "an ordinary failure", .status = .failure, .content = "ordinary failure", .output_type = "error-text", .content_field = "value" },
+        .{ .name = "a permission denial", .status = .failure, .content = denial, .output_type = "execution-denied", .content_field = "reason" },
+        .{ .name = "a review hold", .status = .failure, .content = review_hold, .output_type = "execution-denied", .content_field = "reason" },
+        .{ .name = "a denial marked as a success", .status = .success, .content = denial, .output_type = "text", .content_field = "value" },
+        .{ .name = "a denial with the wrong error type", .status = .failure, .content = malformed_denial, .output_type = "error-text", .content_field = "value" },
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer out.deinit();
 
@@ -1746,13 +1755,14 @@ test "Gateway request replays separated messages as their own text" {
     try std.testing.expectEqualStrings("Done.", parts[1].object.get("text").?.string);
     try std.testing.expectEqualStrings("final_answer", parts[1].object.get("providerOptions").?.object.get("openai").?.object.get("phase").?.string);
 
-    for ([_]struct { content: []const u8, parts_json: []const u8 }{
+    for ([_]struct { name: []const u8, content: []const u8, parts_json: []const u8 }{
         // Only the exact separator may sit between replayed spans.
-        .{ .content = "Checking.\nDone.", .parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":9},{\"type\":\"text\",\"offset\":10,\"length\":5}]" },
-        .{ .content = "Checking.xxDone.", .parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":9},{\"type\":\"text\",\"offset\":11,\"length\":5}]" },
+        .{ .name = "a one-byte separator", .content = "Checking.\nDone.", .parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":9},{\"type\":\"text\",\"offset\":10,\"length\":5}]" },
+        .{ .name = "a separator that is not the exact one", .content = "Checking.xxDone.", .parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":9},{\"type\":\"text\",\"offset\":11,\"length\":5}]" },
         // A separator never precedes the first message.
-        .{ .content = "\n\nDone.", .parts_json = "[{\"type\":\"text\",\"offset\":2,\"length\":5}]" },
+        .{ .name = "a separator before the first message", .content = "\n\nDone.", .parts_json = "[{\"type\":\"text\",\"offset\":2,\"length\":5}]" },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const invalid = [_]ChatMessage{.{ .role = .assistant, .content = case.content, .provider_replay = .{
             .source = .{ .provider = .gateway, .model = "test" },
             .parts_json = case.parts_json,
@@ -2197,15 +2207,16 @@ test "pending tool review context leaves out the pending call and keeps its shap
         .{ .id = "run", .name = "run_command", .arguments_json = "{}" },
         .{ .id = "run", .name = "read_file", .arguments_json = "{}" },
     } } };
-    const cases = [_]struct { messages: []const ChatMessage, target: []const u8 }{
-        .{ .messages = &.{}, .target = "run" },
-        .{ .messages = &no_pending, .target = "run" },
-        .{ .messages = &no_calls, .target = "run" },
-        .{ .messages = &one_call, .target = "missing" },
-        .{ .messages = &one_call, .target = "" },
-        .{ .messages = &shared, .target = "run" },
+    const cases = [_]struct { name: []const u8, messages: []const ChatMessage, target: []const u8 }{
+        .{ .name = "no messages", .messages = &.{}, .target = "run" },
+        .{ .name = "no pending assistant message", .messages = &no_pending, .target = "run" },
+        .{ .name = "a pending message with no calls", .messages = &no_calls, .target = "run" },
+        .{ .name = "a target call that is not there", .messages = &one_call, .target = "missing" },
+        .{ .name = "an empty target id", .messages = &one_call, .target = "" },
+        .{ .name = "two calls with the target id", .messages = &shared, .target = "run" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         try std.testing.expectError(
             error.InvalidGatewayHistory,
             pendingToolReviewContext(std.testing.allocator, case.messages, case.target, deadline, &cancel),

@@ -1708,7 +1708,7 @@ describe("session recovery", () => {
       const failure = JSON.parse(detail.stdout);
       expect(failure.code).toBe("InvalidSessionFormat");
       expect(failure.error).toContain(`session ${sessionId} can't be read: `);
-      expect(failure.error).toContain("run `fx doctor`");
+      expect(failure.error).toContain("run `fx doctor sessions`");
       if (fault === "unreadable") chmodSync(eventsPath, 0o600);
       expect(readFileSync(eventsPath, "utf8")).toBe(corrupted);
       expect(gateway.requests).toHaveLength(0);

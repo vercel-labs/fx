@@ -589,6 +589,6 @@ test "rex_rule line edits round-trip" {
     });
 }
 
-test "every saved input of the rex_rule_line fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").rex_rule_line);
+test "every saved input of the rex_rule_line fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").rex_rule_line, max_fuzz_text_bytes);
 }

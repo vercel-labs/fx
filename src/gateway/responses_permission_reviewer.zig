@@ -176,20 +176,21 @@ test "a Responses reviewer sends nothing with a sign-in its provider does not ta
         .targets = &.{},
         .action = .{ .tool = .{ .tool_name = "write_file", .arguments_json = "{}" } },
     };
-    const Case = struct { provider: model_provider.ProviderId, source: types.CredentialSource, sends: usize };
+    const Case = struct { name: []const u8, provider: model_provider.ProviderId, source: types.CredentialSource, sends: usize };
     // Grok's checks pass a ChatGPT token with an account, so only the
     // provider's rule keeps it from xAI. Each reviewer's own sign-in, and
     // one the host manages, are still sent.
     const cases = [_]Case{
-        .{ .provider = .grok, .source = .chatgpt_subscription, .sends = 0 },
-        .{ .provider = .codex, .source = .grok_subscription, .sends = 0 },
-        .{ .provider = .codex, .source = .ai_gateway_api_key, .sends = 0 },
-        .{ .provider = .google, .source = .fx_login, .sends = 0 },
-        .{ .provider = .grok, .source = .grok_subscription, .sends = 1 },
-        .{ .provider = .codex, .source = .chatgpt_subscription, .sends = 1 },
-        .{ .provider = .codex, .source = .host_managed, .sends = 1 },
+        .{ .name = "a ChatGPT sign-in sent to Grok", .provider = .grok, .source = .chatgpt_subscription, .sends = 0 },
+        .{ .name = "a Grok sign-in sent to Codex", .provider = .codex, .source = .grok_subscription, .sends = 0 },
+        .{ .name = "an AI Gateway key sent to Codex", .provider = .codex, .source = .ai_gateway_api_key, .sends = 0 },
+        .{ .name = "an fx login sent to Google", .provider = .google, .source = .fx_login, .sends = 0 },
+        .{ .name = "Grok's own sign-in", .provider = .grok, .source = .grok_subscription, .sends = 1 },
+        .{ .name = "Codex's own sign-in", .provider = .codex, .source = .chatgpt_subscription, .sends = 1 },
+        .{ .name = "a sign-in the host manages", .provider = .codex, .source = .host_managed, .sends = 1 },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         Fake.sends = 0;
         var outcome = try review(std.testing.allocator, .{
             .credential = "tok_test_123",
@@ -479,6 +480,7 @@ test "direct review maps every post-admission outcome" {
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.payload});
         var runtime = Runtime{
             .input = .{},
             .adapter = .{

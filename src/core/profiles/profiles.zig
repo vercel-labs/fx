@@ -1141,14 +1141,18 @@ test "profile parsing stays bounded on fuzzed settings and prompts" {
     try std.testing.fuzz({}, fuzzProfileParse, .{ .corpus = &(seeds ++ @import("fuzz_corpus").profile_parse.*) });
 }
 
-test "every saved input of the profile_parse fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").profile_parse);
+test "every saved input of the profile_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").profile_parse, profile_parse_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzProfileParse` reads. A saved input past it
+/// reads as empty.
+const profile_parse_buffer_bytes = 4096;
 
 fn fuzzProfileParse(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var settings_buffer: [4096]u8 = undefined;
+    var settings_buffer: [profile_parse_buffer_bytes]u8 = undefined;
     const settings = settings_buffer[0..@intCast(smith.slice(&settings_buffer))];
     var prompt_buffer: [512]u8 = undefined;
     const prompt = prompt_buffer[0..@intCast(smith.slice(&prompt_buffer))];

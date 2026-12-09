@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -12,10 +12,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { fxChildEnv, runFx } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
 import { savedText } from "./saved-sessions";
 import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import { bunSpawnFx, spawnFx } from "./fx-spawn";
 
 const TIMEOUT = 20_000;
 const FETCH_URL = "https://example.com/docs";
@@ -256,7 +257,7 @@ class AcpClient {
         (entry): entry is [string, string] => entry[1] !== undefined,
       ),
     );
-    return new AcpClient(nodeSpawn(FX_BIN, ["acp"], {
+    return new AcpClient(spawnFx(["acp"], {
       cwd,
       env: definedEnv,
       stdio: ["pipe", "pipe", "pipe"],
@@ -718,7 +719,7 @@ describe("web_fetch Gateway fixture", () => {
           ...boundary.env,
         }))).filter((entry): entry is [string, string] => entry[1] !== undefined),
       );
-      const proc = Bun.spawn([FX_BIN, "ask", "--auto", "--json", "--no-save", "Fetch docs."], {
+      const proc = bunSpawnFx(["ask", "--auto", "--json", "--no-save", "Fetch docs."], {
         cwd: root.workspace,
         env,
         stdin: "ignore",

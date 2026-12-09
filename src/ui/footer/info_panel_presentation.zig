@@ -26,8 +26,10 @@ const header_rows: u16 = 2;
 const bullet = "• ";
 const bullet_width: usize = 2;
 
-/// Rows the panel asks for: its header and every line.
+/// Rows the panel asks for: its header and every line. A panel with no
+/// columns draws nothing (`composeRow`), so it needs no rows.
 pub fn desiredRowCount(projection: Projection, width: u16) u16 {
+    if (width == 0) return 0;
     return std.math.cast(u16, header_rows + lineCount(projection.rows, width)) orelse std.math.maxInt(u16);
 }
 
@@ -51,7 +53,9 @@ pub fn overflows(projection: Projection, width: u16, terminal_rows: u16) bool {
 }
 
 /// The panel's lines at `width`, each row's value wrapped under its column.
+/// A panel with no columns draws no line, so it has none to scroll.
 pub fn lineCount(rows: []const Row, width: u16) usize {
+    if (width == 0) return 0;
     const value_width = valueWidth(rows, width);
     var count: usize = 0;
     for (rows) |row| count += wrappedLineCount(row.value, textWidth(row, value_width));
@@ -269,5 +273,37 @@ test "a panel value with runs of spaces draws no blank line and no shifted line"
             rest = rest[cut.next..];
         }
         try std.testing.expectEqualStrings("", rest);
+    }
+}
+
+test "a panel with no columns needs no rows" {
+    // From #4683's review: the panel wrapped every character onto a line of
+    // its own at 0 columns, and reserved those rows, though it draws nothing.
+    const rows = [_]Row{ .{ .label = "Model", .value = "anthropic/claude" }, .{ .label = "Folder", .value = "/Users/example/work" } };
+    const projection: Projection = .{ .active = true, .title = "Status", .rows = &rows };
+    try std.testing.expect(desiredRowCount(projection, 40) > 0);
+    try std.testing.expectEqual(@as(u16, 0), desiredRowCount(projection, 0));
+    try std.testing.expectEqual(@as(u16, 0), footerRows(projection, 0, 40));
+}
+
+test "a panel with no columns has no lines, so it never overflows or scrolls" {
+    // From #4794's review: at 0 columns the panel took no rows, but its line
+    // count still wrapped every character at 1 column, so every panel, a
+    // short one too, overflowed its 0 visible lines, and ↑↓ scrolled through
+    // lines that no row draws.
+    const short = [_]Row{.{ .label = "Mode", .value = "auto" }};
+    const long = [_]Row{
+        .{ .label = "Model", .value = "anthropic/claude" },
+        .{ .label = "Folder", .value = "/Users/example/work" },
+        .{ .label = "Rules", .value = "every rule of the workspace", .item = true },
+    };
+    for ([_][]const Row{ &short, &long }) |rows| {
+        const projection: Projection = .{ .active = true, .title = "Status", .rows = rows };
+        try std.testing.expect(!overflows(projection, 40, 40));
+        try std.testing.expectEqual(@as(usize, 0), lineCount(rows, 0));
+        try std.testing.expect(!overflows(projection, 0, 40));
+        // The scroll's last start, as `info_panel.State.scrollBy` takes it, is
+        // the first line.
+        try std.testing.expectEqual(@as(usize, 0), lineCount(rows, 0) -| @max(visibleLineCount(footerRows(projection, 0, 40)), 1));
     }
 }

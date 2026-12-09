@@ -1,5 +1,6 @@
 const std = @import("std");
 const toolbox = @import("toolbox.zig");
+const mcp_tool_words = @import("../mcp/tool_words.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
@@ -14,6 +15,7 @@ const command_environment = @import("../execution/command_environment.zig");
 const child_env = @import("../child_env/child_env.zig");
 const session_layout = @import("../session/session_layout.zig");
 const self_exe = @import("../shared/self_exe.zig");
+const shared_theme = @import("../shared/theme.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -57,11 +59,10 @@ const tool_dispatch = @import("tool_dispatch.zig");
 const tool_specs = @import("tool_specs.zig");
 const tool_result_errors = @import("tool_result_errors.zig");
 const tool_result_limits = @import("tool_result_limits.zig");
-const compactor = @import("../compactor/compactor.zig");
 const file_mutation_execution = @import("file_mutation_execution.zig");
 const tool_mcp_registry = @import("tool_mcp_registry.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
-const mcp_call_capability = @import("mcp_call_capability.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const model_tool_schema = @import("model_tool_schema.zig");
 const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
 const capability_retrieval = @import("capability_retrieval.zig");
@@ -154,9 +155,20 @@ pub const Context = struct {
     max_read_file_lines: usize,
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
-    max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
-    /// Passed to subagent turns. See `Config.auto_compact_percent`.
-    auto_compact_percent: u8 = compactor.default_percent,
+    /// The turn's settings. A tool call puts its job's here
+    /// (`ToolExecutionRequest.agent_settings`); until then they are the
+    /// host's settings for the turn, which its job copies. The tools read
+    /// from them the result limit, the effort and speed a new subagent starts
+    /// from, the permission reviewer's model (`review_model`; empty keeps the
+    /// reviewer provider's compiled default), and the borrowed AI Gateway
+    /// routing, whatever the provider: each request decides on its own
+    /// provider (`AgentTurnSettings.gatewayRouting`), a subagent's on the
+    /// child's. The safety review, the vision tool, and fx's own web search
+    /// worker send what `GatewayRouting.apply` gives a side request
+    /// (`gatewayRouting`), which is the list only when `provider_strict` is
+    /// set. The search backends (Exa, Parallel, Perplexity) are search
+    /// engines, not model providers, so the list does not cover them.
+    agent_settings: worker_runtime.AgentTurnSettings = .{},
     api_key: []const u8,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
     gateway_team: ?[]const u8 = null,
@@ -170,9 +182,6 @@ pub const Context = struct {
     oauth_transport: oauth_transport.Provider = oauth_transport.unavailable_provider,
     secret_store: host_mod.SecretStore = host_mod.unavailable_secret_store,
     model: []const u8,
-    /// Resolved review-model override for automatic permission review. Empty
-    /// keeps the reviewer provider's compiled default.
-    reviewer_model: []const u8 = "",
     permission_review_turn: ?permission_auto_classifier.ReviewTurnContext = null,
     root_user_intent_context: []const u8 = "",
     root_user_messages: []const []const u8 = &.{},
@@ -182,20 +191,6 @@ pub const Context = struct {
     gateway_chat_url: []const u8,
     gateway_models_path: []const u8 = "/v1/models",
     agent_step_limit: usize,
-    fast_mode: bool = false,
-    ultrafast_mode: bool = false,
-    effort: types.ReasoningEffort = .auto,
-    /// The session's borrowed AI Gateway routing settings, whatever the
-    /// provider: each request decides on its own provider with
-    /// `GatewayRouting.on`, a subagent's on the child's. The safety review,
-    /// the vision tool, and fx's own web search worker send what
-    /// `GatewayRouting.apply` gives a side request (`gatewayRouting`), which
-    /// is the list only when `provider_strict` is set. The search backends
-    /// (Exa, Parallel, Perplexity) are search engines, not model providers,
-    /// so the list does not cover them.
-    provider_order: []const []const u8 = &.{},
-    provider_strict: bool = false,
-    first_call_tool_choice: types.ToolChoice = .auto,
     tool_registry: tool_dispatch.Registry = .{},
     host_tool_provider: ?tool_dispatch.HostToolProvider = null,
     subagent_host: ?*subagent_tool_host.Runtime = null,
@@ -241,6 +236,7 @@ pub const Context = struct {
     tracker: ?*change_tracker.ChangeTracker = null,
     mcp_ctx: ?*anyopaque = null,
     mcp_has_tool: ?tool_mcp_runtime.HasToolFn = null,
+    mcp_tool_name: ?tool_mcp_runtime.ToolNameFn = null,
     mcp_access_changed: ?tool_mcp_runtime.AccessChangedFn = null,
     mcp_validate_tool: ?tool_mcp_runtime.ValidateToolFn = null,
     mcp_call_tool: ?tool_mcp_runtime.CallToolFn = null,
@@ -313,11 +309,15 @@ pub const Context = struct {
     /// The identity of the programs the tools start: `program_identity`, or
     /// else the agent's own session, which is then the chat. Every agent's
     /// programs also get the outer fx's chat (`session_layout.outerChat`)
-    /// and this fx's own path (`self_exe.programPath`).
+    /// and this fx's own path (`self_exe.programPath`), and the light or dark
+    /// mode of the background the person sees when fx knows it: the theme's
+    /// while it gives the terminal its background, else the terminal's
+    /// (`shared_theme.backgroundLight`).
     pub fn programIdentity(self: Context) child_env.Identity {
         var identity = self.program_identity orelse child_env.Identity{ .session_id = self.lifecycle_scope.session_id };
         identity.parent_session_id = session_layout.outerChat(null);
         identity.executable = self_exe.programPath();
+        identity.terminal_light = shared_theme.backgroundLight();
         return identity;
     }
 
@@ -408,7 +408,7 @@ pub const Context = struct {
             .account_id = self.account_id,
             .tenant = self.gateway_team,
             .endpoint = self.gateway_chat_url,
-            .reviewer_model = self.reviewer_model,
+            .reviewer_model = self.agent_settings.review_model,
             .gateway_routing = self.gatewayRouting(),
             .cancel_flag = self.cancel_flag,
         });
@@ -416,7 +416,7 @@ pub const Context = struct {
 
     /// The session's AI Gateway routing, for the requests this context makes.
     pub fn gatewayRouting(self: *const Context) model_capabilities.GatewayRouting {
-        return .on(self.provider, self.provider_order, self.provider_strict);
+        return self.agent_settings.gatewayRouting(self.provider);
     }
 };
 
@@ -516,7 +516,7 @@ pub fn executeToolCallAuthorized(
         execution_ctx.advertised_dynamic_tool_names =
             request.advertised_dynamic_tool_names;
     }
-    execution_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
+    execution_ctx.agent_settings = request.agent_settings;
     execution_ctx.expected_mcp_runtime_generation = request.expected_mcp_runtime_generation;
     execution_ctx.expected_mcp_binding = request.expected_mcp_binding;
     execution_ctx.current_turn_messages = request.current_turn_messages;
@@ -761,7 +761,7 @@ pub fn executeHostToolCallAuthorized(
     if (request.permission_mode) |permission_mode| {
         execution_ctx.permission_mode = permission_mode;
     }
-    execution_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
+    execution_ctx.agent_settings = request.agent_settings;
     var dispatch_ctx = typedDispatchContextForCall(
         execution_ctx,
         request.result_allocator,
@@ -796,7 +796,7 @@ pub fn executeToolCall(
         .current_turn_messages = ctx.current_turn_messages,
         .session_grants = ctx.session_grants,
         .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
-        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+        .agent_settings = ctx.agent_settings,
     });
 }
 
@@ -913,13 +913,13 @@ fn resolveToolDispatchPrelude(
     )) {
         .registered => |tool| .{ .registered_dynamic = tool },
         .not_selected => .{ .completed = semanticFailureTexts(
-            try tool_mcp_runtime.notSelectedOutputTexts(arena, call.name),
+            try tool_mcp_runtime.notSelectedOutputTexts(arena, call.name, try tool_mcp_runtime.callToolName(mcp_runtime, arena, call)),
         ) },
         .unsupported => .{ .completed = semanticFailureTexts(
             if (call.carried_by == null)
                 try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name)
             else
-                try tool_mcp_registry.unsupportedOutputTexts(arena, call.name, call.carried_by),
+                try tool_mcp_registry.unsupportedOutputTexts(arena, call.name, call.carried_by, call.mcp_tool),
         ) },
     };
 }
@@ -990,7 +990,7 @@ fn executeRegisteredTool(
         .authorized_image_catalog = authorized_image_catalog,
     };
     var mcp_call_bridge = McpCallBridgeState{ .runtime = ctx };
-    var toolbox_run = ToolboxRunState{ .runtime = ctx };
+    var toolbox_run = ToolboxRunState{ .runtime = ctx, .mcp_tool = call.mcp_tool };
     var dispatch_ctx = typedDispatchContextForCall(ctx, arena, call);
     dispatch_metadata.attach(&dispatch_ctx);
     var result_commit_token: ?result_commit.Token = null;
@@ -1086,7 +1086,7 @@ fn executeRegisteredTool(
 
 /// A permission check and MCP call over one context: this tool call's own,
 /// for `toolbox {run}`, or one an agent built for one `fx mcp call` request
-/// (`AgentBridge`) (`mcp_call_capability.zig`).
+/// (`AgentBridge`) (`src/core/tool_bridge/capability.zig`).
 const McpCallBridgeState = struct {
     runtime: Context,
     /// No person can answer this agent's prompts now, but one can in a later
@@ -1307,6 +1307,9 @@ fn retainSuggestedNestedGrants(
 /// while the call runs (`tool_dispatch.ToolboxRun`).
 const ToolboxRunState = struct {
     runtime: Context,
+    /// The names a host gave the MCP tool the run carries (`ToolCall.mcp_tool`),
+    /// so a refusal of a tool that went away names it for the person.
+    mcp_tool: ?types.McpToolName = null,
 
     fn capability(self: *ToolboxRunState) tool_dispatch.ToolboxRun {
         return .{
@@ -1387,8 +1390,20 @@ fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) a
         .missing => if (types.isMcpToolName(tool) and mcpAccessChanged(ctx))
             staleViewRefusalTexts(arena, tool)
         else
-            model_context_encoding.formatModelAndDisplay(arena, "No tool named {f} is in the toolbox. Use toolbox search to find it.", .{model_context_encoding.scalar(tool)}),
+            missingToolTexts(arena, tool, state.mcp_tool),
     };
+}
+
+/// Why a run of `tool` didn't run when fx holds no tool by that name: the
+/// model hears where to look, and the person reads the tool in words, from
+/// `mcp_tool` when a host named it.
+fn missingToolTexts(arena: Allocator, tool: []const u8, mcp_tool: ?types.McpToolName) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    const model = try model_context_encoding.formatModelAndDisplay(arena, "No tool named {f} is in the toolbox. Use toolbox search to find it.", .{model_context_encoding.scalar(tool)});
+    const display = if (types.isMcpToolName(tool))
+        try mcp_tool_words.missingText(arena, tool, mcp_tool)
+    else
+        try arena.print("fx has no tool named {f}.", .{text_utils.terminalSafe(tool)});
+    return .{ .model = model.model, .display = display };
 }
 
 /// What a subagent hears for an MCP tool its view of the session's servers no
@@ -1443,7 +1458,7 @@ fn runBridgeCall(
 }
 
 /// The row a bridge call shows in its shell call's group: the row a direct
-/// call of the same MCP tool shows, `Running MCP` and then `Ran MCP`. Only a
+/// call of the same MCP tool shows, `Using` and then `Used`. Only a
 /// host that set `nested_tool_lifecycle` shows it, and keeps its tool name
 /// and outcome for a resume when the call ends. A row it could not show or
 /// keep is logged, never a reason to fail the call.
@@ -1453,6 +1468,10 @@ const BridgeCallRow = struct {
     /// The shell call whose command made the call.
     shell_call_id: []const u8,
     tool: []const u8,
+    /// The server and name of `tool`, when the catalog has them.
+    name: ?types.McpToolName,
+    /// What the row calls `tool` (`src/core/mcp/tool_words.zig`).
+    words: []const u8,
 
     /// Arguments larger than this stay out of the row's details.
     const max_argument_bytes = 16 * 1024;
@@ -1460,11 +1479,17 @@ const BridgeCallRow = struct {
     fn start(ctx: Context, arena: Allocator, request_id: []const u8, tool: []const u8, arguments_json: []const u8) ?BridgeCallRow {
         const publisher = ctx.nested_tool_lifecycle orelse return null;
         const parent = ctx.output_chunk_lifecycle_id orelse return null;
+        // The row only shows the call; when its words cannot be built, it
+        // names "an MCP tool" and the call itself goes on.
+        const name = tool_mcp_runtime.callToolName(mcpRuntimeCapabilities(ctx), arena, .{ .id = request_id, .name = tool, .arguments_json = "{}" }) catch null;
+        const words = mcp_tool_words.words(arena, tool, name, "") catch mcp_tool_words.unnamed;
         const row: BridgeCallRow = .{
             .publisher = publisher,
             .id = .{ .turn_id = parent.turn_id, .call_id = request_id },
             .shell_call_id = parent.call_id,
             .tool = tool,
+            .name = name,
+            .words = words,
         };
         row.begin(ctx, arena, arguments_json) catch |err| {
             debug_trace.logf("mcp-call", "request={s} row not shown err={s}", .{ request_id, @errorName(err) });
@@ -1481,16 +1506,18 @@ const BridgeCallRow = struct {
             .tool_name = self.tool,
             .activity_kind = .mcp,
             .arguments_json = if (arguments_json.len <= max_argument_bytes) try execution_memory.redactToolArgumentsJson(arena, self.tool, arguments_json) else null,
+            .cancelled_summary = try tool_presentation.bridgeCallRowSummary(arena, self.words, .cancelled),
+            .mcp_tool = self.name,
         } });
         try self.publisher.push(.{ .progress = .{
             .id = self.id,
-            .text = try tool_presentation.formatToolActionValue(arena, tool_presentation.mcp_running_label, self.tool),
+            .text = try tool_presentation.formatToolActionValue(arena, tool_presentation.mcp_using_label, self.words),
         } });
     }
 
     fn finish(self: BridgeCallRow, arena: Allocator, outcome: types.BridgeCallOutcome) void {
         const kind = outcome.toolOutcome();
-        const summary = tool_presentation.bridgeCallRowSummary(arena, self.tool, outcome) catch
+        const summary = tool_presentation.bridgeCallRowSummary(arena, self.words, outcome) catch
             tool_presentation.bridgeCallRowLabel(outcome);
         self.publisher.push(.{ .terminal = .{ .id = self.id, .outcome = .{ .kind = kind, .summary = summary } } }) catch |err| {
             // The worker's turn end closes a row whose end was lost.
@@ -1858,6 +1885,38 @@ test "a bridge call's row ends, then keeps its shell call, tool, and outcome for
     try std.testing.expectEqual(@as(usize, 2), rows.saved.items.len);
 }
 
+test "a bridge call's row starts with the words its cancelled end writes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Rows = struct {
+        arena: Allocator,
+        started: ?[]const u8 = null,
+        ended: ?[]const u8 = null,
+
+        fn push(raw: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .authoritative_started => |started| self.started = try self.arena.dupe(u8, started.cancelled_summary.?),
+                .terminal => |terminal| self.ended = try self.arena.dupe(u8, terminal.outcome.summary),
+                else => {},
+            }
+        }
+
+        fn save(_: *anyopaque, _: types.BridgeCallRecord) anyerror!void {}
+    };
+    var rows: Rows = .{ .arena = arena };
+    var marker: u8 = 0;
+    var runtime = TestRuntime{ .mcp_ctx = @ptrCast(&marker), .mcp_call_tool = McpFixture.callOk };
+    defer runtime.deinit(std.testing.allocator);
+    var ctx = runtime.context();
+    ctx.nested_tool_lifecycle = .{ .context = @ptrCast(&rows), .push_fn = Rows.push, .save_bridge_call_fn = Rows.save };
+    ctx.output_chunk_lifecycle_id = .{ .turn_id = 4, .call_id = "shell-call-1" };
+    const row = BridgeCallRow.start(ctx, arena, "fx-mcp-call-7", "mcp_fs_read", "{}").?;
+    row.finish(arena, .cancelled);
+    try std.testing.expectEqualStrings(rows.ended.?, rows.started.?);
+}
+
 test "a bridge call's row gets its arguments masked by their JSON strings, so a host can still read them" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2070,16 +2129,17 @@ fn lookupToolboxMcpTool(ctx: Context, arena: Allocator, name: []const u8) !Toolb
 /// The result of an MCP call refused because the tool's definition changed
 /// between admission and execution. A sent tool gets its current schema in
 /// the next request; a toolbox run's (`call.carried_by`) schema never joins
-/// the tools, so its result says how to see the current arguments instead. The
-/// name is the model's, so a run's result writes it as visible text.
+/// the tools, so its result says how to see the current arguments instead,
+/// while the person reads the tool in words, never its alias or the toolbox.
+/// The name is the model's, so a run's result writes it as visible text.
 fn refreshChangedMcpTool(ctx: Context, arena: Allocator, call: ToolCall) !ToolExecutionResult {
     const name = call.name;
     const toolbox_run = call.carried_by != null;
     const shown = model_context_encoding.scalar(name);
-    const unavailable_texts: model_context_encoding.ModelAndDisplay = if (toolbox_run)
-        try model_context_encoding.formatModelAndDisplay(arena, "{f}'s definition changed before it ran, and it is no longer available. Use toolbox search to find current tools.", .{shown})
-    else
-        .{ .model = try arena.dupe(u8, "MCP tool definition changed before execution and is no longer available. Search for current tools.") };
+    const unavailable_texts: model_context_encoding.ModelAndDisplay = if (toolbox_run) .{
+        .model = (try model_context_encoding.formatModelAndDisplay(arena, "{f}'s definition changed before it ran, and it is no longer available. Use toolbox search to find current tools.", .{shown})).model,
+        .display = try changedMcpToolDisplay(ctx, arena, call, " changed before it ran and is no longer available, so fx didn't run it."),
+    } else .{ .model = try arena.dupe(u8, "MCP tool definition changed before execution and is no longer available. Search for current tools.") };
     var unavailable_output: []const u8 = unavailable_texts.model;
     var unavailable_display: ?[]const u8 = unavailable_texts.display;
     var notice: ?[]const u8 = null;
@@ -2092,10 +2152,10 @@ fn refreshChangedMcpTool(ctx: Context, arena: Allocator, call: ToolCall) !ToolEx
             .selected => |payload| {
                 const selected = try arena.alloc(tool_mcp_runtime.SelectedTool, 1);
                 selected[0] = .{ .name = name, .schema_json = payload.model_output, .mcp_binding = payload.mcp_binding };
-                const changed_texts: model_context_encoding.ModelAndDisplay = if (toolbox_run)
-                    try model_context_encoding.formatModelAndDisplay(arena, "{f}'s definition changed before it ran, so it didn't run. Open it with toolbox to see its current arguments, then call toolbox with run: \"{f}\" and those arguments.", .{ shown, shown })
-                else
-                    .{ .model = try arena.dupe(u8, "MCP tool definition changed before execution. Its current schema is loaded; review it before issuing a new call.") };
+                const changed_texts: model_context_encoding.ModelAndDisplay = if (toolbox_run) .{
+                    .model = (try model_context_encoding.formatModelAndDisplay(arena, "{f}'s definition changed before it ran, so it didn't run. Open it with toolbox to see its current arguments, then call toolbox with run: \"{f}\" and those arguments.", .{ shown, shown })).model,
+                    .display = try changedMcpToolDisplay(ctx, arena, call, " changed before it ran, so fx didn't run it."),
+                } else .{ .model = try arena.dupe(u8, "MCP tool definition changed before execution. Its current schema is loaded; review it before issuing a new call.") };
                 return .{
                     .status = .failure,
                     .model_output = changed_texts.model,
@@ -2130,6 +2190,16 @@ fn refreshChangedMcpTool(ctx: Context, arena: Allocator, call: ToolCall) !ToolEx
     };
 }
 
+/// A person's line for a toolbox run that `refreshChangedMcpTool` refused:
+/// the MCP tool in words (`src/core/mcp/tool_words.zig`), from the names
+/// the call or the catalog gives, then `what`. Lives in `arena`.
+fn changedMcpToolDisplay(ctx: Context, arena: Allocator, call: ToolCall, comptime what: []const u8) ![]u8 {
+    const words = try mcp_tool_words.words(arena, call.name, try tool_mcp_runtime.callToolName(mcpRuntimeCapabilities(ctx), arena, call), "");
+    const display = try arena.print("{s}" ++ what, .{words});
+    display[0] = std.ascii.toUpper(display[0]);
+    return display;
+}
+
 fn changedMcpSchema(_: *anyopaque, arena: Allocator, _: []const u8, _: types.PermissionRuleSet, _: context_limits.Values, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!?tool_mcp_runtime.ToolSchemaResult {
     return .{ .selected = .{ .model_output = try arena.dupe(u8, "{\"type\":\"function\",\"name\":\"mcp_fixture_echo\"}") } };
 }
@@ -2161,6 +2231,40 @@ test "a toolbox run whose MCP definition changed before it ran says to open it a
     rt.mcp_tool_schema = goneMcpSchema;
     const gone = try refreshChangedMcpTool(rt.context(), arena, .{ .id = "3", .name = "mcp_fixture_echo", .arguments_json = "{}", .carried_by = "toolbox" });
     try std.testing.expectEqualStrings("mcp_fixture_echo's definition changed before it ran, and it is no longer available. Use toolbox search to find current tools.", gone.model_output);
+}
+
+test "a call's dispatch carries the names a host gave its MCP tool" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    const dispatch = typedDispatchContextForCall(rt.context(), arena_state.allocator(), .{ .id = "1", .name = "mcp_my_srv_echo", .arguments_json = "{}", .carried_by = "toolbox", .mcp_tool = .{ .server = "my_srv", .tool = "echo" } });
+    try std.testing.expectEqualStrings("my_srv", dispatch.tool_call_mcp_tool.?.server);
+    try std.testing.expectEqualStrings("echo", dispatch.tool_call_mcp_tool.?.tool);
+}
+
+test "a toolbox run whose MCP definition changed tells the person in words, never by its alias or the toolbox" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var host: u8 = 0;
+    var rt = TestRuntime{ .mcp_ctx = &host, .mcp_tool_schema = changedMcpSchema };
+    defer rt.deinit(std.testing.allocator);
+
+    const changed = try refreshChangedMcpTool(rt.context(), arena, .{ .id = "1", .name = "mcp_fixture_echo", .arguments_json = "{}", .carried_by = "toolbox" });
+    try std.testing.expectEqualStrings("Fixture to echo changed before it ran, so fx didn't run it.", changed.display_output.?);
+    // The names a host gave the call say which tool an alias the guess can't
+    // be sure of is.
+    const named = try refreshChangedMcpTool(rt.context(), arena, .{ .id = "2", .name = "mcp_my_srv_echo", .arguments_json = "{}", .carried_by = "toolbox", .mcp_tool = .{ .server = "my_srv", .tool = "echo" } });
+    try std.testing.expectEqualStrings("My_srv to echo changed before it ran, so fx didn't run it.", named.display_output.?);
+
+    rt.mcp_tool_schema = goneMcpSchema;
+    const gone = try refreshChangedMcpTool(rt.context(), arena, .{ .id = "3", .name = "mcp_fixture_echo", .arguments_json = "{}", .carried_by = "toolbox" });
+    try std.testing.expectEqualStrings("Fixture to echo changed before it ran and is no longer available, so fx didn't run it.", gone.display_output.?);
+    const unsure = try refreshChangedMcpTool(rt.context(), arena, .{ .id = "4", .name = "mcp___n___echo", .arguments_json = "{}", .carried_by = "toolbox" });
+    try std.testing.expectEqualStrings("An MCP tool changed before it ran and is no longer available, so fx didn't run it.", unsure.display_output.?);
+    // The model keeps its own words, with the alias it called.
+    try std.testing.expect(std.mem.startsWith(u8, unsure.model_output, "mcp___n___echo's definition changed before it ran"));
 }
 
 fn accessAlwaysChanged(_: *anyopaque, _: tool_mcp_runtime.Access) bool {
@@ -2263,6 +2367,27 @@ test "FXC-2576: toolbox open of a tool on a changed MCP server gives people the 
     try std.testing.expectEqual(@as(?[]const u8, null), same.display_output);
 }
 
+test "a toolbox run of a tool fx can't find tells the person in words, and the model where to look" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var host: u8 = 0;
+    var rt = TestRuntime{ .mcp_ctx = &host, .mcp_tool_schema = goneMcpSchema };
+    defer rt.deinit(std.testing.allocator);
+    const cases = [_]struct { tool: []const u8, display: []const u8 }{
+        .{ .tool = "mcp_fixture_nosuch", .display = "fx can't find Fixture to nosuch." },
+        .{ .tool = "mcp___n___echo", .display = "fx can't find an MCP tool." },
+        .{ .tool = "bash", .display = "fx has no tool named bash." },
+    };
+    for (cases) |case| {
+        const arguments = try arena.print("{{\"run\":\"{s}\",\"arguments\":{{}}}}", .{case.tool});
+        const result = try executeToolCall(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = arguments });
+        try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+        try std.testing.expectEqualStrings(try arena.print("No tool named {s} is in the toolbox. Use toolbox search to find it.", .{case.tool}), result.model_output);
+        try std.testing.expectEqualStrings(case.display, result.display_output orelse return error.TestExpectedDisplay);
+    }
+}
+
 test "a subagent whose MCP view the servers changed under names a missing non-MCP tool for toolbox run" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2340,7 +2465,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .max_read_file_bytes = ctx.max_read_file_bytes,
         .max_read_file_lines = ctx.max_read_file_lines,
         .max_read_file_line_len = ctx.max_read_file_line_len,
-        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+        .max_tool_result_bytes = ctx.agent_settings.max_tool_result_bytes,
         .tool_result_dir = ctx.tool_result_dir,
         .session_child_capability = ctx.session_child_capability,
         .ephemeral_command_replay = ctx.ephemeral_command_replay,
@@ -2467,6 +2592,7 @@ fn typedDispatchContextForCall(
     dispatch.tool_call_id = call.id;
     dispatch.tool_call_name = call.name;
     dispatch.tool_call_carried_by = call.carried_by;
+    dispatch.tool_call_mcp_tool = call.mcp_tool;
     return dispatch;
 }
 
@@ -2679,10 +2805,18 @@ fn mcpRuntimeCapabilities(ctx: Context) tool_mcp_runtime.RuntimeCapabilities {
     return .{
         .context = ctx.mcp_ctx,
         .has_tool = ctx.mcp_has_tool,
+        .tool_name = ctx.mcp_tool_name,
         .validate_tool = ctx.mcp_validate_tool,
         .call_tool = ctx.mcp_call_tool,
         .access = ctx.mcp_access,
     };
+}
+
+/// `call`, with the server and tool's own name of the MCP tool it runs or
+/// opens, from this context's catalog when the call does not carry them
+/// (`tool_mcp_runtime.callToolName`). Lives in `arena`.
+pub fn withMcpToolName(ctx: Context, arena: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCall {
+    return tool_mcp_runtime.withToolName(mcpRuntimeCapabilities(ctx), arena, call);
 }
 
 pub fn withAdvertisedDynamicToolNames(ctx: Context, advertised_dynamic_tool_names: []const []const u8) Context {
@@ -3529,12 +3663,12 @@ fn executeSubagentProvider(
         .defaults = .{
             .provider = ctx.provider,
             .model = ctx.model,
-            .effort = ctx.effort,
-            .fast_mode = ctx.fast_mode,
-            .ultrafast_mode = ctx.ultrafast_mode,
+            .effort = ctx.agent_settings.effort,
+            .fast_mode = ctx.agent_settings.fast_mode,
+            .ultrafast_mode = ctx.agent_settings.ultrafast_mode,
             .conversation_language = ctx.session.languageSnapshot(),
         },
-        .max_result_bytes = ctx.max_tool_result_bytes,
+        .max_result_bytes = ctx.agent_settings.max_tool_result_bytes,
         .timestamp_ms = io_mod.milliTimestamp(),
         .identity_epoch = identity_epoch,
         .cancel_flag = runtimeCancelFlag(ctx),
@@ -3870,7 +4004,7 @@ const TestRuntime = struct {
             .max_read_file_lines = 400,
             .max_read_file_line_len = 2000,
             .max_command_output_bytes = self.max_command_output_bytes,
-            .max_tool_result_bytes = self.max_tool_result_bytes,
+            .agent_settings = .{ .max_tool_result_bytes = self.max_tool_result_bytes, .review_model = self.reviewer_model },
             .api_key = self.api_key,
             .agent_stream_provider = self.agent_stream_provider,
             .observer = self.observer,
@@ -3878,7 +4012,6 @@ const TestRuntime = struct {
             .provider = self.provider,
             .provider_capabilities = self.provider_capabilities,
             .model = self.model,
-            .reviewer_model = self.reviewer_model,
             .gateway_retry_count = self.gateway_retry_count,
             .gateway_chat_url = self.gateway_chat_url,
             .agent_step_limit = 0,
@@ -3977,7 +4110,7 @@ fn executeTestRunCommand(
         } } },
         .session_grants = ctx.session_grants,
         .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
-        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+        .agent_settings = ctx.agent_settings,
     });
 }
 
@@ -4028,7 +4161,7 @@ test "registered terminal exec preserves invalid execution authority error" {
             .authority = .ordinary,
             .session_grants = &.{},
             .advertised_dynamic_tool_names = &.{},
-            .max_tool_result_bytes = rt.max_tool_result_bytes,
+            .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
         }),
     );
     var metrics: [1]diagnostics.ToolCallMetric = undefined;
@@ -4611,7 +4744,7 @@ test "context-off dispatch hints shell for unknown bash and reports unknown foo 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
         .classification_complete = false,
         .toolbox_behind = &.{"install_skill"},
     });
@@ -4625,7 +4758,7 @@ test "context-off dispatch hints shell for unknown bash and reports unknown foo 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
         .classification_complete = false,
         .toolbox_behind = &.{"install_skill"},
     });
@@ -4639,7 +4772,7 @@ test "context-off dispatch hints shell for unknown bash and reports unknown foo 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
         .classification_complete = false,
         .toolbox_behind = &.{"install_skill"},
     });
@@ -4653,7 +4786,7 @@ test "context-off dispatch hints shell for unknown bash and reports unknown foo 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
         .classification_complete = false,
         .toolbox_behind = &.{"install_skill"},
     });
@@ -4784,7 +4917,7 @@ const FullQuestionBatchExecution = struct {
             .authority = .ordinary,
             .session_grants = &.{},
             .advertised_dynamic_tool_names = &.{},
-            .max_tool_result_bytes = self.max_tool_result_bytes,
+            .agent_settings = .{ .max_tool_result_bytes = self.max_tool_result_bytes },
         }) catch |err| {
             self.err = err;
             return;
@@ -4907,7 +5040,7 @@ test "ask_user_question execution uses supplied registry entry and interactive h
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     });
 
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
@@ -4921,7 +5054,7 @@ test "ask_user_question execution uses supplied registry entry and interactive h
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     }));
 }
 
@@ -5007,7 +5140,7 @@ test "terminal exec execution uses supplied registry entry" {
         } } },
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     });
 
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
@@ -5462,7 +5595,7 @@ test "the startup-file check of a failed run leaves nothing in the call's alloca
         } } },
         .session_grants = ctx.session_grants,
         .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
-        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+        .agent_settings = ctx.agent_settings,
     });
     defer if (result.command_replay_capture) |capture| capture.abort(result_arena);
     // The command ran and failed, so the check ran and found the user profile.
@@ -6194,7 +6327,7 @@ test "file mutation lifecycle decodes each call at most once" {
         .authority = .{ .file_mutation = committed_authorization },
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
     });
     try std.testing.expectEqual(
         tool_contracts.ToolExecutionStatus.success,
@@ -7026,6 +7159,7 @@ test "no-save terminal exec publishes one readable ephemeral replay" {
             .cancel_flag = &cancel,
             .ephemeral_command_replay = &store,
         },
+        tool_result_limits.default_max_tool_result_bytes,
         tool_call,
         result.model_output,
         capture,
@@ -7209,6 +7343,7 @@ test "run_command timeout returns model-visible failure" {
     var prepared = try runtime_execution_memory.prepareCapturedToolModelOutput(
         arena,
         config,
+        tool_result_limits.default_max_tool_result_bytes,
         tool_call,
         result.model_output,
         capture,
@@ -7513,7 +7648,7 @@ test "run_command post-spawn cancellation returns structured evidence in every m
         } } },
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     });
     try std.testing.expect(headless_trigger.seen);
     try std.testing.expect(retry.cancelled);
@@ -8459,6 +8594,60 @@ test "a host tool that answers as the user cancels keeps its result" {
     try std.testing.expectEqual(false, result.cancelled);
 }
 
+test "a tool call reads the turn's settings its request brings, not the context's" {
+    const host_tool_runtime = @import("host_tool_runtime.zig");
+    const RecordLimit = struct {
+        fn call(
+            raw: *anyopaque,
+            alloc: Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+            max_result_bytes: usize,
+            _: ?*std.atomic.Value(bool),
+        ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+            const seen: *usize = @ptrCast(@alignCast(raw));
+            seen.* = max_result_bytes;
+            return .{ .success = try alloc.dupe(u8, "host ok") };
+        }
+    };
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        \\[{"name":"lookup","description":"Look up a value","inputSchema":{"type":"object"}}]
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+    var host_tools = try host_tool_runtime.Runtime.init(alloc, parsed.value);
+    defer host_tools.deinit();
+
+    var seen: usize = 0;
+    var rt = TestRuntime{
+        .tool_registry = host_tools.toolSet().registry,
+        .host_tool_provider = .{ .context = @ptrCast(&seen), .call_fn = RecordLimit.call },
+        .permission_mode = .yolo,
+        .interactive = false,
+    };
+    defer rt.deinit(alloc);
+    const ctx = rt.context();
+    try std.testing.expectEqual(@as(usize, 64 * 1024), ctx.agent_settings.max_tool_result_bytes);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const result = try executeToolCallAuthorized(ctx, .{
+        .call_allocator = arena_state.allocator(),
+        .result_allocator = arena_state.allocator(),
+        .call = .{ .id = "host", .name = "lookup", .arguments_json = "{}" },
+        .authority = .ordinary,
+        .session_grants = &.{},
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{ .max_tool_result_bytes = 2048 },
+    });
+    try std.testing.expectEqualStrings("host ok", result.model_output);
+    try std.testing.expectEqual(@as(usize, 2048), seen);
+}
+
 test "a cancel that lands during a call still cancels a command, and keeps an MCP call" {
     try std.testing.expect(tool_dispatch.cancelMakesCommandCancelled(test_tool_registry, "shell"));
     try std.testing.expect(tool_dispatch.cancelMakesCommandCancelled(test_tool_registry, "not_a_tool"));
@@ -8504,7 +8693,7 @@ test "MCP execution gives the transport the child's view and the expected genera
             .permission_mode = .auto,
         },
         .advertised_dynamic_tool_names = &integrations,
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
         .expected_mcp_runtime_generation = 73,
     });
     defer alloc.free(result.model_output);
@@ -9050,7 +9239,7 @@ fn executeVisionForTest(
         .authorized_image_catalog = catalog,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     });
 }
 
@@ -9104,7 +9293,7 @@ fn executeVisionPathTargetsForTest(
         .authorized_image_catalog = &.{},
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     });
 }
 
@@ -9984,7 +10173,7 @@ fn nestedBridgeStatus(rt: *TestRuntime, start_grants: []const PermissionGrant, c
             .authority = .{ .run_command = .{ .shell_allowed = .{ .fingerprint = .init(command_ctx), .source = .configured_rule } } },
             .session_grants = start_grants,
             .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
-            .max_tool_result_bytes = ctx.max_tool_result_bytes,
+            .agent_settings = ctx.agent_settings,
         },
     };
     const thread = try std.Thread.spawn(.{}, HeldShellCall.run, .{&held});
@@ -10016,9 +10205,9 @@ fn echoMcpSchema(_: *anyopaque, arena: Allocator, _: []const u8, _: types.Permis
     return .{ .selected = .{ .model_output = try arena.dupe(u8, "{\"description\":\"Echoes its text.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}") } };
 }
 
-const mcp_call = @import("../mcp_host/mcp_call.zig");
+const mcp_call = @import("../tool_bridge/tool_bridge.zig").core;
 const mcp_call_client = @import("../mcp_host/mcp_call_client.zig");
-const mcp_call_wire = @import("../mcp_host/mcp_call_wire.zig");
+const mcp_call_wire = @import("../tool_bridge/tool_bridge.zig").wire;
 
 test "a command's fx mcp call is checked against the approvals its agent has when the call comes" {
     if (comptime !mcp_call_capability.supported) return error.SkipZigTest;

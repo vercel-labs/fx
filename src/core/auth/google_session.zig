@@ -309,9 +309,8 @@ fn nativeKeychainDelete(_: ?*anyopaque, alloc: Allocator) KeychainError!bool {
     return native_keychain.deleteGoogleSession(alloc);
 }
 
-fn selectStorageBackend(os_tag: std.Target.Os.Tag, keychain_disabled: bool) StorageBackend {
-    if (os_tag == .macos and !keychain_disabled) return .macos_keychain;
-    return .profile_file;
+fn selectStorageBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) StorageBackend {
+    return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
 }
 
 fn storageBackend() StorageBackend {
@@ -319,7 +318,7 @@ fn storageBackend() StorageBackend {
     // Keychain-specific tests inject their backend explicitly.
     if (comptime host_target.is_wasm) return .profile_file;
     if (comptime builtin.is_test) return .profile_file;
-    return selectStorageBackend(builtin.target.os.tag, native_keychain.isDisabled());
+    return if (native_keychain.mayUseKeychain()) .macos_keychain else .profile_file;
 }
 
 pub fn presence() host.SecretStorePresence {
@@ -1294,10 +1293,12 @@ test "Google session beginMutation and beginExistingMutation return InvalidGoogl
 }
 
 test "Google session backend selection uses Keychain on macOS only when enabled" {
-    try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, false));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, true));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, false));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, true));
+    try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, null));
+    try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, "0"));
+    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "1"));
+    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "true"));
+    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, null));
+    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, "1"));
 }
 
 test "Google session reads each text only from a JSON string" {
@@ -1335,8 +1336,12 @@ fn checkParseAllocationFailures(alloc: Allocator) !void {
     record.deinit(alloc);
 }
 
+/// The most bytes of an input that `fuzzRecord` reads. A saved input past it
+/// reads as empty.
+const google_session_parse_buffer_bytes = 8192;
+
 fn fuzzRecord(_: void, smith: *testing.Smith) !void {
-    var buffer: [8192]u8 = undefined;
+    var buffer: [google_session_parse_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const alloc = testing.allocator;
 
@@ -1390,6 +1395,6 @@ test "a Google session record parses or is refused on fuzzed bytes, and what par
     });
 }
 
-test "every saved input of the google_session_parse fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_session_parse);
+test "every saved input of the google_session_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_session_parse, google_session_parse_buffer_bytes);
 }

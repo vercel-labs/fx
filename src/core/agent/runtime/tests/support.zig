@@ -117,7 +117,7 @@ pub const VisionAgentToolRuntime = struct {
             .max_read_file_lines = 400,
             .max_read_file_line_len = 2000,
             .max_command_output_bytes = 64 * 1024,
-            .max_tool_result_bytes = 64 * 1024,
+            .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
             .api_key = "key",
             .agent_stream_provider = self.agent_stream_provider,
             .model = "anthropic/claude-opus-4.6",
@@ -209,6 +209,10 @@ pub const FakeCompletion = struct {
     provider_state_json: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
     streamed_tool_starts: []const ToolCall = &.{},
+    /// Provider-run calls whose final results stream in after the starts.
+    streamed_provider_results: []const ToolCall = &.{},
+    /// Text the reply streams after its tool starts and provider results.
+    chunks_after_tool_starts: []const []const u8 = &.{},
     provider_result_identity_failure: ?types.ProviderResultIdentityFailure = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
     provider_failure_detail: ?[]const u8 = null,
@@ -404,6 +408,8 @@ pub const FakeGateway = struct {
         for (completion.streamed_tool_starts) |call| {
             request.events.emit(.{ .tool_started = .{ .id = call.id, .name = call.name } });
         }
+        for (completion.streamed_provider_results) |call| request.events.emit(.{ .provider_tool_result = call });
+        for (completion.chunks_after_tool_starts) |chunk| request.events.emit(.{ .content_delta = chunk });
         if (completion.stream_error_after_tool_starts) |err| {
             recordNetworkFailureEvidence(request, err);
             return err;
@@ -696,6 +702,10 @@ pub const FakeAgentRuntimeDeps = struct {
     continue_on_need_user: ?*std.atomic.Value(bool) = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
+    /// With `cancel_on_need_user`: only a wait whose status names this many
+    /// sends so far and whose wording holds `cancel_on_need_user_text`.
+    cancel_on_need_user_attempt: ?usize = null,
+    cancel_on_need_user_text: ?[]const u8 = null,
     /// The host's instrumentation, which sees each step start.
     observer: ?*runtime_observation.Observer = null,
     /// Asks for a compaction when a request is sent again, as a `/compact`
@@ -2172,6 +2182,10 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         const text = switch (emission) {
             .assistant_started => return,
+            .answer_break => {
+                try self.record("text:answer_break", .{});
+                return;
+            },
             .assistant_source => |text| {
                 try self.assistant_sources.append(self.alloc, try self.alloc.dupe(u8, text));
                 return;
@@ -2267,7 +2281,11 @@ pub const FakeAgentRuntimeDeps = struct {
         }
         if (status.kind == .need_user) {
             if (self.continue_on_need_user) |flag| flag.store(true, .seq_cst);
-            if (self.cancel_on_need_user) |flag| flag.store(true, .seq_cst);
+            if (self.cancel_on_need_user) |flag| {
+                const attempt_matches = self.cancel_on_need_user_attempt == null or self.cancel_on_need_user_attempt.? == status.attempt;
+                const text_matches = if (self.cancel_on_need_user_text) |text| std.mem.find(u8, status.text.slice(), text) != null else true;
+                if (attempt_matches and text_matches) flag.store(true, .seq_cst);
+            }
             if (status.need) |need| if (need == .sign_in) {
                 if (self.sign_in_closed_on_sign_in_wait) |flag| flag.store(true, .seq_cst);
             };
@@ -2316,6 +2334,8 @@ pub const PromptFixture = struct {
     grants: [0]PermissionGrant = .{},
     cancel_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workspace_root: []const u8 = "/tmp/workspace",
+    /// The turn settings each `job` carries.
+    settings: worker_runtime.AgentTurnSettings = .{},
 
     pub fn job(self: *PromptFixture) QueuedPrompt {
         return .{
@@ -2328,6 +2348,7 @@ pub const PromptFixture = struct {
             .permission_mode = .ask,
             .history = self.history[0..],
             .grants = self.grants[0..],
+            .agent_settings = self.settings,
         };
     }
 

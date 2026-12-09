@@ -40,22 +40,10 @@ const tool_host = @import("tool_host.zig");
 const child_state = @import("child_state.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const permission_request = @import("../permissions/permission_request.zig");
-const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
-const mcp_call_bridge = @import("../mcp_host/mcp_call_bridge.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
+const mcp_call_bridge = @import("../tool_bridge/tool_bridge.zig").bridge;
 
 const Allocator = std.mem.Allocator;
-
-// A parent disable caps resumed children too; durable child opt-ins cannot bypass it.
-fn childUltrafastMode(parent_requested: bool, child_preference: bool) bool {
-    return parent_requested and child_preference;
-}
-
-test "Ultrafast parent disable caps durable child opt-ins" {
-    try std.testing.expect(childUltrafastMode(true, true));
-    try std.testing.expect(!childUltrafastMode(false, true));
-    try std.testing.expect(!childUltrafastMode(true, false));
-    try std.testing.expect(!childUltrafastMode(false, false));
-}
 
 fn childModelCapabilityResolver(
     parent: ?model_capabilities.Resolver,
@@ -345,10 +333,19 @@ pub fn run(
         routed_config.tool_context.credential_source = credential.source;
         routed_config.tool_context.account_id = credential.accountId();
     }
-    const ultrafast_mode = childUltrafastMode(config.tool_context.ultrafast_mode, admission.ultrafast_mode);
+    // The child's turn starts from its parent's settings, with the effort its
+    // admission chose; it has no fast mode of its own here, so it keeps its
+    // parent's. A parent without ultrafast caps a resumed child's saved
+    // choice of it. The copy owns its lists, in the run's arena.
+    const parent_settings = config.tool_context.agent_settings;
+    const child_settings = try worker_runtime.AgentTurnSettings.forChild(arena, parent_settings, .{
+        .effort = admission.effort,
+        .fast_mode = parent_settings.fast_mode,
+        .ultrafast_allowed = admission.ultrafast_mode,
+    });
     routed_config.tool_context.model = admission.model;
     routed_config.tool_context.provider = admission.provider;
-    routed_config.tool_context.ultrafast_mode = ultrafast_mode;
+    routed_config.tool_context.agent_settings = child_settings;
     routed_config.tool_context.provider_capabilities = config.provider_set.select(admission.provider).capabilities;
     debug_trace.logf(
         "subagent",
@@ -372,6 +369,11 @@ pub fn run(
         return error.ProviderFailed;
     }
     defer turn.workerRuntime().finishProcessing();
+    // The run's worker runs only this work, and its begin spent the worker's
+    // own cancel: a stop that came first still holds the work's flag, so
+    // the turn begins stopped (R2.4). The child's session keeps the stop
+    // by the slot's flag (`watchChildCancel`).
+    if (cancel.load(.seq_cst)) turn.workerRuntime().requestCancel();
     var context = Context{
         .config = routed_config,
         .turn = turn,
@@ -406,6 +408,8 @@ pub fn run(
         .prompt = try arena.dupe(u8, message.content),
         .images = &.{},
         .model = try arena.dupe(u8, admission.model),
+        // The child's own provider decides its routing, not its parent's
+        // (`AgentTurnSettings.gatewayRouting`).
         .provider = admission.provider,
         .api_key = try arena.dupe(u8, routed_config.tool_context.api_key),
         .gateway_team = if (routed_config.tool_context.gateway_team) |team|
@@ -421,16 +425,7 @@ pub fn run(
         .history = history,
         .unversioned_history_count = turn.sessionRuntime().unversionedHistoryEnd(),
         .grants = try types.dupePermissionGrantSlice(arena, admission.grants),
-        .agent_settings = .{
-            .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
-            .auto_compact_percent = config.tool_context.auto_compact_percent,
-            .first_call_tool_choice = config.tool_context.first_call_tool_choice,
-            .fast_mode = config.tool_context.fast_mode,
-            .ultrafast_mode = ultrafast_mode,
-            .effort = admission.effort,
-            .provider_order = config.tool_context.provider_order,
-            .provider_strict = config.tool_context.provider_strict,
-        },
+        .agent_settings = child_settings,
     };
     // The profile the child started in, cached when its admission resolved.
     // The child is shown only the built-in tools it allows, the ones its live
@@ -519,15 +514,7 @@ pub fn run(
             .provider_capabilities = config.provider_set.select(admission.provider).capabilities,
             .custom_tool_guidance = config.custom_tool_guidance,
             .agent_step_limit = config.tool_context.agent_step_limit,
-            .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
-            .auto_compact_percent = config.tool_context.auto_compact_percent,
             .cancel_flag = cancel,
-            .fast_mode = config.tool_context.fast_mode,
-            .ultrafast_mode = ultrafast_mode,
-            .effort = admission.effort,
-            // The child's own provider decides, not its parent's.
-            .gateway_routing = .on(admission.provider, config.tool_context.provider_order, config.tool_context.provider_strict),
-            .first_call_tool_choice = config.tool_context.first_call_tool_choice,
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,
             .origin = .subagent,
@@ -693,7 +680,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
         .resolve_command_placement = resolveCommandPlacement,
         .describe_tool_action = describeToolAction,
-        .describe_tool_action_completed = describeToolAction,
+        .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
         .execute_tool_call = executeToolCall,
@@ -720,15 +707,16 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
     };
 }
 
-/// A stop or a cancel of the child's work sets the flag of the worker that
-/// runs its turn (`WorkerRuntime.noteDurableCancel`), and the child's own
-/// session writes the cancel's durable mark by it, in the child's log
-/// (D108). A hosted run's child agent saves its turns, and wires its own.
+/// The child's own session writes the cancel's durable mark, in the child's
+/// log, by its work's flag (D108): a stop or a cancel that came before the
+/// turn began stays set, which the worker's own flag does not, and the slot
+/// that holds it outlives the session. A hosted run's child agent saves its
+/// turns, and wires its own.
 fn watchChildCancel(context: *Context) ?*const std.atomic.Value(bool) {
     const child = context.turn.child orelse return null;
-    const worker = context.turn.workerRuntime();
-    child.watchCancel(&worker.cancel_intent);
-    return &worker.cancel_intent;
+    const flag = context.turn.durable_cancel orelse return null;
+    child.watchCancel(flag);
+    return flag;
 }
 
 fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
@@ -846,7 +834,16 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
         .cancel = &cancel,
         .subagent_id = 1,
     };
+    // The work's slot holds its cancel (`managed_owner.zig` Slot.durable_cancel).
+    var work_cancel = std.atomic.Value(bool).init(false);
+    turn.durable_cancel = &work_cancel;
     const deps = runtimeDeps(&context);
+    // The child's session and the turn's request read the work's flag, never
+    // the worker's in the turn's context: that is freed before the child's
+    // session closes, and the turn's start cleared it after an early stop
+    // (D108).
+    try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &work_cancel), deps.cancel_intent);
+    try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &work_cancel), child.cancel_intent.load(.acquire));
     // A child's tool context never starts remote setup (spec U2).
     try std.testing.expect(!context.toolContext().remote_setup_allowed);
     const fallback = model_capabilities.capabilitiesForModel("legacy-fast");
@@ -1146,7 +1143,7 @@ fn describeToolAction(raw: *anyopaque, arena: Allocator, call: types.ToolCall, f
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = context.config.tool_context.tool_registry,
-        .call = call,
+        .call = try tool_runtime.withMcpToolName(context.toolContext(), arena, call),
         .workspace_root = context.config.tool_context.workspace_root,
         .display_target = file_path,
         .command_placement = call.command_placement,
@@ -1170,7 +1167,21 @@ fn resolveCommandPlacement(raw: *anyopaque, arena: Allocator, call: types.ToolCa
     return tool_admission.runCommandPlacement(context.toolContext().admissionInput(), arena, call);
 }
 
+/// A call of an MCP tool reads in an MCP call's words, as `fx ask` names
+/// it: "Used Fixture to echo".
+fn describeToolActionCompleted(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, dynamic_names: []const []const u8) ![]const u8 {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const named = try tool_runtime.withMcpToolName(context.toolContext(), arena, call);
+    if (try tool_presentation.formatMcpCallPlainAction(arena, context.config.tool_context.tool_registry, named, .completed)) |line| return line;
+    return describeToolAction(raw, arena, call, file_path, dynamic_names);
+}
+
+/// A call of an MCP tool reads in an MCP call's words, as `fx ask` names
+/// it: "Didn't use Fixture to echo · denied".
 fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, label: []const u8, dynamic_names: []const []const u8) ![]const u8 {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const named = try tool_runtime.withMcpToolName(context.toolContext(), arena, call);
+    if (try tool_presentation.formatMcpCallPlainAction(arena, context.config.tool_context.tool_registry, named, .{ .ended = label })) |line| return line;
     const action = try describeToolAction(raw, arena, call, file_path, dynamic_names);
     return arena.print("{s}: {s}", .{ label, action });
 }
@@ -1252,7 +1263,7 @@ fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     switch (emission) {
         .assistant_started => {},
-        .assistant_source => {},
+        .assistant_source, .answer_break => {},
         .assistant_rendered => |text| context.turn.appendLiveText(text),
         .assistant_restarted => |text| context.turn.appendLiveText(text),
         .operational, .turn_failure, .saved_reply => |text| context.turn.appendLiveText(text),
@@ -1285,6 +1296,7 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
                 .id = started.id.call_id,
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
+                .mcp_tool = started.mcp_tool,
             };
             const target = resolveToolActionDisplayTarget(context, arena.allocator(), call) catch null;
             const label = describeToolAction(context, arena.allocator(), call, target, &.{}) catch started.tool_name;
@@ -1823,12 +1835,6 @@ const RoutedChildForTest = struct {
         return error.TestUnexpectedResult;
     }
 
-    fn storeDisabled(raw: ?*anyopaque) bool {
-        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
-        self.store_calls += 1;
-        return false;
-    }
-
     fn storePresence(raw: ?*anyopaque) @import("../hosts/host.zig").SecretStorePresence {
         const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
         self.store_calls += 1;
@@ -2074,7 +2080,6 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
             .secret_store = .{
                 .context = &observed,
                 .backend_label = "counting store",
-                .is_disabled_fn = RoutedChildForTest.storeDisabled,
                 .presence_fn = RoutedChildForTest.storePresence,
                 .load_fn = RoutedChildForTest.storeLoad,
                 .store_fn = RoutedChildForTest.storeWrite,

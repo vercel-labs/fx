@@ -43,6 +43,11 @@ from scripts.zig_imports import ImportPathError, display, import_path, real_path
 # A generated, test-only list that imports every file with tests for the unit
 # test shards; it is not a dependency.
 UNIT_TEST_LIST = "src/unit_test_files.zig"
+# The root of the `zig build fuzz` test binary. It imports the very file that
+# holds each fuzz target (scripts/tests/test_fuzz_nightly.py), which can be an
+# inner file of a module, and holds only that test block of imports; it is not
+# a dependency either.
+FUZZ_ROOT = "src/fuzz_targets.zig"
 # How long `git ls-files` may take. A git that hangs, such as on a lock or a
 # file system that does not answer, fails the check instead.
 GIT_SECONDS = 60
@@ -156,6 +161,24 @@ class CallScan:
     message: str
     allowed: tuple[str, ...] = ()
     allowed_in: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class FieldSwitchScan:
+    """No @field call that can read a field `fields` names, and no switch
+    whose operand can end in a name `switch_on` names, in the files of
+    `sources` outside their top-level tests. Zig's own parser reads both
+    (zig_facts' `fields` and `switches`), so a call or an operand that zig
+    fmt splits over lines, or that holds a comment, is one; a field name is
+    read as Zig decodes it, through a constant, a branch, or `++` too; and
+    text in a string or a comment is neither. The files and folders `allowed`, each of which must be in
+    the tree, may hold them."""
+
+    sources: str | tuple[str, ...]
+    message: str
+    fields: tuple[str, ...] = ()
+    switch_on: tuple[str, ...] = ()
+    allowed: tuple[str, ...] = ()
 
 
 TMUX_DOOR_MESSAGE = (
@@ -300,40 +323,50 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
 )
 
 
-# A store's own file, field, or case that only src/core/session/ may name
-# (`session_sink.zig`): src/acp reaches a session's store through the sink,
-# never past it. A journal's file and its handle: `libfx_journal`,
-# `libfxJournal`, `Journaled`, and the sink's journal case, read, matched, or
-# built: a `.journal` field read after a name, `)`, `]`, `.*` or `.?`,
-# however the sink was named first (`sink.journal`, `store.journal`,
-# `ptr.*.journal`, `maybe.?.journal`, `.journal.log`), a `.journal =>` prong,
-# a `.journal = .{` literal, the case's name as a string, which `@field` takes
-# (`"journal"`), and a switch over the sink itself, whose `inline else` takes
-# any case.
-SESSION_JOURNAL_NAMES = (
-    r"\blibfx_?[jJ]ournal\b",
-    r"\bJournaled\b",
-    r"(?<=[\w)\]*?])\s*\.\s*journal\b(?!\s*\()",
-    r"\.\s*journal\s*\.\s*log\b",
-    r"\.journal\s*=>",
-    r"\.journal\s*=\s*\.\{",
-    r"@field\s*\([^,]*,\s*\"(?:journal|v2)\"",
-    r"(?<!\\)\"journal\"",
-    r"\bswitch\s*\([^()]*\bsink\s*\)",
+# The session log's case of the sink, a plain `*Session` that src/acp could
+# use, is reached by its name as a string, which `@field` takes, or by a
+# switch over the sink itself, whose `inline else` takes any case; the
+# session-store rule's FieldSwitchScan reads both with Zig's parser.
+# session_sink.zig's test finds a `.v2` field. The journal's and the snapshot
+# store's cases are opaque handles that only session_sink.zig opens, so the
+# build refuses every reach into them, and the rule checks only that src/acp
+# imports no file that holds a store: the journal's, the snapshot store's,
+# and session_persistence.zig, whose JsHostSessionStore also loads and
+# commits the host's snapshots.
+SESSION_LOG_NAMES = (
+    # A host import declared here, such as the snapshot store's own
+    # `fx_session_load`, reaches a store with no import of its file at all.
+    # Any `extern`, since a string escape can spell the library's name
+    # (`"\x66x"`); src/acp declares none.
+    r"\bextern\b",
+    r"@extern\s*\(",
+    # The build target's store pick, which the sink's case types make once
+    # (`v2` is `noreturn` where a host keeps no session logs). The sink's own
+    # test finds an `is_wasm` pick beside store work in src/acp.
+    r"\bhas_v2_session_store\b",
+    r"\bdurable_sessions\b",
 )
 
-# The snapshot store's file, its case and its struct
-# (`js_host_session_store`, `.snapshot_store`, `SnapshotStored`, and the
-# case's name as a string, which `@field` takes), and the fields the session
-# held it in before the sink did (`.wasm_state`, `.wasm_revision`).
-SESSION_SNAPSHOT_NAMES = (
-    r"\bjs_host_session_store\b",
-    r"\.\s*snapshot_store\b",
-    r"\bSnapshotStored\b",
-    r"\.\s*wasm_(?:state|revision)\b",
-    r"@field\s*\([^,]*,\s*\"(?:snapshot_store|wasm_state|wasm_revision)\"",
-    r"(?<!\\)\"snapshot_store\"",
+
+# WorkerRuntime's wait methods, the one door to its condition: a one-thread
+# host runs its pulse there instead of waiting on a condition no other thread
+# can wake.
+WORKER_WAIT_DOOR: tuple[tuple[str, str], ...] = (
+    ("src/core/agent/worker_runtime.zig", "waitForChange"),
+    ("src/core/agent/worker_runtime.zig", "waitForChangeTimeout"),
+    ("src/core/agent/worker_runtime.zig", "waitForChangeUntil"),
 )
+
+
+def waits_on_worker_condition(call: zig_facts.Call) -> bool:
+    """Whether `call` waits on a worker's condition, `worker_cond`: its wait,
+    waitUncancelable, or waitTimeout, or a cond_wait.waitUntil given it. The
+    check reads names, not types, so the same wait through another name
+    passes it."""
+    parts = call.callee.split(".")
+    if len(parts) > 1 and parts[-2] == "worker_cond" and parts[-1] in ("wait", "waitUncancelable", "waitTimeout"):
+        return True
+    return parts[-1] == "waitUntil" and any(arg.lstrip("&").split(".")[-1] == "worker_cond" for arg in call.args)
 
 
 def starts_thread(call: zig_facts.Call) -> bool:
@@ -404,7 +437,16 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
     ),
     "hooks": (
         FrontDoor("src/hooks", "hooks.zig", "Only src/hooks/hooks.zig may be imported from outside the hooks engine:"),
-        OwnImports("src/hooks", "The hooks engine may import only std and its own files:"),
+        OwnImports(
+            "src/hooks",
+            "The hooks engine may import only std, its own files, and the regex front door:",
+            paths=("src/core/regex/regex.zig",),
+        ),
+        OwnImports(
+            ("src/core/regex/regex.zig",),
+            "The regex front door that hooks import may import only std:",
+            own=False,
+        ),
         Scan(
             "src/hooks",
             (
@@ -416,6 +458,17 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
                 r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
             ),
             "The hooks engine does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals above its tests:",
+            globals=True,
+        ),
+        Scan(
+            ("src/core/regex/regex.zig",),
+            (
+                r"std\.(?:Io|fs|posix|os|process|Thread|time|net)(?![A-Za-z0-9_])",
+                r"std\.crypto\.random(?![A-Za-z0-9_])",
+                r"std\.debug\.print",
+                r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
+            ),
+            "The regex front door that hooks import does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals above its tests:",
             globals=True,
         ),
     ),
@@ -529,6 +582,17 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             allowed_in=THREAD_STARTS_BEFORE,
         ),
     ),
+    "worker-wait": (
+        CallScan(
+            "src",
+            waits_on_worker_condition,
+            "Every wait on a worker's condition goes through WorkerRuntime.waitForChange, waitForChangeTimeout, or "
+            "waitForChangeUntil: on a one-thread host, the browser terminal, no other thread can wake the condition, so "
+            "those waits run the app's pulse instead, which shows a question, takes its answer, and stops the turn. "
+            "Wait there:",
+            allowed_in=WORKER_WAIT_DOOR,
+        ),
+    ),
     "tmux-door": (
         Scan(
             "src",
@@ -581,6 +645,16 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             allowed=("src/ui/tmux_command.zig",),
         ),
     ),
+    "tool-bridge": (
+        FrontDoor("src/core/tool_bridge", "tool_bridge.zig", "Only src/core/tool_bridge/tool_bridge.zig may be imported from outside the tool bridge module:"),
+        OwnImports(
+            "src/core/tool_bridge",
+            "The tool bridge may import only std, its own files, shared basics, the JSON depth limits, command_runner.zig, the child_env front door, and the fx mcp call client that bridge.zig's tests drive:",
+            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
+            paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "io", "fmt_rt", "debug_trace", "poll_once", "text_utils", "json_depth"))
+            + ("src/core/mcp/server_json_depth.zig", "src/core/execution/command_runner.zig", "src/core/child_env/child_env.zig", "src/core/mcp_host/mcp_call_client.zig"),
+        ),
+    ),
     "toolbox": (
         NameFrontDoor(
             "src/core/tooling/toolbox.zig",
@@ -592,7 +666,15 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
     "session-store": (
         NoReach(
             "src/acp",
-            ("src/core/session/libfx_journal.zig", "src/core/session/js_host_session_store.zig"),
+            (
+                "src/core/session/libfx_journal.zig",
+                "src/core/session/js_host_session_store.zig",
+                # Its JsHostSessionStore reaches the wasm host's snapshot store too.
+                "src/core/session/session_persistence.zig",
+                # The wasm host's wait for its journal, which fx-core.wasm's
+                # entry gives as `acp_runner.Config.journal_flush`.
+                "src/core/hosts/js_host_journal.zig",
+            ),
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig), so no code "
             "here holds a journal or a snapshot, and every fact a session keeps names its barrier once (RULES.md R6.6). "
             "Call the sink:",
@@ -601,23 +683,21 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         ),
         Scan(
             "src/acp",
-            SESSION_JOURNAL_NAMES,
-            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no journal's "
-            "file, handle, or case here, so no code holds a journal or appends to one past the sink (RULES.md R6.6). "
-            "Call the sink:",
-            view="code_and_strings",
+            SESSION_LOG_NAMES,
+            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no host "
+            "import declared here, and no pick of the store by the build target, which the sink's case types make "
+            "once (RULES.md R6.6). Call the sink:",
+            # Every pattern is code: a string that names one is text.
+            view="code",
             outside_tests=True,
             multiline=True,
         ),
-        Scan(
+        FieldSwitchScan(
             "src/acp",
-            SESSION_SNAPSHOT_NAMES,
-            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no snapshot "
-            "store's file, field, or case here, so no code holds a snapshot or writes one past the sink (RULES.md R6.6). "
-            "Call the sink:",
-            view="code_and_strings",
-            outside_tests=True,
-            multiline=True,
+            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no switch "
+            "over the sink and no @field of its session log's case, `v2` (RULES.md R6.6). Call the sink:",
+            fields=("v2",),
+            switch_on=("sink",),
         ),
     ),
     "team-readiness": (
@@ -637,15 +717,13 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             outside_tests=True,
             allowed=("src/core/agent/worker_runtime.zig",),
         ),
-        Scan(
+        # The same field named by a string: @field(worker, "agent_turn_settings").
+        FieldSwitchScan(
             "src",
-            # The same field named by a string: @field(worker, "agent_turn_settings").
-            (r"@field\([^)]*\bagent_turn_settings\b",),
             "Only WorkerRuntime reads or writes its agent_turn_settings, and only under worker_mutex, because its worker "
             "thread reads and changes them while a turn runs. Use its locked methods, such as fastMode, ultrafastMode, "
             "turnSettingsCopy, or a syncQueuedPrompt setter:",
-            outside_tests=True,
-            view="code_and_strings",
+            fields=("agent_turn_settings",),
             allowed=("src/core/agent/worker_runtime.zig",),
         ),
     ),
@@ -830,7 +908,7 @@ class Tree:
 
 def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
     door = f"{rule.folder}/{rule.door}"
-    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}")
+    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}", f":(exclude){FUZZ_ROOT}")
     tree.need(rule.folder, folder=True)
     tree.need(door)
     tree.load(sources)
@@ -982,6 +1060,23 @@ def call_scan(tree: Tree, rule: CallScan) -> list[str]:
     return found
 
 
+def field_switch_scan(tree: Tree, rule: FieldSwitchScan) -> list[str]:
+    found = []
+    for place in rule.allowed:
+        tree.need(place, folder=not place.endswith(".zig"))
+    sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
+    tree.load(sources)
+    for source in sources:
+        facts = tree.facts_of(source)
+        hits = {line for line, names in facts.fields if any(name in rule.fields for name in names)}
+        hits |= {line for line, names in facts.switches if any(name in rule.switch_on for name in names)}
+        hits = {number for number in hits if not any(first <= number <= last for first, last, _ in facts.tests)}
+        if hits:
+            lines = zig_text.lines(tree.text(source))
+            found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
+    return found
+
+
 def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFrontDoor) -> bool:
     """Whether `value`, one value an argument of a std.mem.eql call in
     `source` names, is the module's constant or its text."""
@@ -1050,6 +1145,8 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
             broken.append((rule.message, call_scan(tree, rule)))
         elif isinstance(rule, StartDoor):
             broken.append((rule.message, start_door(tree, rule)))
+        elif isinstance(rule, FieldSwitchScan):
+            broken.append((rule.message, field_switch_scan(tree, rule)))
         else:
             broken.append((rule.message, scan(tree, rule)))
     return [(message, found) for message, found in broken if found]

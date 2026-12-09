@@ -1123,14 +1123,18 @@ test "a journal crash count reads or is refused on fuzzed bytes, and what reads 
     });
 }
 
-test "every saved input of the journal_crash_count fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").journal_crash_count);
+test "every saved input of the journal_crash_count fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").journal_crash_count, journal_crash_count_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzCrashCount` reads. A saved input past it
+/// reads as empty.
+const journal_crash_count_buffer_bytes = 512;
 
 /// Reads the bytes as a `turn_resumed` event's data and as a snapshot's open
 /// turn, as a journal load does: a count it reads writes back as the same.
 fn fuzzCrashCount(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [journal_crash_count_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

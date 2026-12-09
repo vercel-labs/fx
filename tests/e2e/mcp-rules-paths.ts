@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { join } from "node:path";
 import { runTeardownSync } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
+import { bunSpawnFx } from "./fx-spawn";
 import { startManyMcpHttpServers } from "./fixtures/mcp-many";
 import { fakeGatewayFinalText, fakeGatewayToolCall, startDynamicFakeGateway } from "./tmux-helpers";
 
@@ -224,7 +225,8 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
       { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
     );
     const flag = options.mode === "full" ? ["--full-access"] : options.mode === "auto" ? ["--auto"] : [];
-    const proc = Bun.spawn([options.bin, "ask", "--json", ...flag, ...(agent === "child" ? [] : ["--no-save"]), agent === "child" ? "Start the worker." : "Go."], {
+    const proc = bunSpawnFx(["ask", "--json", ...flag, ...(agent === "child" ? [] : ["--no-save"]), agent === "child" ? "Start the worker." : "Go."], {
+      bin: options.bin,
       cwd: workspace,
       stdout: "pipe",
       stderr: "pipe",

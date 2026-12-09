@@ -529,12 +529,9 @@ fn runHookTest(
     return writeRendered(alloc, ctx, snapshot, format);
 }
 
-/// How many recent runs `fx hook log` shows when `--limit` is not given.
-const hook_log_default_limit: usize = 20;
-
 /// The `--limit` value: a whole number of at least 1, or the default.
 fn parseHookLimit(text: ?[]const u8) error{InvalidHookLimit}!usize {
-    const value = text orelse return hook_log_default_limit;
+    const value = text orelse return builtin_commands.hook_log_default_limit;
     const limit = std.fmt.parseInt(usize, value, 10) catch return error.InvalidHookLimit;
     if (limit == 0) return error.InvalidHookLimit;
     return limit;

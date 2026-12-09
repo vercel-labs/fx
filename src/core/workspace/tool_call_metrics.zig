@@ -780,12 +780,16 @@ test "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzTraceCuts, .{ .corpus = &(seeds ++ @import("fuzz_corpus").trace_cuts.*) });
 }
 
-test "every saved input of the trace_cuts fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_cuts);
+test "every saved input of the trace_cuts fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").trace_cuts, trace_cuts_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzTraceCuts` reads. A saved input past it
+/// reads as empty.
+const trace_cuts_buffer_bytes = 512;
+
 fn fuzzTraceCuts(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [trace_cuts_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const value = buffer[0..len];
     const budget = smith.valueRangeAtMost(u16, 0, 600);

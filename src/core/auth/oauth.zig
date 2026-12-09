@@ -458,6 +458,9 @@ fn fetchJson(
     });
     defer response.deinit(alloc);
 
+    // A redirect's body, such as `authorization_pending`, must not keep a
+    // device code poll going (RULES.md R4.8).
+    if (response.redirected()) return OAuthError.OAuthRequestFailed;
     if (response.disposition == .accepted) return response.takeBody();
     try mapOAuthHttpError(alloc, response.body);
     return OAuthError.OAuthRequestFailed;
@@ -975,6 +978,60 @@ test "oauth polling forwards bounds and preserves pending responses" {
     try std.testing.expectEqual(PollResult.pending, result);
 }
 
+/// An issuer that answers every request with a redirect whose body is `body`,
+/// and counts the requests it gets.
+const RedirectingIssuer = struct {
+    status: u16,
+    body: []const u8,
+    requests: usize = 0,
+
+    fn provider(self: *RedirectingIssuer) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *RedirectingIssuer = @ptrCast(@alignCast(raw.?));
+        self.requests += 1;
+        return .{ .disposition = .rejected, .status = self.status, .body = try alloc.dupe(u8, self.body) };
+    }
+};
+
+const redirect_test_metadata = Metadata{
+    .issuer = @constCast("https://vercel.test"),
+    .device_authorization_endpoint = @constCast("https://vercel.test/device"),
+    .token_endpoint = @constCast("https://vercel.test/token"),
+};
+
+test "a device code poll that gets a redirect fails at once, whatever its body says" {
+    for ([_][]const u8{ "{\"error\":\"authorization_pending\"}", "{\"error\":\"slow_down\"}" }) |body| {
+        var issuer: RedirectingIssuer = .{ .status = 307, .body = body };
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const deadline = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(30_000) });
+        try std.testing.expectError(OAuthError.OAuthRequestFailed, pollDeviceTokenBounded(
+            std.testing.allocator,
+            issuer.provider(),
+            redirect_test_metadata,
+            "client",
+            "device",
+            &cancel_flag,
+            deadline,
+        ));
+        try std.testing.expectEqual(@as(usize, 1), issuer.requests);
+    }
+}
+
+test "a device code start or a refresh that gets a redirect fails without reading its body" {
+    // As an issuer's answer, invalid_client would make the sign-in ask again
+    // with the default client, and invalid_grant would end the saved login.
+    var start: RedirectingIssuer = .{ .status = 308, .body = "{\"error\":\"invalid_client\"}" };
+    try std.testing.expectError(OAuthError.OAuthRequestFailed, requestDeviceAuthorization(std.testing.allocator, start.provider(), redirect_test_metadata, "client"));
+    try std.testing.expectEqual(@as(usize, 1), start.requests);
+
+    var refresh: RedirectingIssuer = .{ .status = 302, .body = "{\"error\":\"invalid_grant\"}" };
+    try std.testing.expectError(OAuthError.OAuthRequestFailed, refreshToken(std.testing.allocator, refresh.provider(), redirect_test_metadata, "client", "refresh"));
+    try std.testing.expectEqual(@as(usize, 1), refresh.requests);
+}
+
 test "a reduced grant names the scope the issuer withheld" {
     try std.testing.expect(missingGrantedScope("openid offline_access", "openid offline_access") == null);
     try std.testing.expect(missingGrantedScope("openid", "openid email profile") == null);
@@ -1176,9 +1233,13 @@ test "an OAuth reply gives back no block that still holds its secrets on fuzzed 
     });
 }
 
-test "every saved input of the oauth_reply_secrets fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").oauth_reply_secrets);
+test "every saved input of the oauth_reply_secrets fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").oauth_reply_secrets, oauth_reply_secrets_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzReplySecrets` reads. A saved input past it
+/// reads as empty.
+const oauth_reply_secrets_buffer_bytes = 96;
 
 /// Builds a reply from a fuzzed recipe, three bytes a field, in which only
 /// the secret fields carry the marker; one byte left over cuts the reply
@@ -1192,7 +1253,7 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
         "access_token", "refresh_token", "device_code", "token_type",       "scope",
         "expires_in",   "interval",      "user_code",   "verification_uri",
     };
-    var recipe_buf: [96]u8 = undefined;
+    var recipe_buf: [oauth_reply_secrets_buffer_bytes]u8 = undefined;
     const recipe = recipe_buf[0..@intCast(smith.slice(&recipe_buf))];
     var reply: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer reply.deinit();

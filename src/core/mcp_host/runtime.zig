@@ -15,6 +15,7 @@ const build_options = @import("build_options");
 const observation = @import("../agent/runtime/observation.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const process_door = @import("process_door.zig");
+const process_group = @import("../shared/process_group.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
@@ -27,8 +28,10 @@ const url_opener = @import("../hosts/url_opener.zig");
 const secret = @import("../auth/secret.zig");
 const config = @import("config.zig");
 const credentials = @import("credentials.zig");
+const dropped_logins = @import("dropped_logins.zig");
 const kept_sign_outs = @import("kept_sign_outs.zig");
 const login_words = @import("login_words.zig");
+const local_time = @import("../shared/local_time.zig");
 const sign_in_events = @import("sign_in_events.zig");
 const loopback = @import("login.zig");
 const elicitation = @import("../mcp/elicitation.zig");
@@ -124,6 +127,17 @@ pub const State = enum {
     unsupported,
     missing_env,
     invalid_env,
+
+    /// The state a server in this engine phase is in.
+    pub fn ofPhase(phase: engine.Phase) State {
+        return switch (phase) {
+            .idle => .idle,
+            .connecting => .connecting,
+            .ready => .ready,
+            .backoff => .retrying,
+            .failed => .failed,
+        };
+    }
 };
 
 pub const Status = struct {
@@ -134,6 +148,9 @@ pub const Status = struct {
     state: State,
     version: ?[]const u8 = null,
     tools: usize = 0,
+    /// fx accepted a tool list of this server at least once, so `tools` counts a list the server sent, also while
+    /// the server is idle (`engine.Status.tools_known`). Not `tools > 0`: a server can list no tools.
+    tools_known: bool = false,
     last_error: ?[]const u8 = null,
     /// Why fx refused the last tool list the server answered, in the words of `mcp.tools.Refusal`, which may name
     /// the HTTP status fx read: set only for a server that is `ready`. It is no failure of the server, so
@@ -164,7 +181,30 @@ pub const Status = struct {
     missing: ?[]const u8 = null,
     /// What the server told fx to tell the model about it.
     instructions: ?[]const u8 = null,
+    /// The key the shared owner runs this server under; null for a server
+    /// that runs in this session.
+    share_key: ?share_key.Key = null,
+    /// fx is making the server's first connect attempt since it loaded the server's config: `state` is
+    /// `connecting`, and no attempt ended before (`FirstConnect`). The activity row counts only these
+    /// (`status_words.connecting`).
+    first_connect: bool = false,
 };
+
+/// Where a server is in its first connect attempt since fx loaded its config.
+const FirstConnect = enum { not_started, under_way, over };
+
+/// Notes the server's engine phase at a publish, and says whether the server is in its first connect attempt.
+/// The attempt is over once the server leaves `connecting` for any phase: ready, the backoff after a failure,
+/// failed, or idle. A publish sees every phase: each pass of the owner loop publishes, and a backoff lasts at
+/// least a second (`request.reconnectDelay`).
+fn noteFirstConnect(first: *FirstConnect, phase: engine.Phase) bool {
+    if (phase == .connecting) {
+        if (first.* == .not_started) first.* = .under_way;
+    } else if (first.* == .under_way) {
+        first.* = .over;
+    }
+    return phase == .connecting and first.* == .under_way;
+}
 
 pub const Tool = struct { name: []const u8, raw: []const u8 };
 
@@ -250,6 +290,9 @@ pub const Notice = union(enum) {
     signed_in_unchecked: []const u8,
     sign_in_failed: struct { server: []const u8, reason: []const u8 },
     needs_login: []const u8,
+    /// A login this process held dropped (`login_words.Reason.Kind.dropped`): sent once, after
+    /// `needs_login`, so the shell says so once. `reason` borrows the runtime for the call.
+    login_dropped: struct { server: []const u8, reason: login_words.Reason },
     /// A new login couldn't be saved: it works in this process only.
     not_saved: struct { server: []const u8, reason: []const u8 },
 };
@@ -554,6 +597,9 @@ pub const Runtime = struct {
     /// Owner thread only: this session's shared servers and their owner
     /// connection (`shared_servers.zig`); null runs every server here.
     shared: ?shared_servers.Shared = null,
+    /// The profile folder of the shared owner this session joins, set once in
+    /// `init` and never changed, so any thread may read it (`shareHome`).
+    share_home: ?[]const u8 = null,
     /// Per server in `resolved.servers`; owner thread only. `gpa`'s, as are
     /// `ids` and `tools_epochs`, each replaced by a reload.
     flags: []Flags,
@@ -588,10 +634,9 @@ pub const Runtime = struct {
     /// Set once the owner gave the servers their saved credentials and
     /// published that, so `statuses` never reports a premature signed_in.
     credentials_restored: std.Io.Event = .unset,
-    /// Owner thread only: why the store of saved logins couldn't be read,
-    /// from a read that gave servers no login (at the start, or for one a
-    /// reload added) until one works. Those servers start without a login,
-    /// and one asked for a login reads the store again first.
+    /// Owner thread only: why the last read of the store of saved logins that
+    /// gave a server no login failed. Which servers haven't read their login
+    /// since is each one's `Flags.unread`; this is only the words for them.
     store_unread: ?anyerror = null,
 
     /// Owner thread only.
@@ -837,6 +882,15 @@ pub const Runtime = struct {
         relisting: bool = false,
         /// Why the server needs a login, while `needs_login`.
         login: login_words.Held = .{},
+        /// `login` is a drop's reason read from another fx's record, and the server's newest
+        /// sign-in event names it already (`sayDropReason`). A refusal that names no reason of
+        /// its own then adds no event, so `/trace` names the drop once.
+        reason_recorded: bool = false,
+        /// This server's own read of its saved login failed (at the start, or when a reload
+        /// added it), and no read of it has worked since: a login it hasn't seen may be saved.
+        /// Until one works, a refusal reads the store again before it asks for a login, and the
+        /// status says the store can't be read. Another server's read says nothing of this one's.
+        unread: bool = false,
         /// When a new login of this server was refused, so the saved login the host takes back
         /// next is the one it had before, not a sign-in. Only the moments after the refusal count:
         /// see `refusalRecent`.
@@ -845,6 +899,9 @@ pub const Runtime = struct {
         /// not at every status snapshot.
         read_here: dropped_tools.Reading = .{},
         dropped_key: ?u64 = null,
+        /// A reload keeps it only for a server whose config did not change, so an added or changed server
+        /// makes a first connect attempt again.
+        first_connect: FirstConnect = .not_started,
     };
 
     /// A refresh the engine said was due: waiting for its login's refresh lock,
@@ -945,6 +1002,7 @@ pub const Runtime = struct {
                 debug_trace.logf("mcp", "MCP servers run in this session reason={s}", .{@errorName(err)});
                 break :blk null;
             };
+            if (r.shared != null) r.share_home = r.options.share.?.fx_home;
         }
         errdefer if (r.shared) |*s| s.deinit();
         if (r.shared) |*s| for (kept_engine, resolved.engine_server) |c, i| {
@@ -1040,6 +1098,12 @@ pub const Runtime = struct {
         return was_retired;
     }
 
+    /// The profile folder of the shared owner this session joins, or null
+    /// when every server runs here. Any thread may call it.
+    pub fn shareHome(r: *const Runtime) ?[]const u8 {
+        return r.share_home;
+    }
+
     /// Every configured server's status, copied into `alloc`. Waits for the
     /// owner to restore saved credentials, so `signed_in` is settled.
     pub fn statuses(r: *Runtime, alloc: Allocator) Allocator.Error![]Status {
@@ -1072,17 +1136,17 @@ pub const Runtime = struct {
         return out;
     }
 
-    /// What server `name` says about a login it refused, copied into `alloc`
-    /// (`login_words.errorText`): null when it isn't waiting for a login, or
-    /// waits for one for another reason.
-    pub fn refusedLogin(r: *Runtime, alloc: Allocator, name: []const u8) Allocator.Error!?[]const u8 {
+    /// What the model is told of why server `name` needs a login, in `alloc`
+    /// (`login_words.modelText`): null when it isn't waiting for a login, or
+    /// nothing is known of why.
+    pub fn loginReason(r: *Runtime, alloc: Allocator, name: []const u8) Allocator.Error!?[]const u8 {
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
         for (r.snapshot) |s| if (std.mem.eql(u8, s.name, name)) {
-            if (!s.needs_login or s.reason.kind != .login_refused) return null;
-            return try alloc.dupe(u8, s.last_error orelse return null);
+            if (!s.needs_login) return null;
+            return login_words.modelText(alloc, s.name, s.reason);
         };
         return null;
     }
@@ -1212,8 +1276,10 @@ pub const Runtime = struct {
     /// `failed_lease` says what a revocation the server refuses does with
     /// its kept sign-out's lease. Once `cancel` is set, the logout stops
     /// waiting for its revocation: the sign-out stays done here, and its
-    /// revocation stays kept to send again. A logout still queued then ends
-    /// with `error.Cancelled` and changes nothing.
+    /// revocation stays kept to send again. The owner runs requests in order
+    /// and never holds a logout, so a logout starts before a cancel reaches
+    /// it; the owner's cancel step still ends one that is queued with
+    /// `error.Cancelled` and changes nothing, which a test below pins.
     pub fn logout(r: *Runtime, server: []const u8, failed_lease: kept_sign_outs.FailedLease, cancel: ?*const std.atomic.Value(bool)) Error!Logout {
         var req: Request = .{ .kind = .{ .logout = server }, .alloc = r.gpa, .logout_failed_lease = failed_lease };
         try r.submit(&req, cancel);
@@ -1393,6 +1459,9 @@ pub const Runtime = struct {
                     };
                 }
             }
+            // A shared owner that exited is reaped here, at least once a
+            // second, so none stays a zombie while fx runs.
+            process_group.reapOutliving();
             r.expireLogins();
             r.endLogouts();
             r.retryRefreshes();
@@ -1496,7 +1565,7 @@ pub const Runtime = struct {
             .tools => |name| {
                 const i = r.serverIndex(name) orelse return r.finish(req, .{ .tools = .unknown_server });
                 if (r.heldReason(req.alloc, i)) |why| return r.finish(req, .{ .tools = .{ .failed = try why } });
-                if (r.flags[i].needs_login and r.loginFor(i) == null and !try r.pickUpLogin(i)) {
+                if (r.loginFor(i) == null and try r.needsLoginAfterPickUp(i)) {
                     if (try r.unreadText(req.alloc, i)) |why| return r.finish(req, .{ .tools = .{ .failed = why } });
                     return r.finish(req, .{ .tools = .needs_login });
                 }
@@ -1783,11 +1852,11 @@ pub const Runtime = struct {
         return l.confirming;
     }
 
-    /// The reason an `auth_required` event gives.
-    fn reasonOf(required: anytype) login_words.Reason {
-        if (required.step_up) return .{ .kind = .more_scopes };
-        if (required.refused) |refused| return .{ .kind = .refresh_refused, .code = refused.code };
-        if (required.rejected) |rejected| return .{ .kind = .login_refused, .code = rejected.code, .description = rejected.description };
+    /// The reason an `auth_required` event, or `engine.lostLogin`, gives, seen at `at_ms`.
+    fn reasonOf(required: anytype, at_ms: i64) login_words.Reason {
+        if (required.step_up) return .{ .kind = .more_scopes, .at_ms = at_ms };
+        if (required.refused) |refused| return .{ .kind = .refresh_refused, .code = refused.code, .status = refused.status, .at_ms = at_ms };
+        if (required.rejected) |rejected| return .{ .kind = .login_refused, .code = rejected.code, .description = rejected.description, .status = rejected.status, .at_ms = at_ms };
         return .{};
     }
 
@@ -2116,43 +2185,58 @@ pub const Runtime = struct {
                 // sign-in, before the branch for an unreadable store below can take it.
                 if (r.confirmingLogin(i)) {
                     // The server wants more scopes than the new login has: it knew the token.
-                    if (required.step_up) try r.concludeSignIn(i, .accepted) else return r.concludeSignIn(i, .{ .refused = reasonOf(required) });
+                    if (required.step_up) try r.concludeSignIn(i, .accepted) else return r.concludeSignIn(i, .{ .refused = reasonOf(required, io_mod.milliTimestamp()) });
                 }
-                // The store this fx couldn't read at the start may hold the
-                // login: it's read again first. While it still can't be read,
+                // The store this server couldn't read its login from may hold
+                // it: it's read again first. While it still can't be read,
                 // a sign-in couldn't be saved either, so the server is down
-                // for that reason, not waiting for a sign-in.
-                if (!required.step_up and r.store_unread != null) {
+                // for that reason, not waiting for a sign-in. A server that
+                // read its login is refused for its own reasons, below.
+                if (!required.step_up and r.flags[i].unread) {
                     if (try r.pickUpLogin(i)) {
                         debug_trace.logf("mcp", "MCP saved login read again server={s} reason=the store wasn't read at the start", .{name});
                         r.flags[i].relisting = true;
                         return r.needToolsOf(name);
                     }
-                    if (r.store_unread) |err| {
+                    if (r.flags[i].unread) {
+                        const err = r.store_unread orelse error.CredentialStoreUnreadable;
                         r.flags[i].needs_login = true;
                         r.flags[i].signed_in = false;
                         // Why the server refused is kept for when the store reads: the status
                         // says the store can't be read until then.
-                        r.flags[i].login.set(reasonOf(required));
+                        r.flags[i].login.set(reasonOf(required, io_mod.milliTimestamp()));
+                        r.flags[i].reason_recorded = false;
                         sign_in_events.record(name, .needs_login, .{ .host = .store_unreadable });
                         debug_trace.logf("mcp", "MCP login not asked for server={s} reason=saved logins not read err={s}", .{ name, @errorName(err) });
                         return r.endToolWaiters(i, .failed);
                     }
                 }
+                // The login worked until now, and this answer refused it: a drop, said once.
+                const seen = reasonOf(required, io_mod.milliTimestamp());
+                // A login that only asked for more scopes still worked, so its drop is news too.
+                const dropped = !r.flags[i].login.kind.dropped() and seen.kind.dropped();
                 r.flags[i].needs_login = true;
                 // Only a step-up keeps the login working for what it had;
                 // otherwise the saved one, if any, doesn't sign anything in.
                 if (!required.step_up) r.flags[i].signed_in = false;
-                const reason = reasonOf(required);
-                r.flags[i].login.set(reason);
+                // A 401 to a request that carried no login says nothing new: the reason this process
+                // saw, or the record of the fx that dropped the login (`sayDropReason`), stays.
+                if (seen.kind != .none or r.flags[i].login.kind == .none) {
+                    r.flags[i].login.set(seen);
+                    r.flags[i].reason_recorded = false;
+                }
+                const reason = r.flags[i].login.view();
                 if (required.refused) |refused| {
-                    debug_trace.logf("mcp", "MCP login dropped server={s} reason=refresh refused status={d} error={s}", .{ name, refused.status, refused.code });
+                    // `resent`: the refused refresh token went out before in a refresh that got no answer.
+                    debug_trace.logf("mcp", "MCP login dropped server={s} reason=refresh refused status={d} error={s} resent={s}", .{ name, refused.status, refused.code, if (refused.resent) "yes" else "no" });
                 } else if (required.rejected) |rejected| {
                     debug_trace.logf("mcp", "MCP login refused server={s} reason=server refused the saved login status={d} error={s}", .{ name, rejected.status, logCode(rejected.code) });
                 } else {
                     debug_trace.logf("mcp", "MCP login needed server={s} reason={s}", .{ name, if (required.step_up) "more scopes" else "sign-in required" });
                 }
-                r.signInEnded(.{ .needs_login = name }, .{ .login = reason.kind });
+                // The record's reason that stays is in `/trace` already.
+                if (r.flags[i].reason_recorded) r.notify(.{ .needs_login = name }) else r.signInEnded(.{ .needs_login = name }, .{ .login = reason.kind });
+                if (dropped) r.notify(.{ .login_dropped = .{ .server = name, .reason = reason } });
                 // Nothing comes until someone logs in.
                 r.endToolWaiters(i, .needs_login);
             },
@@ -2488,12 +2572,14 @@ pub const Runtime = struct {
             // the store holds.
             r.flags[i].signed_in = false;
             const own = r.flags[i].tried orelse return debug_trace.logf("mcp", "MCP login dropped server={s} saved=none", .{s.name});
+            // Why it went is recorded with it, so another fx and the next run say so.
+            const why = reasonOf(try r.engine.lostLogin(s.name), io_mod.milliTimestamp());
             // Only this process's own login goes: one another fx saved since
             // stays, for the next request to take.
-            const removed = r.ensureCredentialStore().removeIfSame(r.gpa, s.credentialKey(), own) catch |err| {
+            const removed = r.ensureCredentialStore().removeIfSame(r.gpa, s.credentialKey(), own, why) catch |err| {
                 return debug_trace.logf("mcp", "MCP credential not removed server={s} err={s}", .{ s.name, @errorName(err) });
             };
-            debug_trace.logf("mcp", "MCP login dropped server={s} saved={s}", .{ s.name, if (removed) "removed" else "kept, another fx saved a newer one" });
+            debug_trace.logf("mcp", "MCP login dropped server={s} saved={s}", .{ s.name, if (removed) "removed" else "not removed, another fx saved a newer one or logged out" });
         }
     }
 
@@ -2749,16 +2835,24 @@ pub const Runtime = struct {
 
     /// A server a reload added signs in with the login saved for it, as
     /// `restoreCredentials` does at the start, and a store that can't be
-    /// read is noted in `store_unread` the same way.
+    /// read is noted the same way (`Flags.unread`). With no login saved, the
+    /// record of a drop says why it needs one, and its server isn't asked.
     fn adoptSaved(r: *Runtime, i: usize) void {
         const s = r.resolved.servers[i];
         if (s.url == null) return;
         const found = r.ensureCredentialStore().lookup(r.gpa, s.credentialKey()) catch |err| {
-            if (err != error.OutOfMemory) r.store_unread = err;
+            if (err != error.OutOfMemory) {
+                r.store_unread = err;
+                r.flags[i].unread = true;
+            }
             return debug_trace.logf("mcp", "MCP saved login not read server={s} err={s}", .{ s.name, @errorName(err) });
         };
-        r.store_unread = null;
-        const saved = found orelse return;
+        r.flags[i].unread = false;
+        const saved = found orelse {
+            const record = r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey()) orelse return;
+            r.sayDropReason(i, record.reason());
+            return;
+        };
         defer secret.zeroAndFree(r.gpa, saved);
         r.engine.restoreCredential(s.name, saved) catch |err| {
             return debug_trace.logf("mcp", "MCP credential not loaded server={s} err={s}", .{ s.name, @errorName(err) });
@@ -2848,34 +2942,33 @@ pub const Runtime = struct {
                 continue;
             }
             const st = r.statusOf(i) orelse continue;
-            o.state = switch (st.phase) {
-                .idle => .idle,
-                .connecting => .connecting,
-                .ready => .ready,
-                .backoff => .retrying,
-                .failed => .failed,
-            };
+            o.state = State.ofPhase(st.phase);
+            o.first_connect = noteFirstConnect(&r.flags[i].first_connect, st.phase);
             o.version = if (st.version) |v| try a.dupe(u8, v) else null;
             o.tools = st.tools;
+            o.tools_known = st.tools_known;
             // The engine keeps its last failure; it explains a server that is
             // down, not one that is back or stopped to wait for a sign-in.
             o.last_error = if (explainsFailure(st.phase)) try r.failureText(a, i) else null;
             // A shared server runs in the owner, which keeps no sign-in state
             // for this session: a login there belongs to no session.
             const on_owner = if (r.shared) |*sh| sh.has(s.name) else false;
+            if (on_owner) o.share_key = r.shared.?.keyOf(s.name);
             if (!on_owner) {
                 o.needs_login = r.flags[i].needs_login;
                 o.signed_in = r.flags[i].signed_in;
                 o.signing_in = r.loginFor(i) != null;
                 if (try r.unreadText(a, i)) |why| {
                     o.state = .failed;
+                    o.first_connect = false;
                     o.needs_login = false;
                     o.last_error = why;
                 }
                 if (o.needs_login) {
                     o.reason = try login_words.copy(a, r.flags[i].login.view());
-                    // A refused login is what `last_error` says, for every surface that shows it.
-                    if (try login_words.errorText(a, s.name, o.reason)) |text| o.last_error = text;
+                    // Why it needs one is what `last_error` says, for every surface that shows it.
+                    const at = if (o.reason.at_ms) |ms| local_time.local(ms) else null;
+                    if (try login_words.errorText(a, s.name, o.reason, at)) |text| o.last_error = text;
                 }
             }
             // The engine lends the words until its next refusal.
@@ -2886,9 +2979,12 @@ pub const Runtime = struct {
             if (o.state == .ready) {
                 o.tools_pending = st.tools_pending;
                 o.dropped = st.dropped;
-                // The tools it counts are the ones it lists and the model gets: the host's reading keeps them.
+            }
+            // The tools it counts are the ones it lists and the model gets: the host's reading keeps them. An idle
+            // server says the count its ready row said.
+            if (o.state == .ready or (o.state == .idle and o.tools_known)) {
                 if (r.hostReading(i, s.name)) |read| {
-                    o.dropped.merge(read.dropped);
+                    if (o.state == .ready) o.dropped.merge(read.dropped);
                     o.tools = read.kept;
                 }
             }
@@ -2910,6 +3006,10 @@ pub const Runtime = struct {
             wait = @min(wait, refresh_retry_ms);
         };
         if (r.waitsForRetired() or r.holding) wait = @min(wait, retiring_wait_ms);
+        // The next try to join a shared owner again after it went away.
+        if (r.shared) |*s| if (s.waitMs()) |heal_ms| {
+            wait = @min(wait, heal_ms);
+        };
         return @intCast(wait);
     }
 
@@ -2983,6 +3083,20 @@ pub const Runtime = struct {
     fn signInEnded(r: *Runtime, notice: Notice, reason: sign_in_events.Reason) void {
         if (signInEvent(notice)) |event| sign_in_events.record(event.server, event.kind, reason);
         r.notify(notice);
+    }
+
+    /// Server `i` needs a login, and says why another fx dropped the last one, as
+    /// its record of the drop gives (`dropped_logins`). Every path that reads a
+    /// record into the server's flags comes here, so `/trace` names that reason
+    /// as the server's newest sign-in event, once, whether or not a request
+    /// follows (`reason_recorded`).
+    fn sayDropReason(r: *Runtime, i: usize, why: login_words.Reason) void {
+        const said = r.flags[i].reason_recorded and r.flags[i].login.kind == why.kind;
+        r.flags[i].needs_login = true;
+        r.flags[i].login.set(why);
+        if (said) return;
+        sign_in_events.record(r.resolved.servers[i].name, .needs_login, .{ .login = why.kind });
+        r.flags[i].reason_recorded = true;
     }
 
     fn serverIndex(r: *const Runtime, name: []const u8) ?usize {
@@ -3170,8 +3284,8 @@ pub const Runtime = struct {
     /// store of saved logins couldn't be read; null otherwise. Such a server
     /// isn't asked to sign in: it's down until the store reads.
     fn unreadText(r: *const Runtime, alloc: Allocator, i: usize) Allocator.Error!?[]u8 {
+        if (!r.flags[i].unread or !r.flags[i].needs_login) return null;
         const err = r.store_unread orelse return null;
-        if (!r.flags[i].needs_login) return null;
         const store = switch (r.options.credentials) {
             .store => |s| s,
             .detect => return null,
@@ -3241,7 +3355,18 @@ pub const Runtime = struct {
         // Only HTTP servers sign in, and a shared server is stdio: the
         // transport decides first, so this is never an assert.
         if (s.transport != .http or s.held != null or r.loginFor(i) != null) return false;
-        if (!try r.takeSaved(i)) return false;
+        const taken = try r.takeSaved(i);
+        if (lostHeldLogin(taken, r.flags[i])) {
+            try r.signOutAfterLoginGone(i);
+            return false;
+        }
+        if (taken != .taken) {
+            // No login to take. With none saved, one another fx dropped says why, when this fx doesn't know yet.
+            if (whyFromRecord(taken, r.flags[i].login.kind)) {
+                if (r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey())) |record| r.sayDropReason(i, record.reason());
+            }
+            return false;
+        }
         // A new login was just refused: the saved login back in use is the one from before it.
         // That is no sign-in, and "Signed in to NAME." after "Couldn't sign in to NAME" would be
         // false. A login another fx saved within `refusal_pickup_ms` of it is taken the same way,
@@ -3249,6 +3374,7 @@ pub const Runtime = struct {
         const after_refusal = refusalRecent(r.flags[i].refused_new_ms, r.nowMs());
         r.flags[i].needs_login = false;
         r.flags[i].login.clear();
+        r.flags[i].reason_recorded = false;
         r.flags[i].signed_in = true;
         r.flags[i].refused_new_ms = null;
         if (after_refusal) {
@@ -3296,19 +3422,44 @@ pub const Runtime = struct {
             defer secret.zeroAndFree(r.gpa, c);
             if (try r.take(f.server, c)) debug_trace.logf("mcp", "MCP refresh replaced server={s} reason=another fx refreshed", .{s.name});
         } else if (r.flags[f.server].tried != null) {
-            // This fx's login was saved and is gone: another fx logged out of
-            // it, or removed the server. Refreshing would save it back and
-            // undo that, so this fx signs out too
-            // (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays).
-            debug_trace.logf("mcp", "MCP login ended server={s} reason=signed out in another fx", .{s.name});
+            // This fx's saved login is gone. Refreshing would save it back and
+            // undo that (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays).
             if (f.lock) |*l| l.release();
             f.lock = null;
-            try r.engine.signOut(s.name);
-            r.flags[f.server] = .{};
-            return;
+            return r.signOutAfterLoginGone(f.server);
         }
         // Nothing goes out once a saved login replaced the refresh.
         try r.sendRefresh(f);
+    }
+
+    /// Server `i`'s login was saved and is gone: another fx logged out of it,
+    /// removed the server, or dropped it. This fx signs out too. A login that
+    /// still worked, even only for what it had before a step-up, says once
+    /// that it dropped, for the reason the record gives. No request may follow,
+    /// so the record's reason reaches `/trace` here (`sayDropReason`).
+    fn signOutAfterLoginGone(r: *Runtime, i: usize) !void {
+        const s = r.resolved.servers[i];
+        const record = r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey());
+        if (record) |gone| {
+            debug_trace.logf("mcp", "MCP login ended server={s} reason=another fx dropped it kind={s}", .{ s.name, @tagName(gone.kind) });
+        } else debug_trace.logf("mcp", "MCP login ended server={s} reason=signed out in another fx", .{s.name});
+        try r.engine.signOut(s.name);
+        const was_working = !r.flags[i].login.kind.dropped();
+        r.flags[i] = flagsAfterLoginGone(record);
+        if (record) |gone| r.sayDropReason(i, gone.reason());
+        const now = r.flags[i].login.view();
+        if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });
+    }
+
+    /// The flags of a server whose saved login another fx removed: signed out
+    /// after a logout, and needing a login, for the reason recorded, after a
+    /// drop (`dropped_logins`), as that fx says it.
+    fn flagsAfterLoginGone(record: ?dropped_logins.Record) Flags {
+        var flags: Flags = .{};
+        const gone = record orelse return flags;
+        flags.needs_login = true;
+        flags.login.set(gone.reason());
+        return flags;
     }
 
     /// Sends `f`'s refresh, stamping its refresh lock first: the answer comes
@@ -3375,23 +3526,58 @@ pub const Runtime = struct {
         };
     }
 
-    /// The login another fx saved under server `i`'s key, given to it; false
-    /// when there is none, it's one `i` had or tried already, or the server
-    /// can't use it.
-    fn takeSaved(r: *Runtime, i: usize) !bool {
+    /// What `takeSaved` found under a server's key.
+    const Taken = enum {
+        /// The saved login, given to the server.
+        taken,
+        /// No login is saved: only then can the record of a drop say why.
+        none_saved,
+        /// A login is saved, but it's one the server had or tried already, or can't use.
+        kept_out,
+        /// The store couldn't be read.
+        unread,
+    };
+
+    /// The login another fx saved under server `i`'s key, given to it when
+    /// it's one `i` hasn't had or tried and can use.
+    fn takeSaved(r: *Runtime, i: usize) !Taken {
         const s = r.resolved.servers[i];
         const saved = r.ensureCredentialStore().lookup(r.gpa, s.credentialKey()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 debug_trace.logf("mcp", "MCP saved login not read server={s} err={s}", .{ s.name, @errorName(err) });
-                if (r.store_unread != null) r.store_unread = err;
-                return false;
+                if (r.flags[i].unread) r.store_unread = err;
+                return .unread;
             },
         };
-        r.store_unread = null;
-        const c = saved orelse return false;
+        r.flags[i].unread = false;
+        const c = saved orelse return .none_saved;
         defer secret.zeroAndFree(r.gpa, c);
-        return r.take(i, c);
+        return if (try r.take(i, c)) .taken else .kept_out;
+    }
+
+    /// Whether a server that took no saved login reads why from the record of
+    /// a drop: only when no login is saved, and this fx doesn't know why yet.
+    fn whyFromRecord(taken: Taken, known: login_words.Reason.Kind) bool {
+        return taken == .none_saved and known == .none;
+    }
+
+    /// Whether a server that needs a login still holds one whose saved copy
+    /// is gone: it asked for more scopes and kept its login for what it had,
+    /// and another fx then logged out of it or dropped it. It signs out as a
+    /// refresh does (`signOutAfterLoginGone`), not only at its next refresh.
+    fn lostHeldLogin(taken: Taken, flags: Flags) bool {
+        return taken == .none_saved and flags.signed_in and flags.tried != null;
+    }
+
+    /// Whether server `i` needs a login once `pickUpLogin` has looked at the
+    /// store: read from the flags it leaves, not from those before it. A login
+    /// another fx saved since is taken, and one this fx held that another fx
+    /// logged out of signs this fx out too, with no login known to be needed.
+    fn needsLoginAfterPickUp(r: *Runtime, i: usize) !bool {
+        if (!r.flags[i].needs_login) return false;
+        _ = try r.pickUpLogin(i);
+        return r.flags[i].needs_login;
     }
 
     /// `saved` given to server `i`, as `takeSaved` does.
@@ -3430,7 +3616,8 @@ pub const Runtime = struct {
     /// under its key, so no server starts without it. Stdio-only configs
     /// skip detection and snapshotting completely until an HTTP server is
     /// added via reload (`ensureCredentialStore`). A store that can't be
-    /// read leaves every server signed out, and `store_unread` says why.
+    /// read leaves every server signed out with its login unread
+    /// (`Flags.unread`), and `store_unread` says why.
     fn restoreCredentials(r: *Runtime) void {
         defer r.credentials_restored.set(r.io);
         if (!r.hasHttpServer()) return;
@@ -3438,12 +3625,21 @@ pub const Runtime = struct {
         var saved = store.snapshot(r.gpa) catch |err| {
             debug_trace.logf("mcp", "MCP credentials not loaded err={s}", .{@errorName(err)});
             r.store_unread = err;
+            for (r.resolved.engine_server) |i| {
+                if (r.resolved.servers[i].url != null) r.flags[i].unread = true;
+            }
             return;
         };
         defer saved.deinit(r.gpa);
         for (r.resolved.engine_server) |i| {
             const s = r.resolved.servers[i];
             if (s.url == null) continue;
+            // No login, and a record of why the last one was dropped: the server needs one, and says why,
+            // without asking a server that would refuse.
+            if (saved.droppedReason(s.credentialKey())) |why| {
+                r.sayDropReason(i, why);
+                continue;
+            }
             const credential = saved.get(s.credentialKey()) orelse continue;
             r.engine.restoreCredential(s.name, credential) catch |err| {
                 debug_trace.logf("mcp", "MCP credential not loaded server={s} err={s}", .{ s.name, @errorName(err) });
@@ -3505,6 +3701,8 @@ fn signInEvent(notice: Notice) ?struct { server: []const u8, kind: sign_in_event
         .signed_in_unchecked => |server| .{ .server = server, .kind = .signed_in_unchecked },
         .sign_in_failed => |failed| .{ .server = failed.server, .kind = .sign_in_failed },
         .needs_login => |server| .{ .server = server, .kind = .needs_login },
+        // Its `needs_login` came just before and left the event.
+        .login_dropped => null,
         .not_saved => |saved| .{ .server = saved.server, .kind = .not_saved },
     };
 }
@@ -3539,6 +3737,29 @@ fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u
     return fmt_rt.bufPrint(buffer, "{s} ({s})", .{ what, said }) catch what;
 }
 
+test "only a server's first connect attempt since fx loaded its config counts, and an added or changed server's counts again" {
+    var first: FirstConnect = .not_started;
+    // A server fx has not started yet waits idle, which is no attempt.
+    try std.testing.expect(!noteFirstConnect(&first, .idle));
+    try std.testing.expect(noteFirstConnect(&first, .connecting));
+    try std.testing.expect(noteFirstConnect(&first, .connecting));
+    // The attempt failed: neither the backoff nor any attempt after it counts, also one that gets ready.
+    try std.testing.expect(!noteFirstConnect(&first, .backoff));
+    try std.testing.expect(!noteFirstConnect(&first, .connecting));
+    try std.testing.expect(!noteFirstConnect(&first, .ready));
+    try std.testing.expect(!noteFirstConnect(&first, .connecting));
+    // Ready, failed, or stopped idle ends the first attempt as well.
+    for ([_]engine.Phase{ .ready, .failed, .idle }) |end| {
+        var again: FirstConnect = .not_started;
+        try std.testing.expect(noteFirstConnect(&again, .connecting));
+        try std.testing.expect(!noteFirstConnect(&again, end));
+        try std.testing.expect(!noteFirstConnect(&again, .connecting));
+    }
+    // A reload gives an added or changed server new flags, so its first attempt counts.
+    var reloaded = (Runtime.Flags{}).first_connect;
+    try std.testing.expect(noteFirstConnect(&reloaded, .connecting));
+}
+
 test "a saved login taken back counts as the one from before a refusal only for a moment after it" {
     try std.testing.expect(!refusalRecent(null, 1_000_000));
     try std.testing.expect(refusalRecent(5_000, 5_000));
@@ -3548,7 +3769,7 @@ test "a saved login taken back counts as the one from before a refusal only for 
     try std.testing.expect(!refusalRecent(5_000, 5_000 + 3 * 60 * 60 * 1000));
 }
 
-test "every notice but the address to sign in at leaves an event of its own kind for the server it names" {
+test "every notice but the address to sign in at and a drop leaves an event of its own kind for the server it names" {
     const pairs = [_]struct { Notice, sign_in_events.Kind }{
         .{ .{ .signed_in = "a" }, .signed_in },
         .{ .{ .signed_in_unchecked = "a" }, .signed_in_unchecked },
@@ -3562,6 +3783,7 @@ test "every notice but the address to sign in at leaves an event of its own kind
         try std.testing.expectEqual(pair[1], event.kind);
     }
     try std.testing.expect(signInEvent(.{ .authorize = .{ .server = "a", .url = "https://as.example/authorize" } }) == null);
+    try std.testing.expect(signInEvent(.{ .login_dropped = .{ .server = "a", .reason = .{ .kind = .refresh_refused } } }) == null);
 }
 
 test "a notice's words never reach the event it leaves" {
@@ -3628,6 +3850,132 @@ test "a login the host ended at its browser deadline has that one end, whatever 
     try testing.expectEqual(sign_in_events.Kind.sign_in_failed, snap.events[0].kind);
     try testing.expectEqualStrings("browser_timeout", snap.latestWhy("fake").?.reason.name());
     try testing.expectEqual(@as(usize, 1), counts.failed);
+}
+
+test "one server's read of the store that works leaves another server's login unread, which that server's refusal then reads and takes" {
+    const b_key: credentials.Key = .{ .name = "b", .url = "https://b.example.invalid/mcp" };
+    const b_login = "{\"access\":\"b1\",\"refresh\":\"rb1\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://b.example.invalid/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"https://b.example.invalid/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" },
+        .{ .name = "b", .transport = .http, .url = "https://b.example.invalid/mcp" },
+    };
+    // `a` reads its own key either as a pick-up does (`takeSaved`) or as a reload does (`adoptSaved`).
+    for ([_]bool{ false, true }) |by_reload| {
+        sign_in_events.reset();
+        defer sign_in_events.reset();
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        // Neither server could read its login, and each got a refusal meanwhile, so each is down for the store.
+        for (r.flags[0..2]) |*flags| flags.* = .{ .needs_login = true, .unread = true };
+        r.store_unread = error.CredentialStoreUnreadable;
+        try testing.expect(try r.unreadText(a, 1) != null);
+        // The store reads again, and holds a login for `b`. Only `a` reads its own key: it holds none.
+        const store: credentials.Store = .{ .home = f.home, .backend = .file };
+        try store.put(testing.allocator, b_key, b_login);
+        if (by_reload) r.adoptSaved(0) else try testing.expect(!try r.pickUpLogin(0));
+        try testing.expect(!r.flags[0].unread);
+        try testing.expect(try r.unreadText(a, 0) == null);
+        // `b` hasn't read its login: it still may hold one, and its words still say the store can't be read.
+        try testing.expect(r.flags[1].unread);
+        const why = (try r.unreadText(a, 1)) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, why, "read") != null);
+        // `b`'s refusal reads the store again first, and takes the login saved for it: no login is asked for.
+        try r.onServer(1, "b", .{ .auth_required = .{ .step_up = false } });
+        try testing.expect(r.flags[1].signed_in and !r.flags[1].needs_login and !r.flags[1].unread);
+        try testing.expect(try r.unreadText(a, 1) == null);
+        const snap = try sign_in_events.snapshot(a);
+        for (snap.events) |event| try testing.expect(event.kind != .needs_login);
+        try testing.expectEqual(sign_in_events.Kind.signed_in, snap.events[snap.events.len - 1].kind);
+        try testing.expectEqualStrings("b", snap.events[snap.events.len - 1].server());
+    }
+}
+
+test "a server's own refused refresh is its own drop, said once, while another server's saved login went unread" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    const key: credentials.Key = .{ .name = "a", .url = "https://a.example.invalid/mcp" };
+    const credential = "{\"access\":\"a1\"}";
+    const Drops = struct {
+        count: usize = 0,
+        fn notice(context: *anyopaque, n: Notice) void {
+            const drops: *@This() = @ptrCast(@alignCast(context));
+            if (n == .login_dropped) drops.count += 1;
+        }
+    };
+    var drops: Drops = .{};
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" },
+        .{ .name = "b", .transport = .http, .url = "https://b.example.invalid/mcp" },
+    };
+    var options = f.options();
+    options.notify = .{ .context = &drops, .notice = Drops.notice };
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, options, false);
+    defer r.deinit();
+    // `a` read its login and works; `b` couldn't read its own.
+    r.flags[0] = .{ .signed_in = true, .tried = credentials.digest(credential) };
+    r.flags[1].unread = true;
+    r.store_unread = error.CredentialStoreUnreadable;
+    // The store reads again. `a`'s refresh is refused: its save removes its own login and records why.
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_045_200_000 };
+    try store.put(testing.allocator, key, credential);
+    try testing.expect(try store.removeIfSame(testing.allocator, key, credentials.digest(credential), refused));
+    try r.onServer(0, "a", .{ .auth_required = .{ .step_up = false, .refused = .{ .status = 400, .code = "invalid_grant" } } });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const snap = try sign_in_events.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), snap.events.len);
+    try testing.expectEqualStrings("refresh_refused", snap.latestWhy("a").?.reason.name());
+    try testing.expectEqual(@as(usize, 1), drops.count);
+    // `a` needs a login for its own reason, not for the store; `b` still has its login to read.
+    try testing.expect(r.flags[0].needs_login);
+    try testing.expect(try r.unreadText(arena.allocator(), 0) == null);
+    try testing.expect(r.flags[1].unread);
+}
+
+test "a drop's reason read from a record is the server's newest sign-in event once, and a refusal that names no reason adds none" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const why: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_045_200_000 };
+    // Read from the record, then read again, then a 401 to a request with no login: one event.
+    r.sayDropReason(0, why);
+    r.sayDropReason(0, why);
+    try r.onServer(0, "fake", .{ .auth_required = .{ .step_up = false } });
+    var snap = try sign_in_events.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), snap.events.len);
+    try testing.expectEqualStrings("refresh_refused", snap.latestWhy("fake").?.reason.name());
+    try testing.expect(r.flags[0].needs_login);
+    try testing.expectEqual(login_words.Reason.Kind.refresh_refused, r.flags[0].login.kind);
+    // A refusal with a reason of its own is news, and the next record's reason is again.
+    try r.onServer(0, "fake", .{ .auth_required = .{ .step_up = false, .rejected = .{ .status = 401, .code = "invalid_token" } } });
+    snap = try sign_in_events.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 2), snap.events.len);
+    try testing.expectEqualStrings("login_refused", snap.latestWhy("fake").?.reason.name());
+    r.sayDropReason(0, why);
+    snap = try sign_in_events.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 3), snap.events.len);
+    try testing.expectEqualStrings("refresh_refused", snap.latestWhy("fake").?.reason.name());
 }
 
 test "a failed sign-in says why in words, with the server's own" {
@@ -4006,7 +4354,7 @@ fn serveOwner(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic.Va
 
 /// Waits until an owner answers on `home`'s socket.
 fn waitForOwner(home: []const u8) !void {
-    const path = try std.Io.Dir.path.join(testing.allocator, &.{ home, owner.run_dir_name, owner.socket_name });
+    const path = try owner.socketPathForTest(testing.allocator, home);
     defer testing.allocator.free(path);
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 5_000;
     while (std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
@@ -4658,7 +5006,7 @@ test "running refuses a pid that names no one process before it probes" {
     try testing.expectError(error.NotOneProcess, running(-1));
 }
 
-test "an idle server stops, a tool list comes from the kept list, and the next call starts it again" {
+test "an idle server stops, keeps saying its tool count, a tool list comes from the kept list, and the next call starts it again" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -4672,6 +5020,8 @@ test "an idle server stops, a tool list comes from the kept list, and the next c
     defer arena.deinit();
     const a = arena.allocator();
 
+    // Never started: no list is known yet.
+    try testing.expect(!(try r.statuses(a))[0].tools_known);
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
     const first = try testing_pid.parse(try pidOf(&r, a, "fake"));
     // Idle for 300 ms, then the stop: stdin closes and the fake exits.
@@ -4681,7 +5031,11 @@ test "an idle server stops, a tool list comes from the kept list, and the next c
         // Polls the server process's exit, bounded by the deadline above.
         try testing.io.sleep(.fromMilliseconds(20), .awake);
     }
-    try testing.expectEqual(State.idle, (try r.statuses(a))[0].state);
+    const stopped = (try r.statuses(a))[0];
+    try testing.expectEqual(State.idle, stopped.state);
+    // The count of its ready row stays: fx still knows the list (`status_words` says `idle · 1 tool · starts on demand`).
+    try testing.expect(stopped.tools_known);
+    try testing.expectEqual(@as(usize, 1), stopped.tools);
 
     // A toolbox search asks for every server's tools: the kept list answers,
     // and nothing starts.
@@ -5446,6 +5800,147 @@ test "sign-in callback with no sign-in running: the trace names the drop, and th
     try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=fake reason=not signing in") != null);
 }
 
+test "a login another fx dropped, with the record of why, needs a login and says why, and its server is not asked" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const credential = "{\"access\":\"w1\"}";
+    try store.put(testing.allocator, key, credential);
+    // Dec 6 2025 at 18:20 UTC, the zone tests read local time in.
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 401, .at_ms = 1_765_045_200_000 };
+    try testing.expect(try store.removeIfSame(testing.allocator, key, credentials.digest(credential), refused));
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" },
+        .{ .name = "none", .transport = .http, .url = "https://none.example.invalid/mcp" },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const got = try r.statuses(a);
+    try testing.expect(got[0].needs_login and !got[0].signed_in);
+    try testing.expectEqual(login_words.Reason.Kind.refresh_refused, got[0].reason.kind);
+    try testing.expectEqual(@as(u16, 401), got[0].reason.status);
+    try testing.expectEqualStrings("The sign-in server refused to renew the saved login (HTTP 401, invalid_grant) on Dec 6 at 18:20.", got[0].last_error.?);
+    try testing.expectEqualStrings("The sign-in server refused to renew the saved login (HTTP 401, invalid_grant).", (try r.loginReason(a, "web")).?);
+    // A server with no record and no login is only idle.
+    try testing.expect(!got[1].needs_login);
+    try testing.expect(try r.loginReason(a, "none") == null);
+    // Its tools wait for a login: the request ends at once, with nothing sent to an address that never answers.
+    try testing.expect((try r.tools(a, "web", null)) == .needs_login);
+}
+
+test "a server a reload adds, with no saved login and a record of why the last was dropped, needs a login and says why, and its server is not asked" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const credential = "{\"access\":\"w1\"}";
+    try store.put(testing.allocator, key, credential);
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_045_200_000 };
+    try testing.expect(try store.removeIfSame(testing.allocator, key, credentials.digest(credential), refused));
+    const before = [_]mcp_contract.McpServerConfig{.{ .name = "none", .transport = .http, .url = "https://none.example.invalid/mcp" }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &before, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try r.statuses(a);
+
+    const after = [_]mcp_contract.McpServerConfig{
+        .{ .name = "none", .transport = .http, .url = "https://none.example.invalid/mcp" },
+        .{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" },
+    };
+    _ = try r.reload(&after, &f.inherited);
+    const got = try r.statuses(a);
+    try testing.expectEqualStrings("web", got[1].name);
+    try testing.expect(got[1].needs_login and !got[1].signed_in);
+    try testing.expectEqual(login_words.Reason.Kind.refresh_refused, got[1].reason.kind);
+    try testing.expectEqualStrings("The sign-in server refused to renew the saved login (invalid_grant) on Dec 6 at 18:20.", got[1].last_error.?);
+    try testing.expect(!got[0].needs_login);
+    // Its tools wait for a login: the request ends at once, with nothing sent to an address that never answers.
+    try testing.expect((try r.tools(a, "web", null)) == .needs_login);
+}
+
+test "a tool list after another fx logged out of a stepped-up login goes by the flags the pick-up left, as the status does" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const credential = "{\"access\":\"w1\"}";
+    try store.put(testing.allocator, key, credential);
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    // The login asked for more scopes: it still works for what it had, so the server needs a login and holds one.
+    r.flags[0] = .{ .needs_login = true, .signed_in = true, .tried = credentials.digest(credential) };
+    r.flags[0].login.set(.{ .kind = .more_scopes, .at_ms = 1_765_045_200_000 });
+    // Another fx logs out of it: no login is saved, and no record of a drop.
+    try testing.expect(try store.remove(testing.allocator, key));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var req: Request = .{ .kind = .{ .tools = "web" }, .alloc = arena.allocator() };
+    try r.handle(&req);
+    // This fx signs out too, and needs no login it knows of: the tool list is asked for, not refused for one.
+    try testing.expect(!r.flags[0].needs_login and !r.flags[0].signed_in);
+    const refused = switch (req.result) {
+        .tools => |t| t == .needs_login,
+        else => false,
+    };
+    try testing.expect(!refused);
+    // It waits for the list; nothing will answer the address, so it ends here.
+    try testing.expect(req.result == .none);
+    r.endToolWaiters(0, .failed);
+}
+
+test "only a server with no saved login takes the reason from the record of a drop" {
+    // A saved login it doesn't use, or a store it can't read, says nothing of a drop: the record
+    // is read only right after the store said no login is saved (`credentials.Store.droppedRecord`).
+    try testing.expect(Runtime.whyFromRecord(.none_saved, .none));
+    try testing.expect(!Runtime.whyFromRecord(.kept_out, .none));
+    try testing.expect(!Runtime.whyFromRecord(.unread, .none));
+    try testing.expect(!Runtime.whyFromRecord(.taken, .none));
+    // A reason this fx saw itself stays.
+    try testing.expect(!Runtime.whyFromRecord(.none_saved, .login_refused));
+}
+
+test "a server that still holds its login signs out when the saved copy is gone, and only then" {
+    const digest: [32]u8 = @splat(7);
+    // A step-up keeps the login for what it had, so the server needs a login and still holds one.
+    const stepped_up: Runtime.Flags = .{ .needs_login = true, .signed_in = true, .tried = digest };
+    try testing.expect(Runtime.lostHeldLogin(.none_saved, stepped_up));
+    // A saved login it holds, or one it can't use, or a store it can't read, says nothing of its own being gone.
+    try testing.expect(!Runtime.lostHeldLogin(.kept_out, stepped_up));
+    try testing.expect(!Runtime.lostHeldLogin(.unread, stepped_up));
+    // A login this fx dropped itself is gone from it already; one it never saved isn't its own.
+    try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .tried = digest }));
+    try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .signed_in = true }));
+}
+
+test "a login another fx logged out of leaves a server signed out, and one it dropped needs a login and says why" {
+    const logged_out = Runtime.flagsAfterLoginGone(null);
+    try testing.expect(!logged_out.needs_login and !logged_out.signed_in);
+    try testing.expectEqual(login_words.Reason.Kind.none, logged_out.login.kind);
+    const digest: [32]u8 = @splat(7);
+    const record = dropped_logins.Record.of(dropped_logins.keyHex(digest), .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_045_200_000 }).?;
+    const dropped = Runtime.flagsAfterLoginGone(record);
+    try testing.expect(dropped.needs_login and !dropped.signed_in and dropped.tried == null);
+    const why = dropped.login.view();
+    try testing.expectEqual(login_words.Reason.Kind.refresh_refused, why.kind);
+    try testing.expectEqualStrings("invalid_grant", why.code.?);
+    try testing.expectEqual(@as(u16, 400), why.status);
+    try testing.expectEqual(@as(?i64, 1_765_045_200_000), why.at_ms);
+}
+
 test "saved credentials load on the owner thread, and statuses wait for them" {
     var f: Fixture = undefined;
     try f.init();
@@ -5576,6 +6071,139 @@ test "held servers say why, and unknown names and stdio logins are refused" {
     try testing.expectError(error.Held, r.call(a, "off", "echo", null, null, null));
     try testing.expectError(error.NotHttp, r.login("fake", false));
     try testing.expectError(error.UnknownServer, r.logout("nope", .hold, null));
+}
+
+/// The record of the sign-outs kept under `home` by a file store, or null
+/// when none was kept. `alloc` owns the text.
+fn keptSignOutsRecord(alloc: Allocator, home: []const u8) !?[]u8 {
+    const path = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "mcp-revocations.json" });
+    defer alloc.free(path);
+    var file = std.Io.Dir.openFileAbsolute(testing.io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(testing.io);
+    return try io_mod.readFileToEnd(alloc, &file, 1 << 20);
+}
+
+fn queuedRequests(r: *Runtime) usize {
+    r.mutex.lockUncancelable(r.io);
+    defer r.mutex.unlock(r.io);
+    return r.queue.items.len;
+}
+
+test "a logout cancelled while it is still queued ends with Cancelled and changes nothing" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const url = "https://web.example.invalid/mcp";
+    const key: credentials.Key = .{ .name = "web", .url = url };
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    try store.put(testing.allocator, key, "{\"access\":\"w1\"}");
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = url }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+
+    // fx's owner takes requests in the order they came, and never holds a
+    // logout, so this owner plays its part: it leaves the logout queued and
+    // handles only the cancel its caller sends, the branch a cancel takes for
+    // a logout that has not run.
+    const QueueOwner = struct {
+        /// Far past the two posts, which come at once, so a logout that
+        /// ends without posting fails the test instead of hanging it.
+        const queued_wait_ms: i64 = 10_000;
+
+        fn run(runtime: *Runtime, failed: *?anyerror) void {
+            const deadline_ms = runtime.nowMs() + queued_wait_ms;
+            // Each `post` wakes the engine's wait.
+            while (queuedRequests(runtime) < 2) {
+                if (runtime.nowMs() >= deadline_ms) {
+                    failed.* = error.TestLogoutNeverQueued;
+                    return;
+                }
+                _ = runtime.engine.next(idle_wait_ms) catch |err| {
+                    failed.* = err;
+                };
+            }
+            runtime.mutex.lockUncancelable(runtime.io);
+            const cancel = runtime.queue.orderedRemove(1);
+            runtime.mutex.unlock(runtime.io);
+            runtime.handle(cancel) catch |err| {
+                failed.* = err;
+            };
+            runtime.flush();
+        }
+    };
+    var failed: ?anyerror = null;
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const queue_owner = try std.Thread.spawn(.{}, QueueOwner.run, .{ &r, &failed });
+    const got = r.logout("web", .hold, &cancel);
+    queue_owner.join();
+    try testing.expectEqual(@as(?anyerror, null), failed);
+    try testing.expectError(error.Cancelled, got);
+    try testing.expectEqual(@as(usize, 0), queuedRequests(&r));
+
+    // Nothing changed: the saved login stays as it was, and no sign-out was kept.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("{\"access\":\"w1\"}", (try store.lookup(a, key)).?);
+    try testing.expectEqual(@as(?[]u8, null), try keptSignOutsRecord(a, f.home));
+}
+
+test "a logout whose revocation wait is cancelled stays signed out, and its revocation stays kept to send again" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // An authorization server that takes the revocation's connection and never answers.
+    const any_port = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var silent = try any_port.listen(testing.io, .{});
+    var silent_open = true;
+    defer if (silent_open) silent.deinit(testing.io);
+    const port = silent.socket.address.getPort();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = try a.print("http://127.0.0.1:{d}/mcp", .{port});
+    const credential = try a.print(
+        "{{\"access\":\"at-held\",\"refresh\":\"rt-held\",\"expires_at_ms\":null,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:{d}/token\",\"revocation_endpoint\":\"http://127.0.0.1:{d}/revoke\",\"resource\":\"{s}\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}}",
+        .{ port, port, url },
+    );
+    const key: credentials.Key = .{ .name = "web", .url = url };
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    try store.put(testing.allocator, key, credential);
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = url }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    try testing.expect((try r.statuses(a))[0].signed_in);
+
+    // Set before the logout starts: its caller sends the cancel at its first
+    // look, after the owner, which takes requests in order, has signed out
+    // and sent the revocation.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const started_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
+    const done = try r.logout("web", .hold, &cancel);
+    const waited_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds() - started_ms;
+    // The cancel ended the wait, not the revocation's deadline.
+    try testing.expect(waited_ms < revoke_wait_ms);
+    try testing.expectEqual(Logout.Revocation.unconfirmed, done.revocation);
+    try testing.expect(done.retry_later);
+    try testing.expectEqual(@as(?anyerror, null), done.kept);
+
+    // Signed out here and in the store.
+    try testing.expect(!(try r.statuses(a))[0].signed_in);
+    try testing.expectEqual(@as(?[]u8, null), try store.lookup(a, key));
+    // The revocation stays kept, with the refresh token it sent.
+    const kept = (try keptSignOutsRecord(a, f.home)) orelse return error.TestExpectedKeptSignOut;
+    try testing.expect(std.mem.find(u8, kept, "\"rt-held\"") != null);
+
+    // Closing resets the connection the revocation still holds, so the
+    // runtime's end does not wait for it.
+    silent.deinit(testing.io);
+    silent_open = false;
 }
 
 test "a logout's revocation is confirmed by a 2xx, refused once nothing sends it, and unanswered while it is on its way" {
@@ -6201,8 +6829,12 @@ fn spacedErrorData(a: Allocator, script: *ErrorDataScript, shape: u8, string: []
     return out.items;
 }
 
+/// The most bytes of an input that `fuzzErrorData` reads. A saved input past it
+/// reads as empty.
+const mcp_error_data_buffer_bytes = 64;
+
 fn fuzzErrorData(_: void, smith: *testing.Smith) !void {
-    var buffer: [64]u8 = undefined;
+    var buffer: [mcp_error_data_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var script: ErrorDataScript = .{ .bytes = buffer[0..len] };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -6361,8 +6993,8 @@ test "a failed call's error data is kept whole or cut at a character, within the
     });
 }
 
-test "every saved input of the mcp_error_data fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_error_data);
+test "every saved input of the mcp_error_data fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_error_data, mcp_error_data_buffer_bytes);
 }
 
 test "a session past the owner's key limit runs the extra server itself" {

@@ -187,6 +187,12 @@ pub fn ApprovalRuntime(comptime App: type) type {
             requestActiveSurfaceFrame(app);
         }
 
+        pub fn submitExternalDecision(app: *App, agent: *AppAgent, decision: ToolPermissionDecision) !bool {
+            if (!agent.approval_prompt.isActive()) return false;
+            try submitPermissionChoice(app, agent, decision);
+            return true;
+        }
+
         fn submitPermissionChoice(app: *App, agent: *AppAgent, decision: ToolPermissionDecision) !void {
             debug_trace.logf(
                 "permission",

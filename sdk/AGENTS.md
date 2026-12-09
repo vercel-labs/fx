@@ -99,6 +99,7 @@ npm ci --prefix sdk/node
 npm run --prefix sdk/node test:term
 node --experimental-wasm-jspi sdk/tests/test-term-session-resume.mjs
 node --experimental-wasm-jspi sdk/tests/test-term-login.mjs
+node --experimental-wasm-jspi sdk/tests/test-term-refused-turn.mjs
 ```
 
 For a live Gateway transport change, `AI_GATEWAY_API_KEY` must already be present in the environment before running the opt-in smoke test:

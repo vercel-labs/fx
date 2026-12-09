@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive as isProcessAlive } from "./process-alive";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -55,10 +55,12 @@ import {
   tmuxAvailable,
   turnSettled,
   shellQuote,
+  rethrowUnlessNothingFound,
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5.5";
 /** What fx says when it cannot connect to the model catalog and drops fast
@@ -1431,7 +1433,7 @@ function assertFirstPostEnterOutputShowsSubmittedPrompt(
 // so a CI log alone can reproduce it. The tape is read after the failure, so
 // it can hold frames the live session wrote after the replay read it.
 function replayTape(tapePath: string, args: readonly string[]): string {
-  const result = spawnSync(FX_BIN, ["replay", tapePath, ...args], { encoding: "utf8" });
+  const result = spawnFxSync(["replay", tapePath, ...args], { encoding: "utf8" });
   if (!result.error && result.status === 0) return result.stdout;
   const tape = readFileSync(tapePath);
   const logged = tape.subarray(0, FAILED_REPLAY_TAPE_BYTES);
@@ -1541,8 +1543,12 @@ async function waitForOnlyChildPid(
     try {
       output = execFileSync("pgrep", ["-P", String(parentPid)], {
         encoding: "utf8",
+        timeout: 10_000,
       }).trim();
-    } catch {}
+    } catch (error) {
+      // pgrep exits 1 for no child; any other failure throws.
+      rethrowUnlessNothingFound(error, `pgrep -P ${parentPid}`);
+    }
     const pids = output
       .split(/\s+/)
       .filter(Boolean)
@@ -2044,6 +2050,59 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT * 2);
+
+  // The text before a cut tool start keeps a row of its own, and the
+  // output-limit notice starts the next row with text.
+  for (const { name, prompt, text, row, toolName } of [
+    {
+      name: "a short preamble that waited for the language check",
+      prompt: "Please write a short note about the weather today in plain English.",
+      text: "OK.",
+      row: "OK.",
+      toolName: "write_file",
+    },
+    {
+      name: "a short line that waited for the language check and could start a heading",
+      prompt: "Please write a short note about the weather today in plain English.",
+      text: "Plan:\n",
+      row: "Plan:",
+      toolName: "write_file",
+    },
+    {
+      name: "text before the start of a tool fx does not know",
+      prompt: "Call the echo tool.",
+      text: "Calling the echo tool now.",
+      row: "Calling the echo tool now.",
+      toolName: "echo_from_server",
+    },
+  ]) {
+    test(`${name} shows on its own row before the notice of a cut tool start`, async () => {
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-cut-notice-row-",
+        [
+          () => fakeGatewaySse([
+            { type: "text-delta", id: "pre", delta: text },
+            { type: "tool-input-start", id: "cut_call", toolName },
+            { type: "tool-input-delta", id: "cut_call", delta: '{"path":"numbers.txt","content":"1' },
+            { type: "finish", finishReason: { unified: "length", raw: "MAX_TOKENS" } },
+          ]),
+          () => fakeGatewayFinalText("AFTER_CUT_NOTICE"),
+        ],
+      );
+      await session!.sendText(prompt);
+      await session!.waitForReplyAndTurnEnd("AFTER_CUT_NOTICE", TIMEOUT);
+      await session!.waitForStableComposer(TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(2);
+      const rows = (await session!.captureFullScrollback()).split("\n").map((row) => row.trim());
+      const textRow = rows.indexOf(row);
+      expect(textRow).toBeGreaterThanOrEqual(0);
+      const nextRow = rows.slice(textRow + 1).find((row) => row.length > 0);
+      expect(nextRow?.startsWith("The reply reached")).toBe(true);
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    }, TIMEOUT * 2);
+  }
 
   test("two empty replies that stop for another reason show the stop and its reason instead of Done.", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-empty-other-")));
@@ -2595,8 +2654,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(readFileSync(stderrPath, "utf8")).toBe("");
 
     await session.kill();
-    // The first launch stored the configured model with Fast mode off; the
-    // resume leg's flags must win over those stored preferences for this launch.
+    // The first launch's flags are the session's choices; the resume leg's
+    // flags replace them.
     session = await TmuxSession.create({
       cmd: `${shellQuote(FX_BIN)} --fast --effort low --model ${LAUNCH_MODEL} --resume last`,
       cwd: workspace,
@@ -3050,7 +3109,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       hold.release?.();
       await session.waitForText(finalText, TIMEOUT);
 
-      execFileSync(FX_BIN, ["replay", tapePath, "--frames-dir", framesRoot], {
+      execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
       const grids = readdirSync(join(framesRoot, "frames"))
@@ -4809,12 +4868,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         TIMEOUT,
       );
       await session!.sendInterruptEscapePair(TIMEOUT);
-      await session!.waitForText("What can fx do differently?", TIMEOUT);
+      await session!.waitForText("▪ Cancelled", TIMEOUT);
       await session!.waitForComposer(TIMEOUT);
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests).toHaveLength(3);
-      expect(scrollback).toContain("What can fx do differently?");
+      // The cancel stopped a wait for the gateway, not fx's work.
+      expect(scrollback).not.toContain("What can fx do differently?");
       expect(scrollback).not.toContain("⊘ Cancelled");
       expect(scrollback).not.toContain("Cancelling");
       expect(scrollback).not.toContain("Request failed: ModelError");
@@ -5477,7 +5537,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       if (!sessionId) throw new Error("session log was not found");
 
       const readSavedSession = () =>
-        execFileSync(FX_BIN, ["session", "--id", sessionId, "--json"], {
+        execFxSync(["session", "--id", sessionId, "--json"], {
           cwd: workspace,
           env: fxChildEnv({ HOME: home }),
           encoding: "utf8",
@@ -5641,7 +5701,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         TIMEOUT,
       );
 
-      execFileSync(FX_BIN, ["replay", tapePath, "--frames-dir", framesRoot], {
+      execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
       assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
@@ -5729,7 +5789,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendKeys("C-c");
       await session.waitForText("What can fx do differently?", TIMEOUT);
 
-      execFileSync(FX_BIN, ["replay", tapePath, "--frames-dir", framesRoot], {
+      execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
       assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
@@ -5992,7 +6052,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const firstOutput = tapeFrames.slice(enterIndex + 1).find((frame) => frame.kind === 1)!;
       expect(firstOutput).toBeDefined();
       const framesRoot = join(root, "steering-frames");
-      execFileSync(FX_BIN, ["replay", tapePath, "--frames-dir", framesRoot], { encoding: "utf8" });
+      execFxSync(["replay", tapePath, "--frames-dir", framesRoot], { encoding: "utf8" });
       const firstGrid = readFileSync(
         join(framesRoot, "frames", `${String(firstOutput.index).padStart(4, "0")}.grid.txt`),
         "utf8",
@@ -6052,7 +6112,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(existsSync(tapePath)).toBe(true);
       expect(existsSync(tracePath)).toBe(true);
       expect(
-        execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+        execFxSync(["replay", tapePath, "--json"], {
           encoding: "utf8",
         }),
       ).not.toBe("");
@@ -6193,7 +6253,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         const prompt = contentText(parseGatewayRequest(continued[0]!.body).prompt);
         expect(prompt).toContain(steering);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
-        expect(execFileSync(FX_BIN, ["replay", tapePath, "--frames"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })).toContain(finalText);
+        expect(execFxSync(["replay", tapePath, "--frames"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })).toContain(finalText);
         expect(session.isPaneAlive()).toBe(true);
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -8223,7 +8283,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(existsSync(tapePath)).toBe(true);
       expect(
-        execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+        execFxSync(["replay", tapePath, "--json"], {
           encoding: "utf8",
         }),
       ).not.toBe("");
@@ -8355,7 +8415,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(existsSync(tapePath)).toBe(true);
       expect(
-        execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+        execFxSync(["replay", tapePath, "--json"], {
           encoding: "utf8",
         }),
       ).not.toBe("");
@@ -9498,7 +9558,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           expect(approval).toContain("Allow once");
           expect(approval).toContain("Allow this MCP tool for this session");
           expect(approval).toContain("Deny");
-          expect(approval).toContain(dynamicToolName);
+          // The approval names the tool by its server and name, not its alias.
+          expect(approval).toContain("Fixture to echo · Arguments for this request");
+          expect(approval).not.toContain(dynamicToolName);
           expect(approval).toContain(`{"text":"${argumentSentinel}"}`);
           expect(existsSync(fixture.callStartedPath)).toBe(false);
 
@@ -9601,7 +9663,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         "Allow this MCP tool call?",
         TIMEOUT,
       );
-      expect(approval).toContain(dynamicToolName);
+      expect(approval).toContain("Fixture to echo · ");
+      expect(approval).not.toContain(dynamicToolName);
       expect(approval).toContain("FXC194_OVER");
       expect(approval).toContain("…");
       expect(approval).not.toContain(argumentTail);
@@ -9746,7 +9809,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The hold is never painted, not even while it waits.
       expect(recorded).not.toContain(refreshLabel);
       expect(recorded).not.toMatch(/command not run|project instructions changed/i);
-      const replay = execFileSync(FX_BIN, ["replay", tapePath], { encoding: "utf8" });
+      const replay = execFxSync(["replay", tapePath], { encoding: "utf8" });
       expect(replay).toContain(finalText);
     },
     TIMEOUT,
@@ -11887,7 +11950,7 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   session = null;
 
   const framesText = new TextDecoder().decode(
-    Bun.spawnSync([FX_BIN, "replay", tape, "--frames"], { stdout: "pipe", stderr: "pipe" }).stdout,
+    bunSpawnFxSync(["replay", tape, "--frames"], { stdout: "pipe", stderr: "pipe" }).stdout,
   );
   const frames = framesText.split(/^--- frame \d+ .*$/m).filter((chunk) => chunk.trim().length > 0);
   expect(frames.length).toBeGreaterThan(5);
@@ -11916,4 +11979,68 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
       sample: "",
     });
   }
+}, 60_000);
+
+// AI Gateway runs its own searches, so one reply streams the searches, their
+// results, and then the whole answer. Rows after a live search row stay out
+// of terminal history, so each search row must end when its result streams
+// in: otherwise the answer rows that scroll off the top show nowhere until
+// the reply ends (FXC-3544).
+test.skipIf(!tmuxAvailable())("an answer streamed after provider-run searches reaches scrollback while the reply streams", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-scrollback-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  const answerLines = Array.from({ length: 40 }, (_, i) => `ANSWER_LINE_${String(i).padStart(2, "0")} comparing throughput and latency.`);
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const encoder = new TextEncoder();
+  const frame = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Provider search title");
+    return new Response(new ReadableStream({
+      async start(controller) {
+        controller.enqueue(frame({ type: "text-delta", id: "intro", delta: "SEARCH_INTRO I will search recent benchmarks.\n" }));
+        for (let i = 0; i < 3; i++) {
+          const id = `provider_search_${i}`, input = { query: `PROVIDER_QUERY_${i}` };
+          controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
+          controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
+          controller.enqueue(frame({ type: "tool-input-end", id }));
+          controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
+          controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: `result ${i}`, url: `https://example.com/${i}` }] } }));
+        }
+        for (const line of answerLines) controller.enqueue(frame({ type: "text-delta", id: "answer", delta: `${line}\n` }));
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_ANSWER\n" }));
+        await released;
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "ANSWER_DONE\n" }));
+        controller.enqueue(frame({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } }));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 100, height: 24, isolated: true,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-provider-search", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+    },
+  });
+  try {
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("what are the fastest vector databases?");
+    await session.waitForText("HELD_AFTER_ANSWER", TIMEOUT);
+    const midReply = await session.captureFullScrollback();
+    const expected = ["SEARCH_INTRO", "Searched the web · 3 queries", "PROVIDER_QUERY_0", ...answerLines.map((line) => line.slice(0, 14))];
+    expect(expected.filter((text) => !midReply.includes(text))).toEqual([]);
+    expect(midReply).not.toContain("Searching the web");
+  } finally {
+    release();
+  }
+  await session.waitForReplyAndTurnEnd("ANSWER_DONE", TIMEOUT);
+  const scrollback = await session.captureFullScrollback();
+  expect(scrollback.split("Searched the web · 3 queries").length - 1).toBe(1);
+  expect(scrollback.split("PROVIDER_QUERY_0").length - 1).toBe(1);
 }, 60_000);

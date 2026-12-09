@@ -53,8 +53,9 @@ test("TLC: every model's smoke and stress pass, every planted bug is caught, sta
   // does not use for the check: its bounded load scan gives up on a big file,
   // and a dry run outside the lock does not see a change another fx makes. OwnerWake's one is the code before the
   // fix: the owner's nap read the count of retired runtimes again after drain held a start for it.
+  // SharedServers' repair witness is two builds on one profile, each with its own owner.
   expect(count("finding", "FINDING")).toBe(expected(18, SIGNIN.findings));
-  expect(count("repair", "PASS")).toBe(expected(2, SIGNIN.repairs));
+  expect(count("repair", "PASS")).toBe(expected(3, SIGNIN.repairs));
 }, 1_800_000);
 
 const controls: { name: string; module: string; constants: Record<string, never> | Record<string, unknown>; good: TraceRecord[]; bad: TraceRecord[]; badAt: number }[] = [

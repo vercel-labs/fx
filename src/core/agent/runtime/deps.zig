@@ -192,6 +192,11 @@ pub const TextEmission = union(enum) {
     assistant_source: []const u8,
     assistant_rendered: []const u8,
     assistant_restarted: []const u8,
+    /// The next assistant text starts a new answer, as after a tool row,
+    /// though no row shows: fx cut a reply at its output limit and asked
+    /// for new work, not for the rest of its text. A host that shows tool
+    /// rows has already ended the answer and can ignore it.
+    answer_break,
     /// fx's own text about the turn, such as a notice that it resends.
     operational: []const u8,
     /// Operational text that says why the turn failed, sent as the turn

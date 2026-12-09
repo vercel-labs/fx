@@ -54,7 +54,7 @@ pub fn build(b: *std.Build) void {
 
     const git_commit = readGitCommit(b);
     const build_number = readBuildNumber(b);
-    const app_version = readAppVersion(b);
+    const app_version = @import("src/version.zig").version;
     const update_channel = b.option(UpdateChannel, "update-channel", "Build update channel (stable or dev)") orelse .stable;
 
     const build_options = b.addOptions();
@@ -136,6 +136,7 @@ pub fn build(b: *std.Build) void {
     test_paths.addOptionPathUntracked("source_root", b.path("src"));
     const test_paths_module = test_paths.createModule();
     exe.root_module.addImport("test_paths", test_paths_module);
+    addModsServeLab(b, exe.root_module, target, optimize);
     // The unit tests for the Linux PGSO step that relinks them from
     // transformed code. It builds them position independent: a test there
     // defines the wasm host's `extern "fx"` functions itself, and Zig rejects
@@ -298,6 +299,17 @@ pub fn build(b: *std.Build) void {
     run_bench.addPassthruArgs();
     const run_bench_step = b.step("run-bench-file-index", "Build and run file_index search benchmark");
     run_bench_step.dependOn(&run_bench.step);
+
+    const file_index_bench_tests = b.addTest(.{
+        .root_module = file_index_bench.root_module,
+    });
+    const run_file_index_bench_tests = runTests(b, file_index_bench_tests);
+    test_step.dependOn(&run_file_index_bench_tests.step);
+    const test_file_index_bench_step = b.step(
+        "test-bench-file-index",
+        "Run the file_index search benchmark's tests",
+    );
+    test_file_index_bench_step.dependOn(&run_file_index_bench_tests.step);
 
     // --- grep_files scan benchmark ---
     const grep_bench = b.addExecutable(.{
@@ -736,22 +748,6 @@ fn readGoogleOAuthClientSecretFile(b: *std.Build) []const u8 {
     };
 }
 
-fn readAppVersion(b: *std.Build) []const u8 {
-    b.dependOnFileContents(b.path("src/main.zig"));
-    const main_path = b.pathJoin(&.{ b.root.sub_path, "src/main.zig" });
-    const bytes = b.root.root_dir.handle.readFileAlloc(b.graph.io, main_path, b.allocator, .limited(1024 * 1024)) catch
-        @panic("could not read src/main.zig to resolve app version");
-    defer b.allocator.free(bytes);
-
-    const prefix = "pub const version = \"";
-    const start = (std.mem.find(u8, bytes, prefix) orelse
-        @panic("could not find pub const version in src/main.zig")) + prefix.len;
-    const end_rel = std.mem.findScalar(u8, bytes[start..], '"') orelse
-        @panic("could not parse pub const version in src/main.zig");
-    return b.allocator.dupe(u8, bytes[start .. start + end_rel]) catch
-        @panic("could not allocate app version");
-}
-
 const fuzz_registry_path = "tests/fuzz/targets.json";
 const fuzz_corpus_dir = "tests/fuzz/corpus";
 /// A saved input this large is almost certainly a mistake, such as a build
@@ -997,6 +993,40 @@ fn refuseTestRunsWithTmux(b: *std.Build) void {
     if (refused.items.len != 0) {
         std.process.fatal("build.zig: these steps run a test binary with the developer's tmux environment (TMUX, TMUX_PANE, TMUX_TMPDIR); make each with runTests:{s}", .{refused.items});
     }
+}
+
+/// The `serve-walk` lab of `tests/tla/drivers/mods/driver.ts`. The driver
+/// builds it from a staged copy of `src/`, some copies with planted bugs, so
+/// it passes the lab's root file in. The lab imports every module fx's own
+/// root module imports, so a module added to fx reaches the lab too.
+fn addModsServeLab(
+    b: *std.Build,
+    fx_root: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) void {
+    const step = b.step("mods-serve-lab", "Build the mod store serve-walk lab from -Dmods-serve-lab-root");
+    const root = b.option(
+        std.Build.LazyPath,
+        "mods-serve-lab-root",
+        "Root file of the mod store serve-walk lab, in a staged copy of src/",
+    ) orelse {
+        step.dependOn(&b.addFail("mods-serve-lab needs -Dmods-serve-lab-root=<staged src>/lab_serve_root.zig").step);
+        return;
+    };
+    const lab = b.addExecutable(.{
+        .name = "lab_serve",
+        .root_module = b.createModule(.{
+            .root_source_file = root,
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    for (fx_root.import_table.keys(), fx_root.import_table.values()) |name, module| {
+        lab.root_module.addImport(name, module);
+    }
+    step.dependOn(&b.addInstallArtifact(lab, .{}).step);
 }
 
 var cached_cold_blobs: ?*std.Build.Module = null;

@@ -46,6 +46,8 @@ fn expectSameAsFull(alloc: Allocator, runtime: *TranscriptRuntime) !bool {
     defer resumed.deinit(alloc);
     const plain = try transcript_store.renderPlainEntries(runtime, alloc, runtime.layout.cols);
     defer alloc.free(plain);
+    // The compact render checks each resumed render against a full one itself.
+    alloc.free(try source_preparation.renderCompactTranscriptBytes(runtime, alloc));
 
     var empty: frozen_prefix.FrozenPrefix = .{};
     defer empty.deinit();
@@ -123,6 +125,66 @@ test "a runtime resuming after its frozen prefix prepares what a full render pre
     _ = try expectSameAsFull(alloc, &runtime);
     runtime.layout.cols = 80;
     _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "a long running turn freezes its finished steps, so a preparation renders only the newest step" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const text = try alloc.dupe(u8, "Run the long job");
+    defer alloc.free(text);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = text }, false, &.{});
+    const steps = 40;
+    for (0..steps) |step| {
+        var buffer: [96]u8 = undefined;
+        _ = try runtime.appendAssistantTurnEntry(alloc);
+        _ = try runtime.streamAssistantChunk(alloc, &metrics, try std.mem.print(&buffer, "Step {d} reads one more **file** and goes on.", .{step}));
+        _ = try expectSameAsFull(alloc, &runtime);
+        // Tool rows stay pinned until the turn ends, as the app keeps them.
+        _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, try std.mem.print(&buffer, "● Read file{d}.txt\n", .{step}));
+        _ = try expectSameAsFull(alloc, &runtime);
+    }
+
+    // No turn summary has come, but the steps before the newest one are
+    // final: the prefix covers them, and the next preparation resumes.
+    const slot = runtime.frozen_prefix.slots[@backingInt(frozen_prefix.Mode.prepared)] orelse return error.NoPrefix;
+    try std.testing.expect(slot.state.entry_count + 2 >= runtime.notebook.entries.items.len);
+    const hits = runtime.frozen_prefix.hits;
+    _ = try expectSameAsFull(alloc, &runtime);
+    try std.testing.expect(runtime.frozen_prefix.hits >= hits + 2);
+
+    // A frame focuses the running tool's row, which comes after the prefix,
+    // so it resumes too; the oracle checks it against a full render.
+    const running = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Running make\n");
+    const before_frame = runtime.frozen_prefix.hits;
+    var frame = try runtime.prepareTranscriptSourceForFrameInterruptible(alloc, running, null, null);
+    defer frame.deinit(alloc);
+    try std.testing.expect(runtime.frozen_prefix.hits > before_frame);
+}
+
+test "the compact render a command's output refreshes resumes after a long turn's finished steps" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const text = try alloc.dupe(u8, "Run the long job");
+    defer alloc.free(text);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = text }, false, &.{});
+    for (0..40) |step| {
+        var buffer: [96]u8 = undefined;
+        _ = try runtime.appendAssistantTurnEntry(alloc);
+        _ = try runtime.streamAssistantChunk(alloc, &metrics, try std.mem.print(&buffer, "Step {d} runs one more command and goes on.", .{step}));
+        _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, try std.mem.print(&buffer, "● Ran make step{d}\n", .{step}));
+    }
+
+    const first = try source_preparation.renderCompactTranscriptBytes(&runtime, alloc);
+    defer alloc.free(first);
+    const hits = runtime.frozen_prefix.hits;
+    const second = try source_preparation.renderCompactTranscriptBytes(&runtime, alloc);
+    defer alloc.free(second);
+    try std.testing.expect(runtime.frozen_prefix.hits > hits);
+    try std.testing.expectEqualStrings(first, second);
 }
 
 /// Drives `runtime` through up to 60 operations `draws` chooses and checks
@@ -205,13 +267,14 @@ fn fuzzRuntime(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a runtime resuming after its frozen prefix matches a full render on arbitrary edits" {
-    try std.testing.fuzz({}, fuzzRuntime, .{
-        .corpus = &(.{
-            // The draws `driveRuntime` reads, in order. Two finished turns, a tool line in the first edited
-            // in place, a new width, then a third turn with command output and a notice.
-            comptime @import("fuzz_seed").sequence(.{ 16, 0, 1, 3, 3, 5, 0, 1, 6, 0, 5, 8, 40, 4, 5, 9, 1, 5, 7, 0 }),
-        } ++ @import("fuzz_corpus").frozen_prefix.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = [_][]const u8{
+        // The draws `driveRuntime` reads, in order. Two finished turns, a tool line in the first edited
+        // in place, a new width, then a third turn with command output and a notice.
+        comptime fuzz_seed.sequence(.{ 16, 0, 1, 3, 3, 5, 0, 1, 6, 0, 5, 8, 40, 4, 5, 9, 1, 5, 7, 0 }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzRuntime, &seeds);
+    try std.testing.fuzz({}, fuzzRuntime, .{ .corpus = &(seeds ++ @import("fuzz_corpus").frozen_prefix.*) });
 }
 
 test "a runtime resuming after its frozen prefix matches a full render on seeded random edits" {

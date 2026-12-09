@@ -6,7 +6,6 @@
 //! this file.
 
 const std = @import("std");
-const fmt_rt = @import("../../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../../shared/io.zig");
 const secret = @import("../../auth/secret.zig");
@@ -211,7 +210,8 @@ pub const Stream = struct {
         alloc.destroy(self.watch);
         self.opened.deinit();
         alloc.free(self.line_buffer);
-        alloc.free(self.transfer);
+        // It holds the answer's last bytes, and a refusal can quote the token the request sent.
+        secret.zeroAndFree(alloc, self.transfer);
         alloc.destroy(self);
     }
 
@@ -319,7 +319,7 @@ fn openCall(
     const url = transport.requestUrl(alloc, base, call.path) catch |err| return mapTransport(err);
     defer alloc.free(url);
     const uri = std.Uri.parse(url) catch return error.InvalidPath;
-    const authorization = try fmt_rt.allocPrint(alloc, "Bearer {s}", .{transport.bearerToken(base, real)});
+    const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{transport.bearerToken(base, real)});
     defer secret.zeroAndFree(alloc, authorization);
 
     var connect: Connect = .{
@@ -393,17 +393,20 @@ pub fn callBuffered(
 ) StreamError!transport.Response {
     const stream = try open(alloc, cancel, base, real, trace, call);
     defer stream.close();
+    // A refusal can quote the token the request sent, so every block the body's growth gives back is wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    const wiped = wiping.allocator();
     var body: std.ArrayList(u8) = .empty;
-    errdefer body.deinit(alloc);
+    errdefer body.deinit(wiped);
     var chunk: [read_chunk_bytes]u8 = undefined;
     while (true) {
         const count = try stream.read(&chunk);
         if (count == 0) break;
         if (body.items.len + count > transport.max_response_bytes) return error.BodyTooLarge;
-        try body.appendSlice(alloc, chunk[0..count]);
+        try body.appendSlice(wiped, chunk[0..count]);
     }
     try stream.finish();
-    return .{ .status = stream.status, .body = try body.toOwnedSlice(alloc) };
+    return .{ .status = stream.status, .body = try body.toOwnedSlice(wiped) };
 }
 
 fn totalDeadline(total_ms: i64) ?std.Io.Clock.Timestamp {
@@ -1255,4 +1258,60 @@ test "a buffered call returns its status and body, and the wire carries the test
     try std.testing.expect(std.mem.find(u8, wire, token_text) == null);
     try std.testing.expect(std.mem.find(u8, capture.captured(), "vercel request: step user, status 200") != null);
     try std.testing.expect(std.mem.find(u8, capture.captured(), token_text) == null);
+}
+
+const testing_allocator = @import("../../shared/testing_allocator.zig");
+
+test "a buffered call's Authorization value gives back no block that holds the token" {
+    // The value grows as it is built, and each block the growth gives back
+    // by realloc shows in every build mode.
+    var server: test_server.Server = .{ .replies = &.{.{ .body = "{}" }} };
+    try server.listen();
+    defer server.close();
+    try server.start();
+    var buffer: [64]u8 = undefined;
+    const base = try loopbackBase(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    // While the override is honored, the call carries the test token.
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    const response = try callBuffered(scan.allocator(), &cancel, base, .{ .value = token_text }, capture.trace(), .{
+        .step = "user",
+        .method = .GET,
+        .path = "/v2/user",
+    });
+    response.deinit(scan.allocator());
+
+    server.close();
+    try std.testing.expect(std.mem.find(u8, server.head(0), "Bearer " ++ transport.test_token) != null);
+    try scan.expectWiped();
+}
+
+test "a buffered refusal that quotes the token is read and freed wiped" {
+    // The body's growth gives back blocks by realloc, which shows in every
+    // build mode. Safe build modes overwrite every block `free` gives back, so
+    // the wipe of the stream's read buffer shows only in ReleaseFast and
+    // ReleaseSmall builds.
+    const filler: [10_000]u8 = @splat('x');
+    const refusal = "{\"error\":{\"code\":\"forbidden\",\"message\":\"invalid token " ++ transport.test_token ++ "\",\"detail\":\"" ++ filler[0..] ++ "\"}}";
+    var server: test_server.Server = .{ .replies = &.{.{ .status = "403 Forbidden", .body = refusal }} };
+    try server.listen();
+    defer server.close();
+    try server.start();
+    var buffer: [64]u8 = undefined;
+    const base = try loopbackBase(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    const response = try callBuffered(scan.allocator(), &cancel, base, .{ .value = token_text }, capture.trace(), .{
+        .step = "user",
+        .method = .GET,
+        .path = "/v2/user",
+    });
+    const read_whole = std.mem.eql(u8, refusal, response.body);
+    response.deinit(scan.allocator());
+
+    try std.testing.expectEqual(@as(u16, 403), response.status);
+    try std.testing.expect(read_whole);
+    try scan.expectWiped();
 }

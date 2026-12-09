@@ -10,7 +10,7 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const runtime = @import("runtime.zig");
-const login_words = @import("login_words.zig");
+const status_words = @import("status_words.zig");
 
 pub const Screen = enum { list, server, confirm };
 
@@ -270,12 +270,12 @@ pub const Effect = union(enum) {
 };
 
 pub const View = struct {
-    /// The servers the list shows, after the filter: the ones that work,
-    /// then the ones that need attention, each by name.
+    /// The servers the list shows, after the filter: the ones that need
+    /// attention, then the ones that work, each by name. The list opens on
+    /// its first row, so on what needs the user when anything does.
     rows: []const Row,
-    /// Where the servers that need attention start in `rows`; null when the
-    /// list shows none.
-    attention_start: ?usize = null,
+    /// How many of `rows`, from the first, need attention.
+    attention_len: usize = 0,
     /// The open server, found by name among all servers; null once it's gone.
     open: ?Row = null,
     layout: Layout = .{ .lead = 0, .choices = 0, .gap = 0, .tools = 0, .window = 1 },
@@ -292,12 +292,12 @@ pub const server_window: usize = 12;
 pub fn viewOf(s: *const State, rows: []const Row, filter: []const u8, tools: Tools, buf: []Row) View {
     var n: usize = 0;
     var open_row: ?Row = null;
-    var attention_start: usize = 0;
+    var attention_len: usize = 0;
     const servers: fuzzy_match.Filter(ServerMatches) = .init(.{ .rows = rows, .filter = filter }, rows.len);
-    // The servers that work first, then the ones that need attention, each
+    // The servers that need attention first, then the ones that work, each
     // group by name.
-    for ([_]bool{ false, true }) |attention_pass| {
-        if (attention_pass) attention_start = n;
+    for ([_]bool{ true, false }) |attention_pass| {
+        if (!attention_pass) attention_len = n;
         const group_start = n;
         for (rows, 0..) |r, position| {
             if (needsAttention(r.status) != attention_pass) continue;
@@ -308,7 +308,7 @@ pub fn viewOf(s: *const State, rows: []const Row, filter: []const u8, tools: Too
         }
         std.sort.insertion(Row, buf[group_start..n], {}, byName);
     }
-    var v: View = .{ .rows = buf[0..n], .attention_start = if (attention_start < n) attention_start else null, .open = open_row };
+    var v: View = .{ .rows = buf[0..n], .attention_len = attention_len, .open = open_row };
     if (open_row) |r| v.layout = serverLayout(r, tools, filter, s.window);
     return v;
 }
@@ -491,11 +491,12 @@ pub const Seen = struct {
     /// More servers needed attention than fit; every one counts as seen.
     overflowed: bool = false,
 
-    /// Remembers every server in `statuses` that needs attention now.
+    /// Remembers every server in `statuses` that needs attention now, but a
+    /// dropped login (`staysUntilFixed`).
     pub fn record(seen: *Seen, statuses: []const runtime.Status) void {
         seen.* = .{};
         for (statuses) |s| {
-            if (!needsAttention(s)) continue;
+            if (!needsAttention(s) or staysUntilFixed(s)) continue;
             if (seen.len == capacity) {
                 seen.overflowed = true;
                 return;
@@ -518,12 +519,14 @@ pub const Seen = struct {
 };
 
 /// The servers in `statuses` that need attention and aren't in `seen`,
-/// copied into `out`: what the status line still has to say.
+/// copied into `out`: what the status line still has to say. A dropped login
+/// is always in it (`staysUntilFixed`).
 pub fn unseen(statuses: []const runtime.Status, seen: *const Seen, out: []runtime.Status) []runtime.Status {
     var n: usize = 0;
     for (statuses) |s| {
         if (n == out.len) break;
-        if (!needsAttention(s) or seen.contains(s.name)) continue;
+        if (!needsAttention(s)) continue;
+        if (!staysUntilFixed(s) and seen.contains(s.name)) continue;
         out[n] = s;
         n += 1;
     }
@@ -554,8 +557,11 @@ pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]co
         needs += 1;
     }
     if (needs == 1) {
+        // `w` writes into the fixed `buf`: a full buffer only cuts the line, and `whole` ends it at a whole character.
         writeSafe(&w, first.?.name);
-        fmt_rt.print(&w, " {s} · /mcp", .{attention(first.?).?}) catch {};
+        w.writeByte(' ') catch {};
+        writeAttention(&w, first.?);
+        w.writeAll(" · /mcp") catch {};
     } else if (needs > 1) {
         fmt_rt.print(&w, "{d} MCP need attention · /mcp", .{needs}) catch {};
     } else if (notes > 0) {
@@ -568,20 +574,29 @@ pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]co
 /// and the list's "Needs attention" group. A disabled or rejected server
 /// was the user's choice, so it doesn't.
 pub fn needsAttention(s: runtime.Status) bool {
-    return s.state != .disabled and s.state != .rejected and attention(s) != null;
+    return status_words.attention(s) != null;
 }
 
-/// What a server needs from the user, if anything.
-fn attention(s: runtime.Status) ?[]const u8 {
-    if (s.needs_login) return login_words.attention(s.reason);
-    return switch (s.state) {
-        .waiting_for_approval => "is waiting for approval",
-        .failed => "failed",
-        .missing_env => "needs a variable",
-        .invalid_env => "can't use a variable",
-        else => null,
-    };
+/// A login fx held that dropped, renewal or saved login refused: the status
+/// line keeps saying so after a prompt, until a login, a logout, or a
+/// remove ends it, or the server no longer asks for one. Other attention
+/// items are seen once the user sends a prompt.
+fn staysUntilFixed(s: runtime.Status) bool {
+    return s.needs_login and s.reason.kind.dropped();
 }
+
+/// What a server needs from the user, in `status_words`' words. The variable a
+/// server names comes from config, so it is written safe like a name.
+fn writeAttention(w: *std.Io.Writer, s: runtime.Status) void {
+    var buf: [max_attention_bytes]u8 = undefined;
+    var words: std.Io.Writer = .fixed(&buf);
+    // A name longer than `buf` only cuts the words; `whole` ends them at a whole character.
+    words.print("{f}", .{status_words.attention(s).?}) catch {};
+    writeSafe(w, whole(words.buffered()));
+}
+
+/// Room for the longest attention words with a variable's name; a longer name is cut at a whole character.
+const max_attention_bytes = 160;
 
 /// Names and reasons come from config and servers: control characters,
 /// C1 included, become `?`.
@@ -616,6 +631,15 @@ test "the status line puts news first, then what needs the user, and is quiet wh
     try testing.expectEqualStrings("Signing in to plain · /mcp", statusLine(&buf, &.{ plain, ready }, "plain", null, 0));
     try testing.expectEqualStrings("plain needs login · /mcp", statusLine(&buf, &.{ plain, ready, off }, null, null, 0));
     try testing.expectEqualStrings("2 MCP need attention · /mcp", statusLine(&buf, &.{ plain, proj, ready }, null, null, 3));
+    // One server says its row words (`status_words`), why it needs a login included.
+    try testing.expectEqualStrings("proj waiting for approval · /mcp", statusLine(&buf, &.{ proj, ready }, null, null, 0));
+    const keyed: runtime.Status = .{ .name = "keyed", .source = .profile, .transport = .http, .state = .missing_env, .missing = "TOKEN\x1b" };
+    try testing.expectEqualStrings("keyed needs $TOKEN? · /mcp", statusLine(&buf, &.{keyed}, null, null, 0));
+    var refused = plain;
+    refused.reason = .{ .kind = .login_refused, .code = "invalid_token" };
+    try testing.expectEqualStrings("plain needs login · login refused · /mcp", statusLine(&buf, &.{refused}, null, null, 0));
+    refused.reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400 };
+    try testing.expectEqualStrings("plain needs login · renewal refused · /mcp", statusLine(&buf, &.{refused}, null, null, 0));
     try testing.expectEqualStrings("MCP config has 2 problems · /mcp list", statusLine(&buf, &.{ready}, null, null, 2));
     // All is well, starting included: nothing to say.
     const starting: runtime.Status = .{ .name = "web", .source = .profile, .transport = .http, .state = .connecting };
@@ -627,10 +651,10 @@ test "the status line waits for servers to finish starting, at most startup_quie
     const ready: runtime.Status = .{ .name = "a", .source = .profile, .transport = .http, .state = .ready };
     const login: runtime.Status = .{ .name = "b", .source = .profile, .transport = .http, .state = .idle, .needs_login = true };
     const connecting: runtime.Status = .{ .name = "c", .source = .profile, .transport = .http, .state = .connecting };
-    const not_started: runtime.Status = .{ .name = "d", .source = .profile, .transport = .stdio, .state = .idle };
+    const never_started: runtime.Status = .{ .name = "d", .source = .profile, .transport = .stdio, .state = .idle };
     // A server still starting holds the count back.
     try testing.expect(!startupSettled(&.{ ready, login, connecting }, 100));
-    try testing.expect(!startupSettled(&.{ ready, not_started }, 100));
+    try testing.expect(!startupSettled(&.{ ready, never_started }, 100));
     // Waiting on a login is an answer, not a server still starting.
     try testing.expect(startupSettled(&.{ ready, login }, 100));
     // A slow server doesn't hide the count for long.
@@ -653,6 +677,36 @@ test "after a prompt, the status line names only servers that newly need attenti
     try testing.expectEqualStrings("notion", fresh[0].name);
     var buf: [96]u8 = undefined;
     try testing.expectEqualStrings("notion failed · /mcp", statusLine(&buf, fresh, null, null, 0));
+}
+
+test "a dropped login stays on the status line after a prompt, until it is fixed" {
+    var dropped: runtime.Status = .{ .name = "datadog", .source = .profile, .transport = .http, .state = .idle, .needs_login = true };
+    dropped.reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400 };
+    var refused = dropped;
+    refused.name = "linear";
+    refused.reason = .{ .kind = .login_refused, .code = "invalid_token" };
+    const never: runtime.Status = .{ .name = "plain", .source = .profile, .transport = .http, .state = .idle, .needs_login = true };
+    var more = never;
+    more.name = "scoped";
+    more.reason = .{ .kind = .more_scopes };
+    const proj: runtime.Status = .{ .name = "proj", .source = .workspace, .transport = .stdio, .state = .waiting_for_approval };
+    var seen: Seen = .{};
+    seen.record(&.{ dropped, refused, never, more, proj });
+    var out: [8]runtime.Status = undefined;
+    // A dropped login, refused renewal or refused login, isn't seen by a prompt; the rest are.
+    const left = unseen(&.{ dropped, refused, never, more, proj }, &seen, &out);
+    try testing.expectEqual(@as(usize, 2), left.len);
+    try testing.expectEqualStrings("datadog", left[0].name);
+    try testing.expectEqualStrings("linear", left[1].name);
+    var buf: [96]u8 = undefined;
+    try testing.expectEqualStrings("datadog needs login · renewal refused · /mcp", statusLine(&buf, left[0..1], null, null, 0));
+    // Logged in again, it leaves the line; dropped again later, it's back.
+    const fixed: runtime.Status = .{ .name = "datadog", .source = .profile, .transport = .http, .state = .ready };
+    try testing.expectEqual(@as(usize, 1), unseen(&.{ fixed, refused }, &seen, &out).len);
+    try testing.expectEqual(@as(usize, 2), unseen(&.{ dropped, refused }, &seen, &out).len);
+    // More servers than `Seen` holds still leave a dropped login on the line.
+    const full: Seen = .{ .overflowed = true };
+    try testing.expectEqual(@as(usize, 1), unseen(&.{ never, refused }, &full, &out).len);
 }
 
 test "the status line keeps names inert and never ends inside a character" {
@@ -730,7 +784,7 @@ test "the filter matches server names and tools as every menu does" {
     try testing.expectEqualStrings("context7", viewOf(&s, &rows, "lin", .loading, &buf).open.?.status.name);
 }
 
-test "the list shows the servers that work first, then the ones that need attention, each by name" {
+test "the list shows the servers that need attention first, then the ones that work, each by name" {
     const rows = [_]Row{
         testRow("linear", .failed, .{ .needs_login = true }),
         testRow("context7", .ready, .{}),
@@ -744,17 +798,42 @@ test "the list shows the servers that work first, then the ones that need attent
     const v = viewOf(&s, &rows, "", .loading, &buf);
     var names: [5][]const u8 = undefined;
     for (v.rows, 0..) |r, i| names[i] = r.status.name;
-    try testing.expectEqualSlices([]const u8, &.{ "context7", "docs", "old", "linear", "proj" }, names[0..v.rows.len]);
-    try testing.expectEqual(@as(?usize, 3), v.attention_start);
+    try testing.expectEqualSlices([]const u8, &.{ "linear", "proj", "context7", "docs", "old" }, names[0..v.rows.len]);
+    try testing.expectEqual(@as(usize, 2), v.attention_len);
     // Case doesn't change a server's place.
     try testing.expect(byName({}, testRow("aws", .ready, .{}), testRow("GitLab", .ready, .{})));
     try testing.expect(byName({}, testRow("GitLab", .ready, .{}), testRow("notion", .ready, .{})));
-    // ↓ follows the groups, from the last working server into the first that needs attention.
-    s.select("old");
+    // ↓ follows the groups, from the last server that needs attention into the first that works.
+    s.select("proj");
     _ = press(&s, v, .down);
-    try testing.expectEqualStrings("linear", s.selectedName());
+    try testing.expectEqualStrings("context7", s.selectedName());
     // A filter that keeps no server needing attention has no such group.
-    try testing.expectEqual(@as(?usize, null), viewOf(&s, &rows, "doc", .loading, &buf).attention_start);
+    try testing.expectEqual(@as(usize, 0), viewOf(&s, &rows, "doc", .loading, &buf).attention_len);
+}
+
+test "the list opens on the first server that needs attention, and Enter, Enter logs it in" {
+    const rows = [_]Row{
+        testRow("aws", .ready, .{}),
+        testRow("linear", .idle, .{ .needs_login = true }),
+        testRow("notion", .ready, .{}),
+    };
+    var buf: [3]Row = undefined;
+    var s: State = .{};
+    open(&s);
+    const v = viewOf(&s, &rows, "", .loading, &buf);
+    try testing.expectEqualStrings("linear", v.rows[s.selectedIndex(v.rows).?].status.name);
+    const opened = press(&s, v, .enter);
+    try testing.expectEqualStrings("linear", opened.open);
+    const on_server = viewOf(&s, &rows, "", .needs_login, &buf);
+    const run = press(&s, on_server, .enter);
+    try testing.expectEqual(Choice.login, run.run.choice);
+    try testing.expectEqualStrings("linear", run.run.server);
+    // With none needing attention, the list opens on its first row, as a typed filter does.
+    open(&s);
+    const working = viewOf(&s, &.{ rows[0], rows[2] }, "", .loading, &buf);
+    try testing.expectEqualStrings("aws", working.rows[s.selectedIndex(working.rows).?].status.name);
+    const filtered = viewOf(&s, &rows, "o", .loading, &buf);
+    try testing.expectEqualStrings("notion", filtered.rows[s.selectedIndex(filtered.rows).?].status.name);
 }
 
 test "the list keeps its selection by name, and Enter opens the server" {

@@ -15,6 +15,9 @@ const provider_set = @import("core/gateway/provider_set.zig");
 const agent_steps = @import("core/config/agent_steps.zig");
 const host = @import("core/hosts/host.zig");
 const js_host_attachments = @import("core/hosts/js_host_attachments.zig");
+const js_host_session_store = @import("core/session/js_host_session_store.zig");
+const js_host_journal = @import("core/hosts/js_host_journal.zig");
+const session_sink = @import("core/session/session_sink.zig");
 const io_mod = @import("core/shared/io.zig");
 const types = @import("core/shared/types.zig");
 const config_runtime = @import("core/config/config_runtime.zig");
@@ -93,6 +96,8 @@ pub fn main(init: std.process.Init) !void {
         .ultrafast_override = ultrafast_override,
         .workspace_root_override = "/",
         .host_attachments = js_host_attachments.store,
+        .snapshot_door = session_sink.snapshotDoor(&js_host_session_store.wire),
+        .journal_flush = js_host_journal.flush,
     });
 }
 

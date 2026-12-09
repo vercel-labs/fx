@@ -1361,12 +1361,16 @@ test "terminalPreview on fuzzed bytes shows no control byte and keeps valid text
     });
 }
 
-test "every saved input of the terminal_preview fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").terminal_preview);
+test "every saved input of the terminal_preview fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").terminal_preview, terminal_preview_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzTerminalPreview` reads. A saved input past it
+/// reads as empty.
+const terminal_preview_buffer_bytes = 600;
+
 fn fuzzTerminalPreview(_: void, smith: *std.testing.Smith) !void {
-    var input_buffer: [600]u8 = undefined;
+    var input_buffer: [terminal_preview_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&input_buffer));
     const text = input_buffer[0..len];
 

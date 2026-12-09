@@ -770,8 +770,12 @@ test "ask_user_question accepts each question's options sent as JSON text" {
 
 const max_fuzz_questions_text_bytes: usize = 16 * 1024;
 
+/// The most bytes of an input that `fuzzQuestionsText` reads. A saved input past it
+/// reads as empty.
+const ask_questions_text_buffer_bytes = max_fuzz_questions_text_bytes + 1;
+
 fn fuzzQuestionsText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_fuzz_questions_text_bytes + 1]u8 = undefined;
+    var buffer: [ask_questions_text_buffer_bytes]u8 = undefined;
     const text = buffer[0..smith.slice(&buffer)];
     // Text that is not UTF-8 fails the argument parse before questions is
     // read, so it never reaches the JSON-text decode this target covers.
@@ -814,8 +818,8 @@ test "ask_user_question questions sent as JSON text decode or refuse arbitrary b
     });
 }
 
-test "every saved input of the ask_questions_text fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").ask_questions_text);
+test "every saved input of the ask_questions_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").ask_questions_text, ask_questions_text_buffer_bytes);
 }
 
 test "ask_user_question makes model-controlled prompt text safe for terminal display" {

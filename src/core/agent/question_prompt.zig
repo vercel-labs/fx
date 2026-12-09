@@ -559,7 +559,7 @@ pub const QuestionPrompt = struct {
         if (!self.isFreeformSelected()) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
-        const end = text_boundaries.nextWordDeleteEnd(entry.freeform_buffer.items, entry.freeform_cursor);
+        const end = text_boundaries.nextWordEnd(entry.freeform_buffer.items, entry.freeform_cursor);
         _ = edit_contract.deleteRange(&entry.freeform_buffer, &entry.freeform_cursor, entry.freeform_cursor, end);
     }
 
@@ -1465,16 +1465,16 @@ test "question freeform applies word and logical line deletions" {
     );
     prompt.freeformCursorHome();
     prompt.freeformDeleteWordRight();
-    try std.testing.expectEqualStrings("two\nthree four", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings(" two\nthree four", prompt.entries.items[0].freeform_buffer.items);
 
     prompt.freeformCursorEnd();
     prompt.freeformCursorWordLeft();
     prompt.freeformDeleteToLineStart();
-    try std.testing.expectEqualStrings("two\nfour", prompt.entries.items[0].freeform_buffer.items);
-    try std.testing.expectEqual(@as(usize, "two\n".len), prompt.entries.items[0].freeform_cursor);
+    try std.testing.expectEqualStrings(" two\nfour", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqual(@as(usize, " two\n".len), prompt.entries.items[0].freeform_cursor);
 
     prompt.freeformDeleteToLineEnd();
-    try std.testing.expectEqualStrings("two\n", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings(" two\n", prompt.entries.items[0].freeform_buffer.items);
 
     prompt.clearFreeformDraft("test_cleanup");
     try std.testing.expectEqual(
@@ -1507,10 +1507,14 @@ test "question freeform word deletion keeps preceding characters intact" {
 
     try std.testing.expectEqual(
         FreeformInsertResult.inserted,
-        try prompt.insertFreeformSlice(std.testing.allocator, "one e\u{301}lan 🙂", 64),
+        try prompt.insertFreeformSlice(std.testing.allocator, "one e\u{301}lan", 64),
     );
     prompt.freeformDeleteWordLeft();
-    try std.testing.expectEqualStrings("one e\u{301}lan ", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings("one ", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqual(
+        FreeformInsertResult.inserted,
+        try prompt.insertFreeformSlice(std.testing.allocator, "e\u{301}lan 🙂", 64),
+    );
     prompt.freeformDeleteWordLeft();
     try std.testing.expectEqualStrings("one ", prompt.entries.items[0].freeform_buffer.items);
 }
@@ -1600,6 +1604,9 @@ test "question freeform edits graphemes with cursor actions" {
         try prompt.insertFreeformSlice(std.testing.allocator, "alpha beta 👨‍👩‍👧‍👦", 128),
     );
     prompt.freeformCursorWordLeft();
+    try std.testing.expectEqual(@as(usize, "alpha ".len), prompt.entries.items[0].freeform_cursor);
+    prompt.freeformCursorEnd();
+    prompt.freeformCursorLeft();
     try std.testing.expectEqual(@as(usize, "alpha beta ".len), prompt.entries.items[0].freeform_cursor);
     prompt.freeformDeleteNext();
     try std.testing.expectEqualStrings("alpha beta ", prompt.entries.items[0].freeform_buffer.items);

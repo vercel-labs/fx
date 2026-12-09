@@ -114,9 +114,10 @@ pub const Unavailable = enum {
 /// Why the last refresh failed. Cached numbers stay on screen.
 pub const Failure = enum {
     network,
-    /// 401/403: the provider refused this sign-in.
+    /// 401, or a plan provider's 403: the provider refused this sign-in.
     refused,
-    /// 402/404: the team cannot use usage reports.
+    /// 402/404, or AI Gateway's 403: the team or plan cannot use usage
+    /// reports.
     not_available,
     rate_limited,
     server,
@@ -1123,7 +1124,7 @@ fn get(run: *Run, request: Request) error{Stop}![]u8 {
     if (response.status == 200) return response.body;
     // A refusal can quote the bearer it refused.
     secret.zeroAndFree(dashboard.gpa, response.body);
-    return run.fail(.{ .failed = statusFailure(response.status) });
+    return run.fail(.{ .failed = statusFailure(request.service, response.status) });
 }
 
 test "a refused usage answer that quotes the key is wiped before it is freed" {
@@ -1198,9 +1199,13 @@ test "a 200 usage answer that quotes the key is wiped before it is freed, by eve
     }
 }
 
-fn statusFailure(status: u16) Failure {
+/// AI Gateway answers `/v1/report` with 403 when the team's plan cannot read
+/// usage reports and with 401 when it refuses the sign-in
+/// (https://vercel.com/docs/ai-gateway/sdks-and-apis/rest-api).
+fn statusFailure(service: Service, status: u16) Failure {
     return switch (status) {
-        401, 403 => .refused,
+        401 => .refused,
+        403 => if (service == .gateway) .not_available else .refused,
         402, 404 => .not_available,
         429 => .rate_limited,
         else => if (status >= 500) .server else .bad_response,
@@ -1953,7 +1958,7 @@ test "a refused refresh keeps the cached numbers and says why" {
     dashboard.open(member);
     dashboard.waitForFetch();
 
-    gateway.status = 403;
+    gateway.status = 401;
     gateway.now_ms += policy.floor_ms;
     try testing.expect(dashboard.refresh());
     dashboard.waitForFetch();
@@ -1961,6 +1966,29 @@ test "a refused refresh keeps the cached numbers and says why" {
     defer today.deinit();
     try testing.expectEqual(Status{ .failed = .refused }, today.status);
     try testing.expectApproxEqAbs(@as(f64, 2.5), today.of(.today).totals.total_cost, 1e-9);
+}
+
+// AI Gateway answers `/v1/report` with 403 for a team whose plan cannot read
+// usage reports, such as a Hobby team with Token Pass, while the same sign-in
+// still runs models. Only a 401 says the sign-in itself was refused.
+test "AI Gateway's 403 to a usage report says the team cannot read reports, not that the sign-in was refused" {
+    for ([_]Credential{ member, api_key }) |credential| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(&tmp);
+        defer testing.allocator.free(home);
+        var gateway: FakeGateway = .{ .status = 403 };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer dashboard.deinit();
+        dashboard.open(credential);
+        dashboard.waitForFetch();
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expectEqual(Status{ .failed = .not_available }, snap.status);
+        // A newer token cannot change what the team's plan allows.
+        try testing.expectEqual(@as(usize, 0), gateway.renewals);
+        try testing.expectEqual(@as(usize, 1), gateway.count);
+    }
 }
 
 test "an answer that arrived but cannot be read shows as a bad response, not a network failure" {

@@ -9,6 +9,7 @@ const collections = @import("../../shared/collections.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const io_mod = @import("../../shared/io.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const chat_completions_protocol = @import("../../../gateway/chat_completions_protocol.zig");
 const testing = std.testing;
 const credentials = @import("credentials.zig");
 const transport = @import("transport.zig");
@@ -351,9 +352,13 @@ pub fn writeArchive(ctx: *Context, session: *Session, length: u64, source: *std.
 /// answer", and the caller then refuses the push with the status.
 pub fn cannotOpen(alloc: Allocator, response: transport.Response) bool {
     if (response.status != 400) return false;
-    const root = reply.parseRoot(alloc, response.body) catch return false;
-    const object = reply.objectOf(root) catch return false;
-    const error_object = reply.objectOf(object.get("error") orelse return false) catch return false;
+    return reply.parseWiped(bool, alloc, response.body, namesCannotOpen) catch false;
+}
+
+/// The 400 body is not masked, so it is parsed on the wiped scratch arena (R4.8).
+fn namesCannotOpen(scratch: Allocator, bytes: []const u8) reply.ParseError!bool {
+    const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
+    const error_object = try reply.objectOf(object.get("error") orelse return false);
     const stderr = switch (error_object.get("stderr") orelse return false) {
         .string => |text| text,
         else => return false,
@@ -613,9 +618,14 @@ fn commandLine(ctx: *Context, step: []const u8, bytes: []const u8) Error!Line {
 }
 
 /// One line of a command's stream: an output chunk, the exit code, or a command line
-/// that has not finished. Outside bytes, so every field is checked.
+/// that has not finished. Outside bytes, so every field is checked. A setup command's
+/// output is read from stdout only, so a stderr chunk keeps no data. The result is on `arena`.
 fn parseLine(arena: Allocator, bytes: []const u8) reply.ParseError!Line {
-    const object = try reply.objectOf(try reply.parseRoot(arena, bytes));
+    return reply.parseWiped(Line, arena, bytes, lineOf);
+}
+
+fn lineOf(scratch: Allocator, bytes: []const u8) reply.ParseError!Line {
+    const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     if (object.get("command")) |command_value| {
         const command = try reply.objectOf(command_value);
         return switch (command.get("exitCode") orelse return error.BadReply) {
@@ -628,11 +638,14 @@ fn parseLine(arena: Allocator, bytes: []const u8) reply.ParseError!Line {
         .string => |text| text,
         else => return error.BadReply,
     };
+    const is_stdout = std.mem.eql(u8, name, "stdout");
+    if (!is_stdout and !std.mem.eql(u8, name, "stderr")) return error.BadReply;
     const data = switch (object.get("data") orelse return error.BadReply) {
         .string => |text| text,
         else => return error.BadReply,
     };
-    return .{ .output = .{ .stream = name, .data = data } };
+    if (is_stdout) return .{ .output = .{ .stream = "stdout", .data = data } };
+    return .{ .output = .{ .stream = "stderr", .data = "" } };
 }
 
 fn createSandbox(ctx: *Context) Error!State {
@@ -711,7 +724,9 @@ fn answerOf(ctx: *Context, step: []const u8, response: transport.Response) Error
 }
 
 pub fn refuseStatus(ctx: *Context, step: []const u8, response: transport.Response) Error {
-    const message = try errorMessage(ctx.alloc, response.body);
+    // An answer can quote the token the request sent, so the token is masked before any of its text reaches the failure (R4.8).
+    const masked = try chat_completions_protocol.redact_error_detail(ctx.alloc, response.body, transport.bearerToken(ctx.base, ctx.token));
+    const message = try errorMessage(ctx.alloc, masked);
     const names_vcpus = response.status == 400 and
         (std.mem.find(u8, response.body, "vcpus") != null or std.mem.find(u8, response.body, "resources") != null);
     const detail = if (names_vcpus) try fmt_rt.allocPrint(ctx.alloc, "vcpus: {s}", .{message}) else message;
@@ -720,11 +735,14 @@ pub fn refuseStatus(ctx: *Context, step: []const u8, response: transport.Respons
 
 /// The `error.message` of an error answer, bounded. Any other body has no detail.
 fn errorMessage(alloc: Allocator, body: []const u8) Allocator.Error![]const u8 {
-    const root = reply.parseRoot(alloc, body) catch |err| return detailFallback(err);
-    const object = reply.objectOf(root) catch |err| return detailFallback(err);
+    return reply.parseWiped([]const u8, alloc, body, messageOf) catch |err| detailFallback(err);
+}
+
+fn messageOf(scratch: Allocator, bytes: []const u8) reply.ParseError![]const u8 {
+    const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     const error_value = object.get("error") orelse return no_detail;
-    const error_object = reply.objectOf(error_value) catch |err| return detailFallback(err);
-    return reply.requiredText(alloc, error_object.get("message"), max_detail_bytes) catch |err| detailFallback(err);
+    const error_object = try reply.objectOf(error_value);
+    return reply.requiredText(scratch, error_object.get("message"), max_detail_bytes);
 }
 
 fn detailFallback(err: reply.ParseError) Allocator.Error![]const u8 {
@@ -735,9 +753,35 @@ fn detailFallback(err: reply.ParseError) Allocator.Error![]const u8 {
 }
 
 /// A sandbox answer, read in the order fx needs its fields. A field that fails is recorded in
-/// `problem` by its path, so the N1 line can name it (V3).
+/// `problem` by its path, so the N1 line can name it (V3). The answer is on `arena`.
 fn parseSandbox(arena: Allocator, bytes: []const u8, problem: *reply.Problem) reply.ParseError!Answer {
-    const root = try reply.rootOf(arena, bytes, problem);
+    return switch (try reply.parseWiped(Parsed, arena, bytes, sandboxOf)) {
+        .answer => |answer| answer,
+        .bad => |found| {
+            problem.* = found;
+            return error.BadReply;
+        },
+    };
+}
+
+/// A sandbox answer, or the first field that made it unreadable. A problem names its field by
+/// fixed text, so it holds nothing of the reply.
+const Parsed = union(enum) {
+    answer: Answer,
+    bad: reply.Problem,
+};
+
+fn sandboxOf(scratch: Allocator, bytes: []const u8) reply.ParseError!Parsed {
+    var problem: reply.Problem = .{};
+    const answer = readSandbox(scratch, bytes, &problem) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadReply => return .{ .bad = problem },
+    };
+    return .{ .answer = answer };
+}
+
+fn readSandbox(scratch: Allocator, bytes: []const u8, problem: *reply.Problem) reply.ParseError!Answer {
+    const root = try reply.rootOf(scratch, bytes, problem);
     const sandbox = try reply.objectField(root.get("sandbox"), "sandbox", problem);
     var answer: Answer = .{
         .vcpus = try vcpuCount(sandbox.get("vcpus"), "sandbox.vcpus", problem),
@@ -747,7 +791,7 @@ fn parseSandbox(arena: Allocator, bytes: []const u8, problem: *reply.Problem) re
     if (sandbox.get("expiresAt")) |value| answer.expires_at_ms = try reply.integerField(value, "sandbox.expiresAt", problem);
     if (root.get("session")) |session_value| {
         const session = try reply.objectField(session_value, "session", problem);
-        answer.session_id = try api.idField(arena, session.get("id"), "session.id", api.max_id_bytes, problem);
+        answer.session_id = try api.idField(scratch, session.get("id"), "session.id", api.max_id_bytes, problem);
         if (answer.expires_at_ms == null) {
             const started = try reply.integerField(session.get("startedAt"), "session.startedAt", problem);
             const timeout = try reply.integerField(session.get("timeout"), "session.timeout", problem);
@@ -2148,6 +2192,34 @@ test "a create that names vcpus in a 400 is refused with that detail, and nothin
     try std.testing.expect((try readVerified(arena, &state_dir, state_file, max_state_bytes)) == null);
 }
 
+test "a refusal that quotes the sent token keeps it out of the failure detail (R4.8)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    // While the override is honored, a request sends the test token, not the login's.
+    var ctx = contextFor(arena, &cancel, transport.resolveBaseUrl("http://127.0.0.1:9"), &capture, &state_dir);
+    ctx.token = .{ .value = "vca_real_fake" };
+
+    const cases = [_]struct { status: u16, body: []const u8, prefix: []const u8 }{
+        .{ .status = 403, .body = "{\"error\":{\"code\":\"forbidden\",\"message\":\"invalid token " ++ transport.test_token ++ "\"}}", .prefix = "invalid token " },
+        .{ .status = 403, .body = "{\"error\":{\"code\":\"forbidden\",\"message\":\"invalid token \\u0066x-test\\u002dtoken\"}}", .prefix = "invalid token " },
+        .{ .status = 400, .body = "{\"error\":{\"code\":\"bad_request\",\"message\":\"resources.vcpus is odd for " ++ transport.test_token ++ "\"}}", .prefix = "vcpus: resources.vcpus is odd for " },
+    };
+    for (cases) |case| {
+        const body = try arena.dupe(u8, case.body);
+        try std.testing.expectEqual(error.Refused, refuseStatus(&ctx, "create", .{ .status = case.status, .body = body }));
+        try std.testing.expectEqual(case.status, ctx.failure.status);
+        try std.testing.expect(std.mem.startsWith(u8, ctx.failure.detail, case.prefix));
+        try std.testing.expect(std.mem.find(u8, ctx.failure.detail, transport.test_token) == null);
+    }
+}
+
 test "a create answer without a session is refused, and nothing is written (V3)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2565,12 +2637,16 @@ test "a manifest of 2,000 brought records reads back, past the reply size limit 
     try std.testing.expectEqualStrings("generation-1", back.generation.?);
 }
 
+/// The most bytes of an input that `fuzzStateFiles` reads. A saved input past it
+/// reads as empty.
+const vercel_state_files_buffer_bytes = max_state_bytes + 1;
+
 /// The first byte picks the reader (0 sandbox.json, 1 manifest.json, 2 a pending record).
 fn fuzzStateFiles(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const raw = try arena.alloc(u8, max_state_bytes + 1);
+    const raw = try arena.alloc(u8, vercel_state_files_buffer_bytes);
     const len = smith.slice(raw);
     if (len == 0) return;
     const body = raw[1..len];
@@ -2696,8 +2772,8 @@ test "a sandbox answer parses or is refused, and a parsed size and session id ar
     });
 }
 
-test "every saved input of the vercel_sandbox_answer fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_sandbox_answer);
+test "every saved input of the vercel_sandbox_answer fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_sandbox_answer, transport.max_response_bytes);
 }
 
 test "sandbox.json, manifest.json, the journal and a pending record parse or are refused, and a parsed one writes back to the same records, on fuzzed bytes" {
@@ -2706,8 +2782,8 @@ test "sandbox.json, manifest.json, the journal and a pending record parse or are
     });
 }
 
-test "every saved input of the vercel_state_files fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_state_files);
+test "every saved input of the vercel_state_files fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_state_files, vercel_state_files_buffer_bytes);
 }
 
 test "a journal of three records and a torn fourth folds into the manifest at the next start, then is removed (V9)" {
@@ -2982,4 +3058,180 @@ test "a user name must be plain text, and an empty or odd one is refused (V4)" {
     try std.testing.expect(!validUser(""));
     try std.testing.expect(!validUser("bad name"));
     try std.testing.expect(!validUser("x;rm"));
+}
+
+// --- Wiped reply parses (R4.8) ------------------------------------------------
+// The token below is JSON-escaped, so the reply's bytes never hold it: only the parse that
+// decodes it does. These pin that the parse is wiped, in ReleaseFast, where a free does not
+// overwrite a block.
+
+const escaped_token = "\\u0066" ++ transport.test_token[1..];
+const quoted_escaped = "invalid token " ++ escaped_token;
+
+test "create and resume answers that quote the token leave no decoded copy in the arena (V3, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    var server: test_server.Server = .{ .replies = &.{
+        .{ .body = "{\"sandbox\":{\"name\":\"fx-test\",\"vcpus\":4,\"note\":\"" ++ quoted_escaped ++ "\"},\"session\":{\"id\":\"sess_1\",\"startedAt\":1000,\"timeout\":2700000}}" },
+        .{ .body = "{\"sandbox\":{\"vcpus\":4},\"session\":{\"id\":{\"error\":\"" ++ quoted_escaped ++ "\"},\"startedAt\":1,\"timeout\":1}}" },
+    } };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    var ctx = contextFor(arena_state.allocator(), &cancel, base, &capture, &state_dir);
+    const created = try createSandbox(&ctx);
+    const kept_session = std.mem.eql(u8, "sess_1", created.session_id);
+    const refused = resumeSandbox(&ctx);
+    const named_field = std.mem.eql(u8, "resume: the answer is malformed: session.id is not a string", ctx.failure.detail);
+    arena_state.deinit();
+
+    try std.testing.expect(kept_session);
+    try std.testing.expectError(error.Refused, refused);
+    try std.testing.expect(named_field);
+    try scan.expectWiped();
+}
+
+test "a setup command's lines that quote the token leave no decoded copy in the arena (V4, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    const lines =
+        "{\"stream\":\"stdout\",\"data\":\"fx\\n\",\"note\":\"" ++ quoted_escaped ++ "\"}\n" ++
+        "{\"stream\":\"stderr\",\"data\":\"\",\"note\":\"" ++ quoted_escaped ++ "\"}\n" ++
+        "{\"command\":{\"id\":\"cmd_1\",\"exitCode\":0,\"note\":\"" ++ quoted_escaped ++ "\"}}\n";
+    var server: test_server.Server = .{ .replies = &.{.{ .mode = .lines_then_close, .body = lines }} };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    var ctx = contextFor(arena_state.allocator(), &cancel, base, &capture, &state_dir);
+    const output = try execCommand(&ctx, "sess_1", .{ .step = "probe", .command = "true", .args = &.{} });
+    const kept_output = output.exit_code == 0 and std.mem.eql(u8, "fx\n", output.stdout);
+    arena_state.deinit();
+
+    try std.testing.expect(kept_output);
+    try scan.expectWiped();
+}
+
+test "a 400 push answer that quotes the token leaves no decoded copy in the arena (V5, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    const arena = arena_state.allocator();
+    const body = try arena.dupe(u8, "{\"error\":{\"message\":\"" ++ quoted_escaped ++ "\",\"stderr\":\"Cannot open /vercel/sandbox/repo\"}}");
+    const missing = cannotOpen(arena, .{ .status = 400, .body = body });
+    arena_state.deinit();
+
+    try std.testing.expect(missing);
+    try scan.expectWiped();
+}
+
+test "a refusal whose message quotes the token leaves no decoded copy in the arena, and its detail is masked (N1, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    const arena = arena_state.allocator();
+    // While the override is honored, a request sends the test token, not the login's.
+    var ctx = contextFor(arena, &cancel, transport.resolveBaseUrl("http://127.0.0.1:9"), &capture, &state_dir);
+    const body = try arena.dupe(u8, "{\"error\":{\"code\":\"forbidden\",\"message\":\"" ++ quoted_escaped ++ "\"}}");
+    const refused = refuseStatus(&ctx, "create", .{ .status = 403, .body = body });
+    const masked = std.mem.eql(u8, "invalid token " ++ text_utils.repeat("*", transport.test_token.len), ctx.failure.detail);
+    arena_state.deinit();
+
+    try std.testing.expectEqual(error.Refused, refused);
+    try std.testing.expect(masked);
+    try scan.expectWiped();
+}
+
+test "a setup command line with an unknown stream, or stderr data, that quotes the token leaves no copy in the arena (V4, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    inline for (.{ transport.test_token, escaped_token }) |token| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+        var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+        const arena = arena_state.allocator();
+        const unknown = parseLine(arena, "{\"stream\":\"invalid token " ++ token ++ "\",\"data\":\"\"}");
+        const stderr_line = parseLine(arena, "{\"stream\":\"stderr\",\"data\":\"invalid token " ++ token ++ "\"}");
+        const refused_unknown = if (unknown) |_| false else |err| err == error.BadReply;
+        const kept_no_stderr = if (stderr_line) |line|
+            line == .output and std.mem.eql(u8, "stderr", line.output.stream) and line.output.data.len == 0
+        else |_|
+            false;
+        arena_state.deinit();
+
+        try scan.expectWiped();
+        try std.testing.expect(refused_unknown);
+        try std.testing.expect(kept_no_stderr);
+    }
+}
+
+test "a sandbox answer refused for a later session field leaves no copy of the session id in the arena, and names that field (V3, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    const Case = struct { tail: []const u8, field: []const u8, reason: reply.Problem.Reason };
+    const cases = [_]Case{
+        .{ .tail = ",\"startedAt\":\"1\",\"timeout\":1}}", .field = "session.startedAt", .reason = .not_integer },
+        .{ .tail = ",\"startedAt\":1}}", .field = "session.timeout", .reason = .missing },
+        .{ .tail = ",\"startedAt\":9223372036854775807,\"timeout\":10}}", .field = "session.timeout", .reason = .out_of_range },
+    };
+    inline for (.{ transport.test_token, escaped_token }) |token| {
+        for (cases) |case| {
+            var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+            var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+            const arena = arena_state.allocator();
+            const bytes = try std.mem.concat(std.testing.allocator, u8, &.{ "{\"sandbox\":{\"vcpus\":4},\"session\":{\"id\":\"invalid token " ++ token ++ "\"", case.tail });
+            defer std.testing.allocator.free(bytes);
+            var problem: reply.Problem = .{};
+            const answer = parseSandbox(arena, bytes, &problem);
+            const refused = if (answer) |_| false else |err| err == error.BadReply;
+            arena_state.deinit();
+
+            try scan.expectWiped();
+            try std.testing.expect(refused);
+            try std.testing.expectEqualStrings(case.field, problem.field);
+            try std.testing.expectEqual(case.reason, problem.reason);
+        }
+    }
+}
+
+test "every field a sandbox answer, a command line or a refusal gives stays readable after its parse is wiped (R4.8)" {
+    // Each value is JSON-escaped, so the parse decodes it into its own memory: a result that
+    // still pointed there would read as wiped bytes.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var problem: reply.Problem = .{};
+    const answer = try parseSandbox(arena, "{\"sandbox\":{\"vcpus\":4,\"expiresAt\":5},\"session\":{\"id\":\"sess_\\u0031\"}}", &problem);
+    const line = try parseLine(arena, "{\"stream\":\"std\\u006fut\",\"data\":\"h\\u0069\"}");
+    const message = try errorMessage(arena, "{\"error\":{\"message\":\"n\\u006f room\"}}");
+    var bad: reply.Problem = .{};
+    try std.testing.expectError(error.BadReply, parseSandbox(arena, "{\"sandbox\":{\"vcpus\":\"\\u0032\"}}", &bad));
+
+    try std.testing.expectEqualStrings("sess_1", answer.session_id orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqual(@as(u32, 4), answer.vcpus);
+    try std.testing.expectEqual(@as(?i64, 5), answer.expires_at_ms);
+    try std.testing.expectEqualStrings("stdout", line.output.stream);
+    try std.testing.expectEqualStrings("hi", line.output.data);
+    try std.testing.expectEqualStrings("no room", message);
+    try std.testing.expectEqualStrings("sandbox.vcpus is not an integer", try bad.describe(arena));
 }

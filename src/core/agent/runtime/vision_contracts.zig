@@ -1136,8 +1136,12 @@ fn test_ok_result(image_id: usize) VisionImageResult {
 
 const max_fuzz_input_bytes: usize = 20 * 1024;
 
+/// The most bytes of an input that `fuzz_vision_json` reads: one past the
+/// parser's limit. A saved input past it reads as empty.
+const vision_json_buffer_bytes = max_fuzz_input_bytes + 1;
+
 fn fuzz_vision_json(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_fuzz_input_bytes + 1]u8 = undefined;
+    var buffer: [vision_json_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     const bytes = buffer[0..len];
 
@@ -1163,8 +1167,8 @@ test "Vision JSON parsers tolerate arbitrary bounded bytes" {
     });
 }
 
-test "every saved input of the vision_json fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vision_json);
+test "every saved input of the vision_json fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vision_json, vision_json_buffer_bytes);
 }
 
 test "Vision request parsing preserves ordered ids and bounded focus" {

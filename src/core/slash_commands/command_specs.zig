@@ -31,6 +31,7 @@ pub const TopLevelKind = enum {
     replay,
     workspace,
     config,
+    theme,
     completion,
     hook,
     mod,
@@ -114,11 +115,23 @@ pub const SubcommandDoc = struct {
     /// The `<key>` is one `fx config set` changes, so completion offers only
     /// those keys.
     settable_key: bool = false,
+    /// Short words that run the same job, such as `ls` for `list`. Help and
+    /// completion show only the full word.
+    aliases: []const []const u8 = &.{},
 
     /// The word itself: `set` in `set <key> <value>`.
     pub fn name(self: SubcommandDoc) []const u8 {
         const end = std.mem.findScalar(u8, self.usage, ' ') orelse self.usage.len;
         return self.usage[0..end];
+    }
+
+    /// Whether `word` names this subcommand, by its word or an alias.
+    pub fn matches(self: SubcommandDoc, word: []const u8) bool {
+        if (std.mem.eql(u8, word, self.name())) return true;
+        for (self.aliases) |alias| {
+            if (std.mem.eql(u8, word, alias)) return true;
+        }
+        return false;
     }
 
     /// Whether the argument after the word is a setting key.

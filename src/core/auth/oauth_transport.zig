@@ -80,8 +80,9 @@ pub const Response = struct {
     disposition: Disposition,
     /// Owned bytes allocated with the allocator passed to `Provider.execute`.
     body: []u8,
-    /// The HTTP status, or 0 when the transport doesn't say. A caller that
-    /// takes any 2xx, as an RFC 7009 revocation does, reads it.
+    /// The HTTP status, or 0 when the transport doesn't say. Every transport
+    /// fx sends requests through sets it, so `redirected` sees each 3xx. A
+    /// caller that takes any 2xx, as an RFC 7009 revocation does, reads it.
     status: u16 = 0,
     /// Optional `DPoP-Nonce` response header, owned by `Response`.
     dpop_nonce: ?[]u8 = null,
@@ -96,6 +97,12 @@ pub const Response = struct {
             .disposition = .rejected,
             .body = &.{},
         };
+    }
+
+    /// True for a 3xx. No transport follows one, so its body is not the
+    /// answer of the endpoint fx asked, and a caller fails it unread.
+    pub fn redirected(self: Response) bool {
+        return self.status >= 300 and self.status <= 399;
     }
 
     /// Transfers ownership of `body` to the caller.

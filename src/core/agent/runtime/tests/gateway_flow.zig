@@ -762,9 +762,9 @@ test "processQueuedPrompt gates text-only images through the real Vision runtime
     defer vision_runtime.deinit();
     hooks.execute_delegate = vision_runtime.delegate();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.fast_mode = true;
     job.model = @constCast("zai/glm-5.2");
     job.prompt = @constCast("Describe the attached image.");
     job.images = &images;
@@ -2061,9 +2061,9 @@ test "processQueuedPrompt advertises historical Vision access without requiring 
     hooks.tool_registry = .{ .tools = test_support.vision_agent_test_tools[0..] };
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.first_call_tool_choice = .none;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.first_call_tool_choice = .none;
     job.model = @constCast("zai/glm-5.2");
     job.prompt = @constCast("Use prior image context if useful.");
     job.authorized_image_catalog = &catalog;
@@ -2104,10 +2104,10 @@ test "processQueuedPrompt preserves configured first choice for first unrestrict
     defer vision_runtime.deinit();
     hooks.execute_delegate = vision_runtime.delegate();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
-    config.first_call_tool_choice = .none;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.fast_mode = true;
+    job.agent_settings.first_call_tool_choice = .none;
     job.model = @constCast("zai/glm-5.2");
     job.prompt = @constCast("Describe the attached image.");
     job.images = &images;
@@ -2215,9 +2215,9 @@ test "processQueuedPrompt rereads historical authorized image through optional V
     defer vision_runtime.deinit();
     hooks.execute_delegate = vision_runtime.delegate();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.fast_mode = true;
     job.model = @constCast("zai/glm-5.2");
     job.prompt = @constCast("Use the prior image and read a file.");
     job.history = history[0..];
@@ -2304,9 +2304,9 @@ test "processQueuedPrompt keeps required Vision gate cancellation neutral" {
     hooks.tool_registry = .{ .tools = test_support.vision_agent_test_tools[0..] };
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.fast_mode = true;
     job.model = @constCast("zai/glm-5.2");
     job.prompt = @constCast("Describe the attached image.");
     job.images = &images;
@@ -2351,9 +2351,9 @@ test "processQueuedPrompt reports exact Vision outage tip and permits normal rec
     defer vision_runtime.deinit();
     hooks.execute_delegate = vision_runtime.delegate();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.fast_mode = true;
     job.model = @constCast("zai/glm-5.2");
     job.prompt = @constCast("Describe the attached image.");
     job.images = &images;
@@ -2406,9 +2406,9 @@ test "processQueuedPrompt classifies empty successful Vision provider response a
     defer vision_runtime.deinit();
     hooks.execute_delegate = vision_runtime.delegate();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.fast_mode = true;
     job.model = @constCast("zai/glm-5.2");
     job.prompt = @constCast("Describe the attached image.");
     job.images = &images;
@@ -2811,9 +2811,9 @@ test "processQueuedPrompt keeps one Vision permission decision across an interna
     defer vision_runtime.deinit();
     hooks.execute_delegate = vision_runtime.delegate();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.fast_mode = true;
     job.model = @constCast("zai/glm-5.2");
     job.prompt = @constCast("Describe the attached image.");
     job.images = &images;
@@ -3234,10 +3234,10 @@ test "processQueuedPrompt traces selected live controls without request payloads
     hooks.capability_overrides = &capability_overrides;
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
-    config.effort = types.ReasoningEffort.literal("max");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.fast_mode = true;
+    job.agent_settings.effort = types.ReasoningEffort.literal("max");
     job.model = @constCast("openai/gpt-5.6-sol");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -3273,9 +3273,9 @@ test "processQueuedPrompt omits Fast without catalog support" {
     hooks.capability_overrides = &capability_overrides;
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
-    config.effort = types.ReasoningEffort.literal("high");
+    const config = fixture.config();
+    fixture.settings.fast_mode = true;
+    fixture.settings.effort = types.ReasoningEffort.literal("high");
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
@@ -3487,9 +3487,9 @@ test "a GPT-6 turn keeps the session's first effort on the request, adds an upda
     hooks.capability_overrides = &overrides;
     var history = [_]HistoryTurn{turnThatAsked(types.ReasoningEffort.literal("high"))};
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("low");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
     job.model = @constCast(model);
     job.history = &history;
 
@@ -3524,9 +3524,9 @@ test "a GPT-6 turn at the default effort looks up the efforts the model lists, s
     hooks.capability_overrides = &resolved;
     var history = highThenLowHistory();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = .auto;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = .auto;
     job.model = @constCast(model);
     job.history = &history;
 
@@ -3565,9 +3565,9 @@ test "a GPT-6 turn whose model still lists no efforts after the lookup traces th
     hooks.capability_overrides = &unlisted;
     var history = highThenLowHistory();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = .auto;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = .auto;
     job.model = @constCast(model);
     job.history = &history;
 
@@ -3607,9 +3607,9 @@ test "a GPT-6 turn with no saved effort state traces nothing when the model list
     hooks.available_capability_overrides = &unlisted;
     hooks.capability_overrides = &unlisted;
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = .auto;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = .auto;
     job.model = @constCast(model);
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -3634,9 +3634,9 @@ fn runRefusedTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, history: 
     hooks.available_capability_overrides = &overrides;
     hooks.capability_overrides = &overrides;
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal(asked);
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal(asked);
     job.model = @constCast(model);
     job.history = history;
     try runFakePrompt(gateway, hooks, config, job);
@@ -3764,9 +3764,9 @@ test "a GPT-6 session saved with bound turns kept after fx's summary writes a ne
         } },
     };
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = effort("low");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = effort("low");
     job.model = @constCast(model);
     job.history = &history;
 
@@ -3882,9 +3882,9 @@ test "a GPT-6 compaction during the lower-effort resend after a cut reply names 
     hooks.capability_overrides = &overrides;
     var history = turnsAtHigh();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("medium");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("medium");
     job.model = @constCast(model);
     job.history = &history;
 
@@ -3921,9 +3921,9 @@ test "a GPT-6 compaction while a request goes again without its refused updates 
     hooks.compact_on_retrying = true;
     var history = turnsAtHigh();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("medium");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("medium");
     job.model = @constCast(model);
     job.history = &history;
 
@@ -3955,9 +3955,9 @@ test "a Claude turn sends its own effort on the request, with no update, and sav
     // A turn saved while the session was on GPT-6.
     var history = [_]HistoryTurn{turnThatAsked(types.ReasoningEffort.literal("high"))};
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("low");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
     job.model = @constCast(model);
     job.history = &history;
 
@@ -3986,9 +3986,9 @@ test "a GPT-6 resend after an empty cut reply sends the lowered effort alone, an
     hooks.capability_overrides = &overrides;
     var history = [_]HistoryTurn{turnThatAsked(types.ReasoningEffort.literal("high"))};
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("medium");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("medium");
     job.model = @constCast(model);
     job.history = &history;
 
@@ -4030,8 +4030,8 @@ fn runSwitchedSubagentTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, 
     var config = fixture.config();
     config.recovery_continue_flag = &continue_flag;
     config.origin = .subagent;
-    config.effort = types.ReasoningEffort.literal("low");
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
     job.model = @constCast(from);
     job.history = &history;
     try runFakePrompt(gateway, hooks, config, job);
@@ -4124,9 +4124,9 @@ test "a resumed GPT-6 request names the anchor its decision read, without the re
         } },
     };
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("high");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("high");
     job.model = @constCast(model);
     job.prompt = @constCast(session_runtime.resumed_request_prompt);
     job.resumed.request = .{};
@@ -4155,9 +4155,9 @@ test "a recovered GPT-6 turn sends the update its first attempt saved, not the e
     hooks.available_capability_overrides = &overrides;
     hooks.capability_overrides = &overrides;
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("low");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
     job.model = @constCast(model);
     job.history = &history;
 
@@ -4175,9 +4175,9 @@ test "a recovered GPT-6 turn sends the update its first attempt saved, not the e
     defer restored_hooks.deinit();
     restored_hooks.available_capability_overrides = &overrides;
     restored_hooks.capability_overrides = &overrides;
-    var restored_config = fixture.config();
-    restored_config.effort = types.ReasoningEffort.literal("xhigh");
+    const restored_config = fixture.config();
     var restored_job = fixture.job();
+    restored_job.agent_settings.effort = types.ReasoningEffort.literal("xhigh");
     restored_job.model = @constCast(model);
     restored_job.history = &history;
     restored_job.resumed.checkpoint = checkpoint;
@@ -4216,9 +4216,9 @@ test "a GPT-6 turn whose first request compacts decides its effort again against
     hooks.available_capability_overrides = &overrides;
     hooks.capability_overrides = &overrides;
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = effort("medium");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = effort("medium");
     job.model = @constCast(model);
     job.history = &history;
 
@@ -4266,12 +4266,13 @@ test "compaction writes the summary with the least reasoning each model accepts"
     hooks.available_capability_overrides = &overrides;
     hooks.capability_overrides = &overrides;
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = effort("xhigh");
+    const config = fixture.config();
     // Strict routing is the user's choice, so the fallback keeps it too.
     const only_bedrock = [_][]const u8{"bedrock"};
-    config.gateway_routing = .on(.gateway, &only_bedrock, true);
     var job = fixture.job();
+    job.agent_settings.provider_order = &only_bedrock;
+    job.agent_settings.provider_strict = true;
+    job.agent_settings.effort = effort("xhigh");
     job.model = @constCast(model);
     job.history = &history;
 
@@ -5889,6 +5890,182 @@ test "steering while a reply that ended in a provider error waits to resend join
     try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_AFTER_ERROR_FINISH");
 }
 
+test "steering while a failed request waits to resend keeps the wait and the try count" {
+    const alloc = std.testing.allocator;
+    const partial = [_][]const u8{"PARTIAL_BEFORE_WAIT"};
+    const failures = [_]FakeCompletion{
+        .{ .status = .too_many_requests, .err_body = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}" },
+        .{ .stream_error = error.ReadFailed },
+        .{ .chunks = &partial, .finish_reason = .provider_error, .provider_failure_cause = .rate_limited, .provider_failure_detail = "rate_limit_exceeded: retry later" },
+    };
+    for (failures) |failure| {
+        const steering = [_][]const u8{"STEER_DURING_WAIT"};
+        const completions = [_]FakeCompletion{ failure, steered_reply };
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_recovery_checkpoint = true;
+        var fixture = PromptFixture{};
+        // The request fails, and the person sends a message while fx waits
+        // to send it again.
+        hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+        hooks.immediate_steering_messages = &steering;
+        hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        var steps: StepCount = .{};
+        var observer = steps.observer();
+        hooks.observer = &observer;
+        var config = fixture.config();
+        config.agent_step_limit = 1;
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+
+        try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+        try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_DURING_WAIT");
+        // The message went with the module's own resend after its wait, as
+        // try 2, not as a new request's first try.
+        const resent_as_try_2 = for (hooks.route_recovery_statuses.items) |status| {
+            if (status.kind == .retrying and std.mem.endsWith(u8, status.text.slice(), "(try 2)")) break true;
+        } else false;
+        try std.testing.expect(resent_as_try_2);
+        try expectRecovered(&hooks, 2);
+        // Text the failed attempt wrote goes once, before the message.
+        const resent = gateway.request_bodies.items[1];
+        if (failure.chunks.len > 0) {
+            try expectBodyContainsInOrder(&gateway, 1, &.{ "PARTIAL_BEFORE_WAIT", "STEER_DURING_WAIT" });
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, resent, "PARTIAL_BEFORE_WAIT"));
+        }
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, resent, "STEER_DURING_WAIT"));
+        // The turn was saved with the message during the wait, in a save
+        // that goes before no send, so a crash then keeps the message.
+        const saved_in_wait = found: {
+            for (hooks.recovery_checkpoints.items) |checkpoint| {
+                if (checkpoint.outstanding_reservation) continue;
+                for (checkpoint.execution.steering) |steer| {
+                    if (std.mem.find(u8, steer.text, "STEER_DURING_WAIT") != null) break :found true;
+                }
+            }
+            break :found false;
+        };
+        try std.testing.expect(saved_in_wait);
+    }
+}
+
+test "steering while a refused login waits to resend keeps the wait and the try count" {
+    const alloc = std.testing.allocator;
+    const refused = "{\"error\":{\"message\":\"refused for now\"}}";
+    const steering = [_][]const u8{"STEER_DURING_REFUSED_WAIT"};
+    // The first send and its replay after a refresh that worked are both
+    // refused, so the request waits; the person sends a message then.
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = refused },
+        .{ .status = .unauthorized, .err_body = refused },
+        steered_reply,
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_tokens = &.{ "token-before", "token-before", "token-after", "token-after", "token-after" };
+    var fixture = PromptFixture{};
+    hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    var job = fixture.job();
+    job.credential_source = .fx_login;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 2, "STEER_DURING_REFUSED_WAIT");
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+    // The module's own resend after its wait carried the message, so the
+    // request recovered on its try 2, and the refused reason showed once.
+    try expectRecovered(&hooks, 2);
+    try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+}
+
+test "steering while a non-gateway request waits to resend saves the turn with the message" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_DURING_CODEX_WAIT"};
+    const completions = [_]FakeCompletion{
+        .{ .status = .too_many_requests, .err_body = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}" },
+        steered_reply,
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_checkpoint = true;
+    var fixture = PromptFixture{};
+    hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var job = fixture.job();
+    job.provider = .codex;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 1, "STEER_DURING_CODEX_WAIT");
+    // The message left the queue during the wait, so a crash then keeps it
+    // only through a save before the resend, with one send spent
+    // (`RULES.md` R3.4).
+    const saved = found: {
+        for (hooks.recovery_checkpoints.items) |checkpoint| {
+            if (checkpoint.consumed_provider_attempts != 1) continue;
+            for (checkpoint.execution.steering) |steer| {
+                if (std.mem.find(u8, steer.text, "STEER_DURING_CODEX_WAIT") != null) break :found true;
+            }
+        }
+        break :found false;
+    };
+    try std.testing.expect(saved);
+}
+
+test "steering while a sign-in wait's own resend failed takes the request's place" {
+    const alloc = std.testing.allocator;
+    const expired = "{\"error\":{\"message\":\"token expired\"}}";
+    const steering = [_][]const u8{"STEER_DURING_SIGN_IN_WAIT"};
+    // The login expired, so the request waits for a sign-in. The wait's own
+    // resend gets a 503, so it waits for the sign-in again, and the person
+    // sends a message: their answer, which takes the request's place.
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = expired },
+        .{ .status = .service_unavailable, .err_body = "{\"error\":{\"message\":\"try later\"}}" },
+        steered_reply,
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_tokens = &.{"token-before"};
+    hooks.credential_refresh_fail_force = true;
+    var fixture = PromptFixture{};
+    hooks.cancel_on_need_user = &fixture.cancel_flag;
+    // The wait after the resend failed, not the resend's own status.
+    hooks.cancel_on_need_user_attempt = 2;
+    hooks.cancel_on_need_user_text = "next try in";
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    var job = fixture.job();
+    job.credential_source = .fx_login;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 2, "STEER_DURING_SIGN_IN_WAIT");
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+    // A new request answered at once; the waiting one never resent with the
+    // message after another sign-in wait.
+    for (hooks.route_recovery_statuses.items) |status| try std.testing.expect(status.kind != .recovered);
+}
+
 test "steering that stops a reply on the wire joins its step, so a one-step turn answers it" {
     const alloc = std.testing.allocator;
     const steering = [_][]const u8{"STEER_MID_REPLY"};
@@ -6143,11 +6320,11 @@ test "a cancel before a resumed turn's first step still clears its checkpoint wh
         var fixture = PromptFixture{};
         var gateway = FakeGateway.init(alloc, &.{});
         defer gateway.deinit();
-        var config = fixture.config();
+        const config = fixture.config();
         var job = fixture.job();
         if (while_resolving) {
             hooks.cancel_on_capability_resolution = &fixture.cancel_flag;
-            config.effort = types.ReasoningEffort.literal("high");
+            job.agent_settings.effort = types.ReasoningEffort.literal("high");
             job.model = @constCast("provider/new-reasoning-model");
         } else fixture.cancel_flag.store(true, .seq_cst);
         job.resumed.checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
@@ -7122,9 +7299,9 @@ test "processQueuedPrompt resolves catalog capabilities for opaque effort" {
     hooks.capability_overrides = &capability_overrides;
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("future-tier");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("future-tier");
     job.model = @constCast("provider/new-reasoning-model");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -7159,10 +7336,10 @@ test "processQueuedPrompt traces why stale controls are omitted" {
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("stale-tier");
-    config.fast_mode = true;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("stale-tier");
+    job.agent_settings.fast_mode = true;
     job.model = @constCast("provider/no-live-controls");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -7197,9 +7374,9 @@ test "processQueuedPrompt prints no effort notice for an unlisted effort, whatev
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("stale-tier");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("stale-tier");
     job.model = @constCast("provider/\x1b[31mevil");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -7222,10 +7399,10 @@ fn runLaunchEffortTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, laun
     hooks.launch_effort_catalog_read = catalog_read;
     hooks.enable_interactive_notices = true;
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = launch;
-    config.effort_if_unlisted = session;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = launch;
+    job.agent_settings.effort_if_unlisted = session;
     job.model = @constCast("provider/three-levels");
     try runFakePrompt(gateway, hooks, config, job);
 }
@@ -7314,8 +7491,8 @@ test "a turn with no launch effort to check settles nothing" {
     hooks.launch_effort_catalog_read = true;
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = .literal("xhigh");
+    const config = fixture.config();
+    fixture.settings.effort = .literal("xhigh");
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
@@ -7338,9 +7515,9 @@ test "processQueuedPrompt sends the level a saved effort fits to, without a noti
     hooks.capability_overrides = &overrides;
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = effort("max");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = effort("max");
     job.model = @constCast("google/gemini-4-neon");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -7360,9 +7537,9 @@ test "processQueuedPrompt keeps an effort drop quiet when the Gateway catalog fa
     hooks.catalog_failure = .gateway_unavailable;
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("stale-tier");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("stale-tier");
     job.model = @constCast("provider/no-live-controls");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -7386,9 +7563,9 @@ test "processQueuedPrompt keeps an effort drop quiet when the Gateway catalog is
     hooks.capability_overrides = &overrides;
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("high");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("high");
     job.model = @constCast("provider/no-live-controls");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -7412,9 +7589,9 @@ test "processQueuedPrompt keeps an effort drop quiet when a catalog still loadin
     hooks.capability_overrides = &overrides;
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("high");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("high");
     job.model = @constCast("provider/no-live-controls");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -7434,9 +7611,9 @@ test "processQueuedPrompt prints no effort notice on Google, Codex, or Grok" {
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         var config = fixture.config();
-        config.effort = types.ReasoningEffort.literal("minimal");
         config.provider_capabilities = .{ .sends_output_limit = false };
         var job = fixture.job();
+        job.agent_settings.effort = types.ReasoningEffort.literal("minimal");
         job.provider = .google;
         job.model = @constCast("gemini-4-hydrogen");
 
@@ -7451,9 +7628,9 @@ test "processQueuedPrompt prints no effort notice on Google, Codex, or Grok" {
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         var config = fixture.config();
-        config.effort = types.ReasoningEffort.literal("minimal");
         config.provider_capabilities = .{};
         var job = fixture.job();
+        job.agent_settings.effort = types.ReasoningEffort.literal("minimal");
         job.provider = provider;
         job.model = @constCast("test-model");
 
@@ -7472,9 +7649,9 @@ test "processQueuedPrompt notifies once when fast mode drops on a failed catalog
     hooks.catalog_failure = .gateway_unavailable;
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.fast_mode = true;
     job.model = @constCast("provider/no-live-controls");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -7509,9 +7686,9 @@ test "processQueuedPrompt emits the fast-unavailable notice once across a multi-
         .execute_fn = ReadExecution.execute,
     };
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.fast_mode = true;
     job.model = @constCast("provider/no-live-controls");
     job.permission_mode = .auto;
 
@@ -7534,9 +7711,9 @@ test "processQueuedPrompt persists interruption when capability resolution retur
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     hooks.cancel_on_capability_resolution = &fixture.cancel_flag;
     defer hooks.deinit();
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("high");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("high");
     job.model = @constCast("provider/new-reasoning-model");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -7565,9 +7742,9 @@ test "processQueuedPrompt does not dispatch when cancellation follows capability
     hooks.capability_overrides = &capability_overrides;
     hooks.cancel_after_capability_resolution = &fixture.cancel_flag;
     defer hooks.deinit();
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("high");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("high");
     job.model = @constCast("provider/new-reasoning-model");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -7592,9 +7769,9 @@ test "processQueuedPrompt keeps exact model identity and emits Gateway Fast" {
     hooks.capability_overrides = &capability_overrides;
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.fast_mode = true;
     job.model = @constCast("zai/glm-5.2");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -7622,9 +7799,9 @@ test "processQueuedPrompt keeps directly selected fast model identity for portab
     hooks.capability_overrides = &capability_overrides;
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.effort = types.ReasoningEffort.literal("high");
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("high");
     job.model = @constCast("zai/glm-5.2-fast");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -7653,10 +7830,10 @@ test "processQueuedPrompt filters stale controls against each queued model" {
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         hooks.capability_overrides = &overrides;
         defer hooks.deinit();
-        var config = fixture.config();
-        config.fast_mode = true;
-        config.effort = types.ReasoningEffort.literal("xhigh");
+        const config = fixture.config();
         var job = fixture.job();
+        job.agent_settings.fast_mode = true;
+        job.agent_settings.effort = types.ReasoningEffort.literal("xhigh");
         job.model = @constCast("anthropic/claude-opus-4.8");
 
         try runFakePrompt(&gateway, &hooks, config, job);
@@ -7672,10 +7849,10 @@ test "processQueuedPrompt filters stale controls against each queued model" {
         defer gateway.deinit();
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
-        var config = fixture.config();
-        config.fast_mode = true;
-        config.effort = types.ReasoningEffort.literal("xhigh");
+        const config = fixture.config();
         var job = fixture.job();
+        job.agent_settings.fast_mode = true;
+        job.agent_settings.effort = types.ReasoningEffort.literal("xhigh");
         job.model = @constCast("anthropic/claude-sonnet-4.6");
 
         try runFakePrompt(&gateway, &hooks, config, job);
@@ -7689,9 +7866,9 @@ test "processQueuedPrompt filters stale controls against each queued model" {
 test "processQueuedPrompt filters captured Fast by model capability" {
     const alloc = std.testing.allocator;
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
-    config.effort = types.ReasoningEffort.literal("high");
+    const config = fixture.config();
+    fixture.settings.fast_mode = true;
+    fixture.settings.effort = types.ReasoningEffort.literal("high");
 
     {
         const completions = [_]FakeCompletion{.{ .content = "Done" }};
@@ -7751,9 +7928,7 @@ test "processQueuedPrompt provider payload follows queued model sync boundaries"
         defer gateway.deinit();
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
-        var config = fixture.config();
-        config.fast_mode = unsupported_job.agent_settings.fast_mode;
-        config.effort = unsupported_job.agent_settings.effort;
+        const config = fixture.config();
 
         try runFakePrompt(&gateway, &hooks, config, unsupported_job);
 
@@ -7784,9 +7959,7 @@ test "processQueuedPrompt provider payload follows queued model sync boundaries"
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         hooks.capability_overrides = &overrides;
         defer hooks.deinit();
-        var config = fixture.config();
-        config.fast_mode = supported_job.agent_settings.fast_mode;
-        config.effort = supported_job.agent_settings.effort;
+        const config = fixture.config();
 
         try runFakePrompt(&gateway, &hooks, config, supported_job);
 
@@ -9619,6 +9792,121 @@ fn expectShownText(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) !void
     return error.TestExpectedShownText;
 }
 
+test "processQueuedPrompt starts the notice of an unreadable tool call on a line of its own after open text" {
+    const alloc = std.testing.allocator;
+    const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};
+    const malformed: FakeCompletion = .{
+        .chunks = &.{"Let me read it."},
+        .content = "Let me read it.",
+        .tool_calls = &failed,
+        .finish_reason = .provider_error,
+        .finish_reason_raw = "MALFORMED_FUNCTION_CALL",
+    };
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, notice: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "the notice that asks again", .notice = "Asking it to try again.", .replies = &.{ malformed, .{ .content = "Read it." } } },
+        .{ .name = "the notice that ends the turn", .notice = "could not be read 3 times in a row", .replies = &.{ malformed, malformed, malformed } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var gateway = FakeGateway.init(alloc, case.replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        const notice_at = for (hooks.texts.items, 0..) |text, index| {
+            if (std.mem.find(u8, text, case.notice) != null) break index;
+        } else return error.TestExpectedShownText;
+        try std.testing.expect(notice_at > 0);
+        try std.testing.expectEqualStrings("\n", hooks.texts.items[notice_at - 1]);
+    }
+}
+
+test "processQueuedPrompt breaks an open line once before the Ultrafast notice and the notice after it" {
+    const alloc = std.testing.allocator;
+    const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};
+    const malformed: FakeCompletion = .{
+        .chunks = &.{"Let me read it."},
+        .content = "Let me read it.",
+        .tool_calls = &failed,
+        .finish_reason = .provider_error,
+        .finish_reason_raw = "MALFORMED_FUNCTION_CALL",
+    };
+    const cut_text: FakeCompletion = .{ .chunks = &.{"The first half"}, .content = "The first half", .finish_reason = .length };
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, notice: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "an unreadable tool call", .notice = "Asking it to try again.", .replies = &.{ malformed, .{ .content = "Read it." } } },
+        .{ .name = "cut text", .notice = "The reply reached", .replies = &.{ cut_text, .{ .content = ", and the second half." } } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var gateway = FakeGateway.init(alloc, case.replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        // A fake reply names no service tier, so Gateway never confirms Ultrafast.
+        fixture.settings.ultrafast_mode = true;
+        hooks.default_model_capabilities.supports_ultrafast_mode = true;
+        hooks.default_model_capabilities.supports_fast_mode = true;
+        var job = fixture.job();
+        job.model = @constCast("openai/gpt-6-astra");
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        const texts = hooks.texts.items;
+        const ultrafast_at = for (texts, 0..) |text, index| {
+            if (std.mem.startsWith(u8, text, "Ultrafast was requested")) break index;
+        } else return error.TestExpectedShownText;
+        try std.testing.expect(ultrafast_at > 0);
+        try std.testing.expectEqualStrings("\n", texts[ultrafast_at - 1]);
+        try std.testing.expect(ultrafast_at + 1 < texts.len);
+        try std.testing.expect(std.mem.find(u8, texts[ultrafast_at + 1], case.notice) != null);
+    }
+}
+
+test "processQueuedPrompt shows the unconfirmed Ultrafast notice when a reconciliation reply with text stops for review" {
+    const alloc = std.testing.allocator;
+    const starts = [_]ToolCall{toolCall("provider_publish_1", "provider_publish", "{}")};
+    const repeated = [_]ToolCall{toolCall("provider_publish_repeat", "provider_publish", "{}")};
+    const completions = [_]FakeCompletion{
+        .{
+            .streamed_tool_starts = &starts,
+            .stream_error_after_tool_starts = error.ReadFailed,
+        },
+        .{
+            .chunks = &.{"Reply sentinel."},
+            .content = "Reply sentinel.",
+            .tool_calls = &repeated,
+            .finish_reason = .provider_error,
+        },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.tool_registry = provider_publish_registry;
+    hooks.enable_recovery_checkpoint = true;
+    defer hooks.deinit();
+    const ultrafast_capabilities = [_]ModelCapabilityOverride{.{
+        .model = "openai/gpt-6-astra",
+        .capabilities = model_capabilities.resolveCapabilities("openai/gpt-6-astra", .{ .supports_ultrafast_mode = true }),
+    }};
+    hooks.capability_overrides = &ultrafast_capabilities;
+    var fixture = PromptFixture{};
+    // A fake reply names no service tier, so Gateway never confirms Ultrafast.
+    fixture.settings.ultrafast_mode = true;
+    var job = fixture.job();
+    job.model = @constCast("openai/gpt-6-astra");
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try expectShownText(&hooks, "Reply sentinel.");
+    try expectShownText(&hooks, "Ultrafast was requested");
+}
+
 test "processQueuedPrompt answers a malformed tool call at once with feedback and tools, then runs the next call" {
     const alloc = std.testing.allocator;
     const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};
@@ -9807,6 +10095,49 @@ test "processQueuedPrompt stops for review when uncertain tool reconciliation re
     const checkpoint = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
     try std.testing.expectEqual(session_codec.RecoveryToolState.uncertain, checkpoint.tool_state);
     try std.testing.expectEqual(@as(usize, 2), checkpoint.consumed_provider_attempts);
+}
+
+test "a provider-run search row ends when its result streams in, before the answer after it" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{.{
+        .id = "provider_search_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"fastest vector database\"}",
+        .provider_result = "{\"results\":[{\"title\":\"VectorDBBench\",\"url\":\"https://example.com\"}]}",
+        .provenance = .provider_executed,
+    }};
+    const completions = [_]FakeCompletion{.{
+        .chunks = &.{"I will search.\n"},
+        .streamed_tool_starts = &calls,
+        .streamed_provider_results = &calls,
+        .chunks_after_tool_starts = &.{"ANSWER_AFTER_SEARCH line.\n"},
+        .content = "I will search.\nANSWER_AFTER_SEARCH line.\n",
+        .tool_calls = &calls,
+        .finish_reason = .stop,
+    }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    // Rows after a live row stay out of terminal history, so the answer
+    // after the search reaches scrollback only once the search row ends
+    // (FXC-3544). The reply's end does not end the row a second time.
+    var finished: usize = 0;
+    var first_finished: ?usize = null;
+    var answer: ?usize = null;
+    for (hooks.log.items, 0..) |entry, index| {
+        if (std.mem.startsWith(u8, entry, "status:finished:")) {
+            finished += 1;
+            if (first_finished == null) first_finished = index;
+        }
+        if (answer == null and std.mem.find(u8, entry, "ANSWER_AFTER_SEARCH") != null) answer = index;
+    }
+    try std.testing.expectEqual(@as(usize, 1), finished);
+    try std.testing.expect(first_finished.? < answer.?);
 }
 
 test "processQueuedPrompt preserves a confirmed provider tool result across recovery" {
@@ -10551,8 +10882,8 @@ test "processQueuedPrompt drops provider option fast after three provider errors
     hooks.capability_overrides = &overrides;
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
+    const config = fixture.config();
+    fixture.settings.fast_mode = true;
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
@@ -10580,8 +10911,8 @@ fn runFastPrompt(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps) !void {
     }};
     hooks.capability_overrides = &overrides;
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
+    const config = fixture.config();
+    fixture.settings.fast_mode = true;
     try runFakePrompt(gateway, hooks, config, fixture.job());
 }
 
@@ -10672,8 +11003,8 @@ test "processQueuedPrompt preserves fast mode after a streamed rate limit" {
     var fixture = PromptFixture{};
     var job = fixture.job();
     job.model = @constCast("fixture/model");
-    var config = fixture.config();
-    config.fast_mode = true;
+    const config = fixture.config();
+    job.agent_settings.fast_mode = true;
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
@@ -10698,8 +11029,8 @@ test "processQueuedPrompt keeps provider option fast after one HTTP failure" {
     hooks.capability_overrides = &overrides;
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.fast_mode = true;
+    const config = fixture.config();
+    fixture.settings.fast_mode = true;
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
@@ -11326,9 +11657,9 @@ test "processQueuedPrompt preserves the fallback route until selection changes a
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         hooks.enable_recovery_checkpoint = true;
         defer hooks.deinit();
-        var config = fixture.config();
-        config.fast_mode = true;
+        const config = fixture.config();
         var job = fixture.job();
+        job.agent_settings.fast_mode = true;
         job.model = @constCast("zai/glm-5.2");
         job.credential_source = .fx_login;
         job.account_id = @constCast("acct_1");
@@ -11354,9 +11685,9 @@ test "processQueuedPrompt preserves the fallback route until selection changes a
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         hooks.enable_recovery_checkpoint = true;
         defer hooks.deinit();
-        var config = fixture.config();
-        config.fast_mode = false;
+        const config = fixture.config();
         var job = fixture.job();
+        job.agent_settings.fast_mode = false;
         job.model = @constCast("zai/glm-5.2");
         job.credential_source = .fx_login;
         job.account_id = @constCast("acct_1");
@@ -13954,10 +14285,10 @@ test "processQueuedPrompt dropping Fast retries the same exact model" {
     defer hooks.deinit();
     var fixture = PromptFixture{};
     var config = fixture.config();
-    config.fast_mode = true;
-    config.effort = types.ReasoningEffort.literal("high");
     config.gateway_retry_count = 1;
     var job = fixture.job();
+    job.agent_settings.fast_mode = true;
+    job.agent_settings.effort = types.ReasoningEffort.literal("high");
     job.model = @constCast("zai/glm-5.2");
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -14075,8 +14406,8 @@ test "processQueuedPrompt uses configured tool choice only for first call" {
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.first_call_tool_choice = .none;
+    const config = fixture.config();
+    fixture.settings.first_call_tool_choice = .none;
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
@@ -15557,6 +15888,141 @@ test "processQueuedPrompt joins an answer cut at its output limit with the reply
     );
 }
 
+test "processQueuedPrompt starts the notice for a dropped tool call on a line of its own after the reply's preamble" {
+    const alloc = std.testing.allocator;
+    const preamble = "I'll write numbers.txt in a single write_file call.";
+    const completions = [_]FakeCompletion{
+        .{
+            .chunks = &.{preamble},
+            .content = preamble,
+            .finish_reason = .length,
+            .usage = .{ .output_tokens = 32_768, .reasoning_tokens = 8_636 },
+        },
+        .{ .content = "Wrote it in smaller steps." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    const notice = for (hooks.texts.items, 0..) |text, index| {
+        if (std.mem.find(u8, text, "before its tool call was complete. Asking the model to do it in smaller steps.") != null) break index;
+    } else return error.TestExpectedShownText;
+    try std.testing.expect(notice > 0);
+    try std.testing.expectEqualStrings("\n", hooks.texts.items[notice - 1]);
+}
+
+test "processQueuedPrompt adds no line before the notice when the reply's text ended its line or a tool start came after it" {
+    const alloc = std.testing.allocator;
+    const cut_start = [_]ToolCall{toolCall("call_cut", "write_file", "{}")};
+    const Case = struct { first: FakeCompletion };
+    const cases = [_]Case{
+        .{ .first = .{
+            .chunks = &.{"Plan:\n"},
+            .content = "Plan:\n",
+            .finish_reason = .length,
+            .usage = .{ .output_tokens = 32_768, .reasoning_tokens = 8_636 },
+        } },
+        .{ .first = .{
+            .chunks = &.{"Writing numbers.txt now."},
+            .content = "Writing numbers.txt now.",
+            .streamed_tool_starts = &cut_start,
+            .finish_reason = .length,
+        } },
+    };
+    for (cases) |case| {
+        const completions = [_]FakeCompletion{ case.first, .{ .content = "Wrote it in smaller steps." } };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        const notice = for (hooks.texts.items, 0..) |text, index| {
+            if (std.mem.find(u8, text, "before its tool call was complete. Asking the model to do it in smaller steps.") != null) break index;
+        } else return error.TestExpectedShownText;
+        const before = try std.mem.concat(alloc, u8, hooks.texts.items[0..notice]);
+        defer alloc.free(before);
+        try std.testing.expect(std.mem.endsWith(u8, before, "\n"));
+        try std.testing.expect(!std.mem.endsWith(u8, before, "\n\n"));
+    }
+}
+
+test "processQueuedPrompt tells the host a cut reply's next answer is new, but not continued text" {
+    const alloc = std.testing.allocator;
+    const dropped_call: FakeCompletion = .{
+        .chunks = &.{"I'll write numbers.txt in a single write_file call."},
+        .content = "I'll write numbers.txt in a single write_file call.",
+        .finish_reason = .length,
+        .usage = .{ .output_tokens = 32_768, .reasoning_tokens = 8_636 },
+    };
+    const cut_text: FakeCompletion = .{
+        .chunks = &.{"The first half of the answer"},
+        .content = "The first half of the answer",
+        .finish_reason = .length,
+    };
+    // A cut reply with nothing to show or run: fx asks the model to act now,
+    // and the answer it was continuing stays open (`tests/tla/agent_runtime/OutputLimit.tla` PartsAfter).
+    const cut_empty: FakeCompletion = .{
+        .finish_reason = .length,
+        .usage = .{ .output_tokens = 32_768, .reasoning_tokens = 32_768 },
+    };
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, answer_break: bool };
+    const cases = [_]Case{
+        .{ .name = "dropped tool call", .answer_break = true, .replies = &.{ dropped_call, .{ .content = "Wrote it in smaller steps." } } },
+        .{ .name = "cut text", .answer_break = false, .replies = &.{ cut_text, .{ .content = ", and the second half." } } },
+        .{ .name = "cut text, then an empty cut", .answer_break = false, .replies = &.{ cut_text, cut_empty, .{ .content = ", and the second half." } } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var gateway = FakeGateway.init(alloc, case.replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(case.replies.len, gateway.request_bodies.items.len);
+        try std.testing.expectEqual(case.answer_break, logIndex(&hooks, "text:answer_break") != null);
+    }
+}
+
+test "processQueuedPrompt starts the notice on a line of its own after text and a cut start of a tool it does not know" {
+    const alloc = std.testing.allocator;
+    // A name outside the registry, as an MCP tool called by its own name: its
+    // start shows no row and ends no line.
+    const cut_start = [_]ToolCall{toolCall("call_cut", "echo_from_server", "{}")};
+    const completions = [_]FakeCompletion{
+        .{
+            .chunks = &.{"Calling the echo tool now."},
+            .content = "Calling the echo tool now.",
+            .streamed_tool_starts = &cut_start,
+            .finish_reason = .length,
+        },
+        .{ .content = "Echoed it." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    const notice = for (hooks.texts.items, 0..) |text, index| {
+        if (std.mem.startsWith(u8, text, "The reply reached")) break index;
+    } else return error.TestExpectedShownText;
+    const before = try std.mem.concat(alloc, u8, hooks.texts.items[0..notice]);
+    defer alloc.free(before);
+    try std.testing.expect(std.mem.endsWith(u8, before, "Calling the echo tool now.\n"));
+}
+
 test "processQueuedPrompt ends the turn on the third reply in a row cut before any tool call, with every part" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
@@ -15639,6 +16105,59 @@ test "processQueuedPrompt shows a short cut part that waited for the language ch
     for (hooks.assistant_sources.items) |text| rest += std.mem.count(u8, text, "and more text here.");
     try std.testing.expectEqual(@as(usize, 1), rest);
     try std.testing.expectEqualStrings("Beta. and more text here.", hooks.finish_assistant_text.?);
+}
+
+test "processQueuedPrompt draws a cut part that waited for the language check, on its own line before the notice" {
+    const alloc = std.testing.allocator;
+    const cut_write = [_]ToolCall{toolCall("call_cut", "write_file", "{}")};
+    const cut_unknown = [_]ToolCall{toolCall("call_cut", "echo_from_server", "{}")};
+    const Case = struct { drawn: []const u8, first: FakeCompletion, conflicting_history: bool = false };
+    const cases = [_]Case{
+        // Under five letters, a part is still held for the reply language
+        // check when the limit cuts it.
+        .{ .drawn = "OK.\n", .first = .{
+            .chunks = &.{"OK."},
+            .content = "OK.",
+            .streamed_tool_starts = &cut_write,
+            .finish_reason = .length,
+        } },
+        .{ .drawn = "Beta.\n", .first = .{ .chunks = &.{"Beta."}, .content = "Beta.", .finish_reason = .length } },
+        // After a turn in another language, the whole reply is held until it
+        // completes; its last line is still open when the limit cuts it.
+        .{ .drawn = "Calling the echo tool now.\n", .conflicting_history = true, .first = .{
+            .chunks = &.{ "# Heading\n", "Calling the echo tool now." },
+            .content = "# Heading\nCalling the echo tool now.",
+            .streamed_tool_starts = &cut_unknown,
+            .finish_reason = .length,
+        } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.drawn});
+        const completions = [_]FakeCompletion{ case.first, .{ .content = "Done in smaller steps." } };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var prompt = "Please write a short note about the weather today in plain English.".*;
+        var history = [_]HistoryTurn{.{ .assistant = .{
+            .user = .{ .text = @constCast("Answer in Chinese.") },
+            .assistant = @constCast("我会先检查锁文件和依赖清单。"),
+        } }};
+        var job = fixture.job();
+        job.prompt = &prompt;
+        if (case.conflicting_history) job.history = &history;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        const notice = for (hooks.texts.items, 0..) |text, index| {
+            if (std.mem.startsWith(u8, text, "The reply reached")) break index;
+        } else return error.TestExpectedShownText;
+        const before = try std.mem.concat(alloc, u8, hooks.texts.items[0..notice]);
+        defer alloc.free(before);
+        try std.testing.expect(std.mem.endsWith(u8, before, case.drawn));
+        try std.testing.expect(!std.mem.endsWith(u8, before, "\n\n"));
+    }
 }
 
 test "processQueuedPrompt keeps a cut reply's text as its own reply once tools run after it" {

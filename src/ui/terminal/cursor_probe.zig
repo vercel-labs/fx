@@ -381,10 +381,19 @@ pub const Parser = struct {
     }
 };
 
-pub fn queryBytes(protocol: Protocol) []const u8 {
+const synchronized_update_begin = "\x1b[?2026h";
+const synchronized_update_end = "\x1b[?2026l";
+const private_query = "\x1b7\x1b[1G\x1b[?6n\x1b[2G\x1b[?6n\x1b8";
+const ansi_tagged_query = "\x1b7\x1b[1G\x1b[6n\x1b[2G\x1b[6n\x1b8";
+
+/// The query's bytes. Its cursor moves go inside a synchronized update only
+/// when `synchronized`, the same setting every frame follows
+/// (`TranscriptRuntime.sync_updates_enabled`), so `FX_SYNC_UPDATES=0` keeps
+/// mode 2026 off the wire.
+pub fn queryBytes(protocol: Protocol, synchronized: bool) []const u8 {
     return switch (protocol) {
-        .private => "\x1b[?2026h\x1b7\x1b[1G\x1b[?6n\x1b[2G\x1b[?6n\x1b8\x1b[?2026l",
-        .ansi_tagged => "\x1b[?2026h\x1b7\x1b[1G\x1b[6n\x1b[2G\x1b[6n\x1b8\x1b[?2026l",
+        .private => if (synchronized) synchronized_update_begin ++ private_query ++ synchronized_update_end else private_query,
+        .ansi_tagged => if (synchronized) synchronized_update_begin ++ ansi_tagged_query ++ synchronized_update_end else ansi_tagged_query,
     };
 }
 
@@ -817,15 +826,24 @@ test "tagged ANSI late-response window suspends for paste and still discards the
 test "tagged ANSI query synchronizes transient cursor moves" {
     try std.testing.expectEqualStrings(
         "\x1b[?2026h\x1b7\x1b[1G\x1b[6n\x1b[2G\x1b[6n\x1b8\x1b[?2026l",
-        queryBytes(.ansi_tagged),
+        queryBytes(.ansi_tagged, true),
     );
 }
 
 test "private query synchronizes transient cursor moves" {
     try std.testing.expectEqualStrings(
         "\x1b[?2026h\x1b7\x1b[1G\x1b[?6n\x1b[2G\x1b[?6n\x1b8\x1b[?2026l",
-        queryBytes(.private),
+        queryBytes(.private, true),
     );
+}
+
+test "a query with synchronized updates off sends no mode 2026" {
+    for ([_]Protocol{ .ansi_tagged, .private }) |protocol| {
+        const bytes = queryBytes(protocol, false);
+        try std.testing.expect(std.mem.find(u8, bytes, "2026") == null);
+        // The same cursor moves and questions, without the bracket.
+        try std.testing.expectEqualStrings(queryBytes(protocol, true)["\x1b[?2026h".len .. queryBytes(protocol, true).len - "\x1b[?2026l".len], bytes);
+    }
 }
 
 test "one-shot cursor response parser finds a response with leading and trailing bytes" {

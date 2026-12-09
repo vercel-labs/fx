@@ -305,6 +305,7 @@ pub const TurnFinalizationGuard = struct {
         if (finished_prompt) |finished| {
             var qualified_finished = finished;
             qualified_finished.terminal_outcome = outcome;
+            qualified_finished.turn_id = self.turn_id;
             try self.deps.push_event(self.deps.ctx, .{ .finish_prompt = qualified_finished });
         }
     }
