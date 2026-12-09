@@ -102,12 +102,14 @@ class Facts:
     # line and the name; a field's name or a name after a dot is not one.
     uses: tuple[tuple[int, str], ...] = ()
     starts: tuple[StartCall, ...] = ()
-    # Each @field call: its line, and each field name its second argument can
-    # give, as Zig decodes it (see zig_facts.zig's `fields`).
-    fields: tuple[tuple[int, tuple[str, ...]], ...] = ()
-    # Each switch: its line, and each name, a field's or a plain one, that
-    # its operand can end in (see zig_facts.zig's `switches`).
-    switches: tuple[tuple[int, tuple[str, ...]], ...] = ()
+    # Each @field call: its line, whether it is in a top-level test, and each
+    # field name its second argument can give, as Zig decodes it (see
+    # zig_facts.zig's `fields`).
+    fields: tuple[tuple[int, bool, tuple[str, ...]], ...] = ()
+    # Each switch: its line, whether it is in a top-level test, and each
+    # name, a field's or a plain one, that its operand can end in (see
+    # zig_facts.zig's `switches`).
+    switches: tuple[tuple[int, bool, tuple[str, ...]], ...] = ()
     calls: tuple[Call, ...] | None = None
     # Each named function: its first and last lines and its name. Read with
     # the calls.
@@ -273,8 +275,8 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
                 StartCall(number, bool(in_test), None if function is None else text(function), bool(testing), tuple(text(part) for part in parts))
                 for number, in_test, function, testing, parts in entry["starts"]
             ),
-            fields=tuple((number, tuple(text(name) for name in names)) for number, names in entry["fields"]),
-            switches=tuple((number, tuple(text(name) for name in names)) for number, names in entry["switches"]),
+            fields=tuple((number, bool(in_test), tuple(text(name) for name in names)) for number, in_test, names in entry["fields"]),
+            switches=tuple((number, bool(in_test), tuple(text(name) for name in names)) for number, in_test, names in entry["switches"]),
             calls=tuple(
                 Call(number, text(function), text(callee), tuple(text(arg) for arg in args))
                 for number, function, callee, args in entry["calls"]

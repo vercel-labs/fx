@@ -12121,6 +12121,16 @@ test "a crash report does not wait on a busy subagent on screen" {
     try expectCrashReportSkipsBusySubagent(true);
 }
 
+test "a /trace snapshot reads the MCP servers' statuses once, so its problems and its runtime context agree" {
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    trace_report.mcp_report_reads_for_test = 0;
+    var taken = try trace_report.snapshot(std.testing.allocator, &fixture.app);
+    defer taken.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), trace_report.mcp_report_reads_for_test);
+}
+
 /// Takes a `/trace` snapshot on a thread of its own, so a test can hold what
 /// the snapshot must not wait on (`BusySubagentCrash.hold`).
 const BusyTraceSnapshot = struct {
@@ -16669,8 +16679,8 @@ test "a wait card's Change model over the /login key entry drops its command lin
     refuser.name = try alloc.dupe(u8, "refuser");
     // `/login vercel api-key` opened its masked key field; its command line
     // stays in the composer while the field is open.
-    try app.input_runtime.textReplacementState().replace(alloc, "/login vercel api-key");
-    try app.input_runtime.picker.beginProviderPickerFlow(alloc, "vercel", "api-key", .api_key);
+    try app.input_runtime.textReplacementState().replace(alloc, "/login vercel api-key ");
+    app.input_runtime.picker.key_field_open = true;
     app.auth.picker_active = true;
     app.auth.picker_stage = .api_key;
 
@@ -16681,7 +16691,7 @@ test "a wait card's Change model over the /login key entry drops its command lin
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     // The pick gives back an empty composer, as Esc on the key field leaves it.
     try std.testing.expectEqualStrings("", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
-    try std.testing.expect(app.input_runtime.picker.provider_picker_stage == .provider);
+    try std.testing.expect(!app.input_runtime.picker.key_field_open);
 }
 
 test "a worker's model picker closes /status, /statusline, and /workspace, and sets the draft aside" {

@@ -1138,7 +1138,8 @@ describe("fx ask presentation", () => {
       sessions.push(session);
       await session.waitForText("__FX_EXIT_0__", TIMEOUT);
       const pane = await session.capturePane();
-      expect(pane).toMatch(/^● Couldn't run ls, printf · 3 invalid fields ✗$/m);
+      // The missing action and the profile and shell conflict, each once.
+      expect(pane).toMatch(/^● Couldn't run ls, printf · 2 invalid fields ✗$/m);
       expect(pane).toContain("I could not list the folder.");
     },
     TIMEOUT,
