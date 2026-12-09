@@ -38,8 +38,8 @@ pub const ToolActionInput = struct {
     command_placement: ?types.CommandPlacement = null,
 };
 
-/// Formats a command action label with its non-local placement suffix (`"on remote"`,
-/// `"on isolated"`). Local or unplaced runs keep `base_label` unchanged.
+/// Formats a command action label with its non-local placement suffix (`"on remote"`).
+/// Local or unplaced runs keep `base_label` unchanged.
 /// Returned slices either borrow `base_label` or live in `alloc`.
 pub fn formatCommandPlacementLabel(
     alloc: Allocator,
