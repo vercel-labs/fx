@@ -1952,6 +1952,32 @@ fn acquireTimedAdvisoryLockFile(
     existing: LockFileMode,
 ) !TimedAdvisoryLock {
     const file = try openOrCreatePrivateLockFile(dir, name, existing);
+    return lockOpenedFile(file, deadline_ms, cancel_flag, ops);
+}
+
+/// `acquireTimedAdvisoryLock` on a lock file that is already there, or null when there is none: it never makes one, for
+/// a writer that must leave no file behind.
+pub fn acquireTimedAdvisoryLockIfPresent(dir: *VerifiedDir, name: []const u8, deadline_ms: u64) !?TimedAdvisoryLock {
+    try validateRelativeLeaf(name);
+    const file = dir.dir.openFile(getIo(), name, .{
+        .mode = .read_write,
+        .allow_directory = false,
+        .follow_symlinks = false,
+        .resolve_beneath = true,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        error.SymLinkLoop, error.IsDir, error.NotDir => return error.DurablePathUnsafe,
+        else => return err,
+    };
+    verifyPrivateRegularFile(file) catch |err| {
+        file.close(getIo());
+        return err;
+    };
+    return try lockOpenedFile(file, deadline_ms, null, .{});
+}
+
+/// Waits until `file` is locked or `deadline_ms` passes. Takes `file`: it is closed on every error.
+fn lockOpenedFile(file: std.Io.File, deadline_ms: u64, cancel_flag: ?*const std.atomic.Value(bool), ops: LockOps) !TimedAdvisoryLock {
     errdefer file.close(getIo());
 
     const started = ops.now_ms(ops.ctx);

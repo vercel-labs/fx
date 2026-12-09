@@ -30,6 +30,24 @@ const lock_deadline_ms: u64 = 2000;
 const backup_keep_count: usize = 5;
 const corrupt_keep_count: usize = 3;
 
+/// The store's writer lock, for the control-file guard's own put-back of `settings.json` in `profile_root`, taken only
+/// when `settings.lock` is already there, with the store's own wait. The guard never makes a file of the store's, so a
+/// put-back in a `--no-save` run writes nothing outside the guard's folder. Null when there is no lock file.
+pub fn lockIfPresent(profile_root: []const u8) !?io_mod.TimedAdvisoryLock {
+    var dir: io_mod.VerifiedDir = .{
+        .dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_root, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        },
+    };
+    defer dir.close();
+    return io_mod.acquireTimedAdvisoryLockIfPresent(&dir, "settings.lock", lock_deadline_ms) catch |err| switch (err) {
+        error.LockBusy => error.SettingsLockBusy,
+        error.LockUnsupported => error.SettingsLockUnsupported,
+        else => err,
+    };
+}
+
 pub const OpenMode = enum {
     read_only,
     writable,
@@ -593,30 +611,6 @@ pub const Store = struct {
             );
             return err;
         };
-    }
-
-    /// Writes `candidate`, the guard's put-back of the guarded keys, as settings.json, under the store's lock. It skips
-    /// the commit path on purpose: that path tells the guard a person's step wrote the file, and this write is the
-    /// guard's own put-back.
-    pub fn putBackGuardedKeys(self: *Store, alloc: Allocator, candidate: []const u8) !void {
-        if (self.mode != .writable or self.durable_home == null) return error.SettingsStoreUnavailable;
-        var lock = io_mod.acquireTimedAdvisoryLock(&self.durable_home.?, "settings.lock", lock_deadline_ms) catch |err| switch (err) {
-            error.LockBusy => return error.SettingsLockBusy,
-            error.LockUnsupported => return error.SettingsLockUnsupported,
-            else => return err,
-        };
-        defer lock.release();
-        var primary = try self.loadRawPrimary(alloc);
-        defer primary.deinit(alloc);
-        const existing = switch (primary) {
-            .absent => null,
-            .oversized => return error.SettingsPrimaryTooLarge,
-            .bytes => |bytes| bytes,
-        };
-        if (candidate.len > max_settings_bytes) return error.SettingsTooLarge;
-        if (existing) |bytes| self.createBackupBestEffort(alloc, bytes);
-        try io_mod.durableReplaceVerifiedWithOps(alloc, &self.durable_home.?, "settings.json", candidate, .{});
-        debug_trace.logf("config", "settings operation=control_file_put_back bytes={d} outcome=committed", .{candidate.len});
     }
 
     fn applyMutationImpl(

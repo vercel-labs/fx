@@ -952,13 +952,8 @@ pub const Guard = struct {
             },
             else => return err,
         };
-        if (item == .settings) {
-            if (self.config.writers.put_back_settings_fn) |write| {
-                try write(self.config.writers.context, self.gpa, restored);
-                return held_copy;
-            }
-        }
-        // `~/.claude/settings.json` has no writer in fx: write it in place, keeping its mode.
+        // Written here, keeping the file's mode, and never through the settings store, whose backups and lock file a
+        // put-back must not make: settings.json is under the store's lock when it has one (`Writers.lock_fn`).
         try io_mod.writeFileAtomic(self.gpa, path, restored);
         return held_copy;
     }

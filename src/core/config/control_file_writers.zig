@@ -1,6 +1,7 @@
-//! The owners' writers the control-file guard uses to put a file back: the trust file's writer lock
-//! (`hooks_host/trust.zig` `lockWriters`) and the settings store's put-back. Each surface that runs agents passes
-//! them to `control_files.start`, so the guard itself imports neither (`RULES.md` R1.7, R1.8).
+//! The owners' writer locks the control-file guard takes to put a file back: the trust file's
+//! (`hooks_host/trust.zig` `lockWriters`) and the settings store's, the latter only when its lock file is already there
+//! (`settings_store.lockIfPresent`). Each surface that runs agents passes them to `control_files.start`, so the guard
+//! itself imports neither (`RULES.md` R1.7, R1.8).
 
 const std = @import("std");
 const control_files = @import("../control_files/control_files.zig");
@@ -9,31 +10,45 @@ const io_mod = @import("../shared/io.zig");
 const settings_store = @import("settings_store.zig");
 
 pub fn writers() control_files.Writers {
-    return .{ .lock_fn = lockWriter, .put_back_settings_fn = putBackSettings };
+    return .{ .lock_fn = lockWriter };
 }
 
 /// The lock lives past this call until the guard releases it, so it is kept on the page allocator, not the caller's.
 const lock_allocator = std.heap.page_allocator;
 
 fn lockWriter(_: ?*anyopaque, alloc: std.mem.Allocator, item: control_files.Item, path: []const u8) anyerror!?control_files.Lock {
-    if (item != .hooks_trust) return null;
-    const held = try lock_allocator.create(hooks_host.trust.WriteLock);
-    errdefer lock_allocator.destroy(held);
-    held.* = try hooks_host.trust.lockWriters(alloc, path, hooks_host.folder_trust.trust_lock_wait_ms);
-    return .{ .context = held, .release_fn = releaseWriter };
+    switch (item) {
+        .hooks_trust => {
+            const held = try lock_allocator.create(hooks_host.trust.WriteLock);
+            errdefer lock_allocator.destroy(held);
+            held.* = try hooks_host.trust.lockWriters(alloc, path, hooks_host.folder_trust.trust_lock_wait_ms);
+            return .{ .context = held, .release_fn = releaseTrustWriter };
+        },
+        .settings => {
+            const folder = std.Io.Dir.path.dirname(path) orelse return null;
+            const lock = try settings_store.lockIfPresent(folder) orelse return null;
+            const held = lock_allocator.create(io_mod.TimedAdvisoryLock) catch |err| {
+                var unheld = lock;
+                unheld.release();
+                return err;
+            };
+            held.* = lock;
+            return .{ .context = held, .release_fn = releaseSettingsWriter };
+        },
+        else => return null,
+    }
 }
 
-fn releaseWriter(context: ?*anyopaque) void {
+fn releaseTrustWriter(context: ?*anyopaque) void {
     const held: *hooks_host.trust.WriteLock = @ptrCast(@alignCast(context.?));
     held.release();
     lock_allocator.destroy(held);
 }
 
-fn putBackSettings(_: ?*anyopaque, alloc: std.mem.Allocator, text: []const u8) anyerror!void {
-    const home = io_mod.homeDir() orelse return error.HomeNotSet;
-    var store = try settings_store.Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    try store.putBackGuardedKeys(alloc, text);
+fn releaseSettingsWriter(context: ?*anyopaque) void {
+    const held: *io_mod.TimedAdvisoryLock = @ptrCast(@alignCast(context.?));
+    held.release();
+    lock_allocator.destroy(held);
 }
 
 /// A home folder with `~/.fx/settings.json` holding `settings`, set as `HOME` for the test, with a guard started on it
@@ -104,4 +119,47 @@ test "a settings put-back keeps the person's text: their bytes when only guarded
     // back, with the person's own text for it.
     _ = try home.agentWrites(arena, "{\"experimental\":{\"hooks\":true},\"theme\":\"light\"}");
     try std.testing.expectEqualStrings("{\"experimental\":{ \"hooks\": false },\"theme\":\"light\"}", try home.readSettings(&buffer));
+}
+
+test "a settings put-back makes no file of the settings store's: no settings.lock and no backup" {
+    const alloc = std.testing.allocator;
+    const accepted = "{\"theme\":\"dark\"}";
+    const home = try TestHome.start(alloc, accepted);
+    defer home.finish(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    _ = control_files.check(arena, .turn_start);
+    const put = try home.agentWrites(arena, "{\"permission_mode\":\"full-access\",\"theme\":\"dark\"}");
+    try std.testing.expectEqual(control_files.NoticeAction.put_back, put.notices[0].action);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(accepted, try home.readSettings(&buffer));
+    const io = io_mod.getIo();
+    try std.testing.expectError(error.FileNotFound, home.tmp.dir.access(io, "home/.fx/settings.lock", .{}));
+    try std.testing.expectError(error.FileNotFound, home.tmp.dir.access(io, "home/.fx/backups", .{}));
+}
+
+test "a settings put-back waits on the store's writer lock only when settings.lock already exists" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const settings = try std.Io.Dir.path.join(alloc, &.{ root, "settings.json" });
+    defer alloc.free(settings);
+    const lock_fn = writers().lock_fn.?;
+
+    try std.testing.expect(try lock_fn(null, alloc, .settings, settings) == null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "settings.lock", .{}));
+
+    const made = try tmp.dir.createFile(io, "settings.lock", .{ .permissions = .fromMode(0o600) });
+    made.close(io);
+    const held = (try lock_fn(null, alloc, .settings, settings)) orelse return error.TestExpectedLock;
+    var other = try tmp.dir.openFile(io, "settings.lock", .{ .mode = .read_write });
+    defer other.close(io);
+    try std.testing.expect(!try other.tryLock(io, .exclusive));
+    held.release();
+    try std.testing.expect(try other.tryLock(io, .exclusive));
+    other.unlock(io);
 }

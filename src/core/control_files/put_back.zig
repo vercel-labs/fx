@@ -30,10 +30,9 @@ pub const KeyValue = struct {
 /// The owners' writers, passed in by each surface so this module never imports them (`RULES.md` R1.7, R1.8).
 pub const Writers = struct {
     context: ?*anyopaque = null,
-    /// Takes the writer lock the owner of `item` holds for every write, or returns null when the item has none.
+    /// Takes the writer lock the owner of `item` holds for every write, or returns null when the item has none or, for
+    /// settings.json, when its lock file is not there yet: a put-back never makes an owner's file.
     lock_fn: ?*const fn (?*anyopaque, std.mem.Allocator, items.Item, []const u8) anyerror!?Lock = null,
-    /// Writes `text` as `~/.fx/settings.json` through the settings store.
-    put_back_settings_fn: ?*const fn (?*anyopaque, std.mem.Allocator, []const u8) anyerror!void = null,
 };
 
 pub const Lock = struct {
