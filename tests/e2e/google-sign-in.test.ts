@@ -393,6 +393,68 @@ test("fx login google completes via loopback callback, verifies PKCE and code-ha
   expect(settings.models.google).toBe("gemini-4-neon");
 }, TIMEOUT);
 
+tmuxTest(
+  "TUI /provider google with Google accounts saved but none active says so and goes straight to sign-in",
+  async () => {
+    const home = createIsolatedTestHome("fx-google-tui-none-active-");
+    cleanups.push(() => cleanupIsolatedTestHome(home));
+    const stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const gateway = startFakeGateway([]);
+    cleanups.push(() => gateway.stop());
+    const google = startFakeGoogleOAuth({ email: "first@example.com", sub: "sub-first" });
+    cleanups.push(() => google.stop());
+    const signIn = async () => {
+      const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+      expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+      expect((await login.closePromise).code).toBe(0);
+    };
+    // A, then B, which becomes active; signing out of B leaves none active.
+    await signIn();
+    google.setAccount("second@example.com", "sub-second");
+    await signIn();
+    expect((await runFx(["logout", "google"], { cwd: REPO_ROOT, env: { HOME: home, ...google.env }, timeoutMs: TIMEOUT })).code).toBe(0);
+
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "test-gateway-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_AUTO_UPGRADE: "0",
+        ...google.env,
+      },
+      stderrPath,
+      width: 110,
+      height: 30,
+    });
+    cleanups.push(() => session.kill());
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("/provider");
+    await session.waitForPane((pane) => /^\s*google\s*$/m.test(pane), TIMEOUT);
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    const menu = await session.waitForPane((pane) => pane.includes("api-key · Gemini API key"), TIMEOUT);
+    expect(menu).toContain("plan    · No Google account active · Sign in with Google (AI Ultra)");
+    expect(menu).not.toContain("Google AI Ultra plan");
+    expect(menu).not.toContain("Sign out on this device");
+
+    await session.sendKeys("Enter");
+    const signInPane = await session.waitForPane(
+      (pane) => pane.includes("Continue with Google") || pane.includes("That credential is no longer available"),
+      TIMEOUT,
+    );
+    expect(signInPane).not.toContain("That credential is no longer available");
+    expect(signInPane).toContain("Sign in with Google (AI Ultra)");
+  },
+  TIMEOUT * 2,
+);
+
 test("fx login google on access_denied prints Sign-in was canceled. and keeps an earlier account", async () => {
   const home = createIsolatedTestHome("fx-google-cancel-");
   cleanups.push(() => cleanupIsolatedTestHome(home));

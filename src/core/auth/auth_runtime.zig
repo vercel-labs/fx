@@ -2367,6 +2367,10 @@ pub const google_plan_linked_details = [_][]const u8{
     "Manage access: https://myaccount.google.com/connections",
 };
 
+/// The Google plan row while Google accounts are saved but none is active:
+/// choosing it signs in, which picks the account to use.
+pub const google_plan_none_active_label = "No Google account active · Sign in with Google (AI Ultra)";
+
 pub const PickerView = struct {
     active: bool,
     available_sources: SourceSet,
@@ -2392,6 +2396,8 @@ pub const PickerView = struct {
     api_key_backend_label: []const u8 = credentials.stored_key_backend_label,
     google_plan_label: []const u8 = "",
     google_plan_current_label: []const u8 = "",
+    /// Google accounts are saved but none is active.
+    google_saved_without_active: bool = false,
 
     pub fn activeSourceLabel(self: PickerView) []const u8 {
         return sourceLabelOrMissing(self.active_source);
@@ -2399,14 +2405,14 @@ pub const PickerView = struct {
 
     pub fn googlePlanLabel(self: PickerView) []const u8 {
         if (!self.available_sources.contains(.google_subscription)) {
-            return "Sign in with Google (AI Ultra)";
+            return if (self.google_saved_without_active) google_plan_none_active_label else "Sign in with Google (AI Ultra)";
         }
         return if (self.google_plan_label.len > 0) self.google_plan_label else "Google AI Ultra plan";
     }
 
     pub fn googlePlanCurrentLabel(self: PickerView) []const u8 {
         if (!self.available_sources.contains(.google_subscription)) {
-            return "Sign in with Google (AI Ultra)";
+            return if (self.google_saved_without_active) google_plan_none_active_label else "Sign in with Google (AI Ultra)";
         }
         return if (self.google_plan_current_label.len > 0) self.google_plan_current_label else "Google AI Ultra plan · current";
     }
@@ -3714,6 +3720,7 @@ pub const Runtime = struct {
                 credentials.stored_key_backend_label,
             .google_plan_label = self.google_plan_label_buf[0..self.google_plan_label_len],
             .google_plan_current_label = self.google_plan_current_label_buf[0..self.google_plan_current_label_len],
+            .google_saved_without_active = self.google_saved_without_active,
         };
     }
 
@@ -4904,10 +4911,10 @@ test "host-managed runtime exposes authority without local credential state" {
     try std.testing.expectEqual(@as(usize, 0), runtime.source_inventory.count());
 }
 
-fn probeCredentialSource(raw_context: ?*anyopaque, _: Allocator, source: credentials.Source) !bool {
+fn probeCredentialSource(raw_context: ?*anyopaque, alloc: Allocator, source: credentials.Source) !bool {
     const self: *Runtime = @ptrCast(@alignCast(raw_context.?));
     if (self.auth_mode == .host_managed) return false;
-    return switch (credentials.sourcePresence(self.secret_store, source)) {
+    return switch (credentials.credentialPresence(alloc, self.secret_store, source)) {
         .present => true,
         .missing => false,
         .unavailable => error.CredentialStorageUnavailable,
@@ -5437,6 +5444,16 @@ test "a Google refresh for one account never redeems another account another fx 
         try std.testing.expectEqualStrings("fxsentinel-w1-refresh-A", saved.findAccount("sub-A").?.refresh_token);
         try std.testing.expectEqualStrings("fxsentinel-w1-refresh-B", saved.findAccount("sub-B").?.refresh_token);
     }
+}
+
+test "the Google plan row says no account is active and offers the sign-in while accounts are saved but none is active" {
+    const none_active: PickerView = .{ .active = true, .available_sources = .empty, .selected_choice = null, .active_source = null, .include_skip = false, .google_saved_without_active = true };
+    try std.testing.expectEqualStrings(google_plan_none_active_label, none_active.googlePlanLabel());
+    try std.testing.expectEqualStrings(google_plan_none_active_label, none_active.googlePlanCurrentLabel());
+    const none_saved: PickerView = .{ .active = true, .available_sources = .empty, .selected_choice = null, .active_source = null, .include_skip = false };
+    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", none_saved.googlePlanLabel());
+    const signed_in: PickerView = .{ .active = true, .available_sources = SourceSet.initOne(.google_subscription), .selected_choice = null, .active_source = null, .include_skip = false, .google_plan_label = "Google AI Ultra plan · a@example.com" };
+    try std.testing.expectEqualStrings("Google AI Ultra plan · a@example.com", signed_in.googlePlanLabel());
 }
 
 test "a Google request with accounts saved but none active says no Google account is active and how to choose one" {

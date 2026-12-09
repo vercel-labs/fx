@@ -796,6 +796,15 @@ pub fn sourcePresence(
     };
 }
 
+/// `sourcePresence`, except that Google accounts saved with none active read
+/// as missing: there is no Google plan login to use until the person picks
+/// one by signing in.
+pub fn credentialPresence(alloc: std.mem.Allocator, secret_store: host.SecretStore, source: Source) host.SecretStorePresence {
+    const presence = sourcePresence(secret_store, source);
+    if (source == .google_subscription and presence == .present and google_oauth.savedWithoutActive(alloc)) return .missing;
+    return presence;
+}
+
 /// Shared admission for reading a saved OAuth credential.
 pub fn requireSourceStorage(source: Source) error{CredentialStorageUnavailable}!void {
     if (!sourceRefreshable(source)) return;
@@ -2883,4 +2892,8 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
     }
     try std.testing.expectEqualStrings(no_active_google_account_message, missingGoogleCredentialMessage(alloc));
     try std.testing.expectEqualStrings(no_active_google_account_interactive_message, missingGoogleInteractiveMessage(alloc));
+    // The file is there, but no Google plan login is ready to use.
+    try std.testing.expectEqual(host.SecretStorePresence.present, sourcePresence(host.unavailable_secret_store, .google_subscription));
+    try std.testing.expectEqual(host.SecretStorePresence.missing, credentialPresence(alloc, host.unavailable_secret_store, .google_subscription));
+    try std.testing.expect(!(try sourceExists(alloc, host.unavailable_secret_store, .google_subscription)));
 }
