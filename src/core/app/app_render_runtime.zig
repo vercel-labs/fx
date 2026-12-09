@@ -5,6 +5,7 @@ const wait_card = @import("../agent/wait_card.zig");
 const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_commands = @import("app_commands.zig");
+const composer_menu = @import("composer_menu.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -991,6 +992,8 @@ pub fn Runtime(comptime App: type) type {
                 .pending_prompt_activity = pendingPromptActivityVisible(app),
                 .shown_wait = wait.shown(&waits, now_ms),
                 .wait_pending = wait.shown(&waits, now_ms) == null and wait.oldest(&waits) != null,
+                // Only once it lasts the grace: it keeps no row of its own before.
+                .background_wait = wait.shown(&.{backgroundWait(app)}, now_ms),
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
                 // A launch credential still loading must not flash "run /login".
@@ -1134,6 +1137,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagent_wait_since_ms = subagent_wait.since_ms,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
+                .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
@@ -1498,11 +1502,7 @@ pub fn Runtime(comptime App: type) type {
             switch (terminal_transition) {
                 .none => {},
                 .restore_normal_screen => {
-                    if (!question_active and approval == null and
-                        (settingsMenuActive(app) or helpMenuActive(app) or
-                            skillsMenuActive(app) or modelMenuActive(app) or
-                            sessionMenuActive(app, agent) or forkMenuActive(app, agent) or effortMenuActive(app) or agentsMenuActive(app)))
-                    {
+                    if (!question_active and approval == null and footerMenuTakesFrame(app, agent)) {
                         app.shell.render_requests.request(.footer);
                     }
                     return .{ .inline_render = .{
@@ -1511,7 +1511,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             }
 
-            if (!question_active and approval == null and (settingsMenuActive(app) or helpMenuActive(app) or skillsMenuActive(app) or modelMenuActive(app) or sessionMenuActive(app, agent) or forkMenuActive(app, agent) or effortMenuActive(app) or agentsMenuActive(app))) {
+            if (!question_active and approval == null and footerMenuTakesFrame(app, agent)) {
                 if (try app_lifecycle.closeFullTranscriptIfActive(
                     app.alloc,
                     &app.terminal,
@@ -2431,11 +2431,6 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        fn sessionMenuActive(_: *const App, agent: *const AppAgent) bool {
-            if (comptime agents.hasAgentField(App, "session_persistence")) return agent.session_persistence.session_picker.active;
-            return false;
-        }
-
         fn agentsMenuActive(app: *const App) bool {
             if (comptime !@hasField(App, "instances")) return false;
             return app.instances.agents_menu.open;
@@ -2468,16 +2463,6 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        fn helpMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "input_runtime")) return app.input_runtime.help_menu.active;
-            return false;
-        }
-
-        fn effortMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "input_runtime")) return app.input_runtime.effort_menu.active;
-            return false;
-        }
-
         fn settingsMenuActive(app: *const App) bool {
             if (comptime @hasField(App, "input_runtime")) return app.input_runtime.settings_menu.active;
             return false;
@@ -2487,29 +2472,42 @@ pub fn Runtime(comptime App: type) type {
             return modelMenuActive(app) and !settingsMenuActive(app);
         }
 
+        /// Whether the footer shows a menu that a frame redraws after an
+        /// approval's screen and that closes the full transcript: any menu
+        /// that holds the composer, a `$` skill list on screen, or the fork
+        /// menu.
+        pub fn footerMenuTakesFrame(app: *const App, agent: *const AppAgent) bool {
+            if (composer_menu.Menus(App).active(app, agent) != null) return true;
+            return skillsMenuActive(app) or forkMenuActive(app, agent);
+        }
+
+        /// Whether a menu, panel, or picker is open, so an auto-restart waits:
+        /// any menu that holds the composer, the panels a typed command
+        /// opens, a `$` skill list on screen, the fork menu, or the sign-in
+        /// picker.
         pub fn anyMenuOrPickerActive(app: *const App, agent: *const AppAgent) bool {
-            if (comptime @hasField(App, "input_runtime")) {
-                if (comptime @hasDecl(@FieldType(App, "input_runtime"), "hasActiveMenu")) {
-                    if (app.input_runtime.hasActiveMenu()) return true;
-                } else {
-                    if (helpMenuActive(app) or effortMenuActive(app) or settingsMenuActive(app)) return true;
-                }
-            }
-            if (modelMenuActive(app) or
-                skillsMenuActive(app) or
-                sessionMenuActive(app, agent) or
-                forkMenuActive(app, agent) or
-                agentsMenuActive(app))
-            {
-                return true;
-            }
-            if (comptime @hasField(App, "mcp")) {
-                if (app.mcp.host_menu.active) return true;
-            }
+            if (composer_menu.Menus(App).active(app, agent) != null) return true;
+            if (panelActive(app) or skillsMenuActive(app) or forkMenuActive(app, agent)) return true;
             if (comptime @hasField(App, "auth")) {
                 if (comptime @hasDecl(@FieldType(App, "auth"), "pickerView")) {
                     if (app.auth.pickerView().active) return true;
                 }
+            }
+            return false;
+        }
+
+        fn panelActive(app: *const App) bool {
+            if (comptime !@hasField(App, "input_runtime")) return false;
+            const input = &app.input_runtime;
+            const Input = @TypeOf(app.input_runtime);
+            if (comptime @hasField(Input, "statusline_menu")) {
+                if (input.statusline_menu.active) return true;
+            }
+            if (comptime @hasField(Input, "info_panel")) {
+                if (input.info_panel.active) return true;
+            }
+            if (comptime @hasField(Input, "workspace_menu")) {
+                if (input.workspace_menu.active) return true;
             }
             return false;
         }
@@ -2529,6 +2527,14 @@ pub fn Runtime(comptime App: type) type {
             activeRenderRequests(app).request(reason);
         }
 
+        /// fx's own wait that no agent holds: the MCP servers it connects in
+        /// the background (`app_mcp_runtime.State.connectingWait`). The
+        /// activity row shows it only when nothing else takes the row.
+        pub fn backgroundWait(app: *App) ?wait.Wait {
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@FieldType(App, "mcp"), "connectingWait")) return null;
+            return app.mcp.connectingWait();
+        }
+
         pub fn eventLoopCallbacks(app: *App) event_loop.EventLoopCallbacks {
             return .{
                 .ctx = @ptrCast(app),
@@ -2539,6 +2545,7 @@ pub fn Runtime(comptime App: type) type {
                 .commit_frame = App.loopCommitFrame,
                 .poll_timeout_ms = if (comptime @hasDecl(App, "loopPollTimeoutMs")) App.loopPollTimeoutMs else null,
                 .owed_output_handle = if (comptime @hasDecl(App, "loopOwedOutputHandle")) App.loopOwedOutputHandle else null,
+                .collected_delivery_ended = if (comptime @hasDecl(App, "loopCollectedDeliveryEnded")) App.loopCollectedDeliveryEnded else null,
             };
         }
     };

@@ -58,6 +58,7 @@ import {
   shellWord,
   tmuxStatus,
   turnSettled,
+  answeredToolRun,
 } from "./tmux-helpers";
 import { directTmuxCalls } from "./tmux-call-scan";
 
@@ -264,11 +265,11 @@ tmuxTest("the launched process PID skips a shell that runs the pane command as a
         await Bun.sleep(25);
       }
     }
-    const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
     expect(name.split("/").at(-1)).toBe("sleep");
     // The pane's direct child is the watcher shell, not the command.
     const panePid = session.panePid();
-    const paneChild = parseSingleChildPid(execFileSync("pgrep", ["-P", String(panePid)], { encoding: "utf8" }), panePid);
+    const paneChild = parseSingleChildPid(execFileSync("pgrep", ["-P", String(panePid)], { encoding: "utf8", timeout: 10_000 }), panePid);
     expect(paneChild).not.toBe(pid);
   } finally {
     await session.kill();
@@ -324,7 +325,7 @@ tmuxTest("a test that times out does not leave its tmux server or pane process a
     });
     const { name, pane } = JSON.parse(readFileSync(report, "utf8")) as { name: string; pane: number };
     expect(tmuxStatus(["has-session", "-t", name], { stdio: "pipe", server: socketName })).not.toBe(0);
-    const paneState = spawnSync("ps", ["-o", "stat=", "-p", String(pane)], { encoding: "utf8" }).stdout.trim();
+    const paneState = answeredToolRun(spawnSync("ps", ["-o", "stat=", "-p", String(pane)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pane}`).stdout.trim();
     expect(paneState === "" || paneState.startsWith("Z")).toBe(true);
   } finally {
     try {

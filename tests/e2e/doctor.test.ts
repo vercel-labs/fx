@@ -8,7 +8,7 @@ import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
-import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { answeredToolRun, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 
 const MODEL = "fake/doctor-model";
@@ -123,7 +123,8 @@ async function doctor(r: Root, environment: Record<string, string>, args: string
 
 /** Processes whose command line contains `marker`. */
 function running(marker: string): string {
-  return spawnSync("/usr/bin/pgrep", ["-f", marker]).stdout.toString().trim();
+  const run = spawnSync("/usr/bin/pgrep", ["-f", marker], { timeout: 10_000 });
+  return answeredToolRun(run, `pgrep -f ${marker}`).stdout.toString().trim();
 }
 
 /** An fx login with no team, which loads only the public model list. */
@@ -445,6 +446,17 @@ describe("fx doctor areas", () => {
     writeFileSync(join(project.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj1: { command: "/bin/true" } } }));
     const projectText = await doctor(project, env(project, { HOME: undefined }), ["mcp"]);
     expect(projectText.stdout).toContain("\nMCP servers\n  ! mcp        1 MCP server was not checked: HOME is not set to an absolute path\n               fix: set HOME, then run fx doctor mcp again\n");
+
+    // A config issue beside them is its own line, and does not stand in for
+    // the servers that were not checked.
+    const mixed = makeRoot();
+    writeFileSync(join(mixed.workspace, ".mcp.json"), JSON.stringify({
+      mcpServers: { proj1: { command: "/bin/true" }, proj2: { command: "/bin/true" }, bad1: { type: "http", url: "http://example.com/mcp" } },
+    }));
+    const mixedJson = JSON.parse((await doctor(mixed, env(mixed, { HOME: undefined }), ["mcp", "--json"])).stdout);
+    expect(mixedJson.checks.map((check: any) => [check.name, check.status])).toEqual([["mcp_config", "fail"], ["mcp", "warn"]]);
+    expect(mixedJson.checks[0].detail).toContain(".mcp.json server 'bad1' was skipped");
+    expect(mixedJson.checks[1]).toMatchObject({ detail: "2 MCP servers were not checked: HOME is not set to an absolute path", fix: "set HOME, then run fx doctor mcp again" });
   }, TIMEOUT);
 
   test("--fix and --deep check sessions alone, unless other areas are named", async () => {

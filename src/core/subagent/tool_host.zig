@@ -832,15 +832,17 @@ pub const Runtime = struct {
     };
 
     /// Every subagent of the root, with its work phase and last outcome,
-    /// one that is closing too. `alloc` owns the listing: `/trace` passes an
-    /// arena, and this file's tests free it with `freeTraceChildren`.
-    pub fn traceChildren(self: *Runtime, alloc: Allocator) ![]TraceChild {
+    /// one that is closing too, for `/trace` on the terminal's thread, which
+    /// must not wait: null while another thread holds this host's admission
+    /// lock or the registry. It reads the registry without its change lock,
+    /// which the registry allows, so it gets the last save. `alloc` owns the
+    /// listing: `/trace` passes an arena, and this file's tests free it with
+    /// `freeTraceChildren`.
+    pub fn tryTraceChildren(self: *Runtime, alloc: Allocator) !?[]TraceChild {
         // Admission before the registry, as everywhere in this host.
-        self.admission_mutex.lockUncancelable(io_mod.getIo());
+        if (!self.admission_mutex.tryLock()) return null;
         defer self.admission_mutex.unlock(io_mod.getIo());
-        var lock = self.managed.state_store.acquireLock();
-        defer lock.release();
-        var registry = try self.managed.state_store.load(alloc);
+        var registry = (try self.managed.state_store.tryLoad(alloc)) orelse return null;
         defer registry.deinit(alloc);
         const listing = try alloc.alloc(TraceChild, registry.children.len);
         var filled: usize = 0;
@@ -6669,8 +6671,9 @@ test "an open that leaves out more children than its notice lines names the firs
     const alloc = std.testing.allocator;
     const digest = "abababababababababababababababababababababababababababababababab";
     // How many children fx can't read, beside a writer it can: as many as
-    // the lines hold, and two more.
-    for ([_]usize{ max_unread_notices, max_unread_notices + 2 }) |count| {
+    // the lines hold, one more, the first count that needs the count line,
+    // and two more.
+    for ([_]usize{ max_unread_notices, max_unread_notices + 1, max_unread_notices + 2 }) |count| {
         var parent: child_state.TestParent = undefined;
         try parent.init(alloc);
         defer parent.deinit();
@@ -6727,8 +6730,11 @@ test "an open that leaves out more children than its notice lines names the firs
         const trace = try readTraceFile(alloc, trace_path);
         defer alloc.free(trace);
         if (named < count) {
-            try std.testing.expectEqualStrings("fx can't read what this session's log saved for 3 more of its subagents, so it left them out too. Their own logs are still saved.", told.texts.items[named]);
-            try std.testing.expect(std.mem.find(u8, trace, "unread notice counted children=3") != null);
+            const rest = count - named;
+            const counted = try arena.print("fx can't read what this session's log saved for {d} more of its subagents, so it left them out too. Their own logs are still saved.", .{rest});
+            try std.testing.expectEqualStrings(counted, told.texts.items[named]);
+            const traced = try arena.print("unread notice counted children={d}", .{rest});
+            try std.testing.expect(std.mem.find(u8, trace, traced) != null);
         } else try std.testing.expect(std.mem.find(u8, trace, "unread notice counted") == null);
         // The trace still names each child the load left out.
         for (0..count) |i| {
@@ -7259,7 +7265,7 @@ test "trace children show each subagent's work phase, last outcome, and closing"
     defer runtime.deinit();
 
     {
-        const traced = try runtime.traceChildren(alloc);
+        const traced = (try runtime.tryTraceChildren(alloc)).?;
         defer Runtime.freeTraceChildren(alloc, traced);
         try std.testing.expectEqual(@as(usize, 0), traced.len);
     }
@@ -7267,7 +7273,7 @@ test "trace children show each subagent's work phase, last outcome, and closing"
     try waitForRuns(&fixture, 1);
     const child_id = try reviewerId(runtime, arena);
     {
-        const traced = try runtime.traceChildren(alloc);
+        const traced = (try runtime.tryTraceChildren(alloc)).?;
         defer Runtime.freeTraceChildren(alloc, traced);
         try std.testing.expectEqual(@as(usize, 1), traced.len);
         try std.testing.expectEqualStrings(child_id, traced[0].id);
@@ -7279,7 +7285,7 @@ test "trace children show each subagent's work phase, last outcome, and closing"
     _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-2", null);
     try waitUntilQuiet(runtime);
     {
-        const traced = try runtime.traceChildren(alloc);
+        const traced = (try runtime.tryTraceChildren(alloc)).?;
         defer Runtime.freeTraceChildren(alloc, traced);
         try std.testing.expectEqual(@as(usize, 1), traced.len);
         try std.testing.expectEqual(child_state.Phase.idle, traced[0].phase);
@@ -7292,7 +7298,7 @@ test "trace children show each subagent's work phase, last outcome, and closing"
     {
         // The list drops a closing subagent at once; the trace keeps it,
         // marked, until it is gone from the registry.
-        const traced = try runtime.traceChildren(alloc);
+        const traced = (try runtime.tryTraceChildren(alloc)).?;
         defer Runtime.freeTraceChildren(alloc, traced);
         try std.testing.expect(traced.len <= 1);
         if (traced.len == 1) try std.testing.expect(traced[0].closing);
@@ -7305,7 +7311,7 @@ test "trace children show each subagent's work phase, last outcome, and closing"
         alloc.free(taken);
     }
     {
-        const traced = try runtime.traceChildren(alloc);
+        const traced = (try runtime.tryTraceChildren(alloc)).?;
         defer Runtime.freeTraceChildren(alloc, traced);
         try std.testing.expectEqual(@as(usize, 0), traced.len);
     }
@@ -7439,7 +7445,7 @@ test "a subagent whose close is not written yet stays out of the list and marked
         try std.testing.expectEqual(@as(usize, 0), listing.len);
     }
     {
-        const traced = try closing.runtime.traceChildren(alloc);
+        const traced = (try closing.runtime.tryTraceChildren(alloc)).?;
         defer Runtime.freeTraceChildren(alloc, traced);
         try std.testing.expectEqual(@as(usize, 1), traced.len);
         try std.testing.expectEqualStrings(closing.child_id, traced[0].id);
@@ -7447,7 +7453,7 @@ test "a subagent whose close is not written yet stays out of the list and marked
     }
     try closing.letCloseGo();
     {
-        const traced = try closing.runtime.traceChildren(alloc);
+        const traced = (try closing.runtime.tryTraceChildren(alloc)).?;
         defer Runtime.freeTraceChildren(alloc, traced);
         try std.testing.expectEqual(@as(usize, 0), traced.len);
     }
@@ -7539,7 +7545,7 @@ test "a close whose write fails keeps the subagent closing until then, and lists
         try std.testing.expectEqual(@as(usize, 1), listing.len);
     }
     {
-        const traced = try closing.runtime.traceChildren(alloc);
+        const traced = (try closing.runtime.tryTraceChildren(alloc)).?;
         defer Runtime.freeTraceChildren(alloc, traced);
         try std.testing.expectEqual(@as(usize, 1), traced.len);
         try std.testing.expect(!traced[0].closing);
@@ -8702,7 +8708,7 @@ fn sweepUnrecorded(fail_at: usize, stuck: *usize) !bool {
     runtime.admission_mutex.unlock(io_mod.getIo());
     try std.testing.expect(!listed);
     try std.testing.expect(!runtime.hasClosed());
-    const traced = try runtime.traceChildren(arena);
+    const traced = (try runtime.tryTraceChildren(arena)).?;
     try std.testing.expectEqual(@as(usize, 1), traced.len);
     try std.testing.expect(!traced[0].closing);
     const closed_again = try callTool(runtime, arena, .{ .close = .{ .agent = "reviewer" } }, "call-3b", null);

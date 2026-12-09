@@ -3619,13 +3619,15 @@ fn interactivePermissionRequest(
         );
         break :blk encoded.bytes;
     } else null;
+    const named = try tool_mcp_runtime.withToolName(input.mcp_runtime, arena, call);
     return .{
         .label = label_override orelse try tool_presentation.formatPermissionLabel(
             arena,
             input.tool_registry,
-            try tool_mcp_runtime.withToolName(input.mcp_runtime, arena, call),
+            named,
         ),
         .tool_arguments_preview = tool_arguments_preview,
+        .mcp_tool = permission_request.boundedMcpToolName(named.mcp_tool),
     };
 }
 
@@ -4926,6 +4928,18 @@ test "interactive dynamic MCP approval projects bounded terminal-safe arguments 
         .arguments_json = "{\"pattern\":\"*\"}",
     }, null);
     try std.testing.expectEqual(@as(?[]const u8, null), non_dynamic.tool_arguments_preview);
+    try std.testing.expectEqual(@as(?types.McpToolName, null), non_dynamic.mcp_tool);
+
+    // A call its host named carries the server and the tool's own name.
+    const named = try interactivePermissionRequest(input, arena, .{
+        .id = "named",
+        .name = "mcp_example",
+        .arguments_json = "{\"text\":\"hi\"}",
+        .mcp_tool = .{ .server = "example", .tool = "echo" },
+    }, null);
+    try std.testing.expectEqualStrings("example", named.mcp_tool.?.server);
+    try std.testing.expectEqualStrings("echo", named.mcp_tool.?.tool);
+    try std.testing.expectEqualStrings("{\"text\":\"hi\"}", named.tool_arguments_preview.?);
 
     const oversized = try arena.alloc(
         u8,

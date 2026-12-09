@@ -2,6 +2,8 @@ const std = @import("std");
 const profile_paths = @import("../shared/profile_paths.zig");
 const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
+const composer_menu = @import("composer_menu.zig");
+const ComposerMenu = composer_menu.ComposerMenu;
 const activity_status = @import("../output/activity_status.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
@@ -9,6 +11,7 @@ const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
+const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -85,16 +88,23 @@ else
 
 const mcp_unavailable_notice = "MCP servers are unavailable in this host; the embedding app provides MCP tools.";
 
-fn finish_trace_notice(app: anytype, entry_id: u32, tone: types.NoticeTone, body: []const u8) !void {
-    const notice: types.SemanticNotice = .{
-        .topic = "",
-        .tone = tone,
-        .body = body,
-    };
-    if (!try app.replaceDomainNotice(entry_id, notice)) {
-        _ = try app.appendDomainNotice(notice);
-    }
+fn write_trace_notice(app: anytype, tone: types.NoticeTone, body: []const u8) !void {
+    try app.writeDomainNotice(.{ .topic = "", .tone = tone, .body = body }, true);
     app.shell.render_requests.request(.transcript);
+}
+
+/// Where a finished `/trace` job left the trace, as its notice says it.
+fn traceDisposition(outcome: app_trace_job_runtime.Outcome) ?TraceReportDisposition {
+    return switch (outcome) {
+        .cancelled, .build_failed => null,
+        .write_failed => .unavailable,
+        .written => |written| if (written.copied)
+            .{ .copied_file = written.path }
+        else if (@import("builtin").target.os.tag == .macos)
+            .{ .copy_failed = written.path }
+        else
+            .{ .saved = written.path },
+    };
 }
 
 const TraceReportDisposition = union(enum) {
@@ -478,42 +488,47 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
+        /// Takes the trace's snapshot here, with reads that never wait, and
+        /// starts the job that runs git and `ps`, writes the file, and copies
+        /// it, off the terminal's thread (app_trace_job_runtime.zig, R2.1).
+        /// The tick shows its result (`collectTraceFacts`).
         fn handleTraceReport(app: *App) !void {
-            const progress_entry_id = try app.appendReplaceableDomainNotice(.{
-                .topic = "",
-                .tone = .neutral,
-                .body = "Preparing trace...",
-            });
-            app.shell.render_requests.request(.transcript);
-            try app.flushBeforeBlockingExternalWork();
-
-            const built = trace_report.build(app) catch {
-                try finish_trace_notice(app, progress_entry_id, .@"error", "Failed to build trace.");
+            if (comptime !@hasField(App, "trace_job")) return;
+            if (app.trace_job.running()) {
+                try write_trace_notice(app, .warning, "/trace is still running. Wait for it to finish.");
+                return;
+            }
+            // The job frees the snapshot on its own thread, so both use an allocator any thread may use.
+            const alloc = std.heap.c_allocator;
+            var taken = trace_report.snapshot(alloc, app) catch {
+                try write_trace_notice(app, .@"error", "Failed to build trace.");
                 return;
             };
-            defer app.alloc.free(built.bytes);
-
-            const builtin = @import("builtin");
-            const report_path: ?[]u8 = trace_report.writeFile(app.alloc, built.bytes) catch null;
-            defer if (report_path) |path| app.alloc.free(path);
-            const disposition: TraceReportDisposition = if (report_path) |path| blk: {
-                const copied = if (comptime @hasDecl(App, "clipboard"))
-                    app.clipboard().copy_file(app.alloc, path) catch false
-                else
-                    false;
-                if (copied) break :blk .{ .copied_file = path };
-                if (builtin.target.os.tag == .macos) break :blk .{ .copy_failed = path };
-                break :blk .{ .saved = path };
-            } else blk: {
-                break :blk .unavailable;
+            const clipboard = if (comptime @hasDecl(App, "clipboard")) app.clipboard() else host.unavailable_clipboard;
+            app.trace_job.start(alloc, taken, app_trace_job_runtime.traceSteps(clipboard)) catch |err| {
+                taken.deinit(alloc);
+                debug_trace.logf("core", "trace job could not start err={s}", .{@errorName(err)});
+                try write_trace_notice(app, .@"error", "Failed to build trace.");
+                return;
             };
-            const body = try format_trace_notice(app.alloc, disposition, built.crash);
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Shows how a finished `/trace` job ended. The tick calls it.
+        pub fn collectTraceFacts(app: *App) !void {
+            if (comptime !@hasField(App, "trace_job")) return;
+            const result = app.trace_job.finished() orelse return;
+            defer app.trace_job.finish();
+            app.shell.render_requests.request(.footer);
+            if (result.outcome == .build_failed) return write_trace_notice(app, .@"error", "Failed to build trace.");
+            const disposition = traceDisposition(result.outcome) orelse return;
+            const body = try format_trace_notice(app.alloc, disposition, result.crash);
             defer app.alloc.free(body);
             const tone: types.NoticeTone = switch (disposition) {
                 .copied_file, .saved => .neutral,
                 .copy_failed, .unavailable => .@"error",
             };
-            try finish_trace_notice(app, progress_entry_id, tone, body);
+            try write_trace_notice(app, tone, body);
         }
 
         fn commandQuit(ctx: *anyopaque) !void {
@@ -1444,36 +1459,35 @@ pub fn Handlers(comptime App: type) type {
             );
         }
 
-        noinline fn closeHelpMenuIfPresent(app: *App) void {
-            if (comptime @hasField(App, "input_runtime")) {
-                if (comptime @hasDecl(@TypeOf(app.input_runtime), "closeHelpMenu")) {
-                    _ = app.input_runtime.closeHelpMenu(app.alloc, "menu_replaced");
-                } else if (comptime @hasField(@TypeOf(app.input_runtime), "help_menu")) {
-                    app.input_runtime.help_menu.close();
-                }
-            }
-        }
-
         /// Closes every footer menu and panel so another one can take the
-        /// footer: the menus that search with the composer (`closeQueryMenus`),
-        /// a `$` skill list, help, and the panels a typed command opens.
+        /// footer: every menu that holds the composer (`closeComposerMenus`),
+        /// a `$` skill list, and the panels a typed command opens.
         pub fn closeFooterMenus(app: *App) void {
             const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
-            _ = closeQueryMenus(app, agent, "menu_replaced");
+            _ = closeComposerMenus(app, agent, "menu_replaced", .{});
             // A `$` skill list reads its query from the draft, so the text stays.
             if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-            closeHelpMenuIfPresent(app);
-            closeInlineCommandMenusIfPresent(app);
+            closePanelsIfPresent(app);
+        }
+
+        /// Closes the panels a typed command opens. They set nothing aside
+        /// and hold no query, so the composer keeps its text.
+        pub fn closePanelsIfPresent(app: *App) void {
+            if (comptime !@hasField(App, "input_runtime")) return;
+            const InputRuntime = @TypeOf(app.input_runtime);
+            if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
+            if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();
+            if (comptime @hasField(InputRuntime, "workspace_menu")) app.input_runtime.workspace_menu.close();
         }
 
         /// Closes the model picker that set the person's draft aside, because
-        /// another surface takes the composer (`closeQueryMenus`), and gives
+        /// another surface takes the composer (`closeComposerMenus`), and gives
         /// the draft back. What the composer still holds is the picker's
         /// query, or a Ctrl+P stage once its catalog closed, so it is dropped,
         /// with a trace when there is any. A picker opened for an agent's
         /// model lets go of that agent, so its card comes back. False when no
         /// picker holds a draft.
-        fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
+        pub fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
             if (comptime !@hasField(App, "input_runtime") or
                 !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
@@ -1490,97 +1504,112 @@ pub fn Handlers(comptime App: type) type {
             return app.input_runtime.giveBackModelPickerDraft(app.alloc);
         }
 
-        /// The menus `closeQueryMenus` closes, in its order; a trace names
-        /// each by its tag.
-        const QueryMenu = enum { settings, model, mcp, skills, sessions };
-
-        /// Closes the menu that searches with the composer, if one is open,
-        /// and clears its query once (`clearClosedMenuQuery`), so the surface
-        /// that replaces it never keeps the query as the draft: `/settings`,
-        /// `/model` and the Ctrl+P catalog, `/mcp`, a typed `/skills`, and
-        /// `agent`'s session picker, whose row's open is dropped too
-        /// (`tests/tla/session_picker/SessionOpen.tla` SwitchAway). A `$`
-        /// skill list is not one: its query is part of the draft. A model
-        /// picker that set the person's draft aside, Ctrl+P or the picker
-        /// opened for an agent's model, gives it back, so no menu closed here
-        /// leaves state behind. Every path
-        /// that replaces such a menu closes it here. True when one closed.
-        /// `agent` is the agent whose session picker counts, of any runtime's
-        /// agent type; an app without session pickers passes `{}`.
-        pub fn closeQueryMenus(app: *App, agent: anytype, reason: []const u8) bool {
-            // `/settings` can hold an open `/model` list, so more than one can close.
-            var closed: [std.enums.values(QueryMenu).len]QueryMenu = undefined;
-            var closed_count: usize = 0;
-            if (comptime @hasField(App, "input_runtime") and @hasField(@TypeOf(app.input_runtime), "settings_menu")) {
-                if (app.input_runtime.settings_menu.active) {
-                    app.input_runtime.settings_menu.close();
-                    closed[closed_count] = .settings;
-                    closed_count += 1;
-                }
-            }
-            if (comptime @hasField(App, "model_cache")) {
-                if (app.model_cache.menu.active) {
-                    app.model_cache.closeMenu();
-                    closed[closed_count] = .model;
-                    closed_count += 1;
-                }
-            }
-            if (comptime @hasField(App, "mcp") and
-                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
-                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
-            {
-                if (app.mcp.hostMenuActive()) {
-                    app.mcp.closeHostMenu();
-                    closed[closed_count] = .mcp;
-                    closed_count += 1;
-                }
-            }
-            if (comptime @hasField(App, "skills")) {
-                if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
-                    app.skills.closeMenu();
-                    closed[closed_count] = .skills;
-                    closed_count += 1;
-                }
-            }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                if (agent.session_persistence.session_picker.active) {
-                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
-                    closed[closed_count] = .sessions;
-                    closed_count += 1;
-                }
-            }
-            if (closed_count > 0) {
-                // Sized for all five names and their commas, so it always fits.
-                var names: [query_menu_names_max_len]u8 = undefined;
-                var len: usize = 0;
-                for (closed[0..closed_count], 0..) |menu, index| {
-                    const name = @tagName(menu);
-                    if (index > 0) {
-                        names[len] = ',';
-                        len += 1;
+        /// Closes `menu`, which holds the composer, so the surface that
+        /// replaces it never keeps its query as the draft, and gives back the
+        /// draft it set aside. Help, `/effort`, `/usage`, and the agent list
+        /// clear their own search as their draft comes back. The others clear
+        /// their query once (`clearClosedMenuQuery`) and give back the draft
+        /// they set aside (`giveBackQueryMenuDraft`): `/settings`, with a
+        /// `/model` list open inside it, `/model` and the Ctrl+P catalog,
+        /// `/mcp`, a typed `/skills`, and `agent`'s session picker, whose
+        /// row's open is dropped too (`tests/tla/session_picker/SessionOpen.tla`
+        /// SwitchAway). True when it closed.
+        pub fn closeComposerMenu(app: *App, agent: anytype, menu: ComposerMenu, reason: []const u8) bool {
+            switch (menu) {
+                .agents => {
+                    if (comptime !@hasDecl(App, "closeAgentsMenu")) return false;
+                    app.closeAgentsMenu();
+                },
+                .help => {
+                    if (comptime !inputRuntimeHas("help_menu")) return false;
+                    if (comptime @hasDecl(@TypeOf(app.input_runtime), "closeHelpMenu")) {
+                        _ = app.input_runtime.closeHelpMenu(app.alloc, reason);
+                    } else {
+                        app.input_runtime.help_menu.close();
                     }
-                    @memcpy(names[len..][0..name.len], name);
-                    len += name.len;
-                }
-                clearClosedMenuQuery(app, reason, names[0..len]);
-                _ = giveBackQueryMenuDraft(app, reason);
+                },
+                .effort => {
+                    if (comptime !inputRuntimeHas("effort_menu") or !@hasDecl(@FieldType(App, "input_runtime"), "cancelEffortMenu")) return false;
+                    _ = app.input_runtime.cancelEffortMenu(app.alloc, reason);
+                },
+                .usage => {
+                    if (comptime !inputRuntimeHas("usage_menu")) return false;
+                    closeUsageMenu(app, reason);
+                },
+                .settings => {
+                    if (comptime !inputRuntimeHas("settings_menu")) return false;
+                    app.input_runtime.settings_menu.close();
+                    const model_list = if (comptime @hasField(App, "model_cache")) app.model_cache.menu.active else false;
+                    if (comptime @hasField(App, "model_cache")) {
+                        if (model_list) app.model_cache.closeMenu();
+                    }
+                    clearQueryAndGiveBackDraft(app, reason, if (model_list) "settings,model" else "settings");
+                },
+                .model => {
+                    if (comptime !@hasField(App, "model_cache")) return false;
+                    app.model_cache.closeMenu();
+                    clearQueryAndGiveBackDraft(app, reason, "model");
+                    // The Ctrl+P catalog set the draft aside as a model picker.
+                    _ = giveBackModelPickerDraft(app, reason);
+                },
+                .mcp => {
+                    if (comptime !(@hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))) return false;
+                    app.mcp.closeHostMenu();
+                    clearQueryAndGiveBackDraft(app, reason, "mcp");
+                },
+                .skills => {
+                    if (comptime !@hasField(App, "skills")) return false;
+                    app.skills.closeMenu();
+                    clearQueryAndGiveBackDraft(app, reason, "skills");
+                },
+                .sessions => {
+                    if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
+                    clearQueryAndGiveBackDraft(app, reason, "sessions");
+                },
             }
-            // A model picker that set the person's draft aside (Ctrl+P, in its
-            // catalog or its inline stages, or the picker opened for an
-            // agent's model) closes here too, and the draft comes back once.
-            // Left set aside, the next key or paste would be dropped to bring
-            // it back (`settleModelPickerDraft`), and Ctrl+C would back out of
-            // a picker that is no longer open.
-            const gave_back = giveBackModelPickerDraft(app, reason);
-            return closed_count > 0 or gave_back;
+            return true;
         }
 
-        const query_menu_names_max_len = blk: {
-            const menus = std.enums.values(QueryMenu);
-            var total: usize = menus.len - 1;
-            for (menus) |menu| total += @tagName(menu).len;
-            break :blk total;
-        };
+        /// Closes the menus that hold `agent`'s composer but those that keep
+        /// their own draft (`composer_menu.own_draft_menus`), as the sign-in
+        /// picker opening and an agent switch do.
+        pub fn closeComposerMenusOf(app: *App, agent: anytype, reason: []const u8) void {
+            _ = closeComposerMenus(app, agent, reason, composer_menu.own_draft_menus);
+        }
+
+        fn inputRuntimeHas(comptime field: []const u8) bool {
+            return @hasField(App, "input_runtime") and @hasField(@FieldType(App, "input_runtime"), field);
+        }
+
+        fn clearQueryAndGiveBackDraft(app: *App, reason: []const u8, menu: []const u8) void {
+            clearClosedMenuQuery(app, reason, menu);
+            _ = giveBackQueryMenuDraft(app, reason);
+        }
+
+        /// Closes every menu that holds `agent`'s composer but those in
+        /// `keep`, in `ComposerMenu`'s order, and the agent list last, so the
+        /// draft it set aside comes back after the other queries are cleared.
+        /// A model picker that set the person's draft aside, Ctrl+P or the
+        /// picker opened for an agent's model, gives it back too, so no menu
+        /// closed here leaves state behind: left set aside, the next key or
+        /// paste would be dropped to bring it back (`settleModelPickerDraft`),
+        /// and Ctrl+C would back out of a picker that is no longer open. Every
+        /// path that replaces such a menu closes it here. True when one closed
+        /// or a picker gave its draft back. `agent` is the agent whose
+        /// session picker counts, of any runtime's agent type; an app without
+        /// session pickers passes `{}`.
+        pub fn closeComposerMenus(app: *App, agent: anytype, reason: []const u8, keep: composer_menu.ComposerMenuSet) bool {
+            const Menus = composer_menu.Menus(App);
+            var closed = false;
+            for (std.enums.values(ComposerMenu)) |menu| {
+                if (menu == .agents or keep.contains(menu)) continue;
+                if (Menus.isOpen(app, agent, menu) and closeComposerMenu(app, agent, menu, reason)) closed = true;
+            }
+            if (giveBackModelPickerDraft(app, reason)) closed = true;
+            if (!keep.contains(.agents) and Menus.isOpen(app, agent, .agents) and closeComposerMenu(app, agent, .agents, reason)) closed = true;
+            return closed;
+        }
 
         /// Clears the composer that a closed menu searched with, so its query
         /// is never kept as the draft. A draft the menu set aside when it
@@ -1616,17 +1645,6 @@ pub fn Handlers(comptime App: type) type {
                 app.input_runtime.entities.image_tokens.items.len,
             });
             return true;
-        }
-
-        fn closeInlineCommandMenusIfPresent(app: *App) void {
-            if (comptime @hasDecl(App, "closeAgentsMenu")) app.closeAgentsMenu();
-            if (comptime !@hasField(App, "input_runtime")) return;
-            const InputRuntime = @TypeOf(app.input_runtime);
-            if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
-            if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();
-            if (comptime @hasField(InputRuntime, "usage_menu")) closeUsageMenu(app, "command_menu_opened");
-            if (comptime @hasField(InputRuntime, "workspace_menu")) app.input_runtime.workspace_menu.close();
-            if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, "command_menu_opened");
         }
 
         fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
@@ -3558,7 +3576,7 @@ test "a typed /skills over the images a command kept searches with its own query
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items.len);
         try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.query_menu_draft.?.edit.input.items);
 
-        try std.testing.expect(Handlers(SkillsInstallReplayApp).closeQueryMenus(&app, {}, "escape"));
+        try std.testing.expect(Handlers(SkillsInstallReplayApp).closeComposerMenus(&app, {}, "escape", .{}));
         try std.testing.expect(!app.skills.menu.active);
         try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
