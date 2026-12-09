@@ -5,6 +5,7 @@ pub const StreamState = types.StreamState;
 const compaction_activity = @import("compaction_activity.zig");
 const turn_clock = @import("turn_clock.zig");
 const ActivityProjection = @import("activity_runtime.zig").ActivityProjection;
+const wait = @import("../wait/wait.zig");
 
 /// A compaction's own clock, which starts at zero whatever started it. The
 /// turn clock holds still meanwhile (`syncWaitingClock`), so the turn goes on
@@ -155,6 +156,25 @@ pub fn buildTurnLabel(buf: []u8, stream: StreamState, now_ms: i64) ?[]const u8 {
     return out.buffered();
 }
 
+/// The activity row for a wait the person can feel, such as
+/// `• Loading skills (2s)` or `• Connecting 2 MCP servers (1s)`: the wait's
+/// words (`Wait.writeWords`) and its seconds, with the thinking row's bullet
+/// and blink. Borrows `buf` or a static label.
+pub fn waitProjection(buf: []u8, shown: wait.Wait, now_ms: i64) ActivityProjection {
+    const label = writeWaitLabel(buf, shown, now_ms) catch "•";
+    return .{ .turn_thinking = .{ .label = label, .tone = .live } };
+}
+
+fn writeWaitLabel(buf: []u8, shown: wait.Wait, now_ms: i64) ![]const u8 {
+    var out: std.Io.Writer = .fixed(buf);
+    try out.writeAll("• ");
+    try shown.writeWords(&out);
+    try out.writeAll(" (");
+    try writeElapsed(&out, wait.seconds(shown, now_ms));
+    try out.writeByte(')');
+    return out.buffered();
+}
+
 pub const activity_blink_half_period_ms: i64 = 500;
 /// One displayed second of an activity clock spans exactly one on/off blink
 /// period, so the marker relights when the seconds digit advances.
@@ -162,6 +182,8 @@ pub const activity_clock_ms_per_second: i64 = 2 * activity_blink_half_period_ms;
 comptime {
     // The turn and compaction clocks count seconds in `turn_clock.zig`.
     std.debug.assert(activity_clock_ms_per_second == std.time.ms_per_s);
+    // A wait row repaints only on its beat, which is the blink's.
+    std.debug.assert(wait.row_edge_ms == activity_blink_half_period_ms);
 }
 
 fn turnMarks(stream: StreamState) turn_clock.Marks {

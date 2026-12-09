@@ -103,8 +103,8 @@ const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
-const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
-const mcp_call_bridge = @import("../mcp_host/mcp_call_bridge.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
+const mcp_call_bridge = @import("../tool_bridge/tool_bridge.zig").bridge;
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
@@ -128,7 +128,6 @@ const ToolExecutionResult = agent_runtime.ToolExecutionResult;
 const ToolPermissionDecision = types.ToolPermissionDecision;
 const WorkerEvent = worker_runtime.WorkerEvent;
 const WorkerRuntime = worker_runtime.WorkerRuntime;
-const McpHasToolFn = tool_mcp_runtime.HasToolFn;
 
 const ShellAction = enum {
     run,
@@ -172,6 +171,14 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         session_adapter.wakeCancelMarker();
     }
 
+    /// The close's last step: the terminal gets back what the presentation
+    /// set, as at the normal end, then fx ends by the signal. Async-signal-safe,
+    /// as both steps are (`tests/tla/theme/TerminalColors.tla` GivesBack).
+    fn closeFinish(sig: std.posix.SIG) callconv(.c) void {
+        ask_presentation.giveBackTerminal();
+        hooks_host.exitBySignal(sig);
+    }
+
     const Scope = struct {
         old_sigint_action: std.posix.Sigaction = undefined,
         old_sigterm_action: std.posix.Sigaction = undefined,
@@ -192,7 +199,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             };
             // Without the closer thread, fx still stops the hook groups and
             // ends by the signal, but saves nothing marked clean.
-            const finish: closer.Finish = hooks_host.exitBySignal;
+            const finish: closer.Finish = closeFinish;
             const close_action: std.posix.Sigaction = .{
                 .handler = .{ .handler = if (closer.start(finish)) closer.handler else finish },
                 .mask = std.posix.sigemptyset(),
@@ -883,10 +890,16 @@ const AskContext = struct {
     raw_has_output: bool = false,
     /// The answer on stdout was written last and did not end its line. A
     /// pipe can merge stdout and stderr, so runtime text on stderr starts a
-    /// line of its own then.
-    answer_line_open: bool = false,
+    /// line of its own then. Atomic: tool progress, command output, and the
+    /// MCP bridge write stderr from other tasks while the answer streams.
+    answer_line_open: std.atomic.Value(bool) = .init(false),
     has_model_output: bool = false,
+    /// A command's output on stderr left its line open. Guarded by
+    /// `command_output_mutex`, which also holds each write that changes it:
+    /// the command's worker task writes its output while the agent thread
+    /// ends commands.
     command_output_line_open: bool = false,
+    command_output_mutex: std.Io.Mutex = .init,
     assistant_output: std.ArrayList(u8) = .empty,
     final_output: std.ArrayList(u8) = .empty,
     final_source: std.ArrayList(u8) = .empty,
@@ -1434,9 +1447,14 @@ const AskContext = struct {
         try self.writeStdout(line);
     }
 
+    /// A pipe can merge stdout and stderr, so a stderr line that follows
+    /// an answer line left open starts a line of its own. The swap lets
+    /// only one writer add that break.
     fn writeStderr(self: *AskContext, text: []const u8) !void {
+        if (text.len > 0 and self.answer_line_open.swap(false, .acq_rel) and text[0] != '\n') {
+            try self.deps.write_stderr(self.deps.stderr_ctx, "\n");
+        }
         try self.deps.write_stderr(self.deps.stderr_ctx, text);
-        if (text.len > 0) self.answer_line_open = false;
     }
 
     /// The store's notice that converting a v1 session is slow (D61).
@@ -3446,7 +3464,7 @@ fn finishCliPermissionOutcome(
     if (outcome.decision != .permission_required) return outcome;
     const label = try tool_presentation.formatPlainAction(arena, .{
         .tool_registry = tool_ctx.tool_registry,
-        .call = call,
+        .call = try tool_runtime.withMcpToolName(tool_ctx, arena, call),
         .workspace_root = tool_ctx.workspace_root,
     });
     switch (outcome.requirement orelse .approval_required) {
@@ -3594,14 +3612,13 @@ fn cliContextPermissionPromptAllowed(ctx: *const AskContext) bool {
     );
 }
 
-fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = ctx.toolRegistry(),
-        .call = call,
+        .call = try withMcpToolName(ctx, arena, call),
         .workspace_root = ctx.workspace_root,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
         .command_placement = call.command_placement,
     });
 }
@@ -3623,48 +3640,61 @@ fn resolveCommandPlacement(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall
     return tool_admission.runCommandPlacement(ctx.toolContext().admissionInput(), arena, call);
 }
 
-fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (try tool_presentation.formatSubagentPlainAction(arena, call, .completed)) |line| return line;
+    const named = try withMcpToolName(ctx, arena, call);
+    if (try tool_presentation.formatMcpCallPlainAction(arena, ctx.toolRegistry(), named, .completed)) |line| return line;
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = ctx.toolRegistry(),
-        .call = call,
+        .call = named,
         .workspace_root = ctx.workspace_root,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
         .command_placement = call.command_placement,
     });
 }
 
-fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (try tool_presentation.formatSubagentPlainAction(arena, call, .{ .stopped = label })) |line| return line;
+    const named = try withMcpToolName(ctx, arena, call);
+    if (try tool_presentation.formatMcpCallPlainAction(arena, ctx.toolRegistry(), named, .{ .ended = label })) |line| return line;
     const action = try tool_presentation.formatPlainAction(arena, .{
         .tool_registry = ctx.toolRegistry(),
-        .call = call,
+        .call = named,
         .workspace_root = ctx.workspace_root,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
         .command_placement = call.command_placement,
     });
     return arena.print("{s}: {s}", .{ label, action });
 }
 
-fn lifecycleDynamicMcpToolAvailable(ctx: *AskContext, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
-    const capability = lifecycleDynamicMcpAvailability(ctx);
-    return dynamicMcpToolAvailable(ctx.toolRegistry(), name, advertised_dynamic_tool_names, capability.context, capability.has_tool, capability.access);
+/// `call`, with the names of the MCP tool it runs or opens from this run's
+/// catalog, so its lines name it in words. Lives in `arena`.
+fn withMcpToolName(ctx: *AskContext, arena: Allocator, call: ToolCall) Allocator.Error!ToolCall {
+    return tool_mcp_runtime.withToolName(mcpRuntime(ctx), arena, call);
 }
 
-fn lifecycleDynamicMcpAvailability(ctx: *AskContext) tool_mcp_runtime.RuntimeCapabilities {
-    if (ctx.mcp_host) |h| return h.catalog.runtimeCapabilities();
-    return .{};
+fn mcpRuntime(ctx: *AskContext) tool_mcp_runtime.RuntimeCapabilities {
+    return if (ctx.mcp_host) |h| h.catalog.runtimeCapabilities() else .{};
 }
 
-fn dynamicMcpToolAvailable(registry: tool_dispatch.Registry, name: []const u8, advertised_dynamic_tool_names: []const []const u8, mcp_ctx: ?*anyopaque, has_tool: ?McpHasToolFn, access: tool_mcp_runtime.Access) bool {
-    if (!tool_presentation.isAdvertisedDynamicMcpName(registry, name, advertised_dynamic_tool_names)) return false;
-    const raw_ctx = mcp_ctx orelse return false;
-    const has = has_tool orelse return false;
-    return has(raw_ctx, name, access);
+/// `event`, with the names of the MCP tool a starting call runs or opens
+/// from this run's catalog, as the TUI's worker names it, so the rows the
+/// terminal draws name the tool in words. Any other event as it is. The
+/// names live in `arena`.
+fn withMcpEventName(ctx: *AskContext, arena: Allocator, event: types.ToolLifecycleEvent) Allocator.Error!types.ToolLifecycleEvent {
+    var named = event;
+    switch (named) {
+        .provisional => |*started| if (started.mcp_tool == null) if (started.tool_name) |name| {
+            started.mcp_tool = try tool_mcp_runtime.callToolName(mcpRuntime(ctx), arena, .{ .id = started.id.call_id, .name = name, .arguments_json = started.arguments_json orelse "{}" });
+        },
+        .authoritative_started => |*started| if (started.mcp_tool == null) {
+            started.mcp_tool = try tool_mcp_runtime.callToolName(mcpRuntime(ctx), arena, .{ .id = started.id.call_id, .name = started.tool_name, .arguments_json = started.arguments_json orelse "{}" });
+        },
+        else => {},
+    }
+    return named;
 }
 
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -4197,14 +4227,14 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
             .quiet, .json, .stream_events, .raw => {},
         },
+        // The answer after a cut reply starts its own paragraph, as after a
+        // tool start (`pushToolLifecycle`).
+        .answer_break => if (ctx.raw_has_output) {
+            ctx.raw_boundary_pending = true;
+        },
         .operational, .turn_failure, .saved_reply => |text| switch (ctx.output_mode) {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
-            .quiet, .json, .stream_events, .raw => {
-                // No tool row ends the answer's line here, as it does in
-                // the terminal, so a cut tool start leaves it open.
-                if (ctx.answer_line_open and text.len > 0 and text[0] != '\n') try ctx.writeStderr("\n");
-                try ctx.writeStderr(text);
-            },
+            .quiet, .json, .stream_events, .raw => try ctx.writeStderr(text),
         },
     }
 }
@@ -4254,7 +4284,7 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
     }
     if (ctx.output_mode == .raw) try ctx.writeStdout(text);
     if (text.len == 0) return;
-    if (ctx.output_mode == .raw) ctx.answer_line_open = text[text.len - 1] != '\n';
+    if (ctx.output_mode == .raw) ctx.answer_line_open.store(text[text.len - 1] != '\n', .release);
     ctx.raw_has_output = true;
     var trailing: usize = 0;
     while (trailing < text.len and text[text.len - trailing - 1] == '\n') : (trailing += 1) {}
@@ -4267,7 +4297,9 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
 fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) {
-        try ctx.presenter.?.pushToolLifecycle(event);
+        var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
+        defer scratch.deinit();
+        try ctx.presenter.?.pushToolLifecycle(try withMcpEventName(ctx, scratch.allocator(), event));
     }
     switch (event) {
         .provisional => |provisional| if (!ctx.output_mode.isTerminal()) {
@@ -4775,7 +4807,10 @@ fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !
 
 fn pushCommandOutputComplete(raw_ctx: *anyopaque, _: ?types.ToolLifecycleId) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.output_mode.isTerminal() or !ctx.command_output_line_open) return;
+    if (ctx.output_mode.isTerminal()) return;
+    ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.command_output_mutex.unlock(io_mod.getIo());
+    if (!ctx.command_output_line_open) return;
     try ctx.writeStderr("\n");
     ctx.command_output_line_open = false;
 }
@@ -4813,6 +4848,8 @@ fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const 
 fn onCommandOutputChunk(raw_ctx: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, chunk: []const u8) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) return;
+    ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.command_output_mutex.unlock(io_mod.getIo());
     try ctx.writeStderr(chunk);
     if (chunk.len > 0) ctx.command_output_line_open = chunk[chunk.len - 1] != '\n';
 }
@@ -6527,35 +6564,36 @@ fn testPermissionRuleSet(alloc: Allocator, permission: []const u8, pattern: []co
     return rules;
 }
 
-test "CLI lifecycle action preserves dynamic MCP availability boundaries" {
-    const Fixture = struct {
-        calls: usize = 0,
-        available: bool = false,
-
-        fn hasTool(raw_ctx: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access) bool {
-            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
-            self.calls += 1;
-            return self.available;
+test "fx ask lines name an MCP tool by its server and name, never its alias" {
+    const Catalog = struct {
+        fn toolName(_: *anyopaque, _: Allocator, name: []const u8) Allocator.Error!?types.McpToolName {
+            return if (std.mem.eql(u8, name, "mcp___n___echo")) .{ .server = "ünï", .tool = "echo" } else null;
         }
     };
-    const alloc = std.testing.allocator;
-    const advertised = [_][]const u8{"mcp_lookup"};
-    var fixture = Fixture{};
-
-    const missing = dynamicMcpToolAvailable(builtin_tools.registry, "mcp_lookup", &advertised, @ptrCast(&fixture), Fixture.hasTool, .unrestricted);
-    try std.testing.expect(!missing);
-    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-    const missing_label = try tool_presentation.formatPlainAction(alloc, .{
-        .tool_registry = builtin_tools.registry,
-        .call = .{ .id = "missing", .name = "mcp_lookup", .arguments_json = "{}" },
-        .is_available_dynamic_mcp_tool = missing,
-    });
-    defer alloc.free(missing_label);
-    try std.testing.expectEqualStrings("Working: mcp_lookup", missing_label);
-
-    const builtin = dynamicMcpToolAvailable(builtin_tools.registry, "terminal", &.{"shell"}, @ptrCast(&fixture), Fixture.hasTool, .unrestricted);
-    try std.testing.expect(!builtin);
-    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var context: u8 = 0;
+    const runtime: tool_mcp_runtime.RuntimeCapabilities = .{ .context = &context, .tool_name = Catalog.toolName };
+    const registry = builtin_tools.registry;
+    const cases = [_]struct { call: ToolCall, line: []const u8 }{
+        .{ .call = .{ .id = "direct", .name = "mcp___n___echo", .arguments_json = "{}" }, .line = "Using ünï to echo" },
+        .{ .call = .{ .id = "run", .name = "toolbox", .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}" }, .line = "Using ünï to echo" },
+        .{ .call = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" }, .line = "Opening ünï to echo" },
+        // With no names, a guess from the alias.
+        .{ .call = .{ .id = "guess", .name = "mcp_fixture_echo", .arguments_json = "{}" }, .line = "Using Fixture to echo" },
+    };
+    for (cases) |case| {
+        const named = try tool_mcp_runtime.withToolName(runtime, arena, case.call);
+        const line = try tool_presentation.formatPlainAction(arena, .{ .tool_registry = registry, .call = named });
+        try std.testing.expectEqualStrings(case.line, line);
+    }
+    const direct = try tool_mcp_runtime.withToolName(runtime, arena, cases[0].call);
+    try std.testing.expectEqualStrings("Used ünï to echo", (try tool_presentation.formatMcpCallPlainAction(arena, registry, direct, .completed)).?);
+    try std.testing.expectEqualStrings("Couldn't use ünï to echo", (try tool_presentation.formatMcpCallPlainAction(arena, registry, direct, .{ .ended = "Failed" })).?);
+    try std.testing.expectEqualStrings("Didn't use ünï to echo · permission required", (try tool_presentation.formatMcpCallPlainAction(arena, registry, direct, .{ .ended = "Permission required" })).?);
+    // A built-in tool keeps its own line.
+    try std.testing.expect(try tool_presentation.formatMcpCallPlainAction(arena, registry, .{ .id = "read", .name = "read_file", .arguments_json = "{}" }, .completed) == null);
 }
 
 test "a chosen effort stands on a provider with no catalog, which leaves the resolver idle" {
@@ -6641,7 +6679,7 @@ test "fx ask deps validate malformed registered calls" {
 
     const deps = agentRuntimeDeps(&ctx);
     try deps.finalize_turn(deps.ctx, 8, .completed, null);
-    try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.pending().len);
     const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
     const texts = try validate(deps.ctx, alloc, .{
         .id = "fetch",
@@ -7005,7 +7043,7 @@ test "fx ask finalization fails every failed turn" {
         try deps.finalize_turn(deps.ctx, 8, case.outcome, case.disposition);
 
         try std.testing.expectEqual(case.expected_failed, ctx.failed);
-        try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.pending().len);
     }
 }
 
@@ -11148,6 +11186,128 @@ test "fx ask raw output still propagates prompt failure" {
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
 }
 
+/// The answer writer and a stderr writer on another task, such as tool
+/// progress or the MCP bridge, sharing one ask. The writers drop their bytes,
+/// so only the ask's own state is shared. A ThreadSanitizer build
+/// (`-Dsanitize-thread=true`) reports any of that state without
+/// synchronization.
+const AnswerLineRace = struct {
+    const rounds = 2000;
+
+    fn discard(_: ?*anyopaque, _: []const u8) anyerror!void {}
+
+    fn writeAnswer(ctx: *AskContext) void {
+        for (0..rounds) |_| writeRawAssistantBytes(ctx, "x") catch return;
+    }
+
+    fn writeProgress(ctx: *AskContext) void {
+        for (0..rounds) |_| ctx.writeStderr("Reading src/main.zig\n") catch return;
+    }
+};
+
+test "piped fx ask keeps the answer's open line safe for stderr writers on other tasks" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.write_stdout = AnswerLineRace.discard;
+    deps.write_stderr = AnswerLineRace.discard;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    const answer = try std.Thread.spawn(.{}, AnswerLineRace.writeAnswer, .{&ctx});
+    const progress = try std.Thread.spawn(.{}, AnswerLineRace.writeProgress, .{&ctx});
+    answer.join();
+    progress.join();
+
+    // The last answer byte leaves the line open; a later stderr line closes it.
+    try ctx.writeStderr("done\n");
+    try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
+}
+
+/// A command's output on its worker task and the end of that command on the
+/// agent thread, sharing one ask's open command output line. The writers
+/// drop their bytes. A ThreadSanitizer build reports the flag if its reads
+/// and writes are not held by one lock.
+const CommandLineRace = struct {
+    const rounds = 2000;
+
+    fn writeOutput(ctx: *AskContext) void {
+        for (0..rounds) |_| onCommandOutputChunk(ctx, null, .stdout, "partial line") catch return;
+    }
+
+    fn endCommands(ctx: *AskContext) void {
+        for (0..rounds) |_| pushCommandOutputComplete(ctx, null) catch return;
+    }
+};
+
+test "fx ask keeps a command's open output line safe for the command's worker task" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.write_stdout = AnswerLineRace.discard;
+    deps.write_stderr = AnswerLineRace.discard;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    const output = try std.Thread.spawn(.{}, CommandLineRace.writeOutput, .{&ctx});
+    const ends = try std.Thread.spawn(.{}, CommandLineRace.endCommands, .{&ctx});
+    output.join();
+    ends.join();
+
+    // The command's last chunk left its line open; its end closes it once.
+    try onCommandOutputChunk(&ctx, null, .stdout, "tail");
+    try std.testing.expect(ctx.command_output_line_open);
+    try pushCommandOutputComplete(&ctx, null);
+    try std.testing.expect(!ctx.command_output_line_open);
+    try pushCommandOutputComplete(&ctx, null);
+    try std.testing.expect(!ctx.command_output_line_open);
+}
+
+/// A stderr that refuses the first line break written to it and keeps the
+/// rest of the bytes.
+const FailFirstLineBreak = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    refused: bool = false,
+
+    fn write(raw_ctx: ?*anyopaque, text: []const u8) !void {
+        const self: *FailFirstLineBreak = @ptrCast(@alignCast(raw_ctx.?));
+        if (!self.refused and std.mem.eql(u8, text, "\n")) {
+            self.refused = true;
+            return error.WouldBlock;
+        }
+        try self.bytes.appendSlice(std.testing.allocator, text);
+    }
+};
+
+test "fx ask keeps a command's output line open when its line break fails to write" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var stderr: FailFirstLineBreak = .{};
+    defer stderr.bytes.deinit(alloc);
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.write_stderr = FailFirstLineBreak.write;
+    deps.stderr_ctx = &stderr;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    try onCommandOutputChunk(&ctx, null, .stdout, "x");
+    try std.testing.expectError(error.WouldBlock, pushCommandOutputComplete(&ctx, null));
+    try pushCommandOutputComplete(&ctx, null);
+    try std.testing.expectEqualStrings("x\n", stderr.bytes.items);
+}
+
 test "piped fx ask starts a notice on its own line after an unended answer line" {
     const alloc = std.testing.allocator;
     const Case = struct { answer: []const u8, notices: []const []const u8, stderr: []const u8 };
@@ -11178,6 +11338,82 @@ test "piped fx ask starts a notice on its own line after an unended answer line"
 
         try std.testing.expectEqualStrings(case.answer, stdout_capture.bytes.items);
         try std.testing.expectEqualStrings(case.stderr, stderr_capture.bytes.items);
+    }
+}
+
+test "piped fx ask starts every stderr line on its own line after an unended answer line" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "Third cut." });
+    try deps.push_system_notice(deps.ctx, "The response hit the provider's length limit and may be incomplete.");
+    try deps.push_text(deps.ctx, .{ .assistant_source = "Let me check." });
+    try deps.push_tool_lifecycle(deps.ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "read_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+        .id = .{ .turn_id = 1, .call_id = "read_1" },
+        .text = "Reading src/main.zig",
+    } });
+
+    try std.testing.expectEqualStrings(
+        "\n[notice] The response hit the provider's length limit and may be incomplete.\n\nReading src/main.zig\n",
+        stderr_capture.bytes.items,
+    );
+}
+
+test "fx ask starts a new paragraph only when a cut reply's next answer is new" {
+    const alloc = std.testing.allocator;
+    // `answer` is stdout for piped output and the `output` field for --json,
+    // which gets the same separator as after a tool start.
+    const Case = struct { name: []const u8, mode: OutputMode, answer_break: bool, answer: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "new answer", .mode = .raw, .answer_break = true, .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "continued text", .mode = .raw, .answer_break = false, .answer = "Writing numbers.txt now. And the rest." },
+        .{ .name = "new answer, --json", .mode = .json, .answer_break = true, .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "continued text, --json", .mode = .json, .answer_break = false, .answer = "Writing numbers.txt now. And the rest." },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = case.mode;
+
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = "Writing numbers.txt now." });
+        try deps.push_text(deps.ctx, .{ .operational = "\n" });
+        try deps.push_text(deps.ctx, .{ .operational = "The reply reached the limit." });
+        try deps.push_text(deps.ctx, .{ .operational = "\n" });
+        if (case.answer_break) try deps.push_text(deps.ctx, .answer_break);
+        try deps.push_text(deps.ctx, .assistant_started);
+        try deps.push_text(deps.ctx, .{ .assistant_source = if (case.answer_break) "Wrote it in smaller steps." else " And the rest." });
+
+        const answer = if (case.mode == .json) ctx.assistant_output.items else stdout_capture.bytes.items;
+        try std.testing.expectEqualStrings(case.answer, answer);
     }
 }
 

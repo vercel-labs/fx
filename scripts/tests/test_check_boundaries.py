@@ -32,6 +32,7 @@ FRONT_DOORS = {
     "indexer": ("src/core/indexer", "indexer.zig"),
     "recovery": ("src/core/recovery", "recovery.zig"),
     "team-readiness": ("src/core/team_readiness", "team_readiness.zig"),
+    "tool-bridge": ("src/core/tool_bridge", "tool_bridge.zig"),
 }
 # The boundaries whose files import only std and their own files, and the
 # boundaries that scan their files for I/O.
@@ -452,6 +453,27 @@ class FrontDoorTests(unittest.TestCase):
                 self.assertIn(f'\nbuild.zig:2:@import("{folder}/inner.zig")\n'.encode(), result.stderr)
                 self.assertNotIn(b"build.zig:1:", result.stderr)
 
+    def test_the_test_roots_may_import_an_inner_file(self) -> None:
+        # src/fuzz_targets.zig imports the very file that holds each fuzz
+        # target (scripts/tests/test_fuzz_nightly.py), and
+        # src/unit_test_files.zig imports every file with tests; neither is a
+        # dependency, but any other file is still held to the front door.
+        for name, (folder, _) in FRONT_DOORS.items():
+            with self.subTest(name):
+                repo = Repo(self)
+                root = f'test {{\n    _ = @import("{folder.removeprefix("src/")}/inner.zig");\n}}\n'
+                repo.write({
+                    f"{folder}/inner.zig": "",
+                    "src/fuzz_targets.zig": root,
+                    "src/unit_test_files.zig": root,
+                    "src/tools/bad.zig": f'const inner = @import("{inner_import(folder, "inner.zig")}");\n',
+                })
+                result = repo.check(name)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'src/tools/bad.zig:1:@import("{inner_import(folder, "inner.zig")}")'.encode(), result.stderr)
+                self.assertNotIn(b"fuzz_targets.zig", result.stderr)
+                self.assertNotIn(b"unit_test_files.zig", result.stderr)
+
     def test_a_folder_name_that_holds_an_import_of_an_inner_file_is_no_crossing(self) -> None:
         for name, (folder, _) in FRONT_DOORS.items():
             last = folder.rsplit("/", 1)[1]
@@ -767,6 +789,14 @@ class ScanTests(unittest.TestCase):
                     "}\n"
                     "// @field(agent.worker, \"agent_turn_settings\") in a note\n"
                     'const field_note = "@field(worker, agent_turn_settings_name)";\n'
+                    # A call in the first argument closes a parenthesis before the name.
+                    "fn byCall(app: *App) bool {\n"
+                    '    return @field(app.agent().worker, "agent_turn_settings").fast_mode;\n'
+                    "}\n"
+                    # The name after the statement ends is not the field's.
+                    "fn other(app: *App) void {\n"
+                    '    _ = @field(app, "foo"); const s = "agent_turn_settings";\n'
+                    "}\n"
                 ),
             }
         )
@@ -775,7 +805,8 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b"src/core/session/speed.zig:2:     agent.worker.agent_turn_settings.ultrafast_mode = false;\n", result.stderr)
         self.assertIn(b"src/core/session/speed.zig:8:     return agent.worker.agent_turn_settings.fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:16:     return @field(agent.worker, "agent_turn_settings").fast_mode;\n', result.stderr)
-        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"worker_runtime.zig"):
+        self.assertIn(b'src/core/session/speed.zig:21:     return @field(app.agent().worker, "agent_turn_settings").fast_mode;\n', result.stderr)
+        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
 
     def test_only_the_capability_resolver_reads_its_catalog_state(self) -> None:
@@ -994,6 +1025,14 @@ class SessionStoreTests(unittest.TestCase):
                     'const note = "an external store";\n'
                     "const store_pick = server.has_v2_session_store;\n"
                     "const log_pick = runtime_profile.host.durable_sessions;\n"
+                    # A call before the sink, or in @field's first argument.
+                    "fn bypass(app: anytype) void {\n"
+                    "    switch (app.session().sink) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    '    _ = @field(getSink(a, b), "v2");\n'
+                    "    switch (kind) { .a => keep(sink) }\n"
+                    "}\n"
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1012,14 +1051,14 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
-        for line in (3, 6, 16, 17, 18, 19, 21, 22):
+        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
         # A comment, an outbound request's kind, a test, the fact a snapshot
         # keeps, and the sink itself are not. Nor is a reach into the
         # journal's or the snapshot store's case: those cases are opaque, so
         # the build refuses it.
-        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"snapshot.zig:3:", b"session_sink.zig:"):
+        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"new.zig:28:", b"snapshot.zig:3:", b"session_sink.zig:"):
             self.assertNotIn(line, result.stderr)
 
 
@@ -1061,6 +1100,50 @@ class ThreadStartTests(unittest.TestCase):
         self.assertNotIn(b"worker.zig:12:", result.stderr)
         self.assertNotIn(b"worker.zig:16:", result.stderr)
         self.assertNotIn(listed_path.encode(), result.stderr)
+
+
+class WorkerWaitTests(unittest.TestCase):
+    def test_a_wait_on_the_worker_condition_outside_its_wait_methods_is_found(self) -> None:
+        # FXC-3456: a permission wait on worker_cond spun in the browser
+        # terminal, whose one thread no condition wait can wake.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/agent/worker_runtime.zig": (
+                    'const std = @import("std");\n'
+                    "fn waitForChange(self: *W) !void {\n"
+                    "    try self.worker_cond.wait(io, &self.worker_mutex);\n"
+                    "}\n"
+                    "fn waitForChangeTimeout(self: *W, timeout: std.Io.Timeout) !void {\n"
+                    "    try self.worker_cond.waitTimeout(io, &self.worker_mutex, timeout);\n"
+                    "}\n"
+                    "fn waitForChangeUntil(self: *W, timeout: std.Io.Timeout, ready: anytype) !bool {\n"
+                    "    return cond_wait.waitUntil(io, &self.worker_cond, &self.worker_mutex, timeout, ready);\n"
+                    "}\n"
+                    "fn waitForAnswer(self: *W) void {\n"
+                    "    self.worker_cond.wait(io, &self.worker_mutex) catch {};\n"
+                    "}\n"
+                    'test "x" {\n'
+                    "    try runtime.worker_cond.wait(io, &runtime.worker_mutex);\n"
+                    "}\n"
+                ),
+                "src/core/subagent/owner.zig": (
+                    "fn waitForStop(worker: *W) void {\n"
+                    "    worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch {};\n"
+                    "    _ = cond_wait.waitUntil(io, &worker.worker_cond, &worker.worker_mutex, limit, Ready{});\n"
+                    "    _ = cond_wait.waitUntil(io, &box.changed, &box.mutex, limit, Ready{});\n"
+                    "    worker.worker_cond.broadcast(io);\n"
+                    "}\n"
+                ),
+            }
+        )
+        result = repo.check("worker-wait")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/agent/worker_runtime.zig:12:     self.worker_cond.wait(io, &self.worker_mutex) catch {};", result.stderr)
+        self.assertIn(b"src/core/subagent/owner.zig:2:     worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch {};", result.stderr)
+        self.assertIn(b"src/core/subagent/owner.zig:3:", result.stderr)
+        for line in (b"worker_runtime.zig:3:", b"worker_runtime.zig:6:", b"worker_runtime.zig:9:", b"worker_runtime.zig:15:", b"owner.zig:4:", b"owner.zig:5:"):
+            self.assertNotIn(line, result.stderr)
 
 
 class StartDoorTests(unittest.TestCase):

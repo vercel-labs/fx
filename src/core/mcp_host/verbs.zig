@@ -24,6 +24,7 @@ const login_words = @import("login_words.zig");
 const status_words = @import("status_words.zig");
 const menu = @import("menu.zig");
 const runtime_mod = @import("runtime.zig");
+const owner_client = @import("owner_client.zig");
 const mcp_call_client = @import("mcp_call_client.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const login_flow = @import("../auth/login_flow.zig");
@@ -337,7 +338,7 @@ const JsonOut = struct {
 };
 
 const overview = [_][2][]const u8{
-    .{ "list", "configured servers; never connects" },
+    .{ "list", "configured servers; starts none" },
     .{ "show NAME", "connect to NAME: status, version, tools" },
     .{ "add NAME URL", "add an HTTP server" },
     .{ "add NAME -- CMD [ARGS...]", "add a stdio server" },
@@ -824,7 +825,8 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     defer if (host) |h| c.hosts.release(c.hosts.context, h);
     // A login another fx saved since counts before statuses are read.
     if (host) |h| h.runtime.pickUpLogins() catch |err| debug_trace.logf("mcp", "MCP saved logins not checked err={s}", .{@errorName(err)});
-    const statuses = if (host) |h| try h.runtime.statuses(arena) else &.{};
+    const statuses: []Status = if (host) |h| try h.runtime.statuses(arena) else try arena.alloc(Status, 0);
+    if (host) |h| if (h.runtime.shareHome()) |share_home| peekOwner(arena, share_home, statuses, c.surface);
     if (host) |h| try writeNotes(c, h);
     const p = try paths(c, arena);
     if (json) {
@@ -837,6 +839,97 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     }
     try writeList(c.out, arena, statuses);
     return 0;
+}
+
+/// How long `list` asks the shared owner what it runs before it shows what
+/// the session knows.
+const owner_peek_ms: u32 = 500;
+
+/// Puts what the shared owner of this build runs over each shared row that
+/// takes it (`takesPeek`), so `list` says what the owner knows. It starts and
+/// registers nothing (`owner_client.peek`); with no owner, or no answer in
+/// time, the rows stay.
+fn peekOwner(arena: Allocator, share_home: []const u8, statuses: []Status, surface: Surface) void {
+    var keys: std.ArrayList(@FieldType(owner_client.Peeked, "key")) = .empty;
+    for (statuses) |s| if (s.share_key) |key| if (takesPeek(surface, s)) keys.append(arena, key) catch return;
+    if (keys.items.len == 0) return;
+    const answers = owner_client.peek(io_mod.getIo(), arena, share_home, keys.items, owner_peek_ms) catch |err| {
+        debug_trace.logf("mcp", "MCP owner not asked what it runs reason={s}", .{@errorName(err)});
+        return;
+    };
+    putPeeked(statuses, answers, surface);
+}
+
+/// Whether a shared row shows the owner's answer. `fx mcp list` runs in a
+/// process that knows only what the owner says, so each row does. A
+/// session's `/mcp list` keeps a row it knows: its tool count is the list fx
+/// checked itself, which can leave out tools the owner's engine kept, as
+/// `/mcp` shows it. Only a row the session knows nothing of yet takes the
+/// owner's.
+fn takesPeek(surface: Surface, s: Status) bool {
+    return surface == .cli or (s.state == .idle and !s.tools_known);
+}
+
+/// Each row the owner holds that takes its answer (`takesPeek`) takes the
+/// owner's phase and tool count.
+fn putPeeked(statuses: []Status, answers: []const owner_client.Peeked, surface: Surface) void {
+    for (answers) |answer| {
+        if (!answer.held) continue;
+        for (statuses) |*s| {
+            if (!takesPeek(surface, s.*)) continue;
+            const key = s.share_key orelse continue;
+            if (!std.mem.eql(u8, &key, &answer.key)) continue;
+            s.state = runtime_mod.State.ofPhase(answer.phase);
+            s.tools = answer.tools;
+            s.tools_known = answer.tools_known;
+        }
+    }
+}
+
+test "list shows the owner's phase and tools for each row it holds, and leaves the others" {
+    const held: @FieldType(owner_client.Peeked, "key") = @splat('a');
+    const free: @FieldType(owner_client.Peeked, "key") = @splat('b');
+    var statuses = [_]Status{
+        .{ .name = "ready-there", .source = .profile, .transport = .stdio, .state = .idle, .share_key = held },
+        .{ .name = "not-held", .source = .profile, .transport = .stdio, .state = .idle, .share_key = free },
+        .{ .name = "local", .source = .profile, .transport = .stdio, .state = .ready, .tools = 4, .tools_known = true },
+    };
+    putPeeked(&statuses, &.{
+        .{ .id = 1, .key = held, .held = true, .phase = .ready, .tools = 3, .tools_known = true },
+        .{ .id = 1, .key = free, .held = false },
+    }, .cli);
+    try std.testing.expectEqual(runtime_mod.State.ready, statuses[0].state);
+    try std.testing.expectEqual(@as(usize, 3), statuses[0].tools);
+    try std.testing.expect(statuses[0].tools_known);
+    try std.testing.expectEqual(runtime_mod.State.idle, statuses[1].state);
+    try std.testing.expect(!statuses[1].tools_known);
+    try std.testing.expectEqual(runtime_mod.State.ready, statuses[2].state);
+    try std.testing.expectEqual(@as(usize, 4), statuses[2].tools);
+}
+
+test "a session's /mcp list keeps the tool count it checked itself, and takes the owner's only for a row it knows nothing of" {
+    const checked: @FieldType(owner_client.Peeked, "key") = @splat('a');
+    const unknown: @FieldType(owner_client.Peeked, "key") = @splat('b');
+    const answers = [_]owner_client.Peeked{
+        .{ .id = 1, .key = checked, .held = true, .phase = .ready, .tools = 3, .tools_known = true },
+        .{ .id = 1, .key = unknown, .held = true, .phase = .ready, .tools = 5, .tools_known = true },
+    };
+    // fx's own check left one of the owner's 3 tools out of this session's list.
+    const rows = [_]Status{
+        .{ .name = "checked", .source = .profile, .transport = .stdio, .state = .ready, .tools = 2, .tools_known = true, .share_key = checked },
+        .{ .name = "unknown", .source = .profile, .transport = .stdio, .state = .idle, .share_key = unknown },
+    };
+    var in_session = rows;
+    putPeeked(&in_session, &answers, .shell);
+    try std.testing.expectEqual(@as(usize, 2), in_session[0].tools);
+    try std.testing.expectEqual(runtime_mod.State.ready, in_session[1].state);
+    try std.testing.expectEqual(@as(usize, 5), in_session[1].tools);
+    try std.testing.expect(in_session[1].tools_known);
+
+    var in_terminal = rows;
+    putPeeked(&in_terminal, &answers, .cli);
+    try std.testing.expectEqual(@as(usize, 3), in_terminal[0].tools);
+    try std.testing.expectEqual(@as(usize, 5), in_terminal[1].tools);
 }
 
 /// Why fx left tools out of a server's list, in words: the one reason they share, or that there is more than one.
@@ -1356,7 +1449,7 @@ const Waiter = struct {
                 w.reason = w.gpa.dupe(u8, f.reason) catch null;
                 w.done = false;
             },
-            .needs_login => {},
+            .needs_login, .login_dropped => {},
             .not_saved => |n| if (std.mem.eql(u8, n.server, w.name) and w.not_saved == null) {
                 w.not_saved = w.gpa.dupe(u8, n.reason) catch null;
             },
@@ -2132,7 +2225,7 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     }
     var h: u64 = 0xcbf29ce484222325;
     for (u_out.written()) |b| h = (h ^ b) *% 0x100000001b3;
-    try testing.expectEqual(@as(u64, 17025308527658835691), h);
+    try testing.expectEqual(@as(u64, 15268701721315517181), h);
 
     var bad_utf8: Writer.Allocating = .init(a);
     try writeJsonUsage(&bad_utf8.writer, "usage", "fx mcp", "bad\xff");

@@ -3,6 +3,7 @@ const command_router = @import("../core/slash_commands/command_router.zig");
 const command_specs = @import("../core/slash_commands/command_specs.zig");
 const provider_catalog = @import("../core/auth/provider_catalog.zig");
 const experiments = @import("../core/config/experiments.zig");
+const doctor_areas = @import("../core/cli/doctor_areas.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -21,8 +22,6 @@ pub const SlashRegistry = command_specs.SlashRegistry;
 
 const json_option = command_specs.OptionDoc{ .flag = "--json", .description = "Emit machine-readable JSON instead of text" };
 
-/// Options for `fx ask`. `cli_ask` parses against this list and its help is
-/// rendered from it, so the two can't disagree.
 /// Options for local commands that only take `--json`.
 const json_only_option_docs = [_]command_specs.OptionDoc{json_option};
 
@@ -99,10 +98,30 @@ const usage_option_docs = [_]command_specs.OptionDoc{
 /// Options for `fx doctor`. Its parser in `src/core/cli/cli_surface.zig`
 /// reads this list, so help and parsing can't disagree.
 const doctor_option_docs = [_]command_specs.OptionDoc{
+    .{ .flag = "--all", .description = "Check every area" },
     json_option,
-    .{ .flag = "--fix", .description = "Remove old terminal and side folders whose session is gone" },
-    .{ .flag = "--deep", .description = "Read every saved file of each session checked, with no time limit; slower" },
+    .{ .flag = "--fix", .description = "Check sessions, and remove old terminal and side folders whose session is gone" },
+    .{ .flag = "--deep", .description = "Check sessions, reading every saved file of each one, with no time limit; slower" },
 };
+
+/// The areas `fx doctor` checks, from the table its parser reads.
+const doctor_area_docs = blk: {
+    const areas = std.enums.values(doctor_areas.Area);
+    var docs: [areas.len]command_specs.SubcommandDoc = undefined;
+    for (areas, &docs) |area, *doc| doc.* = .{ .usage = @tagName(area), .description = capitalized(area.summary()), .options = &doctor_option_docs };
+    const final = docs;
+    break :blk final;
+};
+
+/// `text` with its first letter in capitals, as help writes each description.
+fn capitalized(comptime text: []const u8) []const u8 {
+    comptime {
+        var out: [text.len]u8 = text[0..text.len].*;
+        out[0] = std.ascii.toUpper(out[0]);
+        const final = out;
+        return &final;
+    }
+}
 
 const upgrade_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--channel <stable|dev>", .description = "Select and remember the release channel" },
@@ -122,6 +141,8 @@ pub const theme_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List the themes /theme offers, with why one does not load (default)", .options = &.{json_option}, .aliases = &.{"ls"} },
     .{ .usage = "show", .description = "Show the theme in use, where it comes from, and its light or dark mode", .options = &.{json_option} },
     .{ .usage = "check <name|path>", .description = "Check a theme's files: every value fx can't use, and every key it ignores", .options = &.{json_option} },
+    .{ .usage = "set <name>", .description = "Save a theme in ~/.fx/settings.json, as fx config set theme does", .options = &.{json_option} },
+    .{ .usage = "schema", .description = "Print the JSON Schema for a theme file, with every slot" },
 };
 
 const config_subcommands = [_]command_specs.SubcommandDoc{
@@ -203,10 +224,10 @@ const hook_input_option = command_specs.OptionDoc{ .flag = "--input <json>", .de
 /// `fx hook test` options.
 const hook_test_options = [_]command_specs.OptionDoc{ hook_match_option, hook_input_option, json_option };
 
-/// `--limit <n>` for `fx hook log`: how many recent runs to show.
 /// How many recent runs `fx hook log` shows when `--limit` is not given. Its
 /// help and its parser read it from here.
 pub const hook_log_default_limit = 20;
+/// `--limit <n>` for `fx hook log`: how many recent runs to show.
 const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = std.fmt.comptimePrint("Most recent runs to show, at least 1 (default {d})", .{hook_log_default_limit}) };
 
 /// `fx hook log` options.
@@ -227,9 +248,9 @@ const hook_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "log", .description = "Show the most recent hook runs: the event, how many hooks ran, and what they decided", .options = &hook_log_options },
 };
 
-/// `fx mcp list` options; `fx mcp --help` shows them in its usage line.
+/// The `fx mcp` subcommands.
 const mcp_subcommands = [_]command_specs.SubcommandDoc{
-    .{ .usage = "list", .description = "List configured servers; never connects", .options = &mcp_list_option_docs },
+    .{ .usage = "list", .description = "List configured servers; starts none", .options = &mcp_list_option_docs },
     .{ .usage = "show NAME", .description = "Connect to a server: status, version, and tools", .options = &mcp_show_option_docs },
     .{
         .usage = "add NAME URL",
@@ -270,6 +291,7 @@ const mcp_add_option_docs = mcp_scope_option_docs ++ [_]command_specs.OptionDoc{
 };
 /// `list --connect` moved to `show NAME`; it is read to say so.
 const mcp_connect_option: command_specs.OptionDoc = .{ .flag = "--connect", .description = "Moved to show NAME", .hidden = true };
+/// `fx mcp list` options; `fx mcp --help` shows them in its usage line.
 const mcp_list_option_docs = [_]command_specs.OptionDoc{ json_option, mcp_connect_option };
 /// `/mcp list` in a session prints no JSON.
 const mcp_list_shell_option_docs = [_]command_specs.OptionDoc{mcp_connect_option};
@@ -341,6 +363,8 @@ fn agentRunOptions(comptime scope: []const u8, comptime kept: []const u8, compti
 const agent_run_usage_base = "[--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast]";
 const agent_run_usage = agent_run_usage_base ++ " [--provider-order <a,b,...>] [--provider-strict|--no-provider-strict]";
 
+/// Options for `fx ask`. `cli_ask` parses against this list and its help is
+/// rendered from it, so the two can't disagree.
 const ask_option_docs = agentRunOptions("this request", saved_choice, .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--image PATH", .description = "Attach an image file; repeat for multiple images" },
     .{ .flag = "--system TEXT", .description = "Replace the built-in system prompt for this request" },
@@ -495,9 +519,14 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .doctor,
         .token = "doctor",
-        .usage = "doctor [--json] [--fix] [--deep]",
+        .usage = "doctor <area...|--all> [--json] [--fix] [--deep]",
         .summary = "Check that fx can work here, with a fix for each problem",
+        .subcommands = &doctor_area_docs,
         .options = &doctor_option_docs,
+        .details = &.{
+            "Doctor checks only the areas you name, so it waits only on what you asked about:",
+            "fx doctor mcp sessions. auth and git ask a server, and mcp starts each approved server.",
+        },
     },
     .{
         .kind = .teams,
@@ -626,14 +655,16 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .theme,
         .token = "theme",
-        .usage = "theme [list|show|check <name|path>] [--json]",
-        .summary = "List fx's color themes and show the one in use",
+        .usage = "theme [list|show|check <name|path>|set <name>|schema] [--json]",
+        .summary = "List fx's color themes, show the one in use, and choose one",
         .subcommands = &theme_subcommands,
         .options = &json_only_option_docs,
         .details = &.{
-            "Themes come from fx, from files in ~/.fx/themes, and from enabled mods. Choose one with /theme or fx config set theme <name>.",
+            "Themes come from fx, from files in ~/.fx/themes, and from enabled mods. Choose one with /theme or fx theme set <name>.",
+            "set checks the theme first, as fx config set theme does: it refuses a name no theme has or a theme that does not load, and changes nothing then. It saves the theme for every workspace and warns about keys fx ignores.",
             "show names the theme value, where it is set (FX_THEME, ~/.fx/settings.json, or the default), the theme whose colors show, and the light or dark mode with how fx knows it.",
             "check reads a theme by name, with its -dark or -light sibling, or a file by path, and names each problem by its key. It exits 1 when the theme does not load; keys fx ignores are warnings.",
+            "schema prints a JSON Schema for a theme file, with a line for each slot. A theme whose \"$schema\" names https://fx.sh/schemas/theme.json gets the same check in an editor.",
         },
     },
     command_specs.slack_install_spec,
@@ -672,7 +703,7 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
     } },
     .{ .entries = &.{
         .{ .kind = .status, .usage = "status" },
-        .{ .kind = .doctor, .usage = "doctor" },
+        .{ .kind = .doctor, .usage = "doctor <area...|--all>" },
         .{ .kind = .mcp, .usage = "mcp <command> ..." },
         .{ .kind = .hook, .usage = "hook <command> ..." },
         .{ .kind = .mod, .usage = "mod|mods <command> ..." },
@@ -719,6 +750,8 @@ pub const launch_option_docs = launch_wide_option_docs ++ [_]command_specs.Optio
     .{ .flag = "--yolo", .description = "" },
     .{ .flag = "--profile <name>", .description = "" },
     .{ .flag = "--instances <n>", .description = "" },
+    .{ .flag = "--control-dir <path>", .description = "" },
+    .{ .flag = "--control-key-fd <n>", .description = "" },
 };
 
 /// `usage: fx [--context-limit <spec>] ... <command>`, from `launch_option_docs`,
@@ -785,6 +818,14 @@ const top_level_flags_src = [_]TopLevelFlag{
     .{
         .usage = "--instances <n>",
         .description = "Start n fx instances in one interactive session, each with its own conversation; Down on an empty composer, Ctrl+X, or /agents lists them to switch",
+    },
+    .{
+        .usage = "--control-dir <path>",
+        .description = "Directory for opt-in external control files (wait.json, inbox/, acks/) in an interactive session; needs --control-key-fd",
+    },
+    .{
+        .usage = "--control-key-fd <n>",
+        .description = "Inherited Unix socket fd that fx reads the control dir's signing key from once at startup: 64 hex digits",
     },
     .{
         .usage = "--fast, --no-fast",

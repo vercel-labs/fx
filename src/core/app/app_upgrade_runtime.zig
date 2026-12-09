@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const doctor_areas = @import("../cli/doctor_areas.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
@@ -489,7 +490,7 @@ pub fn Runtime(comptime App: type) type {
 
             app.prepareResumeHandoffForUpgrade(agent) catch |err| {
                 const notice = try app.alloc.print(
-                    "update paused because this conversation is not safely resumable: {s}; run `fx doctor` for recovery guidance",
+                    "update paused because this conversation is not safely resumable: {s}; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance",
                     .{@errorName(err)},
                 );
                 defer app.alloc.free(notice);
@@ -1005,11 +1006,17 @@ const TestApp = struct {
     model_cache: struct { menu: struct { active: bool = false } = .{} } = .{},
     skills: struct {
         active: bool = false,
-        pub fn menuVisible(self: *const @This()) bool {
+        pub fn menuVisible(self: *const @This(), _: []const u8) bool {
             return self.active;
         }
     } = .{},
-    mcp: struct { host_menu: struct { active: bool = false } = .{} } = .{},
+    mcp: struct {
+        host_menu: struct { active: bool = false } = .{},
+
+        pub fn hostMenuActive(self: *const @This()) bool {
+            return self.host_menu.active;
+        }
+    } = .{},
     auth: TestAuth = .{},
     subagents: TestSubagents = .{},
     terminal: TestTerminal = .{},

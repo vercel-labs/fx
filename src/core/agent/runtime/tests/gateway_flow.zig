@@ -15619,6 +15619,46 @@ test "processQueuedPrompt adds no line before the notice when the reply's text e
     }
 }
 
+test "processQueuedPrompt tells the host a cut reply's next answer is new, but not continued text" {
+    const alloc = std.testing.allocator;
+    const dropped_call: FakeCompletion = .{
+        .chunks = &.{"I'll write numbers.txt in a single write_file call."},
+        .content = "I'll write numbers.txt in a single write_file call.",
+        .finish_reason = .length,
+        .usage = .{ .output_tokens = 32_768, .reasoning_tokens = 8_636 },
+    };
+    const cut_text: FakeCompletion = .{
+        .chunks = &.{"The first half of the answer"},
+        .content = "The first half of the answer",
+        .finish_reason = .length,
+    };
+    // A cut reply with nothing to show or run: fx asks the model to act now,
+    // and the answer it was continuing stays open (`tests/tla/agent_runtime/OutputLimit.tla` PartsAfter).
+    const cut_empty: FakeCompletion = .{
+        .finish_reason = .length,
+        .usage = .{ .output_tokens = 32_768, .reasoning_tokens = 32_768 },
+    };
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, answer_break: bool };
+    const cases = [_]Case{
+        .{ .name = "dropped tool call", .answer_break = true, .replies = &.{ dropped_call, .{ .content = "Wrote it in smaller steps." } } },
+        .{ .name = "cut text", .answer_break = false, .replies = &.{ cut_text, .{ .content = ", and the second half." } } },
+        .{ .name = "cut text, then an empty cut", .answer_break = false, .replies = &.{ cut_text, cut_empty, .{ .content = ", and the second half." } } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var gateway = FakeGateway.init(alloc, case.replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(case.replies.len, gateway.request_bodies.items.len);
+        try std.testing.expectEqual(case.answer_break, logIndex(&hooks, "text:answer_break") != null);
+    }
+}
+
 test "processQueuedPrompt starts the notice on a line of its own after text and a cut start of a tool it does not know" {
     const alloc = std.testing.allocator;
     // A name outside the registry, as an MCP tool called by its own name: its
@@ -15731,6 +15771,59 @@ test "processQueuedPrompt shows a short cut part that waited for the language ch
     for (hooks.assistant_sources.items) |text| rest += std.mem.count(u8, text, "and more text here.");
     try std.testing.expectEqual(@as(usize, 1), rest);
     try std.testing.expectEqualStrings("Beta. and more text here.", hooks.finish_assistant_text.?);
+}
+
+test "processQueuedPrompt draws a cut part that waited for the language check, on its own line before the notice" {
+    const alloc = std.testing.allocator;
+    const cut_write = [_]ToolCall{toolCall("call_cut", "write_file", "{}")};
+    const cut_unknown = [_]ToolCall{toolCall("call_cut", "echo_from_server", "{}")};
+    const Case = struct { drawn: []const u8, first: FakeCompletion, conflicting_history: bool = false };
+    const cases = [_]Case{
+        // Under five letters, a part is still held for the reply language
+        // check when the limit cuts it.
+        .{ .drawn = "OK.\n", .first = .{
+            .chunks = &.{"OK."},
+            .content = "OK.",
+            .streamed_tool_starts = &cut_write,
+            .finish_reason = .length,
+        } },
+        .{ .drawn = "Beta.\n", .first = .{ .chunks = &.{"Beta."}, .content = "Beta.", .finish_reason = .length } },
+        // After a turn in another language, the whole reply is held until it
+        // completes; its last line is still open when the limit cuts it.
+        .{ .drawn = "Calling the echo tool now.\n", .conflicting_history = true, .first = .{
+            .chunks = &.{ "# Heading\n", "Calling the echo tool now." },
+            .content = "# Heading\nCalling the echo tool now.",
+            .streamed_tool_starts = &cut_unknown,
+            .finish_reason = .length,
+        } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.drawn});
+        const completions = [_]FakeCompletion{ case.first, .{ .content = "Done in smaller steps." } };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var prompt = "Please write a short note about the weather today in plain English.".*;
+        var history = [_]HistoryTurn{.{ .assistant = .{
+            .user = .{ .text = @constCast("Answer in Chinese.") },
+            .assistant = @constCast("我会先检查锁文件和依赖清单。"),
+        } }};
+        var job = fixture.job();
+        job.prompt = &prompt;
+        if (case.conflicting_history) job.history = &history;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        const notice = for (hooks.texts.items, 0..) |text, index| {
+            if (std.mem.startsWith(u8, text, "The reply reached")) break index;
+        } else return error.TestExpectedShownText;
+        const before = try std.mem.concat(alloc, u8, hooks.texts.items[0..notice]);
+        defer alloc.free(before);
+        try std.testing.expect(std.mem.endsWith(u8, before, case.drawn));
+        try std.testing.expect(!std.mem.endsWith(u8, before, "\n\n"));
+    }
 }
 
 test "processQueuedPrompt keeps a cut reply's text as its own reply once tools run after it" {

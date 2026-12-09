@@ -84,6 +84,11 @@ pub const Runtime = struct {
     /// Set while the help menu opens over a draft (e.g. via a personal
     /// shortcut) and borrows the composer as its query box.
     help_menu_draft: ?composer_stash.State = null,
+    /// Set while `/settings`, `/mcp`, a typed `/skills`, or the session
+    /// picker opens over a draft, such as the images a command typed after
+    /// them keeps, and borrows the composer as its query box
+    /// (`setDraftAsideForQueryMenu`).
+    query_menu_draft: ?composer_stash.State = null,
 
     pub fn initInto(self: *Runtime) void {
         const runtime_info = @typeInfo(Runtime).@"struct";
@@ -110,6 +115,7 @@ pub const Runtime = struct {
         if (self.usage_draft) |*draft| draft.deinit(alloc);
         if (self.effort_menu_draft) |*draft| draft.deinit(alloc);
         if (self.help_menu_draft) |*draft| draft.deinit(alloc);
+        if (self.query_menu_draft) |*draft| draft.deinit(alloc);
     }
 
     /// Opens the help menu and sets a draft aside, so the menu's query starts
@@ -216,6 +222,31 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// Sets the composer's draft aside before a menu that searches with the
+    /// composer opens, so its query starts empty. A draft already set aside
+    /// stays: it is the person's.
+    pub fn setDraftAsideForQueryMenu(self: *Runtime) void {
+        if (self.query_menu_draft != null or !self.composerHoldsInput()) return;
+        self.query_menu_draft = composer_stash.State.capture(self.composerStashView());
+    }
+
+    /// Gives back the draft `setDraftAsideForQueryMenu` set aside, and drops
+    /// the query the menu left in the composer. False when none waits.
+    pub fn giveBackQueryMenuDraft(self: *Runtime, alloc: Allocator) bool {
+        var draft = self.query_menu_draft orelse return false;
+        self.query_menu_draft = null;
+        self.inputResetState().clearCurrent(alloc);
+        draft.restore(alloc, self.composerStashView());
+        return true;
+    }
+
+    /// Drops a draft a menu set aside, for a session change that clears the
+    /// composer and its images.
+    pub fn dropQueryMenuDraft(self: *Runtime, alloc: Allocator) void {
+        if (self.query_menu_draft) |*draft| draft.deinit(alloc);
+        self.query_menu_draft = null;
+    }
+
     pub fn stashUsageDraft(self: *Runtime) void {
         if (self.usage_draft != null) return;
         if (!self.composerHoldsInput()) return;
@@ -248,16 +279,6 @@ pub const Runtime = struct {
         return true;
     }
 
-    pub fn hasActiveMenu(self: *const Runtime) bool {
-        return self.help_menu.active or
-            self.settings_menu.active or
-            self.statusline_menu.active or
-            self.info_panel.active or
-            self.effort_menu.active or
-            self.usage_menu.active or
-            self.workspace_menu.active;
-    }
-
     pub fn hasStashedDraft(self: *const Runtime) bool {
         if (self.model_picker_draft) |*set_aside| {
             if (set_aside.draft.holdsInput()) return true;
@@ -269,6 +290,9 @@ pub const Runtime = struct {
             if (draft.holdsInput()) return true;
         }
         if (self.help_menu_draft) |*draft| {
+            if (draft.holdsInput()) return true;
+        }
+        if (self.query_menu_draft) |*draft| {
             if (draft.holdsInput()) return true;
         }
         return false;

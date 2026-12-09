@@ -352,9 +352,13 @@ pub fn writeArchive(ctx: *Context, session: *Session, length: u64, source: *std.
 /// answer", and the caller then refuses the push with the status.
 pub fn cannotOpen(alloc: Allocator, response: transport.Response) bool {
     if (response.status != 400) return false;
-    const root = reply.parseRoot(alloc, response.body) catch return false;
-    const object = reply.objectOf(root) catch return false;
-    const error_object = reply.objectOf(object.get("error") orelse return false) catch return false;
+    return reply.parseWiped(bool, alloc, response.body, namesCannotOpen) catch false;
+}
+
+/// The 400 body is not masked, so it is parsed on the wiped scratch arena (R4.8).
+fn namesCannotOpen(_: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!bool {
+    const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
+    const error_object = try reply.objectOf(object.get("error") orelse return false);
     const stderr = switch (error_object.get("stderr") orelse return false) {
         .string => |text| text,
         else => return false,
@@ -614,9 +618,13 @@ fn commandLine(ctx: *Context, step: []const u8, bytes: []const u8) Error!Line {
 }
 
 /// One line of a command's stream: an output chunk, the exit code, or a command line
-/// that has not finished. Outside bytes, so every field is checked.
+/// that has not finished. Outside bytes, so every field is checked. The result is on `arena`.
 fn parseLine(arena: Allocator, bytes: []const u8) reply.ParseError!Line {
-    const object = try reply.objectOf(try reply.parseRoot(arena, bytes));
+    return reply.parseWiped(Line, arena, bytes, lineOf);
+}
+
+fn lineOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!Line {
+    const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     if (object.get("command")) |command_value| {
         const command = try reply.objectOf(command_value);
         return switch (command.get("exitCode") orelse return error.BadReply) {
@@ -633,7 +641,7 @@ fn parseLine(arena: Allocator, bytes: []const u8) reply.ParseError!Line {
         .string => |text| text,
         else => return error.BadReply,
     };
-    return .{ .output = .{ .stream = name, .data = data } };
+    return .{ .output = .{ .stream = try arena.dupe(u8, name), .data = try arena.dupe(u8, data) } };
 }
 
 fn createSandbox(ctx: *Context) Error!State {
@@ -723,11 +731,14 @@ pub fn refuseStatus(ctx: *Context, step: []const u8, response: transport.Respons
 
 /// The `error.message` of an error answer, bounded. Any other body has no detail.
 fn errorMessage(alloc: Allocator, body: []const u8) Allocator.Error![]const u8 {
-    const root = reply.parseRoot(alloc, body) catch |err| return detailFallback(err);
-    const object = reply.objectOf(root) catch |err| return detailFallback(err);
+    return reply.parseWiped([]const u8, alloc, body, messageOf) catch |err| detailFallback(err);
+}
+
+fn messageOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError![]const u8 {
+    const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     const error_value = object.get("error") orelse return no_detail;
-    const error_object = reply.objectOf(error_value) catch |err| return detailFallback(err);
-    return reply.requiredText(alloc, error_object.get("message"), max_detail_bytes) catch |err| detailFallback(err);
+    const error_object = try reply.objectOf(error_value);
+    return reply.requiredText(arena, error_object.get("message"), max_detail_bytes);
 }
 
 fn detailFallback(err: reply.ParseError) Allocator.Error![]const u8 {
@@ -738,9 +749,35 @@ fn detailFallback(err: reply.ParseError) Allocator.Error![]const u8 {
 }
 
 /// A sandbox answer, read in the order fx needs its fields. A field that fails is recorded in
-/// `problem` by its path, so the N1 line can name it (V3).
+/// `problem` by its path, so the N1 line can name it (V3). The answer is on `arena`.
 fn parseSandbox(arena: Allocator, bytes: []const u8, problem: *reply.Problem) reply.ParseError!Answer {
-    const root = try reply.rootOf(arena, bytes, problem);
+    return switch (try reply.parseWiped(Parsed, arena, bytes, sandboxOf)) {
+        .answer => |answer| answer,
+        .bad => |found| {
+            problem.* = found;
+            return error.BadReply;
+        },
+    };
+}
+
+/// A sandbox answer, or the first field that made it unreadable. A problem names its field by
+/// fixed text, so it holds nothing of the reply.
+const Parsed = union(enum) {
+    answer: Answer,
+    bad: reply.Problem,
+};
+
+fn sandboxOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!Parsed {
+    var problem: reply.Problem = .{};
+    const answer = readSandbox(arena, scratch, bytes, &problem) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadReply => return .{ .bad = problem },
+    };
+    return .{ .answer = answer };
+}
+
+fn readSandbox(arena: Allocator, scratch: Allocator, bytes: []const u8, problem: *reply.Problem) reply.ParseError!Answer {
+    const root = try reply.rootOf(scratch, bytes, problem);
     const sandbox = try reply.objectField(root.get("sandbox"), "sandbox", problem);
     var answer: Answer = .{
         .vcpus = try vcpuCount(sandbox.get("vcpus"), "sandbox.vcpus", problem),
@@ -3017,4 +3054,131 @@ test "a user name must be plain text, and an empty or odd one is refused (V4)" {
     try std.testing.expect(!validUser(""));
     try std.testing.expect(!validUser("bad name"));
     try std.testing.expect(!validUser("x;rm"));
+}
+
+// --- Wiped reply parses (R4.8) ------------------------------------------------
+// The token below is JSON-escaped, so the reply's bytes never hold it: only the parse that
+// decodes it does. These pin that the parse is wiped, in ReleaseFast, where a free does not
+// overwrite a block.
+
+const escaped_token = "\\u0066" ++ transport.test_token[1..];
+const quoted_escaped = "invalid token " ++ escaped_token;
+
+test "create and resume answers that quote the token leave no decoded copy in the arena (V3, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    var server: test_server.Server = .{ .replies = &.{
+        .{ .body = "{\"sandbox\":{\"name\":\"fx-test\",\"vcpus\":4,\"note\":\"" ++ quoted_escaped ++ "\"},\"session\":{\"id\":\"sess_1\",\"startedAt\":1000,\"timeout\":2700000}}" },
+        .{ .body = "{\"sandbox\":{\"vcpus\":4},\"session\":{\"id\":{\"error\":\"" ++ quoted_escaped ++ "\"},\"startedAt\":1,\"timeout\":1}}" },
+    } };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    var ctx = contextFor(arena_state.allocator(), &cancel, base, &capture, &state_dir);
+    const created = try createSandbox(&ctx);
+    const kept_session = std.mem.eql(u8, "sess_1", created.session_id);
+    const refused = resumeSandbox(&ctx);
+    const named_field = std.mem.eql(u8, "resume: the answer is malformed: session.id is not a string", ctx.failure.detail);
+    arena_state.deinit();
+
+    try std.testing.expect(kept_session);
+    try std.testing.expectError(error.Refused, refused);
+    try std.testing.expect(named_field);
+    try scan.expectWiped();
+}
+
+test "a setup command's lines that quote the token leave no decoded copy in the arena (V4, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    const lines =
+        "{\"stream\":\"stdout\",\"data\":\"fx\\n\",\"note\":\"" ++ quoted_escaped ++ "\"}\n" ++
+        "{\"stream\":\"stderr\",\"data\":\"\",\"note\":\"" ++ quoted_escaped ++ "\"}\n" ++
+        "{\"command\":{\"id\":\"cmd_1\",\"exitCode\":0,\"note\":\"" ++ quoted_escaped ++ "\"}}\n";
+    var server: test_server.Server = .{ .replies = &.{.{ .mode = .lines_then_close, .body = lines }} };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    var ctx = contextFor(arena_state.allocator(), &cancel, base, &capture, &state_dir);
+    const output = try execCommand(&ctx, "sess_1", .{ .step = "probe", .command = "true", .args = &.{} });
+    const kept_output = output.exit_code == 0 and std.mem.eql(u8, "fx\n", output.stdout);
+    arena_state.deinit();
+
+    try std.testing.expect(kept_output);
+    try scan.expectWiped();
+}
+
+test "a 400 push answer that quotes the token leaves no decoded copy in the arena (V5, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    const arena = arena_state.allocator();
+    const body = try arena.dupe(u8, "{\"error\":{\"message\":\"" ++ quoted_escaped ++ "\",\"stderr\":\"Cannot open /vercel/sandbox/repo\"}}");
+    const missing = cannotOpen(arena, .{ .status = 400, .body = body });
+    arena_state.deinit();
+
+    try std.testing.expect(missing);
+    try scan.expectWiped();
+}
+
+test "a refusal whose message quotes the token leaves no decoded copy in the arena, and its detail is masked (N1, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    const arena = arena_state.allocator();
+    // While the override is honored, a request sends the test token, not the login's.
+    var ctx = contextFor(arena, &cancel, transport.resolveBaseUrl("http://127.0.0.1:9"), &capture, &state_dir);
+    const body = try arena.dupe(u8, "{\"error\":{\"code\":\"forbidden\",\"message\":\"" ++ quoted_escaped ++ "\"}}");
+    const refused = refuseStatus(&ctx, "create", .{ .status = 403, .body = body });
+    const masked = std.mem.eql(u8, "invalid token " ++ text_utils.repeat("*", transport.test_token.len), ctx.failure.detail);
+    arena_state.deinit();
+
+    try std.testing.expectEqual(error.Refused, refused);
+    try std.testing.expect(masked);
+    try scan.expectWiped();
+}
+
+test "every field a sandbox answer, a command line or a refusal gives stays readable after its parse is wiped (R4.8)" {
+    // Each value is JSON-escaped, so the parse decodes it into its own memory: a result that
+    // still pointed there would read as wiped bytes.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var problem: reply.Problem = .{};
+    const answer = try parseSandbox(arena, "{\"sandbox\":{\"vcpus\":4,\"expiresAt\":5},\"session\":{\"id\":\"sess_\\u0031\"}}", &problem);
+    const line = try parseLine(arena, "{\"stream\":\"std\\u006fut\",\"data\":\"h\\u0069\"}");
+    const message = try errorMessage(arena, "{\"error\":{\"message\":\"n\\u006f room\"}}");
+    var bad: reply.Problem = .{};
+    try std.testing.expectError(error.BadReply, parseSandbox(arena, "{\"sandbox\":{\"vcpus\":\"\\u0032\"}}", &bad));
+
+    try std.testing.expectEqualStrings("sess_1", answer.session_id orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqual(@as(u32, 4), answer.vcpus);
+    try std.testing.expectEqual(@as(?i64, 5), answer.expires_at_ms);
+    try std.testing.expectEqualStrings("stdout", line.output.stream);
+    try std.testing.expectEqualStrings("hi", line.output.data);
+    try std.testing.expectEqualStrings("no room", message);
+    try std.testing.expectEqualStrings("sandbox.vcpus is not an integer", try bad.describe(arena));
 }

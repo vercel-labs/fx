@@ -661,6 +661,7 @@ pub fn streamPrepared(
         else
             null;
         var transfer: [error_transfer_buffer_bytes]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer);
         const reader = response.reader(&transfer);
         const body: ?[]u8 = secret.allocRemaining(alloc, reader, .limited(max_error_body_bytes)) catch |err| switch (err) {
             error.StreamTooLong => null,
@@ -705,7 +706,9 @@ pub fn streamPrepared(
         };
     }
 
+    // Its frames, an error event's too, can quote the key.
     var transfer_buffer: [stream_transfer_buffer_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &transfer_buffer);
     const consumed = gemini_interactions_protocol.consume_stream(
         alloc,
         response.reader(&transfer_buffer),
@@ -730,13 +733,7 @@ fn finishConsumedStream(
 ) anyerror!stream_provider.Result {
     var result = consumed;
     if (watch_error) |err| {
-        // The failure is not masked yet and can quote the credential.
-        if (result == .failed and result.failed.ownership == .owned) {
-            if (result.failed.detail) |detail| {
-                result.failed.detail = null;
-                secret.zeroAndFree(alloc, detail);
-            }
-        }
+        // The failure is not masked yet; `deinit` frees its detail wiped.
         result.deinit(alloc);
         return err;
     }
@@ -1362,6 +1359,7 @@ test "Google Gemini formatResetDuration formats seconds into hours and minutes" 
         .{ .seconds = 19_104, .expected = "5 h 18 min" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {d} seconds\n", .{case.seconds});
         const formatted = try formatResetDuration(alloc, case.seconds);
         defer alloc.free(formatted);
         try std.testing.expectEqualStrings(case.expected, formatted);
@@ -1656,17 +1654,19 @@ test "Google Gemini wipes every message it prints from a refusal's model or plan
     // Google's refusal names the model and the plan link, and both can
     // quote the key or token the request sent.
     const cases = [_]struct {
+        name: []const u8,
         source: types.CredentialSource,
         status_line: []const u8,
         body: []const u8,
         kind: stream_provider.FailureKind,
     }{
-        .{ .source = .gemini_api_key, .status_line = "429 Too Many Requests", .body = daily_limit_quoting_body, .kind = .quota_exhausted },
-        .{ .source = .gemini_api_key, .status_line = "429 Too Many Requests", .body = zero_quota_quoting_body, .kind = .invalid_request },
-        .{ .source = .google_subscription, .status_line = "429 Too Many Requests", .body = daily_limit_quoting_body, .kind = .quota_exhausted },
-        .{ .source = .google_subscription, .status_line = "402 Payment Required", .body = plan_link_quoting_body, .kind = .forbidden },
+        .{ .name = "an API key's daily limit", .source = .gemini_api_key, .status_line = "429 Too Many Requests", .body = daily_limit_quoting_body, .kind = .quota_exhausted },
+        .{ .name = "an API key with no quota", .source = .gemini_api_key, .status_line = "429 Too Many Requests", .body = zero_quota_quoting_body, .kind = .invalid_request },
+        .{ .name = "a subscription's daily limit", .source = .google_subscription, .status_line = "429 Too Many Requests", .body = daily_limit_quoting_body, .kind = .quota_exhausted },
+        .{ .name = "a subscription's plan link", .source = .google_subscription, .status_line = "402 Payment Required", .body = plan_link_quoting_body, .kind = .forbidden },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         const run = try TestServerRun.start(scan.allocator(), .{ .http_error = .{
             .status_line = case.status_line,
@@ -1727,6 +1727,35 @@ test "Google Gemini wipes a stream's unmasked failure detail when a cancel or de
     try std.testing.expectError(error.Cancelled, finishConsumedStream(scan.allocator(), consumed, error.Cancelled, "SECRET_MARK"));
     try std.testing.expectEqual(@as(usize, 1), scan.released);
     try scan.expectWiped();
+}
+
+fn expectStreamErrorWiped(comptime error_sse: []const u8) !void {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const run = try TestServerRun.start(scan.allocator(), .{ .ok_sse = interaction_created_sse ++ error_sse });
+    defer run.deinit();
+
+    var result = try run.stream("SECRET_MARK", .gemini_api_key);
+    try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
+    try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "SECRET_MARK") == null);
+    result.deinit(scan.allocator());
+    try scan.expectWiped();
+}
+
+const interaction_created_sse = "event: interaction.created\n" ++
+    "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\",\"status\":\"in_progress\"}}\n\n";
+
+test "Google Gemini wipes every copy of the key that a stream's error event quotes" {
+    // The event's frame, its parse, and its detail before the mask each hold the key.
+    try expectStreamErrorWiped("event: error\n" ++
+        "data: {\"event_type\":\"error\",\"error\":{\"message\":\"refused SECRET_MARK\",\n" ++
+        "data: \"code\":\"unauthenticated\"}}\n\n");
+}
+
+test "Google Gemini wipes the key that a stream's error event writes as a JSON escape" {
+    // Only the parse decodes `\u0053ECRET_MARK` into the key.
+    try expectStreamErrorWiped("event: error\n" ++
+        "data: {\"event_type\":\"error\",\"error\":{\"code\":\"unauthenticated\",\"message\":\"refused \\u0053ECRET_MARK\"}}\n\n");
 }
 
 test "Google Gemini cancel stops an open stream fast" {

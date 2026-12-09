@@ -17,6 +17,7 @@ const input_watch = @import("input_watch.zig");
 const catalog_update = @import("catalog_update.zig");
 const acp_types = @import("types.zig");
 const sessions = @import("sessions.zig");
+const history_pages = @import("history_pages.zig");
 const prompt_handler = @import("prompt.zig");
 const prompt_test_controls = @import("prompt_test_controls.zig");
 const startup_state = @import("../core/config/startup_state.zig");
@@ -39,7 +40,7 @@ const catalog_failure_text = @import("../core/gateway/catalog_failure_text.zig")
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const hooks = @import("../core/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
-const mcp_call_bridge = @import("../core/mcp_host/mcp_call_bridge.zig");
+const mcp_call_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
 pub const mcp_call_lease = @import("mcp_call_lease.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
@@ -108,6 +109,7 @@ const AcpMethod = enum {
     libfx_journal_open,
     libfx_journal_images,
     mcp_message,
+    fx_session_history,
     unknown,
 
     fn parse(method: []const u8) AcpMethod {
@@ -135,6 +137,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "libfx/journal_open")) return .libfx_journal_open;
         if (std.mem.eql(u8, method, "libfx/journal_images")) return .libfx_journal_images;
         if (std.mem.eql(u8, method, "mcp/message")) return .mcp_message;
+        if (std.mem.eql(u8, method, "_fx/session/history")) return .fx_session_history;
         return .unknown;
     }
 
@@ -154,6 +157,8 @@ const AcpMethod = enum {
             .libfx_handoff,
             .libfx_yield,
             .libfx_follow_up,
+            // A page reads saved lines only, so it is answered while a turn runs.
+            .fx_session_history,
             => false,
             .session_list,
             .session_remove,
@@ -286,8 +291,8 @@ pub const ActiveSessionState = struct {
     account_id: ?[]const u8 = null,
     agent_step_limit: usize,
     /// The settings this session's turns run with: the server's, with the
-    /// session's own speeds, effort, and folder limits. Its lists borrow the
-    /// server's, which outlive every session.
+    /// session's own speeds and effort. Its lists borrow the server's, which
+    /// outlive every session.
     turn_settings: AgentTurnSettings,
     permission_mode: types.PermissionMode,
     permission_rules: types.PermissionRuleSet,
@@ -407,6 +412,10 @@ pub const ServerState = struct {
     client_notices: bool = false,
     client_elicitation: elicitation.Capabilities = .{},
     workspace_root: []u8 = &.{},
+    /// The folder `fx acp` started in, as `initialize` found it. A session's
+    /// `cwd` moves `workspace_root`, never this; a restore whose `cwd` is gone
+    /// opens here (D112).
+    launch_workspace_root: []u8 = &.{},
     workspace_access: workspace_access.WorkspaceAccess = .{},
     api_key: []u8 = &.{},
     credential_source: ?types.CredentialSource = null,
@@ -417,10 +426,6 @@ pub const ServerState = struct {
     selected_model: []u8 = &.{},
     provider: model_provider.ProviderId = .gateway,
     configured_model: []u8 = &.{},
-    /// Startup's choice of a model for each provider, for a session that
-    /// saved no model (`settingsModelFor`). Owns its lists.
-    settings_models: @import("../core/config/model_preferences.zig").Preferences = .{},
-    settings_default_model: []const u8 = "",
     process_model_override: bool = false,
     /// The provider and model a new session keeps, from the settings and
     /// fx's default alone, never the environment's (`StartupState.seed_model`).
@@ -580,13 +585,13 @@ pub const ServerState = struct {
         if (self.session_listing) |*listing| listing.deinit(self.alloc);
         self.workspace_access.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
+        if (self.launch_workspace_root.len > 0) self.alloc.free(self.launch_workspace_root);
         if (self.api_key.len > 0) secret.zeroAndFree(self.alloc, self.api_key);
         if (self.gateway_team) |team| self.alloc.free(team);
         if (self.account_id) |account_id| self.alloc.free(account_id);
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
         if (self.seed_model.len > 0) self.alloc.free(self.seed_model);
-        self.settings_models.deinit(self.alloc);
         self.turn_settings.deinit(self.alloc);
         self.permission_rules.deinit(self.alloc);
         if (!self.cfg.minimalKernel()) self.skills.deinit(self.alloc);
@@ -1194,16 +1199,35 @@ fn destroyActiveSession(state: *ServerState) void {
 }
 
 pub fn enableSubagentHost(state: *ServerState) void {
+    enableSubagentHostResuming(state, .now);
+}
+
+/// When a new host posts the reports a restart left owed.
+pub const OwedReports = enum {
+    now,
+    /// The caller posts them with `postOwedReports`: a paged load, once its
+    /// newest page is sent, since finding them reads the whole log.
+    later,
+};
+
+pub fn enableSubagentHostResuming(state: *ServerState, owed: OwedReports) void {
     if (!state.cfg.allowsNativeTools()) return;
     disableSubagentHost(state);
     const active = if (state.active_session) |*session| session else return;
     const children = subagent_child_state.V2Children.forSink(state.alloc, active.sink, active.workspace_root) orelse return;
-    enableSubagentHostV2(state, active, children);
+    enableSubagentHostV2(state, active, children, owed);
+}
+
+/// Posts the reports the active session's log still owes, for a host enabled
+/// with `.later`. They wait for the session's next prompt either way.
+pub fn postOwedReports(state: *ServerState) void {
+    if (state.subagent_host == null) return;
+    resumeOwedReports(state, state.subagent_v2_children orelse return);
 }
 
 /// Subagents on v2 keep their state in the session's log (D22). A host that
 /// cannot start leaves them off and says why, as on v1.
-fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, children_value: subagent_child_state.V2Children) void {
+fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, children_value: subagent_child_state.V2Children, owed: OwedReports) void {
     const children = state.alloc.create(subagent_child_state.V2Children) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
         return;
@@ -1224,9 +1248,14 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
     state.subagent_host.?.authority_resolver.toolbox_behind = &state.toolbox_behind;
     state.subagent_host.?.report_sink = .{ .context = state, .post_fn = postAcpReport };
     state.subagent_v2_children = children;
-    // What a restart left owed reaches the session as its next turns. The
-    // notice of a subagent the host left out is held until the open sends
-    // it after the history it replays (`prompt.sendHeldStoreNotices`).
+    // What a restart left owed reaches the session as its next turns.
+    if (owed == .now) resumeOwedReports(state, children);
+}
+
+/// Posts the reports the log behind `children` still owes. The notice of a
+/// subagent the host left out is held until the open sends it after the
+/// history it replays (`prompt.sendHeldStoreNotices`).
+fn resumeOwedReports(state: *ServerState, children: *subagent_child_state.V2Children) void {
     state.clearStoreNotices();
     state.subagent_host.?.resumeReportsWithNotice(children, .{ .context = state, .emit = holdStoreNotice });
 }
@@ -2155,6 +2184,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .libfx_snapshot => handleKernelSnapshot(state, alloc, msg),
         .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
         .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
+        .fx_session_history => history_pages.handleHistory(state, alloc, msg),
         .initialize,
         .request_cancel,
         .session_cancel,
@@ -3094,6 +3124,24 @@ fn handleKernelSteer(
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
+/// Records that the input a prompt carried never ran, for a prompt that ends
+/// before its turn starts.
+fn withdrawUnstartedInput(state: *ServerState, input_id: ?u64) void {
+    const active_session = if (state.active_session) |*session| session else return;
+    withdrawUnusedV2Input(active_session, input_id);
+}
+
+/// Records that `session`'s input `maybe_id` never ran.
+pub fn withdrawUnusedV2Input(session: *ActiveSessionState, maybe_id: ?u64) void {
+    const id = maybe_id orelse return;
+    if (!session.sink.keeps(.inputs)) return;
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
+        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
+    };
+}
+
 fn startPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
     return startPromptWithInputId(state, alloc, msg, null);
 }
@@ -3105,22 +3153,27 @@ fn startPromptWithInputId(
     v2_input_id: ?u64,
 ) !void {
     var unused_v2_input_id = v2_input_id;
-    errdefer if (unused_v2_input_id) |id| {
-        if (state.active_session) |*active_session| {
-            if (active_session.sink.keeps(.inputs)) {
-                active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
-                defer active_session.session_write_mutex.unlock(io_mod.getIo());
-                active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
-                };
-            }
-        }
-    };
+    errdefer withdrawUnstartedInput(state, unused_v2_input_id);
     if (!try requireActiveSessionTarget(state, alloc, msg)) return;
     try awaitSkills(state);
     // The turn reads the server's catalog, which the setup reply did not
     // wait for. Once the turn runs, the reader leaves the catalog alone.
-    catalog_update.beforePrompt(state, alloc);
+    catalog_update.beforePrompt(state, alloc) catch |err| switch (err) {
+        // EOF, a `session/cancel` of the session or a `$/cancel_request` of
+        // the prompt ended the wait (`input_watch`). The turn never starts,
+        // so no model request goes out after the cancel, and EOF finds no
+        // turn running. The prompt ends cancelled, as a cancelled turn does.
+        error.Cancelled => {
+            debug_trace.logf("acp", "event=prompt_cancelled_before_turn reason=catalog_wait_ended", .{});
+            withdrawUnstartedInput(state, unused_v2_input_id);
+            // A failed write below must not withdraw it a second time.
+            unused_v2_input_id = null;
+            var response: std.Io.Writer.Allocating = .init(alloc);
+            defer response.deinit();
+            try acp_types.writePromptResponseWithUsage(&response.writer, .cancelled, .{}, .of(state.cfg.minimalKernel()));
+            return state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
+        },
+    };
     const session = if (state.active_session) |*active| active else unreachable;
     const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
     const active = try alloc.create(ActivePrompt);
@@ -4148,6 +4201,9 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     // An `initialize` that a cancel or an error reply ended before
     // `state.initialized` left its values in the state, and the client can
     // send it again: each value below frees the one it replaces.
+    const launch_root = try state.alloc.dupe(u8, startup.workspace_root);
+    if (state.launch_workspace_root.len > 0) state.alloc.free(state.launch_workspace_root);
+    state.launch_workspace_root = launch_root;
     if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = startup.takeWorkspaceRoot();
     state.workspace_access.deinit(state.alloc);
@@ -4186,6 +4242,16 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.configured_providers = startup.configured_providers;
     startup.configured_providers = .{};
     state.cfg.provider_set.definitions = state.configured_providers.definitions;
+    if (state.cfg.provider_override) |override| {
+        // A custom connection's name binds to its definition, as a launch
+        // `--provider` does (`startup_state`), so a session it starts can
+        // save it (`session_codec.validateSessionMetadata`).
+        state.provider = override.bind(state.configured_providers) catch {
+            const message = try config_runtime.unknownProviderMessage(alloc, override.label());
+            defer alloc.free(message);
+            return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
+        };
+    }
     state.gateway_source_preference = startup.credential_source_preference;
     if (state.configured_model.len > 0) state.alloc.free(state.configured_model);
     state.configured_model = &.{};
@@ -4194,10 +4260,6 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.seed_model = &.{};
     state.seed_model = try alloc.dupe(u8, startup.seed_model);
     state.seed_provider = startup.seed_provider;
-    state.settings_models.deinit(state.alloc);
-    state.settings_models = startup.settings_models;
-    startup.settings_models = .{};
-    state.settings_default_model = startup.default_model;
 
     if (state.cfg.auth_mode == .host_managed or hostManagesRoute(state.cfg, state.provider)) {
         // No session exists before `initialize` succeeds, so nothing borrows
@@ -4370,6 +4432,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         // HTTP.
         .mcp_over_acp = false,
         .mcp_sse = false,
+        .history_pages = session_sink.hostReadsHistoryPages(),
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
@@ -4443,7 +4506,7 @@ fn resolveSelectedModelCapabilities(
     // Only a catalog the server does not hold yet waits (`resolveWithin`).
     if (!holdsServerCatalog(state, provider)) watch.start();
     defer watch.stop();
-    return state.capability_resolver.resolveWithin(
+    const capabilities = try state.capability_resolver.resolveWithin(
         state.alloc,
         provider,
         serverCatalogInput(state, &watch.cancelled),
@@ -4451,6 +4514,19 @@ fn resolveSelectedModelCapabilities(
         state.cfg.provider_set.select(state.provider).fallbackModelCapabilities(state.selected_model),
         gateway_provider.catalog_connect_wait_ms,
     );
+    try stopWatchAfterWait(&watch);
+    return capabilities;
+}
+
+/// Stops `watch` once the wait it watched ended, and returns
+/// `error.Cancelled` when it saw EOF or a cancel of the request. The load can
+/// end just after the watch saw one, and then the wait ends as if the load
+/// ended first: the catalog is kept, but the request is still cancelled. The
+/// watch stops before the check, so a cancel it read up to then is not missed
+/// (`tests/tla/acp_eof/CatalogUpdate.tla` `NoTurnAfterWaitEnded`).
+fn stopWatchAfterWait(watch: *input_watch.Watch) model_capabilities.ResolveError!void {
+    watch.stop();
+    if (watch.cancelled.load(.seq_cst)) return error.Cancelled;
 }
 
 /// Watches the client's input while the reader's thread waits for the
@@ -4460,10 +4536,36 @@ fn inputWatch(state: *const ServerState) input_watch.Watch {
     return .{ .alloc = state.alloc, .reader = state.input_reader, .request = state.handled_request };
 }
 
-/// The model a session on `provider` takes when no flag or environment value
-/// names one, as a new session does (`config_runtime.settingsModelFor`).
-pub fn settingsModelFor(state: *const ServerState, provider: model_provider.ProviderId) config_runtime.ModelSelectionError![]const u8 {
-    return config_runtime.settingsModelFor(state.settings_default_model, &state.settings_models, provider, null);
+/// The person's settings files as they are now, with the overrides for
+/// `workspace_root`, the workspace a session runs in. A session's own
+/// workspace comes from its request's `cwd` before the server adopts it
+/// (`workspace_binding.commit`), so the caller names it. Caller owns them.
+fn loadMergedSettings(state: *const ServerState, alloc: Allocator, workspace_root: []const u8) !config_runtime.Settings {
+    if (state.cfg.home_override) |home| return config_runtime.loadMergedSettingsFromHome(alloc, home, workspace_root);
+    return config_runtime.loadMergedSettings(alloc, workspace_root);
+}
+
+/// The model a session in `workspace_root` on `provider` takes when no flag
+/// or environment value names one, as a new session does
+/// (`config_runtime.settingsModelFor`). It reads the settings now, not at
+/// `initialize`, so a load refused for want of a model works once the person
+/// saves one, as the refusal says. A libfx host reads no settings files and
+/// takes fx's own models. Caller owns it.
+pub fn settingsModelFor(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, provider: model_provider.ProviderId) ![]u8 {
+    var settings: config_runtime.Settings = if (state.cfg.minimalKernel()) .{} else try loadMergedSettings(state, alloc, workspace_root);
+    defer settings.deinit(alloc);
+    return alloc.dupe(u8, try config_runtime.settingsModelFor(state.cfg.default_model, &settings.models, provider, null));
+}
+
+/// The model a session loaded in `workspace_root` runs in place of the no
+/// model it saved (`session_codec.no_model`): its provider's model from
+/// `settingsModelFor`, or the not-selected error. Null when the session saved
+/// a model, or when the run's `--model`, `--provider`, FX_MODEL or
+/// FX_PROVIDER decides, as each does for any session. Caller owns it.
+pub fn resumeModel(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, preferences: session_codec.DurableSessionPreferences) !?[]u8 {
+    if (state.process_model_override or state.process_provider_override) return null;
+    if (!session_codec.isNoModel(preferences.model)) return null;
+    return try settingsModelFor(state, alloc, workspace_root, preferences.provider);
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
@@ -4509,6 +4611,7 @@ fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!vo
     watch.start();
     defer watch.stop();
     try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
+    try stopWatchAfterWait(&watch);
 }
 
 /// Whether the resolver holds the server's own catalog for `provider`: one
@@ -5016,7 +5119,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         if (comptime !host_target.is_wasm) {
             if (session.provider != .gateway) {
                 if (session.provider != .configured) {
-                    try refreshModelCatalogForOptions(state);
+                    try refreshModelCatalog(state);
                     var model_available = false;
                     if (state.capability_resolver.catalogEntries()) |entries| {
                         for (entries) |entry| {
@@ -5192,10 +5295,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .message = "Provider returned no supported models",
                 });
             }
-            var settings = if (state.cfg.home_override) |home|
-                try config_runtime.loadMergedSettingsFromHome(alloc, home, state.workspace_root)
-            else
-                try config_runtime.loadMergedSettings(alloc, state.workspace_root);
+            var settings = try loadMergedSettings(state, alloc, state.workspace_root);
             defer settings.deinit(alloc);
             const saved_model = settings.models.get(target);
             var selected_model = if (target == .configured)
@@ -5340,7 +5440,7 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
 /// yet, such as a `session/set_config_option` that checks its change against
 /// the catalog: EOF or a cancel of the request returns `error.Cancelled`, and
 /// the request is answered as cancelled.
-fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void {
+pub fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     if (state.cfg.minimalKernel()) return;
     // Not the session's own cancel flag: restoring the same session can leave
@@ -5367,6 +5467,10 @@ fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void
             debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s}", .{request.session_id});
             return error.Cancelled;
         },
+    };
+    stopWatchAfterWait(&watch) catch |err| {
+        debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s} after=load_ended", .{request.session_id});
+        return err;
     };
 }
 
@@ -8025,6 +8129,89 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
     try std.testing.expect(std.mem.find(u8, capture.buf.items, "fx login google --api-key") != null);
     try std.testing.expect(std.mem.find(u8, capture.buf.items, "GEMINI_API_KEY") != null);
     try std.testing.expect(std.mem.find(u8, capture.buf.items, "Vercel AI Gateway") == null);
+}
+
+test "ACP setConfigOption model on a provider with its own catalog answers cancelled, and changes nothing, when EOF ends its catalog wait" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const HeldCatalog = struct {
+        released: std.Io.Event = .unset,
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.released.waitUncancelable(io_mod.getIo());
+            return .{ .failure = .{ .category = .transport } };
+        }
+    };
+    const Capture = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: Allocator,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.buf.appendSlice(self.alloc, frame);
+        }
+    };
+    // The client's input, a pipe that has ended.
+    const Input = struct {
+        fds: [2]std.posix.fd_t,
+
+        fn read(raw: ?*anyopaque, destination: []u8) usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return std.posix.read(self.fds[0], destination) catch 0;
+        }
+    };
+    var input: Input = .{ .fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) };
+    defer _ = std.c.close(input.fds[0]);
+    _ = std.c.close(input.fds[1]);
+    var reader = jsonrpc.Reader.initCallback(&input, Input.read);
+    defer reader.deinit();
+    reader.fd = input.fds[0];
+    var catalog: HeldCatalog = .{};
+    var capture = Capture{ .alloc = alloc };
+    defer capture.buf.deinit(alloc);
+
+    var cfg = prompt_handler.testServerConfig();
+    cfg.provider_set.codex.model_catalog = .{ .context = &catalog, .fetch_fn = HeldCatalog.fetch, .reports_connection = true };
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = cfg,
+        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+        .input_reader = &reader,
+    };
+    defer state.capability_resolver.deinit(alloc);
+    // The load ends before the resolver joins it.
+    defer catalog.released.set(io);
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, "s-codex-model"),
+        .model = try alloc.dupe(u8, "openai/gpt-5"),
+        .provider = .codex,
+        .mode = "default",
+        .workspace_root = "/tmp",
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    defer destroyActiveSession(&state);
+
+    var msg = jsonrpc.Message{
+        .id = .{ .integer = 7 },
+        .method = "session/set_config_option",
+        .params_raw = "{\"sessionId\":\"s-codex-model\",\"configId\":\"model\",\"value\":\"openai/gpt-5-mini\"}",
+    };
+    state.handled_request = &msg;
+    defer state.handled_request = null;
+
+    // The read loop answers `error.Cancelled` as a cancelled request.
+    try std.testing.expectError(error.Cancelled, handleSetConfigOption(&state, alloc, &msg));
+    try std.testing.expectEqualStrings("openai/gpt-5", state.active_session.?.model);
+    try std.testing.expectEqual(@as(usize, 0), capture.buf.items.len);
 }
 
 test "ACP missingCredentialMessage returns provider-specific guidance for every provider" {

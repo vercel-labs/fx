@@ -6,6 +6,7 @@
 
 test {
     _ = @import("acp/command_output_text.zig");
+    _ = @import("acp/history_pages.zig");
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/mcp_servers.zig");
     _ = @import("builtins/context.zig");
@@ -48,6 +49,7 @@ test {
     _ = @import("core/app/trace_report.zig");
     _ = @import("core/compactor/compactor.zig");
     _ = @import("core/app/host_record.zig");
+    _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
     _ = @import("core/auth/chatgpt_oauth.zig");
@@ -64,13 +66,14 @@ test {
     _ = @import("core/tooling/tool_mcp_registry.zig");
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
+    _ = @import("core/mcp/tool_words.zig");
     _ = @import("core/monitor/saved.zig");
     _ = @import("core/output/diff.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/output/turn_clock.zig");
     _ = @import("core/mcp_host/credentials.zig");
     _ = @import("core/mcp_host/mcp_call_client.zig");
-    _ = @import("core/mcp_host/mcp_call_wire.zig");
+    _ = @import("core/tool_bridge/wire.zig");
     _ = @import("core/mcp_host/owner_wire.zig");
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/mcp_host/wire_tests.zig");

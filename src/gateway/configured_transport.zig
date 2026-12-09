@@ -299,7 +299,9 @@ fn post(
         retry_after = std.fmt.parseUnsigned(u64, std.mem.trim(u8, header.value, " \t"), 10) catch null;
         break;
     };
+    // The frames and an error body can quote the key.
     var transfer: [64 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &transfer);
     const reader = response.reader(&transfer);
     if (response.head.status != .ok) {
         var detail = secret.allocRemaining(alloc, reader, .limited(max_error_bytes)) catch |err| switch (err) {
@@ -765,6 +767,16 @@ fn sendTestRequest(
     cancel: *std.atomic.Value(bool),
     key: []const u8,
 ) !streams.Result {
+    return sendTestRequestWith(alloc, definition, cancel, key, testConsume);
+}
+
+fn sendTestRequestWith(
+    alloc: Allocator,
+    definition: *const definitions.Definition,
+    cancel: *std.atomic.Value(bool),
+    key: []const u8,
+    consume: ConsumeFn,
+) !streams.Result {
     var delivery = streams.DeliveryCertainty.init();
     var evidence = streams.AttemptEvidence{};
     var admission = TestAdmission{};
@@ -784,9 +796,62 @@ fn sendTestRequest(
         .events = .{ .context = &ctx, .emit_fn = ignoreTestEvent },
         .cancel_flag = cancel,
     };
-    const res = try send(alloc, definition, request, "{}", testConsume);
+    const res = try send(alloc, definition, request, "{}", consume);
     try std.testing.expectEqual(@as(usize, 1), admission.calls);
     return res;
+}
+
+/// A reply that the reducer finished as a failure quoting the key, and a
+/// cancel that the watch sees before `post` masks the detail.
+fn LateCancelConsume(comptime completed: bool) type {
+    return struct {
+        fn consume(alloc: Allocator, _: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) anyerror!streams.Result {
+            const detail = try alloc.dupe(u8, "invalid_api_key: refused SECRET_MARK");
+            errdefer alloc.free(detail);
+            request.cancel_flag.store(true, .seq_cst);
+            // The watch's own state is the signal that it ended the request.
+            const WatchState = @FieldType(client_mod.ConnectionWatch, "state");
+            const watch: *WatchState = @ptrCast(@alignCast(progress.?.context));
+            const zio = io.getIo();
+            const started = std.Io.Clock.Timestamp.now(zio, .awake);
+            while (watch.phase.load(.seq_cst) != .cancelled) {
+                if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= 10_000) return error.TestWatchNeverCancelled;
+                // A failed yield only reads the phase once more.
+                std.Thread.yield() catch {};
+            }
+            if (completed) return .{ .completed = .{
+                .completion = .{ .finish_reason = .provider_error, .provider_failure_detail = detail },
+                .ownership = .owned,
+            } };
+            return .{ .failed = .{ .kind = .unauthorized, .detail = detail, .ownership = .owned } };
+        }
+    };
+}
+
+test "a configured connection wipes the unmasked failure detail that a late cancel drops" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    inline for (.{ false, true }) |completed| {
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", "data: {}\n\n");
+        defer alloc.free(answer);
+        var server = try CaptureServer.start(alloc, &.{answer});
+        defer server.deinit();
+        const base_url = try server.url(alloc, "/v1");
+        defer alloc.free(base_url);
+        const json = try alloc.print(
+            "{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"bearer\",\"env\":\"LOCAL_MODEL_KEY\"}}}}}}",
+            .{base_url},
+        );
+        defer alloc.free(json);
+        var registry = try definitions.Registry.parse_json(alloc, json);
+        defer registry.deinit(alloc);
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var cancel = std.atomic.Value(bool).init(false);
+        try std.testing.expectError(error.Cancelled, sendTestRequestWith(scan.allocator(), registry.get("local").?, &cancel, "SECRET_MARK", LateCancelConsume(completed).consume));
+        try server.finish();
+        try scan.expectWiped();
+    }
 }
 
 fn readTmpCounter(dir: std.Io.Dir) ![]u8 {

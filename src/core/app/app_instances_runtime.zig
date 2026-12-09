@@ -274,7 +274,7 @@ pub fn Runtime(comptime App: type) type {
             const seed = &app.instances.seed;
             if (!seed.captured) return error.HostNotStarted;
             const child = try AgentsRuntime.addInstance(app);
-            errdefer AgentsRuntime.dropHosted(app, child);
+            errdefer _ = AgentsRuntime.dropHosted(app, child);
             const agent = &child.agent;
             app_session_runtime.initPersistence(&agent.session_persistence);
             agent.session_persistence.workspace_capture = seed.workspace_capture;

@@ -115,6 +115,18 @@ pub fn QuestionRuntime(comptime App: type) type {
             app.shell.render_requests.request(.modal);
         }
 
+        pub fn submitExternalAnswers(app: *App, agent: *AppAgent, answers: []const []const u8) !bool {
+            if (!agent.question_prompt.isActive()) return false;
+            if (answers.len != agent.question_prompt.entries.items.len) return false;
+            for (agent.question_prompt.entries.items, answers) |*entry, answer_text| {
+                entry.confirmed_freeform_buffer.clearRetainingCapacity();
+                try entry.confirmed_freeform_buffer.appendSlice(app.alloc, answer_text);
+                entry.answer = entry.confirmed_freeform_buffer.items;
+            }
+            try submitQuestionBatch(app, agent);
+            return true;
+        }
+
         pub fn rerenderQuestionBlock(app: *App) !void {
             app.shell.render_requests.request(.modal);
         }

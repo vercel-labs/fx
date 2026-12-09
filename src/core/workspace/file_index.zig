@@ -23,8 +23,31 @@ const profile_paths = @import("../shared/profile_paths.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// The index holds at most this many files. Folder rows do not count.
 pub const max_indexed_files: usize = 100_000;
+
 pub const max_path_len: u32 = 2048;
+
+/// The cap rule, the same one the indexer's `candidate_cap` applies to each
+/// tree, so the index keeps everything the indexer kept: files count, folder
+/// rows do not, and once a file does not fit the rest of the input is
+/// dropped. The indexer's collection limit (`collect_factor`) bounds the
+/// folder rows.
+const FileCap = struct {
+    files: usize = 0,
+
+    /// Whether a candidate of `kind` still fits; counts a file that does.
+    fn admits(self: *FileCap, kind: CandidateKind) bool {
+        switch (kind) {
+            .directory => return true,
+            .file => {
+                if (self.files == max_indexed_files) return false;
+                self.files += 1;
+                return true;
+            },
+        }
+    }
+};
 
 const sha256_digest_len = std.crypto.hash.sha2.Sha256.digest_length;
 
@@ -128,6 +151,17 @@ const Generation = struct {
     /// every parallel-buffer entry is complete. Search pairs this with an
     /// acquire load before reading that prefix.
     ready_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Where each run of paths in strict bytewise order ends, for the first
+    /// `max_sorted_runs - 1` runs. A workspace root lists its paths in order,
+    /// so each root is one run and a search finds a path by binary search.
+    /// Each end is stored before `closed_runs` counts it, and both before the
+    /// `ready_count` that covers it. The paths after the last end form one
+    /// more run, up to `unsorted_from`.
+    sorted_run_ends: [max_sorted_runs - 1]std.atomic.Value(u32) = @splat(std.atomic.Value(u32).init(0)),
+    closed_runs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// The first path past the last run this generation can record; the
+    /// paths from here on are in no known order.
+    unsorted_from: std.atomic.Value(u32) = std.atomic.Value(u32).init(std.math.maxInt(u32)),
     /// A release store publishes the terminal outcome after all generation
     /// writes. The main thread performs an acquire load before deciding
     /// whether joining and adoption are permitted.
@@ -193,6 +227,8 @@ const Generation = struct {
         var iterator = source.iterator();
         var candidate_index: u32 = 0;
         var buffer_position: u32 = 0;
+        var closed_runs: u32 = 0;
+        var tracks_runs = true;
         while (iterator.next()) |candidate| {
             if (isStopRequested(stop_requested)) return error.Canceled;
             if (candidate_index >= totals.n) break;
@@ -225,6 +261,16 @@ const Generation = struct {
             buffer_position += len;
             self.offsets[candidate_index + 1] = buffer_position;
 
+            if (tracks_runs and candidate_index > 0 and std.mem.order(u8, self.pathAt(candidate_index - 1), path) != .lt) {
+                if (closed_runs < self.sorted_run_ends.len) {
+                    self.sorted_run_ends[closed_runs].store(candidate_index, .release);
+                    closed_runs += 1;
+                    self.closed_runs.store(closed_runs, .release);
+                } else {
+                    self.unsorted_from.store(candidate_index, .release);
+                    tracks_runs = false;
+                }
+            }
             self.ready_count.store(candidate_index + 1, .release);
             candidate_index += 1;
         }
@@ -567,7 +613,7 @@ pub const FileIndex = struct {
         out: []SearchResult,
         match_spans: []MatchSpan,
     ) SearchError!usize {
-        return self.searchAtRevision(self.readableRevision(), query, out, match_spans);
+        return self.searchAtRevision(self.readableRevision(), query, &.{}, out, match_spans);
     }
 
     pub fn readableRevision(self: *const FileIndex) ReadableRevision {
@@ -585,10 +631,16 @@ pub const FileIndex = struct {
 
     /// Main-thread-only search of the captured prefix. Results retain the same
     /// borrowing contract as searchTyped; this revision is not a generation lease.
+    /// `recent` holds index paths, newest first; only the first
+    /// `max_recent_paths` that the index holds count, among the first
+    /// `max_recent_candidates`. An empty query lists them first, then
+    /// `agent_file_paths`, then the index in order. A typed query ranks a recent
+    /// path whose name matches above every other match but an exact one.
     pub fn searchAtRevision(
         self: *const FileIndex,
         revision: ReadableRevision,
         query: []const u8,
+        recent: []const []const u8,
         out: []SearchResult,
         match_spans: []MatchSpan,
     ) SearchError!usize {
@@ -598,24 +650,16 @@ pub const FileIndex = struct {
             revision.count > generation.kinds.len) return error.InvalidIndexData;
         const total = revision.count;
         if (query.len > max_path_len) return 0;
+        const counted_recent = recent[0..@min(recent.len, max_recent_candidates)];
 
-        if (query.len == 0) {
-            const result_count = @min(total, out.len);
-            for (out[0..result_count], 0..) |*result, index| {
-                result.* = .{
-                    .path = generation.pathAt(index),
-                    .kind = generation.kindAt(index),
-                    .matched_spans = match_spans[0..0],
-                };
-            }
-            return result_count;
-        }
+        if (query.len == 0) return listUnranked(generation, total, counted_recent, out, match_spans);
 
         var query_scratch: QueryScratch = undefined;
         const prepared = prepareQuery(query, &query_scratch) orelse return 0;
         var indices: [max_search_results]u32 = undefined;
         var align_scratch: AlignScratch = undefined;
-        const result_count = rankTopN(generation, total, prepared, indices[0..@min(out.len, max_search_results)], &align_scratch);
+        const ranked = rankTopN(generation, total, prepared, indices[0..@min(out.len, max_search_results)], &align_scratch);
+        const result_count = withRecentNameMatches(generation, total, prepared, counted_recent, ranked, indices[0..@min(out.len, max_search_results)], &align_scratch);
 
         var path_scratch: FoldedPathScratch = undefined;
         var matched_offsets: [max_path_len]u16 = undefined;
@@ -754,10 +798,10 @@ fn candidateIndicesAlloc(alloc: Allocator, candidates: []const Candidate) ![]usi
     errdefer indices.deinit(alloc);
     var seen: std.StringHashMapUnmanaged(u2) = .empty;
     defer seen.deinit(alloc);
+    var cap: FileCap = .{};
 
     for (candidates, 0..) |candidate, index| {
         if (acceptedCandidate(candidate) == null) continue;
-        if (indices.items.len >= max_indexed_files) break;
 
         const kind_mask: u2 = switch (candidate.kind) {
             .file => 0b01,
@@ -766,6 +810,7 @@ fn candidateIndicesAlloc(alloc: Allocator, candidates: []const Candidate) ![]usi
         const entry = try seen.getOrPut(alloc, candidate.path);
         if (!entry.found_existing) entry.value_ptr.* = 0;
         if ((entry.value_ptr.* & kind_mask) != 0) continue;
+        if (!cap.admits(candidate.kind)) break;
         entry.value_ptr.* |= kind_mask;
         try indices.append(alloc, index);
     }
@@ -959,7 +1004,7 @@ fn refreshTrees(
 
 /// Converts trees into candidates in root order: primary-root paths stay
 /// relative, added-root paths become absolute, overlapping roots appear once,
-/// and at most `max_indexed_files` are kept. Paths may borrow tree memory.
+/// and the files past `FileCap` are dropped. Paths may borrow tree memory.
 fn candidatesFromTrees(
     arena: Allocator,
     roots: []const []const u8,
@@ -971,11 +1016,11 @@ fn candidatesFromTrees(
     }
     var candidates: std.ArrayList(Candidate) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var cap: FileCap = .{};
     for (trees) |*tree| {
         const root_index: usize = if (roots.len > 0 and std.mem.eql(u8, tree.root, roots[0])) 0 else 1;
         for (tree.entries) |entry| {
             if (isStopRequested(stop_requested)) return error.Canceled;
-            if (candidates.items.len >= max_indexed_files) return candidates.toOwnedSlice(arena);
             if (!isPlainRelativePath(entry.path)) continue;
             if (!text_utils.isTerminalSafe(entry.path)) {
                 debug_trace.logf("core", "file index omitted unsafe candidate bytes={d} kind={s}", .{ entry.path.len, @tagName(entry.kind) });
@@ -985,7 +1030,9 @@ fn candidatesFromTrees(
                 .file => .file,
                 .directory => .directory,
             };
-            _ = try appendDiscoveredCandidate(arena, &candidates, &seen, tree.root, root_index, entry.path, kind);
+            const candidate = try discoveredCandidate(arena, &seen, tree.root, root_index, entry.path, kind) orelse continue;
+            if (!cap.admits(candidate.kind)) return candidates.toOwnedSlice(arena);
+            try candidates.append(arena, candidate);
         }
     }
     return candidates.toOwnedSlice(arena);
@@ -1000,10 +1047,10 @@ fn primaryTreeCandidates(
     stop_requested: *std.atomic.Value(bool),
 ) (Allocator.Error || error{Canceled})![]const Candidate {
     var candidates: std.ArrayList(Candidate) = .empty;
-    try candidates.ensureTotalCapacity(arena, @min(tree.entries.len, max_indexed_files));
+    try candidates.ensureTotalCapacity(arena, tree.entries.len);
+    var cap: FileCap = .{};
     for (tree.entries) |entry| {
         if (isStopRequested(stop_requested)) return error.Canceled;
-        if (candidates.items.len >= max_indexed_files) break;
         if (!isPlainRelativePath(entry.path)) continue;
         if (!text_utils.isTerminalSafe(entry.path)) {
             debug_trace.logf("core", "file index omitted unsafe candidate bytes={d} kind={s}", .{ entry.path.len, @tagName(entry.kind) });
@@ -1014,6 +1061,7 @@ fn primaryTreeCandidates(
             .directory => .directory,
         };
         const accepted = acceptedSafeCandidate(.{ .path = entry.path, .kind = kind }) orelse continue;
+        if (!cap.admits(accepted.kind)) break;
         candidates.appendAssumeCapacity(accepted);
     }
     return candidates.toOwnedSlice(arena);
@@ -1086,25 +1134,25 @@ fn rootsEqual(a: []const []const u8, b: []const []const u8) bool {
     return true;
 }
 
-fn appendDiscoveredCandidate(
+/// The candidate `relative` lists under its root, or null when it leaves the
+/// root, cannot be listed, or an earlier root listed it. Marks it as listed.
+fn discoveredCandidate(
     alloc: Allocator,
-    candidates: *std.ArrayList(Candidate),
     seen: *std.StringHashMapUnmanaged(void),
     root_path: []const u8,
     root_index: usize,
     relative: []const u8,
     kind: CandidateKind,
-) !bool {
+) !?Candidate {
     const absolute = try std.Io.Dir.path.resolveAlloc(alloc, &.{ root_path, relative });
-    if (!pathing.pathInside(root_path, absolute)) return false;
+    if (!pathing.pathInside(root_path, absolute)) return null;
 
     const display = if (root_index == 0) relative else absolute;
-    if (acceptedCandidate(.{ .path = display, .kind = kind }) == null) return false;
+    if (acceptedCandidate(.{ .path = display, .kind = kind }) == null) return null;
 
     const seen_entry = try seen.getOrPut(alloc, absolute);
-    if (seen_entry.found_existing) return false;
-    try candidates.append(alloc, .{ .path = display, .kind = kind });
-    return true;
+    if (seen_entry.found_existing) return null;
+    return .{ .path = display, .kind = kind };
 }
 
 fn isStopRequested(stop_requested: ?*std.atomic.Value(bool)) bool {
@@ -1112,8 +1160,7 @@ fn isStopRequested(stop_requested: ?*std.atomic.Value(bool)) bool {
 }
 
 const RawTotals = struct {
-    /// Number of entries in `raw_list` that pass the filters and fit under
-    /// `max_indexed_files`.
+    /// Number of entries in `raw_list` that pass the filters and `FileCap`.
     n: u32,
     /// Sum of byte lengths of every kept path. The loader pre-allocates
     /// `paths_buf` and `lower_buf` to exactly this size.
@@ -1150,14 +1197,16 @@ fn acceptedSafeCandidate(candidate: Candidate) ?Candidate {
 fn countAndSize(source: CandidateSource) RawTotals {
     var n: u32 = 0;
     var bytes: u32 = 0;
+    var cap: FileCap = .{};
 
     var iter = source.iterator();
     while (iter.next()) |candidate| {
         const accepted = acceptedCandidate(candidate) orelse continue;
-        if (n >= max_indexed_files) break;
-
+        if (!cap.admits(accepted.kind)) break;
+        // Folder rows from many roots could outgrow the u32 offsets; the
+        // index then keeps the prefix that fits, as at the file cap.
+        bytes = std.math.add(u32, bytes, @intCast(accepted.path.len)) catch break;
         n += 1;
-        bytes += @intCast(accepted.path.len);
     }
 
     return .{ .n = n, .bytes = bytes };
@@ -1177,6 +1226,18 @@ fn alphaMask(bytes: []const u8) u32 {
 
 const non_ascii_mask: u32 = @as(u32, 1) << 31;
 pub const max_search_results: usize = 64;
+/// How many sorted runs of paths a generation records: one for each root a
+/// workspace can have, so a recent path is always found by binary search.
+/// Only an index fed paths out of order, as in tests, falls back to a scan.
+const max_sorted_runs: usize = workspace_access.max_additional_directories + 1;
+/// How many recent paths a search takes into account.
+pub const max_recent_paths: usize = 8;
+/// How many recent paths a search looks up, so a path the index no longer
+/// holds, such as a deleted file, gives its place to the next one.
+pub const max_recent_candidates: usize = 2 * max_recent_paths;
+/// Files at the workspace root that tell an agent how to work there. An empty
+/// query lists them right after the recent paths.
+const agent_file_paths = [_][]const u8{ "AGENTS.md", "CLAUDE.md" };
 
 fn asciiToLower(b: u8) u8 {
     return if (b >= 'A' and b <= 'Z') b + 32 else b;
@@ -1330,9 +1391,15 @@ const RankedCandidate = struct {
     index: u32,
 };
 
-fn rankTopN(generation: *const Generation, total: usize, query: PreparedQuery, out: []u32, align_scratch: *AlignScratch) usize {
+const TopN = struct {
+    count: usize,
+    /// The leading results that are exact matches.
+    exact_count: usize,
+};
+
+fn rankTopN(generation: *const Generation, total: usize, query: PreparedQuery, out: []u32, align_scratch: *AlignScratch) TopN {
     const top_cap = @min(out.len, max_search_results);
-    if (top_cap == 0) return 0;
+    if (top_cap == 0) return .{ .count = 0, .exact_count = 0 };
 
     var ranked: [max_search_results]RankedCandidate = undefined;
     var filled: usize = 0;
@@ -1401,8 +1468,187 @@ fn rankTopN(generation: *const Generation, total: usize, query: PreparedQuery, o
     }
 
     sortRanked(generation, ranked[0..filled]);
-    for (ranked[0..filled], 0..) |candidate, result_index| out[result_index] = candidate.index;
+    var exact_count: usize = 0;
+    for (ranked[0..filled], 0..) |candidate, result_index| {
+        out[result_index] = candidate.index;
+        if (candidate.score.exact_fit) exact_count += 1;
+    }
+    return .{ .count = filled, .exact_count = exact_count };
+}
+
+/// Moves each recent path whose name matches up in the ranked indices in
+/// `out`, below the exact matches, and returns the new count. Such a path
+/// enters even when it ranked below the kept results.
+fn withRecentNameMatches(
+    generation: *const Generation,
+    total: usize,
+    query: PreparedQuery,
+    recent: []const []const u8,
+    ranked: TopN,
+    out: []u32,
+    align_scratch: *AlignScratch,
+) usize {
+    if (recent.len == 0) return ranked.count;
+    var found: [max_recent_candidates]?u32 = undefined;
+    findPaths(generation, total, recent, found[0..recent.len]);
+    keepFirstFound(found[0..recent.len]);
+    var promoted: [max_recent_paths]RankedCandidate = undefined;
+    var promoted_count: usize = 0;
+    var scalar_scratch: FoldedPathScratch = undefined;
+    for (found[0..recent.len]) |slot| {
+        const index = slot orelse continue;
+        const score = scoreCandidate(generation, index, query, align_scratch, &scalar_scratch) orelse continue;
+        if (score.exact_fit or !score.name_fit) continue;
+        promoted[promoted_count] = .{ .score = score, .index = index };
+        promoted_count += 1;
+    }
+    if (promoted_count == 0) return ranked.count;
+    sortRanked(generation, promoted[0..promoted_count]);
+
+    var others: [max_search_results]u32 = undefined;
+    var other_count: usize = 0;
+    for (out[ranked.exact_count..ranked.count]) |index| {
+        if (containsRanked(promoted[0..promoted_count], index)) continue;
+        others[other_count] = index;
+        other_count += 1;
+    }
+    var written = ranked.exact_count;
+    for (promoted[0..promoted_count]) |candidate| {
+        if (written == out.len) return written;
+        out[written] = candidate.index;
+        written += 1;
+    }
+    const kept = @min(other_count, out.len - written);
+    @memcpy(out[written..][0..kept], others[0..kept]);
+    return written + kept;
+}
+
+fn containsRanked(candidates: []const RankedCandidate, index: u32) bool {
+    for (candidates) |candidate| {
+        if (candidate.index == index) return true;
+    }
+    return false;
+}
+
+/// Scores one path in full, as `rankTopN` does before any pruning.
+fn scoreCandidate(
+    generation: *const Generation,
+    index: u32,
+    query: PreparedQuery,
+    align_scratch: *AlignScratch,
+    scalar_scratch: *FoldedPathScratch,
+) ?MatchScore {
+    const base_start = generation.basename_starts[index] - generation.offsets[index];
+    const path = generation.pathAt(index);
+    if ((generation.char_masks[index] & non_ascii_mask) == 0) {
+        const ascii = query.ascii orelse return null;
+        return scoreAsciiMatchWith(align_scratch, path, generation.lowerPathAt(index), base_start, ascii, .{});
+    }
+    return scoreFoldedMatchWith(align_scratch, path, base_start, query.folded, scalar_scratch, .{});
+}
+
+/// The rows of an empty query: `recent`, then `agent_file_paths`, each when the
+/// index holds it, then every other path in index order.
+fn listUnranked(
+    generation: *const Generation,
+    total: usize,
+    recent: []const []const u8,
+    out: []SearchResult,
+    match_spans: []MatchSpan,
+) usize {
+    var wanted: [max_recent_candidates + agent_file_paths.len][]const u8 = undefined;
+    @memcpy(wanted[0..recent.len], recent);
+    @memcpy(wanted[recent.len..][0..agent_file_paths.len], &agent_file_paths);
+    const wanted_count = recent.len + agent_file_paths.len;
+    var found: [wanted.len]?u32 = undefined;
+    findPaths(generation, total, wanted[0..wanted_count], found[0..wanted_count]);
+    keepFirstFound(found[0..recent.len]);
+
+    var listed: usize = 0;
+    for (found[0..wanted_count], 0..) |slot, slot_index| {
+        const index = slot orelse continue;
+        if (listed == out.len) return listed;
+        if (std.mem.findScalar(?u32, found[0..slot_index], index) != null) continue;
+        out[listed] = unrankedResult(generation, index, match_spans);
+        listed += 1;
+    }
+    var index: u32 = 0;
+    while (index < total and listed < out.len) : (index += 1) {
+        if (std.mem.findScalar(?u32, found[0..wanted_count], index) != null) continue;
+        out[listed] = unrankedResult(generation, index, match_spans);
+        listed += 1;
+    }
+    return listed;
+}
+
+/// Clears every found recent path after the first `max_recent_paths`.
+fn keepFirstFound(found: []?u32) void {
+    var kept: usize = 0;
+    for (found) |*slot| {
+        if (slot.* == null) continue;
+        if (kept == max_recent_paths) slot.* = null else kept += 1;
+    }
+}
+
+fn unrankedResult(generation: *const Generation, index: u32, match_spans: []MatchSpan) SearchResult {
+    return .{
+        .path = generation.pathAt(index),
+        .kind = generation.kindAt(index),
+        .matched_spans = match_spans[0..0],
+    };
+}
+
+/// Sets `found[i]` to the index of `paths[i]` among the first `total` paths,
+/// or null when the index does not hold it: by binary search in each sorted
+/// run, then by a scan of the paths in no known order.
+fn findPaths(generation: *const Generation, total: usize, paths: []const []const u8, found: []?u32) void {
+    @memset(found, null);
+    var missing = paths.len;
+    var run_start: usize = 0;
+    const closed_runs = generation.closed_runs.load(.acquire);
+    for (generation.sorted_run_ends[0..closed_runs]) |*run_end| {
+        const end = @min(total, run_end.load(.acquire));
+        missing -= findInSortedRun(generation, run_start, end, paths, found);
+        run_start = end;
+    }
+    const unsorted_from = @max(run_start, @min(total, generation.unsorted_from.load(.acquire)));
+    missing -= findInSortedRun(generation, run_start, unsorted_from, paths, found);
+
+    var index: u32 = @intCast(unsorted_from);
+    while (index < total and missing > 0) : (index += 1) {
+        const candidate = generation.pathAt(index);
+        for (paths, found) |path, *slot| {
+            if (slot.* != null or !std.mem.eql(u8, path, candidate)) continue;
+            slot.* = index;
+            missing -= 1;
+        }
+    }
+}
+
+/// Fills each empty slot whose path lies in the sorted run `[start, end)` and
+/// returns how many it filled.
+fn findInSortedRun(generation: *const Generation, start: usize, end: usize, paths: []const []const u8, found: []?u32) usize {
+    var filled: usize = 0;
+    for (paths, found) |path, *slot| {
+        if (slot.* != null) continue;
+        slot.* = findSortedPath(generation, start, end, path) orelse continue;
+        filled += 1;
+    }
     return filled;
+}
+
+fn findSortedPath(generation: *const Generation, start: usize, end: usize, path: []const u8) ?u32 {
+    var low = start;
+    var high = end;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        switch (std.mem.order(u8, generation.pathAt(middle), path)) {
+            .lt => low = middle + 1,
+            .gt => high = middle,
+            .eq => return @intCast(middle),
+        }
+    }
+    return null;
 }
 
 // Best-alignment scoring with fzf's v2 path-scheme score. A placement's score
@@ -2042,6 +2288,11 @@ fn TestSearchBuffer(comptime capacity: usize) type {
             const count = try index.searchTyped(query, &self.results, &self.spans);
             return self.results[0..count];
         }
+
+        fn runRecent(self: *@This(), index: *const FileIndex, query: []const u8, recent: []const []const u8) SearchError![]const SearchResult {
+            const count = try index.searchAtRevision(index.readableRevision(), query, recent, &self.results, &self.spans);
+            return self.results[0..count];
+        }
     };
 }
 
@@ -2226,9 +2477,10 @@ test "typed candidate publication exposes matching immutable kinds" {
     try std.testing.expectEqual(CandidateKind.directory, index.kindAt(2));
 }
 
-test "typed candidate cap is shared across files and directories" {
+test "typed candidates keep every folder within the file cap" {
     const alloc = std.testing.allocator;
-    const candidate_count = max_indexed_files + 1;
+    // Files and folders alternate; one file more than the cap.
+    const candidate_count = 2 * max_indexed_files + 2;
     const path_stride: usize = 32;
     const path_storage_len = try std.math.mul(usize, candidate_count, path_stride);
     const path_storage = try alloc.alloc(u8, path_storage_len);
@@ -2248,22 +2500,15 @@ test "typed candidate cap is shared across files and directories" {
     defer file_index.deinit(alloc);
     try file_index.buildFromCandidates(alloc, candidates);
 
-    try std.testing.expectEqual(max_indexed_files, file_index.count());
-    try std.testing.expectEqualStrings("candidate-099999", file_index.pathAt(max_indexed_files - 1));
-    try std.testing.expectEqual(CandidateKind.directory, file_index.kindAt(max_indexed_files - 1));
+    // The folder after the last file that fits stays; the next file does not.
+    try std.testing.expectEqual(2 * max_indexed_files, file_index.count());
+    try std.testing.expectEqualStrings("candidate-199999", file_index.pathAt(2 * max_indexed_files - 1));
+    try std.testing.expectEqual(CandidateKind.directory, file_index.kindAt(2 * max_indexed_files - 1));
 }
 
-test "tree candidates keep a sorted directory at the exact shared cap" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const entries = try arena.alloc(indexer.Entry, max_indexed_files + 1);
-    entries[0] = .{ .path = "a-empty-directory", .kind = .directory };
-    for (entries[1..], 0..) |*entry, index| {
-        entry.* = .{ .path = try arena.print("z-file-{d:0>6}", .{index}), .kind = .file };
-    }
-    const tree: indexer.Tree = .{
-        .root = "/workspace",
+fn testTree(root: []const u8, entries: []const indexer.Entry) indexer.Tree {
+    return .{
+        .root = root,
         .root_inode = 1,
         .scan_started_ns = 0,
         .repository = false,
@@ -2275,11 +2520,46 @@ test "tree candidates keep a sorted directory at the exact shared cap" {
         .folders = &.{},
         .sources = &.{},
     };
+}
+
+test "tree candidates keep every folder and file the indexer kept" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A tree at the indexer's own cap: `max_indexed_files` files and a folder.
+    const entries = try arena.alloc(indexer.Entry, max_indexed_files + 1);
+    entries[0] = .{ .path = "a-empty-directory", .kind = .directory };
+    for (entries[1..], 0..) |*entry, index| {
+        entry.* = .{ .path = try arena.print("z-file-{d:0>6}", .{index}), .kind = .file };
+    }
     var stop_requested = std.atomic.Value(bool).init(false);
-    const candidates = try candidatesFromTrees(arena, &.{"/workspace"}, &.{tree}, &stop_requested);
-    try std.testing.expectEqual(max_indexed_files, candidates.len);
+    const candidates = try candidatesFromTrees(arena, &.{"/workspace"}, &.{testTree("/workspace", entries)}, &stop_requested);
+    try std.testing.expectEqual(max_indexed_files + 1, candidates.len);
     try std.testing.expectEqual(CandidateKind.directory, candidates[0].kind);
-    try std.testing.expectEqualStrings("z-file-099998", candidates[max_indexed_files - 1].path);
+    try std.testing.expectEqualStrings("z-file-099999", candidates[max_indexed_files].path);
+}
+
+test "added-root candidates share one file cap that folders do not use" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder_count = 10;
+    const primary = try arena.alloc(indexer.Entry, folder_count + max_indexed_files - 1);
+    for (primary[0..folder_count], 0..) |*entry, index| {
+        entry.* = .{ .path = try arena.print("dir-{d}", .{index}), .kind = .directory };
+    }
+    for (primary[folder_count..], 0..) |*entry, index| {
+        entry.* = .{ .path = try arena.print("file-{d:0>6}", .{index}), .kind = .file };
+    }
+    const added = [_]indexer.Entry{
+        .{ .path = "fits.txt", .kind = .file },
+        .{ .path = "over.txt", .kind = .file },
+    };
+    const roots = [_][]const u8{ "/workspace", "/extra" };
+    var stop_requested = std.atomic.Value(bool).init(false);
+    const candidates = try candidatesFromTrees(arena, &roots, &.{ testTree(roots[0], primary), testTree(roots[1], &added) }, &stop_requested);
+    try std.testing.expectEqual(primary.len + 1, candidates.len);
+    try std.testing.expectEqualStrings("/extra/fits.txt", candidates[candidates.len - 1].path);
 }
 
 test "added-root candidates drop the same paths as primary-root ones" {
@@ -3135,6 +3415,177 @@ test "Unicode search compares mixed basename and full-path scores" {
     try std.testing.expectEqual(@as(usize, 2), results.len);
     try std.testing.expectEqualStrings("docs/Ärger.txt", results[0].path);
     try std.testing.expectEqualStrings("Ärger/docs.txt", results[1].path);
+}
+
+fn expectSearchPaths(expected: []const []const u8, results: []const SearchResult) !void {
+    try std.testing.expectEqual(expected.len, results.len);
+    for (expected, results) |want, got| try std.testing.expectEqualStrings(want, got.path);
+}
+
+test "an empty query lists root agent files before the rest" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, ".gitignore\n2026-07-21-notes.md\nAGENTS.md\nCLAUDE.md\nREADME.md\ndocs/AGENTS.md\n");
+
+    var search: TestSearchBuffer(8) = .{};
+    try expectSearchPaths(
+        &.{ "AGENTS.md", "CLAUDE.md", ".gitignore", "2026-07-21-notes.md", "README.md", "docs/AGENTS.md" },
+        try search.run(&index, ""),
+    );
+}
+
+test "an empty query lists recent paths newest first, then agent files, then the rest once each" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromCandidates(alloc, &.{
+        .{ .path = "AGENTS.md", .kind = .file },
+        .{ .path = "a.txt", .kind = .file },
+        .{ .path = "docs", .kind = .directory },
+        .{ .path = "src/main.zig", .kind = .file },
+    });
+
+    var search: TestSearchBuffer(8) = .{};
+    const results = try search.runRecent(&index, "", &.{ "src/main.zig", "gone.zig", "docs", "AGENTS.md" });
+    try expectSearchPaths(&.{ "src/main.zig", "docs", "AGENTS.md", "a.txt" }, results);
+    try std.testing.expectEqual(CandidateKind.directory, results[1].kind);
+
+    var small: TestSearchBuffer(2) = .{};
+    try expectSearchPaths(&.{ "src/main.zig", "docs" }, try small.runRecent(&index, "", &.{ "src/main.zig", "docs", "a.txt" }));
+}
+
+test "an empty query counts only the first recent paths" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+
+    var search: TestSearchBuffer(10) = .{};
+    const recent = [_][]const u8{ "9", "8", "7", "6", "5", "4", "3", "2", "1" };
+    try expectSearchPaths(
+        &.{ "9", "8", "7", "6", "5", "4", "3", "2", "0", "1" },
+        try search.runRecent(&index, "", &recent),
+    );
+}
+
+test "recent paths are found in the sorted prefix and after it" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, "a\nb\nc\n/abs/x\nd\nb2\n");
+    const generation = index.active_generation.?;
+    try std.testing.expectEqual(@as(u32, 2), generation.closed_runs.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 3), generation.sorted_run_ends[0].load(.acquire));
+    try std.testing.expectEqual(@as(u32, 5), generation.sorted_run_ends[1].load(.acquire));
+
+    var search: TestSearchBuffer(8) = .{};
+    try expectSearchPaths(
+        &.{ "d", "b", "/abs/x", "a", "c", "b2" },
+        try search.runRecent(&index, "", &.{ "d", "b", "/abs/x", "nope" }),
+    );
+}
+
+test "a generation records a sorted run for every root a workspace can have" {
+    const alloc = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    // Each root's paths are in order, and each root sorts before the last.
+    var root: usize = max_sorted_runs;
+    while (root > 0) : (root -= 1) try raw.print(alloc, "/root{d:0>2}/a\n/root{d:0>2}/b\n", .{ root, root });
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, raw.items);
+    const generation = index.active_generation.?;
+    try std.testing.expectEqual(@as(u32, max_sorted_runs - 1), generation.closed_runs.load(.acquire));
+    try std.testing.expectEqual(std.math.maxInt(u32), generation.unsorted_from.load(.acquire));
+
+    var search: TestSearchBuffer(2) = .{};
+    try expectSearchPaths(&.{ "/root01/b", "/root17/a" }, try search.runRecent(&index, "", &.{ "gone", "/root01/b", "/root17/a" }));
+}
+
+test "recent paths are found past the runs a generation records" {
+    const alloc = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    var number: usize = 20;
+    while (number > 0) : (number -= 1) try raw.print(alloc, "f{d:0>2}\n", .{number});
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, raw.items);
+    const generation = index.active_generation.?;
+    try std.testing.expectEqual(@as(u32, max_sorted_runs - 1), generation.closed_runs.load(.acquire));
+    try std.testing.expectEqual(@as(u32, max_sorted_runs), generation.unsorted_from.load(.acquire));
+
+    var search: TestSearchBuffer(3) = .{};
+    try expectSearchPaths(&.{ "f01", "f20", "f13" }, try search.runRecent(&index, "", &.{ "f01", "f20", "f13" }));
+}
+
+test "a recent path the index no longer holds gives its place to the next one" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n");
+
+    var search: TestSearchBuffer(10) = .{};
+    const recent = [_][]const u8{ "gone1", "j", "i", "gone2", "h", "g", "f", "e", "d", "c", "b" };
+    try expectSearchPaths(
+        &.{ "j", "i", "h", "g", "f", "e", "d", "c", "a", "b" },
+        try search.runRecent(&index, "", &recent),
+    );
+}
+
+test "a typed query keeps an exact name match above a recent path" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, "main.zig\nsrc/main_window.zig\n");
+
+    var search: TestSearchBuffer(8) = .{};
+    try expectSearchPaths(&.{ "main.zig", "src/main_window.zig" }, try search.runRecent(&index, "main", &.{"src/main_window.zig"}));
+}
+
+test "a typed query ranks a recent name match above a better name match" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, "src/mainly.zig\nlib/my_aim_index.zig\n");
+
+    var search: TestSearchBuffer(8) = .{};
+    try expectSearchPaths(&.{ "src/mainly.zig", "lib/my_aim_index.zig" }, try search.run(&index, "mai"));
+    const results = try search.runRecent(&index, "mai", &.{"lib/my_aim_index.zig"});
+    try expectSearchPaths(&.{ "lib/my_aim_index.zig", "src/mainly.zig" }, results);
+    for (results) |result| try expectValidSearchSpans(result);
+    try std.testing.expect(results[0].matched_spans.len > 0);
+}
+
+test "a typed query does not move up a recent path that matches only in its folders" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, "src/maintenance/x.zig\nmain_helpers.zig\n");
+
+    var search: TestSearchBuffer(8) = .{};
+    try expectSearchPaths(&.{ "main_helpers.zig", "src/maintenance/x.zig" }, try search.runRecent(&index, "main", &.{"src/maintenance/x.zig"}));
+}
+
+test "a typed query lets a recent name match in when it ranked below the kept results" {
+    const alloc = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    for (0..40) |number| try raw.print(alloc, "main{d}.zig\n", .{number});
+    try raw.appendSlice(alloc, "zz/m_a_i_n.zig\n");
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, raw.items);
+
+    var search: TestSearchBuffer(8) = .{};
+    const without = try search.run(&index, "main");
+    for (without) |result| try std.testing.expect(!std.mem.eql(u8, result.path, "zz/m_a_i_n.zig"));
+    const results = try search.runRecent(&index, "main", &.{"zz/m_a_i_n.zig"});
+    try std.testing.expectEqual(@as(usize, 8), results.len);
+    try std.testing.expectEqualStrings("zz/m_a_i_n.zig", results[0].path);
+    try expectValidSearchSpans(results[0]);
 }
 
 test "search with empty query returns files in index order" {
@@ -4294,13 +4745,13 @@ test "file picker readable revision captures one prefix and survives equal count
     first.ready_count.store(3, .release);
     var results: [4]SearchResult = undefined;
     var spans: [16]MatchSpan = undefined;
-    try std.testing.expectEqual(@as(usize, 1), try index.searchAtRevision(revision, "txt", &results, &spans));
+    try std.testing.expectEqual(@as(usize, 1), try index.searchAtRevision(revision, "txt", &.{}, &results, &spans));
     try std.testing.expectEqualStrings("a.txt", results[0].path);
     try std.testing.expectEqual(@as(u64, 7), revision.scope_epoch);
     try std.testing.expectEqual(@as(usize, 3), index.readableRevision().count);
     try index.buildFromRaw(alloc, "d.txt\x00e.txt\x00f.txt\x00");
     try std.testing.expect(index.readableRevision().generation != revision.generation);
-    try std.testing.expectError(error.InvalidIndexData, index.searchAtRevision(revision, "txt", &results, &spans));
+    try std.testing.expectError(error.InvalidIndexData, index.searchAtRevision(revision, "txt", &.{}, &results, &spans));
 }
 
 test "file picker pending scope coalesces epochs through A B A and failed refresh" {

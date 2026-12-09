@@ -43,6 +43,11 @@ from scripts.zig_imports import ImportPathError, display, import_path, real_path
 # A generated, test-only list that imports every file with tests for the unit
 # test shards; it is not a dependency.
 UNIT_TEST_LIST = "src/unit_test_files.zig"
+# The root of the `zig build fuzz` test binary. It imports the very file that
+# holds each fuzz target (scripts/tests/test_fuzz_nightly.py), which can be an
+# inner file of a module, and holds only that test block of imports; it is not
+# a dependency either.
+FUZZ_ROOT = "src/fuzz_targets.zig"
 # How long `git ls-files` may take. A git that hangs, such as on a lock or a
 # file system that does not answer, fails the check instead.
 GIT_SECONDS = 60
@@ -309,8 +314,11 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
 # store: the journal's, the snapshot store's, and session_persistence.zig,
 # whose JsHostSessionStore also loads and commits the host's snapshots.
 SESSION_LOG_NAMES = (
-    r"@field\s*\([^,]*,\s*\"v2\"",
-    r"\bswitch\s*\([^()]*\bsink\s*\)",
+    # Both read to the end of the statement or the line, so a call in the
+    # first argument, such as `app.session().sink`, does not end the match.
+    # A switch's operand ends at its `) {`, so a `sink)` in a prong is not it.
+    r"@field\s*\([^;\n]*,\s*\"v2\"",
+    r"\bswitch\s*\([^{;\n]*\bsink\s*\)\s*\{",
     # A host import declared here, such as the snapshot store's own
     # `fx_session_load`, reaches a store with no import of its file at all.
     # Any `extern`, since a string escape can spell the library's name
@@ -323,6 +331,27 @@ SESSION_LOG_NAMES = (
     r"\bhas_v2_session_store\b",
     r"\bdurable_sessions\b",
 )
+
+
+# WorkerRuntime's wait methods, the one door to its condition: a one-thread
+# host runs its pulse there instead of waiting on a condition no other thread
+# can wake.
+WORKER_WAIT_DOOR: tuple[tuple[str, str], ...] = (
+    ("src/core/agent/worker_runtime.zig", "waitForChange"),
+    ("src/core/agent/worker_runtime.zig", "waitForChangeTimeout"),
+    ("src/core/agent/worker_runtime.zig", "waitForChangeUntil"),
+)
+
+
+def waits_on_worker_condition(call: zig_facts.Call) -> bool:
+    """Whether `call` waits on a worker's condition, `worker_cond`: its wait,
+    waitUncancelable, or waitTimeout, or a cond_wait.waitUntil given it. The
+    check reads names, not types, so the same wait through another name
+    passes it."""
+    parts = call.callee.split(".")
+    if len(parts) > 1 and parts[-2] == "worker_cond" and parts[-1] in ("wait", "waitUncancelable", "waitTimeout"):
+        return True
+    return parts[-1] == "waitUntil" and any(arg.lstrip("&").split(".")[-1] == "worker_cond" for arg in call.args)
 
 
 def starts_thread(call: zig_facts.Call) -> bool:
@@ -518,6 +547,17 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             allowed_in=THREAD_STARTS_BEFORE,
         ),
     ),
+    "worker-wait": (
+        CallScan(
+            "src",
+            waits_on_worker_condition,
+            "Every wait on a worker's condition goes through WorkerRuntime.waitForChange, waitForChangeTimeout, or "
+            "waitForChangeUntil: on a one-thread host, the browser terminal, no other thread can wake the condition, so "
+            "those waits run the app's pulse instead, which shows a question, takes its answer, and stops the turn. "
+            "Wait there:",
+            allowed_in=WORKER_WAIT_DOOR,
+        ),
+    ),
     "tmux-door": (
         Scan(
             "src",
@@ -568,6 +608,16 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             # string, such as a comment, is not one (#4482 deep review F4).
             view="strings",
             allowed=("src/ui/tmux_command.zig",),
+        ),
+    ),
+    "tool-bridge": (
+        FrontDoor("src/core/tool_bridge", "tool_bridge.zig", "Only src/core/tool_bridge/tool_bridge.zig may be imported from outside the tool bridge module:"),
+        OwnImports(
+            "src/core/tool_bridge",
+            "The tool bridge may import only std, its own files, shared basics, the JSON depth limits, command_runner.zig, the child_env front door, and the fx mcp call client that bridge.zig's tests drive:",
+            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
+            paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "io", "fmt_rt", "debug_trace", "poll_once", "text_utils", "json_depth"))
+            + ("src/core/mcp/server_json_depth.zig", "src/core/execution/command_runner.zig", "src/core/child_env/child_env.zig", "src/core/mcp_host/mcp_call_client.zig"),
         ),
     ),
     "toolbox": (
@@ -627,7 +677,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         Scan(
             "src",
             # The same field named by a string: @field(worker, "agent_turn_settings").
-            (r"@field\([^)]*\bagent_turn_settings\b",),
+            (r"@field\([^;\n]*\bagent_turn_settings\b",),
             "Only WorkerRuntime reads or writes its agent_turn_settings, and only under worker_mutex, because its worker "
             "thread reads and changes them while a turn runs. Use its locked methods, such as fastMode, ultrafastMode, "
             "turnSettingsCopy, or a syncQueuedPrompt setter:",
@@ -817,7 +867,7 @@ class Tree:
 
 def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
     door = f"{rule.folder}/{rule.door}"
-    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}")
+    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}", f":(exclude){FUZZ_ROOT}")
     tree.need(rule.folder, folder=True)
     tree.need(door)
     tree.load(sources)

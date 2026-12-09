@@ -12,6 +12,11 @@ pub const EventLoopCallbacks = struct {
     settle_delivery_epoch: *const fn (*anyopaque) anyerror!void,
     commit_frame: *const fn (*anyopaque) anyerror!void,
     poll_timeout_ms: ?*const fn (*anyopaque, i32) i32 = null,
+    /// Whether the collected byte just handled ended a delivery, as the end
+    /// of a read that leaves nothing waiting does, such as a byte read
+    /// during fx's launch; the loop then settles that delivery before the
+    /// next byte. Null when no collected byte ends one.
+    collected_delivery_ended: ?*const fn (*anyopaque) bool = null,
     /// The terminal to watch for room while it holds back owed bytes, so the
     /// loop wakes to drain them (`transcript_io.owedOutputHandle`); null
     /// while nothing is owed.
@@ -38,18 +43,30 @@ fn attemptFinalFrameCommit(callbacks: EventLoopCallbacks, reason: []const u8) vo
     );
 }
 
+/// Handles a byte collected before this read, and settles the delivery it
+/// ended, if it ended one and fx goes on.
+fn handleCollectedByte(callbacks: EventLoopCallbacks, should_exit: *const bool, byte: u8) !void {
+    try callbacks.handle_byte(callbacks.ctx, byte);
+    if (should_exit.*) return;
+    const ended = callbacks.collected_delivery_ended orelse return;
+    if (ended(callbacks.ctx)) try callbacks.settle_delivery_epoch(callbacks.ctx);
+}
+
 pub const ExitCause = enum {
     requested_exit,
     input_closed,
 };
 
 pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventLoopCallbacks) !?ExitCause {
+    // As `run` checks after its facts: an exit a step before the pump asked
+    // for, such as a replayed `/exit`, handles no further byte.
+    if (should_exit.*) return .requested_exit;
     var buf: [128]u8 = undefined;
     var handled_input = false;
 
     while (callbacks.next_collected_byte(callbacks.ctx)) |byte| {
         handled_input = true;
-        try callbacks.handle_byte(callbacks.ctx, byte);
+        try handleCollectedByte(callbacks, should_exit, byte);
         if (should_exit.*) return .requested_exit;
     }
 
@@ -98,7 +115,7 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
         if (should_exit.*) return .requested_exit;
 
         while (callbacks.next_collected_byte(callbacks.ctx)) |byte| {
-            try callbacks.handle_byte(callbacks.ctx, byte);
+            try handleCollectedByte(callbacks, should_exit, byte);
             if (should_exit.*) return .requested_exit;
         }
 
@@ -342,6 +359,34 @@ test "cooperative input pump is idle when no input is ready" {
     try std.testing.expectEqual(@as(usize, 0), trace.len);
 }
 
+test "cooperative input pump handles no byte once an exit was asked" {
+    const Terminal = struct {
+        fn pollInput(_: @This(), _: i32) !shell_runtime.PollResult {
+            return error.UnexpectedPoll;
+        }
+
+        fn read(_: @This(), _: []u8) !usize {
+            return error.UnexpectedRead;
+        }
+    };
+
+    var should_exit = true;
+    var trace = EventLoopTestTrace{ .should_exit = &should_exit };
+    trace.collected[0] = 'x';
+    trace.collected_len = 1;
+    const exit_cause = try pump_ready_input(Terminal{}, &should_exit, .{
+        .ctx = &trace,
+        .collect_facts = collectEventLoopTestFacts,
+        .next_collected_byte = nextCollectedEventLoopByte,
+        .handle_byte = rejectUnexpectedEventLoopByte,
+        .settle_delivery_epoch = rejectUnexpectedEventLoopCommit,
+        .commit_frame = rejectUnexpectedEventLoopCommit,
+    });
+
+    try std.testing.expectEqual(@as(?ExitCause, .requested_exit), exit_cause);
+    try std.testing.expectEqual(@as(usize, 0), trace.collected_index);
+}
+
 test "event loop settles a facts-only delivery epoch before committing" {
     const Terminal = struct {
         fn pollInput(_: @This(), _: i32) !shell_runtime.PollResult {
@@ -411,6 +456,36 @@ test "event loop dispatches probe-collected input before polled input" {
 
     try std.testing.expectEqual(ExitCause.input_closed, exit_cause);
     try std.testing.expectEqualStrings("txabc", trace.bytes[0..trace.len]);
+}
+
+fn firstCollectedByteEndsDelivery(ctx: *anyopaque) bool {
+    const trace: *EventLoopTestTrace = @ptrCast(@alignCast(ctx));
+    return trace.collected_index == 1;
+}
+
+test "event loop settles a delivery that a collected byte ended before the next byte" {
+    var should_exit = false;
+    var polls: usize = 0;
+    // "x" came in a read of its own, "y" in a later one, as keys read at launch.
+    var trace = EventLoopTestTrace{
+        .collected = .{ 'x', 'y' },
+        .collected_len = 2,
+        .should_exit = &should_exit,
+    };
+
+    const exit_cause = try run(EventLoopTestTerminal{ .polls = &polls }, &should_exit, 8, .{
+        .ctx = &trace,
+        .collect_facts = collectEventLoopTestFacts,
+        .next_collected_byte = nextCollectedEventLoopByte,
+        .handle_byte = handleEventLoopTestByte,
+        .settle_delivery_epoch = settleEventLoopTestDeliveryEpoch,
+        .commit_frame = commitEventLoopTestFrame,
+        .collected_delivery_ended = firstCollectedByteEndsDelivery,
+    });
+
+    try std.testing.expectEqual(ExitCause.input_closed, exit_cause);
+    // The delivery settles after "x"; "y" and the bytes read after it are the next one.
+    try std.testing.expectEqualStrings("txsyabc", trace.bytes[0..trace.len]);
 }
 
 test "event loop stops after fact collection requests exit" {

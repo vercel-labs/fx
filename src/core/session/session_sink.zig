@@ -215,6 +215,14 @@ pub fn snapshotDoorForTest(commit: TestCommit) *const SnapshotDoor {
     return snapshotDoor(&test_snapshot_wire);
 }
 
+/// Whether this host's sessions read their history back a page at a time
+/// (`SessionSink.readsHistoryPages`): only the native session log does, and
+/// a host with no session logs has none. The build target is chosen here, as
+/// in the sink's case types.
+pub fn hostReadsHistoryPages() bool {
+    return runtime_profile.host.durable_sessions;
+}
+
 /// The native session log store, in `home` or the environment's fx home, or
 /// null when it does not open. A host with no session logs has none: the
 /// build target is chosen here, as in the sink's case types.
@@ -1248,6 +1256,60 @@ pub const SessionSink = union(enum) {
         }
     }
 
+    // -- history pages (`src/acp/history_pages.zig`) ------------------------
+
+    /// Whether the store reads its history back a page at a time.
+    pub fn readsHistoryPages(self: SessionSink) bool {
+        return switch (self) {
+            .none, .journal, .snapshot_store => false,
+            .v2 => true,
+        };
+    }
+
+    /// Where the history page that ends before `before`, or at the newest
+    /// line when null, begins.
+    pub fn historyPageStart(self: SessionSink, before: ?session_adapter.LogCursor) !Session.PageStart {
+        return switch (self) {
+            .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.historyPageStart(before),
+        };
+    }
+
+    /// Whether `at` is a line a history page can begin at.
+    pub fn isHistoryPageStart(self: SessionSink, at: session_adapter.LogCursor) !bool {
+        return switch (self) {
+            .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.isHistoryPageStart(at),
+        };
+    }
+
+    /// Visits the saved history from `from`, or from the start when null, up
+    /// to the line at `stop_offset`. Returns whether a damaged line stopped
+    /// it first.
+    pub fn visitHistoryRange(self: SessionSink, alloc: Allocator, from: ?session_adapter.LogCursor, stop_offset: ?u64, visitor: anytype) !bool {
+        return switch (self) {
+            .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.visitHistoryRange(alloc, from, stop_offset, visitor),
+        };
+    }
+
+    /// The newest line, where a paged load's pages end: none yet for a new
+    /// session no turn has written, or damaged when it can't be read.
+    pub fn historyEnd(self: SessionSink) !Session.HistoryEnd {
+        return switch (self) {
+            .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.historyEnd(),
+        };
+    }
+
+    /// Whether the line `at` names is still there, with its seq.
+    pub fn hasHistoryLine(self: SessionSink, at: session_adapter.LogCursor) !bool {
+        return switch (self) {
+            .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.hasHistoryLine(at),
+        };
+    }
+
     /// What the store says of the session, or null when nothing keeps it.
     pub fn info(self: SessionSink, alloc: Allocator) !?Session.Info {
         return switch (self) {
@@ -1878,8 +1940,8 @@ test "src/acp picks the build target beside store work only in its session dispa
     try std.testing.expect(checked > 10);
 }
 
-/// The calls that return an `Unstored` mark.
-const marking_calls = [_][]const u8{ "appendBarrier", "noteResumed", "appendProgress", "continueTurn", "turnProgress", "requestRecord" };
+/// The calls that return an `Unstored` mark, alone or in `Checkpointed`.
+const marking_calls = [_][]const u8{ "appendBarrier", "noteResumed", "appendProgress", "continueTurn", "turnProgress", "requestRecord", "requestCheckpoint" };
 
 /// The lines of `source` that discard a mark: `_ =` before a call of
 /// `marking_calls` in the same statement.
@@ -1920,11 +1982,12 @@ test "a dropped mark is found, over lines too, but not a kept one" {
         \\    _ = mark;
         \\    _ = try sink
         \\        .turnProgress(user, execution, null, running, record);
+        \\    _ = try sink.requestCheckpoint(checkpoint, model, false, 0);
         \\    // _ = try j.noteResumed(alloc, id, 1);
         \\    _ = "_ = j.appendProgress(";
         \\}
     , &found);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 5 }, found.items);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 5, 7 }, found.items);
 }
 
 const DroppedMarkCheck = struct {

@@ -320,12 +320,15 @@ pub const Grid = struct {
     cursor_col: u16 = 1,
     autowrap: bool = true,
     /// What a feed does with a string control (OSC, DCS) longer than
-    /// `max_string_bytes`, or with a cell's marks past the combining limits.
-    /// `.fail` fails the feed, as a hosted terminal's and a replay's must, so
-    /// they never keep a screen the engine did not read whole. `.drop` leaves
-    /// them out and draws on, as a terminal does: fx's own frames
-    /// (`frame_surface.feedAnsiBand`) drop them, so a row of outside text,
-    /// such as a long link, never ends fx.
+    /// `max_string_bytes`, with a cell's marks past the combining limits, or
+    /// with a link the hyperlink pool cannot hold (`hyperlinkOverLimit`).
+    /// `.fail` fails the feed, as a hosted terminal's must, so it never keeps
+    /// a screen the engine did not read whole. `.drop` leaves them out and
+    /// draws on, as a terminal does: fx's own frames
+    /// (`frame_surface.feedAnsiBand`), the grids that read the transcript's
+    /// bytes (`transcript_io`, `painter.zig`), and `fx replay` drop them, so a
+    /// row of outside text, such as a long link, never ends fx, and a tape
+    /// that holds one still replays.
     over_limit: enum { fail, drop } = .fail,
     /// Lazy-wrap flag: set when the cursor fills the last column. The
     /// next printable write will consume the flag and wrap before
@@ -336,8 +339,12 @@ pub const Grid = struct {
     cursor_shape: contracts.CursorShape = .block,
     cursor_blinking: bool = true,
     /// The default text color OSC 10 gave the terminal, as 0xRRGGBB. Null is
-    /// the terminal's own color, which OSC 110 and RIS bring back.
+    /// the terminal's own color, which OSC 110 brings back. RIS keeps it, as
+    /// xterm, tmux, VTE, and kitty do, so fx still gives it back.
     default_foreground: ?u24 = null,
+    /// The background OSC 11 gave the terminal, kept as `default_foreground`
+    /// is, with OSC 111 bringing back the terminal's own.
+    default_background: ?u24 = null,
     scroll_top: u16,
     scroll_bottom: u16,
     origin_mode: bool = false,
@@ -375,7 +382,8 @@ pub const Grid = struct {
     dcs_saw_esc: bool = false,
     dcs_buffer: std.ArrayList(u8) = .empty,
     /// The string control being read passed `max_string_bytes` under
-    /// `over_limit = .drop`, so its end applies nothing.
+    /// `over_limit = .drop`, so its end applies nothing but, for an OSC 8,
+    /// the end of the open link (`dispatchOscAndFinish`).
     string_dropped: bool = false,
     utf8_buffer: [4]u8 = @splat(0),
     utf8_len: u8 = 0,
@@ -959,11 +967,12 @@ pub const Grid = struct {
     fn dispatchOscAndFinish(self: *Grid) !void {
         defer self.cancelControlSequence();
         if (self.string_dropped) {
-            // A link opener too long to keep still starts its link: the
-            // text after it is that link's, not the one open before it, so
-            // it draws unlinked, as after a link the pool cannot hold
-            // (`hyperlinkOverLimit`). The start of the string stays read,
-            // and a close is never this long.
+            // An OSC 8 too long to keep, an opener or a close with long
+            // parameters, ends the link open before it: after an opener the
+            // text is that link's, not the one before, so it draws unlinked,
+            // as after a link the pool cannot hold (`hyperlinkOverLimit`),
+            // and after a close it is unlinked anyway. The start of the
+            // string stays read, so its `8;` shows what it was.
             if (std.mem.startsWith(u8, self.osc_buffer.items, "8;")) self.clearActiveHyperlink();
             return;
         }
@@ -972,7 +981,8 @@ pub const Grid = struct {
 
     /// Adds `byte` to the string control being read. Past
     /// `max_string_bytes`, the feed fails, or under `over_limit = .drop` the
-    /// rest of the string is left out and its end applies nothing.
+    /// rest of the string is left out, and its end applies nothing but, for
+    /// an OSC 8, the end of the open link (`dispatchOscAndFinish`).
     fn appendStringByte(self: *Grid, list: *std.ArrayList(u8), byte: u8) !void {
         if (self.string_dropped) return;
         if (self.over_limit == .drop and list.items.len >= max_string_bytes) {
@@ -982,22 +992,33 @@ pub const Grid = struct {
         try appendBounded(list, self.alloc, byte, max_string_bytes);
     }
 
-    /// Handles terminated OSC 8 payloads and the default text color of OSC
-    /// 10 and 110, and ignores other OSC codes. Empty URIs close the active
-    /// link; non-empty URIs open one.
+    /// The color of an OSC 10 or 11 that sets one as `#rrggbb`, the only form
+    /// fx writes. Null for a query (`?`) or another form, which leaves the
+    /// record as it was.
+    fn oscColor(spec: []const u8) ?u24 {
+        if (spec.len != 7 or spec[0] != '#') return null;
+        return std.fmt.parseInt(u24, spec[1..], 16) catch null;
+    }
+
+    /// Handles terminated OSC 8 payloads, the default text color of OSC 10
+    /// and 110, and the background of OSC 11 and 111, and ignores other OSC
+    /// codes. Empty URIs close the active link; non-empty URIs open one.
     fn dispatchOsc(self: *Grid) !void {
         const payload = self.osc_buffer.items;
         if (std.mem.eql(u8, payload, "110")) {
             self.default_foreground = null;
             return;
         }
+        if (std.mem.eql(u8, payload, "111")) {
+            self.default_background = null;
+            return;
+        }
         if (std.mem.startsWith(u8, payload, "10;")) {
-            // Only `#rrggbb` sets a color here; a query (`?`) or another
-            // color form leaves the record as it was.
-            const spec = payload["10;".len..];
-            if (spec.len == 7 and spec[0] == '#') {
-                self.default_foreground = std.fmt.parseInt(u24, spec[1..], 16) catch self.default_foreground;
-            }
+            self.default_foreground = oscColor(payload["10;".len..]) orelse self.default_foreground;
+            return;
+        }
+        if (std.mem.startsWith(u8, payload, "11;")) {
+            self.default_background = oscColor(payload["11;".len..]) orelse self.default_background;
             return;
         }
         if (payload.len < 2 or payload[0] != '8' or payload[1] != ';') return;
@@ -1261,6 +1282,7 @@ pub const Grid = struct {
         self.replaceActiveHyperlinkParams(params);
         self.current_style = source.current_style;
         self.default_foreground = source.default_foreground;
+        self.default_background = source.default_background;
     }
 
     /// Preserve the normal terminal buffer saved by DECSET ?1049 when
@@ -2126,7 +2148,6 @@ pub const Grid = struct {
     fn resetTerminal(self: *Grid) void {
         if (self.saved_normal_screen != null) self.leaveAlternateScreen();
         @memset(self.cells, .{});
-        self.default_foreground = null;
         self.row_origin = 0;
         self.cursor_row = 1;
         self.cursor_col = 1;
@@ -2692,9 +2713,15 @@ pub const Grid = struct {
 
     /// Whether `row` of `a` and `b`, grids of one size, holds the same cells.
     pub fn rowsMatch(a: Grid, b: Grid, row: u16) bool {
-        if (a.cols != b.cols or row > a.rows or row > b.rows) return false;
-        const a_base = a.rowBase(row);
-        const b_base = b.rowBase(row);
+        return rowsMatchAt(a, row, b, row);
+    }
+
+    /// Whether row `a_row` of `a` and row `b_row` of `b`, grids as wide,
+    /// hold the same cells. A row outside its grid matches nothing.
+    pub fn rowsMatchAt(a: Grid, a_row: u16, b: Grid, b_row: u16) bool {
+        if (a.cols != b.cols or a_row == 0 or b_row == 0 or a_row > a.rows or b_row > b.rows) return false;
+        const a_base = a.rowBase(a_row);
+        const b_base = b.rowBase(b_row);
         var col: usize = 0;
         while (col < a.cols) : (col += 1) {
             if (!cellsEqual(a, a.cells[a_base + col], b, b.cells[b_base + col])) return false;
@@ -3782,10 +3809,16 @@ fn writeSgrWithoutColors(out: *std.Io.Writer, params: []const u8) !void {
         switch (value) {
             30...37, 39, 40...47, 49, 59, 90...97, 100...107 => continue,
             38, 48, 58 => {
-                // `38;5;N` and `38;2;R;G;B`; the colon form holds its own operands.
+                // `38;5;N` and `38;2;R;G;B`; the colon form holds its own
+                // operands. The mode is read by value, as `applySgr` reads
+                // it, so the `05;1` of `38;05;1` goes with its color.
                 if (head.len == group.len) {
-                    const mode = groups.peek() orelse "";
-                    color_operands = if (std.mem.eql(u8, mode, "5")) 2 else if (std.mem.eql(u8, mode, "2")) 4 else 0;
+                    const mode = std.fmt.parseUnsigned(u16, groups.peek() orelse "", 10) catch 0;
+                    color_operands = switch (mode) {
+                        5 => 2,
+                        2 => 4,
+                        else => 0,
+                    };
                 }
                 continue;
             },
@@ -3806,6 +3839,10 @@ test "with colors off, raw bytes keep their text and emphasis and lose every col
         .{ .in = "\x1b[39;49;22m", .out = "\x1b[22m" },
         .{ .in = "\x1b]8;;file:///x\x1b\\a\x1b[2J\x1b[?25l", .out = "\x1b]8;;file:///x\x1b\\a\x1b[2J\x1b[?25l" },
         .{ .in = "tail\x1b[38;5", .out = "tail\x1b[38;5" },
+        // A color mode with a leading zero still takes its operands.
+        .{ .in = "\x1b[38;05;1mX", .out = "X" },
+        .{ .in = "\x1b[1;38;02;1;2;3;4mX", .out = "\x1b[1;4mX" },
+        .{ .in = "\x1b[48;005;9;3mY", .out = "\x1b[3mY" },
     };
     for (cases) |case| {
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -6293,7 +6330,26 @@ test "bounded deterministic corrupt checkpoint fuzz" {
     }
 }
 
-test "OSC 10 sets the default text color the grid records, and OSC 110 and RIS clear it" {
+test "OSC 11 sets the background the grid records, OSC 111 clears it, and RIS keeps it" {
+    var grid = try Grid.init(testing.allocator, 10, 2);
+    defer grid.deinit();
+    try testing.expectEqual(@as(?u24, null), grid.default_background);
+    try grid.feed("\x1b]11;#0b3d0b\x1b\\");
+    try testing.expectEqual(@as(?u24, 0x0b3d0b), grid.default_background);
+    try testing.expectEqual(@as(?u24, null), grid.default_foreground);
+    try grid.feed("\x1b]11;?\x1b\\\x1b]11;rgb:ff/ff/ff\x07");
+    try testing.expectEqual(@as(?u24, 0x0b3d0b), grid.default_background);
+    var copy = try Grid.init(testing.allocator, 10, 2);
+    defer copy.deinit();
+    try copy.copyPresentationStateFrom(grid);
+    try testing.expectEqual(@as(?u24, 0x0b3d0b), copy.default_background);
+    try grid.feed("\x1b]111\x1b\\");
+    try testing.expectEqual(@as(?u24, null), grid.default_background);
+    try grid.feed("\x1b]11;#010203\x07\x1bc");
+    try testing.expectEqual(@as(?u24, 0x010203), grid.default_background);
+}
+
+test "OSC 10 sets the default text color the grid records, OSC 110 clears it, and RIS keeps it" {
     var grid = try Grid.init(testing.allocator, 10, 2);
     defer grid.deinit();
     try testing.expectEqual(@as(?u24, null), grid.default_foreground);
@@ -6309,5 +6365,15 @@ test "OSC 10 sets the default text color the grid records, and OSC 110 and RIS c
     try grid.feed("\x1b]110\x1b\\");
     try testing.expectEqual(@as(?u24, null), grid.default_foreground);
     try grid.feed("\x1b]10;#010203\x07\x1bc");
-    try testing.expectEqual(@as(?u24, null), grid.default_foreground);
+    try testing.expectEqual(@as(?u24, 0x010203), grid.default_foreground);
+}
+
+test "rowsMatch is false for a row outside either grid, row 0 included" {
+    var a = try Grid.init(std.testing.allocator, 4, 2);
+    defer a.deinit();
+    var b = try Grid.init(std.testing.allocator, 4, 2);
+    defer b.deinit();
+    try std.testing.expect(Grid.rowsMatch(a, b, 1));
+    try std.testing.expect(!Grid.rowsMatch(a, b, 0));
+    try std.testing.expect(!Grid.rowsMatch(a, b, 3));
 }

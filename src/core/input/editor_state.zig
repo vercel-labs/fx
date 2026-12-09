@@ -25,19 +25,52 @@ pub const SelectionEdge = enum {
     end,
 };
 
+/// Why the picker list the text would show is hidden (`picker_state`).
+pub const ListHideReason = enum { escape, history_recall };
+
+const HiddenList = struct {
+    text_revision: u64,
+    reason: ListHideReason,
+};
+
 /// Owns the composer text allocation and its layout-independent edit state.
 /// Call `deinit` with the allocator used by fallible edit methods.
 pub const State = struct {
     input: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     selection_anchor: ?usize = null,
+    /// Counts the changes to `input`: every function here that changes the
+    /// text adds one, and nothing else writes it.
+    text_revision: u64 = 0,
+    /// The picker list hidden for this text until its next edit. It is kept
+    /// with the revision it was read at, so a draft that moves to another
+    /// agent or behind a menu's search box takes it along, and no other
+    /// text's revision is ever read against it.
+    hidden_list: ?HiddenList = null,
 
     pub fn deinit(self: *State, alloc: Allocator) void {
         self.input.deinit(alloc);
-        self.* = .{};
+        self.* = .{ .text_revision = self.text_revision +% 1 };
+    }
+
+    /// Hides the picker list this text shows until the text changes.
+    pub fn hideListUntilEdit(self: *State, reason: ListHideReason) void {
+        self.hidden_list = .{ .text_revision = self.text_revision, .reason = reason };
+    }
+
+    /// Why no picker list shows for this text, or null when one may.
+    pub fn hiddenListReason(self: *const State) ?ListHideReason {
+        const hidden = self.hidden_list orelse return null;
+        if (hidden.text_revision != self.text_revision) return null;
+        return hidden.reason;
+    }
+
+    pub fn showHiddenList(self: *State) void {
+        self.hidden_list = null;
     }
 
     pub fn setText(self: *State, alloc: Allocator, text: []const u8) Allocator.Error!void {
+        self.text_revision +%= 1;
         self.input.clearRetainingCapacity();
         self.cursor = 0;
         self.selection_anchor = null;
@@ -46,6 +79,7 @@ pub const State = struct {
     }
 
     pub fn clearRetainingCapacity(self: *State) void {
+        self.text_revision +%= 1;
         self.input.clearRetainingCapacity();
         self.cursor = 0;
         self.selection_anchor = null;
@@ -54,6 +88,7 @@ pub const State = struct {
     /// Exchanges owned text storage with `other` and resets transient edit state.
     pub fn swapInput(self: *State, other: *std.ArrayList(u8)) void {
         std.mem.swap(std.ArrayList(u8), &self.input, other);
+        self.text_revision +%= 1;
         self.cursor = self.input.items.len;
         self.selection_anchor = null;
     }
@@ -176,6 +211,7 @@ pub const State = struct {
     pub fn insertSliceAssumeCapacity(self: *State, bytes: []const u8) void {
         if (bytes.len == 0) return;
         self.input.insertSliceAssumeCapacity(self.cursor, bytes);
+        self.text_revision +%= 1;
         self.cursor += bytes.len;
         self.selection_anchor = null;
     }
@@ -183,6 +219,7 @@ pub const State = struct {
     pub fn insertSlice(self: *State, alloc: Allocator, bytes: []const u8) Allocator.Error!void {
         if (bytes.len == 0) return;
         try self.input.insertSlice(alloc, self.cursor, bytes);
+        self.text_revision +%= 1;
         self.cursor += bytes.len;
         self.selection_anchor = null;
     }
@@ -195,6 +232,7 @@ pub const State = struct {
         if (self.selection_anchor) |anchor| {
             self.selection_anchor = offsetAfterDelete(anchor, clamped_start, clamped_end);
         }
+        self.text_revision +%= 1;
         return deleteRange(&self.input, &self.cursor, clamped_start, clamped_end);
     }
 
@@ -203,6 +241,7 @@ pub const State = struct {
         const index = self.cursor - 1;
         if (self.input.items[index] != expected) return false;
         self.input.items[index] = replacement;
+        self.text_revision +%= 1;
         self.selection_anchor = null;
         return true;
     }

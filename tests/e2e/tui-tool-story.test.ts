@@ -1117,6 +1117,48 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a refused write says why the same way live and after resume",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    const finalText = "The notes are too large to write.";
+    // The write's 5 MiB of arguments fill the context, so fx compacts before
+    // its next request, and the summary takes fx's notes format. The
+    // summary folds the write's result in, so the model's first request
+    // writes and every later one answers.
+    let modelRequests = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes("You write compaction notes")) return fakeGatewayFinalText("Turn 1\nIn between: none");
+      modelRequests += 1;
+      if (modelRequests > 1) return storyReply({ text: finalText });
+      return storyReply({ text: "I will write the notes.", calls: [{ name: "write_file", input: { path: "notes.txt", content: "x".repeat(5 * 1024 * 1024) } }] });
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Write the notes.");
+    await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+    const expectRow = (lines: string[]) => {
+      const row = lines.find((line) => line.includes("Couldn't write notes.txt"));
+      // The row says the tool's reason without the label it writes for the
+      // model, whether core's status or the saved result names it.
+      expect(row).toContain("Couldn't write notes.txt · content exceeds the 4 MiB preparation limit");
+      expect(row).not.toContain("write_file failed");
+      return row;
+    };
+    const live = expectRow(paneLines(await session.waitForComposer(TIMEOUT)));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const { lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /Couldn't write notes\.txt/ });
+    expect(expectRow(lines)).toBe(live);
+    expect(existsSync(join(root.workspace, "notes.txt"))).toBe(false);
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
   "calls after a message sent into an open turn show under that message, also after resume",
   async () => {
     const root = createStoryRoot();
@@ -1165,9 +1207,9 @@ test.skipIf(!tmuxAvailable())(
       expect(message).toBeGreaterThan(0);
       // The first read keeps its own row, without the later one.
       expect(lines.slice(0, message)).toContain("├ Read README.md");
-      // The failed edit names its file, also when the saved session is
-      // read back.
-      expect(lines.slice(0, message)).toContain("└ Couldn't edit README.md");
+      // The failed edit names its file and says why, also when the saved
+      // session is read back.
+      expect(lines.slice(0, message)).toContain("└ Couldn't edit README.md · text not found");
       expect(lines.some((line) => line.includes("· 2 parts"))).toBe(false);
       // The later read shows under the message that asked for it.
       expect(lines.slice(message + 1)).toContain("● Read README.md");
@@ -3371,6 +3413,9 @@ test.skipIf(!tmuxAvailable())(
         { type: "tool-call", toolCallId: "fetch_failed", toolName: "web_fetch", input: { url: failedUrl } },
         { type: "tool-call", toolCallId: "fetch_unreadable", toolName: "web_fetch", input: { url: unreadableUrl } },
         { type: "tool-call", toolCallId: "fetch_nested", toolName: "web_fetch", input: { url: nestedUrl } },
+        // A url that is not a string shows none of it (FXC-3432).
+        { type: "tool-call", toolCallId: "fetch_nonstr_array", toolName: "web_fetch", input: { url: ["https://user:pw@host:tok_test_NONSTR1/x"] } },
+        { type: "tool-call", toolCallId: "fetch_nonstr_object", toolName: "web_fetch", input: { url: { u: "https://user:pw@host:tok_test_NONSTR2/x" } } },
         { type: "tool-call", toolCallId: "fetch_semicolon", toolName: "web_fetch", input: { url: semicolonUrl } },
         { type: "tool-call", toolCallId: "fetch_ampersand", toolName: "web_fetch", input: { url: ampersandUrl } },
         { type: "tool-call", toolCallId: "fetch_path_comma", toolName: "web_fetch", input: { url: pathCommaUrl } },
@@ -3418,9 +3463,14 @@ test.skipIf(!tmuxAvailable())(
       if (screen.includes("tok_test_")) throw new Error(`the screen shows a tok_test_ value:\n${screen}`);
       for (const line of lines) expect(screen).toContain(line);
     };
+    // Both calls whose url is not a string show that url as unreadable in Ctrl+O.
+    const expectFull = (screen: string) => {
+      expectNoToken(screen, fullLines);
+      expect(screen.split("url: [redacted URL]").length - 1).toBe(2);
+    };
     expectNoToken(await session.captureFullScrollback(), rows);
     await session.sendKeys("C-o");
-    expectNoToken(await session.waitForText("esc close", TIMEOUT), fullLines);
+    expectFull(await session.waitForText("esc close", TIMEOUT));
     // The model gets its own calls back as it sent them.
     expect(gateway.requests[1]!.body).toContain(deniedUrl);
     await session.kill();
@@ -3429,7 +3479,7 @@ test.skipIf(!tmuxAvailable())(
     const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3024_DONE/, width: 120 });
     expectNoToken(lines.join("\n"), rows);
     await resumed.sendKeys("C-o");
-    expectNoToken(await resumed.waitForText("esc close", TIMEOUT), fullLines);
+    expectFull(await resumed.waitForText("esc close", TIMEOUT));
   },
   TIMEOUT * 2,
 );

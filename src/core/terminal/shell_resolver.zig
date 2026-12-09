@@ -479,6 +479,8 @@ pub fn buildBootstrap(
     // The shell's startup files run before this text, so each value here
     // wins over one they set, and a value fx has none for is unset.
     for (child_env.variables(identity)) |variable| {
+        // fx has no value of its own, so the shell's own stands.
+        if (variable.keep_inherited) continue;
         if (variable.value) |value| {
             try appendExport(&output, alloc, variable.name, value);
         } else {
@@ -1010,7 +1012,7 @@ test "bootstrap quotes private paths and separates command completion" {
     );
     defer std.testing.allocator.free(commandless);
     try std.testing.expectEqualStrings(
-        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
+        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         commandless,
     );
@@ -1027,7 +1029,7 @@ test "bootstrap quotes private paths and separates command completion" {
     );
     defer std.testing.allocator.free(empty_session);
     try std.testing.expectEqualStrings(
-        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; '/tmp/fx' '--fx-internal-terminal-control' " ++
+        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; '/tmp/fx' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         empty_session,
     );
@@ -1045,7 +1047,7 @@ test "bootstrap quotes private paths and separates command completion" {
     defer std.testing.allocator.free(with_session);
     try std.testing.expectEqualStrings(
         "set +x +v\nexport AI_AGENT='fx'; export FX_SESSION_ID='chat'\"'\"'1'; export FX_AGENT='reviewer/helper'; " ++
-            "export FX_PARENT_SESSION_ID='outer'\"'\"'chat'; export FX_BIN='/opt/fx'\"'\"'bin'; '/tmp/fx' '--fx-internal-terminal-control' " ++
+            "export FX_PARENT_SESSION_ID='outer'\"'\"'chat'; export FX_BIN='/opt/fx'\"'\"'bin'; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; '/tmp/fx' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         with_session,
     );
@@ -1114,7 +1116,7 @@ test "bootstrap exports the start's own variables, quoted, after the agent's, so
     );
     defer std.testing.allocator.free(bootstrap);
     try std.testing.expectEqualStrings(
-        "set +x +v\nexport AI_AGENT='fx'; export FX_SESSION_ID='chat-1'; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; " ++
+        "set +x +v\nexport AI_AGENT='fx'; export FX_SESSION_ID='chat-1'; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; " ++
             "export FX_MCP_CALL_SOCKET='/tmp/fx-mcp call'\"'\"'1/sock'; export FX_MCP_CALL_TOKEN='00ff'; " ++
             "'/tmp/fx' '--fx-internal-terminal-control' '/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         bootstrap,

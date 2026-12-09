@@ -1,5 +1,5 @@
 //! The `fx mcp call` wire format between the client a shell command runs
-//! and the session's bridge (`mcp_call_bridge.zig`), over one Unix socket
+//! and the session's bridge (`bridge.zig`), over one Unix socket
 //! connection per call.
 //!
 //! The client sends one request line, a call or a lookup:
@@ -18,18 +18,20 @@
 //! `reason` naming the refusal. Pure: no I/O, so it is tested on bytes.
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
-const capability_mod = @import("../tooling/mcp_call_capability.zig");
-const mcp_call = @import("mcp_call.zig");
+const capability_mod = @import("capability.zig");
+const mcp_call = @import("core.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const server_json_depth = @import("../mcp/server_json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const child_env = @import("../child_env/child_env.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The bridge's socket, for commands the session's shell tool runs.
-pub const socket_env = "FX_MCP_CALL_SOCKET";
+/// The bridge's socket, for commands the session's shell tool runs. `child_env`
+/// owns the name, and removes it from every program the bridge did not register.
+pub const socket_env = child_env.bridge_socket_name;
 /// The token of the command that runs `fx mcp call`, valid until that command ends.
-pub const token_env = "FX_MCP_CALL_TOKEN";
+pub const token_env = child_env.bridge_token_name;
 /// The file beside the socket that the bridge holds an exclusive lock on while
 /// it runs. The system lets the lock go when fx ends, even when it is killed,
 /// so a client that is refused can tell a dead fx from a full listen queue.

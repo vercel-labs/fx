@@ -10,7 +10,7 @@ import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { makePrivateCa } from "./fixtures/private-ca";
 import { endedLogLines, holdChildAnswer, rootSessionIds, savedText } from "./saved-sessions";
-import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote, answeredToolRun } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
 import { bunSpawnFx } from "./fx-spawn";
@@ -1058,7 +1058,7 @@ describe("configured providers", () => {
       expect(ask.code).toBe(1);
       expect(ask.stderr).toBe(`fx ask: ${help}\n`);
       expect(f.requests).toHaveLength(0);
-      const doctor = await runFx(["doctor"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      const doctor = await runFx(["doctor", "auth"], { cwd: f.workspace, env, timeoutMs: 20000 });
       expect(doctor.stdout + doctor.stderr).toContain(help);
       expect(doctor.stdout + doctor.stderr).toContain("check the connection's auth in ~/.fx/settings.json");
     } finally { f.close(); }
@@ -1852,7 +1852,7 @@ describe("custom connection errors name the setting", () => {
     try {
       metadata(f).request = { messages: [] };
       f.save();
-      const doctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
+      const doctor = await runFx(["doctor", "config"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
       expect(doctor.stdout).toContain(`  \u2717 config     failed to load config: ${settingsFile}: providers.local.model_metadata.local-model.request.messages: ${owned}`);
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
@@ -2384,7 +2384,7 @@ describe("custom connection command auth", () => {
       connection(f).auth = { type: "command", command: [helper] };
       f.save();
 
-      const okDoctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
+      const okDoctor = await runFx(["doctor", "auth"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
       expect(okDoctor.code).toBe(0);
       expect(okDoctor.stdout).toContain(`uses auth type command (${helper}, executable)`);
 
@@ -2392,7 +2392,7 @@ describe("custom connection command auth", () => {
       connection(f).auth = { type: "command", command: [missing] };
       f.save();
 
-      const failDoctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
+      const failDoctor = await runFx(["doctor", "auth"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
       expect(failDoctor.code).not.toBe(0);
       expect(failDoctor.stdout).toContain(`uses auth type command (${missing}, not found or not executable)`);
       expect(failDoctor.stdout).toContain("providers.local.auth.command");
@@ -2632,7 +2632,7 @@ function killHelperPids(pids: HelperPids) {
 
 /** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
 function processRuns(pid: number): boolean {
-  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+  const ps = answeredToolRun(spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pid}`);
   const stat = (ps.stdout ?? "").trim();
   return stat.length > 0 && !stat.startsWith("Z");
 }

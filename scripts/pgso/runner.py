@@ -17,7 +17,7 @@ from typing import Any, TextIO
 
 from scripts import child_process
 from scripts.zig_imports import display
-from scripts.pgso.model import PgsoError, require_empty_stderr as ensure_empty_stderr
+from scripts.pgso.model import PgsoError, make_folder, write_text, require_empty_stderr as ensure_empty_stderr
 
 
 COMMAND_HEARTBEAT_SECONDS = 30.0
@@ -133,6 +133,16 @@ def entry_text(text: str) -> str:
     command. Text a caller already escaped stays the same, because display()
     leaves a backslash."""
     return display_text(text).replace("\n", "\n" + CONTINUATION_GUTTER)
+
+
+def error_with_notes(error: BaseException) -> str:
+    """`error` as a failed command shows it: its message, then each note on
+    it (BaseException.add_note), such as where an old binary that could not
+    be put back is, on a line of its own. Not escaped: the caller shows it
+    through entry_text or emit_progress, which put each note behind
+    CONTINUATION_GUTTER."""
+    notes = getattr(error, "__notes__", ())
+    return "\n".join([str(error), *(str(note) for note in notes)])
 
 
 def emit_progress(
@@ -275,11 +285,8 @@ def _write_log(
         ),
         "stdout_truncated": stdout_truncated,
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    make_folder(path.parent, "command log folder")
+    write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n", "command log")
 
 
 class _Shown:
@@ -305,21 +312,23 @@ def _wait_for_command(child: child_process.Child, started: float, timeout_s: flo
     """Waits for the command to end within `timeout_s` seconds of `started`,
     and calls `heartbeat` with the seconds it has run every
     COMMAND_HEARTBEAT_SECONDS while it runs; whether it ran past its limit.
-    A heartbeat can take long, such as one that waits for room on a full
-    stdout, and leave the next one due at once: that wait is a look."""
+    The command's output is read only while this waits, and a heartbeat can
+    take long, such as one that waits for room on a full stdout, so the next
+    one is due a whole period after the last one ends."""
     deadline = started + timeout_s
     next_heartbeat = started + COMMAND_HEARTBEAT_SECONDS
     while True:
         now = time.monotonic()
         if now >= deadline:
             return True
+        # Below zero only when the script was stopped, such as by SIGSTOP,
+        # between the heartbeat and here; then the wait is a look.
         if child.wait(max(min(deadline, next_heartbeat) - now, 0.0)):
             return False
         now = time.monotonic()
         if next_heartbeat <= now < deadline:
             heartbeat(now - started)
-            while next_heartbeat <= now:
-                next_heartbeat += COMMAND_HEARTBEAT_SECONDS
+            next_heartbeat = time.monotonic() + COMMAND_HEARTBEAT_SECONDS
 
 
 def run_checked(

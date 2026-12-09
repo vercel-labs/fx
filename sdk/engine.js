@@ -29,6 +29,7 @@ const maxUrlBytes = 16 * 1024;
 const unfinishedToolOutput = "fx stopped while this tool was running, so it may have partly run. Check its effects before running it again.";
 const maxModelCatalogBytes = 4 * 1024 * 1024;
 const maxModelCatalogEntries = 10_000;
+const chatModelTypes = new Set(["language", "router"]);
 const transportActivityIntervalMs = 250;
 const maxUnreadEventBytes = 1024 * 1024;
 const maxUnreadEvents = 256;
@@ -668,7 +669,7 @@ export async function listModels(options = {}) {
   const ids = new Set();
   for (const entry of catalog.data) {
     if (!entry || typeof entry !== "object") continue;
-    if (typeof entry.type === "string" && entry.type.toLowerCase() !== "language") continue;
+    if (typeof entry.type === "string" && !chatModelTypes.has(entry.type.toLowerCase())) continue;
     if (typeof entry.id !== "string" || entry.id.length === 0) continue;
     if (encoder.encode(entry.id).length > maxModelBytes) continue;
     ids.add(entry.id);
@@ -1303,8 +1304,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // Continues the open turn: the calls it left running run again or are
   // answered as possibly run, and each answered one ends for the turn's
   // viewers as it does for the model. Modeled in
-  // `tests/tla/durable/Resumption.tla`.
+  // `tests/tla/durable/Resumption.tla`. A turn its host cancelled runs no
+  // call again, so it asks about none and shows none ended, as when the
+  // journal holds the cancel and the core reports no running calls.
   const resumeOpenTurn = (promptOptions) => {
+    if (promptOptions[resumeCancelled] === true) {
+      ambiguousCalls = [];
+      return normalizeTurn(startTurn(null, { ...promptOptions, [resumeTurn]: true, [rerunCallIds]: [] }));
+    }
     const { rerun, answered } = settleAmbiguous(promptOptions.onAmbiguous);
     return normalizeTurn(startTurn(null, { ...promptOptions, [resumeTurn]: true, [rerunCallIds]: rerun }), answered);
   };
@@ -1554,6 +1561,9 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         emit("transport.error", { attempt, elapsedMs, error: errorName });
         if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
         if (attemptIndex === 1) throw error;
+        // A redirect refused a request that carries a credential, such as a
+        // token refresh. A retry would send that credential again.
+        if (error?.code === "LIBFX_REDIRECT_REFUSED") throw error;
         emit("transport.retry", {
           attempt,
           nextAttempt: attempt + 1,
@@ -2482,13 +2492,19 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     } else {
       try { response = sendPrompt(prompt, resuming, followUp, turn.id, promptOptions[rerunCallIds] ?? [], yieldAt, promptOptions[resumeOutputShown] === true, promptOptions[resumeAfterCutoff] === true, promptOptions[resumeCancelled] === true); } catch (error) { response = Promise.reject(error); }
     }
+    // A turn that ended is skipped when a retried prompt names it; a
+    // handed-off turn stays open for the next agent.
+    const noteTurnEnded = () => {
+      if (handedOff) return;
+      if (turn.id) lastTurnId = turn.id;
+      openTurnId = null;
+    };
     // Appends after a turn's first progress are lazy, so the turn runs ahead
     // of them, but its result waits until every record it wrote is stored:
     // a turn counts as done only once its end is durable, and a failure
     // among those records fails the turn.
     turn.result = response
-      .then(async (answer) => {
-        let value = answer;
+      .then(async (value) => {
         if (journal) await journalSettled().catch(() => {});
         if (journalFailure) throw reportJournalFailure();
         let saysCancelled = cancelled;
@@ -2499,13 +2515,13 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           // no later start continues it (`tests/tla/sdk/CancelMark.tla`
           // `SaidAfterMark`). A turn fx cannot end here, because the core
           // stopped or the resume failed, stays open, and the result says it
-          // yielded, as for any yielded turn.
+          // yielded, as for any yielded turn. The end asks the model nothing,
+          // so the turn's usage stays that of its steps before the yield.
           let ended = false;
           if (!closing) {
             try {
               const end = await sendPrompt([], true, null, turn.id, [], undefined, true, false, true);
               ended = end.stopReason === "cancelled";
-              if (ended) value = end;
             } catch {}
             await journalSettled().catch(() => {});
             if (journalFailure) throw reportJournalFailure();
@@ -2518,10 +2534,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           resumable = true;
           openTurnId = turn.id;
           ambiguousCalls = [];
-        } else if (!handedOff) {
-          // A handed-off turn stays open for the next agent.
-          if (turn.id) lastTurnId = turn.id;
-          openTurnId = null;
+        } else {
+          noteTurnEnded();
         }
         return { stopReason: saysCancelled ? "cancelled" : value.stopReason, usage: value.usage };
       })
@@ -2545,6 +2559,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
             terminalError = reportJournalFailure();
             throw terminalError;
           }
+          noteTurnEnded();
           return { stopReason: "cancelled" };
         }
         terminalError = error;
