@@ -705,6 +705,12 @@ test "a call fails with the start it waited for; the server backs off, then give
     out = try run(&s, .down);
     try testing.expectEqualSlices(Effect, &.{ .{ .end = .{ .call = 4, .end = .failed } }, .refuse_need }, out.effects());
     try testing.expectEqual(Phase.failed, s.phase);
+    // A later call gets one more try, and fails with it while the server is still down.
+    out = try run(&s, .{ .asked = .{ .call = 2, .allowed = true } });
+    try testing.expectEqualSlices(Effect, &.{.connect}, out.effects());
+    out = try run(&s, .down);
+    try testing.expectEqualSlices(Effect, &.{.{ .end = .{ .call = 2, .end = .failed } }}, out.effects());
+    try testing.expectEqual(Phase.failed, s.phase);
     // Reconnect starts over.
     _ = try run(&s, .{ .asked = .{ .call = 3, .allowed = false } });
     out = try run(&s, .{ .drop = .{ .keep = true } });
