@@ -91,6 +91,9 @@ const Listed = struct {
 
 /// Whether the process `id` runs a guard on the profile at `own_root`. A process that ended meanwhile does not.
 fn isRunOf(arena: std.mem.Allocator, id: run_id.RunId, own_root: []const u8) !bool {
+    // A process that is exiting reads as no arguments and no environment, which would count as a run of every
+    // profile; it is no run at all (`run_id.lives`).
+    if (!run_id.lives(id)) return false;
     const command = (try readCommand(arena, id.pid)) orelse {
         // Gone, or fx cannot read it: a live one counts, so fx asks.
         return run_id.lives(id);

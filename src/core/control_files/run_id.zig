@@ -39,12 +39,63 @@ pub fn current() RunId {
 
 /// Whether `id` names a live process: its pid exists and started when `id` says. A process fx cannot read, such as
 /// another user's that took a freed pid, is not an fx run of this user, so it does not count as alive.
+/// A process that is exiting, a zombie too, runs no code of its own: its guard is gone, and it can neither answer nor
+/// take a change, so it is a run that ended.
 pub fn lives(id: RunId) bool {
     if (id.pid <= 0) return false;
     std.posix.kill(id.pid, @fromBackingInt(@intCast(0))) catch |err| if (err == error.ProcessNotFound) return false;
     if (!readsStart()) return true;
-    const start = startOf(id.pid) orelse return false;
-    return start == id.start;
+    const found = readProcess(id.pid) orelse return false;
+    return !found.exiting and found.start == id.start;
+}
+
+const Found = struct {
+    start: u64,
+    exiting: bool,
+};
+
+fn readProcess(pid: std.posix.pid_t) ?Found {
+    if (comptime builtin.target.os.tag.isDarwin()) {
+        var info: darwin_pidinfo.BsdInfo = undefined;
+        const read = darwin_pidinfo.read(darwin_pidinfo.Libc, pid, darwin_pidinfo.bsd_info_flavor, 0, std.mem.asBytes(&info));
+        if (read.len != @sizeOf(darwin_pidinfo.BsdInfo)) return null;
+        return .{
+            .start = info.pbi_start_tvsec * std.time.us_per_s + info.pbi_start_tvusec,
+            .exiting = info.pbi_status == darwin_zombie or info.pbi_flags & darwin_in_exit != 0,
+        };
+    }
+    if (comptime builtin.target.os.tag == .linux) {
+        var path_buffer: [64]u8 = undefined;
+        const path = std.mem.print(&path_buffer, "/proc/{d}/stat", .{pid}) catch return null;
+        var text_buffer: [4096]u8 = undefined;
+        const text = std.Io.Dir.cwd().readFile(io_mod.getIo(), path, &text_buffer) catch return null;
+        return .{ .start = parseLinuxStat(text) orelse return null, .exiting = linuxStateExiting(text) or !linuxHasCommandLine(pid) };
+    }
+    return null;
+}
+
+/// `SZOMB` in `proc_bsdinfo.pbi_status`, and `PROC_FLAG_INEXIT` in its `pbi_flags` (`<sys/proc_info.h>`).
+const darwin_zombie: u32 = 5;
+const darwin_in_exit: u32 = 4;
+
+/// Whether a `/proc/<pid>/stat` text names a zombie or a dead process: the state field after the command name.
+pub fn linuxStateExiting(text: []const u8) bool {
+    const close = std.mem.findScalarLast(u8, text, ')') orelse return false;
+    if (close + 2 >= text.len) return false;
+    return switch (text[close + 2]) {
+        'Z', 'X', 'x' => true,
+        else => false,
+    };
+}
+
+/// A live process always has its program's name in `/proc/<pid>/cmdline`; one that is exiting has let its memory go,
+/// and the file reads empty.
+fn linuxHasCommandLine(pid: std.posix.pid_t) bool {
+    var path_buffer: [64]u8 = undefined;
+    const path = std.mem.print(&path_buffer, "/proc/{d}/cmdline", .{pid}) catch return true;
+    var byte: [1]u8 = undefined;
+    const read = std.Io.Dir.cwd().readFile(io_mod.getIo(), path, &byte) catch return true;
+    return read.len > 0;
 }
 
 fn readsStart() bool {
@@ -81,6 +132,16 @@ pub fn parseLinuxStat(text: []const u8) ?u64 {
         if (number == 22) return std.fmt.parseInt(u64, field, 10) catch null;
     }
     return null;
+}
+
+test "a zombie or dead process in /proc/<pid>/stat is exiting, also when its name holds a parenthesis" {
+    try std.testing.expect(linuxStateExiting("4242 (fx) Z 1 4242 4242 0 -1 4194572"));
+    try std.testing.expect(linuxStateExiting("4242 (fx) X 1"));
+    try std.testing.expect(linuxStateExiting("4242 (a) b) x 1"));
+    try std.testing.expect(!linuxStateExiting("4242 (fx) S 1 4242"));
+    try std.testing.expect(!linuxStateExiting("4242 (fx) R 1"));
+    try std.testing.expect(!linuxStateExiting("4242 (fx)"));
+    try std.testing.expect(!linuxStateExiting("no parenthesis"));
 }
 
 test "this process lives, and the same pid with another start time does not" {
