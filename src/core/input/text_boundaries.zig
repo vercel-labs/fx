@@ -1,5 +1,6 @@
 const std = @import("std");
 const display_width = @import("../shared/display_width.zig");
+const unicode_classes = @import("../shared/unicode_classes.zig");
 
 pub fn nextCharacterEnd(text: []const u8, start: usize) usize {
     var end = @min(start, text.len);
@@ -59,75 +60,39 @@ pub fn nextWordEnd(text: []const u8, cursor: usize) usize {
 
 /// Word motion and word deletion stop where this changes, as macOS text
 /// editing does: a word is letters, marks, digits, and `_`, and an apostrophe
-/// between two of them, as in `don't`, stays inside the word.
+/// between two of them, as in `don't`, stays inside the word. `start` is the
+/// start of a whole terminal character, and only its base codepoint counts.
 pub fn isWordCharacterAt(text: []const u8, start: usize) bool {
-    const rune = display_width.decodeNextRune(text, start);
-    if (rune.codepoint == '\'' or rune.codepoint == right_single_quote) {
-        return isBetweenWordCharacters(text, start, start + rune.len);
+    const codepoint = display_width.decodeNextRune(text, start).codepoint;
+    if (codepoint == '\'' or codepoint == right_single_quote) {
+        return isBetweenWordCharacters(text, start);
     }
-    return isWordCharacter(rune.codepoint);
+    return isWordCharacter(codepoint);
 }
 
 const right_single_quote: u21 = 0x2019;
-const max_utf8_continuation_bytes = 3;
+const line_separator: u21 = 0x2028;
+const paragraph_separator: u21 = 0x2029;
 
-const CodepointRange = struct { first: u21, last: u21 };
-
-/// Spaces, punctuation, symbols, and emoji above ASCII. Every other
-/// codepoint above ASCII counts as a letter, mark, or digit.
-const non_word_ranges = [_]CodepointRange{
-    .{ .first = 0x0080, .last = 0x00BF }, // Latin-1 controls, spaces, punctuation, and symbols
-    .{ .first = 0x00D7, .last = 0x00D7 }, // multiplication sign
-    .{ .first = 0x00F7, .last = 0x00F7 }, // division sign
-    .{ .first = 0x1680, .last = 0x1680 }, // Ogham space
-    .{ .first = 0x2000, .last = 0x200B }, // spaces
-    .{ .first = 0x200E, .last = 0x206F }, // dashes, quotes, bullets, and other general punctuation
-    .{ .first = 0x20A0, .last = 0x20CF }, // currency signs
-    .{ .first = 0x2190, .last = 0x2BFF }, // arrows, math, box drawing, shapes, dingbats, and symbols
-    .{ .first = 0x2E00, .last = 0x2E7F }, // supplemental punctuation
-    .{ .first = 0x3000, .last = 0x3004 }, // CJK space and punctuation
-    .{ .first = 0x3008, .last = 0x3020 }, // CJK brackets and marks
-    .{ .first = 0x3030, .last = 0x3030 }, // wavy dash
-    .{ .first = 0x3036, .last = 0x3037 },
-    .{ .first = 0x303D, .last = 0x303F },
-    .{ .first = 0xFE10, .last = 0xFE1F }, // vertical forms
-    .{ .first = 0xFE30, .last = 0xFE6F }, // CJK compatibility and small forms
-    .{ .first = 0xFEFF, .last = 0xFEFF }, // zero width no-break space
-    .{ .first = 0xFF01, .last = 0xFF0F }, // fullwidth punctuation
-    .{ .first = 0xFF1A, .last = 0xFF20 },
-    .{ .first = 0xFF3B, .last = 0xFF3E },
-    .{ .first = 0xFF40, .last = 0xFF40 },
-    .{ .first = 0xFF5B, .last = 0xFF65 },
-    .{ .first = 0xFFE0, .last = 0xFFFF }, // fullwidth symbols and specials
-    .{ .first = 0x1F000, .last = 0x1FBFF }, // emoji, pictographs, and other symbols
-};
-
+/// Punctuation, symbols, spaces, and controls end a word, by their Unicode
+/// general category. Every other codepoint is a letter, mark, or digit.
 fn isWordCharacter(codepoint: u21) bool {
     if (codepoint < 0x80) {
         return codepoint == '_' or std.ascii.isAlphanumeric(@intCast(codepoint));
     }
-    for (non_word_ranges) |range| {
-        if (codepoint >= range.first and codepoint <= range.last) return false;
-    }
-    return true;
+    if (codepoint < 0xA0) return false;
+    if (codepoint == line_separator or codepoint == paragraph_separator) return false;
+    return !unicode_classes.isPunctuationOrSymbol(codepoint) and
+        !unicode_classes.isWhitespace(codepoint);
 }
 
-fn isBetweenWordCharacters(text: []const u8, start: usize, end: usize) bool {
-    if (start == 0 or end >= text.len) return false;
-    return isWordCharacter(codepointBefore(text, start)) and
-        isWordCharacter(display_width.decodeNextRune(text, end).codepoint);
-}
-
-fn codepointBefore(text: []const u8, end: usize) u21 {
-    var start = end - 1;
-    var continuation_bytes: usize = 0;
-    while (start > 0 and continuation_bytes < max_utf8_continuation_bytes and
-        (text[start] & 0xC0) == 0x80)
-    {
-        start -= 1;
-        continuation_bytes += 1;
-    }
-    return display_width.decodeNextRune(text, start).codepoint;
+fn isBetweenWordCharacters(text: []const u8, start: usize) bool {
+    if (start == 0) return false;
+    const next = nextCharacterEnd(text, start);
+    if (next >= text.len) return false;
+    const previous = previousCharacterStart(text, start);
+    return isWordCharacter(display_width.decodeNextRune(text, previous).codepoint) and
+        isWordCharacter(display_width.decodeNextRune(text, next).codepoint);
 }
 
 pub fn logicalLineStart(text: []const u8, cursor: usize) usize {
@@ -331,6 +296,28 @@ test "an apostrophe between two word characters stays inside the word" {
     try std.testing.expectEqual(@as(usize, "say 'hi' '".len), previousWordStart(quoted, quoted.len));
     try std.testing.expectEqual(@as(usize, "rock".len), nextWordEnd("rock''n", 0));
     try std.testing.expectEqual(@as(usize, "dogs".len), nextWordEnd("dogs'", 0));
+}
+
+test "an apostrophe after an emoji or a marked symbol opens a quote" {
+    const cases = [_][]const u8{ "❤️'hi'", "⚠️'warn'", "✔️'ok'", "#️⃣'a", "!\u{301}'a", "a ✅'ok'" };
+    for (cases) |text| {
+        const quote = std.mem.findScalar(u8, text, '\'').?;
+        try std.testing.expect(!isWordCharacterAt(text, quote));
+        try std.testing.expectEqual(quote + 1, previousWordStart(text, quote + 3));
+    }
+    try std.testing.expect(isWordCharacterAt("e\u{301}'s", "e\u{301}".len));
+    try std.testing.expect(!isWordCharacterAt("a'\u{301}", 1));
+}
+
+test "word characters follow the Unicode general categories" {
+    const words = [_][]const u8{ "µ", "ª", "²", "½", "\u{2460}", "ー", "々", "\u{e000}" };
+    for (words) |text| try std.testing.expect(isWordCharacterAt(text, 0));
+
+    const edges = [_][]const u8{ "™", "・", "℃", "\u{85}", "\u{2028}", "\u{2029}", "\u{fffd}", "🫠" };
+    for (edges) |text| try std.testing.expect(!isWordCharacterAt(text, 0));
+
+    try std.testing.expectEqual(@as(usize, "foo".len), nextWordEnd("foo™bar", 0));
+    try std.testing.expectEqual(@as(usize, "foo".len), nextWordEnd("foo・bar", 0));
 }
 
 test "dashes quotes and emoji end a word" {

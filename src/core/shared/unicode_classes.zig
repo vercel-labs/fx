@@ -1,4 +1,5 @@
-//! Unicode 17.0 emphasis flanking classes.
+//! Unicode 17.0 punctuation, symbol, and space classes, for Markdown emphasis
+//! flanking and for composer word edges.
 //!
 //! Generated from:
 //! https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt
