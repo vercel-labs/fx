@@ -505,6 +505,25 @@ fn startV2Session(
     var session_host_owned = true;
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const workspace_root = if (start.workspace) |binding| binding.root else state.workspace_root;
+    // A session whose first prompt could not send anything is refused before
+    // it opens, and the client hears which sign-in to run. A launch read
+    // still running is this session's sign-in, as with `session/load`.
+    var staged_credential: ?credentials.Credential = if (server.startupCredentialCovers(state, state.provider))
+        null
+    else
+        server.prepareCredentialForProvider(state, state.provider) catch |err| switch (err) {
+            error.GoogleSignInRequired => return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.authentication_required,
+                .message = credentials.google_sign_in_required_message,
+            }),
+            error.GoogleSessionDamaged => return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.authentication_required,
+                .message = credentials.google_session_damaged_message,
+            }),
+            error.ProviderCredentialUnavailable => return server.writeAuthenticationRequired(state, alloc, msg.id, state.provider),
+            else => return err,
+        };
+    defer if (staged_credential) |*credential| credential.deinit(alloc);
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
@@ -570,6 +589,7 @@ fn startV2Session(
         .run_sources = run_sources,
         .model = model_copy,
         .provider = run_pair.provider,
+        .credential = if (staged_credential) |*credential| credential else null,
         .fast_mode = state.turn_settings.fast_mode,
         .ultrafast_mode = state.turn_settings.ultrafast_mode,
         .effort = state.turn_settings.effort,

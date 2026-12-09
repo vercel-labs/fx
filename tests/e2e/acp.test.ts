@@ -1103,6 +1103,51 @@ for (const [name, value, rule] of [
   }, 30000);
 }
 
+test("ACP initialize offers the terminal login, and a session asks for it until it runs", async () => {
+  const root = createIsolatedRoot("fx-acp-terminal-auth-");
+  const client = await AcpClient.create({
+    cwd: root.workspace,
+    env: {
+      HOME: root.home,
+      FX_HOME: join(root.home, ".fx"),
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_SOUND: "0",
+    },
+  });
+  try {
+    const initialized = await client.request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: { auth: { terminal: true } },
+    }, 1) as any;
+    expect(initialized.error).toBeUndefined();
+    expect(initialized.result.authMethods).toEqual([{
+      id: "terminal-login",
+      name: "Log in from the terminal",
+      description: "Run fx login in a terminal to choose a provider and sign in.",
+      type: "terminal",
+      args: ["login"],
+    }]);
+
+    const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+    expect(created.error).toEqual({
+      code: -32000,
+      message: "fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.",
+    });
+    const authenticated = await client.request("authenticate", { methodId: "terminal-login" }, 3) as any;
+    expect(authenticated.error?.code).toBe(-32000);
+
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client.close();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 30000);
+
 test("ACP session/new refuses an MCP server URL with a bracketed host that is no IPv6 literal and a port", async () => {
   const fixture = createConfiguredProviderFixture();
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
