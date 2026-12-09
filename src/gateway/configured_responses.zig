@@ -549,3 +549,42 @@ test "configured responses fails a reply that never finishes" {
     try std.testing.expectError(error.ResponsesStreamIncomplete, test_consume(alloc, cut, &recorded));
     try std.testing.expectError(error.MalformedResponsesEvent, test_consume(alloc, "data: {not json\n\n", &recorded));
 }
+
+test "configured responses wipes the parse of a failure that quotes the key, read in small pieces" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const secret = @import("../core/auth/secret.zig");
+    for (responses_protocol.test_quoting_failures) |event| for ([_]usize{ 1, 7, 64 }) |size| {
+        const wire = try std.testing.allocator.print("data: {s}\n\n", .{event});
+        defer std.testing.allocator.free(wire);
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var buffer: [64]u8 = undefined;
+        var fixed = std.Io.Reader.fixed(wire);
+        var source = fixed.limited(.unlimited, buffer[0..size]);
+        var recorded: RecordedEvents = .{};
+        var cancel = std.atomic.Value(bool).init(false);
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var result = try consume(scan.allocator(), &source.interface, .{
+            .credential = .{ .direct = .{ .source = .configured } },
+            .model = "qwen2.5:0.5b",
+            .retry_count = 0,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &recorded, .emit_fn = RecordedEvents.emit },
+            .cancel_flag = &cancel,
+        }, null);
+        const completion = &result.completed.completion;
+        try std.testing.expectEqual(types.ProviderFinishReason.provider_error, completion.finish_reason.?);
+        try std.testing.expect(std.mem.find(u8, completion.provider_failure_detail.?, "SECRET_MARK") != null);
+        // The detail leaves wiped, as a caller that masks it would give it back.
+        secret.zeroAndFree(scan.allocator(), @constCast(completion.provider_failure_detail.?));
+        completion.provider_failure_detail = null;
+        result.deinit(scan.allocator());
+        try scan.expectWiped();
+    };
+}

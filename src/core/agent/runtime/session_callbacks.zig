@@ -65,7 +65,7 @@ pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
                     .{ .calls = progress.running_calls, .assistant = progress.running_assistant, .waits = waits },
                     progress.recovery_record,
                 ) catch |err| {
-                    debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s}", .{ sink.traceId(), @errorName(err) });
+                    debug_trace.logf("session", "event=turn_progress_save_failed store={s} session={s} err={s}", .{ @tagName(sink), sink.traceId(), @errorName(err) });
                     return err;
                 };
                 if (intent == .stored) {
@@ -284,6 +284,7 @@ const JournalHost = struct {
     stores: usize = 0,
     stores_under_lock: usize = 0,
     cancel_stores: bool = false,
+    fail_appends: bool = false,
     stop_requested: bool = false,
     waits: bool = true,
     ends: usize = 0,
@@ -304,6 +305,7 @@ const JournalHost = struct {
 
     fn append(raw: *anyopaque, _: Allocator, params_json: []const u8) !void {
         const self: *JournalHost = @ptrCast(@alignCast(raw));
+        if (self.fail_appends) return error.BrokenPipe;
         try self.appended.appendSlice(std.testing.allocator, params_json);
         try self.appended.append(std.testing.allocator, '\n');
     }
@@ -383,6 +385,33 @@ test "a journaled turn's calls reach the host before they run, and only a batch 
     try std.testing.expectEqual(@as(usize, 2), host.count("tool_intent"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host.appended.items, "\"barrier\":true"));
     try std.testing.expectEqual(@as(usize, 1), host.stores);
+}
+
+test "a turn piece the store fails to save is traced with the store's name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    var host: JournalHost = .{};
+    try host.init();
+    defer host.deinit();
+    host.fail_appends = true;
+    var calls = [_]types.ToolCall{.{ .id = @constCast("call-1"), .name = @constCast("lookup"), .arguments_json = @constCast("{}") }};
+    if (JournalHost.Callbacks.turnProgress(&host, .{ .user = .{ .text = @constCast("work") }, .execution = .{}, .running_calls = &calls })) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    debug_trace.resetForTest();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=turn_progress_save_failed store=journal session=session err=") != null);
 }
 
 test "a journaled checkpoint is stored before the request, and a yield stops the turn there with its barrier stored" {
