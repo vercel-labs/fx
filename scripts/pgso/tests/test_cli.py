@@ -217,6 +217,63 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("validate", payload["stage"])
         self.assertFalse(payload["eligible"])
 
+    def test_a_failure_the_manifest_cannot_record_stays_the_one_raised(self) -> None:
+        # The #5081 gate: when recorder.fail could not write the evidence
+        # manifest, that write's error took the place of the real one. Now
+        # the real error, a KeyboardInterrupt or a SystemExit too, is raised
+        # with the failed write as a note.
+        import os
+        import re
+
+        from scripts.pgso import qualify
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+        real_write = qualify.write_text_replacing
+
+        def refused_failed_record(path, text, what):
+            if '"status": "failed"' in text:
+                raise PgsoError(f"could not write {what}: {path}: Permission denied")
+            real_write(path, text, what)
+
+        for name, error in (("PgsoError", PgsoError("wrong LLVM version")), ("KeyboardInterrupt", KeyboardInterrupt()), ("SystemExit", SystemExit(3))):
+            with self.subTest(case=name):
+                output = self.root / f"output-{name}"
+                arguments = parse_args(self.required_arguments()[:-1] + [str(output)])
+                discover = mock.patch("scripts.pgso.__main__.Toolchain.discover", side_effect=error)
+                with mock.patch.object(qualify, "write_text_replacing", refused_failed_record), discover:
+                    with self.assertRaises(type(error)) as raised:
+                        run_command(arguments)
+                self.assertIs(error, raised.exception)
+                self.assertEqual(
+                    [f"the evidence manifest could not record this failure: could not write evidence manifest: {output.resolve() / 'manifest.json'}: Permission denied"],
+                    raised.exception.__notes__,
+                )
+                if name == "SystemExit":
+                    self.assertEqual(3, raised.exception.code)
+        output = self.root / "output-locked"
+        arguments = parse_args(self.required_arguments()[:-1] + [str(output)])
+
+        def lock_then_fail(*_args):
+            os.chmod(output, 0o555)
+            raise PgsoError("wrong LLVM version")
+
+        try:
+            with mock.patch("scripts.pgso.__main__.Toolchain.discover", side_effect=lock_then_fail), self.assertRaises(PgsoError) as raised:
+                run_command(arguments)
+            locked = mode_holds(lambda: (output / "probe").write_text(""))
+        finally:
+            os.chmod(output, 0o755)
+        if not locked:
+            self.skipTest("this user can write into a folder at mode 555")
+        self.assertEqual("wrong LLVM version", str(raised.exception))
+        [note] = raised.exception.__notes__
+        self.assertRegex(
+            note,
+            rf"^the evidence manifest could not record this failure: could not write evidence manifest: {re.escape(str(output.resolve()))}/\.manifest\.json\.[0-9a-f]+\.tmp: Permission denied$",
+        )
+        # The manifest still says what it said before the failure.
+        self.assertEqual("running", json.loads((output / "manifest.json").read_text())["status"])
+
     def run_all_command(self, around=contextlib.nullcontext):
         """Runs the `all` command with every build step faked, inside
         `around()`. Returns the arguments, the manifest, the arguments the
@@ -275,11 +332,13 @@ class PgsoCliTests(unittest.TestCase):
             opt_size_functions,
             no_outline_functions,
             no_merge_functions=None,
+            cold_rodata_exclude_functions=None,
         ):
             # macOS has no startup exemption, so nothing gets optsize or is kept out of outlining.
             self.assertIsNone(opt_size_functions)
             self.assertIsNone(no_outline_functions)
             self.assertIsNone(no_merge_functions)
+            self.assertIsNone(cold_rodata_exclude_functions)
             paths.profile_use_ir.write_text("ir\n", encoding="utf-8")
 
         def link_candidate(_toolchain, paths):
@@ -291,6 +350,13 @@ class PgsoCliTests(unittest.TestCase):
         def capture_heavy(**kwargs):
             heavy_kwargs.append(kwargs)
             return ()
+
+        def fake_run_corpus(*_args, **kwargs):
+            startup_dir = kwargs.get("startup_profile_dir")
+            for scenario in kwargs.get("startup_scenarios", ()):
+                startup_dir.mkdir(parents=True, exist_ok=True)
+                (startup_dir / f"{scenario}.profdata").write_bytes(b"prof")
+            return CorpusResult()
 
         toolchain = ToolchainInfo()
         corpus = CorpusInfo(self.root / "corpus.json", "c" * 64)
@@ -310,7 +376,9 @@ class PgsoCliTests(unittest.TestCase):
             build_instrumented=mock.Mock(return_value=()),
             merge_profile_batch=mock.Mock(side_effect=merge_profile),
             profile_evidence=mock.Mock(return_value={}),
-            run_corpus=mock.Mock(return_value=CorpusResult()),
+            run_corpus=mock.Mock(side_effect=fake_run_corpus),
+            collect_no_merge_functions=mock.Mock(return_value=None),
+            collect_cold_rodata_exclude_functions=mock.Mock(return_value=None),
             _profile_summary=mock.Mock(return_value={}),
             build_profile_linked_benchmarks=mock.Mock(return_value=linked),
             apply_profile=mock.Mock(side_effect=write_profile_use_ir),

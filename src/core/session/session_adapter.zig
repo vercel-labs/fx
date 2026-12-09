@@ -542,10 +542,17 @@ pub const Store = struct {
         return history.toOwnedSlice(alloc);
     }
 
-    /// Whether a child's newest turn ends in the yield marker, with nothing
-    /// after it, read without its lock. False for a child with no log.
-    pub fn childTurnYielded(store: *Store, alloc: Allocator, child_id: []const u8) !bool {
-        var scan: YieldScan = .{};
+    /// Whether fx itself stopped a child's newest turn, so the turn goes on
+    /// from its saved work: an upgrade's restart, whose yield marker ends the
+    /// turn, or a close, which marks the turn or saves its request clean, as
+    /// it does a root's (`interruptedRequest`). False once a commit, a cancel,
+    /// or a failure ended the turn, after a crash, and for a child with no
+    /// log. Read without the child's lock.
+    pub fn childTurnStoppedByFx(store: *Store, alloc: Allocator, child_id: []const u8) !bool {
+        var yield_scan: YieldScan = .{};
+        var closed = false;
+        var record_seen = false;
+        const src: Source = .{ .store = store, .id = child_id };
         var from: sm.From = .end;
         while (true) {
             var page = store.manager.read(alloc, child_id, from, .backward, replay_page_lines) catch |err| switch (err) {
@@ -556,17 +563,28 @@ pub const Store = struct {
             for (page.entries) |entry| {
                 const body = entry.body orelse continue;
                 switch (body) {
-                    .turn_started => return scan.yielded(),
+                    .turn_started => return yield_scan.yielded() or closed,
+                    .turn_committed => return false,
+                    // A reopen's repair ends the stopped turn as closed or
+                    // crashed; the turn's own items say which.
+                    .turn_interrupted => |ended| switch (ended.reason) {
+                        .cancel, .failed => return false,
+                        .crash, .closed => {},
+                    },
                     .item => |piece| {
-                        scan.item(piece.type);
-                        if (scan.done()) return scan.yielded();
+                        yield_scan.item(piece.type);
+                        if (std.mem.eql(u8, piece.type, closing_type)) closed = true;
+                        if (record_seen or !std.mem.eql(u8, piece.type, recovery_type)) continue;
+                        record_seen = true;
+                        const record = parseRecoveryRecord(try src.pieceData(page.arena.allocator(), piece)) orelse continue;
+                        if (recovery_rules.closedCleanly(record)) closed = true;
                     },
                     else => {},
                 }
             }
             from = .{ .at = page.next orelse break };
         }
-        return scan.yielded();
+        return yield_scan.yielded() or closed;
     }
 
     /// A child's newest preferences, read without its lock. Caller owns.
@@ -586,6 +604,9 @@ pub const Store = struct {
 
 /// Every repair or drop the manager makes reaches the trace log.
 fn traceDiagnostic(_: ?*anyopaque, event: sm.Diagnostic) void {
+    if (event.err.len > 0) return debug_trace.logf("session", "event=sessions_v2_diagnostic kind={s} session={s} count={d} offset={d} err={s}", .{
+        @tagName(event.kind), event.session_id, event.count, event.offset, event.err,
+    });
     debug_trace.logf("session", "event=sessions_v2_diagnostic kind={s} session={s} count={d} offset={d}", .{
         @tagName(event.kind), event.session_id, event.count, event.offset,
     });
@@ -4414,6 +4435,7 @@ pub const Session = struct {
         // window ends it as closed.
         const clean_close = if (found.record) |record| recovery_rules.closedCleanly(record) else false;
         const closed = stopped.?.reason == .closed or marked_closed or clean_close;
+        found.closed = closed;
         const stop: recovery_rules.Stop = if (found.yielded) .yield else if (closed) .close else .crash;
         found.crashes = recovery_rules.crashesAfter(found.crashes, stop);
         return found;
@@ -4450,6 +4472,9 @@ pub const Session = struct {
         /// The turn's newest item is the yield marker: it stopped between
         /// steps for an upgrade's restart, and continues as the same turn.
         yielded: bool = false,
+        /// fx's close stopped the turn, not a crash: it carries the close's
+        /// mark, its request was saved clean, or it ended as closed.
+        closed: bool = false,
         /// The turn's abrupt deaths so far, this one included when it crashed.
         /// Saturates at 255 (`tests/tla/recovery/Recovery.tla` CrashLoopStops).
         crashes: u8 = 0,
@@ -5239,15 +5264,16 @@ pub const Session = struct {
     /// and a compaction it waits through across turn starts, so a turn start
     /// qualifies only when the turn before it ended with its own end piece
     /// and saved nothing after it but records. Reads back from `before` only
-    /// to that turn's end.
-    pub fn historyPageStart(self: *Session, alloc: Allocator, before: ?LogCursor) !PageStart {
+    /// to that turn's end. Each page it reads goes back to the session's own
+    /// allocator before the next, so a long walk back holds one page.
+    pub fn historyPageStart(self: *Session, before: ?LogCursor) !PageStart {
         const src = self.source();
         var from: sm.From = if (before) |cursor| .{ .at = cursor } else .end;
         // The newest turn start read, while the lines before it may still
         // show that it qualifies.
         var candidate: ?PageTurn = null;
         while (true) {
-            var page = try src.readTo(alloc, from, .backward, replay_page_lines);
+            var page = try src.readTo(self.alloc, from, .backward, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
                 switch (classifyForPageStart(entry)) {
@@ -5263,16 +5289,17 @@ pub const Session = struct {
     }
 
     /// Whether `cursor` is a line `historyPageStart` returns: a cursor sent
-    /// back by a client is checked before a page is read from it.
-    pub fn isHistoryPageStart(self: *Session, alloc: Allocator, cursor: LogCursor) !bool {
-        var page = try self.source().read(alloc, .{ .at = cursor }, 1);
+    /// back by a client is checked before a page is read from it. Its pages,
+    /// too, go back to the session's allocator one by one.
+    pub fn isHistoryPageStart(self: *Session, cursor: LogCursor) !bool {
+        var page = try self.source().read(self.alloc, .{ .at = cursor }, 1);
         defer page.deinit();
         if (page.damaged or page.entries.len != 1) return false;
         if (classifyForPageStart(page.entries[0]) != .turn_start) return false;
         // The lines before it, as `historyPageStart` reads them past a candidate.
         var from: sm.From = .{ .at = cursor };
         while (true) {
-            var before = try self.source().readTo(alloc, from, .backward, replay_page_lines);
+            var before = try self.source().readTo(self.alloc, from, .backward, replay_page_lines);
             defer before.deinit();
             for (before.entries) |entry| {
                 switch (classifyForPageStart(entry)) {
@@ -5291,7 +5318,9 @@ pub const Session = struct {
     /// `visitHistory` ends at the log's end; null reads to the end. From a
     /// `historyPageStart` to the next one, they are the turns `visitHistory`
     /// hands on between them. Returns whether a damaged line stopped the read
-    /// first. Takes no lock, as `visitHistory`.
+    /// first. Takes no lock, as `visitHistory`. The turns are built in
+    /// `alloc`; the lines read for them are freed when the read ends, so a
+    /// caller that reads many ranges in one arena keeps none of their pages.
     pub fn visitHistoryRange(self: *Session, alloc: Allocator, from: ?LogCursor, stop_offset: ?u64, visitor: anytype) !bool {
         var damaged = false;
         var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
@@ -5299,7 +5328,9 @@ pub const Session = struct {
         replay_sink.damaged = &damaged;
         replay_sink.stop_offset = stop_offset;
         const start: sm.From = if (from) |cursor| .{ .at = cursor } else .start;
-        try replay(self.source(), alloc, alloc, start, null, replay_sink);
+        var pages = std.heap.ArenaAllocator.init(self.alloc);
+        defer pages.deinit();
+        try replay(self.source(), alloc, pages.allocator(), start, null, replay_sink);
         return damaged;
     }
 
@@ -5315,8 +5346,8 @@ pub const Session = struct {
     };
 
     /// The log's newest line, where a paged load's pages end.
-    pub fn historyEnd(self: *Session, alloc: Allocator) !HistoryEnd {
-        var page = try self.source().readTo(alloc, .end, .backward, 1);
+    pub fn historyEnd(self: *Session) !HistoryEnd {
+        var page = try self.source().readTo(self.alloc, .end, .backward, 1);
         defer page.deinit();
         if (page.damaged) return .damaged;
         if (page.entries.len == 0) return .empty;
@@ -5325,8 +5356,8 @@ pub const Session = struct {
 
     /// Whether the line at `cursor` is still there with its seq, as a cursor
     /// a client sends back names it.
-    pub fn hasHistoryLine(self: *Session, alloc: Allocator, cursor: LogCursor) !bool {
-        var page = try self.source().read(alloc, .{ .at = cursor }, 1);
+    pub fn hasHistoryLine(self: *Session, cursor: LogCursor) !bool {
+        var page = try self.source().read(self.alloc, .{ .at = cursor }, 1);
         defer page.deinit();
         return !page.damaged and page.entries.len == 1 and page.entries[0].offset == cursor.offset and page.entries[0].seq == cursor.seq;
     }
@@ -5381,12 +5412,12 @@ pub const Session = struct {
             return false;
         };
         const compaction: sm.Cursor = .{ .offset = offset, .seq = state.last_compaction_seq orelse return error.InvalidSessionFormat };
-        try replay(self.source(), alloc, alloc, .{ .at = try self.source().cycleStart(scratch.allocator(), compaction) }, offset, ReplaySink.init(&sink));
+        try replay(self.source(), alloc, alloc, .{ .at = try self.source().cycleStart(compaction) }, offset, ReplaySink.init(&sink));
         if (sink.turns > 0) return false;
         // The newest cycle has no turn yet: the cycle before it, read across
         // the newest compaction line, whose summary this sink ignores.
-        const previous = (try self.previousCompactionCursor(alloc, compaction)).cursor;
-        const from: sm.From = if (previous) |cursor| .{ .at = try self.source().cycleStart(scratch.allocator(), cursor) } else .start;
+        const previous = (try self.previousCompactionCursor(compaction)).cursor;
+        const from: sm.From = if (previous) |cursor| .{ .at = try self.source().cycleStart(cursor) } else .start;
         try replay(self.source(), alloc, alloc, from, if (previous) |cursor| cursor.offset else null, ReplaySink.init(&sink));
         return sink.turns > 0;
     }
@@ -5404,10 +5435,11 @@ pub const Session = struct {
     /// compaction line before it, read backward a page at a time, or none
     /// when the log starts first. With `before` null, the newest compaction
     /// line, from the folded state. Ctrl+O walks older cycles this way, so it
-    /// reads only as much of the log as the cycles it shows.
-    pub fn previousCompactionCursor(self: *Session, alloc: Allocator, before: ?sm.Cursor) !PreviousCompaction {
+    /// reads only as much of the log as the cycles it shows, a page at a
+    /// time in the session's own allocator.
+    pub fn previousCompactionCursor(self: *Session, before: ?sm.Cursor) !PreviousCompaction {
         const end = before orelse {
-            var scratch = std.heap.ArenaAllocator.init(alloc);
+            var scratch = std.heap.ArenaAllocator.init(self.alloc);
             defer scratch.deinit();
             const state = try self.handle.state(scratch.allocator());
             const offset = state.compaction_offset orelse return .{ .cursor = null };
@@ -5416,7 +5448,7 @@ pub const Session = struct {
         const src = self.source();
         var from: sm.From = .{ .at = end };
         while (true) {
-            var page = try src.readTo(alloc, from, .backward, replay_page_lines);
+            var page = try src.readTo(self.alloc, from, .backward, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
                 if (entry.offset >= end.offset) continue;
@@ -5963,7 +5995,10 @@ const Source = struct {
     }
 
     fn readTo(src: Source, sa: Allocator, from: sm.From, direction: sm.Direction, limit: usize) !sm.Page {
-        if (builtin.is_test) _ = test_read_to_count.fetchAdd(1, .monotonic);
+        if (builtin.is_test) {
+            _ = test_read_to_count.fetchAdd(1, .monotonic);
+            if (from == .start and direction == .forward and std.mem.eql(u8, src.id, test_reads_of)) _ = test_reads_from_line_one.fetchAdd(1, .monotonic);
+        }
         if (src.handle) |handle| return handle.read(sa, from, direction, limit);
         // A `CycleReader` on another thread: through the host, which knows
         // whether the session is still open.
@@ -5975,10 +6010,11 @@ const Source = struct {
     /// starts: the `turn_started` of a turn still open at that line, so a turn
     /// the compaction splits (an overflow compacts after the prompt) shows
     /// whole, or the compaction line itself.
-    fn cycleStart(src: Source, sa: Allocator, compaction: sm.Cursor) !sm.Cursor {
+    /// Each page it reads goes back to the store's allocator before the next.
+    fn cycleStart(src: Source, compaction: sm.Cursor) !sm.Cursor {
         var from: sm.From = .{ .at = compaction };
         while (true) {
-            var page = try src.readTo(sa, from, .backward, replay_page_lines);
+            var page = try src.readTo(src.store.manager.gpa, from, .backward, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
                 if (entry.offset >= compaction.offset) continue;
@@ -5993,11 +6029,12 @@ const Source = struct {
         }
     }
 
-    /// The cursor of `turn`'s `turn_started`, reading back from `before`.
-    fn findTurnStart(src: Source, sa: Allocator, before: sm.Cursor, turn: u64) !sm.Cursor {
+    /// The cursor of `turn`'s `turn_started`, reading back from `before` a
+    /// page at a time in the store's allocator.
+    fn findTurnStart(src: Source, before: sm.Cursor, turn: u64) !sm.Cursor {
         var from: sm.From = .{ .at = before };
         while (true) {
-            var page = try src.readTo(sa, from, .backward, replay_page_lines);
+            var page = try src.readTo(src.store.manager.gpa, from, .backward, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
                 const body = entry.body orelse continue;
@@ -6256,7 +6293,7 @@ pub fn formatPendingRestoreFailedNotice(alloc: Allocator, err: anyerror) Allocat
 /// `visitor.append` and freed after it returns (`CycleReader.visitHistoryCycle`).
 fn visitCycle(src: Source, alloc: Allocator, start: ?sm.Cursor, visitor: anytype) !bool {
     var sink: Session.VisitorSink(@TypeOf(visitor), .end_cycle) = .{ .alloc = alloc, .visitor = visitor };
-    const from: sm.From = if (start) |cursor| .{ .at = try src.cycleStart(alloc, cursor) } else .start;
+    const from: sm.From = if (start) |cursor| .{ .at = try src.cycleStart(cursor) } else .start;
     const skip_offset: ?u64 = if (start) |cursor| cursor.offset else null;
     var damaged = false;
     var replay_sink = ReplaySink.init(&sink);
@@ -7447,7 +7484,7 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
         } });
         skip_offset = offset;
         from = .{ .at = cursor };
-        if (compacted.keep_from_turn) |turn| from = .{ .at = try src.findTurnStart(sa, cursor, turn) };
+        if (compacted.keep_from_turn) |turn| from = .{ .at = try src.findTurnStart(cursor, turn) };
         covered = .{ .tool_steps = compacted.keep_tool_steps, .steering = compacted.keep_steering };
         keep_from_turn = compacted.keep_from_turn;
         // A continuation fx gave up after this compaction inside it moved the
@@ -7457,7 +7494,7 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
             debug_trace.logf("session", "event=sessions_v2_given_up_start_read session={s} turn={d} keep_from={?d} tool_steps={d} steering={d}", .{ src.id, turn, start.keep_from_turn, start.keep_tool_steps, start.keep_steering });
             keep_from_turn = start.keep_from_turn;
             covered = .{ .tool_steps = start.keep_tool_steps, .steering = start.keep_steering };
-            from = .{ .at = try src.findTurnStart(sa, cursor, start.keep_from_turn.?) };
+            from = .{ .at = try src.findTurnStart(cursor, start.keep_from_turn.?) };
         };
     }
     var sink: RestoreSink = .{ .alloc = alloc, .history = &history, .numbers = numbers };
@@ -11616,6 +11653,14 @@ fn closeForId(s: *Session) ![]u8 {
     return id;
 }
 
+/// Ends `s` as a killed process would (`crashSession`) and returns its id,
+/// which the caller frees.
+fn crashForId(s: *Session) ![]u8 {
+    const id = try testing.allocator.dupe(u8, s.id());
+    crashSession(s);
+    return id;
+}
+
 test "a child whose newest turn ends in the yield marker reads as yielded" {
     var t: TestHome = undefined;
     try t.init();
@@ -11626,7 +11671,7 @@ test "a child whose newest turn ends in the yield marker reads as yielded" {
     try testing.expect(try s.markYielded());
     const id = try closeForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(try t.store.childTurnYielded(testing.allocator, id));
+    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, id));
 }
 
 test "a child's yield marker followed by a model recovery status still reads as yielded" {
@@ -11640,10 +11685,10 @@ test "a child's yield marker followed by a model recovery status still reads as 
     try s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited });
     const id = try closeForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(try t.store.childTurnYielded(testing.allocator, id));
+    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, id));
 }
 
-test "a child's yield marker followed by a tool call does not read as yielded" {
+test "a child's yield marker followed by a tool call, in a turn a crash stopped, does not read as stopped by fx" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -11654,9 +11699,9 @@ test "a child's yield marker followed by a tool call does not read as yielded" {
     try testing.expect(try s.markYielded());
     const call: types.ToolCall = .{ .id = "call_1", .name = "bash", .arguments_json = "{}" };
     try s.appendProgress(user, .{}, .{ .calls = &.{call} });
-    const id = try closeForId(s);
+    const id = try crashForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(!try t.store.childTurnYielded(testing.allocator, id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, id));
 }
 
 test "a child's yield marker followed by a turn end does not read as yielded" {
@@ -11671,10 +11716,10 @@ test "a child's yield marker followed by a turn end does not read as yielded" {
     try s.commitTurn(assistantTurn("work", "done"), types.ConversationLanguage.default());
     const id = try closeForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(!try t.store.childTurnYielded(testing.allocator, id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, id));
 }
 
-test "a child's turn that began after a yielded one does not read as yielded" {
+test "a child's turn that began after a yielded one, and that a crash stopped, does not read as stopped by fx" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -11685,16 +11730,87 @@ test "a child's turn that began after a yielded one does not read as yielded" {
     try testing.expect(try s.markYielded());
     try s.commitTurn(assistantTurn("work", "done"), types.ConversationLanguage.default());
     try s.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
-    const id = try closeForId(s);
+    const id = try crashForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(!try t.store.childTurnYielded(testing.allocator, id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, id));
 }
 
 test "a child with no log does not read as yielded" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
-    try testing.expect(!try t.store.childTurnYielded(testing.allocator, "1786460757753-none"));
+    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, "1786460757753-none"));
+}
+
+test "a child's turn that fx's close marked reads as stopped by fx, after the step it saved later too" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    try s.appendProgress(user, .{}, .{});
+    try testing.expect(s.markClosing());
+    // A worker that still writes after the mark continues the turn.
+    const call: types.ToolCall = .{ .id = "call_1", .name = "bash", .arguments_json = "{}" };
+    try s.appendProgress(user, .{}, .{ .calls = &.{call} });
+    const id = try closeForId(s);
+    defer testing.allocator.free(id);
+    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, id));
+}
+
+test "a child's turn whose request a close saved clean reads as stopped by fx, also once a reopen ended it" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const open_id = "1786460757753-child-clean-open";
+    try importTurn(&t, open_id, &.{ .turn_started, try userItem(arena.allocator()), try recordItem(arena.allocator(), true) });
+    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, open_id));
+    const repaired_id = "1786460757753-child-clean-repaired";
+    try importTurn(&t, repaired_id, &.{ .turn_started, try userItem(arena.allocator()), try recordItem(arena.allocator(), true), .{ .turn_interrupted = .crash } });
+    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, repaired_id));
+}
+
+test "a child's turn that crashed, or that a cancel or a commit ended after the close's mark, does not read as stopped by fx" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const closing: sm.Event = .{ .item = .{ .type = closing_type, .data = "{}" } };
+    const crashed_id = "1786460757753-child-crashed";
+    try importTurn(&t, crashed_id, &.{ .turn_started, try userItem(arena.allocator()), try recordItem(arena.allocator(), false), .{ .turn_interrupted = .crash } });
+    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, crashed_id));
+    const cancelled_id = "1786460757753-child-cancelled";
+    try importTurn(&t, cancelled_id, &.{ .turn_started, try userItem(arena.allocator()), closing, .{ .turn_interrupted = .cancel } });
+    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, cancelled_id));
+
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try testing.expect(s.markClosing());
+    // A completed turn's commit is never held back by the close.
+    try s.commitTurn(assistantTurn("work", "done"), types.ConversationLanguage.default());
+    const committed_id = try closeForId(s);
+    defer testing.allocator.free(committed_id);
+    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, committed_id));
+}
+
+test "a turn that fx's close stopped reads as closed, and a crashed one does not" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const closing: sm.Event = .{ .item = .{ .type = closing_type, .data = "{}" } };
+    const closed_id = "1786460757753-closed-turn";
+    try importTurn(&t, closed_id, &.{ .turn_started, try userItem(arena.allocator()), closing, .{ .turn_interrupted = .crash } });
+    try testing.expect((try interruptedOf(&t, closed_id)).closed);
+    const crashed_id = "1786460757753-crashed-turn";
+    try importTurn(&t, crashed_id, &.{ .turn_started, try userItem(arena.allocator()), try recordItem(arena.allocator(), false), .{ .turn_interrupted = .crash } });
+    try testing.expect(!(try interruptedOf(&t, crashed_id)).closed);
 }
 
 test "a continuing turn starts with its marker, once" {
@@ -16807,10 +16923,10 @@ test "the history splits into compaction cycles that Ctrl+O reads one at a time"
         }
     };
     // Walking back from the newest compaction finds both boundaries.
-    const newest = (try s.previousCompactionCursor(testing.allocator, null)).cursor.?;
-    const older = (try s.previousCompactionCursor(testing.allocator, newest)).cursor.?;
+    const newest = (try s.previousCompactionCursor(null)).cursor.?;
+    const older = (try s.previousCompactionCursor(newest)).cursor.?;
     try testing.expect(older.offset < newest.offset);
-    try testing.expectEqual(Session.PreviousCompaction{ .cursor = null }, try s.previousCompactionCursor(testing.allocator, older));
+    try testing.expectEqual(Session.PreviousCompaction{ .cursor = null }, try s.previousCompactionCursor(older));
     var cycles = try s.cycleReader(testing.allocator);
     defer cycles.deinit();
     var visitor: Visitor = .{};
@@ -16838,7 +16954,7 @@ test "a cycle reader reads a compaction cycle on another thread, and after its s
     var summary = "turns one and two".*;
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 2, .compaction_count = 1 }, false, null);
     try s.commitTurn(assistantTurn("three", "3"), language);
-    const newest = (try s.previousCompactionCursor(testing.allocator, null)).cursor.?;
+    const newest = (try s.previousCompactionCursor(null)).cursor.?;
 
     const Visitor = struct {
         prompts: std.ArrayList([]u8) = .empty,
@@ -16905,9 +17021,9 @@ test "a damaged line in a compaction cycle shows that cycle's turns before it an
     try s.commitCompaction(.{ .summary = &third, .removed_turn_count = 1, .compaction_count = 3 }, false, null);
     try s.commitTurn(assistantTurn("three", "3"), language);
     // The compaction lines that open cycles 3, 2 and 1.
-    const opens_three = (try s.previousCompactionCursor(testing.allocator, null)).cursor.?;
-    const opens_two = (try s.previousCompactionCursor(testing.allocator, opens_three)).cursor.?;
-    const opens_one = (try s.previousCompactionCursor(testing.allocator, opens_two)).cursor.?;
+    const opens_three = (try s.previousCompactionCursor(null)).cursor.?;
+    const opens_two = (try s.previousCompactionCursor(opens_three)).cursor.?;
+    const opens_one = (try s.previousCompactionCursor(opens_two)).cursor.?;
 
     // One byte of cycle 1's second prompt changes while the session is open,
     // so that line's checksum fails.
@@ -16952,8 +17068,8 @@ test "a damaged line in a compaction cycle shows that cycle's turns before it an
     // Backward, the search across cycle 2 still finds the line opening it,
     // and the search across cycle 1 stops at the damage and says so instead
     // of calling it the log's start.
-    try testing.expectEqual(Session.PreviousCompaction{ .cursor = opens_two }, try s.previousCompactionCursor(testing.allocator, opens_three));
-    try testing.expectEqual(Session.PreviousCompaction{ .cursor = null, .damaged = true }, try s.previousCompactionCursor(testing.allocator, opens_two));
+    try testing.expectEqual(Session.PreviousCompaction{ .cursor = opens_two }, try s.previousCompactionCursor(opens_three));
+    try testing.expectEqual(Session.PreviousCompaction{ .cursor = null, .damaged = true }, try s.previousCompactionCursor(opens_two));
 }
 
 test "a resume right after a compaction shows the cycle before it" {
@@ -17066,7 +17182,7 @@ test "a compaction inside an open turn starts its display cycle at that turn's p
     try visitor.expectPrompts(&.{ "split", "after" });
     // Ctrl+O: the cycle before leaves the split turn out, and the one the
     // compaction opens shows it whole.
-    const compaction = (try r.previousCompactionCursor(testing.allocator, null)).cursor.?;
+    const compaction = (try r.previousCompactionCursor(null)).cursor.?;
     var cycles = try r.cycleReader(testing.allocator);
     defer cycles.deinit();
     try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, null, &visitor));
@@ -17171,7 +17287,7 @@ fn writePagedHistory(t: *TestHome, a: Allocator, seed: u64, count: usize) ![]u8 
 /// oldest first: what a client that pages to the top is handed. Stops at a
 /// damaged line and says so.
 fn pagedTurnLines(s: *Session, lines: *TurnLines) !bool {
-    const last = switch (try s.historyEnd(testing.allocator)) {
+    const last = switch (try s.historyEnd()) {
         .at => |cursor| cursor,
         .empty => return false,
         .damaged => return true,
@@ -17184,7 +17300,7 @@ fn pagedTurnLines(s: *Session, lines: *TurnLines) !bool {
         pages.deinit(testing.allocator);
     }
     const damaged = while (true) {
-        const start = try s.historyPageStart(testing.allocator, before);
+        const start = try s.historyPageStart(before);
         const from: ?sm.Cursor = switch (start) {
             .start => null,
             .at => |turn| turn.cursor,
@@ -17194,7 +17310,7 @@ fn pagedTurnLines(s: *Session, lines: *TurnLines) !bool {
         if (try s.visitHistoryRange(testing.allocator, from, stop, &pages.items[pages.items.len - 1])) return error.TestUnexpectedResult;
         switch (start) {
             .at => |turn| {
-                try testing.expect(try s.isHistoryPageStart(testing.allocator, turn.cursor));
+                try testing.expect(try s.isHistoryPageStart(turn.cursor));
                 before = turn.cursor;
                 stop = turn.cursor.offset;
             },
@@ -17235,9 +17351,6 @@ test "a history page start is a turn whose turn before it ended with its own pie
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
@@ -17245,30 +17358,27 @@ test "a history page start is a turn whose turn before it ended with its own pie
     try s.commitTurn(assistantTurn("one", "a"), language);
     try s.commitTurn(assistantTurn("two", "b"), language);
     // The second turn's start qualifies: the first ended with its turn end.
-    const newest = try s.historyPageStart(a, null);
+    const newest = try s.historyPageStart(null);
     try testing.expectEqual(@as(u64, 2), newest.at.turn);
     // Nothing before the first turn ends one, so the page before starts at the log's start.
-    try testing.expect(try s.historyPageStart(a, newest.at.cursor) == .start);
-    try testing.expect(!try s.isHistoryPageStart(a, .{ .offset = 0, .seq = 1 }));
-    try testing.expect(try s.isHistoryPageStart(a, newest.at.cursor));
+    try testing.expect(try s.historyPageStart(newest.at.cursor) == .start);
+    try testing.expect(!try s.isHistoryPageStart(.{ .offset = 0, .seq = 1 }));
+    try testing.expect(try s.isHistoryPageStart(newest.at.cursor));
 }
 
 test "the history's end is empty for a new session no turn has written, its newest line after a turn, and damaged when that line breaks" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     // fx holds a new session in memory until its first turn: nothing to
     // page, and nothing damaged.
-    try testing.expect(try s.historyEnd(a) == .empty);
+    try testing.expect(try s.historyEnd() == .empty);
     try s.commitTurn(assistantTurn("one", "a"), types.ConversationLanguage.default());
-    const end = (try s.historyEnd(a)).at;
-    try testing.expect(try s.hasHistoryLine(a, end));
+    const end = (try s.historyEnd()).at;
+    try testing.expect(try s.hasHistoryLine(end));
     // A newest line that no longer reads is damaged, not empty.
     const io = io_mod.getIo();
     const path = try testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{s.id()});
@@ -17279,7 +17389,7 @@ test "the history's end is empty for a new session no turn has written, its newe
     while (bytes[last] != '"') last -= 1;
     bytes[last - 1] ^= 0x01;
     try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
-    try testing.expect(try s.historyEnd(a) == .damaged);
+    try testing.expect(try s.historyEnd() == .damaged);
 }
 
 test "a turn start after a turn a closed window stopped begins no history page" {
@@ -17302,7 +17412,7 @@ test "a turn start after a turn a closed window stopped begins no history page" 
     try r.commitTurn(assistantTurn("three", "c"), language);
     // Replay holds the stopped turn until the third ends, so the page that
     // holds the third starts at the second.
-    const newest = try r.historyPageStart(a, null);
+    const newest = try r.historyPageStart(null);
     try testing.expectEqual(@as(u64, 2), newest.at.turn);
 }
 
@@ -23781,6 +23891,23 @@ test "input records held before turn 1 publish with turn 1" {
 }
 
 var test_read_to_count: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
+var test_reads_from_line_one: if (builtin.is_test) std.atomic.Value(u64) else void = if (builtin.is_test) .init(0) else {};
+var test_reads_of: if (builtin.is_test) []const u8 else void = if (builtin.is_test) "" else {};
+
+/// Test builds: the reads of session `id`'s log from its line 1, by this
+/// adapter and by an open that reads the lines before an older snapshot
+/// again (D114). `id` must outlive the count.
+pub fn testWholeLogReads(id: []const u8) u64 {
+    if (comptime !builtin.is_test) return 0;
+    if (!std.mem.eql(u8, test_reads_of, id)) {
+        test_reads_of = id;
+        test_reads_from_line_one.store(0, .monotonic);
+    }
+    return test_reads_from_line_one.load(.monotonic) + sm.testRecounts();
+}
+
+/// Test builds: a log whose snapshots read as an older fx wrote them.
+pub const testLogWithOlderSnapshots = sm.testLogWithOlderSnapshots;
 
 /// Tests only: runs in `Session.close` and `dropImport` as the handle is about
 /// to close, where the closer on another thread can run.

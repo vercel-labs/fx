@@ -197,6 +197,16 @@ pub const LaunchModifiers = struct {
     /// `--instances <n>`: how many fx instances the host opens at startup,
     /// each with its own session.
     instances: ?usize = null,
+    /// `--control-dir <path>`: opt-in external control directory for an
+    /// interactive session. Owned.
+    control_dir: ?[]u8 = null,
+    /// `--control-key-fd <n>`: the inherited file descriptor fx reads the
+    /// control dir's signing key from, once, at startup.
+    control_key_fd: ?i32 = null,
+    /// What fx read from `control_key_fd`, read once before the app starts,
+    /// since an app start can run twice and the fd is closed after the read.
+    /// Owned; zeroed when freed.
+    control_key_input: ?[]u8 = null,
     /// The launch flags again, as argv words (`--ask`, `--model=x`) in the
     /// order given, for the restart in a session's folder (D112), which must
     /// keep every choice of this launch. A relative `--add-dir` is made
@@ -213,6 +223,11 @@ pub const LaunchModifiers = struct {
         if (self.model_override) |model| alloc.free(model);
         if (self.provider_order_override) |order| provider_order.free(alloc, order);
         if (self.profile_name) |name| alloc.free(name);
+        if (self.control_dir) |dir| alloc.free(dir);
+        if (self.control_key_input) |input| {
+            std.crypto.secureZero(u8, input);
+            alloc.free(input);
+        }
         self.* = .{};
     }
 
@@ -699,6 +714,8 @@ const LaunchFlag = enum {
     yolo,
     profile,
     instances,
+    control_dir,
+    control_key_fd,
 };
 
 const launch_flag_ids = cli_flags.idTable(LaunchFlag, builtin_commands.launch_options);
@@ -736,6 +753,7 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
         if (modifiers.model_override) |model| alloc.free(model);
         if (modifiers.provider_order_override) |order| provider_order.free(alloc, order);
         if (modifiers.profile_name) |name| alloc.free(name);
+        if (modifiers.control_dir) |dir| alloc.free(dir);
     }
 
     var relaunch_words: std.ArrayList([]u8) = .empty;
@@ -763,13 +781,16 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
         };
         const value = match.value orelse "";
         const flag_id = launch_flag_ids[match.index].?;
-        if (flag_id != .instances) {
-            const add_dir = flag_id == .add_dir;
-            if (add_dir and launch_folder == null and !std.Io.Dir.path.isAbsolute(value)) {
+        // The control flags are not kept for a restart in a session's folder:
+        // its key fd is read and closed at startup. An upgrade relaunch hands
+        // the control dir over itself (`app_control_runtime.prepareHandoff`).
+        if (flag_id != .instances and flag_id != .control_dir and flag_id != .control_key_fd) {
+            const path_flag = flag_id == .add_dir;
+            if (path_flag and launch_folder == null and !std.Io.Dir.path.isAbsolute(value)) {
                 launch_folder = io_mod.realpathAlloc(alloc, ".") catch null;
             }
             const name = cli_flags.flagName(builtin_commands.launch_options.flag(match.index));
-            const word = try relaunchWord(alloc, name, match.value, add_dir, launch_folder);
+            const word = try relaunchWord(alloc, name, match.value, path_flag, launch_folder);
             errdefer alloc.free(word);
             try relaunch_words.append(alloc, word);
         }
@@ -822,8 +843,26 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
                 if (count == 0) return error.InvalidInstancesValue;
                 modifiers.instances = count;
             },
+            .control_dir => {
+                const trimmed = std.mem.trim(u8, value, " \t\r\n");
+                if (trimmed.len == 0) return error.MissingControlDirValue;
+                const owned = try alloc.dupe(u8, trimmed);
+                if (modifiers.control_dir) |old| alloc.free(old);
+                modifiers.control_dir = owned;
+            },
+            .control_key_fd => {
+                const fd = std.fmt.parseInt(i32, value, 10) catch return error.InvalidControlKeyFdValue;
+                // 0, 1, and 2 are the terminal.
+                if (fd < 3) return error.InvalidControlKeyFdValue;
+                modifiers.control_key_fd = fd;
+            },
         }
     }
+
+    // The control dir accepts only commands signed with the key, so one never
+    // goes without the other.
+    if (modifiers.control_dir != null and modifiers.control_key_fd == null) return error.MissingControlKeyFd;
+    if (modifiers.control_key_fd != null and modifiers.control_dir == null) return error.MissingControlDirForKey;
 
     const override_slice = try overrides.toOwnedSlice(alloc);
     errdefer if (override_slice.len > 0) alloc.free(override_slice);
@@ -2316,6 +2355,10 @@ fn runNonInteractiveWithDeps(
         try writeStderr(deps, "fx: --instances applies to interactive sessions\n");
         return usage_failure;
     }
+    if (global_args.modifiers.control_dir != null) {
+        try writeStderr(deps, "fx: --control-dir applies to interactive sessions\n");
+        return usage_failure;
+    }
 
     if (isVersionFlag(effective_args[0])) {
         if (effective_args.len != 1) {
@@ -3360,7 +3403,7 @@ fn runNonInteractiveWithDeps(
             };
             return switch (opts.action) {
                 .list, .get => runConfig(alloc, cfg, deps, opts),
-                .set, .unset => runConfigWrite(alloc, deps, opts),
+                .set, .unset => runConfigWrite(alloc, deps, opts, "config"),
                 .schema => runConfigSchema(alloc, deps, opts),
             };
         },
@@ -3369,6 +3412,7 @@ fn runNonInteractiveWithDeps(
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .theme, "theme", err, rest);
                 return usage_failure;
             };
+            if (opts.verb == .set) return runConfigWrite(alloc, deps, cli_theme.configSetOptions(opts), "theme");
             return runTheme(alloc, cfg, deps, opts);
         },
         .replay => |rest| {
@@ -3890,14 +3934,14 @@ const MaskedKeyRawMode = struct {
             raw.cc[vmin_idx] = 1;
             raw.cc[vtime_idx] = 0;
         }
-        try terminal_hangup.tcsetattrOrHangUp(stdin_fd, .FLUSH, raw);
+        try terminal_hangup.tcsetattrOrHangUp(stdin_fd, raw);
         self.active = true;
         return self;
     }
 
     fn disable(self: *MaskedKeyRawMode) void {
         if (!self.active) return;
-        io_mod.tcsetattr(self.stdin_fd, .FLUSH, self.original) catch {};
+        io_mod.setTerminalMode(self.stdin_fd, self.original) catch {};
         self.active = false;
     }
 };
@@ -4906,12 +4950,7 @@ fn writeFlagFailure(alloc: Allocator, deps: RunDeps, kind: TopLevelKind, args: a
 /// Null when the flags are fine. The caller frees the result.
 fn flagProblem(alloc: Allocator, kind: TopLevelKind, args: anytype) !?[]u8 {
     const docs = parsedOptions(kind) orelse return null;
-    // `fx session` and `fx config` read operands that may start with a dash,
-    // such as an ID or `-5`; report what their parsers hit.
-    const parser: cli_flags.Parser = switch (kind) {
-        .session, .config => .initDashOperands(docs, args),
-        else => .init(docs, args),
-    };
+    const parser = commandParser(kind, docs, args);
     var writer: std.Io.Writer.Allocating = .init(alloc);
     defer writer.deinit();
     if (cli_flags.failureOf(parser)) |failure| {
@@ -5024,10 +5063,17 @@ fn writeWorkspaceIndeterminateError(
 
 fn argsContainJson(kind: TopLevelKind, args: []const [:0]const u8) bool {
     const docs = parsedOptions(kind) orelse return false;
-    return cli_flags.hasJsonFlag(switch (kind) {
-        .session, .config => .initDashOperands(docs, args),
+    return cli_flags.hasJsonFlag(commandParser(kind, docs, args));
+}
+
+/// The parser a command reads its words with, so a usage error reports what
+/// that parser hit. `fx session`, `fx config`, and `fx theme` take operands
+/// that may start with a dash, such as an ID, `-5`, or a theme named `-dark`.
+fn commandParser(kind: TopLevelKind, docs: command_specs.PackedOptionList, args: []const [:0]const u8) cli_flags.Parser {
+    return switch (kind) {
+        .session, .config, .theme => .initDashOperands(docs, args),
         else => .init(docs, args),
-    });
+    };
 }
 
 test "argsContainJson uses cli_flags and skips flag values and operands after --" {
@@ -6126,6 +6172,10 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
         error.MissingProfileValue => "--profile requires a profile name",
         error.InvalidProfileName => "--profile names use lowercase letters, digits, '-', or '_'",
         error.InvalidInstancesValue => "--instances takes a whole number of at least 1",
+        error.MissingControlDirValue => "--control-dir requires a directory path",
+        error.MissingControlKeyFd => "--control-dir requires --control-key-fd <n>, the fd fx reads its signing key from",
+        error.MissingControlDirForKey => "--control-key-fd applies only with --control-dir",
+        error.InvalidControlKeyFdValue => "--control-key-fd takes a file descriptor number of at least 3",
         error.InvalidEffortValue => "--effort value is not a valid reasoning effort",
         error.InvalidProviderValue => agent_run_flags.valueRule(.provider),
         error.InvalidProviderOrderValue => agent_run_flags.valueRule(.provider_order),
@@ -6349,24 +6399,27 @@ const workspace_write_message = "preferences apply to every workspace, so set an
 
 /// Saves what `fx config set` or `fx config unset` asks for to the profile's
 /// top level and prints one line naming the key, the value, and the file.
-fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !RunResult {
+/// `command` is the group the person typed, `config` or `theme` for
+/// `fx theme set`, and names it in each message.
+fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, comptime command: []const u8) !RunResult {
+    const message_line = "fx " ++ command ++ ": {s}\n";
     var problem: cli_config.WriteProblem = .none;
     const planned = cli_config.change(opts, &problem) catch |err| {
-        const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx config");
+        const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx " ++ command);
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", err, message);
+            try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return usage_failure;
     };
     if (try cli_config.checkThemeValue(alloc, planned.patch)) |message| {
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", error.InvalidConfigValue, message);
+            try writeJsonCommandFailure(alloc, deps, command, error.InvalidConfigValue, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return usage_failure;
     }
@@ -6375,9 +6428,9 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !Ru
         const message = try alloc.print("failed to save {s}/settings.json: {s}", .{ profile_paths.displayRoot(), cli_config.saveFailureReason(err) });
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", err, message);
+            try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return .handled_failure;
     };
@@ -6394,7 +6447,7 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !Ru
     try writeFormattedOutput(deps, text, opts.format);
     if (try cli_config.themeWarning(alloc, planned.patch)) |warning| {
         defer alloc.free(warning);
-        try writeStderrLine(alloc, deps, "fx config: {s}\n", warning);
+        try writeStderrLine(alloc, deps, message_line, warning);
     }
     return .handled_success;
 }
@@ -6813,6 +6866,50 @@ fn mergeDoctorChecks(
     try out.appendSlice(alloc, probe_checks);
 }
 
+/// The lines doctor adds to its MCP area beside the ones its checks gave. Each
+/// one stands on its own, whatever other MCP lines the area has:
+/// - an MCP config fx could not read fails, unless the profile's own line
+///   already says it could not be loaded;
+/// - servers that are configured but that doctor did not check, as with no
+///   HOME, where fx starts no MCP server, are counted;
+/// - an area with no server, nothing unread, and no other line says that no
+///   server is configured.
+/// Each detail it prints is allocated in `details`.
+fn appendMcpAreaChecks(
+    alloc: Allocator,
+    details: Allocator,
+    checks: *std.ArrayList(doctor_runtime.Check),
+    inspection: *const mcp_health.LocalConfigInspection,
+    servers_checked: bool,
+) !void {
+    if (inspection.inspection_error) |reason| if (inspection.profile_diagnostic != .failed) {
+        try checks.append(alloc, .{
+            .name = .mcp_config,
+            .status = .fail,
+            .detail = try details.print("the MCP config could not be read: {s}", .{reason}),
+            .fix = profile_paths.displayText("check that .mcp.json and ~/.fx/mcp.json can be read, then " ++ doctor_areas.Area.again(.mcp)),
+        });
+    };
+    const configured = inspection.snapshot.servers.len;
+    if (configured > 0 and !servers_checked) {
+        const no_home = io_mod.homeDir() == null;
+        try checks.append(alloc, .{
+            .name = .mcp,
+            .status = .warn,
+            .detail = try details.print("{d} MCP server{s} not checked: {s}", .{
+                configured,
+                if (configured == 1) " was" else "s were",
+                if (no_home) io_mod.no_home_dir_reason else "fx could not load them",
+            }),
+            .fix = if (no_home) "set HOME, then " ++ doctor_areas.Area.again(.mcp) else "fx mcp list",
+        });
+        return;
+    }
+    if (configured > 0 or inspection.inspection_error != null) return;
+    for (checks.items) |entry| if (entry.name.area() == .mcp) return;
+    try checks.append(alloc, .{ .name = .mcp_config, .status = .ok, .detail = "no MCP server is configured" });
+}
+
 /// `fx doctor <area>...`: the local checks of the areas named, then their
 /// provider, MCP, and gh checks under one deadline (`doctor_probes.zig`). An
 /// area the person did not name starts nothing. Exits 1 when a check fails.
@@ -6909,32 +7006,10 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     var unconfirmed: ?[]u8 = null;
     defer if (unconfirmed) |detail| alloc.free(detail);
     try mergeDoctorChecks(alloc, local.items, probe_checks.items, probes.catalog != null, &checks, &unconfirmed);
-    // An area the person named always gets a line, so the report says it was
-    // checked. MCP has none of its own when no server is configured, or when
-    // the configured servers were never checked, as with no HOME, where fx
-    // starts no MCP server.
-    var unchecked_mcp: ?[]u8 = null;
-    defer if (unchecked_mcp) |detail| alloc.free(detail);
+    var mcp_details = std.heap.ArenaAllocator.init(alloc);
+    defer mcp_details.deinit();
     if (opts.areas.contains(.mcp)) {
-        var mcp_lines = false;
-        for (checks.items) |entry| mcp_lines = mcp_lines or entry.name.area() == .mcp;
-        const configured = mcp_inspection.snapshot.servers.len;
-        if (!mcp_lines and configured == 0) {
-            try checks.append(alloc, .{ .name = .mcp_config, .status = .ok, .detail = "no MCP server is configured" });
-        } else if (!mcp_lines) {
-            const no_home = io_mod.homeDir() == null;
-            unchecked_mcp = try alloc.print("{d} MCP server{s} not checked: {s}", .{
-                configured,
-                if (configured == 1) " was" else "s were",
-                if (no_home) io_mod.no_home_dir_reason else "fx could not load them",
-            });
-            try checks.append(alloc, .{
-                .name = .mcp,
-                .status = .warn,
-                .detail = unchecked_mcp.?,
-                .fix = if (no_home) "set HOME, then " ++ doctor_areas.Area.again(.mcp) else "fx mcp list",
-            });
-        }
+        try appendMcpAreaChecks(alloc, mcp_details.allocator(), &checks, &mcp_inspection, probes.mcp_checked);
     }
 
     var failed = false;
@@ -7542,6 +7617,27 @@ test "launch flags may follow the resume word and its target" {
     try std.testing.expectError(error.InvalidFlag, parseInteractiveLaunch(alloc, bad, command_catalog));
     try std.testing.expectEqualStrings("--bogus", launchFlagFailure(bad).?.unknown.flag);
     try std.testing.expectError(error.InvalidResumeArgs, parseInteractiveLaunch(alloc, &.{ "session", "resume", "last", "hello" }, command_catalog));
+}
+
+test "control-dir launch flags parse together, stay out of relaunch_args, and refuse each other's absence" {
+    const alloc = std.testing.allocator;
+    const command_catalog = testCommandCatalog();
+    var parsed = try parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl", "--control-key-fd", "3" }, command_catalog);
+    const launch = switch (parsed) {
+        .interactive => |*launch| launch,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer launch.deinit(alloc);
+    try std.testing.expectEqualStrings("/tmp/fx-ctrl", launch.modifiers.control_dir.?);
+    try std.testing.expectEqual(@as(?i32, 3), launch.modifiers.control_key_fd);
+    try std.testing.expectEqual(@as(usize, 0), launch.modifiers.relaunch_args.len);
+    try std.testing.expectError(error.MissingControlDirValue, parseInteractiveLaunch(alloc, &.{ "--control-dir=", "--control-key-fd=3" }, command_catalog));
+    try std.testing.expectError(error.MissingControlKeyFd, parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl" }, command_catalog));
+    try std.testing.expectError(error.MissingControlDirForKey, parseInteractiveLaunch(alloc, &.{ "--control-key-fd", "3" }, command_catalog));
+    try std.testing.expectError(error.InvalidControlKeyFdValue, parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl", "--control-key-fd", "1" }, command_catalog));
 }
 
 test "a launch keeps its flags as argv words that start the same launch again in a session's folder (D112)" {
@@ -10434,6 +10530,124 @@ test "doctor mcp warns that configured servers were not checked when the MCP hos
         capture.stdout.written(),
         "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"",
     ) != null);
+}
+
+test "doctor mcp still names the servers it did not check when a config issue shares the area" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, oneServerAndIssueMcpLocalInspectionForTest);
+    defer alloc.free(run.out);
+    const out = run.out;
+    try std.testing.expect(std.mem.find(u8, out, "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"~/.fx/mcp.json server 'bad' was skipped") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"") != null);
+}
+
+const unreadable_mcp_line_for_test = "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"the MCP config could not be read: AccessDenied\",\"fix\":\"check that .mcp.json and ~/.fx/mcp.json can be read, then run fx doctor mcp again\"";
+
+test "doctor mcp says the MCP config could not be read, not that no server is configured" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, unreadableWorkspaceMcpLocalInspectionForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, unreadable_mcp_line_for_test) != null);
+    try std.testing.expect(std.mem.find(u8, run.out, "no MCP server is configured") == null);
+}
+
+test "doctor mcp fails on a config it could not read beside a profile warning" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, unreadableWorkspaceBesideProfileWarningForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, "mcp.json warning: ignored_mcp_servers_alias") != null);
+    try std.testing.expect(std.mem.find(u8, run.out, unreadable_mcp_line_for_test) != null);
+}
+
+test "doctor mcp fails on a config it could not read beside servers from the other file" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, unreadableWorkspaceBesideOneServerForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, unreadable_mcp_line_for_test) != null);
+    try std.testing.expect(std.mem.find(u8, run.out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\"") != null);
+}
+
+test "doctor mcp gives a profile it could not read one line, not a second read error" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, failingMcpLocalInspectionForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, "failed to load") != null);
+    try std.testing.expect(std.mem.find(u8, run.out, "the MCP config could not be read") == null);
+    try std.testing.expect(std.mem.find(u8, run.out, "no MCP server is configured") == null);
+}
+
+/// No server listed, because the project's MCP config could not be read, and
+/// a profile warning, which gives the area a line of its own.
+fn unreadableWorkspaceBesideProfileWarningForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try unreadableWorkspaceMcpLocalInspectionForTest(alloc, workspace_root);
+    inspection.profile_diagnostic = .{ .warning = .init(.ignored_mcp_servers_alias, "mcpServers", 0) };
+    return inspection;
+}
+
+/// The profile's server `docs`, beside a project MCP config fx could not read.
+fn unreadableWorkspaceBesideOneServerForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try oneServerMcpLocalInspectionForTest(alloc, workspace_root);
+    inspection.inspection_error = "AccessDenied";
+    return inspection;
+}
+
+/// Runs `fx doctor mcp --json` with HOME set, the inspection `inspect`, and a
+/// host load that fails. The caller frees `out`, the stdout.
+fn doctorMcpJsonForTest(alloc: Allocator, inspect: mcp_health.InspectLocalConfigFn) !struct { result: RunResult, out: []u8 } {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("PATH", "");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var cfg = testConfig();
+    cfg.inspect_mcp_local_config = inspect;
+    cfg.load_mcp_host = failingMcpHostLoadForTest;
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const result = try runIfRequestedWithDeps(alloc, &.{ @constCast("doctor"), @constCast("mcp"), @constCast("--json") }, cfg, capture.deps());
+    return .{ .result = result, .out = try alloc.dupe(u8, capture.stdout.written()) };
+}
+
+/// One configured server, `docs`, and one profile entry fx skipped.
+fn oneServerAndIssueMcpLocalInspectionForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try oneServerMcpLocalInspectionForTest(alloc, workspace_root);
+    errdefer inspection.deinit(alloc);
+    alloc.free(inspection.snapshot.configuration_issues);
+    inspection.snapshot.configuration_issues = &.{};
+    const issues = try alloc.alloc(mcp_health.ConfigurationIssue, 1);
+    errdefer alloc.free(issues);
+    issues[0] = .{ .message = try alloc.dupe(u8, "~/.fx/mcp.json server 'bad' was skipped: fx can't read it."), .profile = true };
+    inspection.snapshot.configuration_issues = issues;
+    return inspection;
+}
+
+/// No server listed, because the project's MCP config could not be read.
+fn unreadableWorkspaceMcpLocalInspectionForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try mcp_health.inspectLocalConfigUnavailable(alloc, workspace_root);
+    inspection.inspection_error = "AccessDenied";
+    return inspection;
 }
 
 /// One configured server, `docs`, and nothing wrong with the config.

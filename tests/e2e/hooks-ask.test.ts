@@ -887,6 +887,8 @@ describe("fx ask with hooks", () => {
     const out = askJson(result.stdout);
     expect(out.final_output).toContain("first answer");
     expect(out.final_output.endsWith("second answer")).toBe(true);
+    // The reply the hook asked for starts its own paragraph in the output.
+    expect(out.output).toContain("first answer\n\nsecond answer");
   });
 
   test("a PostToolUse hook adds context after a tool", async () => {

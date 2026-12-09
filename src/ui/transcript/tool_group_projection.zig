@@ -19,6 +19,7 @@ const tooling_presentation = @import("../../core/tooling/tool_presentation.zig")
 const toolbox = @import("../../core/tooling/toolbox.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const file_mutation = @import("../../core/tooling/file_mutation.zig");
+const file_mutation_contract = @import("../../core/tooling/file_mutation_contract.zig");
 const subagent_domain = @import("../../core/subagent/domain.zig");
 const command_replay_store = @import("../../core/session/command_replay_store.zig");
 const read_tool_result_presentation = @import("../../core/tooling/read_tool_result_presentation.zig");
@@ -607,18 +608,14 @@ noinline fn entryShowsDiffStats(scratch: std.mem.Allocator, detail: ?*const Tool
 /// with.
 const FileChange = struct { tool: []const u8, arguments: ?[]const u8 };
 
-fn isFileChangeTool(name: []const u8) bool {
-    return std.mem.eql(u8, name, "write_file") or std.mem.eql(u8, name, "edit_file");
-}
-
 /// The edit or write a record stands for: its own call of `edit_file` or
 /// `write_file`, or the one a toolbox run of it carries, whose record can keep
 /// toolbox's name and the run's wrapped arguments. Null for any other call.
 fn fileChangeOf(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !?FileChange {
     const record = detail orelse return null;
-    if (isFileChangeTool(record.tool_name)) return .{ .tool = record.tool_name, .arguments = record.arguments_json };
+    if (file_mutation_contract.isToolName(record.tool_name)) return .{ .tool = record.tool_name, .arguments = record.arguments_json };
     const run = (try toolbox.carriedCall(scratch, record.tool_name, record.arguments_json orelse return null)) orelse return null;
-    if (!isFileChangeTool(run.name)) return null;
+    if (!file_mutation_contract.isToolName(run.name)) return null;
     return .{ .tool = run.name, .arguments = run.arguments_json };
 }
 
@@ -3375,7 +3372,7 @@ fn pendingCallRow(scratch: std.mem.Allocator, rows: []StoryRow, entry: Transcrip
         // "Subagent working · inspect auth", is its own row's.
         const phrase = std.mem.trim(u8, try entryStatus(scratch, entry) orelse "", " ");
         if (std.mem.findScalar(u8, phrase, ' ') != null) return null;
-    } else if (std.mem.eql(u8, name, "edit_file") or std.mem.eql(u8, name, "write_file")) {
+    } else if (file_mutation_contract.isToolName(name)) {
         // A status that already names its file, such as "Editing main.zig",
         // waits only in that file's row, so it shows which file it changes.
         const phrase = try entryStatus(scratch, entry) orelse "";
@@ -7638,7 +7635,11 @@ fn changeRowLeastCols(display: []const u8, named: []const u8) usize {
 fn changeFailureReason(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord, split: ?SplitFailure) ![]const u8 {
     const failure = if (split) |found| found.reason else try storyFailureReason(scratch, detail) orelse return "";
     if (try file_mutation.plainEditFailure(scratch, failure)) |words| return words;
-    return if (split != null) try storySafeLine(scratch, firstSentence(failure), story_reason_max_bytes) else failure;
+    if (split != null) return try storySafeLine(scratch, firstSentence(failure), story_reason_max_bytes);
+    // The result starts with the tool's label, which core's status leaves
+    // out live, so a resumed row reads the same as the live one.
+    const change = try fileChangeOf(scratch, detail) orelse return failure;
+    return file_mutation_contract.failureWithoutLabel(change.tool, failure) orelse failure;
 }
 
 /// The first sentence of an error, which says what went wrong. What follows
@@ -11232,6 +11233,28 @@ test "a failed change names its file and says why in a few words, also mid-turn"
         errdefer std.debug.print("status {s}group:\n{s}\n", .{ case.status, text });
         const rows = std.mem.trimEnd(u8, text, "\n");
         try std.testing.expectEqualStrings(case.row, rows[std.mem.findScalarLast(u8, rows, '\n').? + 1 ..]);
+    }
+}
+
+test "a failed write reads the same live and resumed, without its tool's label" {
+    const alloc = std.testing.allocator;
+    const write_args = "{\"path\":\"/w/docs/notes.txt\",\"content\":\"x\"}";
+    const failure = "write_file failed: content exceeds the 4 MiB preparation limit";
+    // Live, core's status carries the reason without the label; a resumed
+    // session replays the status without it, so the row reads the result.
+    for ([_][]const u8{ "● Failed docs/notes.txt: content exceeds the 4 MiB preparation limit\n", "● Failed docs/notes.txt\n" }) |status| {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Read /w/docs/a.md\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = status, .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"/w/docs/a.md\"}"), .outcome = .completed },
+            .{ .entry_id = 2, .tool_name = @constCast("write_file"), .activity_kind = .write, .arguments_json = @constCast(write_args), .result = @constCast(failure), .outcome = .failed },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("status {s}group:\n{s}\n", .{ status, text });
+        try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, text, "\n"), "\n└ Couldn't write notes.txt · content exceeds the 4 MiB preparation limit"));
     }
 }
 

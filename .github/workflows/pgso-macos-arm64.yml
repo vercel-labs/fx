@@ -1,6 +1,7 @@
 name: macOS arm64 PGSO candidate
 
-# This runs every night on main, and the stable release always runs it.
+# The release dry run runs this every night on main, and the stable release
+# always runs it.
 # Pull requests do not run it: dispatch this workflow on a branch to qualify a
 # change.
 on:
@@ -26,8 +27,6 @@ on:
   # Pull requests do not run this qualification: it takes over an hour, and
   # every stable release runs it. A pull request that changes the PGSO
   # pipeline runs it with `gh workflow run pgso-macos-arm64.yml --ref <branch>`.
-  schedule:
-    - cron: "43 5 * * *"
 
 # A called workflow evaluates this group with its caller's github context, so
 # github.workflow keeps the Release workflow's call apart from a manual
@@ -184,6 +183,7 @@ jobs:
             ${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/manifest.json
             ${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/failure.json
             ${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/profile.profdata
+            ${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/profiles/startup
             ${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/logs
             ${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/crash-reports
           if-no-files-found: error

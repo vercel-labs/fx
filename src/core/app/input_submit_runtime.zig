@@ -1312,6 +1312,22 @@ pub fn SubmitRuntime(comptime App: type) type {
             return app.slashRegistry().lookup(text[0..command_end]);
         }
 
+        pub const ExternalPromptResult = enum {
+            applied,
+            busy,
+            rejected,
+        };
+
+        /// Enqueues `text` on `agent` from an external control channel without
+        /// modifying the interactive composer draft.
+        pub fn submitExternalPrompt(app: *App, agent: *AppAgent, text: []const u8) !ExternalPromptResult {
+            return switch (try enqueuePromptForSubmit(app, agent, text, &.{})) {
+                .pending, .held, .enqueued => .applied,
+                .held_list_full => .busy,
+                .rejected => .rejected,
+            };
+        }
+
         /// Sends `text` as the user's next prompt, the way Enter sends plain
         /// composer text: a turn that is already running queues it, and a
         /// prompt that waits to start holds it behind. The
@@ -2836,8 +2852,8 @@ const PendingLifecycleFake = struct {
     credential_checks: usize = 0,
     /// Whether the credential the app holds serves the agent's provider; a credential check chooses one that does.
     credential_holds: bool = true,
-    /// The agent runs on a configured connection, whose passed check holds only on screen, as
-    /// `app_auth_runtime.credentialCheckHolds` says.
+    /// The agent runs on a configured connection, whose passed check holds only on screen and only while the
+    /// credential is its own connection's, as `app_auth_runtime.credentialCheckHolds` says.
     configured: bool = false,
     hook_gate: struct {
         pending: bool = false,
@@ -2939,7 +2955,7 @@ const PendingLifecycleFake = struct {
     }
 
     pub fn waitingPromptCredentialHolds(self: *PendingLifecycleFake, _: anytype, view: submission_state.PromptView) bool {
-        if (self.configured) return view == .on_screen;
+        if (self.configured) return view == .on_screen and self.credential_holds;
         return self.credential_holds;
     }
 
@@ -3746,6 +3762,20 @@ fn promptWaitingForSkillRefresh(turn_id: u64) !PendingLifecycleFake {
     try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
     app.skill_refresh = .current;
     return app;
+}
+
+test "a configured prompt waiting on screen checks its credential again when a change on that screen replaced it" {
+    // A source choice, `/auth` Automatic, or an adoption replaced the credential while the prompt waited on its own
+    // screen: it must not be queued with that credential, nor fail for want of its own (R4.8).
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try promptWaitingForSkillRefresh(702);
+    defer app.deinit();
+    app.configured = true;
+    app.credential_holds = false;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expect(app.credential_holds);
 }
 
 test "a waiting prompt whose credential another agent's check replaced checks it again before it is queued" {

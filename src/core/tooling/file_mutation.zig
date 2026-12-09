@@ -1667,10 +1667,18 @@ pub fn plainEditFailure(alloc: Allocator, failure: []const u8) error{OutOfMemory
         if (digits == 0) return null;
         return try fmt_rt.allocPrint(alloc, "text found {s} times", .{count[0..digits]});
     }
+    // By the limit's clause alone, since a row cuts a long failure inside
+    // the advice after it.
     for ([_][]const u8{ file_too_large_message, edited_file_too_large_message, total_content_too_large_message }) |message| {
-        if (std.mem.eql(u8, words, withoutFailureLabel(message))) return "file too large";
+        if (std.mem.startsWith(u8, words, limitClause(withoutFailureLabel(message)))) return "file too large";
     }
     return null;
+}
+
+/// A limit message's first clause, which names the limit: the words before
+/// its advice after "; ".
+fn limitClause(message: []const u8) []const u8 {
+    return message[0 .. std.mem.find(u8, message, "; ") orelse message.len];
 }
 
 fn withoutFailureLabel(failure: []const u8) []const u8 {
@@ -1693,13 +1701,18 @@ test "a failed edit reads in a few plain words" {
         .{ .failure = "edit_file failed: " ++ identical_words, .words = "no change" },
         .{ .failure = edited_file_too_large_message, .words = "file too large" },
         .{ .failure = file_too_large_message, .words = "file too large" },
+        .{ .failure = total_content_too_large_message, .words = "file too large" },
+        // A row's reason is cut to 160 bytes, which ends inside the advice
+        // after the limit's clause.
+        .{ .failure = total_content_too_large_message[0..157] ++ "…", .words = "file too large" },
+        .{ .failure = withoutFailureLabel(file_too_large_message)[0..90] ++ "…", .words = "file too large" },
         .{ .failure = identity_changed_message, .words = null },
         .{ .failure = "edit_file failed: old_string is not unique (found many)", .words = null },
     };
     for (cases) |case| {
         const words = try plainEditFailure(arena_state.allocator(), case.failure);
         errdefer std.debug.print("failure: {s}\n", .{case.failure});
-        if (case.words) |expected| try std.testing.expectEqualStrings(expected, words.?) else try std.testing.expectEqual(@as(?[]const u8, null), words);
+        if (case.words) |expected| try std.testing.expectEqualStrings(expected, words orelse "(no words)") else try std.testing.expectEqual(@as(?[]const u8, null), words);
     }
 }
 

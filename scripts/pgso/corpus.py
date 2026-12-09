@@ -29,6 +29,7 @@ from scripts.pgso.model import (
     present,
     raw_profiles,
     read_sha256,
+    remove_file,
     resolved,
     sha256_file,
 )
@@ -883,7 +884,15 @@ def _reset_failed_tmux_e2e_attempt(
     state: object,
 ) -> None:
     scenario_home = runtime_home / scenario.name
-    if scenario_home.parent != runtime_home or scenario_home.is_symlink():
+    # One lstat: is_symlink() raises a raw PermissionError on 3.12 and 3.13
+    # in a folder that cannot be searched.
+    try:
+        linked = stat.S_ISLNK(scenario_home.lstat().st_mode)
+    except FileNotFoundError:
+        linked = False
+    except OSError as error:
+        raise PgsoError(f"could not read scenario home: {path_error(scenario_home, error)}") from error
+    if scenario_home.parent != runtime_home or linked:
         raise PgsoError(f"refusing to reset unsafe scenario home: {scenario_home}")
     try:
         shutil.rmtree(scenario_home, ignore_errors=False)
@@ -905,16 +914,7 @@ def _reset_failed_tmux_e2e_attempt(
 
     trace_path = environment.get("FX_TRACE_LOG")
     if trace_path is not None:
-        _remove(pathlib.Path(trace_path), "scenario trace")
-
-
-def _remove(path: pathlib.Path, what: str) -> None:
-    """Removes `path` if it is there; one that cannot be removed is
-    PgsoError `could not remove <what>: <path>: ...`."""
-    try:
-        path.unlink(missing_ok=True)
-    except OSError as error:
-        raise PgsoError(f"could not remove {what}: {path_error(path, error)}") from error
+        remove_file(pathlib.Path(trace_path), "scenario trace", missing_ok=True)
 
 
 def _note_first_attempt(error: BaseException, first_failure: BaseException) -> None:
@@ -984,6 +984,9 @@ def _run_scenarios(
                             if attempt_index + 1 >= attempts:
                                 raise
                             first_failure = error
+                            # A retry line that cannot be written, such as
+                            # to a closed stderr, keeps the first attempt's
+                            # error as a failed reset does.
                             try:
                                 _reset_failed_tmux_e2e_attempt(
                                     runtime_home,
@@ -991,13 +994,13 @@ def _run_scenarios(
                                     environment,
                                     state,
                                 )
-                            except Exception as reset_error:
-                                _note_first_attempt(reset_error, error)
+                                emit_progress(
+                                    f"retrying failed tmux E2E scenario after isolated state reset: {scenario.name}: {error_with_notes(error)}",
+                                    sink=sys.stderr,
+                                )
+                            except Exception as retry_error:
+                                _note_first_attempt(retry_error, error)
                                 raise
-                            emit_progress(
-                                f"retrying failed tmux E2E scenario after isolated state reset: {scenario.name}: {error_with_notes(error)}",
-                                sink=sys.stderr,
-                            )
                     elapsed_seconds += command_result.elapsed_seconds
                 assert command_result is not None
                 raw_profiles = finish(scenario, command_result, state)
@@ -1130,7 +1133,7 @@ def run_behavior_corpus(
     make_folder(runtime_home, "behavior corpus runtime home")
     def prepare(scenario: Scenario, environment: dict[str, str]) -> object:
         trace_path = trace_dir / f"{scenario.name}.log"
-        _remove(trace_path, "scenario trace")
+        remove_file(trace_path, "scenario trace", missing_ok=True)
         environment["FX_TRACE_LOG"] = str(trace_path)
         return None
 

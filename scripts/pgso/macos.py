@@ -14,7 +14,18 @@ import posixpath
 import re
 from collections.abc import Mapping, Sequence
 
-from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, resolved, sha256_file
+from scripts.pgso.model import (
+    PgsoError,
+    checked_is_dir,
+    checked_is_file,
+    make_folder,
+    path_error,
+    read_sha256,
+    read_text,
+    resolved,
+    text_lines,
+    write_text,
+)
 from scripts.pgso.pipeline import (
     _OUTLINED_IR_CALL,
     PipelinePaths,
@@ -39,6 +50,12 @@ CONTROL_BUILD_FLAGS: tuple[str, ...] = ()
 # Apple ld's dead-code stripping for `zig cc` links.
 ZIG_CC_LINK_FLAGS = ("-Wl,-dead_strip",)
 STARTUP_SCENARIOS: tuple[str, ...] = ()
+STARTUP_EXCLUDE_SCENARIOS: tuple[str, ...] = (
+    "direct-help",
+    "direct-version",
+    "direct-status",
+    "direct-sessions",
+)
 
 
 def external_control_strip_argv(
@@ -409,32 +426,31 @@ def order_outlined_ir_helpers(
     }
     calls: dict[str, list[str]] = {}
     current: str | None = None
-    with ir_path.open("r", encoding="utf-8") as stream:
-        for line in stream:
-            if line.startswith("define "):
-                name = parse_llvm_function_name(line)
-                candidates = tuple(
-                    value
-                    for value in ("_" + name, "l_" + name)
-                    if value in symbols
-                )
-                locations = {symbols[value] for value in candidates}
-                if len(locations) > 1:
-                    raise PgsoError(f"ambiguous candidate text symbol: {name}")
-                current = candidates[0] if candidates else None
+    for line in text_lines(ir_path, "profile-use IR"):
+        if line.startswith("define "):
+            name = parse_llvm_function_name(line)
+            candidates = tuple(
+                value
+                for value in ("_" + name, "l_" + name)
+                if value in symbols
+            )
+            locations = {symbols[value] for value in candidates}
+            if len(locations) > 1:
+                raise PgsoError(f"ambiguous candidate text symbol: {name}")
+            current = candidates[0] if candidates else None
+            continue
+        if line.rstrip("\n") == "}":
+            current = None
+            continue
+        if current is None:
+            continue
+        for name in _OUTLINED_IR_CALL.findall(line):
+            helper = "_" + name
+            if helper not in helpers:
                 continue
-            if line.rstrip("\n") == "}":
-                current = None
-                continue
-            if current is None:
-                continue
-            for name in _OUTLINED_IR_CALL.findall(line):
-                helper = "_" + name
-                if helper not in helpers:
-                    continue
-                targets = calls.setdefault(current, [])
-                if helper not in targets:
-                    targets.append(helper)
+            targets = calls.setdefault(current, [])
+            if helper not in targets:
+                targets.append(helper)
 
     ranks: dict[str, int] = {}
     for rank, symbol in enumerate(ordered):
@@ -498,9 +514,10 @@ def validate_temporal_link_map(
         raise PgsoError("linker map must identify one text section")
     text_start, text_size = (int(value, 16) for value in text_sections[0])
     objects = re.findall(r"(?m)^\[[ \t]*(\d+)\] (.+)$", object_table)
+    candidate = resolved(object_path, "candidate object")
     indexes = [
         int(index) for index, path in objects
-        if pathlib.Path(path).resolve() == object_path.resolve()
+        if resolved(pathlib.Path(path), "linker map object") == candidate
     ]
     if len(indexes) != 1:
         raise PgsoError("linker map must identify the candidate object exactly once")
@@ -617,23 +634,24 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
             "optimized Zig runtime probe does not match the control platform and SDK"
         )
     _require_nonempty_file(runtime, "candidate compiler runtime")
-    runtime_hash = sha256_file(runtime)
+    runtime_hash = read_sha256(runtime, "candidate compiler runtime")
     runtime_object = _extract_compiler_runtime(
         toolchain, runtime, paths,
         destination=paths.candidate_binary.parent / "compiler-runtime",
         log_stem="candidate-compiler-runtime",
     )
-    runtime_object_hash = sha256_file(runtime_object)
+    runtime_object_hash = read_sha256(runtime_object, "candidate compiler runtime object")
     system_stub = toolchain.tools.zig_darwin_sdk / "libSystem.tbd"
     _require_nonempty_file(system_stub, "pinned Zig system library stub")
-    stub_hash = sha256_file(system_stub)
+    stub_hash = read_sha256(system_stub, "pinned Zig system library stub")
     linked_stub = paths.candidate_binary.parent / "system-stub" / "libSystem.tbd"
-    linked_stub.parent.mkdir(parents=True, exist_ok=True)
-    linked_stub.write_text(
-        apple_ld_system_stub(system_stub.read_text(encoding="utf-8")),
-        encoding="utf-8",
+    make_folder(linked_stub.parent, "system stub folder")
+    write_text(
+        linked_stub,
+        apple_ld_system_stub(read_text(system_stub, "pinned Zig system library stub")),
+        "linked system stub",
     )
-    linked_stub_hash = sha256_file(linked_stub)
+    linked_stub_hash = read_sha256(linked_stub, "linked system stub")
     order_path = paths.logs / "candidate-profile.order"
     run_checked(
         (str(toolchain.llvm_profdata), "order", str(paths.merged_profile), "-o", str(order_path)),
@@ -649,7 +667,7 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     if symbols.stdout_truncated:
         raise PgsoError("candidate object symbols exceeded the bounded capture limit")
     ordered, mapping = map_temporal_symbols(
-        order_path.read_text(encoding="utf-8"), symbols.stdout,
+        read_text(order_path, "candidate profile order"), symbols.stdout,
     )
     ordered, outlined_layout = order_outlined_ir_helpers(
         ordered,
@@ -658,13 +676,12 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
     mapping.update(outlined_layout)
     mapped_order = paths.logs / "candidate-order.txt"
-    mapped_order.write_text(
+    write_text(
+        mapped_order,
         "".join(f"{paths.profile_use_object.name}:{name}\n" for name in ordered),
-        encoding="utf-8",
+        "candidate order",
     )
-    (paths.logs / "candidate-order-mapping.json").write_text(
-        json.dumps(mapping, indent=2) + "\n", encoding="utf-8",
-    )
+    write_text(paths.logs / "candidate-order-mapping.json", json.dumps(mapping, indent=2) + "\n", "candidate order mapping")
     result = run_checked(
         temporal_candidate_link_argv(toolchain, paths, runtime_object, contract, linked_stub),
         cwd=paths.root,
@@ -678,7 +695,7 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     link_map = paths.logs / "candidate-link.map"
     # Apple maps include opaque literal bytes outside the named text symbols.
     layout = validate_temporal_link_map(
-        link_map.read_text(encoding="utf-8", errors="surrogateescape"),
+        read_text(link_map, "candidate link map", errors="surrogateescape"),
         paths.profile_use_object, ordered,
     )
     linked_contract = read_macos_link_contract(
@@ -687,9 +704,9 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     validate_macos_link_contract(linked_contract, contract)
     validate_archive_unchanged(runtime, runtime_hash)
     if (
-        sha256_file(runtime_object) != runtime_object_hash
-        or sha256_file(system_stub) != stub_hash
-        or sha256_file(linked_stub) != linked_stub_hash
+        read_sha256(runtime_object, "candidate compiler runtime object") != runtime_object_hash
+        or read_sha256(system_stub, "pinned Zig system library stub") != stub_hash
+        or read_sha256(linked_stub, "linked system stub") != linked_stub_hash
     ):
         raise PgsoError("candidate runtime object or system stub changed during link")
     evidence = {
@@ -706,16 +723,13 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
         "linked_system_stub_sha256": linked_stub_hash,
         "runtime_archive_sha256": runtime_hash,
         "runtime_object_sha256": runtime_object_hash,
-        "profile_sha256": sha256_file(paths.merged_profile),
-        "order_sha256": sha256_file(mapped_order),
-        "link_map_sha256": sha256_file(link_map),
+        "profile_sha256": read_sha256(paths.merged_profile, "merged profile"),
+        "order_sha256": read_sha256(mapped_order, "candidate order"),
+        "link_map_sha256": read_sha256(link_map, "candidate link map"),
         "unmapped_profile_functions": len(mapping["unmapped_symbols"]),
         **layout,
     }
-    (paths.logs / "candidate-layout.json").write_text(
-        json.dumps(evidence, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_text(paths.logs / "candidate-layout.json", json.dumps(evidence, indent=2, sort_keys=True) + "\n", "candidate layout")
 
 
 _ARCHITECTURES = {"ARM64": "arm64", "X86_64": "x86_64"}
@@ -953,7 +967,7 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 
 def public_api_flags(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
     """The symbols the outlined-IR cleanup keeps external."""
-    return ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",)
+    return ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro",)
 
 
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:

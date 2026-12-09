@@ -286,8 +286,11 @@ async function waitForTapeLatency(
   throw new Error(`timed out waiting for tape output ${JSON.stringify(outputNeedle)}`);
 }
 
+// How long `ps`, `lsof` or `pgrep` may take for one process (RULES.md R2.3).
+const PS_TIMEOUT_MS = 10_000;
+
 function resourceSample(pid: number): ResourceSample {
-  const rssRaw = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8" }).trim();
+  const rssRaw = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8", timeout: PS_TIMEOUT_MS }).trim();
   const rss = Number.parseInt(rssRaw, 10);
   // `ps -M` lists threads only on macOS; Linux exposes the count in /proc.
   const threads = process.platform === "linux"
@@ -297,17 +300,25 @@ function resourceSample(pid: number): ResourceSample {
     )
     : Math.max(
       1,
-      execFileSync("ps", ["-M", String(pid)], { encoding: "utf8" }).trimEnd().split("\n").length -
+      execFileSync("ps", ["-M", String(pid)], { encoding: "utf8", timeout: PS_TIMEOUT_MS }).trimEnd().split("\n").length -
         1,
     );
   assert(Number.isSafeInteger(threads) && threads >= 1, `invalid thread count ${threads}`);
   const lsof = execFileSync("lsof", ["-a", "-p", String(pid), "-d", "0-999", "-Ff"], {
     encoding: "utf8",
+    timeout: PS_TIMEOUT_MS,
   });
   let childOutput = "";
   try {
-    childOutput = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8" });
-  } catch {}
+    childOutput = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: PS_TIMEOUT_MS });
+  } catch (error) {
+    // Only pgrep's own exit status 1 means the process has no child. A
+    // timeout (ETIMEDOUT, also when pgrep exits 1 on the deadline's
+    // SIGTERM), a signal, a missing pgrep, or exit status 2 says nothing
+    // about the children, so it is not counted as 0.
+    const { status, code, signal } = error as { status?: number | null; code?: string; signal?: string | null };
+    if (status !== 1 || code !== undefined || signal) throw error;
+  }
   assert(Number.isSafeInteger(rss) && rss >= 0, `invalid RSS ${JSON.stringify(rssRaw)}`);
   return {
     rss_kib: rss,

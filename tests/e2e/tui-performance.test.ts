@@ -280,7 +280,7 @@ function appendMeasured(samples: Samples, value: { firstPaint: number; contentRe
 
 function resourceSnapshot(pid: number): ResourceSnapshot {
   const rssKib = Number.parseInt(
-    execFileSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8" }).trim(),
+    execFileSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim(),
     10,
   );
   const threads = process.platform === "linux"
@@ -288,11 +288,11 @@ function resourceSnapshot(pid: number): ResourceSnapshot {
       readFileSync(`/proc/${pid}/status`, "utf8").match(/^Threads:\s+(\d+)$/m)?.[1] ?? "0",
       10,
     )
-    : execFileSync("ps", ["-M", "-p", String(pid)], { encoding: "utf8" })
+    : execFileSync("ps", ["-M", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 })
       .trim().split("\n").length - 1;
   const descriptors = process.platform === "linux"
     ? readdirSync(`/proc/${pid}/fd`).length
-    : execFileSync("lsof", ["-p", String(pid), "-Fn"], { encoding: "utf8" })
+    : execFileSync("lsof", ["-p", String(pid), "-Fn"], { encoding: "utf8", timeout: 10_000 })
       .split("\n").filter((line) => line.startsWith("n")).length;
   return { rssKib, threads, descriptors };
 }

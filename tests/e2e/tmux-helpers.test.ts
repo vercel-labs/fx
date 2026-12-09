@@ -59,6 +59,10 @@ import {
   shellWord,
   tmuxStatus,
   turnSettled,
+  answeredToolRun,
+  ProcessToolDidNotAnswer,
+  ProcessToolFailed,
+  rethrowUnlessNothingFound,
 } from "./tmux-helpers";
 import { directTmuxCalls } from "./tmux-call-scan";
 
@@ -225,6 +229,103 @@ tmuxTest("waitForCursor's timeout names an ended session, and a live session's r
   }
 });
 
+// The deep review of #5042, FOLLOW-UP 3: a process tool that its deadline's
+// SIGTERM makes exit 1 read as "nothing found", and the errors kept no
+// cause. Each fake tool is a real program; a deadline of 300 ms ends the
+// ones that do not answer.
+function withFakeProcessTools(check: (tool: (name: string) => string) => void): void {
+  const dir = mkdtempSync(join(tmpdir(), "fx-process-tool-"));
+  const bodies: Record<string, string> = {
+    found: "echo 4242",
+    nothing: "exit 1",
+    "exit-2": "echo 'pgrep: bad option' >&2; exit 2",
+    killed: "kill -9 $$",
+    sleeps: "exec sleep 5",
+    // Ends its own sleep and exits 1 when the deadline's SIGTERM comes.
+    "exits-1-on-term": "sleep 5 & trap 'kill $!; exit 1' TERM; wait $!",
+  };
+  try {
+    for (const [name, body] of Object.entries(bodies)) writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    check((name) => join(dir, name));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+type ToolOutcome = { returned: true } | { thrown: string; message: string; cause: unknown };
+
+function outcome(run: () => void): ToolOutcome {
+  try {
+    run();
+    return { returned: true };
+  } catch (error) {
+    const kind = error instanceof ProcessToolDidNotAnswer ? "did not answer" : error instanceof ProcessToolFailed ? "failed" : "other";
+    return { thrown: kind, message: (error as Error).message, cause: (error as Error).cause };
+  }
+}
+
+test("answeredToolRun keeps exit 0 and 1 and throws, with the cause, for each run that says nothing", () => {
+  withFakeProcessTools((tool) => {
+    for (const [name, wanted] of [
+      ["found", "returned"],
+      ["nothing", "returned"],
+      ["exit-2", "failed: exit status 2"],
+      ["killed", "did not answer: ended by SIGKILL"],
+      ["sleeps", "did not answer: ETIMEDOUT"],
+      ["exits-1-on-term", "did not answer: ETIMEDOUT"],
+    ] as const) {
+      const bunRun = Bun.spawnSync([tool(name)], { timeout: 300 });
+      const nodeRun = spawnSync(tool(name), [], { timeout: 300 });
+      for (const [kind, run] of [["Bun.spawnSync", bunRun], ["spawnSync", nodeRun]] as const) {
+        const got = outcome(() => answeredToolRun(run, name));
+        if (wanted === "returned") {
+          expect({ kind, name, got }).toEqual({ kind, name, got: { returned: true } });
+          continue;
+        }
+        expect({ kind, name, message: "message" in got ? got.message : "" }).toEqual({ kind, name, message: `${name} ${wanted}` });
+        expect({ kind, name, thrown: "thrown" in got ? got.thrown : "" }).toEqual({ kind, name, thrown: wanted.startsWith("failed") ? "failed" : "did not answer" });
+        // node's spawnSync puts an error on a run that timed out; that error is the cause.
+        if (kind === "spawnSync" && wanted.endsWith("ETIMEDOUT")) expect("cause" in got && got.cause).toBe(nodeRun.error);
+      }
+    }
+    const missing = spawnSync(tool("missing"), [], { timeout: 300 });
+    const got = outcome(() => answeredToolRun(missing, "missing"));
+    expect("message" in got && got.message).toBe("missing failed: ENOENT");
+    expect("thrown" in got && got.thrown).toBe("failed");
+    expect("cause" in got && got.cause).toBe(missing.error);
+  });
+});
+
+test("rethrowUnlessNothingFound returns only for the tool's own exit 1 and keeps the error as the cause", () => {
+  withFakeProcessTools((tool) => {
+    expect(execFileSync(tool("found"), [], { encoding: "utf8", timeout: 300 }).trim()).toBe("4242");
+    for (const [name, wanted] of [
+      ["nothing", "returned"],
+      ["exit-2", "failed: exit status 2"],
+      ["killed", "did not answer: ended by SIGKILL"],
+      ["sleeps", "did not answer: ETIMEDOUT"],
+      ["exits-1-on-term", "did not answer: ETIMEDOUT"],
+      ["missing", "failed: ENOENT"],
+    ] as const) {
+      let raised: unknown;
+      try {
+        execFileSync(tool(name), [], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 300 });
+      } catch (error) {
+        raised = error;
+      }
+      expect({ name, raised: raised !== undefined }).toEqual({ name, raised: true });
+      const got = outcome(() => rethrowUnlessNothingFound(raised, name));
+      if (wanted === "returned") {
+        expect({ name, got }).toEqual({ name, got: { returned: true } });
+        continue;
+      }
+      expect({ name, message: "message" in got ? got.message : "" }).toEqual({ name, message: `${name} ${wanted}` });
+      expect({ name, thrown: "thrown" in got ? got.thrown : "" }).toEqual({ name, thrown: wanted.startsWith("failed") ? "failed" : "did not answer" });
+      expect({ name, cause: "cause" in got && got.cause === raised }).toEqual({ name, cause: true });
+    }
+  });
+});
+
 test("launched process PID parsing requires one direct child", () => {
   expect(parseSingleChildPid("31415\n", 27182)).toBe(31415);
   expect(() => parseSingleChildPid("", 27182)).toThrow(
@@ -265,11 +366,11 @@ tmuxTest("the launched process PID skips a shell that runs the pane command as a
         await Bun.sleep(25);
       }
     }
-    const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
     expect(name.split("/").at(-1)).toBe("sleep");
     // The pane's direct child is the watcher shell, not the command.
     const panePid = session.panePid();
-    const paneChild = parseSingleChildPid(execFileSync("pgrep", ["-P", String(panePid)], { encoding: "utf8" }), panePid);
+    const paneChild = parseSingleChildPid(execFileSync("pgrep", ["-P", String(panePid)], { encoding: "utf8", timeout: 10_000 }), panePid);
     expect(paneChild).not.toBe(pid);
   } finally {
     await session.kill();
@@ -325,7 +426,7 @@ tmuxTest("a test that times out does not leave its tmux server or pane process a
     });
     const { name, pane } = JSON.parse(readFileSync(report, "utf8")) as { name: string; pane: number };
     expect(tmuxStatus(["has-session", "-t", name], { stdio: "pipe", server: socketName })).not.toBe(0);
-    const paneState = spawnSync("ps", ["-o", "stat=", "-p", String(pane)], { encoding: "utf8" }).stdout.trim();
+    const paneState = answeredToolRun(spawnSync("ps", ["-o", "stat=", "-p", String(pane)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pane}`).stdout.trim();
     expect(paneState === "" || paneState.startsWith("Z")).toBe(true);
   } finally {
     try {

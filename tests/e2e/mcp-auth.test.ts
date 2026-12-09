@@ -17,7 +17,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { traceReportNames, waitForNewTraceReport, type TraceReport } from "./trace-report";
-import { catalogMenuItemCount } from "./tui-render-assertions";
+import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
 import { spawnSync } from "node:child_process";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
@@ -3767,7 +3767,7 @@ describe("MCP login", () => {
 
     // /trace reports the MCP servers, and the one that waits for a login.
     await tui.sendKeys("C-c");
-    await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("esc back"), 5_000);
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("esc back"), 5_000);
     const waiting = await captureTrace();
     expect(waiting.problems("mcp_server").find((problem) => problem.name === "fixture")?.issue).toBe("needs_login");
     expect(waiting.one("runtime_context").mcp_servers).toBe(1);
@@ -4869,7 +4869,7 @@ describe("MCP login", () => {
     expect(existsSync(root.openLog)).toBe(true);
     await tui.sendKeys("Escape");
     await tui.sendKeys("Escape");
-    await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("needs login · renewal refused · /mcp"), 10_000);
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("needs login · renewal refused · /mcp"), 10_000);
   }, 120_000);
 
   // Another fx's refresh is refused and it drops the login both hold. The shell then finds the

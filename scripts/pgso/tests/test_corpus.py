@@ -87,6 +87,7 @@ VERIFICATION_E2E_TESTS = (
     "tui-effort-menu.test.ts",
     "tui-usage.test.ts",
     "tui-decision-prompts.test.ts",
+    "tui-control-dir.test.ts",
     "poisoned-repository.test.ts",
     "tui-file-picker.test.ts",
     "tui-host-instances.test.ts",
@@ -120,6 +121,7 @@ VERIFICATION_E2E_TESTS = (
     "google-provider.test.ts",
     "google-sign-in.test.ts",
     "agent-profile-escalation.test.ts",
+    "tui-slow-terminal.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
@@ -454,8 +456,14 @@ class PgsoCorpusTests(unittest.TestCase):
             EXCLUDED_E2E_TESTS,
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
-        self.assertEqual(37, len(corpus.scenarios))
-        self.assertEqual(93, len(corpus.candidate_scenarios))
+        self.assertEqual(
+            len(corpus_module.REQUIRED_DIRECT_COMMANDS) + len(TRAINING_E2E_TESTS),
+            len(corpus.scenarios),
+        )
+        self.assertEqual(
+            len(corpus.scenarios) + len(VERIFICATION_E2E_TESTS),
+            len(corpus.candidate_scenarios),
+        )
         self.assertEqual(
             {
                 "direct-help": 100,
@@ -1019,11 +1027,13 @@ class PgsoCorpusTests(unittest.TestCase):
         outcomes: list[BaseException | None],
         cleanups: list[BaseException | None],
         reset_error: BaseException | None = None,
+        stderr: io.StringIO | None = None,
     ):
         """run_behavior_corpus on one tmux E2E scenario whose attempts end as
         `outcomes` say (an error to raise, or None for a pass) and whose tmux
         cleanups after them as `cleanups` say. A `reset_error` makes the
-        reset before the retry raise it. Returns the result or the error, the
+        reset before the retry raise it, and `stderr` takes the place of the
+        stream the progress lines go to. Returns the result or the error, the
         stderr, and the number of attempts run."""
         scenario = dataclasses_replace_test_file(self.make_scenario(name, requires_tmux=True), f"{name}.test.ts")
         binary = self.root / f"{name}-candidate-fx"
@@ -1046,7 +1056,7 @@ class PgsoCorpusTests(unittest.TestCase):
             if error is not None:
                 raise error
 
-        stderr = io.StringIO()
+        stderr = io.StringIO() if stderr is None else stderr
         with contextlib.ExitStack() as patches:
             patches.enter_context(mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux))
             if reset_error is not None:
@@ -1154,6 +1164,26 @@ class PgsoCorpusTests(unittest.TestCase):
             ]
             self.assertEqual(notes, outcome.__notes__)
             self.assertEqual("\n".join([str(reset), *notes]), outcome.result.results[-1].error)
+        with self.subTest(case="a retry line that cannot be written"):
+            # The deep review of #5022: a stderr that is closed, as a pipe
+            # whose reader ended, made the error lose attempt 0's error.
+            class ClosedPipe(io.StringIO):
+                def write(self, _text: str) -> int:
+                    raise BrokenPipeError(32, "Broken pipe")
+
+            outcome, _stderr, ran = self.retried_tmux_scenario(
+                "tui-pipe", [PgsoError("first \x1b[2J failure"), None], [cleanup, None], stderr=ClosedPipe()
+            )
+            self.assertEqual(1, ran)
+            self.assertIsInstance(outcome, CorpusRunError)
+            self.assertEqual("behavior corpus scenario failed: tui-pipe: [Errno 32] Broken pipe", str(outcome))
+            notes = [
+                "the first attempt also failed: first \x1b[2J failure",
+                "the tmux cleanup also failed: could not read tmux directory: /tmp/fxp-tmux-a: Permission denied",
+                "the tmux directory /tmp/fxp-tmux-a could not be removed",
+            ]
+            self.assertEqual(notes, outcome.__notes__)
+            self.assertEqual("\n".join(["[Errno 32] Broken pipe", *notes]), outcome.result.results[-1].error)
         for interrupt in (KeyboardInterrupt(), SystemExit(3)):
             with self.subTest(case=type(interrupt).__name__):
                 outcome, stderr, ran = self.retried_tmux_scenario("tui-stop", [interrupt, None], [None, None])
@@ -1422,6 +1452,48 @@ class PgsoCorpusTests(unittest.TestCase):
         with self.assertRaises(PgsoError) as raised:
             corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, scenario, environment, set())
         self.assertEqual(f"could not remove scenario home: {runtime_home / scenario.name}: No such file or directory", str(raised.exception))
+
+    def test_a_scenario_home_that_cannot_be_checked_is_named(self) -> None:
+        # The #5081 gate's scan: the is_symlink() check before the reset was a
+        # raw PermissionError on Python 3.12 and 3.13 in a folder that cannot
+        # be searched; on 3.14 it said False and the reset went on.
+        from scripts.pgso.tests.test_unreadable_paths import denied, mode_holds
+
+        runtime_home = self.root / "home"
+        scenario = self.make_scenario("first")
+        home = runtime_home / scenario.name
+        home.mkdir(parents=True)
+        (runtime_home / "probe").write_bytes(b"")
+        message = f"could not read scenario home: {home}: Permission denied"
+
+        def reset() -> None:
+            corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, scenario, {}, set())
+
+        with self.subTest(case="a refused lstat"):
+            home.mkdir(exist_ok=True)
+            with denied("lstat", home), self.assertRaises(PgsoError) as raised:
+                reset()
+            self.assertEqual(message, str(raised.exception))
+            self.assertTrue(home.is_dir())
+        for mode in (0o000, 0o444):
+            home.mkdir(exist_ok=True)
+            runtime_home.chmod(mode)
+            try:
+                if not mode_holds(lambda: (runtime_home / "probe").lstat()):
+                    continue
+                with self.subTest(case=f"a folder at {mode:o}"):
+                    with self.assertRaises(PgsoError) as raised:
+                        reset()
+                    self.assertEqual(message, str(raised.exception))
+            finally:
+                runtime_home.chmod(0o755)
+        with self.subTest(case="a linked home is refused"):
+            linked = self.make_scenario("linked")
+            (runtime_home / "linked").symlink_to(home)
+            with self.assertRaises(PgsoError) as raised:
+                corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, linked, {}, set())
+            self.assertEqual(f"refusing to reset unsafe scenario home: {runtime_home / 'linked'}", str(raised.exception))
+            self.assertTrue(home.is_dir())
 
     def test_the_raw_profile_listing_finds_what_glob_found(self) -> None:
         from scripts.pgso.model import raw_profiles
