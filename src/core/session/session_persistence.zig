@@ -992,8 +992,15 @@ pub const SessionPickerOpen = struct {
         return if (task.abandoned) null else task.request.session_id;
     }
 
+    /// Whether anything of the open is left: work, or a question.
     pub fn busy(self: *const SessionPickerOpen) bool {
-        return self.task != null or self.pending != null or self.question != null;
+        return self.working() or self.question != null;
+    }
+
+    /// Whether the open has work in flight or queued, which the main loop
+    /// polls for. A question waits on the person, so it is not work.
+    pub fn working(self: *const SessionPickerOpen) bool {
+        return self.task != null or self.pending != null;
     }
 
     pub fn asking(self: *SessionPickerOpen) ?*Question {

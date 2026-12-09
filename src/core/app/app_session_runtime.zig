@@ -3376,6 +3376,9 @@ pub fn Runtime(comptime App: type) type {
         /// Lists the first page for `scope` and the composer's text from the
         /// held catalog, refreshing a stale or missing catalog in the background.
         fn listSessionPicker(app: *App, agent: *AppAgent, scope: SessionPickerScope) !void {
+            // The question is about a row of the list it asked on, so a new
+            // list drops it, as a move off the row does.
+            agent.session_persistence.session_picker_open.dropQuestion("list_reloaded");
             var picker = &agent.session_persistence.session_picker;
             const previous_generation = picker.generation;
             picker.deinit(app.alloc);
