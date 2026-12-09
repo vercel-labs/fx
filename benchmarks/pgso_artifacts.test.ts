@@ -135,7 +135,7 @@ function loadInputs(): Inputs {
     requireValue(signature.status === 0 && !signature.error, `invalid ${label} signature: ${signature.stderr}`);
   }
   writeFileSync(join(output, "manifest.json"), JSON.stringify({
-    driver_sha: process.env.GITHUB_SHA ?? spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim(),
+    driver_sha: process.env.GITHUB_SHA ?? spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8", timeout: 30_000 }).stdout.trim(),
     driver_digest: digest(readFileSync(import.meta.path)), bun: Bun.version,
     platform: process.platform, arch: process.arch, control, candidate,
     model: FAKE_GATEWAY_MODEL, planned_memory_pairs: 100, planned_timing_pairs: 50, timing_warmup_pairs: 5,

@@ -158,7 +158,7 @@ export class PtySession {
   /// fx's user and system CPU time so far, in seconds, or null once it is gone.
   cpuSeconds(): number | null {
     try {
-      const text = execFileSync("ps", ["-o", "time=", "-p", String(this.pid)], { encoding: "utf8" }).trim();
+      const text = execFileSync("ps", ["-o", "time=", "-p", String(this.pid)], { encoding: "utf8", timeout: 10_000 }).trim();
       return text.split(":").reduce((total, part) => total * 60 + Number(part), 0);
     } catch {
       return null;

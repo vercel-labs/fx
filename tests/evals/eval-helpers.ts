@@ -557,6 +557,7 @@ function captureFxProcessState(): string {
   try {
     return execFileSync("ps", ["-ww", "-axo", "pid,ppid,stat,etime,command"], {
       encoding: "utf8",
+      timeout: 10_000,
     }).split("\n").filter((line) =>
       line.includes("/zig-out/bin/fx") ||
       line.includes("mcp-modern-") ||

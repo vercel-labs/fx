@@ -261,6 +261,7 @@ function processCommandLine(pid: number): string {
     return execFileSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
     });
   } catch {
     return "";
@@ -1695,6 +1696,7 @@ export class TmuxSession {
         children = execFileSync("pgrep", ["-P", String(parent)], {
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
+          timeout: 10_000,
         });
       } catch {}
       const child = parseSingleChildPid(children, parent);

@@ -3558,13 +3558,13 @@ describe("mod connections in fx models and fx provider", () => {
 
 /** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {
-  const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout ?? "";
+  const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: 10_000 }).stdout ?? "";
   return out.split("\n").map(line => Number(line.trim())).filter(value => Number.isInteger(value) && value > 0);
 }
 
 /** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
 function processRuns(pid: number): boolean {
-  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 });
   const stat = (ps.stdout ?? "").trim();
   return stat.length > 0 && !stat.startsWith("Z");
 }

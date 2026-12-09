@@ -91,7 +91,7 @@ function alive(pid: number): boolean {
     return false;
   }
   try {
-    return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim().startsWith("Z");
+    return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim().startsWith("Z");
   } catch {
     return false;
   }
@@ -100,7 +100,7 @@ function alive(pid: number): boolean {
 // The pid of fx's terminal launcher, the child fx starts for each tty
 // command's terminal, or 0.
 function launcherPid(fxPid: number): number {
-  const out = execFileSync("ps", ["-A", "-o", "pid=,ppid=,args="], { encoding: "utf8" });
+  const out = execFileSync("ps", ["-A", "-o", "pid=,ppid=,args="], { encoding: "utf8", timeout: 10_000 });
   for (const line of out.split("\n")) {
     const [pid, ppid, ...args] = line.trim().split(/\s+/);
     if (Number(ppid) === fxPid && args.join(" ").includes("--fx-internal-terminal-launcher")) return Number(pid);

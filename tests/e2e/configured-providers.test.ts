@@ -2632,7 +2632,7 @@ function killHelperPids(pids: HelperPids) {
 
 /** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
 function processRuns(pid: number): boolean {
-  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 });
   const stat = (ps.stdout ?? "").trim();
   return stat.length > 0 && !stat.startsWith("Z");
 }

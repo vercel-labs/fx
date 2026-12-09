@@ -7780,6 +7780,7 @@ function devNullFdCount(pid: number): number {
   const listing = execFileSync("lsof", ["-p", String(pid)], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    timeout: 10_000,
   });
   return listing.split("\n").filter((line) => line.trimEnd().endsWith(" /dev/null")).length;
 }
@@ -15964,7 +15965,7 @@ function waitForMarkerFile(path: string, timeoutMs = TIMEOUT): Promise<void> {
 
 function singleWrapperChildPid(session: TmuxSession): number {
   const wrapper = session.processPid();
-  const children = execFileSync("pgrep", ["-P", String(wrapper)], { encoding: "utf8" })
+  const children = execFileSync("pgrep", ["-P", String(wrapper)], { encoding: "utf8", timeout: 10_000 })
     .trim()
     .split("\n");
   if (children.length !== 1) throw new Error(`expected one child of wrapper ${wrapper}, saw ${children.length}`);

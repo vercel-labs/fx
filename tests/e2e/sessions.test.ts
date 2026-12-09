@@ -3430,7 +3430,7 @@ function lastShellSessionId(body: string) {
 }
 
 function processRunning(pattern: string) {
-  return Bun.spawnSync(["pgrep", "-f", pattern]).exitCode === 0;
+  return Bun.spawnSync(["pgrep", "-f", pattern], { timeout: 10_000 }).exitCode === 0;
 }
 
 test.skipIf(!tmuxAvailable())("/fork stops a subagent waiting on a long shell command and ends that command", async () => {
@@ -9200,7 +9200,7 @@ async function keepGridScreen(session: TmuxSession, token: string) {
   await keepGridFileLater(dir, `${token}-process.txt`, () => {
     try {
       const pid = session.processPid();
-      const listed = Bun.spawnSync(["ps", "-o", "pid,stat,etime", "-p", String(pid)]);
+      const listed = Bun.spawnSync(["ps", "-o", "pid,stat,etime", "-p", String(pid)], { timeout: 10_000 });
       // `ps` exits 1 for a process that has gone since the pid was read.
       if (listed.exitCode !== 0) throw new Error(`ps exited ${listed.exitCode} for process ${pid}`);
       return listed.stdout.toString();

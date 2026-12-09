@@ -1542,6 +1542,7 @@ async function waitForOnlyChildPid(
     try {
       output = execFileSync("pgrep", ["-P", String(parentPid)], {
         encoding: "utf8",
+        timeout: 10_000,
       }).trim();
     } catch {}
     const pids = output

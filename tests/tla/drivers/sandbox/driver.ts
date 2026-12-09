@@ -148,7 +148,7 @@ async function waitForEvent(providerHome: string, ev: string, timeoutMs = 30_000
 // private state folder; only this run starts such processes.
 function providerPid(stateDir: string): number | null {
   try {
-    const out = execFileSync("pgrep", ["-o", "-f", stateDir], { encoding: "utf8" }).trim();
+    const out = execFileSync("pgrep", ["-o", "-f", stateDir], { encoding: "utf8", timeout: 10_000 }).trim();
     return out ? Number(out.split("\n")[0]) : null;
   } catch {
     return null;
@@ -164,7 +164,7 @@ function commandPids(events: Array<Record<string, unknown>>): number[] {
 // the process state is read instead.
 function alive(pid: number): boolean {
   try {
-    const state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    const state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
     return state !== "" && !state.startsWith("Z");
   } catch {
     return false;

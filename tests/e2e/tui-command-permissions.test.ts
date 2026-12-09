@@ -519,7 +519,7 @@ function terminalProcessRows(ttyPath: string): TerminalProcessRow[] {
     output = execFileSync(
       "ps",
       ["-ww", "-t", tty, "-o", "pid=,pgid=,tpgid=,stat=,command="],
-      { encoding: "utf8" },
+      { encoding: "utf8", timeout: 10_000 },
     );
   } catch (error: any) {
     output = error?.stdout?.toString?.() ?? "";
@@ -3732,7 +3732,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForComposer(TIMEOUT);
       const fxPid = activeSession.processPid();
       expect(
-        execFileSync("ps", ["-ww", "-o", "args=", "-p", String(fxPid)], { encoding: "utf8" }),
+        execFileSync("ps", ["-ww", "-o", "args=", "-p", String(fxPid)], { encoding: "utf8", timeout: 10_000 }),
       ).toContain(FX_BIN);
       process.kill(fxPid, "SIGSEGV");
       expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -6360,7 +6360,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   // The safe git commands `parent` started that still run, by process ID.
   function safeGitChildren(parent: number, pattern = "no-optional-locks"): number[] {
     try {
-      return execFileSync("pgrep", ["-P", String(parent), "-f", pattern], { encoding: "utf8" })
+      return execFileSync("pgrep", ["-P", String(parent), "-f", pattern], { encoding: "utf8", timeout: 10_000 })
         .split("\n")
         .filter(Boolean)
         .map(Number);

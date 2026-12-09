@@ -225,7 +225,7 @@ function toolResultText(body: string, callId: string): string {
 function isRunning(pid: number): boolean {
   // A killed process stays visible until its parent reaps it, so a running
   // one must also have a state. `ps` names both.
-  const out = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)]).stdout.toString().trim();
+  const out = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)], { timeout: 10_000 }).stdout.toString().trim();
   return out.length > 0 && !out.startsWith("Z");
 }
 
@@ -250,7 +250,7 @@ function isOwnerLineFor(line: string, fxHome: string): boolean {
 
 /** Every owner process for `fxHome`, by its arguments. */
 function ownerPids(fxHome: string): number[] {
-  const listed = Bun.spawnSync(["ps", "-ww", "-eo", "pid,stat,args"]).stdout.toString();
+  const listed = Bun.spawnSync(["ps", "-ww", "-eo", "pid,stat,args"], { timeout: 10_000 }).stdout.toString();
   const found: number[] = [];
   for (const line of listed.split("\n")) {
     if (!isOwnerLineFor(line, fxHome)) continue;
@@ -279,7 +279,7 @@ function watchOwners(fxHome: string) {
 }
 
 function parentOf(pid: number): number {
-  const out = Bun.spawnSync(["ps", "-o", "ppid=", "-p", String(pid)]).stdout.toString().trim();
+  const out = Bun.spawnSync(["ps", "-o", "ppid=", "-p", String(pid)], { timeout: 10_000 }).stdout.toString().trim();
   return Number(out);
 }
 
@@ -583,7 +583,7 @@ describe("shared MCP servers", () => {
       cleanupPids.add(owner!);
       process.kill(owner!, "SIGKILL");
       // A zombie keeps its pid until its parent, the session, waits for it.
-      const state = () => Bun.spawnSync(["ps", "-o", "stat=", "-p", String(owner)]).stdout.toString().trim();
+      const state = () => Bun.spawnSync(["ps", "-o", "stat=", "-p", String(owner)], { timeout: 10_000 }).stdout.toString().trim();
       await waitFor("the session to reap its owner", () => state() === "", 5_000).catch((err: Error) => {
         throw new Error(`${err.message}: ps state of owner ${owner} is ${JSON.stringify(state())}`);
       });

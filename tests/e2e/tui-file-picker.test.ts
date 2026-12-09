@@ -127,6 +127,7 @@ function linearSlope(values: number[]): number {
 function processRssKb(pid: number): number {
   const output = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], {
     encoding: "utf8",
+    timeout: 10_000,
   }).trim();
   const rss = Number.parseInt(output, 10);
   if (!Number.isSafeInteger(rss) || rss <= 0) {
@@ -2568,13 +2569,13 @@ async function fxProcessGroup(pane: number): Promise<number> {
       let name = "";
       let children = "";
       try {
-        name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+        name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).trim();
       } catch {}
       if (name.split("/").pop() === "fx") {
-        return Number(execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }).trim());
+        return Number(execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim());
       }
       try {
-        children = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+        children = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 });
       } catch {}
       queue.push(...children.split("\n").map(Number).filter((child) => Number.isSafeInteger(child) && child > 0));
     }
@@ -2590,7 +2591,7 @@ async function crashPane(pane: number): Promise<void> {
   const started = Date.now();
   while (Date.now() - started < TIMEOUT) {
     try {
-      execFileSync("pgrep", ["-g", String(pane)], { stdio: "pipe" });
+      execFileSync("pgrep", ["-g", String(pane)], { stdio: "pipe", timeout: 10_000 });
     } catch {
       return;
     }

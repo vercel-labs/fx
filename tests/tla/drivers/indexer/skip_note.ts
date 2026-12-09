@@ -288,9 +288,9 @@ async function startedFxPid(tui: any): Promise<number> {
     const queue = [tui.panePid()];
     while (queue.length > 0) {
       const pid = queue.shift()!;
-      const name = Bun.spawnSync(["ps", "-o", "comm=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" }).stdout.toString().trim();
+      const name = Bun.spawnSync(["ps", "-o", "comm=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore", timeout: 10_000 }).stdout.toString().trim();
       if (name.split("/").pop() === "fx") return pid;
-      const children = Bun.spawnSync(["pgrep", "-P", String(pid)], { stdout: "pipe", stderr: "ignore" }).stdout.toString();
+      const children = Bun.spawnSync(["pgrep", "-P", String(pid)], { stdout: "pipe", stderr: "ignore", timeout: 10_000 }).stdout.toString();
       queue.push(...children.split("\n").map(Number).filter((child) => Number.isSafeInteger(child) && child > 0));
     }
     await sleep(2);
