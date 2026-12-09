@@ -1,7 +1,8 @@
-// Event waits for the hook E2E tests. Each wait resolves on the event it names, so a test never sleeps or
-// polls. The test's own timeout is its deadline; the test passes it as its third argument.
+// Waits for the hook E2E tests. The process and pipe waits resolve on the event they name; `untilChange` reads
+// the files' state with a limit (`waitForFileState`), because Bun's fs.watch can miss a write under load.
 import { type ChildProcess, spawnSync } from "node:child_process";
-import { createReadStream, existsSync, readFileSync, watch } from "node:fs";
+import { createReadStream, existsSync, readFileSync } from "node:fs";
+import { FILE_WAIT_TIMEOUT_MS, waitForFileState } from "./fixtures/shared-helpers";
 
 // Resolves true once `child` has exited, and at once when it already has.
 export function childExited(child: ChildProcess): Promise<boolean> {
@@ -27,20 +28,12 @@ export function untilWritersGone(fifo: string): Promise<boolean> {
   });
 }
 
-// Resolves once `ready()` holds. The watch starts before the first check, so a change between the check and
-// the watch is caught by the check, and each later change in `dir` runs the check again.
-export function untilChange(dir: string, ready: () => boolean): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const watcher = watch(dir, () => {
-      if (ready()) done();
-    });
-    watcher.on("error", reject);
-    const done = () => {
-      watcher.close();
-      resolve();
-    };
-    if (ready()) done();
-  });
+// Resolves once `ready()` holds for the files in `dir`, which it checks every 25 ms, and fails
+// after `timeoutMs` with what `dir` holds. It does not wait on `dir`'s change events: Bun can report a file's
+// creation and not the write right after it, as a hook's `echo $$ > path` makes, so a check that ran between
+// the two would never run again.
+export async function untilChange(dir: string, ready: () => boolean, timeoutMs = FILE_WAIT_TIMEOUT_MS): Promise<void> {
+  await waitForFileState(dir, () => ready(), { timeoutMs, describe: "the state the test waits for" });
 }
 
 // Whether a hook's `echo $$ > path` has written its whole pid line, not only created the file.
