@@ -20,9 +20,10 @@ pub const HasToolFn = *const fn (*anyopaque, []const u8, Access) bool;
 pub const ToolNameFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpToolName;
 /// The permission name of the MCP tool `name` calls, from the server and the
 /// tool's own name, and whether another known tool has the same one
-/// (`types.McpPermission`); null when no list has the tool. Lives in the
+/// (`types.McpPermission`); null when no list has the tool. With `load`, the
+/// lists that could hold the tool or share its name load first. Lives in the
 /// allocator.
-pub const PermissionFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpPermission;
+pub const PermissionFn = *const fn (*anyopaque, Allocator, []const u8, bool) Allocator.Error!?types.McpPermission;
 /// Whether `access` is a subagent's view of servers that have changed since it was given, which allows nothing now.
 pub const AccessChangedFn = *const fn (*anyopaque, Access) bool;
 /// What a search of MCP says when there is no MCP to search.
@@ -384,12 +385,12 @@ pub fn callToolName(runtime: RuntimeCapabilities, arena: Allocator, call: types.
 }
 
 /// The permission name of MCP tool `alias` (`types.McpPermission`): what
-/// `runtime`'s catalog says from the tool's identity; for a host with no
-/// catalog, the name from `named` when the host named the tool, else the
-/// alias. Lives in `arena`.
-pub fn callPermission(runtime: RuntimeCapabilities, arena: Allocator, alias: []const u8, named: ?types.McpToolName) Allocator.Error!types.McpPermission {
+/// `runtime`'s catalog says from the tool's identity, loading the lists it
+/// needs when `load`; for a tool no list has, the name from `named` when the
+/// host named the tool, else the alias. Lives in `arena`.
+pub fn callPermission(runtime: RuntimeCapabilities, arena: Allocator, alias: []const u8, named: ?types.McpToolName, load: bool) Allocator.Error!types.McpPermission {
     if (runtime.context) |context| if (runtime.permission) |permission| {
-        if (try permission(context, arena, alias)) |found| return found;
+        if (try permission(context, arena, alias, load)) |found| return found;
     };
     if (named) |tool| return .{ .name = try mcp_tool_names.permissionNameOf(arena, tool.server, tool.tool) };
     return .{ .name = alias };

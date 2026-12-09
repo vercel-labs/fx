@@ -1734,8 +1734,14 @@ fn resolveFileMutationPreflightAdmission(
 pub fn withMcpPermission(input: Input, arena: Allocator, call: ToolCall) Allocator.Error!ToolCall {
     if (call.mcp_permission != null) return call;
     const alias = mcpAliasOfCall(input, call) orelse return call;
+    // A call or run found its tool, so its list is loaded. An open is
+    // decided as `mcp_select_tool`, and fx loads the opened tool's list for
+    // it only when a rule could name that permission; else a list fx has not
+    // loaded yet gives the alias, and the open itself loads the list and
+    // hides a tool a rule denies by its permission name.
+    const load = call.toolbox_lookup == null or permissions.rulesNamePermission(input.permission_rules, "mcp_select_tool");
     var resolved = call;
-    resolved.mcp_permission = try tool_mcp_runtime.callPermission(input.mcp_runtime, arena, alias, call.mcp_tool);
+    resolved.mcp_permission = try tool_mcp_runtime.callPermission(input.mcp_runtime, arena, alias, call.mcp_tool, load);
     return resolved;
 }
 
@@ -5050,7 +5056,7 @@ test "an MCP call is judged by the permission name its catalog gives, never its 
             return true;
         }
 
-        fn permission(raw_ctx: *anyopaque, arena: Allocator, _: []const u8) Allocator.Error!?types.McpPermission {
+        fn permission(raw_ctx: *anyopaque, arena: Allocator, _: []const u8, _: bool) Allocator.Error!?types.McpPermission {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
             return .{ .name = try arena.dupe(u8, "mcp_files_delete"), .shared = self.shared };
         }

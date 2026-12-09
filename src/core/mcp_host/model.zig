@@ -724,11 +724,12 @@ pub const Catalog = struct {
     }
 
     /// The permission name of the tool `name` calls (`tool_names.permissionNameOf`), from its server and its own
-    /// name, never from `name`, and whether another tool of a loaded list has the same one. The lists of the other
-    /// servers that could have a tool of that name load first, so the answer does not depend on which lists loaded
-    /// before. Null when no list has `name`. The name is owned by `alloc`.
-    pub fn permissionOf(c: *Catalog, alloc: Allocator, name: []const u8) Allocator.Error!?types.McpPermission {
-        c.ensure(name, null) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+    /// name, never from `name`, and whether another tool of a loaded list has the same one. With `load_lists`, the list
+    /// that could hold `name` and the lists of the other servers that could have a tool of that name load first, if
+    /// fx never asked for them, so the answer does not depend on which lists loaded before. Null when no list has
+    /// `name`. The name is owned by `alloc`.
+    pub fn permissionOf(c: *Catalog, alloc: Allocator, name: []const u8, load_lists: bool) Allocator.Error!?types.McpPermission {
+        if (load_lists) c.ensureTried(name) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
         const permission_name = found: {
             c.mutex.lockUncancelable(c.io);
             defer c.mutex.unlock(c.io);
@@ -736,11 +737,11 @@ pub const Catalog = struct {
             break :found try tool_names.permissionNameOf(alloc, c.servers[found.server].name, found.tool.original_name);
         };
         errdefer alloc.free(permission_name);
-        for (c.currentServers()) |s| {
+        if (load_lists) for (c.currentServers()) |s| {
             if (s.held != null or !tool_names.matchesServer(permission_name, s.name)) continue;
-            if (c.listLoaded(s.name)) continue;
+            if (!c.listUntried(s.name)) continue;
             c.refresh(s.name, null) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-        }
+        };
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         // The tool itself is one; any other makes the name shared.
@@ -754,11 +755,28 @@ pub const Catalog = struct {
         return .{ .name = permission_name, .shared = holders > 1 };
     }
 
-    fn listLoaded(c: *Catalog, server: []const u8) bool {
+    /// `ensure`, but only for lists never asked for: a list that failed or needs a login is not asked again here,
+    /// so naming a tool's permission costs no wait on a server that is down.
+    fn ensureTried(c: *Catalog, name: []const u8) !void {
+        if (c.known(name)) return;
+        const servers = c.currentServers();
+        switch (c.ownerOf(servers, name)) {
+            .server => |i| if (servers[i].held == null and c.listUntried(servers[i].name)) try c.refresh(servers[i].name, null),
+            .gone => {},
+            .unknown => for (servers) |s| {
+                if (s.held != null or !tool_names.couldOwn(name, s.name) or !c.listUntried(s.name)) continue;
+                try c.refresh(s.name, null);
+                if (c.known(name)) return;
+            },
+        }
+    }
+
+    /// Whether server `server`'s list has never been asked for.
+    fn listUntried(c: *Catalog, server: []const u8) bool {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        const i = c.indexLocked(server) orelse return true;
-        return c.lists[i].state == .loaded;
+        const i = c.indexLocked(server) orelse return false;
+        return c.lists[i].state == .unknown;
     }
 
     /// `allowsLocked` for a tool in a loaded list; false when none has it.
@@ -1208,11 +1226,11 @@ fn Operations(comptime Source: type) type {
             return .{ .server = identity.server, .tool = identity.tool };
         }
 
-        fn permission(raw: *anyopaque, alloc: Allocator, name: []const u8) Allocator.Error!?types.McpPermission {
+        fn permission(raw: *anyopaque, alloc: Allocator, name: []const u8, load: bool) Allocator.Error!?types.McpPermission {
             const source = sourceOf(raw);
             const c = source.acquireCatalog() orelse return null;
             defer source.releaseCatalog(c);
-            return c.permissionOf(alloc, name);
+            return c.permissionOf(alloc, name, load);
         }
 
         fn accessChanged(raw: *anyopaque, access: Access) bool {

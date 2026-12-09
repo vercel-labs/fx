@@ -1304,6 +1304,12 @@ pub fn mcpRules(mode: types.PermissionMode, rules: types.PermissionRuleSet) type
     return if (mode == .yolo) .{} else rules;
 }
 
+/// Whether a rule's name or pattern for the tool matches `permission`.
+pub fn rulesNamePermission(rules: types.PermissionRuleSet, permission: []const u8) bool {
+    for (rules.rules) |rule| if (wildcard.match(rule.permission, permission)) return true;
+    return false;
+}
+
 /// `rules` for an MCP tool whose permission name `name` another known tool
 /// shares (`types.McpPermission.shared`): an allow that names `name` exactly,
 /// as the rule's tool or as an open's target, becomes an ask, since it can't
