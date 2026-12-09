@@ -169,12 +169,12 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, credential: []cons
     };
     defer if (parsed) |*value| value.deinit();
     const detail = if (parsed) |*value| detail: {
-        try maskJsonSecrets(value.arena.allocator(), &value.value);
+        try maskJsonSecrets(value.arena.allocator(), &value.value, credential);
         break :detail try std.json.Stringify.valueAlloc(wiped, value.value, .{});
     } else detail: {
         var masked_arena: std.heap.ArenaAllocator = .init(wiped);
         defer masked_arena.deinit();
-        break :detail try alloc.dupe(u8, try text_utils.maskSecrets(masked_arena.allocator(), raw));
+        break :detail try alloc.dupe(u8, try maskSecretText(masked_arena.allocator(), raw, credential));
     };
     if (detail.len > 64 * 1024) {
         secret_wipe.zeroAndFree(alloc, detail);
@@ -188,22 +188,32 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, credential: []cons
     return detail;
 }
 
-/// Masks the secrets in every string of `value`, object keys included, in
-/// place. `arena` owns the masked strings and the rebuilt objects.
-fn maskJsonSecrets(arena: Allocator, value: *std.json.Value) Allocator.Error!void {
+/// Masks `credential` and every other secret in every string of `value`,
+/// object keys included, in place. `arena` owns the masked strings and the
+/// rebuilt objects.
+fn maskJsonSecrets(arena: Allocator, value: *std.json.Value, credential: []const u8) Allocator.Error!void {
     switch (value.*) {
-        .string => |text| value.* = .{ .string = try text_utils.maskSecrets(arena, text) },
-        .array => |*items| for (items.items) |*item| try maskJsonSecrets(arena, item),
+        .string => |text| value.* = .{ .string = try maskSecretText(arena, text, credential) },
+        .array => |*items| for (items.items) |*item| try maskJsonSecrets(arena, item, credential),
         .object => |*fields| {
             var masked: std.json.ObjectMap = .empty;
             for (fields.keys(), fields.values()) |key, *field| {
-                try maskJsonSecrets(arena, field);
-                try masked.put(arena, try text_utils.maskSecrets(arena, key), field.*);
+                try maskJsonSecrets(arena, field, credential);
+                try masked.put(arena, try maskSecretText(arena, key, credential), field.*);
             }
             value.* = .{ .object = masked };
         },
         else => {},
     }
+}
+
+/// `text` with `credential` masked first, as `text_utils.maskLiteral` masks
+/// it, so it keeps its length, then every secret `text_utils.maskSecrets`
+/// knows. `arena` owns the result.
+fn maskSecretText(arena: Allocator, text: []const u8, credential: []const u8) Allocator.Error![]const u8 {
+    const copy = try arena.dupe(u8, text);
+    text_utils.maskLiteral(copy, credential);
+    return text_utils.maskSecrets(arena, copy);
 }
 
 test "chat completions error masking survives JSON and recovery decoding" {
