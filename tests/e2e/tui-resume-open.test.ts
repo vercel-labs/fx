@@ -820,9 +820,17 @@ async function openPickerOnAllFolders(fixture: Awaited<ReturnType<typeof setupTw
 
 const folderQuestion = (folder: string) => `This session works in ${folder}. Restart fx there?`;
 
-/// The pane's text with each wrapped row joined to the row before it: the
-/// folder lines wrap where the paths are long, as macOS's temp folders are.
-const joinedRows = (text: string) => text.replace(/\n +/g, "");
+/// Whether `line` shows in the pane's text, also where fx wrapped it onto
+/// more rows: the folder lines wrap where the paths are long, as macOS's temp
+/// folders are. A row break may stand for a space or fall inside a word;
+/// every other character must match.
+function includesAcrossRows(text: string, line: string): boolean {
+  const rowBreak = " *\\n +";
+  const pattern = [...line]
+    .map((char) => (char === " " ? `(?: |${rowBreak})` : `${char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:${rowBreak})?`))
+    .join("");
+  return new RegExp(pattern).test(text);
+}
 
 test.skipIf(!tmuxAvailable())(
   "a session from another folder asks where to work, and n opens it here with the line that says it moved (D112)",
@@ -841,7 +849,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteral("n");
       await active.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        return joinedRows(text).includes(`this session worked in ${fixture.first} · it now works in ${fixture.other}`) && hasEmptyComposer(text);
+        return includesAcrossRows(text, `this session worked in ${fixture.first} · it now works in ${fixture.other}`) && hasEmptyComposer(text);
       }, TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
@@ -917,7 +925,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
       await active.sendLiteral("n");
       await active.waitForPane(
-        (pane) => joinedRows(stripAnsi(pane)).includes(`this session worked in ${fixture.first} · it now works in ${fixture.other}`),
+        (pane) => includesAcrossRows(stripAnsi(pane), `this session worked in ${fixture.first} · it now works in ${fixture.other}`),
         TIMEOUT,
       );
       await active.sendText("/quit");
@@ -1299,7 +1307,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteral("n");
       await active.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        return joinedRows(text).includes(movedLine(fixture)) && hasEmptyComposer(text);
+        return includesAcrossRows(text, movedLine(fixture)) && hasEmptyComposer(text);
       }, TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
@@ -1368,7 +1376,7 @@ test.skipIf(!tmuxAvailable())(
       active = await launchResumeInOther(fixture);
       const opened = await active.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        return joinedRows(text).includes(`${fixture.first} no longer exists · this session now works in ${fixture.other}`) && hasEmptyComposer(text);
+        return includesAcrossRows(text, `${fixture.first} no longer exists · this session now works in ${fixture.other}`) && hasEmptyComposer(text);
       }, TIMEOUT);
       expect(stripAnsi(opened)).toContain("FOLDER_STARTED");
       expect(stripAnsi(opened)).not.toContain("Restart fx there?");
@@ -1404,7 +1412,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteral("n");
       await active.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        return joinedRows(text).includes(movedLine(fixture)) && text.includes("PWD_DONE") && hasEmptyComposer(text);
+        return includesAcrossRows(text, movedLine(fixture)) && text.includes("PWD_DONE") && hasEmptyComposer(text);
       }, TIMEOUT);
       const afterShell = pwdRequests(fixture).find((request) => request.body.includes("pwd_1"));
       // The prompt went into the resumed session, and `pwd` ran here.
