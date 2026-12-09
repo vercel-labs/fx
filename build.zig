@@ -300,6 +300,17 @@ pub fn build(b: *std.Build) void {
     const run_bench_step = b.step("run-bench-file-index", "Build and run file_index search benchmark");
     run_bench_step.dependOn(&run_bench.step);
 
+    const file_index_bench_tests = b.addTest(.{
+        .root_module = file_index_bench.root_module,
+    });
+    const run_file_index_bench_tests = runTests(b, file_index_bench_tests);
+    test_step.dependOn(&run_file_index_bench_tests.step);
+    const test_file_index_bench_step = b.step(
+        "test-bench-file-index",
+        "Run the file_index search benchmark's tests",
+    );
+    test_file_index_bench_step.dependOn(&run_file_index_bench_tests.step);
+
     // --- grep_files scan benchmark ---
     const grep_bench = b.addExecutable(.{
         .name = "grep-bench",
