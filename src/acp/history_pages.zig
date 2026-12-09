@@ -1476,7 +1476,7 @@ test "a paged load posts the owed reports a whole load posts, and they change no
     server.stopSubagentsForSwitch(&state);
 }
 
-test "a paged load of a chat an older fx snapshotted reads its whole log twice the first time and once after, for its owed reports (D114)" {
+test "a paged load of a chat an older fx snapshotted reads its whole log twice the first time and not at all after (D114, D115)" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1552,6 +1552,7 @@ test "a paged load of a chat an older fx snapshotted reads its whole log twice t
         try server.releaseActiveSession(&state);
     }
     // The first counts the continued turns and the open inputs in one read
-    // and writes them back; then only the owed reports read the whole log.
-    try testing.expectEqualSlices(u64, &.{ 2, 1, 1 }, &reads);
+    // and writes them back, and its owed reports read from line 1 and keep
+    // where the owed one's work began; later ones read none of it again.
+    try testing.expectEqualSlices(u64, &.{ 2, 0, 0 }, &reads);
 }

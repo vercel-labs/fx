@@ -200,6 +200,16 @@ pub const ReportLine = union(enum) {
     taken: struct { child: []const u8, work_id: []const u8 },
 };
 
+/// Report lines and where each sits in the log, so the host can name where
+/// a later read may start (`Session.keepReportsFrom`, D115).
+pub const ReportLog = struct {
+    lines: []ReportLine,
+    /// Each line's own place.
+    at: []sm.Cursor,
+    /// The place of the log line after each, or null for the log's last line.
+    after: []?sm.Cursor,
+};
+
 /// A line about a child, appended through its parent.
 pub const ChildLine = union(enum) {
     spawned: struct { child: []const u8, work_id: []const u8, data: ?[]const u8 = null },
@@ -5452,14 +5462,25 @@ pub const Session = struct {
 
     /// This open's report lines, the first time it is asked, so the reports
     /// a restart left owed are posted once however often its subagent host
-    /// is enabled again. Null after that, and when the session has no
+    /// is enabled again, read from where an earlier open said nothing before
+    /// is open or owed (D115). Null after that, and when the session has no
     /// subagents. Strings live in `arena`.
-    pub fn pendingReportLines(self: *Session, arena: Allocator) !?[]ReportLine {
+    pub fn pendingReportLines(self: *Session, arena: Allocator) !?ReportLog {
         if (self.reports_handed_out) return null;
         self.reports_handed_out = true;
-        const folded = try self.children(arena);
-        if (folded.len == 0) return null;
-        return try self.reportLines(arena);
+        const start = self.handle.reportsStart();
+        if (!start.has_children) return null;
+        return try self.reportLog(arena, start.from);
+    }
+
+    /// Keeps `from`, a line before which no work this fx started is open
+    /// and no report is owed, as where the next open reads the report lines
+    /// from (D115). A snapshot holds it.
+    pub fn keepReportsFrom(self: *Session, from: sm.Cursor) !void {
+        if (comptime !durable_sessions_enabled) return;
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        try self.handle.keepReportsFrom(from);
     }
 
     /// What this session's log says about its subagents' reports, oldest
@@ -5470,21 +5491,54 @@ pub const Session = struct {
     /// reports they name, so they are left out, as the session manager does
     /// (`Identity.forkSeq`). Strings live in `arena`.
     pub fn reportLines(self: *Session, arena: Allocator) ![]ReportLine {
+        return (try self.reportLogFrom(arena, null, .lines_only)).?.lines;
+    }
+
+    /// `reportLines`, with where each line sits, read from line 1 or from
+    /// `kept`, where an earlier open kept (D115). A kept place that no longer
+    /// reads as that line reads from line 1.
+    fn reportLog(self: *Session, arena: Allocator, kept: ?sm.Cursor) !ReportLog {
+        if (kept) |from| {
+            if (try self.reportLogFrom(arena, from, .with_places)) |log| return log;
+            debug_trace.logf("session", "event=sessions_v2_reports_from_unread session={s} seq={d} offset={d} fallback=line_one", .{ self.id(), from.seq, from.offset });
+        }
+        return (try self.reportLogFrom(arena, null, .with_places)).?;
+    }
+
+    /// The report lines from `kept`, or from line 1 when null, and with
+    /// `.with_places` where each sits. Null when `kept` does not start a line
+    /// of the log.
+    fn reportLogFrom(self: *Session, arena: Allocator, kept: ?sm.Cursor, places: enum { lines_only, with_places }) !?ReportLog {
         const src = self.source();
         var lines: std.ArrayList(ReportLine) = .empty;
-        var from: sm.From = .start;
+        var at: std.ArrayList(sm.Cursor) = .empty;
+        var after: std.ArrayList(?sm.Cursor) = .empty;
+        var from: sm.From = if (kept) |cursor| .{ .at = cursor } else .start;
         // Set from line 1, the session's `session_created`, as `stateAt` reads it: a later one does not move it.
+        // A kept place lies past the fork point: the open that kept it read
+        // only lines past it (D115).
         var fork_seq: u64 = 0;
         // Each page is read into its own arena, so a long log costs one page
         // at a time and only the report lines stay in `arena`.
         var page_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer page_arena.deinit();
+        var first_page = true;
         while (true) {
             _ = page_arena.reset(.retain_capacity);
             const pa = page_arena.allocator();
-            var page = try src.read(pa, from, replay_page_lines);
+            var page = src.read(pa, from, replay_page_lines) catch |err| {
+                if (first_page and kept != null and err != error.OutOfMemory) return null;
+                return err;
+            };
             defer page.deinit();
+            if (first_page) if (kept) |cursor| {
+                if (page.entries.len == 0 or page.entries[0].seq != cursor.seq or page.entries[0].offset != cursor.offset) return null;
+            };
+            first_page = false;
             for (page.entries) |entry| {
+                // The line after the last report line, where a read past it starts.
+                if (after.items.len > 0 and after.items[after.items.len - 1] == null) after.items[after.items.len - 1] = .{ .offset = entry.offset, .seq = entry.seq };
+                const lines_before = lines.items.len;
                 const body = entry.body orelse continue;
                 if (entry.seq == 1 and body == .session_created) {
                     if (body.session_created.forked_from) |origin| fork_seq = origin.seq;
@@ -5516,10 +5570,14 @@ pub const Session = struct {
                     },
                     else => {},
                 }
+                if (places == .with_places and lines.items.len > lines_before) {
+                    try at.append(arena, .{ .offset = entry.offset, .seq = entry.seq });
+                    try after.append(arena, null);
+                }
             }
             from = .{ .at = page.next orelse break };
         }
-        return lines.toOwnedSlice(arena);
+        return .{ .lines = try lines.toOwnedSlice(arena), .at = try at.toOwnedSlice(arena), .after = try after.toOwnedSlice(arena) };
     }
 
     /// A prompt a fork can start before: the turn it opened and its text.
@@ -17246,6 +17304,87 @@ test "history pages from the end back to the start hand on the turns a whole vis
     }
 }
 
+/// The most bytes a reopen's read of the report lines keeps in its caller's
+/// arena (its pages have their own), in a session whose `works` works all
+/// ended owing nothing, after an earlier open kept
+/// where nothing before is open or owed (D115).
+fn reportReadPeak(works: usize) !usize {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try s.commitTurn(assistantTurn("one", "a"), types.ConversationLanguage.default());
+        var name_buffer: [32]u8 = undefined;
+        for (0..works) |index| {
+            const child = try std.mem.print(&name_buffer, "child-{d}", .{index});
+            try s.appendChildLines(&.{
+                .{ .spawned = .{ .child = child, .work_id = "w" } },
+                .{ .finished = .{ .child = child, .work_id = "w", .outcome = .ok } },
+            });
+        }
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    {
+        // The first open reads from line 1 and keeps the place after the
+        // last report line, as the subagent host does.
+        const s = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+        defer s.close();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const log = (try s.pendingReportLines(arena.allocator())).?;
+        try testing.expectEqual(works * 2, log.lines.len);
+        try s.keepReportsFrom(log.after[log.lines.len - 1].?);
+    }
+    var live: testing_allocator.LiveBytes = .{ .child = testing.allocator };
+    const s = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer s.close();
+    var arena = std.heap.ArenaAllocator.init(live.allocator());
+    defer arena.deinit();
+    const log = (try s.pendingReportLines(arena.allocator())).?;
+    try testing.expectEqual(@as(usize, 0), log.lines.len);
+    return live.peak;
+}
+
+test "a reopen reads the report lines from where an earlier open kept, so its memory does not grow with the works that ended before (D115)" {
+    const short = try reportReadPeak(300);
+    const long = try reportReadPeak(1200);
+    if (long > short * 2) {
+        std.debug.print("report read peak: {d} bytes after 300 works, {d} after 1200\n", .{ short, long });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a kept place for the report lines that no longer starts a line reads them from line 1 (D115)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try s.commitTurn(assistantTurn("one", "a"), types.ConversationLanguage.default());
+    try s.appendChildLines(&.{
+        .{ .spawned = .{ .child = "c", .work_id = "w" } },
+        .{ .finished = .{ .child = "c", .work_id = "w", .outcome = .ok } },
+    });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const whole = try s.reportLog(arena.allocator(), null);
+    try testing.expectEqual(@as(usize, 2), whole.lines.len);
+    // One byte into the spawn line: a place that starts no line.
+    try s.keepReportsFrom(.{ .offset = whole.at[0].offset + 1, .seq = whole.at[0].seq });
+    const read = try s.reportLog(arena.allocator(), s.handle.reportsStart().from);
+    try testing.expectEqual(@as(usize, 2), read.lines.len);
+    // A place that starts the finish line reads from it.
+    try s.keepReportsFrom(whole.at[1]);
+    const from_finish = try s.reportLog(arena.allocator(), s.handle.reportsStart().from);
+    try testing.expectEqual(@as(usize, 1), from_finish.lines.len);
+    try testing.expect(from_finish.lines[0] == .finished);
+}
+
 test "a history page start is a turn whose turn before it ended with its own piece" {
     var t: TestHome = undefined;
     try t.init();
@@ -23056,7 +23195,7 @@ test "a fork's report lines leave out its source's subagents from before the for
     defer arena.deinit();
     const a = arena.allocator();
     // The fork's log keeps the source's lines about `kept_id`, but only the copy is the fork's.
-    const lines = (try fork.pendingReportLines(a)) orelse return error.TestExpectedReportLines;
+    const lines = ((try fork.pendingReportLines(a)) orelse return error.TestExpectedReportLines).lines;
     try testing.expect(lines.len > 0);
     for (lines) |line| {
         const named = switch (line) {

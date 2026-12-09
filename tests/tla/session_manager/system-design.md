@@ -242,6 +242,7 @@ inside fx's `usage` value; the index and `fx sessions` do not list them
 | `children` | one record per child, in first-spawn order, counting only lines after `forked_from.seq`: the newest `work_id`, whether that work is unfinished, the newest finished work's `outcome`, the newest `child_spawned` and `child_finished` `data`, and the seq of the child's newest line, which fx uses as a generation (D22) |
 | `last_compaction_seq`, `compaction_offset` | newest `compacted` and its byte offset; fx's `data` may keep a tail of earlier lines, which the adapter reads back to |
 | `open_inputs` | each `input_accepted` that no `input_delivered` or `input_withdrawn` names, with its seq and byte offset, and the newest accepted id; at most 256. A snapshot an older fx wrote has none: an open for writing folds them from the lines before it and writes the state back once (D114). Past the cap, or after a settle of an id no line accepted, the fold gives up on them and its snapshots say so (`open_inputs_unknown`), so readers scan the log, as before |
+| `reports_from` | a line before which no work the host started is open and no report is owed, which the host keeps after it folds the report lines (D115); not folded from lines. A snapshot without it, or a fork's copied one, reads the report lines from line 1 |
 | `clean_exit` | the last line is `closed` |
 | `last_seq` | last good line |
 | `created_ms`, `updated_ms` | `ts` of line 1 and of the newest message, an item of a type the host names as one, else `created_ms`; 0 before the publish (D20, D110) |
@@ -2838,6 +2839,31 @@ not drop the cached prompt):
   them for fields its snapshot lacked, on every open. **Alternative:** count
   without writing, which pays on every open; or write at the next append,
   which a chat that is only opened never makes.
+
+- **D115 Decision:** a snapshot may name where a read of the subagent
+  report lines starts, so a load reads only the lines after the last place
+  where nothing was owed, not every report line from line 1.
+  - **Place:** after the host folds the report lines on resume, it keeps
+    the last line before which no work it started is open and no report is
+    owed (`reports.lastQuietPoint`), or the line after the last report line
+    when nothing is. Folding from there gives what folding from line 1
+    gives, because the fold holds nothing else.
+  - **Write:** `keepReportsFrom` writes a snapshot only when the place moves
+    past the one kept, as a cache, the way D114 writes: a failed write is
+    cut back and the session goes on. Every later snapshot keeps the place.
+  - **Older fx and forks:** a snapshot without the field, an older fx's
+    among them, reads from line 1, and the next resume keeps it. Lines an
+    older fx writes later come after the place, so they never make it
+    stale. A fork encodes its copied snapshots from its own fold, which
+    keeps no place, and an open drops a place in a copied snapshot or one
+    that names a line at or past its snapshot. A place that no longer
+    starts a line reads from line 1.
+  - **Model:** `ResumeSnapshot.tla` `ReportsFromMark`.
+
+  **Why:** every load of a long chat with subagents read every report line
+  from line 1 and kept them all in memory. **Alternative:** fold the owed
+  reports into the snapshot, which needs the host's report rules in the
+  manager and a new record an older fx reads as damage.
 
 ## Design Risks And Failure Behavior
 

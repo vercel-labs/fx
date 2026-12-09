@@ -109,6 +109,12 @@ pub const State = struct {
     /// does any state folded or snapshotted from it.
     open_inputs: std.ArrayList(OpenInput) = .empty,
     inputs_known: bool = true,
+    /// Where a read of the subagent report lines may start: a line before
+    /// which no work this fx started is open and no report is owed, so
+    /// folding the report lines from it gives what folding them from line 1
+    /// gives (D115). The host sets it; no line does, and snapshots keep it.
+    /// Null reads from line 1.
+    reports_from: ?ReportsFrom = null,
     /// The newest id an `input_accepted` line gave, while `inputs_known`.
     /// Ids only grow, and a settle names an accepted one, which keeps the
     /// list equal to a scan of the whole log.
@@ -294,6 +300,9 @@ pub const State = struct {
             a.last_seq == b.last_seq;
     }
 };
+
+/// A line of the log: its byte offset and seq (`session.Cursor`).
+pub const ReportsFrom = struct { offset: u64, seq: u64 };
 
 const setting_fields = .{ "prefs", "title", "permissions", "usage", "workspace", "language", "client_prompt", "tool_identities", "moved_files", "compaction_records", "v1_source" };
 
@@ -527,6 +536,9 @@ pub fn encodeState(gpa: std.mem.Allocator, out: *std.ArrayList(u8), state: *cons
         }
         try out.appendSlice(gpa, "]}");
     } else try out.appendSlice(gpa, ",\"open_inputs_unknown\":true");
+    // Written only when set; an older fx ignores it, and a snapshot without
+    // it reads the report lines from line 1 (D115).
+    if (state.reports_from) |from| try out.print(gpa, ",\"reports_from\":[{d},{d}]", .{ from.seq, from.offset });
     try out.append(gpa, '}');
 }
 
@@ -580,6 +592,14 @@ pub fn decodeSnapshotState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw
         }
     } else state.inputs_known = false;
     const inputs_unknown = !state.inputs_known and (try f.opt(bool, "open_inputs_unknown") orelse false);
+    if (f.raw("reports_from")) |raw_from| {
+        const numbers = try schema.rawElements(arena, raw_from);
+        if (numbers.len != 2) return error.BadBody;
+        const seq = std.fmt.parseInt(u64, numbers[0], 10) catch return error.BadBody;
+        const offset = std.fmt.parseInt(u64, numbers[1], 10) catch return error.BadBody;
+        if (seq < 2) return error.BadBody;
+        state.reports_from = .{ .offset = offset, .seq = seq };
+    }
     for (try schema.rawElements(arena, try f.rawReq("children"))) |raw_child| {
         const c = try schema.Fields.parseObject(arena, raw_child);
         const id = try gpa.dupe(u8, try c.req([]const u8, "id"));
