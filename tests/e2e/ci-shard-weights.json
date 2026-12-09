@@ -22,7 +22,7 @@
   { "file": "google-provider.test.ts", "weight": 1 },
   { "file": "google-sign-in.test.ts", "weight": 22 },
   { "file": "host-managed-auth.test.ts", "weight": 1 },
-  { "file": "mcp-auth.test.ts", "weight": 287 },
+  { "file": "mcp-auth.test.ts", "weight": 382 },
   { "file": "mcp-http.test.ts", "weight": 11 },
   { "file": "mcp-legacy-remote.test.ts", "weight": 90 },
   { "file": "mcp-stdio.test.ts", "weight": 494 },
