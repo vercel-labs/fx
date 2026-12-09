@@ -1433,6 +1433,90 @@ test("configured provider ACP loads a session that saved no model on the same se
   } finally { fixture.close(); }
 }, 60000);
 
+// A session runs in the workspace its `cwd` names, so the model it takes for
+// its provider comes from that workspace's settings, not the server's.
+test("configured provider ACP takes a session's model from the settings of the workspace its cwd names", async () => {
+  const fixture = createConfiguredProviderFixture();
+  const otherWorkspace = join(fixture.home, "other-workspace");
+  mkdirSync(otherWorkspace);
+  fixture.settings.provider = "remote";
+  delete (fixture.settings.models as Record<string, string>).remote;
+  fixture.save();
+  try {
+    const made = await runFx(["ask", "--auto", "first"], { cwd: otherWorkspace, env: { ...fixture.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+    expect(made.code).toBe(0);
+    const [sessionId] = savedSessionIds(fixture.home);
+    // Only the other workspace names a model for remote.
+    fixture.settings.provider = "local";
+    Object.assign(fixture.settings, { workspaces: { [otherWorkspace]: { models: { remote: "remote-model" } } } });
+    fixture.save();
+    const chats = () => fixture.requests.filter((request) => request.path === "/v1/chat/completions");
+    const remoteTurns = (since: number) => chats().slice(since).map((request) => `${request.body?.model} ${request.authorization}`);
+
+    for (const method of ["session/load", "session/resume"]) {
+      const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+      try {
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        const loaded = await client.request(method, { sessionId, cwd: otherWorkspace, mcpServers: [] }) as any;
+        expect({ method, error: loaded.error ?? null }).toEqual({ method, error: null });
+        const sent = chats().length;
+        const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: method }] }) as any;
+        if (prompted.error) throw new Error(JSON.stringify(prompted));
+        expect(remoteTurns(sent)).toEqual(["remote-model Bearer own-provider-token"]);
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+      } finally { await client.close(); }
+    }
+
+    // A new session under --provider keeps the pair the workspace's settings name.
+    const before = new Set(savedSessionIds(fixture.home));
+    const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: { ...fixture.env, FX_MODEL: "remote-model" } });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const created = await client.request("session/new", { cwd: otherWorkspace, mcpServers: [] }) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      const prompted = await client.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "new" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+    } finally { await client.close(); }
+    const fresh = savedSessionIds(fixture.home).find((id) => !before.has(id))!;
+    const prefs = endedLogLines(fixture.home, fresh).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+    expect({ provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model }).toEqual({ provider: "remote", model: "remote-model" });
+  } finally { fixture.close(); }
+}, 60000);
+
+test("configured provider ACP under --provider starts a session that saves that connection", async () => {
+  const fixture = createConfiguredProviderFixture();
+  try {
+    const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: { ...fixture.env, FX_MODEL: "remote-model" } });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      const sent = fixture.requests.length;
+      const prompted = await client.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "first" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      expect(fixture.requests.slice(sent).filter((request) => request.path === "/v1/chat/completions").map((request) => `${request.body?.model} ${request.authorization}`)).toEqual(["remote-model Bearer own-provider-token"]);
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+    } finally { await client.close(); }
+    const [sessionId] = savedSessionIds(fixture.home);
+    const prefs = endedLogLines(fixture.home, sessionId!).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+    expect({ provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model }).toEqual({ provider: "remote", model: "remote-model" });
+
+    // A --provider no connection or built-in provider answers to is refused at initialize.
+    const unknown = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "missing"], env: { ...fixture.env, FX_MODEL: "remote-model" } });
+    try {
+      const initialized = await unknown.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+      expect(initialized.error?.code).toBe(-32602);
+      expect(initialized.error?.message).toContain("missing");
+      unknown.endStdin();
+      await unknown.waitForExit();
+    } finally { await unknown.close(); }
+  } finally { fixture.close(); }
+}, 60000);
+
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
   const fixture = createConfiguredProviderFixture();
   // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
@@ -10855,6 +10939,48 @@ describe("acp: model-independent", () => {
           expect(body).toContain("SERVER_FOLDER_RULES_MARKER");
           expect(body).not.toContain("OTHER_PROJECT_RULES_MARKER");
           expect(acpToolResultText(body, "here_read")).toContain("SERVER_FOLDER_NOTE");
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
+
+  // The folder `fx acp` started in is removed after `initialize`, so a
+  // restore whose cwd is gone has no folder to fall back to.
+  for (const before of ["the cwd is the folder fx acp started in", "session/new bound another folder"] as const) {
+    test(
+      `ACP session/load whose cwd is gone is refused for its cwd when the folder fx acp started in is gone too, and ${before} (D112)`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-gone-launch-folder-");
+        const gone = before === "session/new bound another folder" ? join(root.root, "gone-project") : root.workspace;
+        const other = join(root.root, "other-project");
+        if (gone !== root.workspace) mkdirSync(gone);
+        mkdirSync(other);
+        const gateway = startFakeGateway([finalText("SAVED_BEFORE_BOTH_FOLDERS_WENT")]);
+        try {
+          const sessionId = await saveAcpSessionIn(root, gateway, gone);
+          if (gone !== root.workspace) rmSync(gone, { recursive: true, force: true });
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          if (before === "session/new bound another folder") {
+            const bound = await client.request("session/new", { cwd: other, mcpServers: [] }, 2) as any;
+            expect(bound.error).toBeUndefined();
+          }
+          rmSync(root.workspace, { recursive: true, force: true });
+          const saved = logLines(root.home, sessionId);
+
+          const linesBefore = client.rawLines.length;
+          const refused = await client.request("session/load", { sessionId, cwd: gone, mcpServers: [] }, 3) as any;
+          expect(refused.error?.code).toBe(-32602);
+          expect(refused.error?.message).toBe("cwd must name an existing directory");
+          expect(agentTexts(client.rawLines.slice(linesBefore), sessionId)).toEqual([]);
+          // Nothing is saved: the session keeps the folder it had.
+          expect(logLines(root.home, sessionId)).toEqual(saved);
           expect(client.stderr).toBe("");
         } finally {
           await client?.close();

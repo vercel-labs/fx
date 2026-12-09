@@ -4784,7 +4784,8 @@ fn deinitGatewayCompletion(alloc: std.mem.Allocator, completion: *types.ModelCom
         if (call.provider_result) |provider_result| alloc.free(provider_result);
     }
     if (completion.tool_calls.len > 0) alloc.free(completion.tool_calls);
-    if (completion.provider_failure_detail) |detail| alloc.free(@constCast(detail));
+    // Unmasked, it can quote the key.
+    if (completion.provider_failure_detail) |detail| secret.zeroAndFree(alloc, @constCast(detail));
     if (completion.provider_state_json) |state| alloc.free(state);
     completion.* = .{};
 }
@@ -5656,6 +5657,9 @@ pub fn consumeGatewaySseStream(
 /// errdefer chains across every early exit in the stream loop.
 const SseStreamScope = struct {
     alloc: std.mem.Allocator,
+    /// An error event can quote the key, so each event's parse and the
+    /// failure detail built from it give their blocks back wiped.
+    wiping: secret.Wiping,
     on_error: bool = false,
     content_buf: std.ArrayList(u8) = .empty,
     content_buf_live: bool = false,
@@ -5682,7 +5686,7 @@ const SseStreamScope = struct {
             if (self.completion) |completion| deinitGatewayCompletion(alloc, completion);
         }
         if (self.event_reader_live) self.event_reader.deinit(alloc);
-        if (self.provider_failure_detail) |detail| alloc.free(detail);
+        if (self.provider_failure_detail) |detail| secret.zeroAndFree(alloc, detail);
         if (self.resolved_model) |model| alloc.free(model);
         if (self.generation_id) |id| alloc.free(id);
         if (self.finish_resolved_provider) |provider| alloc.free(@constCast(provider));
@@ -5717,8 +5721,10 @@ fn consumeSseStreamTraced(
     progress_watch: ?*ConnectedRequestWatch,
     conversation: tool_call_ids.Conversation,
 ) !types.ModelCompletion {
-    var scope = SseStreamScope{ .alloc = alloc };
+    var scope = SseStreamScope{ .alloc = alloc, .wiping = .init(alloc) };
     defer scope.release();
+    // Blocks come straight from `alloc`, so the completion may own them.
+    const wiping_alloc = scope.wiping.allocator();
     errdefer scope.on_error = true;
 
     scope.content_buf_live = true;
@@ -5727,7 +5733,7 @@ fn consumeSseStreamTraced(
     scope.call_ids = try SseCallIds.init(alloc, conversation);
     var text_messages: TextMessageBoundary = .{};
     // Reuse event storage instead of pinning old response buffers in the caller's arena.
-    scope.event_arena = std.heap.ArenaAllocator.init(alloc);
+    scope.event_arena = std.heap.ArenaAllocator.init(wiping_alloc);
     scope.event_arena_live = true;
     scope.streamed_tool_inputs_live = true;
     scope.tool_accumulators_live = true;
@@ -5845,10 +5851,10 @@ fn consumeSseStreamTraced(
             if (ErrorEventClass.decides(error_event_class, event_class)) {
                 error_event_class = event_class;
                 // The notice names the event that decided the class.
-                if (scope.provider_failure_detail) |earlier| alloc.free(earlier);
+                if (scope.provider_failure_detail) |earlier| secret.zeroAndFree(alloc, earlier);
                 scope.provider_failure_detail = null;
             }
-            try captureProviderFailureDetail(alloc, &scope.provider_failure_detail, root);
+            try captureProviderFailureDetail(wiping_alloc, &scope.provider_failure_detail, root);
         } else if (std.mem.eql(u8, event_type, "text-delta")) {
             if (root.object.get("delta")) |delta_val| {
                 if (delta_val == .string and delta_val.string.len > 0) {
@@ -6156,7 +6162,7 @@ fn consumeSseStreamTraced(
             acc.provider_result_state = if (preliminary) .preliminary else .final;
         } else if (std.mem.eql(u8, event_type, "finish")) {
             finish_timeout = providerFailureCause(root) == .gateway_stream_timeout;
-            const finish_event = parseSseFinishEvent(alloc, root, &scope.provider_failure_detail) catch |err| switch (err) {
+            const finish_event = parseSseFinishEvent(wiping_alloc, root, &scope.provider_failure_detail) catch |err| switch (err) {
                 // A finish fx cannot read ends the stream as one without a
                 // finish, so the turn resends it like any stream that ended
                 // early.
@@ -6708,6 +6714,52 @@ test "consumeSseStream preserves provider error detail" {
     try std.testing.expectEqualStrings("provider_down: wafer route unavailable", completion.provider_failure_detail.?);
     try std.testing.expectEqual(@as(u64, 1), completion.usage.input_tokens.?);
     try std.testing.expectEqual(@as(u64, 1), completion.usage.output_tokens.?);
+}
+
+const test_error_finish = "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"error\",\"raw\":\"provider_error\"}}\n\n";
+
+test "consumeSseStream wipes the parse and the detail of an error event that quotes the key when a late cancel drops them" {
+    // The framing holds an escaped key only as `\u0053ECRET_MARK`, so only
+    // the parse and the detail it builds can give the decoded key back. The
+    // last stream's first detail quotes the key and a coded error replaces it.
+    for ([_][]const u8{
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK\"}}\n\n" ++ test_error_finish,
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK\"}}\n\n" ++ test_error_finish,
+        "data: {\"type\":\"error\",\"message\":\"refused \\u0053ECRET_MARK\"}\n\n" ++
+            "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused\"}}\n\n" ++ test_error_finish,
+    }) |wire| for ([_]usize{ 1, 7, 64 }) |size| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var buffer: [64]u8 = undefined;
+        var fixed = std.Io.Reader.fixed(wire);
+        var source = fixed.limited(.unlimited, buffer[0..size]);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const Noop = struct {
+            fn chunk(_: *anyopaque, _: []const u8) void {}
+        };
+        var completion = try consumeSseStream(scan.allocator(), &source.interface, undefined, Noop.chunk, null, &cancel_flag);
+        try std.testing.expectEqual(types.ProviderFinishReason.provider_error, completion.finish_reason.?);
+        try std.testing.expect(std.mem.startsWith(u8, completion.provider_failure_detail.?, "invalid_api_key: refused"));
+        // A cancel after the stream drops the unmasked completion, as
+        // `streamGatewayCompletionCoreWithOptions` does.
+        deinitGatewayCompletion(scan.allocator(), &completion);
+        try scan.expectWiped();
+    };
+}
+
+test "consumeSseStream wipes the detail of an error event that quotes the key when a later event fails the stream" {
+    for ([_][]const u8{
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK\"}}\n\ndata: {not json\n\n",
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK\"}}\n\ndata: {not json\n\n",
+    }) |wire| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var reader = std.Io.Reader.fixed(wire);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const Noop = struct {
+            fn chunk(_: *anyopaque, _: []const u8) void {}
+        };
+        try std.testing.expectError(error.MalformedGatewaySseEvent, consumeSseStream(scan.allocator(), &reader, undefined, Noop.chunk, null, &cancel_flag));
+        try scan.expectWiped();
+    }
 }
 
 test "consumeSseStream classifies gateway stream timeout by structured code" {

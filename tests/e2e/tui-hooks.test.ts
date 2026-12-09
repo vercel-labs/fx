@@ -23,6 +23,7 @@ import { makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-hel
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 import { FAMILIES, lastUserText, startProviderGateway } from "./provider-compaction-gateway";
+import { catalogMenuShown } from "./tui-render-assertions";
 
 const TIMEOUT = 60_000;
 const TEST_TIMEOUT = 150_000;
@@ -329,7 +330,7 @@ test.skipIf(!tmuxAvailable())(
 
     // The menu's Approve runs the same verb, after its own question.
     await session.sendText("/mcp");
-    await session.waitForText("MCP servers", TIMEOUT);
+    await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers"), TIMEOUT);
     await session.sendKeys("Enter");
     await session.waitForText("  Approve       /mcp approve docs", TIMEOUT);
     await session.sendKeys("Enter");
