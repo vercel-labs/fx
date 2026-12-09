@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const collections = @import("../shared/collections.zig");
+const atomic_value = @import("../mcp/atomic_value.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
@@ -1042,7 +1043,7 @@ pub const WorkerRuntime = struct {
     /// the transcript says "Cancelled" for that turn's cancel and no other
     /// (`Session.watchCancelSynced`, `tests/tla/recovery/Resume.tla`
     /// ShownCancelKept).
-    cancel_mark_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    cancel_mark_synced: atomic_value.Value(u64) = .init(0),
     /// The turns whose work was stopped before they began; the take of one
     /// begins it stopped (`stopTurnById`). An id names one turn only, so an
     /// entry no take reads never stops another turn, and the work forgets it
@@ -1471,7 +1472,8 @@ pub const WorkerRuntime = struct {
     /// opener queued: `.running` while that turn runs, for the caller to
     /// cancel it; otherwise that turn, and only it, begins stopped once taken,
     /// its cancel kept in its log as `keep` says (D108). A turn that ended
-    /// takes nothing from it.
+    /// takes nothing from it (`tests/tla/subagent/TurnStop.tla`
+    /// StopOnlyItsTurn).
     pub fn stopTurnById(self: *WorkerRuntime, turn_id: u64, keep: CancelKeep) TurnStop {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -1504,7 +1506,7 @@ pub const WorkerRuntime = struct {
     fn freeStoppedTurnLocked(self: *WorkerRuntime) *?StoppedTurn {
         for (&self.stopped_turns) |*entry| if (entry.* == null) return entry;
         debug_trace.logf("worker", "stopped turn dropped turn_id={d} reason=stopped_turns_full", .{self.stopped_turns[0].?.turn_id});
-        std.mem.copyForwards(?StoppedTurn, self.stopped_turns[0 .. max_stopped_turns - 1], self.stopped_turns[1..]);
+        @memmove(self.stopped_turns[0 .. max_stopped_turns - 1], self.stopped_turns[1..]);
         self.stopped_turns[max_stopped_turns - 1] = null;
         return &self.stopped_turns[max_stopped_turns - 1];
     }

@@ -6979,8 +6979,9 @@ test "the parent's stop of a running turn the user typed, while another prompt w
         .grants = try alloc.alloc(types.PermissionGrant, 0),
         .turn_id = 21,
     });
-    // The child's worker took the person's prompt, and the child's own
-    // child's report waits behind it.
+    // `tests/tla/subagent/TurnStop.tla` StopOnlyItsTurn: the child's worker
+    // took the person's prompt, and the child's own child's report waits
+    // behind it.
     const taken = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
     defer worker_runtime.freeWorkItem(alloc, taken);
     try worker.postMail(alloc, .{

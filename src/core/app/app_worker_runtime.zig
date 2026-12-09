@@ -1225,7 +1225,8 @@ pub fn Runtime(comptime App: type) type {
             const notice = agent.cancel_notice orelse return;
             // A failed or dropped save of the turn's end keeps nothing, so
             // only the turn's own synced mark keeps the cancel then; a later
-            // turn's mark says nothing for it.
+            // turn's mark says nothing for it (`tests/tla/subagent/TurnStop.tla`
+            // ShownCancelKept).
             const kept = agent.worker.cancelMarkSyncedFor(notice.turn_id) or notice.end == .saved;
             if (!kept) {
                 // Each turn's start clears the cancel's flag, so once a later
@@ -6861,7 +6862,8 @@ test "a later turn's synced mark never says Cancelled for an earlier cancel whos
     agent.worker.enableCommitGate();
     try std.testing.expect(agent.worker.beginDirectProcessing(41));
     agent.cancel_notice = .{ .turn_id = 41, .shown_on = .line };
-    // Turn 41's end failed to save, and its mark never synced.
+    // `tests/tla/subagent/TurnStop.tla` ShownCancelKept: turn 41's end failed
+    // to save, and its mark never synced.
     try app.endCancelledTurn(41);
     // Turn 42 begins, and its own cancel's mark syncs, as a parent's stop
     // of the next work does, before the loop looks at turn 41's notice.

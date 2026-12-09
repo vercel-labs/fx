@@ -36,6 +36,7 @@
 
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
+const atomic_value = @import("../mcp/atomic_value.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const sm = @import("session_manager");
@@ -2359,11 +2360,11 @@ pub const Session = struct {
     /// once that turn's cancel mark is synced, so the host may say
     /// "Cancelled" for that turn (`watchCancelSynced`). Atomic, as
     /// `cancel_intent` is.
-    cancel_synced: std.atomic.Value(?*std.atomic.Value(u64)) = .init(null),
+    cancel_synced: std.atomic.Value(?*atomic_value.Value(u64)) = .init(null),
     /// The host turn the host watches for now (`watchCancelSynced`); the
     /// next turn this session opens is that host turn's. Atomic, because the
     /// host sets it before it takes this session's lock.
-    watched_host_turn: std.atomic.Value(u64) = .init(0),
+    watched_host_turn: atomic_value.Value(u64) = .init(0),
     /// The host turn whose first write opened the open turn, which a cancel
     /// mark in it names to the host. Guarded by `mutex`.
     open_host_turn: u64 = 0,
@@ -3663,7 +3664,7 @@ pub const Session = struct {
     /// ShownCancelKept). A mark names only its own turn, so a later turn's
     /// mark never settles an earlier turn's cancel. `synced` outlives the
     /// session.
-    pub fn watchCancelSynced(self: *Session, flag: *const std.atomic.Value(bool), synced: *std.atomic.Value(u64), host_turn: u64) void {
+    pub fn watchCancelSynced(self: *Session, flag: *const std.atomic.Value(bool), synced: *atomic_value.Value(u64), host_turn: u64) void {
         self.watched_host_turn.store(host_turn, .seq_cst);
         self.cancel_synced.store(synced, .release);
         self.watchCancel(flag);
@@ -11924,7 +11925,7 @@ test "a subagent's cancelled turn gets its mark in the child's own log, and the 
     const child = try Session.openChild(alloc, &t.store, parent.id(), child_id, "/w", testSeed(&model));
     defer child.close();
     var cancelled = std.atomic.Value(bool).init(false);
-    var synced = std.atomic.Value(u64).init(0);
+    var synced = atomic_value.Value(u64).init(0);
     // The host watches before its turn's first write, which opens the
     // child's turn for host turn 7.
     child.watchCancelSynced(&cancelled, &synced, 7);

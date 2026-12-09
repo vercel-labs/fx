@@ -1429,8 +1429,9 @@ test "a stop of a hosted work whose start failed before its prompt was queued le
     slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .worker = &worker, .work_id = "work", .hosted = true, .unstarted = 1 };
     try owner.slots.append(alloc, slot);
 
-    // The host begins the work's start, the parent stops it, and the start
-    // fails before the work's prompt is queued.
+    // `tests/tla/subagent/TurnStop.tla` StopOnlyItsTurn: the host begins the
+    // work's start, the parent stops it, and the start fails before the
+    // work's prompt is queued.
     try std.testing.expect(hostedTurnBegins(slot));
     try std.testing.expect(owner.stop("child") != null);
     // The child's next turn is another work's, or one the person typed.
@@ -1452,6 +1453,7 @@ test "a parent's stop of a hosted work stops the work's own prompt turn from its
     slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .worker = &worker, .work_id = "work", .hosted = true, .unstarted = 1 };
     try owner.slots.append(alloc, slot);
 
+    // `tests/tla/subagent/TurnStop.tla` StopOnlyItsTurn, StopReachesItsTurn.
     // The person's own turn runs on the child's agent.
     try postTestPrompt(alloc, &worker, "the person's turn", 10);
     const typed = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
@@ -2430,8 +2432,8 @@ fn stopTurn(slot: *Slot, how: enum { cancel, shutdown }, durable: bool) void {
 /// Stops a hosted work's own prompt turn: cancels it while it runs, or makes
 /// it, and no other turn, begin stopped (`WorkerRuntime.stopTurnById`). A
 /// cancel declines the turn's pending approval too. Before the work's prompt
-/// is named, its start reads `cancel` instead. Call with the owner's lock
-/// held.
+/// is named, its start reads `cancel` instead (`tests/tla/subagent/TurnStop.tla`
+/// StopOnlyItsTurn, StopReachesItsTurn). Call with the owner's lock held.
 fn stopHostedTurn(slot: *Slot, worker: *worker_runtime.WorkerRuntime, durable: bool) void {
     const turn_id = switch (slot.prompt_turn) {
         .not_queued, .queueing => return,
