@@ -31,6 +31,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const render_request = @import("../../ui/render_request.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
+const session_persistence = @import("session_persistence.zig");
 const info_panel = @import("../input/info_panel.zig");
 
 const freeStringList = collections.freeStringList;
@@ -1001,7 +1002,9 @@ pub fn Commands(comptime App: type) type {
             // Fast mode on turns ultrafast off.
             const ultrafast = previous_ultrafast and !enabled;
             storeFastMode(app, agent, enabled);
+            personChose(app, agent, .fast_mode);
             if (enabled) {
+                personChose(app, agent, .ultrafast_mode);
                 if (comptime agents.hasAgentField(App, "session_persistence")) {
                     agent.session_persistence.process_ultrafast_override = false;
                 }
@@ -1077,10 +1080,14 @@ pub fn Commands(comptime App: type) type {
 
             const previous_ultrafast = agent.worker.ultrafastMode();
             const previous_fast = fastModeOf(app, agent);
+            personChose(app, agent, .ultrafast_mode);
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 agent.session_persistence.process_ultrafast_override = enabled;
             }
-            if (enabled) storeFastMode(app, agent, false);
+            if (enabled) {
+                storeFastMode(app, agent, false);
+                personChose(app, agent, .fast_mode);
+            }
             agent.worker.syncQueuedPromptUltrafastMode(enabled);
             if (previous_fast != fastModeOf(app, agent)) agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
             debug_trace.logf(
@@ -1156,15 +1163,16 @@ pub fn Commands(comptime App: type) type {
             });
         }
 
+        /// The person chose `choice` for `agent` in the session, which replaces
+        /// what the launch chose for it (`Persistence.personChose`).
+        fn personChose(app: *App, agent: *AppAgent, choice: session_persistence.Persistence.PersonChoice) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
+            agent.session_persistence.personChose(app.alloc, choice);
+        }
+
         fn applyEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, report: EffortReport, persist: bool) !void {
             agent.effort = effort;
-            // The person's latest choice wins over a launch --effort, also
-            // in the sessions this launch opens later.
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                agent.session_persistence.process_effort_override = null;
-                agent.session_persistence.launch_effort_choice = null;
-                agent.session_persistence.launch_choices.effort = null;
-            }
+            personChose(app, agent, .effort);
             agent.worker.syncQueuedPromptEffort(agent.effort);
 
             if (persist) {
@@ -1747,6 +1755,7 @@ pub fn Commands(comptime App: type) type {
             const previous = try arena_state.allocator().dupe(u8, change.from);
             const model_changed = !std.mem.eql(u8, provider_runtime.modelOf(app, agent), change.to);
             try applyResolvedModel(app, agent, change.to);
+            personChose(app, agent, .pair);
             if (model_changed) app_agent_runtime.announceModelSwitch(app, agent, previous, change.to);
             settleStartModel(app, agent);
             if (change.picker) |choice| return finishPickerChoiceFrom(app, agent, change.to, choice, picked orelse model_capabilities.resolveForApp(App, app, change.to));

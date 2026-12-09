@@ -1028,7 +1028,10 @@ pub fn Runtime(comptime App: type) type {
                     app.terminal_input_runtime.allowCurrentDeferredSessionInputForReplay();
                 }
                 _ = try flushDeferredSessionInput(app, input_limits, max_prompt_history);
-                if (app.should_exit) return;
+                if (app.should_exit) {
+                    debug_trace.logf("input", "terminal input dropped bytes=1 reason=quit", .{});
+                    return;
+                }
                 if (agents.screenAgentOf(app).session_persistence.pending_live_session_policy == null and
                     !app.terminal_input_runtime.hasDeferredSessionInput()) break;
             }
@@ -5247,7 +5250,7 @@ const RoutingFakeApp = struct {
         self.usage_reload_count += 1;
     }
 
-    pub fn isCurrentFileCompletion(self: *RoutingFakeApp, _: []const u8, _: []const u8, kind: file_index.CandidateKind) bool {
+    pub fn isCurrentFileCompletion(self: *RoutingFakeApp, _: bool, _: []const u8, kind: file_index.CandidateKind) bool {
         self.validated_file_completion_kind = kind;
         return self.file_completion_current and
             (self.expected_file_completion_kind == null or self.expected_file_completion_kind.? == kind);
@@ -8468,8 +8471,10 @@ test "app_input_runtime routes focused editor aliases into approval amendment on
     try feedRoutingBytes(&app, "alpha beta");
     try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1bd");
-    try std.testing.expectEqualStrings("beta", app.agent().approval_prompt.decision.selectedDraft());
+    try std.testing.expectEqualStrings(" beta", app.agent().approval_prompt.decision.selectedDraft());
     try Runtime(RoutingFakeApp).handleByte(&app, 5, RoutingFakeApp.input_byte_limit, 100);
+    try feedRoutingBytes(&app, "\x1b\x7f");
+    try std.testing.expectEqualStrings(" ", app.agent().approval_prompt.decision.selectedDraft());
     try feedRoutingBytes(&app, "\x1b\x7f");
     try std.testing.expectEqualStrings("", app.agent().approval_prompt.decision.selectedDraft());
 
@@ -10395,8 +10400,10 @@ test "app_input_runtime routes focused editor aliases into question freeform onl
     try feedRoutingBytes(&app, "alpha beta");
     try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1bd");
-    try std.testing.expectEqualStrings("beta", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings(" beta", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
     try Runtime(RoutingFakeApp).handleByte(&app, 5, RoutingFakeApp.input_byte_limit, 100);
+    try feedRoutingBytes(&app, "\x1b\x7f");
+    try std.testing.expectEqualStrings(" ", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
     try feedRoutingBytes(&app, "\x1b\x7f");
     try std.testing.expectEqualStrings("", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
 
@@ -15427,7 +15434,7 @@ test "app_input_runtime alt+d deletes the next composer word" {
 
     try feedRoutingBytes(&app, "\x1bd");
 
-    try std.testing.expectEqualStrings("beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(" beta", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.cursor);
 }
 
