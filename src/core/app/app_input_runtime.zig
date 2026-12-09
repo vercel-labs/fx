@@ -3869,6 +3869,21 @@ pub fn Runtime(comptime App: type) type {
             app.skills.syncMentionMenu(editor.input.items, editor.cursor);
         }
 
+        /// Another draft is in the composer: the agent's on screen after a
+        /// switch, or the one the agent list gives back. A `$` list open
+        /// for the text before it closes, because its range is in that text,
+        /// and this draft's own `$` word at the cursor opens its list, unless
+        /// Esc or a recall hid it for this draft or a menu searches with the
+        /// composer. A `/skills` list is left to its own close.
+        pub fn syncSkillListToDraft(app: *App) void {
+            if (comptime !@hasField(App, "skills")) return;
+            if (app.skills.menu.active) {
+                if (!app.skills.menu.origin.isMention()) return;
+                app.skills.closeMenu();
+            }
+            _ = openSkillMentionFromText(app);
+        }
+
         /// The `$` word at the cursor shows the skill list, as an `@` path
         /// shows the file list: after any edit that leaves one there,
         /// and not while Esc hid it or a menu searches with the composer. An
