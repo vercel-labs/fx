@@ -17739,3 +17739,52 @@ test "rewrite publication keeps the frozen prefix when a finished turn holds a h
     resumed.deinit(alloc);
     try std.testing.expectEqual(misses, runtime.frozen_prefix.misses);
 }
+
+test "a command output chunk renders one block" {
+    var sink = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+
+    const alloc = std.testing.allocator;
+    var id_text = std.heap.ArenaAllocator.init(alloc);
+    defer id_text.deinit();
+    var runtime = commandOutputTestRuntime(sink);
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    const styles = commandOutputTestStyles();
+
+    const finished_count = 40;
+    for (0..finished_count + 1) |index| {
+        const id = types.ToolLifecycleId{
+            .turn_id = 1,
+            .call_id = try id_text.allocator().print("call-{d}", .{index}),
+        };
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "run_command",
+            .activity_kind = .command,
+            .arguments_json = "{\"command\":\"printf out\"}",
+        } });
+        try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, styles, id, .stdout, "out\n", true);
+        if (index == finished_count) break;
+        try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, styles, id, true);
+        _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = id,
+            .outcome = .{ .kind = .completed, .summary = "Ran printf out" },
+        } });
+    }
+    try std.testing.expectEqual(@as(usize, finished_count + 1), runtime.notebook.command_output_blocks.items.len);
+
+    const running = types.ToolLifecycleId{ .turn_id = 1, .call_id = "call-40" };
+    command_output_runtime.synced_block_renders_for_test = 0;
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, styles, running, .stdout, "running-more\n", true);
+    try std.testing.expectEqual(@as(usize, 1), command_output_runtime.synced_block_renders_for_test);
+
+    // The chunk reaches the running block's own entry.
+    var shown = false;
+    for (runtime.notebook.entries.items) |entry| {
+        if (entry != .raw_bytes) continue;
+        if (std.mem.find(u8, entry.raw_bytes.bytes, "running-more") != null) shown = true;
+    }
+    try std.testing.expect(shown);
+}

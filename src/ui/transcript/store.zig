@@ -1231,7 +1231,7 @@ pub fn writeRecordedCommandOutputChunkAtomic(
         true,
         &mutation,
     );
-    _ = try command_output_runtime.syncCommandOutputBlockEntries(&shadow, alloc);
+    _ = try command_output_runtime.syncCommandOutputBlockForLifecycle(&shadow, alloc, lifecycle_id);
     const dirty_entry_id = entry_id orelse
         command_output_runtime.openCommandOutputDirtyEntryId(&shadow);
     const retention_changed = try pruneOrphanedCommandStateAndReport(&shadow, alloc);

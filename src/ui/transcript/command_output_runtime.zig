@@ -1418,7 +1418,7 @@ fn consolidateCommandOutputBlock(
 
     try sealCommandOutputBlock(shell, alloc, index);
 
-    _ = try syncCommandOutputBlockEntries(shell, alloc);
+    _ = try syncCommandOutputBlock(shell, alloc, index);
 
     if (comptime @hasDecl(@TypeOf(shell.*), "rebuildTranscriptCacheAfterStructuredRewrite")) {
         try shell.rebuildTranscriptCacheAfterStructuredRewrite(
@@ -2491,7 +2491,7 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
     block.lines.shrinkAndFree(alloc, keep_end);
     block.live_entry_ids.shrinkAndFree(alloc, block.live_entry_ids.items.len);
     block.source_entry_ids.shrinkAndFree(alloc, block.source_entry_ids.items.len);
-    _ = try syncCommandOutputBlockEntries(shell, alloc);
+    _ = try syncCommandOutputBlock(shell, alloc, index);
     if (comptime @hasDecl(@TypeOf(shell.*), "rebuildTranscriptCacheAfterStructuredRewrite")) {
         try shell.rebuildTranscriptCacheAfterStructuredRewrite(alloc, "trim finished command output");
     } else {
@@ -2502,49 +2502,165 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
     return true;
 }
 
+/// Blocks a sync of command output entries has rendered, in test builds, so
+/// a test can check that a write renders only the block it changed.
+pub var synced_block_renders_for_test: usize = 0;
+
+/// Whether each sync of one block also checks, as a sync of every block
+/// would, that every block's entries show their output: in every test build,
+/// where a mismatch fails the test, and never in a release.
+const one_block_sync_oracle = builtin.is_test;
+
+/// Writes every command block's compact output into its entries.
 pub fn syncCommandOutputBlockEntries(shell: anytype, alloc: Allocator) !bool {
     if (shell.notebook.command_output_blocks.items.len == 0) return false;
-    var changed = false;
-    const cols: u16 = if (shell.layout.cols > 0) shell.layout.cols else 80;
-    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    var entry_indices = try rawEntryIndices(shell, alloc);
     defer entry_indices.deinit(alloc);
+    var process_index = try processPresentationIndexOf(shell, alloc);
+    defer process_index.deinit(alloc);
+    var changed = false;
+    for (shell.notebook.command_output_blocks.items) |block| {
+        changed = try syncBlockEntries(shell, alloc, block, process_index.forBlock(block), &entry_indices) or changed;
+    }
+    return changed;
+}
+
+/// Writes the compact output of the block at `block_index` into its entries,
+/// for a write that changed only that block.
+pub fn syncCommandOutputBlock(shell: anytype, alloc: Allocator, block_index: usize) !bool {
+    const block = shell.notebook.command_output_blocks.items[block_index];
+    var entry_indices = try blockEntryIndices(shell, alloc, block);
+    defer entry_indices.deinit(alloc);
+    const changed = try syncBlockEntries(shell, alloc, block, processPresentationForBlock(shell, block), &entry_indices);
+    if (one_block_sync_oracle) try expectEveryBlockSynced(shell, alloc);
+    return changed;
+}
+
+/// Writes the compact output of the block a write for `lifecycle_id`
+/// changed, or of every block when no block has that id.
+pub fn syncCommandOutputBlockForLifecycle(
+    shell: anytype,
+    alloc: Allocator,
+    lifecycle_id: ?types.ToolLifecycleId,
+) !bool {
+    if (lifecycle_id != null) {
+        if (commandOutputBlockIndexForLifecycle(shell, lifecycle_id)) |block_index| {
+            return syncCommandOutputBlock(shell, alloc, block_index);
+        }
+    }
+    return syncCommandOutputBlockEntries(shell, alloc);
+}
+
+fn syncBlockEntries(
+    shell: anytype,
+    alloc: Allocator,
+    block: CommandOutputBlock,
+    process_presentation: ?types.CommandProcessPresentation,
+    entry_indices: *const std.AutoHashMapUnmanaged(u32, usize),
+) !bool {
+    if (builtin.is_test) synced_block_renders_for_test += 1;
+    var projection = try renderCompactCommandOutputWithProcessPresentation(
+        alloc,
+        block,
+        shell.command_output_render,
+        syncCols(shell),
+        process_presentation,
+    );
+    defer projection.deinit(alloc);
+    var changed = false;
+    for (block.lines.items, 0..) |_, line_index| {
+        const entry_id = commandOutputLineEntryId(block, line_index) orelse continue;
+        changed = try syncCommandOutputEntry(shell, alloc, projection, entry_id, entry_indices) or changed;
+    }
+    for (block.pruned_ranges.items) |range| {
+        changed = try syncCommandOutputEntry(shell, alloc, projection, range.anchor_entry_id, entry_indices) or changed;
+    }
+    return changed;
+}
+
+fn syncCols(shell: anytype) u16 {
+    return if (shell.layout.cols > 0) shell.layout.cols else 80;
+}
+
+/// The index of each raw entry, by id; the first entry with an id wins.
+fn rawEntryIndices(shell: anytype, alloc: Allocator) !std.AutoHashMapUnmanaged(u32, usize) {
+    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    errdefer entry_indices.deinit(alloc);
     for (shell.notebook.entries.items, 0..) |entry, index| {
         if (entry != .raw_bytes) continue;
         const result = try entry_indices.getOrPut(alloc, entry.raw_bytes.id);
         if (!result.found_existing) result.value_ptr.* = index;
     }
+    return entry_indices;
+}
+
+/// The index of each raw entry `block` writes, found from the newest entry
+/// back, which is where the entries of the block a write changed are. Entry
+/// ids are unique, so this finds the entries `rawEntryIndices` finds.
+fn blockEntryIndices(shell: anytype, alloc: Allocator, block: CommandOutputBlock) !std.AutoHashMapUnmanaged(u32, usize) {
+    var wanted: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer wanted.deinit(alloc);
+    for (block.lines.items, 0..) |_, line_index| {
+        const entry_id = commandOutputLineEntryId(block, line_index) orelse continue;
+        try wanted.put(alloc, entry_id, {});
+    }
+    for (block.pruned_ranges.items) |range| try wanted.put(alloc, range.anchor_entry_id, {});
+
+    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    errdefer entry_indices.deinit(alloc);
+    var index = shell.notebook.entries.items.len;
+    while (index > 0 and entry_indices.count() < wanted.count()) {
+        index -= 1;
+        const entry = shell.notebook.entries.items[index];
+        if (entry != .raw_bytes or !wanted.contains(entry.raw_bytes.id)) continue;
+        try entry_indices.put(alloc, entry.raw_bytes.id, index);
+    }
+    return entry_indices;
+}
+
+/// The oracle for a sync of one block: every block's entries already show
+/// what a sync of every block would write. A mismatch fails a test.
+fn expectEveryBlockSynced(shell: anytype, alloc: Allocator) !void {
+    var entry_indices = try rawEntryIndices(shell, alloc);
+    defer entry_indices.deinit(alloc);
     var process_index = try processPresentationIndexOf(shell, alloc);
     defer process_index.deinit(alloc);
-    for (shell.notebook.command_output_blocks.items) |block| {
+    for (shell.notebook.command_output_blocks.items, 0..) |block, block_index| {
         var projection = try renderCompactCommandOutputWithProcessPresentation(
             alloc,
             block,
             shell.command_output_render,
-            cols,
+            syncCols(shell),
             process_index.forBlock(block),
         );
         defer projection.deinit(alloc);
         for (block.lines.items, 0..) |_, line_index| {
             const entry_id = commandOutputLineEntryId(block, line_index) orelse continue;
-            changed = try syncCommandOutputEntry(
-                shell,
-                alloc,
-                projection,
-                entry_id,
-                &entry_indices,
-            ) or changed;
+            try expectEntrySynced(shell, projection, entry_id, &entry_indices, block_index);
         }
         for (block.pruned_ranges.items) |range| {
-            changed = try syncCommandOutputEntry(
-                shell,
-                alloc,
-                projection,
-                range.anchor_entry_id,
-                &entry_indices,
-            ) or changed;
+            try expectEntrySynced(shell, projection, range.anchor_entry_id, &entry_indices, block_index);
         }
     }
-    return changed;
+}
+
+fn expectEntrySynced(
+    shell: anytype,
+    projection: CommandOutputProjection,
+    entry_id: u32,
+    entry_indices: *const std.AutoHashMapUnmanaged(u32, usize),
+    block_index: usize,
+) !void {
+    const entry_index = entry_indices.get(entry_id) orelse return;
+    const raw = shell.notebook.entries.items[entry_index].raw_bytes;
+    const desired = projection.bytesForEntry(entry_id) orelse "";
+    if (raw.class == .command_output and std.mem.eql(u8, raw.bytes, desired)) return;
+    debug_trace.logf(
+        "command_output",
+        "one block sync oracle mismatch block={d} entry_id={d} class={s} bytes={d} want_bytes={d}",
+        .{ block_index, entry_id, @tagName(raw.class), raw.bytes.len, desired.len },
+    );
+    return error.TranscriptOracleMismatch;
 }
 
 fn syncCommandOutputEntry(
