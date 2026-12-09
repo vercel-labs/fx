@@ -631,8 +631,6 @@ const test_load_wait_limit_ms: i64 = 3_000;
 /// its load.
 const gated_catalog_hold_limit_ms: i64 = 2 * test_load_wait_limit_ms;
 
-/// Waits until `load` ended, for at most `test_load_wait_limit_ms`. Returns
-/// whether it ended.
 /// Whether `load` is still on `resolver`'s list of loads left for other
 /// access. Compares addresses only, so `load` may be freed.
 fn abandonedHoldsForTest(resolver: *const CapabilityResolver, load: *const CatalogLoad) bool {
@@ -643,6 +641,8 @@ fn abandonedHoldsForTest(resolver: *const CapabilityResolver, load: *const Catal
     return false;
 }
 
+/// Waits until `load` ended, for at most `test_load_wait_limit_ms`. Returns
+/// whether it ended.
 fn loadEndedForTest(load: *CatalogLoad) bool {
     const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_load_wait_limit_ms), .clock = .awake } };
     // A plain test thread is never cancelled, and a timeout leaves the
