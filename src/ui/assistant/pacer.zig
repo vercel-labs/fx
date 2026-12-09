@@ -154,17 +154,47 @@ pub const SgrState = struct {
     /// with its original bytes.
     const Foreground = enum { none, inline_code, link, other };
 
+    /// The attributes, by field name, with the code that turns each on.
+    const attribute_opens = .{
+        .{ "bold", "\x1b[1m" },
+        .{ "dim", "\x1b[2m" },
+        .{ "italic", "\x1b[3m" },
+        .{ "underline", "\x1b[4m" },
+        .{ "blink", "\x1b[5m" },
+        .{ "reverse", "\x1b[7m" },
+        .{ "conceal", "\x1b[8m" },
+        .{ "strike", "\x1b[9m" },
+    };
+
     bold: bool = false,
     dim: bool = false,
     italic: bool = false,
     underline: bool = false,
+    blink: bool = false,
+    reverse: bool = false,
+    conceal: bool = false,
     strike: bool = false,
     fg: Foreground = .none,
     fg_buf: [shared_theme.max_restorable_open_bytes]u8 = undefined,
     fg_len: u8 = 0,
+    /// The attributes the text turned off after its foreground opened, so
+    /// a theme slot's restore leaves them off (`writeSlotOpens`).
+    ended_since_foreground: struct {
+        bold: bool = false,
+        dim: bool = false,
+        italic: bool = false,
+        underline: bool = false,
+        blink: bool = false,
+        reverse: bool = false,
+        conceal: bool = false,
+        strike: bool = false,
+    } = .{},
 
     pub fn isActive(self: SgrState) bool {
-        return self.bold or self.dim or self.italic or self.underline or self.strike or self.fg != .none;
+        inline for (attribute_opens) |attribute| {
+            if (@field(self, attribute[0])) return true;
+        }
+        return self.fg != .none;
     }
 
     /// Update based on a complete ANSI sequence (including `\x1b[` prefix and
@@ -174,7 +204,7 @@ pub const SgrState = struct {
         const body = sgrBody(seq) orelse return;
         switch (self.applyParameters(body)) {
             .kept, .ended => {},
-            .set => |parameters| self.setForeground(parameters),
+            .set => |parameters| self.setForeground(parameters, seq),
         }
     }
 
@@ -206,15 +236,44 @@ pub const SgrState = struct {
                 2 => self.dim = true,
                 3 => self.italic = true,
                 4 => self.underline = true,
+                5 => self.blink = true,
+                7 => self.reverse = true,
+                8 => self.conceal = true,
                 9 => self.strike = true,
                 22 => {
                     self.bold = false;
                     self.dim = false;
+                    self.ended_since_foreground.bold = true;
+                    self.ended_since_foreground.dim = true;
                 },
-                23 => self.italic = false,
-                24 => self.underline = false,
-                29 => self.strike = false,
-                30...37, 90...97 => change = .{ .set = param },
+                23 => {
+                    self.italic = false;
+                    self.ended_since_foreground.italic = true;
+                },
+                24 => {
+                    self.underline = false;
+                    self.ended_since_foreground.underline = true;
+                },
+                25 => {
+                    self.blink = false;
+                    self.ended_since_foreground.blink = true;
+                },
+                27 => {
+                    self.reverse = false;
+                    self.ended_since_foreground.reverse = true;
+                },
+                28 => {
+                    self.conceal = false;
+                    self.ended_since_foreground.conceal = true;
+                },
+                29 => {
+                    self.strike = false;
+                    self.ended_since_foreground.strike = true;
+                },
+                30...37, 90...97 => {
+                    change = .{ .set = param };
+                    self.ended_since_foreground = .{};
+                },
                 39 => {
                     self.fg = .none;
                     change = .ended;
@@ -239,7 +298,10 @@ pub const SgrState = struct {
                             index += 1;
                         }
                     }
-                    if (value == 38) change = .{ .set = color };
+                    if (value == 38) {
+                        change = .{ .set = color };
+                        self.ended_since_foreground = .{};
+                    }
                 },
                 else => {},
             }
@@ -247,22 +309,33 @@ pub const SgrState = struct {
         return change;
     }
 
-    /// Tracks the foreground that `parameters`, an SGR's color parameters
-    /// alone, open: a theme slot when they open its color, or else their own
-    /// bytes. A slot matches on its color alone, so a user style that also
-    /// sets bold, such as `ESC[1;38;5;141m`, is still that slot and retints
-    /// when the theme changes. One too long to keep leaves no foreground, so
-    /// a row never opens a color its text did not set.
-    fn setForeground(self: *SgrState, parameters: []const u8) void {
+    /// Tracks the foreground that `parameters`, the color parameters of
+    /// `sequence`, open: a theme slot when `sequence` is that slot's own
+    /// escape; else a slot when they open its color, so a user style that
+    /// also sets bold, such as `ESC[1;38;5;141m`, is still that slot and
+    /// retints when the theme changes; or else their own bytes. Two slots
+    /// with one color tell apart by their whole escapes first. One too long
+    /// to keep leaves no foreground, so a row never opens a color its text
+    /// did not set.
+    fn setForeground(self: *SgrState, parameters: []const u8, sequence: []const u8) void {
+        const theme = shared_theme.current();
+        if (std.mem.eql(u8, sequence, theme.inline_code_open)) {
+            self.fg = .inline_code;
+            return;
+        }
+        if (std.mem.eql(u8, sequence, theme.link_style)) {
+            self.fg = .link;
+            return;
+        }
         var open: [shared_theme.max_restorable_open_bytes]u8 = undefined;
         const bytes = std.mem.print(&open, "\x1b[{s}m", .{parameters}) catch {
             self.fg = .none;
             return;
         };
-        var slot: [shared_theme.max_restorable_open_bytes]u8 = undefined;
-        if (std.mem.eql(u8, bytes, slotForeground(shared_theme.current().inline_code_open, &slot))) {
+        var color: [shared_theme.max_restorable_open_bytes]u8 = undefined;
+        if (std.mem.eql(u8, bytes, readSlot(theme.inline_code_open, &color).color)) {
             self.fg = .inline_code;
-        } else if (std.mem.eql(u8, bytes, slotForeground(shared_theme.current().link_style, &slot))) {
+        } else if (std.mem.eql(u8, bytes, readSlot(theme.link_style, &color).color)) {
             self.fg = .link;
         } else {
             @memcpy(self.fg_buf[0..bytes.len], bytes);
@@ -272,48 +345,55 @@ pub const SgrState = struct {
     }
 
     /// Serialize open codes for the currently-active attributes into `buf`.
-    /// Returns the number of bytes written. The caller sizes `buf` for five
-    /// 4-byte attribute opens plus the active foreground open (bounded at 24
-    /// bytes); an oversized open is truncated by the bounds check, degrading
-    /// restore to pre-fix behavior rather than corrupting the frame.
+    /// Returns the number of bytes written. The caller sizes `buf` for the
+    /// eight 4-byte attribute opens plus the active foreground open (bounded
+    /// at `shared_theme.max_restorable_open_bytes`); an oversized open is
+    /// truncated by the bounds check, degrading restore to pre-fix behavior
+    /// rather than corrupting the frame.
     pub fn writeOpens(self: SgrState, buf: []u8) usize {
         var n: usize = 0;
-        const append = struct {
-            fn f(dst: []u8, pos: *usize, src: []const u8) void {
-                if (pos.* + src.len <= dst.len) {
-                    @memcpy(dst[pos.* .. pos.* + src.len], src);
-                    pos.* += src.len;
-                }
-            }
-        }.f;
-        if (self.bold) append(buf, &n, "\x1b[1m");
-        if (self.dim) append(buf, &n, "\x1b[2m");
-        if (self.italic) append(buf, &n, "\x1b[3m");
-        if (self.underline) append(buf, &n, "\x1b[4m");
-        if (self.strike) append(buf, &n, "\x1b[9m");
-        // A slot restores its color alone, from the active theme, so an
-        // attribute the slot sets and the text ended stays off.
-        var slot: [shared_theme.max_restorable_open_bytes]u8 = undefined;
+        inline for (attribute_opens) |attribute| {
+            if (@field(self, attribute[0])) appendOpen(buf, &n, attribute[1]);
+        }
         switch (self.fg) {
             .none => {},
-            .inline_code => append(buf, &n, slotForeground(shared_theme.current().inline_code_open, &slot)),
-            .link => append(buf, &n, slotForeground(shared_theme.current().link_style, &slot)),
-            .other => append(buf, &n, self.fg_buf[0..self.fg_len]),
+            .inline_code => n += self.writeSlotOpens(shared_theme.current().inline_code_open, buf[n..]),
+            .link => n += self.writeSlotOpens(shared_theme.current().link_style, buf[n..]),
+            .other => appendOpen(buf, &n, self.fg_buf[0..self.fg_len]),
         }
         return n;
     }
 
-    /// The foreground open that `style`, a theme slot's escapes, leaves,
-    /// built from its own color parameters as `setForeground` builds one:
-    /// `ESC[38;5;141m` for `ESC[1;38;5;141m`. Empty when the slot sets no
-    /// foreground, or when one of its escapes is no SGR.
-    fn slotForeground(style: []const u8, buf: *[shared_theme.max_restorable_open_bytes]u8) []const u8 {
+    /// Writes the active theme's `style` for the tracked slot: the attributes
+    /// it sets that are not open already and that the text did not turn off
+    /// after the slot opened, then its color. So an attribute-only slot still
+    /// restores, and an attribute that the slot sets and the text ended
+    /// stays off.
+    fn writeSlotOpens(self: SgrState, style: []const u8, buf: []u8) usize {
+        var color: [shared_theme.max_restorable_open_bytes]u8 = undefined;
+        const slot = readSlot(style, &color);
+        var missing: SgrState = .{};
+        inline for (attribute_opens) |attribute| {
+            const name = attribute[0];
+            @field(missing, name) = @field(slot.attributes, name) and !@field(self, name) and !@field(self.ended_since_foreground, name);
+        }
+        var n = missing.writeOpens(buf);
+        appendOpen(buf, &n, slot.color);
+        return n;
+    }
+
+    /// What `style`, a theme slot's escapes, sets: its attributes, and its
+    /// foreground open built from its own color parameters as
+    /// `setForeground` builds one, `ESC[38;5;141m` for `ESC[1;38;5;141m`.
+    /// The color is empty when the slot sets none; both are empty when one
+    /// of its escapes is no SGR.
+    fn readSlot(style: []const u8, buf: *[shared_theme.max_restorable_open_bytes]u8) struct { attributes: SgrState, color: []const u8 } {
         var scratch: SgrState = .{};
         var foreground: ?[]const u8 = null;
         var index: usize = 0;
         while (index < style.len) {
-            const end = (std.mem.findScalarPos(u8, style, index, 'm') orelse return "") + 1;
-            const body = sgrBody(style[index..end]) orelse return "";
+            const end = (std.mem.findScalarPos(u8, style, index, 'm') orelse return .{ .attributes = .{}, .color = "" }) + 1;
+            const body = sgrBody(style[index..end]) orelse return .{ .attributes = .{}, .color = "" };
             switch (scratch.applyParameters(body)) {
                 .kept => {},
                 .ended => foreground = null,
@@ -321,8 +401,15 @@ pub const SgrState = struct {
             }
             index = end;
         }
-        const parameters = foreground orelse return "";
-        return std.mem.print(buf, "\x1b[{s}m", .{parameters}) catch "";
+        const parameters = foreground orelse return .{ .attributes = scratch, .color = "" };
+        return .{ .attributes = scratch, .color = std.mem.print(buf, "\x1b[{s}m", .{parameters}) catch "" };
+    }
+
+    fn appendOpen(dst: []u8, pos: *usize, src: []const u8) void {
+        if (pos.* + src.len <= dst.len) {
+            @memcpy(dst[pos.* .. pos.* + src.len], src);
+            pos.* += src.len;
+        }
     }
 };
 
@@ -1949,6 +2036,79 @@ test "a theme slot's color restores without an attribute the text ended" {
     try std.testing.expect(std.mem.find(u8, emitted, "\x1b[38;5;142mB") != null);
     try std.testing.expect(std.mem.find(u8, emitted, "\x1b[1m") == null);
     try std.testing.expect(std.mem.find(u8, emitted, "\x1b[1;") == null);
+}
+
+test "reverse, blink, and conceal restore with the color they came with" {
+    // From #4835's ship gate: the tracker kept only the color of
+    // `ESC[7;31m`, so the next row lost the reverse video, and a link slot
+    // that sets reverse, blink, or conceal lost it after a theme change.
+    var sgr: SgrState = .{};
+    var opens: [64]u8 = undefined;
+    sgr.apply("\x1b[7;31m");
+    try std.testing.expectEqualStrings("\x1b[7m\x1b[31m", opens[0..sgr.writeOpens(&opens)]);
+    sgr.apply("\x1b[5;8m");
+    try std.testing.expectEqualStrings("\x1b[5m\x1b[7m\x1b[8m\x1b[31m", opens[0..sgr.writeOpens(&opens)]);
+    sgr.apply("\x1b[27;25;28m");
+    try std.testing.expectEqualStrings("\x1b[31m", opens[0..sgr.writeOpens(&opens)]);
+
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "7", "5", "8" }) |code| {
+        errdefer std.debug.print("code {s}\n", .{code});
+        var before = shared_theme.fx_dark;
+        var after = shared_theme.fx_light;
+        const before_link = try std.mem.concat(alloc, u8, &.{ "\x1b[", code, ";38;5;141m" });
+        defer alloc.free(before_link);
+        const after_link = try std.mem.concat(alloc, u8, &.{ "\x1b[", code, ";38;5;142m" });
+        defer alloc.free(after_link);
+        before.link_style = before_link;
+        after.link_style = after_link;
+        const first = try std.mem.concat(alloc, u8, &.{ before_link, "A" });
+        defer alloc.free(first);
+        const emitted = try emittedAfterLiveFlip(alloc, before, after, first);
+        defer alloc.free(emitted);
+        const attribute = try std.mem.concat(alloc, u8, &.{ "\x1b[", code, "m" });
+        defer alloc.free(attribute);
+        try std.testing.expect(std.mem.find(u8, emitted, attribute) != null);
+        try std.testing.expect(std.mem.find(u8, emitted, "\x1b[38;5;142mB") != null);
+    }
+}
+
+test "two theme slots with one color each keep their own retint" {
+    // From #4835's ship gate: a link and an inline code style that share a
+    // color, one of them with bold, matched the slot checked first, so a
+    // link took the inline code's new color after a theme change.
+    const alloc = std.testing.allocator;
+    const Case = struct { link: [2][]const u8, code: [2][]const u8, text: []const u8, new: []const u8, wrong: []const u8 };
+    for ([_]Case{
+        .{ .link = .{ "\x1b[38;5;141m", "\x1b[38;5;200m" }, .code = .{ "\x1b[1;38;5;141m", "\x1b[1;38;5;142m" }, .text = "\x1b[38;5;141mA", .new = "38;5;200", .wrong = "38;5;142" },
+        .{ .link = .{ "\x1b[1;38;5;141m", "\x1b[1;38;5;142m" }, .code = .{ "\x1b[38;5;141m", "\x1b[38;5;200m" }, .text = "\x1b[1;38;5;141mA", .new = "38;5;142", .wrong = "38;5;200" },
+    }) |case| {
+        errdefer std.debug.print("text {s}\n", .{case.text[1..]});
+        var before = shared_theme.fx_dark;
+        var after = shared_theme.fx_light;
+        before.link_style = case.link[0];
+        after.link_style = case.link[1];
+        before.inline_code_open = case.code[0];
+        after.inline_code_open = case.code[1];
+        const emitted = try emittedAfterLiveFlip(alloc, before, after, case.text);
+        defer alloc.free(emitted);
+        try std.testing.expect(std.mem.find(u8, emitted, case.new) != null);
+        try std.testing.expect(std.mem.find(u8, emitted, case.wrong) == null);
+    }
+}
+
+test "a link that a theme change gives a slot with no color restores its attributes" {
+    // From #4835's ship gate: the restore wrote only the slot's color, so a
+    // link whose new slot is `ESC[1m` lost its bold.
+    const alloc = std.testing.allocator;
+    var before = shared_theme.fx_dark;
+    var after = shared_theme.fx_light;
+    before.link_style = "\x1b[38;5;141m";
+    after.link_style = "\x1b[1m";
+    const emitted = try emittedAfterLiveFlip(alloc, before, after, "\x1b[38;5;141mA");
+    defer alloc.free(emitted);
+    try std.testing.expect(std.mem.find(u8, emitted, "\x1b[1mB") != null);
+    try std.testing.expect(std.mem.find(u8, emitted, "141") == null);
 }
 
 test "theme change retints queued custom inline code and links to their own colors" {
