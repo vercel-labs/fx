@@ -2436,7 +2436,7 @@ function cpuSeconds(pid: number): number {
     const fields = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ");
     return (Number(fields[11]) + Number(fields[12])) / 100;
   } catch {
-    const time = execFileSync("ps", ["-o", "time=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    const time = execFileSync("ps", ["-o", "time=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
     return time.split(":").reduce((total, part) => total * 60 + Number(part), 0);
   }
 }
@@ -2467,7 +2467,7 @@ function setPaneWindow(paneTty: string, cols: number, rows: number) {
 /// The fx process the pane started: the pane's own process runs fx's
 /// command line, so fx may be its child.
 function fxProcessUnder(panePid: number): number {
-  const rows = execFileSync("ps", ["-A", "-o", "pid=,ppid=,comm="], { encoding: "utf8" })
+  const rows = execFileSync("ps", ["-A", "-o", "pid=,ppid=,comm="], { encoding: "utf8", timeout: 10_000 })
     .split("\n")
     .map((line) => line.trim().split(/\s+/))
     .filter((cols) => cols.length >= 3)

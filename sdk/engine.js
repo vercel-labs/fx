@@ -29,6 +29,7 @@ const maxUrlBytes = 16 * 1024;
 const unfinishedToolOutput = "fx stopped while this tool was running, so it may have partly run. Check its effects before running it again.";
 const maxModelCatalogBytes = 4 * 1024 * 1024;
 const maxModelCatalogEntries = 10_000;
+const chatModelTypes = new Set(["language", "router"]);
 const transportActivityIntervalMs = 250;
 const maxUnreadEventBytes = 1024 * 1024;
 const maxUnreadEvents = 256;
@@ -668,7 +669,7 @@ export async function listModels(options = {}) {
   const ids = new Set();
   for (const entry of catalog.data) {
     if (!entry || typeof entry !== "object") continue;
-    if (typeof entry.type === "string" && entry.type.toLowerCase() !== "language") continue;
+    if (typeof entry.type === "string" && !chatModelTypes.has(entry.type.toLowerCase())) continue;
     if (typeof entry.id !== "string" || entry.id.length === 0) continue;
     if (encoder.encode(entry.id).length > maxModelBytes) continue;
     ids.add(entry.id);

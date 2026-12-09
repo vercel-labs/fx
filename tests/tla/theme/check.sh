@@ -5,9 +5,11 @@
 #
 # design-a.cfg, the code, and design-b.cfg must pass, each on both terminal
 # kinds (the fx app's, and tmux, which derives its color-scheme report from
-# the pane's background); they take about 5 minutes each. Each current-*.cfg is a
-# naive design that breaks a rule, and each mutant-*.cfg plants one bug in
-# design A that its rule must catch. The simulate-*.cfg configs run random
+# the pane's background); they take about 5 and 6 minutes. Each current-*.cfg
+# is a naive design that breaks a rule, and each mutant-*.cfg plants one bug in
+# design A that its rule must catch. witness-echo-after-release.cfg shows a
+# case that stays open: tmux's echo of a color fx already gave back, read
+# while a query tmux never answers waits. The simulate-*.cfg configs run random
 # behaviors of design A with and without faults; SIM_RUNS sets how many
 # (default 20000).
 #
@@ -28,11 +30,14 @@ TerminalColors current-program-mode OneMode
 TerminalColors mutant-no-exit-reset GivesBack
 TerminalColors mutant-no-suspend-reset GivesBack
 TerminalColors mutant-no-switch-reset GivesBack
+TerminalColors mutant-no-reset-after-ris GivesBack
 TerminalColors mutant-echo NoOwnEcho
 TerminalColors mutant-tag-at-reply NoOwnEcho
 TerminalColors mutant-no-resend Shows
 TerminalColors mutant-tmux-reports NoOwnEcho
+TerminalColors mutant-echo-waits NoOwnEcho
 TerminalColors mutant-no-read-on-release Follows
+TerminalColors witness-echo-after-release NoOwnEcho
 TerminalColors simulate-ideal simulate $sim
 TerminalColors simulate-nonideal simulate $sim
 CHECKS
