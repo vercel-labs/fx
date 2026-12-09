@@ -34,8 +34,10 @@
 //! after the save is stopped at once. A child that must outlive fx, the
 //! shared MCP owner and the MCP stop helper, starts through
 //! `spawnOutliving`: it holds and is refused the same way, and is not
-//! listed. scripts/check-process-door-boundary.sh refuses a start anywhere
-//! else.
+//! listed. An owner's pid is kept only so that `reapOutliving` waits for it
+//! if it exits while fx lives; the stop helper's is not kept, because its
+//! owner may still signal that pid. scripts/check-process-door-boundary.sh refuses a
+//! start anywhere else.
 //!
 //! `run` runs a child the way `std.process.run` does, but in a process group
 //! of its own, so nothing the child starts outlives the run: when the run
@@ -57,6 +59,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
 const close_latch = @import("close_latch.zig");
+const child_wait = @import("child_wait.zig");
 
 /// The `std.process.RunOptions` fields that fx's callers set.
 pub const Options = struct {
@@ -299,12 +302,80 @@ pub const Outlives = enum {
 
 /// Starts a child that must outlive fx, as `std.process.spawn` does. It
 /// holds from a close's save as `spawn` does, and is not listed, so no stop
-/// reaches it.
+/// reaches it. An owner's pid is kept for `reapOutliving`, which waits for it
+/// if it exits while fx lives; the caller never waits for it. The stop
+/// helper's is not: its owner, `src/mcp/io/process.zig` `tell`, sends SIGKILL
+/// to its pid, and a reaped pid can belong to another process by then, while
+/// an unreaped zombie keeps its pid.
 pub fn spawnOutliving(io: std.Io, options: std.process.SpawnOptions, why: Outlives) std.process.SpawnError!std.process.Child {
     try takeStart();
     defer endStart();
     debug_trace.logf("process_group", "start kind=outliving reason={s}", .{@tagName(why)});
-    return std.process.spawn(io, options);
+    const child = try std.process.spawn(io, options);
+    if (why == .mcp_owner) if (child.id) |pid| keepOutliving(&outliving, pid, why);
+    return child;
+}
+
+/// The most owners `spawnOutliving` keeps at once, with room for owners that
+/// exit while fx lives.
+pub const max_outliving = 16;
+
+/// The children `spawnOutliving` started that fx has not reaped, by pid; 0 is
+/// a free slot. Only the one `reapOutliving` that runs clears a slot.
+var outliving: [max_outliving]std.atomic.Value(std.posix.pid_t) = @splat(.init(0));
+var outliving_reaping: std.atomic.Value(bool) = .init(false);
+
+/// Reaps each child `spawnOutliving` started that has exited, so none stays
+/// a zombie while fx lives (`RULES.md` R3.9). It never blocks, so any thread
+/// may call it: one that finds another call running returns at once, as that
+/// call waits for every kept child.
+pub fn reapOutliving() void {
+    if (comptime can_start) reapOutlivingNow();
+}
+
+fn reapOutlivingNow() void {
+    if (outliving_reaping.swap(true, .acquire)) return;
+    defer outliving_reaping.store(false, .release);
+    var system: child_wait.SystemWaitpid = .{};
+    reapKept(&outliving, &system);
+}
+
+/// Puts `pid` in a free slot of `table`. With none free it keeps no record
+/// and says so: that child, should it exit while fx lives, stays a zombie
+/// until fx exits.
+fn keepOutliving(table: []std.atomic.Value(std.posix.pid_t), pid: std.posix.pid_t, why: Outlives) void {
+    for (table) |*slot| {
+        if (slot.cmpxchgStrong(0, pid, .acq_rel, .monotonic) == null) return;
+    }
+    debug_trace.logf("process_group", "outliving child not kept reason=every slot is taken pid={d} kind={s}", .{ pid, @tagName(why) });
+}
+
+/// One non-blocking wait for each kept child (`child_wait.pollExit`): one
+/// that exited, or that is no longer fx's child, leaves its slot.
+/// `waiter.waitpid` makes one call; tests pass a fake.
+fn reapKept(table: []std.atomic.Value(std.posix.pid_t), waiter: anytype) void {
+    for (table) |*slot| {
+        const pid = slot.load(.acquire);
+        if (pid == 0) continue;
+        var status: c_int = undefined;
+        switch (child_wait.pollExit(pid, &status, waiter)) {
+            .still_running => {},
+            .exited, .failed => slot.store(0, .release),
+        }
+    }
+}
+
+/// Test-only: the pids `spawnOutliving` keeps now, in `out`.
+pub fn outlivingForTest(out: *[max_outliving]std.posix.pid_t) []std.posix.pid_t {
+    if (comptime !builtin.is_test) @compileError("outlivingForTest is test-only");
+    var count: usize = 0;
+    for (&outliving) |*slot| {
+        const pid = slot.load(.acquire);
+        if (pid == 0) continue;
+        out[count] = pid;
+        count += 1;
+    }
+    return out[0..count];
 }
 
 /// Runs a child as `std.process.run` does with `options`, through `spawn`:
@@ -1219,4 +1290,128 @@ test "a full list refuses a start before it spawns" {
     defer for (filled[0..count]) |slot| release(slot);
     try std.testing.expect(!hasRoom());
     try std.testing.expectError(error.TooManyChildren, spawn(std.testing.io, sleeperOptions(0), .{}));
+}
+
+/// Replays each of pids 1 to 4 its own waitpid replies and counts its calls.
+/// Past a pid's replies it reports ECHILD, so a loop that asks too often
+/// shows in `calls`.
+const FakeOutlivingWaitpid = struct {
+    replies: [5][]const child_wait.WaitpidResult,
+    calls: [5]usize = @splat(0),
+
+    pub fn waitpid(self: *FakeOutlivingWaitpid, pid: std.posix.pid_t, _: *c_int) child_wait.WaitpidResult {
+        const index: usize = @intCast(pid);
+        self.calls[index] += 1;
+        const replies = self.replies[index];
+        if (self.calls[index] > replies.len) return .{ .waited = -1, .err = .CHILD };
+        return replies[self.calls[index] - 1];
+    }
+};
+
+fn keptPids(table: []const std.atomic.Value(std.posix.pid_t), out: []std.posix.pid_t) []std.posix.pid_t {
+    for (table, out) |*slot, *pid| pid.* = slot.load(.acquire);
+    return out[0..table.len];
+}
+
+test "reaping outliving children keeps the running ones and frees the slot of each that exited or is not fx's" {
+    const running: child_wait.WaitpidResult = .{ .waited = 0, .err = .SUCCESS };
+    const interrupted: child_wait.WaitpidResult = .{ .waited = -1, .err = .INTR };
+    var fake = FakeOutlivingWaitpid{ .replies = .{
+        &.{},
+        &.{ interrupted, running },
+        &.{.{ .waited = 2, .err = .SUCCESS }},
+        &.{.{ .waited = -1, .err = .CHILD }},
+        &.{ interrupted, .{ .waited = 4, .err = .SUCCESS } },
+    } };
+    var table: [5]std.atomic.Value(std.posix.pid_t) = .{ .init(1), .init(0), .init(2), .init(3), .init(4) };
+
+    reapKept(&table, &fake);
+
+    var out: [5]std.posix.pid_t = undefined;
+    try std.testing.expectEqualSlices(std.posix.pid_t, &.{ 1, 0, 0, 0, 0 }, keptPids(&table, &out));
+    // One question each, and one more after each interrupted one.
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2, 1, 1, 2 }, &fake.calls);
+    // A free slot is never asked about, and a second pass asks only pid 1.
+    reapKept(&table, &fake);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 3, 1, 1, 2 }, &fake.calls);
+}
+
+test "an outliving child goes in a free slot, and a full table keeps no record and says so" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "process_group");
+
+    var table: [2]std.atomic.Value(std.posix.pid_t) = .{ .init(5), .init(0) };
+    keepOutliving(&table, 6, .mcp_owner);
+    keepOutliving(&table, 7, .mcp_stop_helper);
+
+    var out: [2]std.posix.pid_t = undefined;
+    try std.testing.expectEqualSlices(std.posix.pid_t, &.{ 5, 6 }, keptPids(&table, &out));
+    var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer trace_file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "outliving child not kept reason=every slot is taken pid=7 kind=mcp_stop_helper") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "pid=6") == null);
+}
+
+test "a stop helper is never kept for the reap, so the pid its owner may still kill stays its own" {
+    const io = std.testing.io;
+    const helper = try spawnOutliving(io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 }, .mcp_stop_helper);
+    const helper_pid = helper.id.?;
+    // Its own cleanup: the test waits for it, as nothing in fx does.
+    defer _ = std.c.waitpid(helper_pid, null, 0);
+    var kept: [max_outliving]std.posix.pid_t = undefined;
+    try std.testing.expect(std.mem.findScalar(std.posix.pid_t, outlivingForTest(&kept), helper_pid) == null);
+}
+
+test "an outliving child is reaped once it exits, and the reap never waits for one that runs" {
+    const io = std.testing.io;
+    const long = try spawnOutliving(io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 }, .mcp_owner);
+    const long_pid = long.id.?;
+    defer {
+        // Cleanup only: the sleeper may already be gone and reaped.
+        std.posix.kill(long_pid, .KILL) catch {};
+        _ = std.c.waitpid(long_pid, null, 0);
+    }
+    const short = try spawnOutliving(io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" }, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore, .pgid = 0 }, .mcp_owner);
+    const short_pid = short.id.?;
+    // The pipe ends when the short child exits.
+    const out = short.stdout.?;
+    var byte: [1]u8 = undefined;
+    while (std.c.read(out.handle, &byte, 1) != 0) {}
+    out.close(io);
+
+    var kept: [max_outliving]std.posix.pid_t = undefined;
+    try std.testing.expect(std.mem.findScalar(std.posix.pid_t, outlivingForTest(&kept), long_pid) != null);
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+    while (std.mem.findScalar(std.posix.pid_t, outlivingForTest(&kept), short_pid) != null) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() > deadline) return error.ChildNeverReaped;
+        const started = std.Io.Clock.awake.now(io).toMilliseconds();
+        reapOutliving();
+        // The sleeper still runs, so a reap that waited for it would take 30 s.
+        try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - started < 1_000);
+        // An exited child can be waited for a moment after its pipe ends.
+        std.Thread.yield() catch {};
+    }
+    // Nothing waits for it any more: a zombie would still answer.
+    const again = std.c.waitpid(short_pid, null, std.c.W.NOHANG);
+    try std.testing.expectEqual(@as(std.posix.pid_t, -1), again);
+    try std.testing.expectEqual(std.c.E.CHILD, std.c.errno(again));
+    try std.testing.expect(std.mem.findScalar(std.posix.pid_t, outlivingForTest(&kept), long_pid) != null);
+
+    try std.posix.kill(long_pid, .KILL);
+    while (std.mem.findScalar(std.posix.pid_t, outlivingForTest(&kept), long_pid) != null) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() > deadline) return error.ChildNeverReaped;
+        reapOutliving();
+        // A killed child can be waited for a moment after the signal.
+        std.Thread.yield() catch {};
+    }
 }

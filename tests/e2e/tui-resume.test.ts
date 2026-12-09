@@ -5039,7 +5039,12 @@ test.skipIf(!tmuxAvailable())(
       const contenderStdout = Buffer.concat(
         contenderFrames.filter((frame) => frame.kind === 1).map((frame) => frame.payload),
       ).toString("binary");
-      expect(contenderStdout).not.toContain("\x1b[?2026h");
+      // The launch cursor query (`cursor_probe.queryBytes(.ansi_tagged, true)`)
+      // wraps itself in a synchronized update, as frames are on here, and it
+      // is no frame.
+      const launchCursorQuery = "\x1b[?2026h\x1b7\x1b[1G\x1b[6n\x1b[2G\x1b[6n\x1b8\x1b[?2026l";
+      expect(contenderStdout.split(launchCursorQuery).length).toBeLessThanOrEqual(2);
+      expect(contenderStdout.replace(launchCursorQuery, "")).not.toContain("\x1b[?2026h");
       expect(contenderFrames.filter((frame) => frame.kind === 2)).toHaveLength(0);
 
       await owner.sendText("/quit");
@@ -7780,6 +7785,7 @@ function devNullFdCount(pid: number): number {
   const listing = execFileSync("lsof", ["-p", String(pid)], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    timeout: 10_000,
   });
   return listing.split("\n").filter((line) => line.trimEnd().endsWith(" /dev/null")).length;
 }
@@ -9143,6 +9149,235 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 3,
 );
+
+// An instance launched after the first runs its session's own preferences, so
+// the settings' model it takes for a session that saved none must stay a run
+// choice: the session keeps saving no model, and the fresh session `/new`
+// starts runs that model too.
+test.skipIf(!tmuxAvailable())(
+  "a later instance that resumes a session that saved no model keeps saving no model on /effort, and its /new runs the same model",
+  async () => {
+    const f = createConfiguredProviderFixture();
+    const stderrPath = join(f.home, "stderr.log");
+    let active: TmuxSession | null = null;
+    try {
+      Object.assign((f.settings.providers.remote.model_metadata as any)["remote-model"], { reasoning_efforts: { high: { reasoning_effort: "high" }, low: { reasoning_effort: "low" } } });
+      f.settings.provider = "remote";
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const made = await runFx(["ask", "--auto", "NOMODEL_INSTANCE_SESSION"], { cwd: f.workspace, env: { ...f.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+      expect(made.code).toBe(0);
+      const [target] = rootSessionIds(f.home);
+      const savedPrefs = (id: string) => {
+        try {
+          return endedLogLines(f.home, id).filter((line: any) => line.kind === "set" && line.key === "prefs").map((line: any) => line.value);
+        } catch {
+          return [];
+        }
+      };
+      expect(savedPrefs(target!).at(-1)?.model).toBe("(no model selected)");
+      (f.settings.models as Record<string, string>).remote = "remote-model";
+      f.settings.provider = "local";
+      f.save();
+
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: f.workspace, env: f.env, stderrPath, width: 120, height: 32 });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/launch");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      await active.sendText("/resume");
+      await waitForSessionPicker(active);
+      await active.sendLiteralText("NOMODEL_INSTANCE");
+      await active.waitForPane((pane) => {
+        const plain = stripAnsi(pane);
+        return /Sessions 1\b/.test(plain) && plain.includes("NOMODEL_INSTANCE_SESSION");
+      }, TIMEOUT);
+      await active.sendKeys("Enter");
+      await waitForSessionPickerClosed(active);
+      await active.sendText("RESUMED_IN_INSTANCE");
+      await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+      const resumedTurn = f.requests.at(-1)!;
+      expect({ model: resumedTurn.body.model, authorization: resumedTurn.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+
+      // A change that picks no model keeps the saved no model.
+      await active.sendText("/effort low");
+      await active.waitForText("Reasoning effort set to low for remote-model", TIMEOUT);
+      await active.waitForPane(() => savedPrefs(target!).at(-1)?.effort === "low", TIMEOUT);
+      expect(savedPrefs(target!).at(-1)?.model).toBe("(no model selected)");
+
+      // The fresh session keeps it as well, and runs the model the instance ran.
+      const before = new Set(rootSessionIds(f.home));
+      await active.sendText("/new");
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("AFTER_NEW_IN_INSTANCE");
+      await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+      const afterNew = f.requests.at(-1)!;
+      expect({ model: afterNew.body.model, authorization: afterNew.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(JSON.stringify(afterNew.body.messages)).toContain("AFTER_NEW_IN_INSTANCE");
+      expect(JSON.stringify(afterNew.body.messages)).not.toContain("RESUMED_IN_INSTANCE");
+      const fresh = rootSessionIds(f.home).find((id) => !before.has(id))!;
+      expect(savedPrefs(fresh).at(-1)).toMatchObject({ model: "(no model selected)", effort: "low" });
+      await active.sendText("/effort high");
+      await active.waitForText("Reasoning effort set to high for remote-model", TIMEOUT);
+      await active.waitForPane(() => savedPrefs(fresh).at(-1)?.effort === "high", TIMEOUT);
+      expect(savedPrefs(fresh).at(-1)?.model).toBe("(no model selected)");
+      expect(f.requests.filter((request) => request.body?.model === "(no model selected)")).toEqual([]);
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      if (active) await active.kill();
+      f.close();
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// The launch's --fast is a choice the resumed session keeps, so its resume
+// saves it, with the pair the session saved, not the instance's run model.
+test.skipIf(!tmuxAvailable())(
+  "a later instance launched with --fast that resumes a session that saved no model saves the fast choice with no model",
+  async () => {
+    const f = createConfiguredProviderFixture();
+    const stderrPath = join(f.home, "stderr.log");
+    let active: TmuxSession | null = null;
+    try {
+      f.settings.provider = "remote";
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const made = await runFx(["ask", "--auto", "NOMODEL_FAST_SESSION"], { cwd: f.workspace, env: { ...f.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+      expect(made.code).toBe(0);
+      const [target] = rootSessionIds(f.home);
+      const savedPrefs = () => {
+        try {
+          return endedLogLines(f.home, target!).filter((line: any) => line.kind === "set" && line.key === "prefs").map((line: any) => line.value);
+        } catch {
+          return [];
+        }
+      };
+      const savedBefore = savedPrefs().length;
+      (f.settings.models as Record<string, string>).remote = "remote-model";
+      f.settings.provider = "local";
+      f.save();
+
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --fast`, cwd: f.workspace, env: f.env, stderrPath, width: 120, height: 32 });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/launch");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/resume");
+      await waitForSessionPicker(active);
+      await active.sendLiteralText("NOMODEL_FAST");
+      await active.waitForPane((pane) => {
+        const plain = stripAnsi(pane);
+        return /Sessions 1\b/.test(plain) && plain.includes("NOMODEL_FAST_SESSION");
+      }, TIMEOUT);
+      await active.sendKeys("Enter");
+      await waitForSessionPickerClosed(active);
+      await active.sendText("RESUMED_FAST");
+      await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+      const resumedTurn = f.requests.at(-1)!;
+      expect({ model: resumedTurn.body.model, authorization: resumedTurn.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      const saved = savedPrefs();
+      expect(saved.length).toBeGreaterThan(savedBefore);
+      expect(saved.at(-1)).toMatchObject({ model: "(no model selected)", fast_mode: true });
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      if (active) await active.kill();
+      f.close();
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// FX_PROVIDER picks the provider and model this run uses, so a later
+// instance keeps running that pair across /new, as the first instance does,
+// whatever model the session it resumed saved.
+for (const saved of ["(no model selected)", "remote-model"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `a later instance under FX_PROVIDER that resumes a session that saved ${saved} keeps the FX_PROVIDER pair on /new`,
+    async () => {
+      const f = createConfiguredProviderFixture();
+      const stderrPath = join(f.home, "stderr.log");
+      let active: TmuxSession | null = null;
+      try {
+        f.settings.provider = "remote";
+        if (saved === "(no model selected)") delete (f.settings.models as Record<string, string>).remote;
+        f.save();
+        const env = saved === "(no model selected)" ? { ...f.env, FX_MODEL: "remote-model" } : f.env;
+        const made = await runFx(["ask", "--auto", "PROVIDER_PAIR_SESSION"], { cwd: f.workspace, env, timeoutMs: 20_000 });
+        expect(made.code).toBe(0);
+        const [target] = rootSessionIds(f.home);
+        const savedPrefs = (id: string) => {
+          try {
+            return endedLogLines(f.home, id).filter((line: any) => line.kind === "set" && line.key === "prefs").map((line: any) => line.value);
+          } catch {
+            return [];
+          }
+        };
+        expect(savedPrefs(target!).at(-1)?.model).toBe(saved);
+        f.settings.provider = "local";
+        f.save();
+        const turn = () => {
+          const request = f.requests.at(-1)!;
+          return { model: request.body.model, authorization: request.authorization };
+        };
+
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "local" }, stderrPath, width: 120, height: 32 });
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("/launch");
+        await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("/resume");
+        await waitForSessionPicker(active);
+        await active.sendLiteralText("PROVIDER_PAIR");
+        await active.waitForPane((pane) => {
+          const plain = stripAnsi(pane);
+          return /Sessions 1\b/.test(plain) && plain.includes("PROVIDER_PAIR_SESSION");
+        }, TIMEOUT);
+        await active.sendKeys("Enter");
+        await waitForSessionPickerClosed(active);
+        await active.sendText("RESUMED_UNDER_FX_PROVIDER");
+        await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+        expect(turn()).toEqual({ model: "local-model", authorization: null });
+
+        const before = new Set(rootSessionIds(f.home));
+        await active.sendText("/new");
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("AFTER_NEW_UNDER_FX_PROVIDER");
+        await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+        expect(turn()).toEqual({ model: "local-model", authorization: null });
+        // The fresh session saves the pair the one before it saved.
+        const fresh = rootSessionIds(f.home).find((id) => !before.has(id))!;
+        const freshSaved = savedPrefs(fresh).at(-1);
+        expect({ provider: freshSaved?.provider?.name ?? freshSaved?.provider, model: freshSaved?.model }).toEqual({ provider: "remote", model: saved });
+        expect(f.requests.filter((request) => request.body?.model === "(no model selected)")).toEqual([]);
+
+        await active.sendText("/quit");
+        expect(await active.waitForSessionEnd()).toBe(true);
+        await active.kill();
+        active = null;
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (active) await active.kill();
+        f.close();
+      }
+    },
+    TIMEOUT * 3,
+  );
+}
 
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g waits while a subagent works, then upgrades once it is done",
@@ -13100,6 +13335,10 @@ test.skipIf(!tmuxAvailable())(
         expect(filteredPicker).not.toContain(sessionId);
       }
       await active.sendKeys("Enter");
+      // The session works in workspace B, so the picker asks first, and n
+      // opens it here (D112).
+      await active.waitForText("Restart fx there?", TIMEOUT);
+      await active.sendLiteralText("n");
       const resumed = await waitForScrollback(active, workspaceBMarker);
       expect(resumed).toContain("* session resumed: Save the workspace B transcript.");
       expect(resumed).toContain(workspaceBMarker);
@@ -15815,7 +16054,7 @@ function waitForMarkerFile(path: string, timeoutMs = TIMEOUT): Promise<void> {
 
 function singleWrapperChildPid(session: TmuxSession): number {
   const wrapper = session.processPid();
-  const children = execFileSync("pgrep", ["-P", String(wrapper)], { encoding: "utf8" })
+  const children = execFileSync("pgrep", ["-P", String(wrapper)], { encoding: "utf8", timeout: 10_000 })
     .trim()
     .split("\n");
   if (children.length !== 1) throw new Error(`expected one child of wrapper ${wrapper}, saw ${children.length}`);
@@ -17914,8 +18153,8 @@ function writeGeminiSettings(home: string, workspaceCapture: boolean): void {
   );
 }
 
-// The variables these tests give fx. TmuxSession adds the rest of the
-// environment itself, so it gets only these.
+// The variables these tests give fx. TmuxSession and runFx add the rest of
+// the environment themselves, so they get only these.
 function geminiVars(home: string, baseUrl: string): Record<string, string> {
   return {
     HOME: home,
@@ -17928,10 +18167,6 @@ function geminiVars(home: string, baseUrl: string): Record<string, string> {
     FX_E2E_DISABLE_DOTENV: "1",
     NO_COLOR: "1",
   };
-}
-
-function geminiEnv(home: string, baseUrl: string): Record<string, string | undefined> {
-  return fxChildEnv(geminiVars(home, baseUrl));
 }
 
 async function launchGeminiFx(root: string, home: string, workspace: string, baseUrl: string, args: string, name: string) {
@@ -17963,7 +18198,7 @@ test.skipIf(!tmuxAvailable())(
       writeFileSync(image, TINY_PNG);
       const result = await runFx(["ask", "--image", image, "Describe this image"], {
         cwd: fixture.workspace,
-        env: geminiEnv(fixture.home, gemini.baseUrl),
+        env: geminiVars(fixture.home, gemini.baseUrl),
         timeoutMs: TIMEOUT,
       });
       expect(result.code).toBe(1);

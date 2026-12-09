@@ -237,9 +237,9 @@ class ReaderTests(unittest.TestCase):
         facts = zig_facts.read_text(source, code=True, strings=True)
         self.assertEqual(len(source), len(facts.strings))
         self.assertTrue(all(shown in (byte, " ") if byte != "\n" else shown == "\n" for byte, shown in zip(source, facts.strings)))
-        self.assertEqual(['"x // y"', "", "\\\\tmux ls", "", "", ""], [line.strip() for line in facts.strings.split("\n")])
+        self.assertEqual(['"x // y"', "", "\\\\tmux ls", "", "", ""], [line.strip() for line in zig_text.lines(facts.strings)])
         # The code view is its other side: no string, char, or comment.
-        self.assertEqual(["const a =         ;", "const b =", "", ";", "const c =    ;", ""], [line.rstrip() for line in facts.code.split("\n")])
+        self.assertEqual(["const a =         ;", "const b =", "", ";", "const c =    ;", ""], [line.rstrip() for line in zig_text.lines(facts.code)])
 
     def test_hex_escapes_are_bytes_as_zig_reads_them(self) -> None:
         self.assertEqual([(1, "\u00e9.zig")], self.read('const e = @import("\\xc3\\xa9.zig");\n'))
@@ -478,18 +478,23 @@ def annotated_facts(scope: ast.AST | None) -> set[str]:
 
 def reads_facts(node: ast.AST, map_names: set[str]) -> bool:
     """Whether `node` is what `zig_facts.read` gives, each path's Facts, or a
-    name bound to it."""
+    name bound to it. check_libfx_boundary's `facts_of` gives the same."""
     if isinstance(node, ast.Name):
         return node.id in map_names
-    return isinstance(node, ast.Call) and ast.unparse(node.func) == "zig_facts.read"
+    return isinstance(node, ast.Call) and ast.unparse(node.func) in ("zig_facts.read", "facts_of")
 
 
 def is_facts(node: ast.AST, facts_names: set[str], map_names: set[str]) -> bool:
     """Whether `node` is a `zig_facts.Facts`, or holds them for a loop: a
-    name bound to one, an item or a `.get` of what `zig_facts.read` gives, or
-    its `.values()` or `.items()`."""
+    name bound to one, a call of `zig_facts.read_text` or of a `.facts_of`
+    such as check_boundaries' `Tree.facts_of`, an item or a `.get` of what
+    `zig_facts.read` gives, or its `.values()` or `.items()`."""
     if isinstance(node, ast.Name):
         return node.id in facts_names
+    if isinstance(node, ast.Call) and ast.unparse(node.func) == "zig_facts.read_text":
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "facts_of":
+        return True
     if isinstance(node, ast.Subscript):
         return reads_facts(node.value, map_names)
     return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "values", "items") and reads_facts(node.func.value, map_names)
@@ -498,7 +503,7 @@ def is_facts(node: ast.AST, facts_names: set[str], map_names: set[str]) -> bool:
 def text_names_in(nodes: list[ast.AST], texts: set[str], facts: set[str], maps: set[str]) -> tuple[set[str], set[str], set[str]]:
     """The names that `nodes` bind to Zig text, to Facts, and to what
     `zig_facts.read` gives, from the names already known to hold each. The
-    `.code` of a Facts is Zig text."""
+    `.code` and `.strings` of a Facts are Zig text."""
     maps = names_bound_in(nodes, maps, reads_facts)
     facts = names_bound_in(nodes, facts, lambda node, names: is_facts(node, names, maps))
     texts = names_bound_in(nodes, texts, lambda node, names: zig_code(node, names, facts, maps))
@@ -507,8 +512,8 @@ def text_names_in(nodes: list[ast.AST], texts: set[str], facts: set[str], maps: 
 
 def zig_code(node: ast.AST, text_names: set[str], facts_names: set[str], map_names: set[str]) -> bool:
     """Whether `node` is Zig source as text (`is_zig_text`), or the `.code`
-    of a `zig_facts.Facts`."""
-    if isinstance(node, ast.Attribute) and node.attr == "code":
+    or `.strings` of a `zig_facts.Facts`."""
+    if isinstance(node, ast.Attribute) and node.attr in ("code", "strings"):
         return is_facts(node.value, facts_names, map_names)
     return is_zig_text(node, text_names)
 
@@ -657,10 +662,20 @@ class ZigTextTests(unittest.TestCase):
                 for key in read:
                     key.code.split("\\n")
                 zig_facts.read(root, paths)["b.zig"].code.split(sep="\\n")
+            def h(data):
+                facts = zig_facts.read_text(data, code=True, strings=True)
+                facts.strings.split("\\n")
+                zig_facts.read_text(data, code=True).code.splitlines()
+            def k(tree, source, repo, sources):
+                facts = tree.facts_of(source, code=True, strings=True)
+                facts.strings.split("\\n")
+                tree.facts_of(source, code=True).code.splitlines()
+                for path, each in facts_of(repo, sources).items():
+                    each.code.split("\\n")
             """
         ).encode()
         self.assertEqual(
-            ["s.py:3: split", "s.py:5: splitlines", "s.py:9: split", "s.py:12: splitlines", "s.py:14: split", "s.py:16: splitlines", "s.py:19: split"],
+            ["s.py:3: split", "s.py:5: splitlines", "s.py:9: split", "s.py:12: splitlines", "s.py:14: split", "s.py:16: splitlines", "s.py:19: split", "s.py:22: split", "s.py:23: splitlines", "s.py:26: split", "s.py:27: splitlines", "s.py:29: split"],
             zig_text_reads(source, "s.py"),
         )
 

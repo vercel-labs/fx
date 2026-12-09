@@ -104,6 +104,9 @@ pub const Theme = struct {
     /// text and everything else fx writes without a color. Null leaves the
     /// terminal's own color.
     foreground: ?Rgb = null,
+    /// The terminal's background while the theme is active, set at the top
+    /// of a theme file. Null leaves the terminal's own.
+    background: ?Rgb = null,
     /// Only the terminal's own colors: its default text color and its 16
     /// palette colors, with bold and reverse, and no fills.
     palette_only: bool = false,
@@ -538,6 +541,69 @@ pub fn activate(theme: Theme) void {
     active_theme = theme;
 }
 
+/// The terminal's own light or dark mode, as the ui last detected it at
+/// startup or heard it from a terminal theme notification: 0 when it never
+/// did, 1 for dark, 2 for light. The ui writes it, and an agent's thread
+/// reads it for the programs that agent starts, so it is atomic.
+var terminal_mode: std.atomic.Value(u8) = .init(0);
+
+pub fn noteTerminalMode(light: bool) void {
+    terminal_mode.store(if (light) 2 else 1, .release);
+}
+
+/// The terminal's mode, or null when fx never detected it: with no terminal,
+/// as in ACP and libfx, or with the theme pinned to light or dark.
+pub fn terminalLight() ?bool {
+    return modeLight(terminal_mode.load(.acquire));
+}
+
+/// The mode of the background fx gives the terminal: 0 while it gives none,
+/// 1 for a dark theme's, 2 for a light one's. Atomic as `terminal_mode`.
+var shown_background_mode: std.atomic.Value(u8) = .init(0);
+
+/// Records the background the ui shows: the theme's type while it gives the
+/// terminal the theme's background, or null while the terminal shows its own.
+pub fn noteShownBackground(light: ?bool) void {
+    shown_background_mode.store(if (light) |l| (if (l) 2 else 1) else 0, .release);
+}
+
+/// The mode of the background the person sees, which the programs an
+/// agent starts get as COLORFGBG: the theme's type while fx gives the
+/// terminal the theme's background, else the terminal's own mode.
+pub fn backgroundLight() ?bool {
+    return modeLight(shown_background_mode.load(.acquire)) orelse terminalLight();
+}
+
+fn modeLight(mode: u8) ?bool {
+    return switch (mode) {
+        1 => false,
+        2 => true,
+        else => null,
+    };
+}
+
+/// Test-only: forgets the detected mode, as a process that never asked the
+/// terminal has none.
+pub fn resetTerminalModeForTest() void {
+    if (comptime !@import("builtin").is_test) @compileError("resetTerminalModeForTest is test-only");
+    terminal_mode.store(0, .release);
+    shown_background_mode.store(0, .release);
+}
+
+test "programs get the mode of the background the person sees" {
+    defer resetTerminalModeForTest();
+    resetTerminalModeForTest();
+    try std.testing.expectEqual(@as(?bool, null), backgroundLight());
+    noteTerminalMode(true);
+    try std.testing.expectEqual(@as(?bool, true), backgroundLight());
+    // A dark theme's background in a light terminal: the person sees dark.
+    noteShownBackground(false);
+    try std.testing.expectEqual(@as(?bool, false), backgroundLight());
+    try std.testing.expectEqual(@as(?bool, true), terminalLight());
+    noteShownBackground(null);
+    try std.testing.expectEqual(@as(?bool, true), backgroundLight());
+}
+
 /// A theme the configuration fixes, which terminal light/dark flips leave
 /// alone: fx's own light or dark colors, or `off`.
 pub const Pin = enum { none, light, dark, off };
@@ -718,38 +784,60 @@ fn writeColorParam(writer: *std.Io.Writer, prefix: []const u8, rgb: Rgb, truecol
 
 /// True when an SGR open sets the given parameter ("1" bold, "3" italic, "48"
 /// background), parsed from the parameter list rather than substring matched.
-/// An empty parameter, as in `ESC[m`, is "". The arguments of a foreground,
-/// background, or underline color are not parameters of their own. Handles
-/// slots built from multiple concatenated SGR escapes.
+/// Parameters are read by value, as the terminal engine reads them
+/// (`vt_emulator.Grid.applySgr`): `01` is bold, and an empty parameter, as in
+/// `ESC[m`, is 0, so "0" finds it too; "" finds only an empty parameter. A
+/// colon form such as `38:5:1` is a 38. The operands of a foreground,
+/// background, or underline color are not parameters of their own, but a 38
+/// takes them only after a `5` or a `2` that as many follow, so the 1 of
+/// `38;1` is bold. Handles slots built from multiple concatenated SGR
+/// escapes.
 pub fn sgrHasParam(open: []const u8, param: []const u8) bool {
+    const wanted: ?u16 = if (param.len == 0) null else sgrParameterValue(param) orelse return false;
     var rest = open;
     while (std.mem.find(u8, rest, "\x1b[")) |start| {
         const after = rest[start + 2 ..];
         const end = std.mem.findScalar(u8, after, 'm') orelse return false;
-        var it = std.mem.splitScalar(u8, after[0..end], ';');
-        var skip: usize = 0;
-        while (it.next()) |part| {
-            if (skip > 0) {
-                skip -= 1;
-                continue;
-            }
-            if (std.mem.eql(u8, part, "38") or std.mem.eql(u8, part, "48") or std.mem.eql(u8, part, "58")) {
-                if (std.mem.eql(u8, part, param)) return true;
-                // Color introducer: 5;n consumes one parameter, 2;r;g;b three.
-                // Skipping keeps RGB triples from reading as bold/italic.
-                const mode = it.next() orelse break;
-                if (std.mem.eql(u8, mode, "2")) {
-                    skip = 3;
-                } else if (std.mem.eql(u8, mode, "5")) {
-                    skip = 1;
-                }
-                continue;
-            }
-            if (std.mem.eql(u8, part, param)) return true;
+        var parts = std.mem.splitScalar(u8, after[0..end], ';');
+        while (parts.next()) |part| {
+            const value = sgrParameterValue(part) orelse continue;
+            if (if (wanted) |number| value == number else part.len == 0) return true;
+            const color = value == 38 or value == 48 or value == 58;
+            if (!color or std.mem.findScalar(u8, part, ':') != null) continue;
+            // Skipping the operands keeps RGB triples from reading as bold
+            // or italic.
+            for (0..semicolonColorOperands(parts.rest())) |_| _ = parts.next();
         }
         rest = after[end + 1 ..];
     }
     return false;
+}
+
+/// The value of an SGR parameter, before any colon: an empty one is 0, and
+/// null for one that is not a number fx can read.
+fn sgrParameterValue(part: []const u8) ?u16 {
+    const head = part[0 .. std.mem.findScalar(u8, part, ':') orelse part.len];
+    if (head.len == 0) return 0;
+    return std.fmt.parseUnsigned(u16, head, 10) catch null;
+}
+
+/// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
+/// no colon, belong to its color: 2 for `5;N` and 4 for `2;R;G;B` when that
+/// many are there, and none otherwise, as `vt_emulator.Grid.extendedColorAt`
+/// reads them. A mode with a colon, such as the `5:1` of `38;5:1;0`, is no
+/// semicolon mode. It reads at most 4 parameters, however long `rest` is.
+fn semicolonColorOperands(rest: []const u8) usize {
+    var parts = std.mem.splitScalar(u8, rest, ';');
+    const mode = parts.next() orelse return 0;
+    if (std.mem.findScalar(u8, mode, ':') != null) return 0;
+    const operands: usize = switch (sgrParameterValue(mode) orelse return 0) {
+        5 => 2,
+        2 => 4,
+        else => return 0,
+    };
+    var present: usize = 1;
+    while (present < operands and parts.next() != null) present += 1;
+    return if (present == operands) operands else 0;
 }
 
 /// The closing sequence that fully neutralizes an SGR open: always resets the
@@ -840,7 +928,7 @@ pub const ParseOptions = struct {
 };
 
 /// The keys a theme file in fx's own format takes at its top level.
-pub const top_level_keys = [_][]const u8{ "$schema", "type", "name", "colors", "syntax" };
+pub const top_level_keys = [_][]const u8{ "$schema", "type", "name", "background", "colors", "syntax" };
 
 /// The keys `syntax` takes, in the order the docs list them.
 pub const syntax_slot_names = [_][]const u8{ "keyword", "string", "number", "comment", "function", "variable", "operator", "constant", "type", "punctuation" };
@@ -850,7 +938,7 @@ pub const syntax_slot_names = [_][]const u8{ "keyword", "string", "number", "com
 pub const color_slot_names: []const []const u8 = &colorSlotNames();
 
 /// The `colors` slots that take one color and no style.
-const single_color_slots = [_][]const u8{ "diff_added_marker", "diff_removed_marker", "foreground" };
+pub const single_color_slots = [_][]const u8{ "diff_added_marker", "diff_removed_marker", "foreground" };
 
 fn colorSlotNames() [colorSlotCount()][]const u8 {
     var names: [colorSlotCount()][]const u8 = undefined;
@@ -909,6 +997,7 @@ pub const Issue = enum {
     style_needs_color,
     bad_style_field,
     color_only,
+    not_a_plain_color,
     /// The one warning: fx loads the file and ignores the key.
     unknown_key,
 
@@ -930,6 +1019,7 @@ pub const Issue = enum {
             .style_needs_color => "needs \"fg\" or \"bg\"",
             .bad_style_field => "must be a color for fg and bg, and true or false for bold and italic",
             .color_only => "takes one color and no other style",
+            .not_a_plain_color => "is not a color: use \"#RGB\" or \"#RRGGBB\"",
             .unknown_key => "is not a key fx reads, so fx ignores it",
         };
     }
@@ -1230,6 +1320,18 @@ fn parseNative(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: Pars
             try note(options, Where.at(.{}, "name"), .bad_name, null);
         } else {
             theme.name = try alloc.dupe(u8, name);
+        }
+    }
+    if (root.get("background")) |background_value| {
+        const where = Where.at(.{}, "background");
+        if (jsonString(background_value)) |text| {
+            if (parseHexColor(text) == null) {
+                try note(options, where, .not_a_plain_color, text);
+            } else if (try parseColor(text, options, where)) |rgb| {
+                theme.background = rgb;
+            }
+        } else {
+            try note(options, where, .not_a_plain_color, null);
         }
     }
     if (root.get("colors")) |colors_value| {
@@ -2109,6 +2211,31 @@ test "sgrHasParam parses the parameter list exactly" {
     try std.testing.expect(!sgrHasParam("\x1b[38;5;245", "38"));
 }
 
+test "sgrHasParam reads parameters by value, as the terminal engine does" {
+    // From #4786's and #4810's reviews: parameters were compared as text, and
+    // the parameter after a 38, 48, or 58 was always taken as its mode.
+    // A leading zero names the same parameter, and an empty one is 0.
+    try std.testing.expect(sgrHasParam("\x1b[01m", "1"));
+    try std.testing.expect(sgrHasParam("\x1b[00m", "0"));
+    try std.testing.expect(sgrHasParam("\x1b[m", "0"));
+    // A mode with a leading zero still takes the color's operands.
+    try std.testing.expect(!sgrHasParam("\x1b[38;05;1m", "1"));
+    try std.testing.expect(!sgrHasParam("\x1b[48;02;1;2;3m", "3"));
+    try std.testing.expect(!sgrHasParam("\x1b[38;05;0m", "0"));
+    try std.testing.expect(sgrHasParam("\x1b[48;02;1;2;3m", "48"));
+    // A 38 with no `5` or `2` after it, or with too few operands, is the
+    // introducer alone, and the parameters after it count on their own.
+    try std.testing.expect(sgrHasParam("\x1b[38;1m", "1"));
+    try std.testing.expect(sgrHasParam("\x1b[48;0m", "0"));
+    try std.testing.expect(sgrHasParam("\x1b[38;2;1m", "1"));
+    // A mode with a colon takes no operands, so the 0 after it is a reset.
+    try std.testing.expect(sgrHasParam("\x1b[38;5:1;0m", "0"));
+    // The colon form is the color it names, and holds its own operands.
+    try std.testing.expect(sgrHasParam("\x1b[38:5:1m", "38"));
+    try std.testing.expect(sgrHasParam("\x1b[38:2::1:2:3;1m", "1"));
+    try std.testing.expect(!sgrHasParam("\x1b[38:2::1:2:3m", "1"));
+}
+
 test "native themes set the markdown, diff word, agent, accent, and new syntax slots" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2433,7 +2560,7 @@ test "a theme report names every problem by its key, and the theme still loads w
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const camel = "{\"type\":\"dark\",\"background\":\"#0b3d0b\",\"colors\":{\"statusLine\":\"#ff0000\",\"hint\":\"#00ff00\",\"dim\":{\"fg\":\"#888\",\"underline\":true}}}";
+    const camel = "{\"type\":\"dark\",\"palette\":\"#0b3d0b\",\"colors\":{\"statusLine\":\"#ff0000\",\"hint\":\"#00ff00\",\"dim\":{\"fg\":\"#888\",\"underline\":true}}}";
 
     // Loading ignores what it does not read, as before.
     const loaded = try parse(arena, camel, .{});
@@ -2449,10 +2576,42 @@ test "a theme report names every problem by its key, and the theme still loads w
     }
     const found = paths[0..report.findings.items.len];
     try std.testing.expectEqual(@as(usize, 3), found.len);
-    for ([_][]const u8{ "colors.statusLine", "colors.dim.underline", "background" }) |want| {
+    for ([_][]const u8{ "colors.statusLine", "colors.dim.underline", "palette" }) |want| {
         var seen = false;
         for (found) |path| seen = seen or std.mem.eql(u8, path, want);
         try std.testing.expect(seen);
+    }
+}
+
+test "a theme's top-level background is one color, and a bad one is an error on its key" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var clean: Report = .{ .arena = arena };
+    const holly = try parse(arena, "{ \"type\": \"dark\", \"background\": \"#0B3D0B\" }", .{ .report = &clean });
+    try std.testing.expectEqual(@as(usize, 0), clean.findings.items.len);
+    try std.testing.expectEqual(Rgb{ .r = 0x0b, .g = 0x3d, .b = 0x0b }, holly.background.?);
+    try std.testing.expect(fx_dark.background == null and fx_light.background == null);
+    for (named_themes) |named| {
+        try std.testing.expect((try parse(arena, named.bytes(false), .{})).background == null);
+        try std.testing.expect((try parse(arena, named.bytes(true), .{})).background == null);
+    }
+
+    for ([_]struct { json: []const u8, value: ?[]const u8, issue: Issue }{
+        .{ .json = "{ \"background\": \"red\" }", .value = "red", .issue = .not_a_plain_color },
+        .{ .json = "{ \"background\": \"#0b3d0b80\" }", .value = "#0b3d0b80", .issue = .color_has_alpha },
+        .{ .json = "{ \"background\": 5 }", .value = null, .issue = .not_a_plain_color },
+        .{ .json = "{ \"background\": { \"fg\": \"#0b3d0b\" } }", .value = null, .issue = .not_a_plain_color },
+    }) |case| {
+        try std.testing.expectError(error.InvalidTheme, parse(arena, case.json, .{}));
+        var report: Report = .{ .arena = arena };
+        try std.testing.expectError(error.InvalidTheme, parse(arena, case.json, .{ .report = &report }));
+        try std.testing.expectEqual(@as(usize, 1), report.findings.items.len);
+        const finding = report.findings.items[0];
+        try std.testing.expectEqualStrings("background", finding.path);
+        try std.testing.expectEqual(case.issue, finding.issue);
+        if (case.value) |value| try std.testing.expectEqualStrings(value, finding.value.?) else try std.testing.expect(finding.value == null);
     }
 }
 

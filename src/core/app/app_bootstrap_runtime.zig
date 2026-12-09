@@ -155,6 +155,7 @@ fn BootstrapDeps(comptime App: type) type {
         const WelcomeMessageFn = *const fn (Allocator) anyerror![]u8;
         const BeginFreshPersistedSessionFn = *const fn (*App) anyerror!void;
         const EnableSessionStoresFn = *const fn (*App) void;
+        const FinishLaunchViewportFn = *const fn (*App, LaunchRows) anyerror!void;
         bootstrap_interactive_app: BootstrapInteractiveAppFn,
         configure_session_preferences: ConfigureSessionPreferencesFn,
         initialize_persistence: InitializePersistenceFn,
@@ -164,8 +165,24 @@ fn BootstrapDeps(comptime App: type) type {
         welcome_message: WelcomeMessageFn,
         begin_fresh_persisted_session: BeginFreshPersistedSessionFn,
         enable_session_stores: EnableSessionStoresFn,
+        /// Places fx's first row right before the first frame
+        /// (`app_lifecycle.finishLaunchViewport`).
+        finish_launch_viewport: FinishLaunchViewportFn,
         terminal_title: host.TerminalTitle,
     };
+}
+
+/// The rows the launch keeps free below fx's first row.
+const LaunchRows = struct {
+    startup_min_body_rows: u16,
+    takes_over_screen: bool,
+};
+
+/// The input runtime's launch cursor, for an app that has one.
+fn launchCursorOf(app: anytype) ?*shell_runtime.launch_cursor.LaunchCursor {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "terminal_input_runtime")) return null;
+    return &app.terminal_input_runtime.terminal_launch_cursor;
 }
 
 pub fn Runtime(comptime App: type) type {
@@ -226,6 +243,7 @@ pub fn Runtime(comptime App: type) type {
                 .welcome_message = welcomeMessageDefault,
                 .begin_fresh_persisted_session = beginFreshPersistedSessionDefault,
                 .enable_session_stores = enableSessionStoresDefault,
+                .finish_launch_viewport = finishLaunchViewportDefault,
                 .terminal_title = capability_providers.terminal_title,
             };
         }
@@ -235,6 +253,17 @@ pub fn Runtime(comptime App: type) type {
             // profiles, so the footer and every load show the accepted state. The app's exit ends it.
             if (comptime !host_target.is_wasm) control_files.start(std.heap.c_allocator, .tui, control_file_writers.writers(), null);
             return app_lifecycle.bootstrapInteractiveApp(cfg);
+        }
+
+        fn finishLaunchViewportDefault(app: *App, rows: LaunchRows) !void {
+            try app_lifecycle.finishLaunchViewport(.{
+                .terminal = &app.terminal,
+                .shell = &app.shell,
+                .metrics = &app.metrics,
+                .launch_cursor = launchCursorOf(app),
+                .startup_min_body_rows = rows.startup_min_body_rows,
+                .takes_over_screen = rows.takes_over_screen,
+            });
         }
 
         fn initializePersistenceDefault(
@@ -433,6 +462,10 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             errdefer app.deinit();
 
+            const launch_rows: LaunchRows = .{
+                .startup_min_body_rows = if (app.requested_resume != null) 0 else ui_render.welcome_message_reserved_rows,
+                .takes_over_screen = launch_overrides.upgrade_relaunch,
+            };
             var startup = try deps.bootstrap_interactive_app(.{
                 .alloc = app.alloc,
                 .terminal = &app.terminal,
@@ -440,8 +473,7 @@ pub fn Runtime(comptime App: type) type {
                 .metrics = &app.metrics,
                 .terminal_title = deps.terminal_title,
                 .footer_rows = footer_rows,
-                .startup_min_body_rows = if (app.requested_resume != null) 0 else ui_render.welcome_message_reserved_rows,
-                .takes_over_screen = launch_overrides.upgrade_relaunch,
+                .launch_cursor = launchCursorOf(app),
                 .default_model = default_model,
                 .default_agent_step_limit = default_agent_step_limit,
                 .secret_store = if (comptime @hasDecl(App, "secretStore"))
@@ -518,6 +550,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
                 // Own theme protocol bytes even under FX_THEME; probing stays gated.
                 app.terminal_input_runtime.terminal_theme_monitor.start();
+                // tmux answers the color-scheme report from its pane's
+                // background, which fx's own OSC 11 sets.
+                app.terminal_input_runtime.terminal_theme_monitor.report_follows_background = shared_io.getenv("TMUX") != null;
                 if (startup.theme_monitor_enabled) {
                     app.terminal.enableThemeNotifications() catch |err| {
                         debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
@@ -831,6 +866,9 @@ pub fn Runtime(comptime App: type) type {
                 app_session_runtime.Runtime(App).syncTerminalTitleWith(app, agent, deps.terminal_title);
             }
 
+            // Read only now, so the terminal answers the launch cursor query
+            // while the session loads (`app_lifecycle.finishLaunchViewport`).
+            try deps.finish_launch_viewport(app, launch_rows);
             app.shell.render_requests.request(.first_frame);
         }
     };
@@ -1062,6 +1100,7 @@ fn testDeps() BootstrapDeps(TestApp) {
         .welcome_message = welcomeMessageForTest,
         .begin_fresh_persisted_session = beginFreshPersistedSessionForTest,
         .enable_session_stores = enableSessionStoresForTest,
+        .finish_launch_viewport = finishLaunchViewportForTest,
         .terminal_title = .{
             .set_fn = setTerminalTitleLabelForTest,
             .clear_fn = clearTerminalTitleForTest,
@@ -1073,7 +1112,6 @@ fn bootstrapInteractiveAppForTest(cfg: app_lifecycle.BootstrapConfig) !startup_s
     const capture = active_capture.?;
     capture.bootstrap_calls += 1;
     capture.footer_rows = cfg.footer_rows;
-    capture.startup_min_body_rows = cfg.startup_min_body_rows;
     capture.default_model = cfg.default_model;
     capture.default_agent_step_limit = cfg.default_agent_step_limit;
     capture.fx_version = cfg.fx_version;
@@ -1158,6 +1196,14 @@ fn initializePersistenceForTest(
 ) !void {
     _ = app;
     active_capture.?.initialize_required = required;
+    active_capture.?.recordEvent("persistence");
+}
+
+fn finishLaunchViewportForTest(app: *TestApp, rows: LaunchRows) !void {
+    _ = app;
+    const capture = active_capture.?;
+    capture.startup_min_body_rows = rows.startup_min_body_rows;
+    capture.recordEvent("launch_viewport");
 }
 
 fn loadSkillsForTest(
@@ -1443,14 +1489,17 @@ test "app_bootstrap_runtime transfers startup state and starts a fresh session" 
     try std.testing.expectEqual(@as(usize, 1), capture.load_skills_workspace_root_count);
     try std.testing.expectEqual(@as(usize, 1), capture.load_skills_global_root_count);
     const events = capture.eventSlice();
-    try std.testing.expectEqual(@as(usize, 6), events.len);
-    try std.testing.expectEqualStrings("load_skills", events[0]);
-    try std.testing.expectEqualStrings("welcome", events[1]);
-    // The session's full-only assembly notice, right after the welcome.
+    try std.testing.expectEqual(@as(usize, 8), events.len);
+    try std.testing.expectEqualStrings("persistence", events[0]);
+    try std.testing.expectEqualStrings("load_skills", events[1]);
     try std.testing.expectEqualStrings("welcome", events[2]);
-    try std.testing.expectEqualStrings("begin_fresh", events[3]);
-    try std.testing.expectEqualStrings("enable_stores", events[4]);
-    try std.testing.expectEqualStrings("title", events[5]);
+    // The session's full-only assembly notice, right after the welcome.
+    try std.testing.expectEqualStrings("welcome", events[3]);
+    try std.testing.expectEqualStrings("begin_fresh", events[4]);
+    try std.testing.expectEqualStrings("enable_stores", events[5]);
+    try std.testing.expectEqualStrings("title", events[6]);
+    // fx's first row is placed last, right before the first frame.
+    try std.testing.expectEqualStrings("launch_viewport", events[7]);
     try std.testing.expectEqual(@as(usize, 1), capture.begin_calls);
     try std.testing.expectEqual(@as(usize, 1), capture.enable_calls);
     try std.testing.expectEqualStrings("fx v" ++ build_options.app_version ++ " | workspace", capture.titleText());
@@ -1552,9 +1601,11 @@ test "app_bootstrap_runtime defers requested session loading until after bootstr
     try std.testing.expectEqualStrings("", app.transcript.items);
     try std.testing.expect(!app.transcript_recorded);
     const events = capture.eventSlice();
+    // The launch cursor answer is read after the session loads, so the
+    // terminal answers while it does.
     try std.testing.expectEqualSlices(
         []const u8,
-        &.{"load_skills"},
+        &.{ "persistence", "load_skills", "launch_viewport" },
         events,
     );
 }
@@ -1572,8 +1623,10 @@ test "app_bootstrap_runtime renders startup notices without a resume cache" {
     try std.testing.expectEqualSlices(
         []const u8,
         &.{
+            "persistence",
             "load_skills",
             "welcome",
+            "launch_viewport",
         },
         capture.eventSlice(),
     );

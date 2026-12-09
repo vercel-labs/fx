@@ -502,6 +502,7 @@ fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTarge
     return switch (failure) {
         .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
         .control_files_state => try alloc.dupe(u8, "fx keeps its record of your control files itself, and no tool changes it"),
+        .control_dir => try alloc.dupe(u8, "the control dir takes only commands its controller signs; no file tool writes it"),
         else => try fmt_rt.allocPrint(alloc, "file mutation target resolution failed: {s}", .{@tagName(failure)}),
     };
 }
@@ -1571,7 +1572,7 @@ fn resolveOrdinaryPermissionOutcome(
                     false,
                 ))
             {
-                switch (startupNamesForAuto(input, command)) {
+                switch (startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call))) {
                     .clear => |grant_epoch| return withShellGrantEpoch(
                         shellPermissionOutcome(command, .once, .auto_mode),
                         grant_epoch,
@@ -2830,11 +2831,16 @@ const StartupNames = union(enum) {
 /// snapshot the command will run with rather than check before its first
 /// capture, and a command that runs the startup files in full is never
 /// known (`tests/tla/terminal/ShellSnapshot.tla` `AutoRunsOnCheckedNames`).
-fn startupNamesForAuto(input: Input, command: command_admission.CommandContext) StartupNames {
+/// A call that asks to reload the startup files runs them again after
+/// admission, so the names it runs with are not the ones admission could
+/// check, and the epoch it would bind is gone before it runs: it goes to
+/// review, which binds no epoch, as a person's answer to a reload call does.
+fn startupNamesForAuto(input: Input, command: command_admission.CommandContext, reload: bool) StartupNames {
     const shell_path = switch (command.environment) {
         .user => |path| path,
         else => return .{ .clear = null },
     };
+    if (reload) return .review;
     // A build that never runs from the snapshot must not reach its capture.
     if (comptime !command_runner.runs_from_snapshot) return .review;
     if (!command_runner.snapshotEligible(shell_path, command.command)) return .review;
@@ -3666,13 +3672,15 @@ fn interactivePermissionRequest(
         );
         break :blk encoded.bytes;
     } else null;
+    const named = try tool_mcp_runtime.withToolName(input.mcp_runtime, arena, call);
     return .{
         .label = label_override orelse try tool_presentation.formatPermissionLabel(
             arena,
             input.tool_registry,
-            try tool_mcp_runtime.withToolName(input.mcp_runtime, arena, call),
+            named,
         ),
         .tool_arguments_preview = tool_arguments_preview,
+        .mcp_tool = permission_request.boundedMcpToolName(named.mcp_tool),
     };
 }
 
@@ -5036,6 +5044,18 @@ test "interactive dynamic MCP approval projects bounded terminal-safe arguments 
         .arguments_json = "{\"pattern\":\"*\"}",
     }, null);
     try std.testing.expectEqual(@as(?[]const u8, null), non_dynamic.tool_arguments_preview);
+    try std.testing.expectEqual(@as(?types.McpToolName, null), non_dynamic.mcp_tool);
+
+    // A call its host named carries the server and the tool's own name.
+    const named = try interactivePermissionRequest(input, arena, .{
+        .id = "named",
+        .name = "mcp_example",
+        .arguments_json = "{\"text\":\"hi\"}",
+        .mcp_tool = .{ .server = "example", .tool = "echo" },
+    }, null);
+    try std.testing.expectEqualStrings("example", named.mcp_tool.?.server);
+    try std.testing.expectEqualStrings("echo", named.mcp_tool.?.tool);
+    try std.testing.expectEqualStrings("{\"text\":\"hi\"}", named.tool_arguments_preview.?);
 
     const oversized = try arena.alloc(
         u8,
@@ -8464,6 +8484,56 @@ test "a routine command that skips review holds only under the snapshot epoch it
     try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_mode, shell_after.source);
     try std.testing.expectEqual(@as(?u64, 1), shell_after.grant_epoch);
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+// The #4550 deep review: a reload call checked the names before its own
+// reload and bound that epoch, so the runner refused it with exit 126 on
+// every try.
+test "a routine command that asks to reload the startup files goes to review and binds no epoch" {
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    const input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    for ([_][]const u8{
+        "{\"action\":\"run\",\"command\":\"which sh\",\"reload\":true}",
+        "{\"action\":\"run\",\"command\":\"git status --short\",\"reload\":true}",
+    }, 1..) |arguments, calls| {
+        const outcome = try requestPermissionOutcome(
+            input,
+            arena_state.allocator(),
+            .{ .id = "reload", .name = "shell", .arguments_json = arguments },
+            .auto,
+            &.{},
+        );
+        const shell = outcome.execution_authority.?.run_command.shell_allowed;
+        try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_classifier, shell.source);
+        try std.testing.expectEqual(@as(?u64, null), shell.grant_epoch);
+        try std.testing.expectEqual(calls, fake.calls);
+    }
+    // Without the reload, the same command still skips review.
+    const routine = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\",\"reload\":false}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_mode,
+        routine.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }
 
 fn failedSnapshotCapture(_: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {

@@ -4,10 +4,12 @@ import { processAlive as isProcessAlive } from "./process-alive";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import {
   chmodSync,
+  closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -53,7 +55,7 @@ import {
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
-import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
+import { bunSpawnFx, bunSpawnFxSync, spawnFx } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5.5";
 /** The frame every subagent report arrives in (`src/core/subagent/reports.zig`). */
@@ -13862,6 +13864,87 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(trace).toContain("action=ask_smaller_steps");
     expect(trace).toContain("cut reply dropped a tool call");
   }, 40_000);
+
+  // fx ask without --json, as a pipe or a file gets it: stdout and stderr
+  // apart, or on one file in the order fx wrote them, as `2>&1` gives them.
+  async function askPipedWithReplies(label: string, replies: Array<() => Response>, model: Record<string, unknown> = {}) {
+    const root = createFixtureRoot(label);
+    const tracePath = join(root.root, "trace.log");
+    const mergedPath = join(root.root, "merged.out");
+    const serve = (list: Array<() => Response>) => {
+      let index = 0;
+      return startDynamicFakeGateway(
+        () => (list[index++] ?? (() => new Response("unexpected request", { status: 500 })))(),
+        { models: [{ id: MODEL, type: "language", tags: ["tool-use"], ...model }] },
+      );
+    };
+    const args = ["ask", "--auto", "--no-save", "Answer briefly."];
+    try {
+      const apartGateway = serve(replies);
+      let apart: Awaited<ReturnType<typeof runFx>>;
+      try {
+        apart = await runFx(args, { cwd: root.workspace, env: fixtureEnv(root, apartGateway, tracePath), timeoutMs: 30_000 });
+      } finally {
+        apartGateway.stop();
+      }
+      const mergedGateway = serve(replies);
+      const fd = openSync(mergedPath, "w");
+      try {
+        const child = spawnFx(args, { cwd: root.workspace, env: fixtureEnv(root, mergedGateway, tracePath), stdio: ["ignore", fd, fd] });
+        const timer = setTimeout(() => child.kill(), 30_000);
+        await new Promise<void>((resolve, reject) => {
+          child.on("error", reject);
+          child.on("close", () => resolve());
+        });
+        clearTimeout(timer);
+      } finally {
+        closeSync(fd);
+        mergedGateway.stop();
+      }
+      return { stdout: apart.stdout, stderr: apart.stderr, merged: readFileSync(mergedPath, "utf8") };
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  test("piped fx ask starts the answer after a cut reply's new request as its own paragraph on stdout", async () => {
+    const dropped = await askPipedWithReplies("piped-cut-new-answer", [
+      droppedCallReply,
+      () => fakeGatewayFinalText("Wrote it in smaller steps."),
+    ], { context_window: 1_000_000, max_tokens: 1_000_000 });
+    expect(dropped.stdout).toContain("I'll write numbers.txt in a single write_file call.\n\nWrote it in smaller steps.");
+    expect(dropped.merged).not.toMatch(/\S(The reply reached|Wrote it in smaller steps)/);
+
+    // Continued text stays one answer.
+    const continued = await askPipedWithReplies("piped-cut-continued", [
+      cutTextReply("The first half of the answer"),
+      () => fakeGatewayFinalText(", and the second half."),
+    ], { context_window: 1_000_000 });
+    expect(continued.stdout).toContain("The first half of the answer, and the second half.");
+
+    // An empty cut between the parts asks the model to act now; the answer it
+    // was continuing stays open, so it stays joined on stdout and in --json.
+    const emptyBetween = [
+      cutTextReply("The first half of the answer"),
+      emptyLengthLimitedReply,
+      () => fakeGatewayFinalText(", and the second half."),
+    ];
+    const piped = await askPipedWithReplies("piped-cut-empty-continued", emptyBetween, { context_window: 1_000_000 });
+    expect(piped.stdout).toContain("The first half of the answer, and the second half.");
+    const { json } = await askWithReplies("json-cut-empty-continued", emptyBetween, { context_window: 1_000_000 });
+    expect(json.output).toContain("The first half of the answer, and the second half.");
+    expect(json.final_output).toContain("The first half of the answer, and the second half.");
+  }, 120_000);
+
+  test("piped fx ask starts the notice of a third cut reply on its own line after the answer's open line", async () => {
+    const { merged } = await askPipedWithReplies("piped-third-cut-notice", [
+      () => lengthLimitedCommandResponse("printf executed > command-must-not-run.txt"),
+      () => lengthLimitedCommandResponse("printf executed > command-must-not-run.txt"),
+      () => lengthLimitedCommandResponse("printf executed > command-must-not-run.txt"),
+    ]);
+    expect(merged).toContain("[notice] The response hit the provider's length limit and may be incomplete.");
+    expect(merged).not.toMatch(/\S\[notice\]/);
+  }, 80_000);
 
   test("a reply that spent its limit before a cut-off tool call is asked for again in smaller steps at low effort without running the call", async () => {
     const { result, json, bodies, trace, cutCallRan } = await askWithReplies("cut-tool-call-resend", [

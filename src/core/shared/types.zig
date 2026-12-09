@@ -3716,6 +3716,9 @@ pub const FinishedPrompt = struct {
     /// the turn's end capture is taken, so the commit writes only this
     /// turn's captures however late it runs; 0 when it has none.
     capture_turn: u64 = 0,
+    /// The worker's id of the turn this finishes, so the host knows which
+    /// turn's end it saved; 0 when unknown.
+    turn_id: u64 = 0,
 };
 
 pub const PermissionMode = enum {
@@ -4186,6 +4189,7 @@ pub fn dupeFinishedPrompt(alloc: std.mem.Allocator, finished: FinishedPrompt) !F
         .terminal_outcome = finished.terminal_outcome,
         .snapshot_file_ownership = finished.snapshot_file_ownership,
         .capture_turn = finished.capture_turn,
+        .turn_id = finished.turn_id,
     };
 }
 

@@ -76,7 +76,7 @@ The laws `step` obeys. Each one is a named invariant or property in `spec/McpCal
 - **L20 WorkConserving**: while a request is queued, every call in flight is taken: room never idles while a request waits (bounds, liveness).
 - **L21 GoneLetsGo**: after its client leaves, a request no longer waits for a prompt, a call, or room, so no call runs for a client that left (ownership).
 
-L22 to L27 are laws of context requests, which the model has and the core does not take yet (Context requests, below). TLC checks them on `MCContext.cfg`; the drivers walk the core along them once it takes the event (`finish:F2`).
+L22 to L27 and L29 are laws of context requests, which the model has and the core does not take yet (Context requests, below). TLC checks them on `MCContext.cfg`; the drivers walk the core along them once it takes the event (`finish:F2`).
 
 - **L22 ContextNeverWaits**: a context request (`hello`, `info`, or `status`) with a token in force and the supported version, on an open bridge, is answered in its own step. It waits for no room and no turn, and is never refused busy, however full the table is (bounds, liveness).
 - **L23 ContextNamesOwnSession**: an answer names exactly the session and agent of the token's owner, so two sessions in one process each hear about their own (ownership).
@@ -84,6 +84,8 @@ L22 to L27 are laws of context requests, which the model has and the core does n
 - **L25 StatusBounded**: each owner holds at most one status, the latest it set, and none once it is not registered: a command's end, a stop, and a new process take it away (bounds, ownership).
 - **L26 RefusedContextChangesNothing**: a refused context request (a closed bridge, a token not in force, another version) changes no status (ownership).
 - **L27 ContextAnswersOnlyValid**: as L1 admits a request, a context request is answered only on an open bridge, with a token in force and the supported version (ownership).
+- **L28 CommandEndRevokes**: a command's end revokes its token at once. The owner holds no registration after `owner_removed`, so a request with its token is refused (ownership). Unlike L22 to L27, it is a law of today's core, so the drivers check it too.
+- **L29 StatusOnlyFromStatus**: only an answered `status` sets a status, and it sets its owner's. An answered `hello` or `info`, and every act but a `status`, a command's end, a stop, and a crash, leaves every status as it is (ownership).
 
 ## Enforcement
 
@@ -94,7 +96,7 @@ L22 to L27 are laws of context requests, which the model has and the core does n
 | R1 | pass | Core events carry tokens, ids, and enums. Arguments and results stay as shell buffers keyed by id, and JSON exists only on the socket. | `review:Event and Effect in core.zig hold no argument or result bytes, so putting a payload through the core does not compile; a reviewer checks the shell keeps buffers by id`, `finish:B2` |
 | R2 | pass | A result crosses once, to the client, and never enters session JSON or model context unless the agent prints it. The session keeps only each call's row: the tool's name and the outcome (Q27). | `finish:B4`, `finish:D1`, `review:the call adapter writes the result only to the client connection, which the binary stage checks against session.json`, `zig:src/core/tooling/tool_runtime.zig#a bridge call's row ends, then keeps its shell call, tool, and outcome for a resume, and never its arguments`, `zig:src/core/session/session_adapter.zig#the calls a command made through fx mcp call come back on resume with their shell call, tool, and outcome only (D99)` |
 | R3 | pass | Nothing large is put inline: the agent chooses the file by its redirect, each call's UI row shows the tool's name, and the summary and lookups are bounded. | `inv:Bounded`, `zig:src/core/mcp_host/mcp_call_client.zig#a shape summary stays bounded on deep, wide, and odd input`, `zig:src/core/mcp/tool_lookup.zig#help bounds deep, wide, and hostile schemas` |
-| R4 | pass | The core's registrations are the only tokens in force. Environment copies are revoked with their owner, and rules and access stay with their owners. | `prop:AdmitOnlyValid`, `inv:ClosedIsQuiet`, `inv:LiveWorkHasOwner` |
+| R4 | pass | The core's registrations are the only tokens in force. Environment copies are revoked with their owner, and rules and access stay with their owners. | `prop:AdmitOnlyValid`, `prop:CommandEndRevokes`, `inv:ClosedIsQuiet`, `inv:LiveWorkHasOwner` |
 | R5 | pass | One event per request step, 16 calls in flight and 64 requests per process, owners bounded by `max_owners`, results bounded by the MCP client (Q2). | `inv:Bounded`, `inv:WorkConserving`, `prop:RefusalsAreQuiet`, `finish:B1` |
 | R6 | pass | The core never emits a second call or reply for an id, and a lost reply is logged, not retried. The client does not retry. The call adapter sends a call again only when its MCP server refused it unsent. | `prop:CallOnlyWhenAllowed`, `prop:OneReplyPerRequest`, `prop:StaleIsQuiet`, `review:tests/e2e/mcp-stdio.test.ts "a bridge that closes without replying exits 1 and writes no data" sees one request and no second` |
 | R7 | pass | Crashes, stops, subagent ends, disconnects at every stage, lost replies, and late, duplicated, and garbage answers are actions in the model, and the code is checked on traces that inject them. | `inv:CrashResets`, `prop:Drained`, `prop:DroppedStateIsLogged`, `driver:code-to-spec`, `driver:spec-to-code` |
@@ -134,6 +136,8 @@ L22 to L27 are laws of context requests, which the model has and the core does n
 | L25 | One status per owner, gone with the owner | `inv:StatusBounded`, `mutation:S37`, `mutation:S38`, `finish:F2` |
 | L26 | A refused context request changes nothing | `prop:RefusedContextChangesNothing`, `mutation:S39`, `finish:F2` |
 | L27 | Answer only a valid context request | `prop:ContextAnswersOnlyValid`, `mutation:S40`, `finish:F2` |
+| L28 | A command's end revokes its token | `prop:CommandEndRevokes`, `trace:CommandEndRevokes`, `mutation:S41`, `mutation:C31`, `zig:src/core/tool_bridge/core.zig#a command's requests act for it, and its end lets them go` |
+| L29 | Only a status sets a status | `prop:StatusOnlyFromStatus`, `mutation:S42`, `mutation:S43`, `finish:F2` |
 
 ## Final design
 

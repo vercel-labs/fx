@@ -3,30 +3,40 @@
 
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
+const cli_config = @import("cli_config.zig");
 const cli_flags = @import("cli_flags.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const settings_messages = @import("settings_messages.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const settings_keys = @import("../config/settings_keys.zig");
 const themes = @import("../themes/themes.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Verb = enum { list, show, check, schema };
+pub const Verb = enum { list, show, check, set, schema };
 
 pub const Options = struct {
     verb: Verb = .list,
     format: output_contracts.OutputFormat = .text,
-    /// The name or path `check` reads.
+    /// The name or path `check` reads, or the name `set` saves.
     target: []const u8 = "",
 };
+
+/// The `fx config set theme <name>` that `fx theme set <name>` runs, so both
+/// check and save the theme through one path. It borrows `options.target`.
+pub fn configSetOptions(options: Options) cli_config.Options {
+    return .{ .action = .set, .key = "theme", .value = options.target, .format = options.format };
+}
 
 pub fn parseArgs(args: []const [:0]const u8) error{InvalidThemeArgs}!Options {
     var options: Options = .{};
     var words: [2][]const u8 = undefined;
     var word_count: usize = 0;
-    var parser: cli_flags.Parser = .init(builtin_commands.json_only_options, args);
+    // A theme's name or path may start with a dash, as a value given to
+    // `fx config set` may, such as `-dark`.
+    var parser: cli_flags.Parser = .initDashOperands(builtin_commands.json_only_options, args);
     // `--json` is the only flag.
     while (parser.next() catch return error.InvalidThemeArgs) |item| switch (item) {
         .option => options.format = .json,
@@ -38,7 +48,9 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidThemeArgs}!Options {
     };
     if (word_count == 0) return options;
     options.verb = verbFor(words[0]) orelse return error.InvalidThemeArgs;
-    const wants_target = options.verb == .check;
+    // The schema is already JSON, as for `fx config schema`.
+    if (options.verb == .schema and options.format == .json) return error.InvalidThemeArgs;
+    const wants_target = options.verb == .check or options.verb == .set;
     if (wants_target != (word_count == 2)) return error.InvalidThemeArgs;
     if (wants_target) {
         if (words[1].len == 0) return error.InvalidThemeArgs;
@@ -85,10 +97,11 @@ pub fn render(arena: Allocator, options: Options, setting: ?[]const u8, setting_
     var catalog = try themes.scanProfile(arena);
     defer catalog.deinit();
     const configured = themes.configured(setting);
+    // `set` saves through `fx config set`, which prints its own output.
     return .{ .text = switch (options.verb) {
         .list => try (try listSnapshot(arena, &catalog, try shownName(arena, configured))).render(arena, options.format),
         .show => try (try showSnapshot(arena, &catalog, configured, setting_origin, themes.terminalModeFromEnv())).render(arena, options.format),
-        .check, .schema => unreachable,
+        .check, .set, .schema => unreachable,
     } };
 }
 
@@ -306,7 +319,11 @@ fn showSnapshot(
         }
     }
     switch (resolved) {
-        .theme => {
+        .theme => |theme| {
+            // A theme with its own background shows in its own mode in a
+            // terminal of either.
+            snapshot.mode = themes.modeText(theme.light);
+            if (theme.background) |rgb| snapshot.background = try arena.print("#{x:0>2}{x:0>2}{x:0>2}", .{ rgb.r, rgb.g, rgb.b });
             // The loader says where the theme is, so a theme past the
             // list's cap of files in one folder is named right too.
             snapshot.source = @tagName(found.source);
@@ -401,6 +418,38 @@ test "fx theme reads list as the default, ls as list, and show" {
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "list", "geist" }));
     try std.testing.expectEqual(Verb.schema, (try parseArgs(&.{"schema"})).verb);
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "schema", "x" }));
+}
+
+test "fx theme set takes one name and runs the fx config set theme that names it" {
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{"set"}));
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "set", "" }));
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "set", "geist", "dark" }));
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "set", "geist", "--workspace" }));
+
+    try std.testing.expectEqualStrings("-dark", (try parseArgs(&.{ "set", "-dark" })).target);
+    const checked = try parseArgs(&.{ "check", "--json", "-dark" });
+    try std.testing.expectEqualStrings("-dark", checked.target);
+    try std.testing.expectEqual(output_contracts.OutputFormat.json, checked.format);
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{"-dark"}));
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "show", "-dark" }));
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "set", "-dark", "-x" }));
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "set", "--dark" }));
+
+    for ([_]bool{ false, true }) |json| {
+        const theme_args: []const [:0]const u8 = if (json) &.{ "set", "geist", "--json" } else &.{ "set", "geist" };
+        const config_args: []const [:0]const u8 = if (json) &.{ "set", "theme", "geist", "--json" } else &.{ "set", "theme", "geist" };
+        const via_theme = configSetOptions(try parseArgs(theme_args));
+        var unknown_key: ?settings_keys.UnknownPart = null;
+        var problem: ?[]const u8 = null;
+        const via_config = try cli_config.parseArgs(config_args, &unknown_key, &problem);
+        try std.testing.expectEqual(via_config.action, via_theme.action);
+        try std.testing.expectEqualStrings(via_config.key.?, via_theme.key.?);
+        try std.testing.expectEqualStrings(via_config.value.?, via_theme.value.?);
+        try std.testing.expectEqual(via_config.scope, via_theme.scope);
+        try std.testing.expectEqual(via_config.format, via_theme.format);
+        try std.testing.expectEqual(via_config.show_origin, via_theme.show_origin);
+        try std.testing.expectEqual(via_config.project, via_theme.project);
+    }
 }
 
 test "fx theme check names each key with the shape fx theme show uses" {

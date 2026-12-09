@@ -93,4 +93,5 @@ TurnRechecks == MC!TurnRechecks
 WorkConserving == MC!WorkConserving
 FifoPromotion == MC!FifoPromotion
 GoneLetsGo == MC!GoneLetsGo
+CommandEndRevokes == MC!CommandEndRevokes
 =============================================================================

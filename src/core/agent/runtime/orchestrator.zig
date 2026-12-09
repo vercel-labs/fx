@@ -13267,8 +13267,13 @@ fn processQueuedPromptLoop(
             try deps.push_text(deps.ctx, .{ .operational = notice });
             try deps.push_text(deps.ctx, .{ .operational = "\n" });
             // Tool activity ends an answer the model was continuing: its text
-            // stays a reply of its own.
-            if (tool_cut) continued_answer.endAtToolActivity("a cut tool call");
+            // stays a reply of its own, and the next reply starts a new
+            // answer. Continued text and an empty cut keep the answer open
+            // (`tests/tla/agent_runtime/OutputLimit.tla` PartsAfter).
+            if (tool_cut) {
+                continued_answer.endAtToolActivity("a cut tool call");
+                try deps.push_text(deps.ctx, .answer_break);
+            }
             switch (action) {
                 .run_complete_calls => {
                     // The cut calls' rows settle as calls that never ran, and

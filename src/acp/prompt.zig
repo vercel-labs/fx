@@ -822,6 +822,34 @@ const AcpContext = struct {
         };
     }
 
+    /// The identity of MCP tool `name`: from the catalog, else from the
+    /// session's record of the tools it called, which outlives a tool that
+    /// went away, as session/load reads it. Every card and every result of
+    /// a call names its tool by this one rule (R1.4). Lives in `arena`.
+    fn knownMcpToolIdentity(self: *AcpContext, arena: Allocator, name: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
+        if (try self.mcpToolIdentity(arena, name)) |identity| return identity;
+        const session = if (self.state.active_session) |*active| active else return null;
+        return session.tool_identities.lookup(arena, name);
+    }
+
+    /// The names of the MCP tool `call` runs (`knownMcpToolIdentity`). Null
+    /// for any other call. Lives in `arena`.
+    fn executionMcpToolName(self: *AcpContext, arena: Allocator, call: ToolCall) Allocator.Error!?types.McpToolName {
+        const target = try toolbox.mcpToolTarget(arena, call.name, call.arguments_json) orelse return null;
+        const identity = try self.knownMcpToolIdentity(arena, target) orelse return null;
+        return .{ .server = identity.server, .tool = identity.tool };
+    }
+
+    /// Records the names of the MCP tool `call` ran once the call ended: a
+    /// server starts on its first call, so its list may only be known now,
+    /// and a later call of a tool that went away, and session/load, read
+    /// them from the session's record. A failure costs only those lines.
+    fn rememberRanMcpTool(self: *AcpContext, arena: Allocator, call: ToolCall) void {
+        const target = (toolbox.mcpToolTarget(arena, call.name, call.arguments_json) catch return) orelse return;
+        const identity = (self.mcpToolIdentity(arena, target) catch return) orelse return;
+        self.rememberToolIdentity(target, identity);
+    }
+
     fn sendToolCallPending(self: *AcpContext, arena: Allocator, call: ToolCall) ![]const u8 {
         {
             self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
@@ -831,8 +859,9 @@ const AcpContext = struct {
         const registry = self.toolRegistry();
         // A toolbox run shows as the tool it runs.
         const shown = try tool_call_presentation.shownCall(arena, call);
-        const mcp_identity = if (registry.lookup(shown.name) == null) try self.mcpToolIdentity(arena, shown.name) else null;
-        if (mcp_identity) |identity| self.rememberToolIdentity(shown.name, identity);
+        const mcp_target = try tool_call_presentation.mcpTarget(registry, arena, shown);
+        const mcp_identity = if (mcp_target) |target| try self.knownMcpToolIdentity(arena, target) else null;
+        if (mcp_identity) |identity| self.rememberToolIdentity(mcp_target.?, identity);
         const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
         const name = acpToolName(shown.name);
         const kind = mapToolKind(name);
@@ -1871,16 +1900,6 @@ pub fn handlePrompt(
     return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null);
 }
 
-fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) void {
-    const id = maybe_id orelse return;
-    if (!session.sink.keeps(.inputs)) return;
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
-        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
-    };
-}
-
 /// Pure, I/O-free check for a bare `/compact` ACP prompt. Rejects any prompt
 /// with non-text content blocks (images, resources, resource links, etc.) or
 /// recovery/rerun metadata (`continueRecovery`, `freshOutput`, `rerun`), and
@@ -2215,7 +2234,7 @@ const PromptExitScope = struct {
         if (self.prior_image_catalog) |cat_ptr| {
             if (cat_ptr.*) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
         }
-        if (self.unused_v2_input_id) |id| withdrawUnusedV2Input(self.session, id);
+        if (self.unused_v2_input_id) |id| server.withdrawUnusedV2Input(self.session, id);
     }
 };
 
@@ -2339,7 +2358,7 @@ pub fn handlePromptWithInputId(
     const is_manual_compact = preclassified_manual_compact orelse
         try isManualCompactParams(state, session, alloc, msg.params_raw);
     if (is_manual_compact) {
-        withdrawUnusedV2Input(session, scope.unused_v2_input_id);
+        server.withdrawUnusedV2Input(session, scope.unused_v2_input_id);
         scope.unused_v2_input_id = null;
         return handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total);
     }
@@ -4504,6 +4523,8 @@ fn executeToolCall(
         request.live_authority,
     );
     tool_ctx.session_grants = execution_request.session_grants;
+    // The result names the MCP tool for the person even when it went away.
+    execution_request.call.mcp_tool = request.call.mcp_tool orelse try ctx.executionMcpToolName(tool_sign_in.allocator(), request.call);
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
     tool_ctx.agent_settings = request.agent_settings;
     const result = (if (comptime host_target.is_wasm)
@@ -4520,6 +4541,7 @@ fn executeToolCall(
         return err;
     };
 
+    ctx.rememberRanMcpTool(tool_sign_in.allocator(), request.call);
     return completeAuthorizedToolCallTransport(ctx, request, acp_id, result);
 }
 
@@ -5368,7 +5390,8 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             return;
         },
         .assistant_source => |text| .{ text, ctx.assistantMessageId() },
-        .assistant_rendered => return,
+        // A notice already starts a new message for the reply after it.
+        .assistant_rendered, .answer_break => return,
         // A notice still takes the operational message, so the reply after
         // it starts a new one (`tests/tla/acp/AcpNotices.tla` AssistantSplit).
         .assistant_restarted, .operational, .turn_failure, .saved_reply => |text| .{ text, ctx.operationalMessageId() },
@@ -7264,6 +7287,34 @@ test "a store notice is a Session Notice where the client shows them, agent text
     try std.testing.expectEqual(@as(usize, 0), state.store_notices.items.len);
 }
 
+test "every held store notice is sent once, in order, each as its own message, then freed" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: HookNoticeCapture = .{};
+    defer capture.bytes.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    state.client_notices = false;
+    const texts = [_][]const u8{ "fx left out subagent reviewer.", "fx left out subagent tester." };
+    for (texts) |text| try state.store_notices.append(alloc, try alloc.dupe(u8, text));
+    sendHeldStoreNotices(&state, "session_1", true);
+    const frames = capture.bytes.items;
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, frames, "session/update"));
+    const first = std.mem.find(u8, frames, texts[0]) orelse return error.TestUnexpectedResult;
+    const second = std.mem.find(u8, frames, texts[1]) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(first < second);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frames, texts[0]));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frames, texts[1]));
+    // Each notice is a message of its own, not a second part of the first.
+    const key = "\"messageId\":\"";
+    const first_id_at = (std.mem.find(u8, frames, key) orelse return error.TestUnexpectedResult) + key.len;
+    const second_id_at = (std.mem.findPos(u8, frames, first_id_at, key) orelse return error.TestUnexpectedResult) + key.len;
+    const first_id = frames[first_id_at..][0 .. std.mem.findScalar(u8, frames[first_id_at..], '"') orelse return error.TestUnexpectedResult];
+    const second_id = frames[second_id_at..][0 .. std.mem.findScalar(u8, frames[second_id_at..], '"') orelse return error.TestUnexpectedResult];
+    try std.testing.expect(!std.mem.eql(u8, first_id, second_id));
+    try std.testing.expectEqual(@as(usize, 0), state.store_notices.items.len);
+}
+
 test "a hook notice is an ACP notice when the client set notices, and agent text when not" {
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
@@ -7318,7 +7369,10 @@ test "a settings hook notice reaches an ACP client only when it set notices" {
     var capture: HookNoticeCapture = .{};
     defer capture.bytes.deinit(alloc);
     state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
-    const notices = [_]agent_runtime.HookNotice{.{ .tone = .warning, .text = "Hook guard failed: exited with code 1: oops" }};
+    const notices = [_]agent_runtime.HookNotice{
+        .{ .tone = .warning, .text = "Hook guard failed: exited with code 1: oops" },
+        .{ .tone = .neutral, .text = "Hook lint: checked 3 files" },
+    };
 
     state.client_notices = false;
     sendSettingsHookNotices(&state, alloc, "session_1", &notices);
@@ -7326,8 +7380,53 @@ test "a settings hook notice reaches an ACP client only when it set notices" {
 
     state.client_notices = true;
     sendSettingsHookNotices(&state, alloc, "session_1", &notices);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    // Each notice once, in order, with its own severity.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    try expectInOrder(capture.bytes.items, &.{
+        "\"severity\":\"warning\",\"title\":\"Hook guard failed: exited with code 1: oops\"",
+        "\"severity\":\"info\",\"title\":\"Hook lint: checked 3 files\"",
+    });
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "agent_message_chunk") == null);
+}
+
+/// Fails unless each of `parts` appears in `frames` once, in this order.
+fn expectInOrder(frames: []const u8, parts: []const []const u8) !void {
+    var from: usize = 0;
+    for (parts) |part| {
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frames, part));
+        const at = std.mem.findPos(u8, frames, from, part) orelse return error.TestUnexpectedResult;
+        from = at + part.len;
+    }
+}
+
+test "every startup note is sent once, in order, with its severity, then cleared" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: HookNoticeCapture = .{};
+    defer capture.bytes.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    const notes = [_]server.StartupNote{
+        .{ .text = @constCast("Profile settings.json has an unknown key"), .warning = true },
+        .{ .text = @constCast("Loaded 2 skills"), .warning = false },
+    };
+
+    // A client with no notices gets none, and the notes are cleared.
+    state.client_notices = false;
+    for (notes) |note| try state.startup_notes.append(state.alloc, .{ .text = try state.alloc.dupe(u8, note.text), .warning = note.warning });
+    sendStartupNotes(&state, "session_1");
+    try std.testing.expectEqual(@as(usize, 0), capture.bytes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.startup_notes.items.len);
+
+    state.client_notices = true;
+    for (notes) |note| try state.startup_notes.append(state.alloc, .{ .text = try state.alloc.dupe(u8, note.text), .warning = note.warning });
+    sendStartupNotes(&state, "session_1");
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    try expectInOrder(capture.bytes.items, &.{
+        "\"severity\":\"warning\",\"title\":\"Profile settings.json has an unknown key\"",
+        "\"severity\":\"info\",\"title\":\"Loaded 2 skills\"",
+    });
+    try std.testing.expectEqual(@as(usize, 0), state.startup_notes.items.len);
 }
 
 test "a hook's tone is the ACP notice severity" {
@@ -8572,12 +8671,6 @@ const AcpRoutedChildForTest = struct {
         return error.TestUnexpectedResult;
     }
 
-    fn storeDisabled(raw: ?*anyopaque) bool {
-        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
-        self.store_calls += 1;
-        return false;
-    }
-
     fn storePresence(raw: ?*anyopaque) host.SecretStorePresence {
         const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
         self.store_calls += 1;
@@ -8660,7 +8753,6 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
     state.cfg.secret_store = .{
         .context = &observed,
         .backend_label = "counting store",
-        .is_disabled_fn = AcpRoutedChildForTest.storeDisabled,
         .presence_fn = AcpRoutedChildForTest.storePresence,
         .load_fn = AcpRoutedChildForTest.storeLoad,
         .store_fn = AcpRoutedChildForTest.storeWrite,

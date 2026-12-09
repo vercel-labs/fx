@@ -15,6 +15,7 @@ const catalog_state = @import("../mcp/catalog_state.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const mcp_status_words = @import("../mcp_host/status_words.zig");
 const mcp_menu = @import("../mcp_host/menu.zig");
+const wait = @import("../wait/wait.zig");
 const login_words = @import("../mcp_host/login_words.zig");
 const config_file = @import("../mcp_host/config_file.zig");
 const config_runtime = @import("../config/config_runtime.zig");
@@ -105,6 +106,14 @@ fn stampError(h: *std.hash.Wyhash, err: anyerror) void {
     stampBytes(h, @errorName(err));
 }
 
+/// What a report reads of the MCP servers: their statuses, owned by the
+/// caller's allocator, and whether the host had read the saved logins when it
+/// copied them (`State.hostStatusesForReport`).
+pub const ReportStatuses = struct {
+    statuses: []mcp_host.Status,
+    saved_logins_read: bool,
+};
+
 /// Owns the native profile MCP runtime. All transport work and retirement happen
 /// after releasing this state lock; the lock protects only pointer publication.
 pub const State = struct {
@@ -146,6 +155,13 @@ pub const State = struct {
     /// When the host loaded or `startHostServers` last started its servers;
     /// the status line waits for them to finish starting from then.
     host_started_ms: i64 = 0,
+    /// The servers fx is connecting, as the activity row names them
+    /// (`connectingWait`); `refreshHostStatus` rebuilds it.
+    host_connecting: ?wait.Wait = null,
+    /// The last refresh that found no server connecting, so a wait that
+    /// begins after it starts when fx started the servers, if that came
+    /// later.
+    host_connecting_none_ms: i64 = 0,
     /// Once the user sends a prompt, the servers that needed attention then:
     /// the status line stops repeating them and names only new ones.
     /// Null until the first prompt.
@@ -258,20 +274,52 @@ pub const State = struct {
         return self.host_status_buf[0..self.host_status_len];
     }
 
-    /// Rebuilds the status line's MCP text, at most every 250 ms since
-    /// servers change on their own; true when it changed.
+    /// Rebuilds the status line's MCP text and the servers fx is
+    /// connecting, at most every 250 ms since servers change on their own;
+    /// true when either changed.
     pub fn refreshHostStatus(self: *State, now_ms: i64) bool {
         if (self.host_status_at_ms != 0 and now_ms - self.host_status_at_ms < 250) return false;
         self.host_status_at_ms = now_ms;
+        const connecting_before = self.host_connecting;
         var next: [120]u8 = undefined;
-        const text = self.hostStatusLine(&next, now_ms);
-        if (std.mem.eql(u8, text, self.hostStatusText())) return false;
+        // With no host, or no statuses to read, no server is connecting.
+        var connecting: u16 = 0;
+        const text = self.hostStatusLine(&next, now_ms, &connecting);
+        self.noteConnecting(connecting, now_ms);
+        const connecting_changed = !std.meta.eql(connecting_before, self.host_connecting);
+        if (std.mem.eql(u8, text, self.hostStatusText())) return connecting_changed;
         @memcpy(self.host_status_buf[0..text.len], text);
         self.host_status_len = text.len;
         return true;
     }
 
-    fn hostStatusLine(self: *State, buf: []u8, now_ms: i64) []const u8 {
+    /// The servers fx is connecting now, the activity row's
+    /// `connecting_mcp` wait: from when fx started them until the last is
+    /// connected, failed, or idle. A server counts only in its first connect
+    /// attempt, so one that fx tries again after a failure leaves the row,
+    /// and a server fx connects on demand reads idle until then
+    /// (`status_words.connecting`). Read from the last refresh, so the UI
+    /// thread never waits on the host's thread.
+    pub fn connectingWait(self: *const State) ?wait.Wait {
+        return self.host_connecting;
+    }
+
+    /// Notes how many servers are connecting at a refresh at `now_ms`.
+    fn noteConnecting(self: *State, count: u16, now_ms: i64) void {
+        if (count == 0) {
+            self.host_connecting = null;
+            self.host_connecting_none_ms = now_ms;
+            return;
+        }
+        // The servers began connecting after the last refresh that saw none:
+        // when fx started them, if it did since then, else now.
+        const since = if (self.host_started_ms > self.host_connecting_none_ms) self.host_started_ms else now_ms;
+        self.host_connecting = wait.counting(self.host_connecting, .connecting_mcp, count, since);
+    }
+
+    /// The status line's MCP text, from the servers' statuses now; sets
+    /// `connecting` to how many of them fx is connecting.
+    fn hostStatusLine(self: *State, buf: []u8, now_ms: i64, connecting: *u16) []const u8 {
         const sink = self.host_sink orelse return "";
         const lease = self.leaseHost() orelse return "";
         defer lease.deinit();
@@ -280,6 +328,7 @@ pub const State = struct {
         const a = arena.allocator();
         // The status line never shows sign-in state, so it doesn't wait for it.
         const statuses = lease.host.runtime.statusesNow(a) catch return "";
+        connecting.* = mcp_status_words.connectingCount(statuses);
         sink.mutex.lockUncancelable(io_mod.getIo());
         const news: ?[]const u8 = if (sink.news) |text|
             (if (now_ms - sink.news_at_ms < mcp_menu.news_ms) a.dupe(u8, text) catch null else null)
@@ -357,21 +406,27 @@ pub const State = struct {
         return lease.host.catalog.toolIdentity(alloc, name);
     }
 
-    /// Every configured server's status, copied into `alloc`; null when
-    /// there is no host.
-    pub fn hostStatuses(self: *State, alloc: Allocator) Allocator.Error!?[]mcp_host.Status {
-        const lease = self.leaseHost() orelse return null;
-        defer lease.deinit();
-        return try lease.host.runtime.statuses(alloc);
-    }
-
-    /// `hostStatuses` without waiting for saved logins to be read, for
-    /// startup, which must not wait for the Keychain: until they are, every
-    /// server reads as signed out.
+    /// Every configured server's status, copied into `alloc`, without
+    /// waiting for saved logins to be read, for the startup notice, which
+    /// must not wait for the Keychain and shows no login: until they are,
+    /// every server reads as signed out. Null when there is no host.
     pub fn hostStatusesNow(self: *State, alloc: Allocator) Allocator.Error!?[]mcp_host.Status {
         const lease = self.leaseHost() orelse return null;
         defer lease.deinit();
         return try lease.host.runtime.statusesNow(alloc);
+    }
+
+    /// `hostStatusesNow` for `/trace` and the crash report, with whether the
+    /// host had read the saved logins first: until it has, each server reads
+    /// as signed out, which a report must not state as fact. Neither waits
+    /// for the read. Null when there is no host.
+    pub fn hostStatusesForReport(self: *State, alloc: Allocator) Allocator.Error!?ReportStatuses {
+        const lease = self.leaseHost() orelse return null;
+        defer lease.deinit();
+        // Read before the copy, under the same lease: the owner sets it only
+        // after it published the statuses with the saved logins.
+        const saved_logins_read = lease.host.runtime.credentials_restored.isSet();
+        return .{ .statuses = try lease.host.runtime.statusesNow(alloc), .saved_logins_read = saved_logins_read };
     }
 
     fn releaseHost(self: *State, h: *mcp_host.Host) void {
@@ -1686,6 +1741,31 @@ test "a swap test whose retired host is not gone in time and that has no process
     try std.testing.expectEqual(@as(u32, 1), kills);
     try std.testing.expect(gone);
     try std.testing.expect(left_by_itself);
+}
+
+test "the servers fx connects are one wait from when fx started them until none is connecting" {
+    var state: State = .{};
+    try std.testing.expectEqual(@as(?wait.Wait, null), state.connectingWait());
+    // A refresh before the servers start sees none.
+    state.noteConnecting(0, 900);
+    state.host_started_ms = 1_000;
+    // The first refresh that sees them counts from when fx started them, not from the refresh.
+    state.noteConnecting(2, 1_200);
+    try std.testing.expectEqual(@as(?wait.Wait, .{ .name = .connecting_mcp, .started_ms = 1_000, .count = 2 }), state.connectingWait());
+    // One is ready: the same wait, one fewer.
+    state.noteConnecting(1, 1_500);
+    try std.testing.expectEqual(@as(?wait.Wait, .{ .name = .connecting_mcp, .started_ms = 1_000, .count = 1 }), state.connectingWait());
+    // The last one is connected, failed, or idle.
+    state.noteConnecting(0, 2_000);
+    try std.testing.expectEqual(@as(?wait.Wait, null), state.connectingWait());
+    // One fx connects later, on demand or again, counts from the refresh that saw it.
+    state.noteConnecting(1, 5_000);
+    try std.testing.expectEqual(@as(?wait.Wait, .{ .name = .connecting_mcp, .started_ms = 5_000, .count = 1 }), state.connectingWait());
+    // A reload starts the servers again: from then.
+    state.noteConnecting(0, 6_000);
+    state.host_started_ms = 6_100;
+    state.noteConnecting(3, 6_300);
+    try std.testing.expectEqual(@as(?wait.Wait, .{ .name = .connecting_mcp, .started_ms = 6_100, .count = 3 }), state.connectingWait());
 }
 
 test "the /mcp completions describe each server by its status row, a saved login and a known tool list included" {

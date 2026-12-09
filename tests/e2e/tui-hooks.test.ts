@@ -23,6 +23,7 @@ import { makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-hel
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 import { FAMILIES, lastUserText, startProviderGateway } from "./provider-compaction-gateway";
+import { catalogMenuShown } from "./tui-render-assertions";
 
 const TIMEOUT = 60_000;
 const TEST_TIMEOUT = 150_000;
@@ -329,7 +330,7 @@ test.skipIf(!tmuxAvailable())(
 
     // The menu's Approve runs the same verb, after its own question.
     await session.sendText("/mcp");
-    await session.waitForText("MCP servers", TIMEOUT);
+    await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers"), TIMEOUT);
     await session.sendKeys("Enter");
     await session.waitForText("  Approve       /mcp approve docs", TIMEOUT);
     await session.sendKeys("Enter");
@@ -1350,7 +1351,7 @@ test.skipIf(!tmuxAvailable())(
       const stepBegins = lines.filter((line) => line.includes("stage_begin name="));
       expect(stepBegins[0]).toContain("stage_begin name=exit_records_clear");
       expect(stepBegins[1]).toContain("stage_begin name=terminal_release");
-      // The release has one begin; the mod servers' stop, which can wait, is named inside the MCP step.
+      // The release has one begin. The stop of the `/mods` jobs, which can wait, is named inside the MCP step.
       expect(stepBegins.filter((line) => line.includes("stage_begin name=terminal_release"))).toHaveLength(1);
       const mcpBegin = lines.findIndex((line) => line.includes("stage_begin name=mcp_children_terminate"));
       const modsBegin = lines.findIndex((line) => line.includes("stage_begin name=mods_stop"));

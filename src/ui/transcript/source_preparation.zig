@@ -834,6 +834,23 @@ pub const RetentionRebase = struct {
         return self.retained.hard_line_starts.len;
     }
 
+    /// The retained visual row that shows what `old_offset` showed, or null
+    /// when retention removed or changed that row's line.
+    pub fn visualKept(self: RetentionRebase, old_offset: u32) ?u32 {
+        const offsets = self.before.transcript_visual_row_offsets;
+        const new_offsets = self.retained.transcript_visual_row_offsets;
+        if (offsets.len == 0 or new_offsets.len == 0) return null;
+        var old_line: usize = 0;
+        while (old_line + 1 < offsets.len and offsets[old_line + 1] <= old_offset) : (old_line += 1) {}
+        const new_line = self.line(old_line);
+        if (new_line >= new_offsets.len or old_line >= self.before.line_provenance.len or new_line >= self.retained.line_provenance.len or
+            new_line >= self.retained.transcript_line_visual_rows.len) return null;
+        if (!std.meta.eql(self.before.line_provenance[old_line], self.retained.line_provenance[new_line])) return null;
+        const partial = old_offset -| offsets[old_line];
+        if (partial >= self.retained.transcript_line_visual_rows[new_line]) return null;
+        return new_offsets[new_line] + partial;
+    }
+
     pub fn visual(self: RetentionRebase, old_offset: u32) u32 {
         const offsets = self.before.transcript_visual_row_offsets;
         if (offsets.len == 0) return 0;
@@ -985,13 +1002,38 @@ pub fn renderCompactTranscriptBytes(
         null,
     );
     defer projection.deinit(alloc);
-    return transcript_blocks.renderEntriesWithProjectionToBytes(
+    const actions = projection.entry_actions.items;
+    const plan = planFrozenPrefix(self, .compact, actions, self.layout.cols);
+    var captured: ?transcript_blocks.PreparationResume = null;
+    defer if (captured) |*value| value.deinit(alloc);
+    const bytes = try transcript_blocks.renderEntriesWithProjectionToBytesResumable(
         alloc,
         self.notebook.entries.items,
         self.layout.cols,
         styles,
-        projection.entry_actions.items,
+        actions,
+        plan.resume_from,
+        plan.capture_at,
+        if (plan.capture_at != null) &captured else null,
     );
+    errdefer alloc.free(bytes);
+    if (prefix_oracle and plan.resume_from != null) {
+        const full = try transcript_blocks.renderEntriesWithProjectionToBytes(alloc, self.notebook.entries.items, self.layout.cols, styles, actions);
+        defer alloc.free(full);
+        if (!std.mem.eql(u8, full, bytes)) {
+            debug_trace.logf(
+                "frozen_prefix",
+                "oracle mismatch compact entries={d} full_bytes={d} resumed_bytes={d}",
+                .{ self.notebook.entries.items.len, full.len, bytes.len },
+            );
+            return error.TranscriptOracleMismatch;
+        }
+    }
+    if (captured) |value| {
+        plan.store.?.store(.compact, plan.capture_key, value, alloc);
+        captured = null;
+    }
+    return bytes;
 }
 
 /// Takes ownership of a bounded full-transcript visual window and prepares it
@@ -1172,12 +1214,17 @@ fn prepareTranscriptSourceInternal(
             summary_entry_ids[index] = block.summary_entry_id;
         }
 
-        // A focused or omitted entry changes the projection for this one
-        // preparation; it neither uses nor replaces the shared prefix.
-        const plan: PrefixPlan = if (focused_entry_id == null and omitted_entry_id == null)
-            planFrozenPrefix(self, .prepared, entry_actions, self.layout.cols)
+        // A focused or omitted entry changes how this one preparation shows
+        // that entry. One inside the prefix would change the prefix, so the
+        // preparation then neither uses nor replaces it. One after it, such
+        // as the running tool's row, leaves the prefix as it is, and the
+        // key's actions catch a projection that differs before it.
+        const limit = frozen_prefix.boundary(self.notebook.entries.items);
+        const plan: PrefixPlan = if (entryBefore(self.notebook.entries.items, focused_entry_id, limit) or
+            entryBefore(self.notebook.entries.items, omitted_entry_id, limit))
+            .{}
         else
-            .{};
+            planFrozenPrefix(self, .prepared, entry_actions, self.layout.cols);
         prefix_store = plan.store;
         if (plan.resume_from != null) prefix_lines = plan.store.?.lines(.prepared);
         captured_key = plan.capture_key;
@@ -1440,6 +1487,15 @@ pub const PrefixPlan = struct {
     capture_at: ?usize = null,
     capture_key: u64 = 0,
 };
+
+/// Whether the entry `id` names is one of `entries[0..limit]`.
+fn entryBefore(entries: []const transcript_blocks.TranscriptEntry, id: ?u32, limit: usize) bool {
+    const wanted = id orelse return false;
+    for (entries[0..@min(limit, entries.len)]) |entry| {
+        if (entry.id() == wanted) return true;
+    }
+    return false;
+}
 
 pub fn planFrozenPrefix(
     self: anytype,

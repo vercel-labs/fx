@@ -108,7 +108,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             admit_context_compaction(app, agent) catch |err| {
                 settle_pending_compaction(agent, if (err == error.WorkerBusy) .{ .outcome = .busy } else compaction_activity.failure(err, .preparation, false));
                 clear_context_compaction(app, agent, "admission_failed");
-                agent.submission.retry_after_auth = false;
                 debug_trace.logf("input", "manual compaction admission failed err={s}", .{@errorName(err)});
                 app.shell.render_requests.request(.footer);
             };
@@ -120,7 +119,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 .rejected => {
                     settle_pending_compaction(agent, compaction_activity.failure(error.CompactionAuthenticationRejected, .preparation, false));
                     clear_context_compaction(app, agent, "auth_rejected");
-                    agent.submission.retry_after_auth = false;
                     return;
                 },
                 .current => {},
@@ -163,7 +161,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             const pending = agent.submission.pending orelse return;
             if (pending.phase != .awaiting_auth) return;
             const dropped = discardSubmissions(app, agent, "auth_retry_cancelled");
-            app_session_runtime.Runtime(App).noteUnsentPrompts(app, dropped);
+            app_session_runtime.Runtime(App).noteDroppedPrompts(app, .{ .unsent = dropped });
             app.shell.render_requests.request(.transcript);
             app.shell.render_requests.request(.footer);
         }
@@ -908,7 +906,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             // A host that never upgrades itself has no restart to wait for.
             const restart_waits = comptime runtime_profile.allows(App, .auto_upgrade) and @hasField(App, "upgrader") and @hasField(@FieldType(App, "upgrader"), "restart");
             const restart: app_upgrade_runtime.PromptRestart = if (comptime restart_waits)
-                (if (submitsQuit(app) or submitsNothing(app)) .go else app_upgrade_runtime.Runtime(App).restartWhenIdleForPrompt(app))
+                (if (submitsQuit(app) or composerSendsNothing(app)) .go else app_upgrade_runtime.Runtime(App).restartWhenIdleForPrompt(app))
             else
                 .go;
             // The held turns go on only after this submit has queued the
@@ -958,7 +956,15 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "submission")) {
                 if (agents.screenAgentOf(app).submission.compaction_pending and composerOnEnter(app, agents.screenAgentOf(app), expanded.text) != .local_command) return;
                 if (agents.screenAgentOf(app).submission.pending) |pending| {
-                    const enter = submission_state.pendingEnter(pending.phase, composerOnEnter(app, agents.screenAgentOf(app), expanded.text));
+                    const composer = composerOnEnter(app, agents.screenAgentOf(app), expanded.text);
+                    // The Enter sends nothing, so its blanks and an image
+                    // staged without a placeholder leave, as they do below
+                    // when no prompt waits.
+                    if (composer == .empty) {
+                        try clearComposerKeepingImagePrefix(app, agents.screenAgentOf(app), null);
+                        app.shell.render_requests.request(.footer);
+                    }
+                    const enter = submission_state.pendingEnter(pending.phase, composer);
                     const trace_ctx: debug_trace.TraceContext = .{ .turn_id = pending.draft.turn_id };
                     switch (enter) {
                         .run_local_command => debug_trace.eventf("input", "pending_prompt_local_command_routed", trace_ctx, "phase={s}", .{@tagName(pending.phase)}),
@@ -989,12 +995,10 @@ pub fn SubmitRuntime(comptime App: type) type {
                 return;
             }
 
-            const trimmed = std.mem.trim(u8, expanded.text, " \t\r\n");
-
             // Nothing to send: no turn is readied for it. Each image the
             // composer shows is a placeholder in its text, so an image staged
             // without one is not the person's and leaves with the rest.
-            if (trimmed.len == 0) {
+            if (composerSendsNothing(app)) {
                 try clearComposerKeepingImagePrefix(app, agents.screenAgentOf(app), null);
                 app.shell.render_requests.request(.footer);
                 return;
@@ -1194,13 +1198,15 @@ pub fn SubmitRuntime(comptime App: type) type {
                 .new_session, .resume_session, .fork_session, .clear_screen, .reset_session => {},
                 else => return false,
             }
+            // The composer is cleared first, so the key the notice names is
+            // the one the footer shows after it: ↓ once the composer is idle.
+            try clearComposerKeepingImagePrefix(app, agent, image_prefix);
             var name_buf: [32]u8 = undefined;
             var body_buf: [192]u8 = undefined;
             const home = homeHint(app, &name_buf);
             const body = std.mem.print(&body_buf, "{s} works on {s}'s screen. Press {s} and pick {s} to go back.", .{ app.slashRegistry().commandText(command.*), home.name, home.key, home.name }) catch
                 "This command works on an fx instance's screen, not a subagent's.";
             try app.writeDomainNotice(.{ .topic = "subagent", .tone = .neutral, .body = body }, true);
-            try clearComposerKeepingImagePrefix(app, agent, image_prefix);
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -1259,12 +1265,13 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// What Enter sends from the composer, whose text with its pastes expanded is `expanded_text`. A known
         /// slash command that needs no prompt credential runs even while a prompt waits to start. Images alone
-        /// are a prompt, so an Enter on them never retries a sign-in.
+        /// are a prompt, since each shows as its placeholder, so an Enter on them never retries a sign-in; a
+        /// composer that sends nothing is empty (`composerSendsNothing`).
         fn composerOnEnter(app: *App, agent: *AppAgent, expanded_text: []const u8) submission_state.Composer {
             if (enteredCommand(app, agent, expanded_text)) |entered| {
                 return if (requiresPromptCredential(entered.command, entered.submission)) .credential_command else .local_command;
             }
-            if (app.input_runtime.edit_state.input.items.len == 0 and agent.pending_images.items.len == 0) return .empty;
+            if (composerSendsNothing(app)) return .empty;
             return .prompt;
         }
 
@@ -1305,6 +1312,22 @@ pub fn SubmitRuntime(comptime App: type) type {
             return app.slashRegistry().lookup(text[0..command_end]);
         }
 
+        pub const ExternalPromptResult = enum {
+            applied,
+            busy,
+            rejected,
+        };
+
+        /// Enqueues `text` on `agent` from an external control channel without
+        /// modifying the interactive composer draft.
+        pub fn submitExternalPrompt(app: *App, agent: *AppAgent, text: []const u8) !ExternalPromptResult {
+            return switch (try enqueuePromptForSubmit(app, agent, text, &.{})) {
+                .pending, .held, .enqueued => .applied,
+                .held_list_full => .busy,
+                .rejected => .rejected,
+            };
+        }
+
         /// Sends `text` as the user's next prompt, the way Enter sends plain
         /// composer text: a turn that is already running queues it, and a
         /// prompt that waits to start holds it behind. The
@@ -1337,11 +1360,13 @@ pub fn SubmitRuntime(comptime App: type) type {
             return command_specs.matchesSlashExact(app.slashRegistry(), text, .quit);
         }
 
-        /// Whether Enter sends nothing: an empty composer with no images, so
-        /// a waiting upgrade restart stays as it is.
-        fn submitsNothing(app: *App) bool {
-            if (std.mem.trim(u8, app.input_runtime.edit_state.input.items, " \t\r\n").len > 0) return false;
-            return agents.screenAgentOf(app).pending_images.items.len == 0;
+        /// Whether Enter sends nothing: the composer's text, its pastes
+        /// expanded, is blank. Each image the composer shows is a
+        /// placeholder in that text, so an image staged without one does not
+        /// count. `submit` sends nothing then, `composerOnEnter` calls it
+        /// empty, and a waiting upgrade restart stays as it is.
+        fn composerSendsNothing(app: *const App) bool {
+            return paste_blocks.expandsToBlank(app.input_runtime.edit_state.input.items, app.input_runtime.entities.pasted_blocks.items);
         }
 
         fn shouldRouteUnknownSlashCommand(app: *App, text: []const u8) bool {
@@ -2827,8 +2852,8 @@ const PendingLifecycleFake = struct {
     credential_checks: usize = 0,
     /// Whether the credential the app holds serves the agent's provider; a credential check chooses one that does.
     credential_holds: bool = true,
-    /// The agent runs on a configured connection, whose passed check holds only on screen, as
-    /// `app_auth_runtime.credentialCheckHolds` says.
+    /// The agent runs on a configured connection, whose passed check holds only on screen and only while the
+    /// credential is its own connection's, as `app_auth_runtime.credentialCheckHolds` says.
     configured: bool = false,
     hook_gate: struct {
         pending: bool = false,
@@ -2930,7 +2955,7 @@ const PendingLifecycleFake = struct {
     }
 
     pub fn waitingPromptCredentialHolds(self: *PendingLifecycleFake, _: anytype, view: submission_state.PromptView) bool {
-        if (self.configured) return view == .on_screen;
+        if (self.configured) return view == .on_screen and self.credential_holds;
         return self.credential_holds;
     }
 
@@ -3737,6 +3762,20 @@ fn promptWaitingForSkillRefresh(turn_id: u64) !PendingLifecycleFake {
     try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
     app.skill_refresh = .current;
     return app;
+}
+
+test "a configured prompt waiting on screen checks its credential again when a change on that screen replaced it" {
+    // A source choice, `/auth` Automatic, or an adoption replaced the credential while the prompt waited on its own
+    // screen: it must not be queued with that credential, nor fail for want of its own (R4.8).
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try promptWaitingForSkillRefresh(702);
+    defer app.deinit();
+    app.configured = true;
+    app.credential_holds = false;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expect(app.credential_holds);
 }
 
 test "a waiting prompt whose credential another agent's check replaced checks it again before it is queued" {

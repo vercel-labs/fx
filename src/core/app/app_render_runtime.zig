@@ -5,6 +5,8 @@ const wait_card = @import("../agent/wait_card.zig");
 const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_commands = @import("app_commands.zig");
+const composer_menu = @import("composer_menu.zig");
+const ComposerMenu = composer_menu.ComposerMenu;
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -538,8 +540,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyThemeUpdate(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !void {
+            const needs_update = ui_render.themeNeedsUpdate(light, rgb);
             ui_render.noteTerminalMode(light);
-            if (!ui_render.themeNeedsUpdate(light, rgb)) return;
+            if (!needs_update) return;
             _ = try redrawInTheme(app, light, rgb);
         }
 
@@ -990,6 +993,8 @@ pub fn Runtime(comptime App: type) type {
                 .pending_prompt_activity = pendingPromptActivityVisible(app),
                 .shown_wait = wait.shown(&waits, now_ms),
                 .wait_pending = wait.shown(&waits, now_ms) == null and wait.oldest(&waits) != null,
+                // Only once it lasts the grace: it keeps no row of its own before.
+                .background_wait = wait.shown(&.{backgroundWait(app)}, now_ms),
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
                 // A launch credential still loading must not flash "run /login".
@@ -1043,7 +1048,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     false,
                 .skills_menu = if (comptime @hasField(App, "skills"))
-                    render_input.skillsMenuProjection(&app.skills)
+                    render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items)
                 else
                     .{},
                 .mcp_host_menu = if (comptime @hasField(App, "mcp")) .{
@@ -1060,19 +1065,21 @@ pub fn Runtime(comptime App: type) type {
                     app.slashRegistry(),
                     app.input_runtime.edit_state.input.items,
                 ),
-                .settings_menu = blk: {
-                    var projection = render_input.settingsMenuProjection(
+                .settings_menu = if (comptime @hasField(App, "model_cache"))
+                    render_input.settingsMenuWithModels(
+                        &app.input_runtime.settings_menu,
+                        settings_snapshot,
+                        &app.model_cache,
+                        app.input_runtime.edit_state.input.items,
+                    )
+                else
+                    render_input.settingsMenuProjection(
                         &app.input_runtime.settings_menu,
                         settings_snapshot,
                         app.input_runtime.edit_state.input.items,
-                    );
-                    if (comptime @hasField(App, "model_cache")) {
-                        projection.models = render_input.modelMenuProjection(&app.model_cache);
-                    }
-                    break :blk projection;
-                },
+                    ),
                 .model_menu = if (comptime @hasField(App, "model_cache"))
-                    render_input.modelMenuProjection(&app.model_cache)
+                    render_input.modelMenuProjection(&app.model_cache, app.input_runtime.edit_state.input.items)
                 else
                     .{},
                 .session_menu = if (comptime agents.hasAgentField(App, "session_persistence")) .{
@@ -1084,10 +1091,15 @@ pub fn Runtime(comptime App: type) type {
                     .scope = agent.session_persistence.session_picker.scope,
                     .selected_index = agent.session_persistence.session_picker.selected,
                     .window_start = agent.session_persistence.session_picker.window_start,
-                    .query = agent.session_persistence.session_picker.query(),
+                    .query = app.input_runtime.edit_state.input.items,
                     .now_ms = now_ms,
                     .selection_failure = agent.session_persistence.session_picker.selection_failure,
                     .opening_id = agent.session_persistence.session_picker_open.openingId(),
+                    .folder_question = if (agent.session_persistence.session_picker_open.question) |question| .{
+                        .folder = question.folder,
+                        .session_id = question.request.session_id,
+                        .refused = question.refused,
+                    } else null,
                     .rest_loading = agent.session_persistence.pickerListingRest(),
                     .marker_phase = shimmer_pos,
                 } else .{},
@@ -1126,6 +1138,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagent_wait_since_ms = subagent_wait.since_ms,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
+                .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
@@ -1200,7 +1213,13 @@ pub fn Runtime(comptime App: type) type {
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
             // Owed bytes go out as soon as the terminal takes bytes, before
             // and without any frame (`transcript_io.drainOwedBytes`).
-            if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) app.shell.drainOwedBytes(&app.metrics);
+            if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) try app.shell.drainOwedBytes(&app.metrics);
+            // At most one frame is in flight: while an in-flight frame tail is
+            // still owed, plan no new frame; changes coalesce into the next
+            // frame once the tail lands.
+            if (comptime @hasDecl(@TypeOf(app.shell), "hasOwedFrameBytes")) {
+                if (app.shell.hasOwedFrameBytes()) return;
+            }
             if (comptime @hasDecl(@TypeOf(app.shell), "sessionScrollbackHandoffPending")) {
                 if (app.shell.sessionScrollbackHandoffPending()) return;
             }
@@ -1484,11 +1503,7 @@ pub fn Runtime(comptime App: type) type {
             switch (terminal_transition) {
                 .none => {},
                 .restore_normal_screen => {
-                    if (!question_active and approval == null and
-                        (settingsMenuActive(app) or helpMenuActive(app) or
-                            skillsMenuActive(app) or modelMenuActive(app) or
-                            sessionMenuActive(app, agent) or forkMenuActive(app, agent) or effortMenuActive(app) or agentsMenuActive(app)))
-                    {
+                    if (!question_active and approval == null and footerMenuTakesFrame(app, agent)) {
                         app.shell.render_requests.request(.footer);
                     }
                     return .{ .inline_render = .{
@@ -1497,7 +1512,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             }
 
-            if (!question_active and approval == null and (settingsMenuActive(app) or helpMenuActive(app) or skillsMenuActive(app) or modelMenuActive(app) or sessionMenuActive(app, agent) or forkMenuActive(app, agent) or effortMenuActive(app) or agentsMenuActive(app))) {
+            if (!question_active and approval == null and footerMenuTakesFrame(app, agent)) {
                 if (try app_lifecycle.closeFullTranscriptIfActive(
                     app.alloc,
                     &app.terminal,
@@ -2397,7 +2412,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn skillsMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "skills")) return app.skills.menuVisible();
+            if (comptime @hasField(App, "skills")) return app.skills.menuVisible(app.input_runtime.edit_state.input.items);
             return false;
         }
 
@@ -2414,11 +2429,6 @@ pub fn Runtime(comptime App: type) type {
 
         fn modelMenuActive(app: *const App) bool {
             if (comptime @hasField(App, "model_cache")) return app.model_cache.menu.active;
-            return false;
-        }
-
-        fn sessionMenuActive(_: *const App, agent: *const AppAgent) bool {
-            if (comptime agents.hasAgentField(App, "session_persistence")) return agent.session_persistence.session_picker.active;
             return false;
         }
 
@@ -2454,16 +2464,6 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        fn helpMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "input_runtime")) return app.input_runtime.help_menu.active;
-            return false;
-        }
-
-        fn effortMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "input_runtime")) return app.input_runtime.effort_menu.active;
-            return false;
-        }
-
         fn settingsMenuActive(app: *const App) bool {
             if (comptime @hasField(App, "input_runtime")) return app.input_runtime.settings_menu.active;
             return false;
@@ -2473,29 +2473,55 @@ pub fn Runtime(comptime App: type) type {
             return modelMenuActive(app) and !settingsMenuActive(app);
         }
 
+        /// Whether the footer shows a menu that a frame redraws after an
+        /// approval's screen and that closes the full transcript: a menu
+        /// that holds the composer (`menuTakesFrame`), a `$` skill list on
+        /// screen, or the fork menu.
+        pub fn footerMenuTakesFrame(app: *const App, agent: *const AppAgent) bool {
+            if (composer_menu.Menus(App).active(app, agent)) |menu| {
+                if (menuTakesFrame(menu)) return true;
+            }
+            return skillsMenuActive(app) or forkMenuActive(app, agent);
+        }
+
+        /// The menus that hold the composer and take the frame from the full
+        /// transcript. `/usage` and `/mcp` were never in this list, so the
+        /// full transcript stays open over them and the footer is not redrawn
+        /// for them after an approval's screen; they keep that here.
+        pub fn menuTakesFrame(menu: ComposerMenu) bool {
+            return switch (menu) {
+                .agents, .settings, .model, .help, .effort, .skills, .sessions => true,
+                .usage, .mcp => false,
+            };
+        }
+
+        /// Whether a menu, panel, or picker is open, so an auto-restart waits:
+        /// any menu that holds the composer, the panels a typed command
+        /// opens, a `$` skill list on screen, the fork menu, or the sign-in
+        /// picker.
         pub fn anyMenuOrPickerActive(app: *const App, agent: *const AppAgent) bool {
-            if (comptime @hasField(App, "input_runtime")) {
-                if (comptime @hasDecl(@FieldType(App, "input_runtime"), "hasActiveMenu")) {
-                    if (app.input_runtime.hasActiveMenu()) return true;
-                } else {
-                    if (helpMenuActive(app) or effortMenuActive(app) or settingsMenuActive(app)) return true;
-                }
-            }
-            if (modelMenuActive(app) or
-                skillsMenuActive(app) or
-                sessionMenuActive(app, agent) or
-                forkMenuActive(app, agent) or
-                agentsMenuActive(app))
-            {
-                return true;
-            }
-            if (comptime @hasField(App, "mcp")) {
-                if (app.mcp.host_menu.active) return true;
-            }
+            if (composer_menu.Menus(App).active(app, agent) != null) return true;
+            if (panelActive(app) or skillsMenuActive(app) or forkMenuActive(app, agent)) return true;
             if (comptime @hasField(App, "auth")) {
                 if (comptime @hasDecl(@FieldType(App, "auth"), "pickerView")) {
                     if (app.auth.pickerView().active) return true;
                 }
+            }
+            return false;
+        }
+
+        fn panelActive(app: *const App) bool {
+            if (comptime !@hasField(App, "input_runtime")) return false;
+            const input = &app.input_runtime;
+            const Input = @TypeOf(app.input_runtime);
+            if (comptime @hasField(Input, "statusline_menu")) {
+                if (input.statusline_menu.active) return true;
+            }
+            if (comptime @hasField(Input, "info_panel")) {
+                if (input.info_panel.active) return true;
+            }
+            if (comptime @hasField(Input, "workspace_menu")) {
+                if (input.workspace_menu.active) return true;
             }
             return false;
         }
@@ -2515,6 +2541,14 @@ pub fn Runtime(comptime App: type) type {
             activeRenderRequests(app).request(reason);
         }
 
+        /// fx's own wait that no agent holds: the MCP servers it connects in
+        /// the background (`app_mcp_runtime.State.connectingWait`). The
+        /// activity row shows it only when nothing else takes the row.
+        pub fn backgroundWait(app: *App) ?wait.Wait {
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@FieldType(App, "mcp"), "connectingWait")) return null;
+            return app.mcp.connectingWait();
+        }
+
         pub fn eventLoopCallbacks(app: *App) event_loop.EventLoopCallbacks {
             return .{
                 .ctx = @ptrCast(app),
@@ -2525,6 +2559,7 @@ pub fn Runtime(comptime App: type) type {
                 .commit_frame = App.loopCommitFrame,
                 .poll_timeout_ms = if (comptime @hasDecl(App, "loopPollTimeoutMs")) App.loopPollTimeoutMs else null,
                 .owed_output_handle = if (comptime @hasDecl(App, "loopOwedOutputHandle")) App.loopOwedOutputHandle else null,
+                .collected_delivery_ended = if (comptime @hasDecl(App, "loopCollectedDeliveryEnded")) App.loopCollectedDeliveryEnded else null,
             };
         }
     };
@@ -2846,7 +2881,7 @@ fn promptTurnReservation(
         shell.fullTranscriptActive()) return .{};
     if (comptime @hasField(@TypeOf(app.*), "skills")) {
         if (comptime @hasDecl(@TypeOf(app.skills), "menuVisible")) {
-            if (app.skills.menuVisible()) return .{};
+            if (app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return .{};
         }
     }
 
@@ -7677,7 +7712,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
     try app.input_runtime.edit_state.input.appendSlice(alloc, "$pure");
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     app.skills.items = @constCast(&skills);
-    app.skills.openMenuWithQuery(.dollar, .{ .start = 0, .end = app.input_runtime.edit_state.input.items.len }, "pure");
+    app.skills.openMenuAt(.dollar, .{ .start = 0, .end = app.input_runtime.edit_state.input.items.len }, app.input_runtime.edit_state.input.items);
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
     try app.shell.writeTranscript(alloc, &app.metrics, "transcript stays visible behind the picker\n", true);
@@ -7758,7 +7793,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "transcript stays visible"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "background transcript update"));
 
-    app.skills.openMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
     app.shell.render_requests.request(.footer);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
@@ -8067,7 +8102,7 @@ test "core.app_render_runtime inline menus survive the VT size and resize matrix
         try app.input_runtime.textReplacementState().replace(alloc, "");
         switch (menu_case.kind) {
             .slash => try app.input_runtime.textReplacementState().replace(alloc, "/"),
-            .skills => app.skills.openMenu(),
+            .skills => app.skills.openMenu(app.input_runtime.edit_state.input.items),
             .settings => app.input_runtime.settings_menu.open(),
             .help => app.input_runtime.help_menu.open(),
             .sessions => app.agent().session_persistence.session_picker.active = true,
@@ -8293,7 +8328,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
     try app.input_runtime.edit_state.input.appendSlice(alloc, "$pure");
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     app.skills.items = @constCast(&skills);
-    app.skills.openMenuWithQuery(.dollar, .{ .start = 0, .end = app.input_runtime.edit_state.input.items.len }, "pure");
+    app.skills.openMenuAt(.dollar, .{ .start = 0, .end = app.input_runtime.edit_state.input.items.len }, app.input_runtime.edit_state.input.items);
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
     try app.shell.writeTranscript(alloc, &app.metrics, "transcript behind inline skills\n", true);
@@ -8310,7 +8345,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
 
     try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.file_approval, app.terminal.alternate_screen_owner);
     try std.testing.expectEqualStrings("$pure", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("pure", app.skills.menu.query());
+    try std.testing.expectEqualStrings("pure", app.skills.menu.query(app.input_runtime.edit_state.input.items));
 
     app.agent().approval_prompt.clear(alloc);
     app.shell.render_requests.request(.modal);
@@ -8319,7 +8354,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
 
     try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.none, app.terminal.alternate_screen_owner);
     try std.testing.expectEqualStrings("$pure", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("pure", app.skills.menu.query());
+    try std.testing.expectEqualStrings("pure", app.skills.menu.query(app.input_runtime.edit_state.input.items));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "skills   < All >"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "transcript behind inline skills"));
 
@@ -9329,7 +9364,7 @@ test "an approval screen larger than any one write a busy terminal takes still r
     try std.testing.expect(app.agent().worker.submitted_permission == null);
 
     tty.budget = std.math.maxInt(usize);
-    app.shell.drainOwedBytes(&app.metrics);
+    try app.shell.drainOwedBytes(&app.metrics);
     try std.testing.expectEqual(@as(usize, 0), app.shell.terminal_owed.len);
     const want = try readApprovalTestWire(alloc, whole_file);
     defer alloc.free(want);
@@ -9448,7 +9483,7 @@ fn busyTerminalRows(alloc: std.mem.Allocator, lead: usize, rows: usize, kind: Bu
     }
     app.shell.render_requests.request(.transcript);
     var frames: usize = 0;
-    while (app.shell.render_requests.hasPending() or app.shell.terminal_owed.len > 0) : (frames += 1) {
+    while (app.shell.render_requests.hasPending() or app.shell.hasOwedBytes()) : (frames += 1) {
         // The frames never finish when each one sends the whole band again.
         if (frames >= max_frames) return error.TestBusyRowsNeverFinished;
         tty.budget = budget;

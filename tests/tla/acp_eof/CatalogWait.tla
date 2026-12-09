@@ -16,7 +16,10 @@
 (*               request, sets the wait's cancel flag. The reader stops    *)
 (*               the watch and joins it before it answers and reads again, *)
 (*               then handles the buffered lines in order. After EOF it    *)
-(*               never reads again.                                        *)
+(*               never reads again. Input that is ready in the same poll   *)
+(*               as the stop is read once more first, and a flag the       *)
+(*               watch set answers the request as cancelled, also when     *)
+(*               the load ended first.                                     *)
 (*                                                                         *)
 (* The buffer here has no limit. In the code a read ahead grows to one     *)
 (* frame's limit, 8 MiB (`Reader.read_ahead_limit`); past it the watch     *)
@@ -33,12 +36,19 @@
 (*   "reread-after-end"  - the reader reads again after the watch read     *)
 (*                         EOF, as a terminal, which reports EOF once,     *)
 (*                         then blocks.                                    *)
+(*   "result-after-flag" - a load that ended just after the watch saw a    *)
+(*                         cancel or EOF answers with its result (fx       *)
+(*                         before `stopWatchAfterWait`).                   *)
+(*   "stop-skips-input"  - the watch ends on the stop and leaves input     *)
+(*                         that was ready in the same poll unread (fx      *)
+(*                         before its last read).                          *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
 CONSTANTS Design,    \* "current" | "watch"
           Mutant,    \* "none" | "eof-ignored" | "skip-buffered" | "no-join"
                      \* | "drop-buffered" | "any-cancel" | "reread-after-end"
+                     \* | "result-after-flag" | "stop-skips-input"
           MaxLines   \* how many lines the client sends after the request
 
 Kinds == {"line", "cancel", "cancel_other"}
@@ -57,10 +67,11 @@ VARIABLES sent,      \* the kinds of the lines the client sent, in order
           stopSignal,
           flag,      \* the wait's cancel flag
           outcome,   \* "none" | "result" | "cancelled"
-          replied    \* the answer to the waiting request, once written
+          replied,   \* the answer to the waiting request, once written
+          atStop     \* a cancel or EOF had reached the input when the stop came
 
 vars == <<sent, eofSent, pipe, buf, endedBy, handled, load, rphase, watch,
-          stopSignal, flag, outcome, replied>>
+          stopSignal, flag, outcome, replied, atStop>>
 
 TypeOK ==
     /\ sent \in Seq(Kinds) /\ Len(sent) <= MaxLines
@@ -76,6 +87,7 @@ TypeOK ==
     /\ flag \in BOOLEAN
     /\ outcome \in {"none", "result", "cancelled"}
     /\ replied \in {"none", "result", "cancelled"}
+    /\ atStop \in BOOLEAN
 
 Init ==
     /\ sent = <<>>
@@ -91,6 +103,7 @@ Init ==
     /\ flag = FALSE
     /\ outcome = "none"
     /\ replied = "none"
+    /\ atStop = FALSE
 
 \* Whether line `n` ends the wait: a cancel of the waiting request, or with
 \* "any-cancel" also a cancel of another one.
@@ -107,18 +120,18 @@ Send(k) ==
     /\ Len(sent) < MaxLines
     /\ sent' = Append(sent, k)
     /\ pipe' = Append(pipe, Len(sent) + 1)
-    /\ UNCHANGED <<eofSent, buf, endedBy, handled, load, rphase, watch, stopSignal, flag, outcome, replied>>
+    /\ UNCHANGED <<eofSent, buf, endedBy, handled, load, rphase, watch, stopSignal, flag, outcome, replied, atStop>>
 
 Close ==
     /\ ~eofSent
     /\ eofSent' = TRUE
     /\ pipe' = Append(pipe, EOF)
-    /\ UNCHANGED <<sent, buf, endedBy, handled, load, rphase, watch, stopSignal, flag, outcome, replied>>
+    /\ UNCHANGED <<sent, buf, endedBy, handled, load, rphase, watch, stopSignal, flag, outcome, replied, atStop>>
 
 LoadEnds ==
     /\ load = "running"
     /\ load' = "ended"
-    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, rphase, watch, stopSignal, flag, outcome, replied>>
+    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, rphase, watch, stopSignal, flag, outcome, replied, atStop>>
 
 -----------------------------------------------------------------------------
 (* The reader's thread. *)
@@ -130,7 +143,7 @@ ReadWithRequest ==
     /\ Head(pipe) /= EOF
     /\ buf' = Append(buf, Head(pipe))
     /\ pipe' = Tail(pipe)
-    /\ UNCHANGED <<sent, eofSent, endedBy, handled, load, rphase, watch, stopSignal, flag, outcome, replied>>
+    /\ UNCHANGED <<sent, eofSent, endedBy, handled, load, rphase, watch, stopSignal, flag, outcome, replied, atStop>>
 
 \* `Watch.start`: after EOF only the flag; otherwise the thread.
 StartWait ==
@@ -141,41 +154,45 @@ StartWait ==
             /\ watch' = watch
        ELSE /\ flag' = flag
             /\ watch' = IF Design = "watch" THEN "checking" ELSE "off"
-    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, stopSignal, outcome, replied>>
+    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, stopSignal, outcome, replied, atStop>>
 
 WaitEndsWithLoad ==
     /\ rphase = "waiting"
     /\ load = "ended"
     /\ rphase' = "stopping"
     /\ outcome' = "result"
-    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, watch, stopSignal, flag, replied>>
+    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, watch, stopSignal, flag, replied, atStop>>
 
 WaitEndsWithFlag ==
     /\ rphase = "waiting"
     /\ flag
     /\ rphase' = "stopping"
     /\ outcome' = "cancelled"
-    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, watch, stopSignal, flag, replied>>
+    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, watch, stopSignal, flag, replied, atStop>>
 
 \* `Watch.stop` writes to the stop pipe, then joins.
 Stop ==
     /\ rphase = "stopping"
     /\ stopSignal' = TRUE
     /\ rphase' = IF Mutant = "no-join" THEN "answer" ELSE "joining"
+    /\ atStop' = (watch \in {"checking", "watching"} /\ \E i \in 1..Len(pipe) : pipe[i] = EOF \/ EndsWait(pipe[i]))
     /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, watch, flag, outcome, replied>>
 
 Join ==
     /\ rphase = "joining"
     /\ watch \in {"off", "done"}
     /\ rphase' = "answer"
-    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, watch, stopSignal, flag, outcome, replied>>
+    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, watch, stopSignal, flag, outcome, replied, atStop>>
 
+\* `stopWatchAfterWait`: after the join, a flag the watch set answers the
+\* request as cancelled, also when the load ended first. With
+\* "result-after-flag" the answer is the wait's own end.
 Answer ==
     /\ rphase = "answer"
-    /\ replied' = outcome
+    /\ replied' = IF flag /\ Mutant /= "result-after-flag" THEN "cancelled" ELSE outcome
     /\ rphase' = "reading"
     /\ buf' = IF Mutant = "drop-buffered" THEN <<>> ELSE buf
-    /\ UNCHANGED <<sent, eofSent, pipe, endedBy, handled, load, watch, stopSignal, flag, outcome>>
+    /\ UNCHANGED <<sent, eofSent, pipe, endedBy, handled, load, watch, stopSignal, flag, outcome, atStop>>
 
 \* `readLine`: a buffered line first, then a read, but none after the end
 \* (`reader.ended`). With "reread-after-end" the reader reads again after the
@@ -185,7 +202,7 @@ HandleBuffered ==
     /\ buf /= <<>>
     /\ handled' = Append(handled, Head(buf))
     /\ buf' = Tail(buf)
-    /\ UNCHANGED <<sent, eofSent, pipe, endedBy, load, rphase, watch, stopSignal, flag, outcome, replied>>
+    /\ UNCHANGED <<sent, eofSent, pipe, endedBy, load, rphase, watch, stopSignal, flag, outcome, replied, atStop>>
 
 ReadPipe ==
     /\ rphase = "reading"
@@ -198,7 +215,7 @@ ReadPipe ==
        ELSE /\ endedBy' = endedBy
             /\ handled' = Append(handled, Head(pipe))
     /\ pipe' = Tail(pipe)
-    /\ UNCHANGED <<sent, eofSent, buf, load, rphase, watch, stopSignal, flag, outcome, replied>>
+    /\ UNCHANGED <<sent, eofSent, buf, load, rphase, watch, stopSignal, flag, outcome, replied, atStop>>
 
 \* `endOfInput`, then fx exits.
 Exit ==
@@ -206,7 +223,7 @@ Exit ==
     /\ buf = <<>>
     /\ endedBy = "reader" \/ (endedBy = "watch" /\ Mutant /= "reread-after-end")
     /\ rphase' = "exited"
-    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, watch, stopSignal, flag, outcome, replied>>
+    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, watch, stopSignal, flag, outcome, replied, atStop>>
 
 -----------------------------------------------------------------------------
 (* The watch thread. *)
@@ -219,10 +236,11 @@ WatchCheckBuffered ==
             /\ watch' = "done"
        ELSE /\ flag' = flag
             /\ watch' = "watching"
-    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, rphase, stopSignal, outcome, replied>>
+    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, rphase, stopSignal, outcome, replied, atStop>>
 
 WatchRead ==
     /\ watch = "watching"
+    /\ ~stopSignal
     /\ pipe /= <<>>
     /\ pipe' = Tail(pipe)
     /\ IF Head(pipe) = EOF
@@ -234,13 +252,31 @@ WatchRead ==
             /\ buf' = Append(buf, Head(pipe))
             /\ flag' = (flag \/ EndsWait(Head(pipe)))
             /\ watch' = IF EndsWait(Head(pipe)) THEN "done" ELSE "watching"
-    /\ UNCHANGED <<sent, eofSent, handled, load, rphase, stopSignal, outcome, replied>>
+    /\ UNCHANGED <<sent, eofSent, handled, load, rphase, stopSignal, outcome, replied, atStop>>
+
+\* Input that is ready in the same poll as the stop is read once more, all
+\* that has arrived, before the watch ends. With "stop-skips-input" the
+\* watch ends on the stop and leaves it in the pipe.
+WatchLastRead ==
+    /\ watch = "watching"
+    /\ stopSignal
+    /\ pipe /= <<>>
+    /\ Mutant /= "stop-skips-input"
+    /\ LET lines == SelectSeq(pipe, LAMBDA n : n /= EOF)
+           ended == \E i \in 1..Len(pipe) : pipe[i] = EOF
+       IN /\ buf' = buf \o lines
+          /\ endedBy' = IF ended THEN "watch" ELSE endedBy
+          /\ flag' = (flag \/ (ended /\ Mutant /= "eof-ignored") \/ \E i \in 1..Len(lines) : EndsWait(lines[i]))
+    /\ pipe' = <<>>
+    /\ watch' = "done"
+    /\ UNCHANGED <<sent, eofSent, handled, load, rphase, stopSignal, outcome, replied, atStop>>
 
 WatchStop ==
     /\ watch \in {"checking", "watching"}
     /\ stopSignal
+    /\ pipe = <<>> \/ Mutant = "stop-skips-input"
     /\ watch' = "done"
-    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, rphase, stopSignal, flag, outcome, replied>>
+    /\ UNCHANGED <<sent, eofSent, pipe, buf, endedBy, handled, load, rphase, stopSignal, flag, outcome, replied, atStop>>
 
 -----------------------------------------------------------------------------
 
@@ -264,6 +300,7 @@ Next ==
     \/ Exit
     \/ WatchCheckBuffered
     \/ WatchRead
+    \/ WatchLastRead
     \/ WatchStop
     \/ Done
 
@@ -281,6 +318,7 @@ FairSpec ==
     /\ WF_vars(Exit)
     /\ WF_vars(WatchCheckBuffered)
     /\ WF_vars(WatchRead)
+    /\ WF_vars(WatchLastRead)
     /\ WF_vars(WatchStop)
 
 -----------------------------------------------------------------------------
@@ -306,6 +344,14 @@ EofEndsFx ==
 \* A cancel of the waiting request gets its answer, though the load never ends.
 CancelAnswered ==
     (\E i \in 1..Len(sent) : sent[i] = "cancel") ~> (replied /= "none")
+
+\* A request whose wait the watch saw cancelled is answered cancelled, also
+\* when the load ended first.
+ResultOnlyWithoutFlag == replied = "result" => ~flag
+
+\* A cancel or EOF that had reached the input when the stop came is read,
+\* so the request is not answered with its result.
+StopReadsArrived == replied = "result" => ~atStop
 
 \* With neither, the request waits for the load and gets its result.
 LoadAnswers ==

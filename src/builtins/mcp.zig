@@ -191,7 +191,8 @@ pub fn mergeNativeConfigsWithMods(
 }
 
 /// What a host runs from the merged servers, the one place both start from: `loadHost` and an ACP session that asks
-/// for the profile's servers (`_meta.fx.profileMcpServers`) end here, so the two run the same servers (R1.4). A server
+/// for the profile's servers (`_meta.fx.profileMcpServers`) end here, so the two run the same servers (R1.4), and the
+/// local inspection that `fx status` and `fx doctor` read composes here too (`composeForInspection`), so it lists them. A server
 /// whose name is in `first`, the servers an ACP client sends with its request, which come first and win a name, is left
 /// out. `${VAR}` is expanded in the profile's servers, and a server whose name a terminal can't print is skipped; each
 /// skip is noted in `loaded.diagnostics`.
@@ -211,26 +212,30 @@ pub fn composeHostConfigs(
         removed.deinit(alloc);
     }
     try project_config.expandProfileConfigs(alloc, &loaded.configs, &loaded.diagnostics, inherited);
-    try skipUnprintableNames(alloc, loaded);
+    try skipUnprintableNames(alloc, &loaded.configs, &loaded.diagnostics);
 }
 
 /// A server name a terminal can't show as is, such as one with an escape
 /// sequence in a repository's `.mcp.json`, never reaches a terminal or the
 /// model: the server is skipped with a note, which escapes the name.
-fn skipUnprintableNames(alloc: Allocator, loaded: *NativeConfigs) Allocator.Error!void {
+fn skipUnprintableNames(
+    alloc: Allocator,
+    configs: *std.ArrayList(McpServerConfig),
+    diagnostics: *std.ArrayList(project_config.WorkspaceDiagnostic),
+) Allocator.Error!void {
     var i: usize = 0;
-    while (i < loaded.configs.items.len) {
-        const c = &loaded.configs.items[i];
+    while (i < configs.items.len) {
+        const c = &configs.items[i];
         if (text_utils.isTerminalSafe(c.name)) {
             i += 1;
             continue;
         }
-        try loaded.diagnostics.ensureUnusedCapacity(alloc, 1);
+        try diagnostics.ensureUnusedCapacity(alloc, 1);
         const name = try alloc.dupe(u8, c.name);
         errdefer alloc.free(name);
         const mod_name = if (c.mod_name) |m| try alloc.dupe(u8, m) else null;
-        loaded.diagnostics.appendAssumeCapacity(.{ .profile = c.source != .workspace, .mod_name = mod_name, .server_name = name, .cause = .invalid_entry, .problem = .name });
-        var removed = loaded.configs.orderedRemove(i);
+        diagnostics.appendAssumeCapacity(.{ .profile = c.source != .workspace, .mod_name = mod_name, .server_name = name, .cause = .invalid_entry, .problem = .name });
+        var removed = configs.orderedRemove(i);
         removed.deinit(alloc);
     }
 }
@@ -438,6 +443,7 @@ pub fn inspectLocalConfig(
         var empty_workspace: std.ArrayList(McpServerConfig) = .empty;
         var fallback = project_config.mergeNativeWithMods(alloc, &profile, &mod_configs, &empty_workspace) catch return error.OutOfMemory;
         defer freeConfigs(alloc, &fallback);
+        try composeForInspection(alloc, &fallback, &profile_notes);
         return localInspectionFromConfigs(
             alloc,
             fallback.items,
@@ -468,11 +474,15 @@ pub fn inspectLocalConfig(
         &workspace.configs,
     ) catch return error.OutOfMemory;
     defer freeConfigs(alloc, &configs);
-    // Shallow copies: `profile_notes` and `workspace` still own the text and free it.
-    const notes = try alloc.alloc(project_config.WorkspaceDiagnostic, profile_notes.items.len + workspace.diagnostics.items.len);
+    var held_back: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
+    defer freeDiagnostics(alloc, &held_back);
+    try composeForInspection(alloc, &configs, &held_back);
+    // Shallow copies: `profile_notes`, `workspace`, and `held_back` still own the text and free it.
+    const notes = try alloc.alloc(project_config.WorkspaceDiagnostic, profile_notes.items.len + workspace.diagnostics.items.len + held_back.items.len);
     defer alloc.free(notes);
     @memcpy(notes[0..profile_notes.items.len], profile_notes.items);
-    @memcpy(notes[profile_notes.items.len..], workspace.diagnostics.items);
+    @memcpy(notes[profile_notes.items.len..][0..workspace.diagnostics.items.len], workspace.diagnostics.items);
+    @memcpy(notes[profile_notes.items.len + workspace.diagnostics.items.len ..], held_back.items);
     return localInspectionFromConfigs(
         alloc,
         configs.items,
@@ -480,6 +490,36 @@ pub fn inspectLocalConfig(
         profile_diagnostic,
         null,
     );
+}
+
+/// Composes the inspection's merged servers with the host's own
+/// `composeHostConfigs`, so `fx status` and `fx doctor` list the servers the
+/// host composes from this configuration. Each server it holds back, such as
+/// one whose `${VAR}` is unset or whose name a terminal can't print, is noted
+/// in `notes`. With no HOME the host starts no server at all; the servers
+/// still show as configured, and `fx doctor mcp` says they were not checked.
+fn composeForInspection(
+    alloc: Allocator,
+    configs: *std.ArrayList(McpServerConfig),
+    notes: *std.ArrayList(project_config.WorkspaceDiagnostic),
+) error{OutOfMemory}!void {
+    var inherited = io_mod.cloneEnvironMap(alloc) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The host cannot start without the environment either, so there is
+        // nothing it runs to match; the servers stay as configured.
+        else => {
+            debug_trace.logf("mcp", "MCP inspection not composed: environment unavailable err={s}", .{@errorName(err)});
+            return;
+        },
+    };
+    defer inherited.deinit();
+    var composed: NativeConfigs = .{ .configs = configs.*, .diagnostics = notes.* };
+    // The lists go back to their owners on every path, so the caller frees them once.
+    defer {
+        configs.* = composed.configs;
+        notes.* = composed.diagnostics;
+    }
+    try composeHostConfigs(alloc, &composed, &.{}, &inherited);
 }
 
 fn freeDiagnostics(alloc: Allocator, notes: *std.ArrayList(project_config.WorkspaceDiagnostic)) void {
@@ -741,7 +781,7 @@ test "a server whose name a terminal can't show is skipped with a note that esca
     alloc.free(loaded.configs.items[0].name);
     loaded.configs.items[0].name = try alloc.dupe(u8, "bad\xff");
 
-    try skipUnprintableNames(alloc, &loaded);
+    try skipUnprintableNames(alloc, &loaded.configs, &loaded.diagnostics);
     try std.testing.expectEqual(@as(usize, 1), loaded.configs.items.len);
     try std.testing.expectEqualStrings("caf\u{e9} two", loaded.configs.items[0].name);
     try std.testing.expectEqual(@as(usize, 3), loaded.diagnostics.items.len);
@@ -1594,11 +1634,17 @@ test "loadNativeConfigs and inspectLocalConfig merge profile, mods, and project 
     try std.testing.expect(saw_clash);
     try std.testing.expect(saw_missing_env);
 
-    // inspectLocalConfig sees the same merged servers without duplicating mod_clash into configuration_issues.
+    // inspectLocalConfig sees the servers the host runs: `needs_env` is held
+    // back with the same note, and mod_clash is not duplicated into
+    // configuration_issues.
     var inspected = try inspectLocalConfig(alloc, workspace);
     defer inspected.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 4), inspected.snapshot.servers.len);
-    try std.testing.expectEqual(@as(usize, 0), inspected.snapshot.configuration_issues.len);
+    try std.testing.expectEqual(@as(usize, 3), inspected.snapshot.servers.len);
+    for (inspected.snapshot.servers, [_][]const u8{ "win_prof", "win_mod", "proj_only" }) |server, name| {
+        try std.testing.expectEqualStrings(name, server.configured_name);
+    }
+    try std.testing.expectEqual(@as(usize, 1), inspected.snapshot.configuration_issues.len);
+    try std.testing.expect(std.mem.find(u8, inspected.snapshot.configuration_issues[0].message, "server 'needs_env' field argument requires environment variable 'FX_MISSING_MOD_ENV'") != null);
 }
 
 test "with experimental.mods off, no mod MCP server loads and the mods folder gets no pin" {
