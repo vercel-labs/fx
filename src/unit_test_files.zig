@@ -118,6 +118,7 @@ test {
     _ = @import("core/app/app_render_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/app/app_theme_runtime.zig");
+    _ = @import("core/app/app_trace_job_runtime.zig");
     _ = @import("core/app/app_upgrade_runtime.zig");
     _ = @import("core/app/app_worker_runtime.zig");
     _ = @import("core/app/app_workspace_runtime.zig");
@@ -323,6 +324,7 @@ test {
     _ = @import("core/input/pasted_blocks.zig");
     _ = @import("core/input/picker_columns.zig");
     _ = @import("core/input/picker_state.zig");
+    _ = @import("core/input/recent_files.zig");
     _ = @import("core/input/registered_entities.zig");
     _ = @import("core/input/runtime.zig");
     _ = @import("core/input/text_boundaries.zig");
@@ -855,6 +857,7 @@ test {
     _ = @import("ui/shell_runtime.zig");
     _ = @import("ui/terminal/clipboard_protocol.zig");
     _ = @import("ui/terminal/cursor_probe.zig");
+    _ = @import("ui/terminal/launch_cursor.zig");
     _ = @import("ui/terminal/mode_rearm.zig");
     _ = @import("ui/terminal/program_resume.zig");
     _ = @import("ui/terminal/program_status.zig");

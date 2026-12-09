@@ -284,6 +284,30 @@ attributes #4 = { cold minsize nounwind }
                 speed_functions=("core.output.diff.compute",),
             )
 
+    def test_rejects_a_stale_prefix_that_matches_no_production_functions(self) -> None:
+        production = profile_text(
+            ("fx;core.output.diff.compute", 7, (1,)),
+        )
+        benchmark = profile_text(
+            ("approval-review-bench;core.output.diff.compute", 7, (10,)),
+        )
+
+        with self.assertRaisesRegex(
+            PgsoError,
+            r"profile supplement prefix matched no production functions: core\.terminal\.vt_emulator\.",
+        ):
+            extract_compatible_profile(
+                production,
+                benchmark,
+                source_module="approval-review-bench",
+                destination_module="fx",
+                allowed_prefixes=(
+                    "core.output.diff.",
+                    "core.terminal.vt_emulator.",
+                ),
+                speed_functions=("core.output.diff.compute",),
+            )
+
     def test_normalizes_workload_counts_relative_to_production_cold_cutoff(self) -> None:
         production = profile_text(
             ("fx;core.output.diff.compute", 7, (100, 50, 25, 25)),
