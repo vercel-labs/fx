@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { processAlive } from "./process-alive";
 import {
   execFileSync,
+  spawnSync,
   type ChildProcess,
 } from "node:child_process";
 import {
@@ -3264,6 +3265,48 @@ describe("effect-aware command permissions", () => {
       activeSession = null;
     },
     180_000,
+  );
+
+  test.skipIf(!tmuxAvailable() || !existsSync("/dev/shm"))(
+    "TUI trace leaves a partial trace whose mtime is out of range, and keeps running",
+    async () => {
+      // tmpfs keeps a 64-bit mtime as it is; most disk file systems clamp it.
+      const root = createIsolatedRoot("/dev/shm");
+      const names = ["fx-trace-far-future.jsonl.partial", "fx-trace-far-past.jsonl.partial"];
+      for (const [index, name] of names.entries()) {
+        const path = join(root.root, name);
+        writeFileSync(path, "{");
+        const set = spawnSync("touch", ["-d", `@${index === 0 ? "" : "-"}10000000000000000`, path]);
+        const kept = execFileSync("stat", ["-c", "%Y", path], { encoding: "utf8" }).trim();
+        if (set.status !== 0 || kept.replace("-", "") !== "10000000000000000") {
+          console.log(`[skip] this file system keeps no mtime of 10^16 s: ${kept}`);
+          return;
+        }
+      }
+      const stderrPath = join(root.root, "trace-mtime-stderr.log");
+      writeFileSync(stderrPath, "");
+      const gateway = startFakeGateway([]);
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { TMPDIR: root.root, FX_TRACE: "0", FX_TRACE_LOG: undefined, FX_TRACE_STDERR: "0" }),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(/Trace saved at|Trace copied to clipboard|Clipboard copy failed/, TIMEOUT);
+
+      // The trace is written, fx still answers, and both files are left.
+      expect(traceReportNames(root.root).length).toBe(1);
+      for (const name of names) expect(existsSync(join(root.root, name))).toBe(true);
+      await activeSession.waitForStableComposer(TIMEOUT);
+      expect(activeSession.paneStatus().dead).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).not.toMatch(/panic|integer does not fit/);
+    },
+    TIMEOUT * 2,
   );
 
   test.skipIf(!tmuxAvailable())(
