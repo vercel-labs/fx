@@ -2259,8 +2259,10 @@ for (const { provider, lifetime, extra } of unusableLifetimes) {
 // it or read its invalid_grant, and keeps the login. The same body from the
 // token endpoint itself retires the login.
 const refreshRefusals = [
-  { provider: "codex", status: 302, keeps: true },
-  { provider: "grok", status: 302, keeps: true },
+  ...([301, 302, 303, 307, 308] as const).flatMap((status) => [
+    { provider: "codex", status, keeps: true } as const,
+    { provider: "grok", status, keeps: true } as const,
+  ]),
   { provider: "codex", status: 400, keeps: false },
   { provider: "grok", status: 400, keeps: false },
 ] as const;
