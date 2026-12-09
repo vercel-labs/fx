@@ -136,6 +136,7 @@ pub fn InterruptRuntime(comptime App: type) type {
                 break :blk if (observed.operation) |op| op.active() else false;
             } else false;
             const tool_active = activeToolStatusCount(app) > 0;
+            const question = cancelQuestion(app);
             debug_trace.logf("input", "cancel active operation queued={d}", .{agent.worker.queuedPromptCount()});
             traceInterruptRequested(app, agent, "input_active_stream");
             if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
@@ -165,19 +166,24 @@ pub fn InterruptRuntime(comptime App: type) type {
             } else {
                 if (comptime @hasField(App, "metrics")) {
                     if (mark_due) {
-                        try shell_runtime.writeTurnCancelling(app.alloc, &app.shell, &app.metrics);
+                        try shell_runtime.writeTurnCancelling(app.alloc, &app.shell, &app.metrics, question);
                     } else {
                         try shell_runtime.writeTurnCancellation(
                             app.alloc,
                             &app.shell,
                             &app.metrics,
                             true,
+                            question,
                         );
                     }
                 }
             }
             if (comptime @hasField(AppAgent, "cancel_notice")) {
-                if (mark_due) agent.cancel_notice = .{ .turn_id = agent.worker.activeTurnId(), .shown_on = if (tool_active) .tool_rows else .line };
+                if (mark_due) agent.cancel_notice = .{
+                    .turn_id = agent.worker.activeTurnId(),
+                    .shown_on = if (tool_active) .tool_rows else .line,
+                    .asks = question == .ask,
+                };
             }
             if (tool_active) {
                 app.shell.render_requests.request(.footer);
@@ -187,12 +193,20 @@ pub fn InterruptRuntime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// The cancel stops a request that failed when the status line shows
+        /// one; the resume reads the same from the turn's last model call
+        /// (`app_session_runtime.zig` `interruptedTurnCancelQuestion`).
+        fn cancelQuestion(app: *App) shell_runtime.CancelQuestion {
+            if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return .ask;
+            return if (app.shell.worker_status_state().showsFailedRequest()) .none else .ask;
+        }
+
         /// Whether the turn's session writes the cancel's durable mark, so
         /// the transcript waits for it before it says "Cancelled".
         pub fn cancelMarkDue(agent: *AppAgent) bool {
             if (comptime !agents.hasAgentField(App, "session_persistence") or
                 !@hasField(AppAgent, "cancel_notice") or
-                !@hasDecl(@TypeOf(agent.worker), "cancelMarkSynced")) return false;
+                !@hasDecl(@TypeOf(agent.worker), "cancelMarkSyncedFor")) return false;
             return agent.session_persistence.v2 != null;
         }
 

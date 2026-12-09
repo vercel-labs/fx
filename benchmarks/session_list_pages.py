@@ -327,6 +327,10 @@ def write_json(path: str, args: argparse.Namespace, binaries: list[str], samples
 
 
 def failure_text(error: Exception) -> str:
+    if isinstance(error, subprocess.TimeoutExpired):
+        # subprocess.run has ended the command already.
+        command = " ".join(str(part) for part in error.cmd)
+        return f"{command} did not end within {error.timeout:g} s"
     if isinstance(error, subprocess.CalledProcessError):
         detail = (error.stderr or b"").decode(errors="replace").strip()
         command = " ".join(str(part) for part in error.cmd)
@@ -345,7 +349,7 @@ def main() -> None:
     print(f"work dir: {work}", file=sys.stderr)
     try:
         samples = run_benchmark(args, binaries, work)
-    except (BenchmarkError, OSError, subprocess.CalledProcessError) as error:
+    except (BenchmarkError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         print(f"error: {failure_text(error)}", file=sys.stderr)
         print(f"work dir kept for inspection: {work}", file=sys.stderr)
         sys.exit(1)

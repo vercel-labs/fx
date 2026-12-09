@@ -63,8 +63,8 @@ const hanging = serve(never);
 function running(marker: string): string {
   const run = spawnSync("/usr/bin/pgrep", ["-f", marker], { timeout: 10_000 });
   const code = (run.error as NodeJS.ErrnoException | undefined)?.code;
-  if (code === "ETIMEDOUT" || run.signal) throw new Error(`pgrep -f ${marker} did not answer: ${code ?? `ended by ${run.signal}`}`);
-  if (code || (run.status !== 0 && run.status !== 1)) throw new Error(`pgrep -f ${marker} failed: ${code ?? `exit status ${run.status}`}`);
+  if (code === "ETIMEDOUT" || run.signal) throw new Error(`pgrep -f ${marker} did not answer: ${code ?? `ended by ${run.signal}`}`, { cause: run.error });
+  if (code || (run.status !== 0 && run.status !== 1)) throw new Error(`pgrep -f ${marker} failed: ${code ?? `exit status ${run.status}`}`, { cause: run.error });
   return run.stdout.toString().trim();
 }
 
