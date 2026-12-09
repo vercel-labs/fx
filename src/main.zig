@@ -604,6 +604,7 @@ const App = struct {
     /// end: bytes the theme monitor or the native clear probe held as the
     /// start of a reply, such as a lone Esc, go back to input.
     fn endHeldTerminalReplies(self: *Self) !void {
+        self.noteOwnBackground();
         InputAppRuntime.pollThemeMonitor(self, io_mod.milliTimestamp());
         const probe = &self.terminal_input_runtime.native_clear_probe;
         if (probe.active() or probe.awaitingLateResponse()) try self.collectNativeClearProbeFacts();
@@ -4110,8 +4111,17 @@ const App = struct {
         }
     }
 
+    /// The theme monitor decides on a report, a deadline, or a query by
+    /// whether the terminal holds fx's background, so it reads the committed
+    /// shadow first (`tests/tla/theme/TerminalColors.tla` Observe).
+    fn noteOwnBackground(self: *App) void {
+        const own_background = if (self.shell.shadow_vt) |shadow| shadow.default_background != null else false;
+        self.terminal_input_runtime.terminal_theme_monitor.noteOwnBackground(own_background);
+    }
+
     fn collectThemeFacts(self: *App) !void {
         const now_ms = io_mod.milliTimestamp();
+        self.noteOwnBackground();
         InputAppRuntime.pollThemeMonitor(self, now_ms);
         // A theme another surface chose, or an edit to the active theme's
         // file, pins included.
@@ -4141,8 +4151,6 @@ const App = struct {
         {
             return;
         }
-        const own_background = if (self.shell.shadow_vt) |shadow| shadow.default_background != null else false;
-        self.terminal_input_runtime.terminal_theme_monitor.noteOwnBackground(own_background);
         if (self.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now_ms)) |request| {
             debug_trace.logf("theme", "theme_query_requested kind={s}", .{@tagName(request)});
             const query_result = switch (request) {
@@ -4806,6 +4814,7 @@ const App = struct {
         if (comptime !host_target.is_wasm) {
             monitor.expectClipboardReply(self.terminal_input_runtime.terminal_clipboard_reader.pending());
         }
+        self.noteOwnBackground();
         switch (monitor.feed(byte, now_ms)) {
             .pending, .consumed => {},
             // The WebAssembly hosts never ask for the clipboard.
@@ -5667,6 +5676,31 @@ test "poll timeout stays active 8 ms while theme monitor buffers an escape byte"
 
     try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, 1_000));
     try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+}
+
+test "inside tmux, a report read right after a frame set fx's background is dropped as fx's own echo" {
+    const alloc = std.testing.allocator;
+    var app = App{
+        .alloc = alloc,
+        .shell = .{ .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 22,
+        } },
+    };
+    defer app.deinit();
+    try app.shell.enableShadowVt(alloc);
+    app.shell.shadow_vt.?.default_background = 0x0b3d0b;
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    monitor.report_follows_background = true;
+    for ("\x1b[?997;1n") |byte| try app.handleThemeMonitorByte(byte);
+    try std.testing.expect(monitor.takeQueryRequest(io_mod.milliTimestamp()) == null);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
 }
 
 test "poll timeout stays active 8 ms while session picker loads" {
