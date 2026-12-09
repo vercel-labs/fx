@@ -253,9 +253,6 @@ const HeldSteps = struct {
     copy_calls: std.atomic.Value(u32) = .init(0),
     /// When set, `finish` waits for the release alone, as a git that does not end on the cancel.
     ignores_cancel: bool = false,
-    /// When set, `finish` looks at the cancel flag every millisecond, as the wait for git does, so the flag alone
-    /// ends it.
-    polls_cancel: bool = false,
     /// When set, `write` writes a real file in this folder and returns its path.
     write_dir: ?[]const u8 = null,
     /// What comes while `write` writes the file, after the job's checks: a cancel of `state`'s job, or a close.
@@ -278,10 +275,6 @@ const HeldSteps = struct {
     fn finish(context: ?*anyopaque, alloc: std.mem.Allocator, _: *const trace_report.Snapshot, cancel: *std.atomic.Value(bool)) anyerror!trace_report.BuiltTrace {
         const self: *HeldSteps = @ptrCast(@alignCast(context.?));
         self.finish_started.store(true, .release);
-        if (self.polls_cancel) {
-            while (self.release.load(.acquire) == 0 and !cancel.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
-            if (cancel.load(.acquire)) return error.Canceled;
-        }
         // As git does in a real job: the task's cancel ends the wait.
         while (self.release.load(.acquire) == 0 and (self.ignores_cancel or !cancel.load(.acquire))) {
             io_mod.getIo().futexWait(u32, &self.release.raw, 0) catch |err| switch (err) {
@@ -520,11 +513,16 @@ test "the exit joins a trace job that its cancel ends, and leaves one that does 
     {
         var state: State = .{};
         defer state.deinit();
-        var held: HeldSteps = .{ .polls_cancel = true };
+        var held: HeldSteps = .{};
         try state.start(alloc, try trace_report.Snapshot.initForTest(alloc, ""), held.steps());
         try testing.expect(testing_listener.waitFor(&held.finish_started, 10_000));
-        state.leaveForExit(io_mod.awakeMilliTimestamp() + 10_000);
         const job = state.job.?;
+        const exit = try std.Thread.spawn(.{}, State.leaveForExit, .{ &state, io_mod.awakeMilliTimestamp() + 10_000 });
+        // The exit cancelled the job; its step then ends, as git ends on the cancel.
+        try testing.expect(testing_listener.waitFor(&job.cancel, 10_000));
+        held.release.store(1, .release);
+        io_mod.getIo().futexWake(u32, &held.release.raw, std.math.maxInt(u32));
+        exit.join();
         try testing.expect(job.done.load(.acquire));
         try testing.expectEqual(Outcome.cancelled, job.outcome);
         try testing.expect(job.future == null);
