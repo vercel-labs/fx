@@ -2419,7 +2419,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(20, len(lines))
+        self.assertEqual(21, len(lines))
         self.assertTrue(lines[0].startswith("opt "))
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
@@ -2448,7 +2448,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(19, len(lines))
+        self.assertEqual(20, len(lines))
         self.assertIn("-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc", lines[0])
         self.assertNotIn("iroutliner", lines[0])
         self.assertEqual("nm", lines[1])
@@ -2482,10 +2482,11 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertIn("cold-memops ", lines[14])
         self.assertTrue(lines[15].startswith("merge-similar-cold --libllvm "))
         self.assertIn("compress-cold-rodata ", lines[16])
-        self.assertIn("-passes=globaldce,verify", lines[17])
-        self.assertTrue(lines[17].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[18])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata"):
+        self.assertIn("overlay-pointer-constants ", lines[17])
+        self.assertIn("-passes=globaldce,verify", lines[18])
+        self.assertTrue(lines[18].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[19])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
@@ -2493,6 +2494,38 @@ print('{{"pass": "merge-similar-cold"}}')""",
             )
         self.assertTrue((self.paths.logs / "public-symbols-before.json").is_file())
         self.assertTrue((self.paths.logs / "public-symbols-after.json").is_file())
+
+    def test_compress_cold_rodata_runs_before_overlay_pointer_constants(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import rewrite_sparse_constants
+
+        for target, plat in (("aarch64-linux", linux.ARM64), ("aarch64-macos", macos)):
+            for selector in ("fx", "unit_tests"):
+                with self.subTest(target=target, selector=selector):
+                    actions = self.root / f"order-actions-{target}-{selector}"
+                    paths = PipelinePaths.create(self.root / f"order-{target}-{selector}", selector=selector)
+                    paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+                    toolchain = dataclasses.replace(
+                        self.profile_use_toolchain(actions),
+                        target=target,
+                        platform=plat,
+                    )
+                    rewrite_sparse_constants(toolchain, paths)
+                    lines = actions.read_text().splitlines()
+                    compress_idx = next(i for i, line in enumerate(lines) if "compress-cold-rodata " in line)
+                    overlay_idx = next(i for i, line in enumerate(lines) if "overlay-pointer-constants " in line)
+                    verify_idx = next(i for i, line in enumerate(lines) if "-passes=globaldce,verify" in line)
+                    self.assertLess(compress_idx, overlay_idx, lines)
+                    self.assertLess(overlay_idx, verify_idx, lines)
+                    if target == "aarch64-linux":
+                        sched_idx = next(i for i, line in enumerate(lines) if "cold-arm64-scheduling " in line)
+                        self.assertLess(overlay_idx, sched_idx, lines)
+                    for suffix in (".cold-rodata", ".ptr-overlaid"):
+                        self.assertFalse(
+                            paths.profile_use_bitcode.with_name(
+                                paths.profile_use_bitcode.name + suffix
+                            ).exists()
+                        )
 
     def test_cold_arm64_scheduling_runs_only_for_linux_arm64_fx_and_unit_tests(self) -> None:
         from scripts.pgso import linux

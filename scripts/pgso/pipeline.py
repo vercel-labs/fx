@@ -1046,6 +1046,20 @@ def rewrite_sparse_constants(
         )
         remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = compressed_rodata
+        ptr_overlaid = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".ptr-overlaid"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "overlay-pointer-constants", cleanup_input, ptr_overlaid),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "overlay-pointer-constants.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(ptr_overlaid, "pointer-overlaid bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = ptr_overlaid
     if toolchain.target == "aarch64-linux" and paths.selector in ("fx", "unit_tests"):
         cold_sched = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".cold-sched"
