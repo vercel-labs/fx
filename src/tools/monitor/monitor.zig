@@ -8,6 +8,7 @@
 const std = @import("std");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const monitor = @import("../../core/monitor/monitor.zig");
+const regex = @import("../../core/regex/regex.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -34,11 +35,13 @@ pub const Input = struct {
     command: []u8 = &.{},
     label: []u8 = &.{},
     id: []u8 = &.{},
+    until: []u8 = &.{},
 
     fn deinit(self: *Input, alloc: Allocator) void {
         alloc.free(self.command);
         alloc.free(self.label);
         alloc.free(self.id);
+        alloc.free(self.until);
         self.* = undefined;
     }
 };
@@ -54,12 +57,24 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const command = (decoder.optionalString(args, "command") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
     const label = (decoder.optionalString(args, "label") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
     const id = (decoder.optionalString(args, "id") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
+    const until_raw = (decoder.optionalString(args, "until") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
+    const until = if (until_raw.len == 0 or tool_args.isNullPlaceholderText(until_raw)) "" else until_raw;
     switch (action) {
-        .start => if (std.mem.trim(u8, command, " \t\r\n").len == 0)
-            return .{ .failure = try ctx.allocator.dupe(u8, "monitor start requires a command") }
-        else if (command.len > monitor.saved.max_command_bytes)
-            // A restart note holds the whole command, so a longer one belongs in a script.
-            return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor command is longer than {d} bytes: put it in a script and run that", .{monitor.saved.max_command_bytes}) },
+        .start => {
+            if (std.mem.trim(u8, command, " \t\r\n").len == 0)
+                return .{ .failure = try ctx.allocator.dupe(u8, "monitor start requires a command") };
+            if (command.len > monitor.saved.max_command_bytes)
+                // A restart note holds the whole command, so a longer one belongs in a script.
+                return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor command is longer than {d} bytes: put it in a script and run that", .{monitor.saved.max_command_bytes}) };
+            if (until.len > 0) {
+                var compiled = regex.compile(ctx.scratch_allocator, until) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidPattern => return .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"until\" is not a valid regex") },
+                    error.PatternTooLong => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor field \"until\" is longer than {d} bytes", .{regex.max_pattern_bytes}) },
+                };
+                compiled.deinit(ctx.scratch_allocator);
+            }
+        },
         .stop => if (id.len == 0)
             return .{ .failure = try ctx.allocator.dupe(u8, "monitor stop requires the id that start returned") },
         .list => {},
@@ -71,6 +86,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     input.command = try ctx.allocator.dupe(u8, command);
     input.label = try cleanLabel(ctx.allocator, ctx.scratch_allocator, if (label.len > 0) label else command);
     input.id = try ctx.allocator.dupe(u8, id);
+    input.until = try ctx.allocator.dupe(u8, until);
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
 }
 
@@ -127,30 +143,34 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
         },
         .success => |body| {
             defer ctx.allocator.free(body);
-            const id = sessionId(ctx.allocator, ctx.scratch_allocator, body) catch |err| {
+            const exec_id = sessionId(ctx.allocator, ctx.scratch_allocator, body) catch |err| {
                 if (shell_commit) |token| tool_dispatch.reportResultCommit(ctx, token);
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     error.NoSessionId => .{ .failure = try endedAtOnce(ctx.allocator, ctx.scratch_allocator, body) },
                 };
             };
-            defer ctx.allocator.free(id);
+            defer ctx.allocator.free(exec_id);
             // Give back what the shell read, so the first look and the
             // monitor's first event see all of the command's output.
             if (shell_commit) |token| token.cancel();
-            if (try firstLook(ctx, id)) |ended| return .{ .failure = ended };
-            registry.add(id, input.label, input.command) catch |err| {
-                stopQuietly(ctx, id);
+            if (try firstLook(ctx, exec_id)) |ended| return .{ .failure = ended };
+            const until_opt: ?[]const u8 = if (input.until.len > 0) input.until else null;
+            const mon_id = registry.add(ctx.allocator, exec_id, input.label, input.command, until_opt) catch |err| {
+                stopQuietly(ctx, exec_id);
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     error.TooManyMonitors => .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run.", .{monitor.max_monitors}) },
+                    error.InvalidUntil => .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"until\" is not a valid regex") },
+                    error.UntilTooLong => .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor field \"until\" is longer than {d} bytes", .{regex.max_pattern_bytes}) },
                 };
             };
-            debug_trace.logf("monitor", "event=start id={s} command_bytes={d}", .{ id, input.command.len });
+            defer ctx.allocator.free(mon_id);
+            debug_trace.logf("monitor", "event=start id={s} command_bytes={d}", .{ mon_id, input.command.len });
             return .{ .success = try fmt_rt.allocPrint(
                 ctx.allocator,
-                "Monitor {s} ({s}) started. Its output arrives as messages from it, at most one every {d} seconds. While you are busy or blocked on a prompt, the newest {d} wait and older ones are dropped, so read the file each message names with read_file for everything it printed: the newest 4 to 8 MiB. Stop it with action=stop and id={s}.",
-                .{ id, input.label, @divTrunc(monitor.event.min_gap_ms, 1000), monitor.event.max_held, id },
+                "Monitor {s} ({s}) started. Its output arrives as messages from it, at most one every {d} seconds, up to {d} events. Read the file each message names with read_file for everything it printed: the newest 4 to 8 MiB. Stop it with action=stop and id={s}.",
+                .{ mon_id, input.label, @divTrunc(monitor.event.min_gap_ms, 1000), monitor.max_events, mon_id },
             ) };
         },
     }
@@ -214,6 +234,8 @@ fn endedText(alloc: Allocator, output: []const u8, ended: monitor.event.Ended) A
     const how = switch (ended) {
         .exit_code => |code| try fmt_rt.allocPrint(alloc, "it exited with code {d}", .{code}),
         .signal => |number| try fmt_rt.allocPrint(alloc, "it was killed by signal {d}", .{number}),
+        .until => try alloc.dupe(u8, "until matched"),
+        .event_limit => try fmt_rt.allocPrint(alloc, "it reached {d} events", .{monitor.max_events}),
         .unknown => try alloc.dupe(u8, "it is no longer running"),
     };
     defer alloc.free(how);
@@ -232,21 +254,24 @@ fn endedText(alloc: Allocator, output: []const u8, ended: monitor.event.Ended) A
 }
 
 fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    const shell_args = try shellArguments(ctx.allocator, .{ .action = "stop", .session_id = input.id });
-    defer ctx.allocator.free(shell_args);
     // Out of the registry first, so the stop sends no end event: this call
-    // is its answer. A stop that fails puts the monitor back.
+    // is its answer. A stop that fails puts the exact monitor back.
     const kept = registry.removeKeeping(input.id) orelse return .{
         .failure = try fmt_rt.allocPrint(ctx.allocator, "No monitor has id {s}. Use action=list to see them.", .{input.id}),
     };
+    const shell_args = shellArguments(ctx.allocator, .{ .action = "stop", .session_id = kept.exec_id }) catch |err| {
+        registry.restore(kept);
+        return err;
+    };
+    defer ctx.allocator.free(shell_args);
     const stopped = runShell(ctx, shell_args) catch |err| {
-        registry.restore(input.id, kept);
+        registry.restore(kept);
         return err;
     };
     switch (stopped) {
         .success => |body| {
             ctx.allocator.free(body);
-            registry.freeCopy(kept);
+            registry.freeKept(kept);
             debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{input.id});
             return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
         },
@@ -254,12 +279,12 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
             // The stop kills the command before it reads the result, so a
             // read the loop held at that moment can fail it. A command that
             // no longer runs is stopped.
-            if (stillRunning(ctx, input.id)) {
-                registry.restore(input.id, kept);
+            if (stillRunning(ctx, kept.exec_id)) {
+                registry.restore(kept);
                 return stopped;
             }
             stopped.deinit(ctx.allocator);
-            registry.freeCopy(kept);
+            registry.freeKept(kept);
             debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{input.id});
             return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
         },
@@ -462,21 +487,24 @@ test "a monitor without a registry says where it works" {
 }
 
 test "list and stop work on the registry, and stop of an unknown id fails" {
-    var registry: monitor.Registry = .{ .alloc = std.testing.allocator };
+    const alloc = std.testing.allocator;
+    var registry: monitor.Registry = .{ .alloc = alloc };
     defer registry.deinit();
-    try registry.add("shell-7", "ci", "gh pr checks 1 --watch");
-    const ctx: tool_dispatch.DispatchContext = .{ .allocator = std.testing.allocator, .monitors = &registry };
+    const id = try registry.add(alloc, "shell-7", "ci", "gh pr checks 1 --watch", "merged");
+    defer alloc.free(id);
+    try std.testing.expectEqualStrings("mon-1", id);
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .monitors = &registry };
     const list = try testDecode("{\"action\":\"list\"}");
-    defer list.deinit(std.testing.allocator);
+    defer list.deinit(alloc);
     const listed = try call(ctx, list);
-    defer listed.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("shell-7\tci\tgh pr checks 1 --watch\n", listed.success);
-    const stop = try testDecode("{\"action\":\"stop\",\"id\":\"shell-9\"}");
-    defer stop.deinit(std.testing.allocator);
+    defer listed.deinit(alloc);
+    try std.testing.expectEqualStrings("mon-1\tci\tgh pr checks 1 --watch\tuntil: merged (0/100 events)\n", listed.success);
+    const stop = try testDecode("{\"action\":\"stop\",\"id\":\"mon-9\"}");
+    defer stop.deinit(alloc);
     const refused = try call(ctx, stop);
-    defer refused.deinit(std.testing.allocator);
+    defer refused.deinit(alloc);
     try std.testing.expect(refused == .failure);
-    try std.testing.expect(registry.contains("shell-7"));
+    try std.testing.expect(registry.contains("mon-1"));
 }
 
 test "the session id comes from a running shell result" {
@@ -506,6 +534,19 @@ test "monitor ended-at-once text parses the shell result in the scratch allocato
         text,
     );
     try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "start validates until regex and treats empty until as absent" {
+    const valid = try testDecode("{\"action\":\"start\",\"command\":\"gh pr checks 1 --watch\",\"until\":\"merged\"}");
+    defer valid.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("merged", valid.as(Input).until);
+
+    const empty = try testDecode("{\"action\":\"start\",\"command\":\"gh pr checks 1 --watch\",\"until\":\"\"}");
+    defer empty.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("", empty.as(Input).until);
+
+    try expectRefused("{\"action\":\"start\",\"command\":\"gh pr checks 1 --watch\",\"until\":\"(\"}", "until");
+    try expectRefused("{\"action\":\"start\",\"command\":\"gh pr checks 1 --watch\",\"until\":\"[z-a]\"}", "until");
 }
 
 test "a quiet stop releases its own hold and leaves the caller's sink empty" {
