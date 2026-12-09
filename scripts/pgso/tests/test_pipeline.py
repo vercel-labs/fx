@@ -2982,6 +2982,149 @@ print('{{"pass": "merge-similar-cold"}}')""",
                 repo_root=empty_repo,
             )
 
+    def cold_rodata_locks(self, target: pathlib.Path):
+        """The ways `target` cannot be checked, each as a name and a context:
+        what Python 3.14 shows in a folder that cannot be searched, mocked on
+        every Python, then, where the mode holds for this user, its real
+        folder at 000."""
+        import os
+
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds, unsearchable_on_3_14
+
+        yield "3.14 view", lambda: unsearchable_on_3_14(target)
+        folder = target.parent
+        folder.chmod(0)
+        try:
+            holds = mode_holds(lambda: os.stat(target))
+        finally:
+            folder.chmod(0o755)
+        if holds:
+
+            @contextlib.contextmanager
+            def locked():
+                folder.chmod(0)
+                try:
+                    yield
+                finally:
+                    folder.chmod(0o755)
+
+            yield "folder at 000", locked
+
+    def test_cold_rodata_inputs_in_a_folder_that_cannot_be_searched_are_named(self) -> None:
+        # The deep review of #5081, FOLLOW-UP 2: bare is_file() said False on
+        # 3.14 for a file in a folder that cannot be searched, so each input
+        # was "missing" (or the probe "wrote no" profile); on 3.12 and 3.13
+        # some raised raw.
+        from scripts.pgso import pipeline
+
+        locked = self.root / "locked\x1b[2J\n::error::x"
+        locked.mkdir()
+        listed = locked / "exclude.txt"
+        listed.write_text("bench.executed\n", encoding="utf-8")
+        binary = locked / "instrumented-fx"
+        binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        binary.chmod(0o755)
+        repo = self.root / "repo"
+        script = repo / "benchmarks" / "first_frame.py"
+        script.parent.mkdir(parents=True)
+        script.write_text("", encoding="utf-8")
+        good = self.root / "good-no-merge.txt"
+        good.write_text("bench.executed\n", encoding="utf-8")
+        fake_bin = self.root / "fake-fx"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        self.paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde")
+
+        def outputs(argv, **_kwargs):
+            for argument in argv:
+                path = pathlib.Path(argument)
+                if str(path).startswith(str(self.paths.root)) and not path.exists():
+                    path.write_bytes(b"BC\xc0\xde")
+            return mock.Mock(stdout='{"pass": "ok"}', stderr="")
+
+        def rewrite():
+            with mock.patch.object(pipeline, "run_checked", side_effect=outputs):
+                pipeline.rewrite_sparse_constants(self.toolchain, self.paths, cold_rodata_exclude_functions=listed)
+
+        cases = (
+            ("cold-rodata exclude list", listed, rewrite),
+            ("no-merge function list", listed, lambda: pipeline.collect_cold_rodata_exclude_functions(self.toolchain, self.paths, no_merge_functions=listed)),
+            ("instrumented binary", binary, lambda: pipeline.collect_cold_rodata_exclude_functions(self.toolchain, self.paths, no_merge_functions=good, instrumented_binary=binary)),
+            ("cold-rodata TUI probe script", script, lambda: pipeline.collect_cold_rodata_exclude_functions(self.toolchain, self.paths, no_merge_functions=good, instrumented_binary=fake_bin, repo_root=repo)),
+        )
+        for what, target, run in cases:
+            for how, lock in self.cold_rodata_locks(target):
+                with self.subTest(what=what, case=how):
+                    with lock(), self.assertRaises(PgsoError) as raised:
+                        run()
+                    message = str(raised.exception)
+                    self.assertEqual(f"could not read {what}: {display(str(target))}: Permission denied", message)
+                    self.assertNotIn("\n", message)
+                    self.assertNotIn("\x1b", message)
+        with self.subTest(what="a list that is really missing keeps its message"):
+            gone = self.root / "gone.txt"
+            with self.assertRaises(PgsoError) as raised:
+                pipeline.collect_cold_rodata_exclude_functions(self.toolchain, self.paths, no_merge_functions=gone)
+            self.assertEqual(f"no-merge function list is missing: {display(str(gone))}", str(raised.exception))
+
+    def test_a_cold_rodata_probe_profile_that_cannot_be_checked_is_named(self) -> None:
+        # The same review: the probe's profiles were listed with glob and
+        # checked with is_file(), so on 3.14 a profile in a folder that cannot
+        # be searched made the probe look as if it wrote nothing.
+        import os
+
+        from scripts.pgso import pipeline
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds, unsearchable_on_3_14
+
+        good = self.root / "good-no-merge.txt"
+        good.write_text("bench.executed\n", encoding="utf-8")
+        fake_bin = self.root / "fake-fx"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        probe_dir = self.paths.profiles / "cold-rodata-probes"
+        written: list[pathlib.Path] = []
+
+        def probe(lock):
+            def run_checked(argv, **kwargs):
+                pattern = kwargs["env"]["LLVM_PROFILE_FILE"]
+                profile = pathlib.Path(pattern.replace("%m", "mod").replace("%p", "1").replace("%c", ""))
+                profile.write_bytes(b"raw")
+                written.append(profile)
+                lock(profile)
+                return mock.Mock(stdout="", stderr="")
+            return run_checked
+
+        def run(lock):
+            with mock.patch.object(pipeline, "run_checked", side_effect=probe(lock)), self.assertRaises(PgsoError) as raised:
+                pipeline.collect_cold_rodata_exclude_functions(self.toolchain, self.paths, no_merge_functions=good, instrumented_binary=fake_bin)
+            return str(raised.exception)
+
+        with self.subTest(case="3.14 view"):
+            views = contextlib.ExitStack()
+            message = run(lambda profile: views.enter_context(unsearchable_on_3_14(profile)))
+            views.close()
+            self.assertEqual(f"could not read cold-rodata probe profile: {written[-1]}: Permission denied", message)
+        for leftover in written:
+            leftover.unlink(missing_ok=True)
+        probe_dir.mkdir(parents=True, exist_ok=True)
+        (probe_dir / "probe").write_bytes(b"")
+        probe_dir.chmod(0o444)
+        try:
+            holds = mode_holds(lambda: os.stat(probe_dir / "probe"))
+        finally:
+            probe_dir.chmod(0o755)
+        (probe_dir / "probe").unlink()
+        if holds:
+            for mode, wanted in ((0o444, lambda: f"could not read cold-rodata probe profile: {written[-1]}: Permission denied"), (0o000, lambda: f"could not read cold-rodata probe profile folder: {probe_dir}: Permission denied")):
+                with self.subTest(case=f"folder at {mode:o}"):
+                    try:
+                        message = run(lambda _profile, mode=mode: probe_dir.chmod(mode))
+                    finally:
+                        probe_dir.chmod(0o755)
+                    self.assertEqual(wanted(), message)
+                for leftover in written:
+                    leftover.unlink(missing_ok=True)
+
     def test_rewrite_sparse_constants_reports_a_no_merge_list_it_cannot_read(self) -> None:
         # The deep review of #4749: the no-merge list read caught no OSError,
         # so a list without read permission ended the run in a traceback.

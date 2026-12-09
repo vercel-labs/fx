@@ -2940,7 +2940,11 @@ class UnreadablePathTests(unittest.TestCase):
         os.symlink(), each sha256_file and each stat().st_size anywhere in
         `source` that no handler of OSError around it in its own function
         guards, as `<function>: <call>`. A `with contextlib.suppress(OSError)`
-        block counts as such a handler. PipelinePaths.open opens no file. A
+        item counts as such a handler for the items after it and the body,
+        not for the items before it. Each Path is_file(), is_dir() and
+        exists() counts even inside a handler: on 3.14 they say False for a
+        path in a folder that cannot be searched, and raise nothing, so a
+        handler cannot name it (model.checked_is_file does). PipelinePaths.open opens no file. A
         replace with one positional argument and no keywords is
         Path.replace: str.replace takes two or three, and dataclasses.replace
         takes keywords. `Path(__file__).resolve()` (own_file_path) names
@@ -2987,6 +2991,7 @@ class UnreadablePathTests(unittest.TestCase):
             ) or (isinstance(function, ast.Name) and function.id == "suppress")
             return named and any(isinstance(kind, ast.Name) and kind.id in catching for kind in call.args)
 
+        checks = ("is_file", "is_dir", "exists")
         found: list[str] = []
 
         def visit(node: ast.AST, guarded: bool, function: str) -> None:
@@ -3001,10 +3006,21 @@ class UnreadablePathTests(unittest.TestCase):
                 for child in (*node.handlers, *node.orelse, *node.finalbody):
                     visit(child, guarded, function)
                 return
-            if isinstance(node, ast.With) and any(suppresses_os_error(item) for item in node.items):
+            if isinstance(node, (ast.With, ast.AsyncWith)):
+                # The items run in order, so a suppress guards only what comes
+                # after it.
+                inner = guarded
+                for item in node.items:
+                    visit(item.context_expr, inner, function)
+                    if item.optional_vars is not None:
+                        visit(item.optional_vars, inner, function)
+                    if suppresses_os_error(item):
+                        inner = True
                 for child in node.body:
-                    visit(child, True, function)
+                    visit(child, inner, function)
                 return
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in checks and not node.args:
+                found.append(f"{function}: {ast.unparse(node)}")
             if not guarded:
                 if isinstance(node, ast.Call) and is_file_call(node):
                     found.append(f"{function}: {ast.unparse(node)}")
@@ -3053,6 +3069,26 @@ class UnreadablePathTests(unittest.TestCase):
             self.bare_file_calls_in(source),
         )
 
+    def test_the_scan_reads_with_items_in_order_and_path_checks_everywhere(self) -> None:
+        # The deep review of #5081, FOLLOW-UP 3: a file call in a `with` item
+        # before contextlib.suppress(OSError) was skipped. FOLLOW-UP 2: a bare
+        # is_file() inside an OSError handler still said "missing" on 3.14.
+        for body, wanted in (
+            ("with open(path), contextlib.suppress(OSError):\n        pass", ["f: open(path)"]),
+            ("with path.open('rb') as stream, contextlib.suppress(OSError):\n        path.unlink()", ["f: path.open('rb')"]),
+            ("with contextlib.suppress(OSError), open(path):\n        path.unlink()", []),
+            ("with contextlib.suppress(OSError):\n        path.unlink()", []),
+            ("with open(path):\n        path.unlink()", ["f: open(path)", "f: path.unlink()"]),
+            ("with contextlib.suppress(ValueError), open(path):\n        pass", ["f: open(path)"]),
+            ("try:\n        found = path.is_file()\n    except OSError:\n        pass", ["f: path.is_file()"]),
+            ("with contextlib.suppress(OSError):\n        path.is_dir()", ["f: path.is_dir()"]),
+            ("path.exists()", ["f: path.exists()"]),
+            ("os.path.exists(path)", []),
+            ("checked_is_file(path)", []),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(wanted, self.bare_file_calls_in(f"def f(path):\n    {body}\n"))
+
     def test_the_scan_knows_the_modules_own_file_by_its_meaning(self) -> None:
         # The #5081 gate: only the text `pathlib.Path(__file__)` was taken
         # as the module's own file, so `from pathlib import Path` and
@@ -3089,6 +3125,14 @@ class UnreadablePathTests(unittest.TestCase):
         ("distributed.py", "_artifact_documents_under: entry.is_symlink()"),
         ("distributed.py", "_artifact_documents_under: directory.is_symlink()"),
     }
+    # The bare is_file(), is_dir() and exists() calls that stay. Each comes
+    # right after present(path), whose stat of the same path worked, so the
+    # check cannot meet a folder that cannot be searched.
+    KEPT_PATH_CHECKS = {
+        ("__main__.py", "ensure_fresh_output: path.is_dir()"),
+        ("addon.py", "fresh_output: path.is_dir()"),
+        ("distributed.py", "_fresh_directory: path.is_dir()"),
+    }
 
     def test_no_bare_file_call_is_left_in_the_reviewed_modules(self) -> None:
         # Every PGSO module but model.py, which holds the raw calls that its
@@ -3099,14 +3143,15 @@ class UnreadablePathTests(unittest.TestCase):
         modules = sorted(path.name for path in folder.glob("*.py") if path.name != "model.py")
         for expected in ("__main__.py", "toolchain.py", "unit_tests.py", "platforms.py", "profile_supplement.py", "repository_copy.py"):
             self.assertIn(expected, modules)
+        allowed = self.KEPT_LINK_CHECKS | self.KEPT_PATH_CHECKS
         kept = set()
         for module in modules:
             with self.subTest(module=module):
                 found = self.bare_file_calls_in((folder / module).read_text(encoding="utf-8"))
-                kept.update((module, call) for call in found if (module, call) in self.KEPT_LINK_CHECKS)
-                self.assertEqual([], [call for call in found if (module, call) not in self.KEPT_LINK_CHECKS])
+                kept.update((module, call) for call in found if (module, call) in allowed)
+                self.assertEqual([], [call for call in found if (module, call) not in allowed])
         # Each kept call is still there, so the list cannot go stale.
-        self.assertEqual(self.KEPT_LINK_CHECKS, kept)
+        self.assertEqual(allowed, kept)
 
     def refused_and_locked(self, path: pathlib.Path):
         """The ways `path` cannot be read, each as a name and a function that
@@ -3444,6 +3489,87 @@ class UnreadablePathTests(unittest.TestCase):
                 with self.assertRaises(PgsoError) as raised:
                     repository_copy._snapshot_folder(snapshot, (name, "lib"), f"{name}/lib/x")
                 self.assertEqual(f"{name}/lib/x goes through {name}, which is not a folder of the snapshot", str(raised.exception))
+
+    HOSTILE = "bad\x1b[31m\n::error::forged"
+
+    def assert_one_safe_line(self, message: str, *shown: str) -> None:
+        """`message` is one line with no ESC, so a name in it cannot drive
+        the terminal or start a `::error::` line of its own, and it holds
+        each of `shown`, escaped."""
+        self.assertNotIn("\n", message)
+        self.assertNotIn("\x1b", message)
+        for text in shown:
+            self.assertIn(display(text), message)
+
+    def test_repository_copy_messages_escape_outside_names(self) -> None:
+        # The deep review of #5081, FOLLOW-UP 1: a zig-out name reached the
+        # link error raw, and so did the names in the other messages of
+        # repository_copy.py.
+        import os
+
+        name = self.HOSTILE
+        with self.subTest(message="a link that cannot be made"):
+            repo = self.root / "link-repo"
+            (repo / "zig-out" / "bin").mkdir(parents=True)
+            (repo / "zig-out" / "bin" / f"{name}.wasm").write_bytes(b"wasm")
+            snapshot = self.root / "link-snapshot"
+            links = snapshot / "zig-out" / "bin"
+            links.mkdir(parents=True)
+            refused = mock.patch.object(os, "symlink", side_effect=PermissionError(13, "Permission denied"))
+            ways = [("a refused link", refused)]
+            links.chmod(0o555)
+            if mode_holds(lambda: (links / "probe").write_text("x")):
+                ways.append(("a folder at 555", contextlib.nullcontext()))
+            links.chmod(0o755)
+            for how, way in ways:
+                links.chmod(0o755 if how == "a refused link" else 0o555)
+                try:
+                    with way, self.assertRaises(PgsoError) as raised:
+                        repository_copy._link_outputs(repo, snapshot, "zig-out", set())
+                finally:
+                    links.chmod(0o755)
+                self.assertTrue(str(raised.exception).startswith(f"could not link the snapshot's zig-out/bin/{display(name)}.wasm: "), how)
+                self.assert_one_safe_line(str(raised.exception), f"zig-out/bin/{name}.wasm")
+        with self.subTest(message="a walked folder that a file stands in for"):
+            repo = self.root / "walk-repo"
+            (repo / "zig-out" / name).mkdir(parents=True)
+            (repo / "zig-out" / name / "f").write_bytes(b"x")
+            snapshot = self.root / "walk-snapshot"
+            (snapshot / "zig-out").mkdir(parents=True)
+            (snapshot / "zig-out" / name).write_bytes(b"in the way")
+            with self.assertRaises(PgsoError) as raised:
+                repository_copy._link_outputs(repo, snapshot, "zig-out", set())
+            self.assertEqual(f"zig-out/{display(name)} goes through zig-out/{display(name)}, which is not a folder of the snapshot", str(raised.exception))
+        with self.subTest(message="a placed file under a link"):
+            repo = self.root / "placed-repo"
+            (repo / "zig-out").mkdir(parents=True)
+            (repo / "zig-out" / name).symlink_to(self.root)
+            snapshot = self.root / "placed-snapshot"
+            (snapshot / "zig-out").mkdir(parents=True)
+            with self.assertRaises(PgsoError) as raised:
+                repository_copy._link_outputs(repo, snapshot, "zig-out", {("zig-out", name, "x")})
+            self.assertEqual(f"{display(str(repo / 'zig-out' / name))} is not a folder, so the snapshot cannot hold a placed file inside it", str(raised.exception))
+        with self.subTest(message="a placed file with a folder in the way"):
+            snapshot = self.root / "place-snapshot"
+            (snapshot / "zig-out" / name).mkdir(parents=True)
+            source = self.root / "source.txt"
+            source.write_text("new", encoding="utf-8")
+            with self.assertRaises(PgsoError) as raised:
+                repository_copy._place(snapshot, ("zig-out", name), source)
+            self.assertEqual(f"zig-out/{display(name)} is a folder in the snapshot", str(raised.exception))
+        with self.subTest(message="a file to place that is missing"):
+            gone = self.root / f"gone-{name}"
+            with self.assertRaises(PgsoError) as raised:
+                repository_copy.repository_copy(self.root, "test", {f"zig-out/{name}": gone}).__enter__()
+            self.assertEqual(f"the file to place at zig-out/{display(name)} is missing or empty: {display(str(gone))}", str(raised.exception))
+        with self.subTest(message="a repository root that git refuses"):
+            root = self.root / f"not-a-repo-{name}"
+            root.mkdir()
+            with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(self.root)}), self.assertRaises(PgsoError) as raised:
+                repository_copy._head(root)
+            self.assertTrue(str(raised.exception).startswith(f"git rev-parse HEAD failed in {display(str(root))}"), str(raised.exception))
+            self.assertNotIn("\x1b", str(raised.exception))
+            self.assertNotIn("\n::error::", str(raised.exception))
 
     def test_a_snapshot_link_that_cannot_be_made_is_named(self) -> None:
         # The deep review of #5043, FOLLOW-UP 3: os.symlink in _link_outputs
