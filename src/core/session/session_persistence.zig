@@ -2055,6 +2055,10 @@ pub const Persistence = struct {
     /// record in the previous session's log, from an unsaved session or a
     /// failed write, which the switch drops for good, for the same notice.
     switch_unsaved_queued_prompts: usize = 0,
+    /// The session log's input ids of the prompts `switch_kept_queued_prompts`
+    /// counts, from `std.heap.c_allocator`, so a switch that fails after it
+    /// cleared the queue withdraws them and they do not come back later.
+    switch_recorded_input_ids: std.ArrayList(u64) = .empty,
     /// How many prompts that had not started the last switch dropped, which
     /// no session log keeps, for its notice in the opened session.
     switch_dropped_unstarted_prompts: usize = 0,
@@ -2111,7 +2115,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 52) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 53) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2145,6 +2149,7 @@ pub const Persistence = struct {
         storage.switch_stopped_tasks = 0;
         storage.switch_kept_queued_prompts = 0;
         storage.switch_unsaved_queued_prompts = 0;
+        storage.switch_recorded_input_ids = .empty;
         storage.switch_dropped_unstarted_prompts = 0;
         storage.switch_dropped_queued_prompts = 0;
         storage.switch_deferred_save_failure = null;

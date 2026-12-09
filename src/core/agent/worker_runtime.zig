@@ -3912,6 +3912,18 @@ pub const WorkerRuntime = struct {
         return pendingUserPromptsIn(self.queued_prompts.items, runtime_profile.host.durable_sessions);
     }
 
+    /// Appends to `ids` the session log's input id of each prompt `countPendingUserPrompts` counts as recorded,
+    /// in queue order, so a switch that fails after it cleared the queue can withdraw them. `alloc` owns `ids`.
+    pub fn appendPendingRecordedInputIds(self: *WorkerRuntime, alloc: std.mem.Allocator, ids: *std.ArrayList(u64)) !void {
+        if (comptime !runtime_profile.host.durable_sessions) return;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        for (self.queued_prompts.items) |prompt| {
+            if (!typedByUser(prompt) or prompt.resumed.checkpoint != null or prompt.resumed.request != null) continue;
+            if (prompt.input_id) |id| try ids.append(alloc, id);
+        }
+    }
+
     /// The prompts in `queued` that the person typed and that have not started, by whether the session log keeps
     /// them: a kept one (`input_id`) comes back with the session, and the rest, from an unsaved session or a
     /// failed write of the accepted input, leave with the queue. Without `durable` sessions none is kept. A resumed
