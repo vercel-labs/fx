@@ -439,6 +439,78 @@ test "FX_ENV_SECRETS_KEEP splits at commas, trims, skips empty entries, and refu
     try testing.expect(try parseKeepList(arena, "A;B") == null);
 }
 
+const env_secrets_keep_buffer_bytes = 4096;
+
+fn fuzzKeepList(_: void, smith: *testing.Smith) !void {
+    var buffer: [env_secrets_keep_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const text = buffer[0..len];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Refused exactly when a trimmed entry is not a name or there are too many.
+    var entries: usize = 0;
+    var all_names = true;
+    var parts = std.mem.splitScalar(u8, text, ',');
+    while (parts.next()) |part| {
+        const name = std.mem.trim(u8, part, " \t\r\n");
+        if (name.len == 0) continue;
+        entries += 1;
+        all_names = all_names and validName(name);
+    }
+    const parsed = try parseKeepList(arena, text);
+    try testing.expectEqual(all_names and entries <= max_keep, parsed != null);
+
+    const resolved = try resolve(arena, .absent, null, text);
+    try testing.expectEqual(Origin.env, resolved.keep_origin);
+    const names = parsed orelse {
+        try testing.expectEqual(Problem.invalid_keep_override, resolved.problem.?);
+        try testing.expectEqual(@as(usize, 0), resolved.keep.len);
+        return;
+    };
+    try testing.expect(resolved.problem == null);
+    try testing.expectEqual(entries, names.len);
+    for (names) |name| {
+        try testing.expect(validName(name));
+        // Each name borrows from the text it came from.
+        const start = @intFromPtr(name.ptr) - @intFromPtr(text.ptr);
+        try testing.expect(start + name.len <= text.len);
+    }
+
+    // What parses writes back the same.
+    var joined: std.ArrayList(u8) = .empty;
+    for (names, 0..) |name, index| {
+        if (index > 0) try joined.append(arena, ',');
+        try joined.appendSlice(arena, name);
+    }
+    const again = (try parseKeepList(arena, joined.items)).?;
+    try testing.expectEqual(names.len, again.len);
+    for (names, again) |want, got| try testing.expectEqualStrings(want, got);
+}
+
+test "FX_ENV_SECRETS_KEEP parses or is refused on fuzzed bytes, and what parses writes back the same" {
+    try testing.fuzz({}, fuzzKeepList, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            ",",
+            " NPM_TOKEN, ,STRIPE_SECRET_KEY",
+            "A,B C",
+            "A;B",
+            "9X",
+            "caf\u{e9}",
+            "\tA\r\n,\nB_2 ",
+            text_utils.repeat("A,", max_keep),
+            text_utils.repeat("A,", max_keep + 1),
+            text_utils.repeat("N", max_name_bytes + 1),
+        }) ++ @import("fuzz_corpus").env_secrets_keep.*),
+    });
+}
+
+test "every saved input of the env_secrets_keep fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").env_secrets_keep, env_secrets_keep_buffer_bytes);
+}
+
 test "the message that refuses FX_ENV_SECRETS_KEEP names the limit parseKeepList keeps" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
