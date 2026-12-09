@@ -5817,31 +5817,18 @@ test "every composer menu answers every key and closes" {
     }
 }
 
-test "every composer menu holds an auto-restart, and all but /usage and /mcp take the frame from the full transcript" {
+test "every composer menu holds an auto-restart and takes the frame from the full transcript, /usage and /mcp too" {
     const alloc = std.testing.allocator;
     const Render = app_render_runtime.Runtime(RoutingFakeApp);
-    // Each row is the answer the frame reconcile gave before the registry.
-    const takes_frame = std.enums.EnumArray(ComposerMenu, bool).init(.{
-        .agents = true,
-        .settings = true,
-        .model = true,
-        .help = true,
-        .effort = true,
-        .usage = false,
-        .mcp = false,
-        .skills = true,
-        .sessions = true,
-    });
     for (std.enums.values(ComposerMenu)) |menu| {
         errdefer std.debug.print("menu={t}\n", .{menu});
-        try std.testing.expectEqual(takes_frame.get(menu), Render.menuTakesFrame(menu));
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try std.testing.expect(!Render.anyMenuOrPickerActive(&app, app.agent()));
         try std.testing.expect(!Render.footerMenuTakesFrame(&app, app.agent()));
         try openRoutingComposerMenu(&app, menu);
         try std.testing.expect(Render.anyMenuOrPickerActive(&app, app.agent()));
-        try std.testing.expectEqual(takes_frame.get(menu), Render.footerMenuTakesFrame(&app, app.agent()));
+        try std.testing.expect(Render.footerMenuTakesFrame(&app, app.agent()));
     }
 }
 
