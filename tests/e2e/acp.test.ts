@@ -11402,13 +11402,16 @@ describe("acp: model-independent", () => {
       const root = createIsolatedRoot("fx-acp-open-named-");
       // my_srv's echo could be my's srv_echo, and ünï's alias spells no
       // server at all, so only the catalog's names say which tool an open
-      // opens.
+      // opens. ünï's name needs a change to fit, so its echo has the hashed
+      // alias: the start of mcp___n___echo, "_", and 8 hex digits of the
+      // SHA-256 of its identity (src/core/mcp/tool_names.zig).
       const servers = ["my_srv", "ünï"].map((name) => ({ name, command: process.execPath, args: [MCP_STDIO_FIXTURE], env: [] }));
+      const uniEcho = `mcp___n___echo_${createHash("sha256").update(`${Buffer.byteLength("ünï")}:ünïecho`).digest("hex").slice(0, 8)}`;
       const gateway = startFakeGateway([
         fakeGatewayToolCall("search_us", "toolbox", { search: "echo", server: "my_srv" }),
         fakeGatewayToolCall("search_uni", "toolbox", { search: "echo", server: "ünï" }),
         fakeGatewayToolCall("open_us", "toolbox", { open: "mcp_my_srv_echo" }),
-        fakeGatewayToolCall("open_uni", "toolbox", { open: "mcp___n___echo" }),
+        fakeGatewayToolCall("open_uni", "toolbox", { open: uniEcho }),
         finalText("ACP MCP opened"),
       ]);
       const titles = (messages: any[]) => Object.fromEntries(messages

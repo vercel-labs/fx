@@ -4,6 +4,7 @@
 // the call, and whether the tool's list was loaded when the command began does not.
 // tests/tla/drivers/mcp_host/subagent-access.test.ts runs the same scripts against the model.
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { FX_BIN } from "../evals/eval-helpers";
 import { LARGE_RESULT, LARGE_TOOL, LIST_CHANGE_RELEASE, NOT_SET_VARIABLE, OTHER_TOOL, SMALL_RESULT, SMALL_TOOL, runPaths, seen, shellStep, type PathsRun } from "./mcp-rules-paths";
 
@@ -156,6 +157,9 @@ describe("a subagent's fx mcp call", () => {
   // `linear_dev`'s list lacks could be a tool of either by its spelling, and no list or alias binds it, so neither is blamed.
   test("blames no server for a name that two servers' names could own, and the one that could only be one's", async () => {
     const ghost = "mcp_linear_dev_ghost";
+    // The two names overlap, so linear_dev's echo has its hashed alias: the plain name, "_", and 8 hex digits of the
+    // SHA-256 of its identity (src/core/mcp/tool_names.zig).
+    const twinEcho = `mcp_linear_dev_echo_${createHash("sha256").update("10:linear_devecho").digest("hex").slice(0, 8)}`;
     const run = await runPaths({
       bin: FX_BIN, mode: "full", agent: "main", only: [], label: "prefix-twins", rules: {}, extraServers: ["linear", "linear_dev"],
       extra: [
@@ -164,7 +168,7 @@ describe("a subagent's fx mcp call", () => {
         { id: "open", name: "toolbox", args: { open: ghost } },
         { id: "open_unknown", name: "toolbox", args: { open: "mcp_nothing_here" } },
         // `linear_dev`'s own tool runs, and a name only `linear` could own still hears why `linear` is held.
-        shellStep("twin_call", mcp("mcp_linear_dev_echo '{\"text\":\"hi\"}'")),
+        shellStep("twin_call", mcp(`${twinEcho} '{"text":"hi"}'`)),
         shellStep("linear_call", mcp("mcp_linear_list '{}'")),
         { id: "linear_open", name: "toolbox", args: { open: "mcp_linear_list" } },
       ],
