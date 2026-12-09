@@ -531,57 +531,6 @@ fn finishSignIn(raw: ?*anyopaque, alloc: Allocator, saved: bool) void {
     context.finishCallback(alloc, saved);
 }
 
-const supports_cli_interrupt = !builtin.is_test and switch (builtin.target.os.tag) {
-    .windows, .wasi, .freestanding => false,
-    else => true,
-};
-
-const LoginInterrupt = if (supports_cli_interrupt) struct {
-    var interrupted = std.atomic.Value(bool).init(false);
-
-    fn handle(_: std.posix.SIG) callconv(.c) void {
-        interrupted.store(true, .seq_cst);
-    }
-
-    const Scope = struct {
-        old_sigint: std.posix.Sigaction = undefined,
-        installed: bool = false,
-
-        fn install() Scope {
-            interrupted.store(false, .seq_cst);
-            const action: std.posix.Sigaction = .{
-                .handler = .{ .handler = handle },
-                .mask = std.posix.sigemptyset(),
-                .flags = 0,
-            };
-            var scope = Scope{};
-            std.posix.sigaction(std.posix.SIG.INT, &action, &scope.old_sigint);
-            scope.installed = true;
-            return scope;
-        }
-
-        fn deinit(self: *Scope) void {
-            if (!self.installed) return;
-            std.posix.sigaction(std.posix.SIG.INT, &self.old_sigint, null);
-            self.installed = false;
-        }
-
-        fn requested(self: *const Scope) bool {
-            return self.installed and interrupted.load(.seq_cst);
-        }
-    };
-} else struct {
-    const Scope = struct {
-        fn install() Scope {
-            return .{};
-        }
-        fn deinit(_: *Scope) void {}
-        fn requested(_: *const Scope) bool {
-            return false;
-        }
-    };
-};
-
 /// Runs the CLI plan sign-in with `options` and returns the connected email (owned by caller).
 pub fn runLoginWithOptions(
     alloc: Allocator,
@@ -613,12 +562,12 @@ pub fn runLoginWithOptions(
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
 
-    var sigint = LoginInterrupt.Scope.install();
+    var sigint = login_flow.CliInterrupt.Scope.install(.{});
     defer sigint.deinit();
     var stdin_url: StdinManualUrlReader = .{};
     defer stdin_url.deinit();
     while (true) {
-        if (sigint.requested()) return endOnInterrupt(&runtime, alloc);
+        if (sigint.caught() != .none) return endOnInterrupt(&runtime, alloc);
         if (try stdin_url.poll()) |pasted| {
             defer stdin_url.clear();
             _ = runtime.submitManualCode(alloc, pasted) catch |err| switch (err) {
@@ -642,7 +591,7 @@ pub fn runLoginWithOptions(
             },
             .succeeded => |completion| return connectedEmail(alloc, completion),
             .failed => |err| return err,
-            .cancelled => return if (sigint.requested()) error.Interrupted else error.GoogleAccessDenied,
+            .cancelled => return if (sigint.caught() != .none) error.Interrupted else error.GoogleAccessDenied,
         }
     }
 }

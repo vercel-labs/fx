@@ -14294,6 +14294,107 @@ describe("fx login Token Pass status", () => {
     await expectEarlierLoginKept(await refusedAddress(), NOT_ANSWERED);
   }, TIMEOUT);
 
+  /** A gateway that takes each model list request and never answers it, so a team check waits until fx stops it. */
+  async function startHeldGateway() {
+    const sockets: import("node:net").Socket[] = [];
+    let held!: () => void;
+    const firstRequest = new Promise<void>((resolve) => (held = resolve));
+    const server = createServer((socket) => {
+      sockets.push(socket);
+      socket.once("data", () => held());
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as { port: number };
+    return {
+      baseUrl: `http://127.0.0.1:${port}`,
+      firstRequest,
+      stop() {
+        for (const socket of sockets) socket.destroy();
+        server.close();
+      },
+    };
+  }
+
+  /** Checks that fx kept the saved login byte for byte and kept the new login to revoke later, unsaved and unrevoked. */
+  function expectEarlierLoginKeptAndNewKeptToRevoke(home: string, before: string, issuer: { issuerUrl: string; revocations: RevocationForm[] }) {
+    expect(readFileSync(join(home, ".fx", "auth.json"), "utf8")).toBe(before);
+    expectKeptUnsavedLogin(home, { refreshToken: "cli-refresh-token", accessToken: "cli-login-token", issuerUrl: issuer.issuerUrl });
+    expect(issuer.revocations).toEqual([]);
+  }
+
+  for (const stop of [
+    { signal: "SIGINT", code: 130, name: "Ctrl+C" },
+    { signal: "SIGHUP", code: 129, name: "a hang-up signal" },
+  ] as const) {
+    test(`${stop.name} during the new login's team check keeps the earlier login, keeps the new one to revoke, and exits ${stop.code}`, async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-signal-")));
+      const issuer = startCliLoginIssuer({ id: "team_held", slug: "held-team", name: "Held Team" });
+      const gateway = await startHeldGateway();
+      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
+      const before = readFileSync(join(home, ".fx", "auth.json"), "utf8");
+      const fx = bunSpawnFx(["login"], {
+        cwd: home,
+        env: fxChildEnv({ ...cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl), FX_SOUND: "0" }),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      try {
+        await gateway.firstRequest;
+        process.kill(fx.pid, stop.signal);
+        const [code, stdout, stderr] = await Promise.all([fx.exited, new Response(fx.stdout).text(), new Response(fx.stderr).text()]);
+        expect({ code, signal: fx.signalCode ?? null, stderr }).toEqual({ code: stop.code, signal: null, stderr: "" });
+        expect(stdout).not.toContain("Signed in to Vercel.");
+        expectEarlierLoginKeptAndNewKeptToRevoke(home, before, issuer);
+      } finally {
+        fx.kill("SIGKILL");
+        gateway.stop();
+        issuer.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    }, TIMEOUT);
+  }
+
+  test("a terminal that hangs up during the new login's team check keeps the earlier login, keeps the new one to revoke, and exits 129", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-pty-hangup-")));
+    const dir = join(home, "pty");
+    mkdirSync(dir);
+    const issuer = startCliLoginIssuer({ id: "team_held", slug: "held-team", name: "Held Team" });
+    const gateway = await startHeldGateway();
+    let pty: PtySession | null = null;
+    try {
+      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
+      const before = readFileSync(join(home, ".fx", "auth.json"), "utf8");
+      pty = await PtySession.launch({
+        bin: FX_BIN,
+        args: ["login", "vercel"],
+        env: {
+          HOME: home,
+          PATH: process.env.PATH ?? "",
+          TERM: "xterm-256color",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_OAUTH_CLIENT_ID: "test-client",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        },
+        cwd: home,
+        dir,
+      });
+      await gateway.firstRequest;
+      pty.hangUp();
+      expect(await pty.waitForExit(10_000)).toEqual({ code: 129, signal: null });
+      expect(pty.stderr()).toBe("");
+      expectEarlierLoginKeptAndNewKeptToRevoke(home, before, issuer);
+    } finally {
+      await pty?.dispose();
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test("fx login vercel keeps the earlier login when Vercel lists no team for the new login", async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-no-team-")));
     const issuer = startCliLoginIssuer({ id: "team_none", slug: "none", name: "None" }, { noTeams: true });

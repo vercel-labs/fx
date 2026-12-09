@@ -1609,6 +1609,106 @@ fn signInPersistenceError(err: anyerror) (Allocator.Error || error{CredentialPer
     return if (err == error.OutOfMemory) error.OutOfMemory else error.CredentialPersistenceFailed;
 }
 
+const supports_cli_interrupt = !builtin.is_test and switch (builtin.target.os.tag) {
+    .windows, .wasi, .freestanding => false,
+    else => true,
+};
+
+/// Which signal a `CliInterrupt` scope took. A hang-up wins over a Ctrl+C:
+/// once the terminal is gone, fx ends quietly.
+pub const CaughtSignal = enum(u8) {
+    none,
+    interrupt,
+    hang_up,
+
+    /// The error a CLI sign-in that the signal stopped ends with: 130 for
+    /// Ctrl+C, 129 for a hang-up. Null when no signal came.
+    pub fn stopError(self: CaughtSignal) ?error{ Interrupted, TerminalHungUp } {
+        return switch (self) {
+            .none => null,
+            .interrupt => error.Interrupted,
+            .hang_up => error.TerminalHungUp,
+        };
+    }
+};
+
+pub const CliInterruptOptions = struct {
+    /// Also take SIGHUP, the terminal's hang-up.
+    hang_up: bool = false,
+    /// Set when a signal comes, so the request in flight stops. Borrowed: it
+    /// outlives the scope.
+    cancel: ?*std.atomic.Value(bool) = null,
+};
+
+/// Takes Ctrl+C (SIGINT), and with `hang_up` SIGHUP, while a CLI sign-in
+/// runs, so the sign-in ends on its own terms instead of fx dying with a
+/// granted login that nothing saved or revoked. A signal that starts
+/// ignored, as `nohup` leaves SIGHUP, stays ignored. One scope is installed
+/// at a time.
+pub const CliInterrupt = if (supports_cli_interrupt) struct {
+    var caught_signal = std.atomic.Value(CaughtSignal).init(.none);
+    var cancel_target = std.atomic.Value(?*std.atomic.Value(bool)).init(null);
+
+    fn handle(sig: std.posix.SIG) callconv(.c) void {
+        if (sig == .HUP) {
+            caught_signal.store(.hang_up, .seq_cst);
+        } else {
+            _ = caught_signal.cmpxchgStrong(.none, .interrupt, .seq_cst, .seq_cst);
+        }
+        if (cancel_target.load(.seq_cst)) |flag| flag.store(true, .seq_cst);
+    }
+
+    pub const Scope = struct {
+        old_sigint: ?std.posix.Sigaction = null,
+        old_sighup: ?std.posix.Sigaction = null,
+
+        pub fn install(options: CliInterruptOptions) Scope {
+            caught_signal.store(.none, .seq_cst);
+            cancel_target.store(options.cancel, .seq_cst);
+            return .{
+                .old_sigint = take(std.posix.SIG.INT),
+                .old_sighup = if (options.hang_up) take(std.posix.SIG.HUP) else null,
+            };
+        }
+
+        fn take(sig: std.posix.SIG) ?std.posix.Sigaction {
+            var current: std.posix.Sigaction = undefined;
+            std.posix.sigaction(sig, null, &current);
+            if (current.handler.handler == std.posix.SIG.IGN) return null;
+            const action: std.posix.Sigaction = .{
+                .handler = .{ .handler = handle },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
+            var previous: std.posix.Sigaction = undefined;
+            std.posix.sigaction(sig, &action, &previous);
+            return previous;
+        }
+
+        pub fn deinit(self: *Scope) void {
+            if (self.old_sigint) |*old| std.posix.sigaction(std.posix.SIG.INT, old, null);
+            if (self.old_sighup) |*old| std.posix.sigaction(std.posix.SIG.HUP, old, null);
+            self.* = .{};
+            cancel_target.store(null, .seq_cst);
+        }
+
+        pub fn caught(self: *const Scope) CaughtSignal {
+            if (self.old_sigint == null and self.old_sighup == null) return .none;
+            return caught_signal.load(.seq_cst);
+        }
+    };
+} else struct {
+    pub const Scope = struct {
+        pub fn install(_: CliInterruptOptions) Scope {
+            return .{};
+        }
+        pub fn deinit(_: *Scope) void {}
+        pub fn caught(_: *const Scope) CaughtSignal {
+            return .none;
+        }
+    };
+};
+
 /// What `runLogin` checks before it saves the new login.
 pub const LoginCheck = struct {
     /// Checks the new login's team when a saved login would be replaced.
@@ -1689,41 +1789,71 @@ pub fn runLogin(
 
     // The new login replaces a saved one only after AI Gateway serves the
     // team it is saved with (`tests/tla/team_readiness/TeamPick.tla`
-    // RefusedTeamNeverReplacesLogin). The person picked the team, so fx
-    // checks only that one.
-    if (saved.present) if (check.checker) |checker| {
-        var never_cancelled = std.atomic.Value(bool).init(false);
-        const cancel_flag = check.cancel_flag orelse &never_cancelled;
-        if (selected_team_index) |index| checkOneTeam(alloc, &selection, index, checker, cancel_flag) catch |err| {
-            keepUnsavedSession(alloc, session, err);
-            return err;
-        };
-        if (cancel_flag.load(.acquire)) {
-            keepUnsavedSession(alloc, session, error.Cancelled);
-            return error.Cancelled;
-        }
-        const target: ?Team = if (selected_team_index) |index| selection.teams.items[index] else null;
-        const plan = team_readiness.afterSignIn(true, if (target) |team| team.state else null);
-        sign_in_trace.record(.team_check, !team_readiness.savesNewLogin(plan), "outcome=new_login plan={t}", .{plan});
-        if (!team_readiness.savesNewLogin(plan)) {
-            if (check.kept_text) |out| out.* = newLoginKeptText(alloc, target) catch |err| {
-                keepUnsavedSession(alloc, session, err);
-                return err;
-            };
-            dropUnsavedLogin(alloc, transport, &selection, cancel_flag, .team_check) catch |err| {
-                keepUnsavedSession(alloc, selection.session.?, err);
-                return err;
-            };
-            // A hang-up stopped the sign-out: keep it for later.
-            if (selection.session) |left| keepUnsavedSession(alloc, left, error.Cancelled);
-            return error.NewLoginKept;
-        }
-    };
+    // RefusedTeamNeverReplacesLogin). Until the save, a Ctrl+C or a hang-up
+    // would end fx with the new login live, so the check takes them: fx keeps
+    // the saved login, keeps the new one to revoke, and exits 130 or 129
+    // (`tests/e2e/cli.test.ts` "Ctrl+C during the new login's team check keeps
+    // the earlier login, keeps the new one to revoke, and exits 130").
+    var never_cancelled = std.atomic.Value(bool).init(false);
+    const cancel_flag = check.cancel_flag orelse &never_cancelled;
+    const checker = if (saved.present) check.checker else null;
+    var signals: CliInterrupt.Scope = if (checker != null) .install(.{ .hang_up = true, .cancel = cancel_flag }) else .{};
+    defer signals.deinit();
+    if (checker) |team_checker| {
+        try checkBeforeReplacing(alloc, transport, &selection, selected_team_index, team_checker, cancel_flag, check.kept_text, &signals);
+    }
+    if (signals.caught().stopError()) |err| {
+        keepUnsavedSession(alloc, session, err);
+        return err;
+    }
 
     oauth_session.saveNewSession(alloc, session) catch |err| {
         debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
         return signInPersistenceError(err);
     };
+}
+
+/// Checks the team at `target_index`, the person's pick, with the new login
+/// of `selection` before it replaces the saved login. Returns when the new
+/// login may be saved. Otherwise the new login is signed out, or kept to
+/// revoke later, and the error says why: `error.NewLoginKept` with
+/// `kept_text` set, owned by the caller, or the stop of a cancel or signal.
+fn checkBeforeReplacing(
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    selection: *TeamSelection,
+    target_index: ?usize,
+    checker: TeamChecker,
+    cancel_flag: *std.atomic.Value(bool),
+    kept_text: ?*?[]u8,
+    signals: *const CliInterrupt.Scope,
+) !void {
+    const session = selection.session.?;
+    if (target_index) |index| checkOneTeam(alloc, selection, index, checker, cancel_flag) catch |err| {
+        keepUnsavedSession(alloc, session, err);
+        return err;
+    };
+    if (cancel_flag.load(.acquire)) {
+        const err = signals.caught().stopError() orelse error.Cancelled;
+        keepUnsavedSession(alloc, session, err);
+        return err;
+    }
+    const target: ?Team = if (target_index) |index| selection.teams.items[index] else null;
+    const plan = team_readiness.afterSignIn(true, if (target) |team| team.state else null);
+    sign_in_trace.record(.team_check, !team_readiness.savesNewLogin(plan), "outcome=new_login plan={t}", .{plan});
+    if (team_readiness.savesNewLogin(plan)) return;
+
+    if (kept_text) |out| out.* = newLoginKeptText(alloc, target) catch |err| {
+        keepUnsavedSession(alloc, session, err);
+        return err;
+    };
+    dropUnsavedLogin(alloc, transport, selection, cancel_flag, .team_check) catch |err| {
+        keepUnsavedSession(alloc, selection.session.?, err);
+        return err;
+    };
+    // A hang-up or a Ctrl+C stopped the sign-out: keep it for later.
+    if (selection.session) |left| keepUnsavedSession(alloc, left, error.Cancelled);
+    return signals.caught().stopError() orelse error.NewLoginKept;
 }
 
 /// Keeps a granted fx login that `runLogin` stops before it saves, unleased,

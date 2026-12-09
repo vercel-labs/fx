@@ -2400,6 +2400,8 @@ fn runNonInteractiveWithDeps(
             defer if (kept_text) |text| alloc.free(text);
             runProviderLoginWatched(alloc, cfg, login_provider, &kept_text) catch |err| {
                 if (isTerminalOrOutputGone(err)) return err;
+                // A Ctrl+C during the team check kept the saved login.
+                if (err == error.Interrupted) return .{ .handled_exit = 130 };
                 if (err == error.NewLoginKept) {
                     const line = try alloc.print("fx login: {s}\n", .{kept_text orelse "fx kept your earlier login."});
                     defer alloc.free(line);
