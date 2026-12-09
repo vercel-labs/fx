@@ -7608,6 +7608,43 @@ test "app_input_runtime a cursor move in a $ word moves the list's query with it
     }
 }
 
+test "app_input_runtime a $ name with UTF-8 letters keeps its list at the cursor, and Enter replaces the whole name" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "café-tools", .description = "", .path = "/tmp/cafe-tools/SKILL.md", .source = .global_fx },
+    };
+    const Case = struct { tail: []const u8, picked: []const u8 };
+    for ([_]Case{
+        .{ .tail = "", .picked = "$café-tools " },
+        .{ .tail = " tail", .picked = "$café-tools tail" },
+    }) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.skills.items = @constCast(&skills);
+        try app.input_runtime.textReplacementState().replace(alloc, case.tail);
+        _ = app.input_runtime.edit_state.setCursor(0);
+        const text = &app.input_runtime.edit_state.input;
+
+        try feedRoutingBytes(&app, "$caf");
+        try std.testing.expect(app.skills.menuVisible(text.items));
+        try feedRoutingBytes(&app, "é");
+        try std.testing.expect(app.skills.menuVisible(text.items));
+        try std.testing.expectEqualStrings("café", app.skills.menu.query(text.items));
+
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
+        try std.testing.expectEqualStrings(case.picked, text.items);
+    }
+
+    // A `$` inside an `@` path is part of the path.
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.skills.items = @constCast(&skills);
+    try feedRoutingBytes(&app, "@dir/$café");
+    try std.testing.expect(!app.skills.menu.active);
+}
+
 test "app_input_runtime a $ list Esc hid stays hidden while the cursor moves in its word" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);

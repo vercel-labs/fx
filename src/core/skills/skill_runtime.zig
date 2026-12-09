@@ -1638,12 +1638,15 @@ fn skillMatch(skill: Skill, query: []const u8) ?fuzzy_match.Match {
 
 /// Where the name of the `$` mention whose name starts at `start` in
 /// `text` ends: after the bytes of a skill name, and the `.` and `:` a
-/// mention menu's query can hold. Typed and pasted mentions share it.
+/// mention menu's query can hold. A name can hold UTF-8 letters, as
+/// `café-tools` does, so every byte of 0x80 and up continues it; ASCII
+/// whitespace and the other ASCII bytes end it. Typed and pasted mentions
+/// share it.
 pub fn skillTokenEnd(text: []const u8, start: usize) usize {
     var end = start;
     while (end < text.len) : (end += 1) {
         const byte = text[end];
-        if (!(std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.' or byte == ':')) break;
+        if (!(std.ascii.isAlphanumeric(byte) or byte >= 0x80 or byte == '_' or byte == '-' or byte == '.' or byte == ':')) break;
     }
     return end;
 }
@@ -5294,6 +5297,24 @@ test "a typed $ list closes once the cursor leaves its name, and a pasted one ke
     try std.testing.expectEqualStrings("ma", runtime.menu.query(text));
     runtime.syncMentionMenu(text, "use $man".len);
     try std.testing.expectEqualStrings("man", runtime.menu.query(text));
+}
+
+test "a $ name holds UTF-8 bytes, and whitespace or an ASCII stop byte still ends it" {
+    try std.testing.expectEqual(@as(usize, "$café".len), skillTokenEnd("$café tail", 1));
+    try std.testing.expectEqual(@as(usize, "$数".len), skillTokenEnd("$数", 1));
+    try std.testing.expectEqual(@as(usize, "$café".len), skillTokenEnd("$café\ttail", 1));
+    try std.testing.expectEqual(@as(usize, "$café".len), skillTokenEnd("$café, tail", 1));
+    try std.testing.expectEqual(@as(usize, "$café".len), skillTokenEnd("$café!", 1));
+
+    const skills = [_]Skill{staticSkill("café-tools", "", .global_fx)};
+    var runtime = Runtime{ .items = @constCast(&skills) };
+    const text = "$café tail";
+    runtime.openMenuAt(.dollar, .{ .start = 0, .end = 1 }, text);
+    runtime.syncMentionMenu(text, "$café".len);
+    try std.testing.expect(runtime.menuVisible(text));
+    try std.testing.expectEqualStrings("café", runtime.menu.query(text));
+    try std.testing.expectEqual(@as(usize, "$café".len), runtime.menu.target.?.end);
+    try std.testing.expectEqualStrings("café-tools", runtime.selectedMenuSkill(text).?.name);
 }
 
 test "a mention menu closes once its query holds a byte that ends the mention" {

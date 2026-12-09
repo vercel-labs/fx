@@ -7442,9 +7442,16 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
     { id: "openai/gpt-5.4", type: "language", released: 300, tags: ["tool-use"], context_window: 400_000 },
   ];
 
-  async function start(withGateway: boolean, options: { replies?: string[]; history?: string } = {}) {
+  async function start(withGateway: boolean, options: { replies?: string[]; history?: string; skill?: string } = {}) {
     const fixture = createSkillRankingFixture();
     writeFileSync(join(fixture.workspace, "notes-alpha.md"), "alpha\n");
+    if (options.skill !== undefined) {
+      mkdirSync(join(fixture.home, ".fx", "skills", options.skill), { recursive: true });
+      writeFileSync(
+        join(fixture.home, ".fx", "skills", options.skill, "SKILL.md"),
+        `---\nname: ${options.skill}\ndescription: a skill with a UTF-8 name\n---\n\nBody\n`,
+      );
+    }
     if (options.history !== undefined) {
       // Prompt history reads only a private profile folder and file.
       chmodSync(join(fixture.home, ".fx"), 0o700);
@@ -7723,6 +7730,35 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
       await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
       await open.sendKeys("Enter");
       await waitForSentPrompt(open, "RIGHT_SENT", "$zigx tail");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a $ name with UTF-8 letters keeps its list at the cursor, and Enter puts in the whole skill name",
+    async () => {
+      const { fixture, open } = await start(false, { skill: "café-tools" });
+      const composerLine = (pane: string) => pane.split("\n").find(isComposerLine)?.trim() ?? "";
+      await open.sendLiteralText("$caf");
+      await open.waitForPane((pane) => listRow(pane, "café-tools"), 5_000);
+      await open.sendLiteralText("é");
+      await open.waitForPane((pane) => composerContains(pane, "$café") && listRow(pane, "café-tools"), 5_000);
+      // The bound skill draws as its name, without the `$`.
+      await open.sendKeys("Enter");
+      await open.waitForPane((pane) => composerLine(pane) === "┃ café-tools" && !listRow(pane, "café-tools"), 5_000);
+      await open.sendKeys("C-u");
+      await open.waitForPane(hasEmptyComposer, 5_000);
+
+      await open.sendLiteralText(" tail");
+      await open.waitForPane((pane) => composerContains(pane, " tail"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$café");
+      await open.waitForPane((pane) => composerContains(pane, "$café tail") && listRow(pane, "café-tools"), 5_000);
+      await open.sendKeys("Enter");
+      await open.waitForPane((pane) => composerLine(pane) === "┃ café-tools tail" && !listRow(pane, "café-tools"), 5_000);
+      // Ctrl+U in `quit` clears only the text before the cursor.
+      await open.sendKeys("End");
       await quit(open, fixture);
     },
     TEST_TIMEOUT,
