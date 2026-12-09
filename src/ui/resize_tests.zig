@@ -14664,3 +14664,48 @@ test "a busy terminal that takes at most 1024, 7, or 1 bytes per write finishes 
         try std.testing.expect(h.shell.shadow_vt.?.sameVisibleState(screen.grid));
     }
 }
+
+test "an answered question from a saved result shows its control bytes as text, inline and in the full transcript" {
+    // From FXC-3645 (R4.6): a resume decodes the saved `ask_user_question`
+    // result, whose JSON can hold any control byte
+    // (`app_session_runtime.zig` `writeAnsweredQuestionResult`), and the
+    // block drew its question and answer as they came.
+    const alloc = std.testing.allocator;
+    const question_answer = @import("../core/agent/question_answer.zig");
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const saved = "[{\"question\":\"Pick a \\u001b[2J b \\u001b[31mred c \\u001b]8;;https://example.com\\u001b\\\\link\\u001b]8;;\\u001b\\\\ d \\u009b31m e\"," ++
+        "\"answer\":\"ans a \\u001b[2J b \\u001b[31mred \\u009b31m e\"}]";
+    const answers = (try question_answer.decodeJson(arena_state.allocator(), saved)).?;
+
+    var h = try Harness.init(alloc, 72, 30, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    const inline_offset = try h.file.length(io_mod.getIo());
+    _ = try h.shell.appendQuestionAnswers(h.alloc, answers);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    const inline_bytes = try readEmittedSince(&h, inline_offset);
+    defer h.alloc.free(inline_bytes);
+
+    var terminal = shell_runtime.TerminalState{};
+    const full_offset = try h.file.length(io_mod.getIo());
+    try app_lifecycle.openFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    const full_bytes = try readEmittedSince(&h, full_offset);
+    defer h.alloc.free(full_bytes);
+    try app_lifecycle.closeFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+
+    for ([_][]const u8{ inline_bytes, full_bytes }, [_][]const u8{ "inline", "full transcript" }) |painted, view| {
+        for ([_][]const u8{ "\x1b[2J", "\x1b[31m", "\x1b]8;;https://example.com", "\xc2\x9b" }) |control| {
+            errdefer std.debug.print("{s}: raw {f} in {f}\n", .{ view, std.zig.fmtString(control), std.zig.fmtString(painted) });
+            try std.testing.expect(std.mem.find(u8, painted, control) == null);
+        }
+        for ([_][]const u8{ "\\x1b[2J", "\\u{009b}31m" }) |shown| {
+            errdefer std.debug.print("{s}: no {s} in {f}\n", .{ view, shown, std.zig.fmtString(painted) });
+            try std.testing.expect(std.mem.count(u8, painted, shown) >= 2);
+        }
+    }
+}

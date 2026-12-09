@@ -7,6 +7,7 @@ const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
 const ui_render = @import("../render.zig");
 const markdown_document = @import("markdown_document.zig");
@@ -15,8 +16,10 @@ const unicode_classes = @import("../../core/shared/unicode_classes.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Copies `answers` and every string in them. The caller owns the result and
-/// frees it with `freeAnswers`.
+/// Copies `answers` and every string in them, terminal-safe as streamed text
+/// is (R4.6): the block draws them, and a saved result that a resume decodes
+/// can hold any byte. The caller owns the result and frees it with
+/// `freeAnswers`.
 pub fn dupeAnswers(alloc: Allocator, answers: []const types.QuestionAnswer) ![]types.QuestionAnswer {
     const owned = try alloc.alloc(types.QuestionAnswer, answers.len);
     var copied: usize = 0;
@@ -28,9 +31,9 @@ pub fn dupeAnswers(alloc: Allocator, answers: []const types.QuestionAnswer) ![]t
         alloc.free(owned);
     }
     for (answers, owned) |answer, *slot| {
-        const question = try alloc.dupe(u8, answer.question);
+        const question = try text_utils.dupeTerminalSafeText(alloc, answer.question);
         errdefer alloc.free(question);
-        slot.* = .{ .question = question, .answer = try alloc.dupe(u8, answer.answer) };
+        slot.* = .{ .question = question, .answer = try text_utils.dupeTerminalSafeText(alloc, answer.answer) };
         copied += 1;
     }
     return owned;
@@ -320,4 +323,28 @@ test "dupeAnswers frees what it copied when an allocation fails" {
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
+}
+
+test "an answered question draws the control bytes of its question and answer as text" {
+    // From FXC-3645 (R4.6): a resume decodes the saved result, whose JSON can
+    // hold any control byte, and the block drew the question and the answer
+    // as they came.
+    const alloc = std.testing.allocator;
+    const raw = "a \x1b[2J b \x1b[31mred c \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ d \xc2\x9b31m e";
+    const answers = [_]types.QuestionAnswer{.{ .question = "Pick " ++ raw, .answer = "ans " ++ raw }};
+    const owned = try dupeAnswers(alloc, &answers);
+    defer freeAnswers(alloc, owned);
+    for ([_]u16{ 8, 12, 40, 120 }) |cols| {
+        const text = try compose(alloc, owned, cols);
+        defer alloc.free(text);
+        for ([_][]const u8{ "\x1b[2J", "\x1b[31m", "\x1b]8;;https://example.com", "\xc2\x9b" }) |control| {
+            errdefer std.debug.print("cols {d}: raw {f} in {f}\n", .{ cols, std.zig.fmtString(control), std.zig.fmtString(text) });
+            try std.testing.expect(std.mem.find(u8, text, control) == null);
+        }
+        if (cols < 40) continue;
+        for ([_][]const u8{ "\\x1b[2J", "\\u{009b}31m" }) |shown| {
+            errdefer std.debug.print("cols {d}: no {s} in {f}\n", .{ cols, shown, std.zig.fmtString(text) });
+            try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, shown));
+        }
+    }
 }
