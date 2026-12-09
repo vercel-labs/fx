@@ -557,13 +557,19 @@ fn withoutBreakSpacesAtEnd(line: []const u8) []const u8 {
 /// part of a sequence, such as the last byte of `ESC` and a tab or a space
 /// in an OSC 8 URL, is not at the end of the text: the sequence stays whole.
 pub fn withoutSpacesAtEnd(text: []const u8) []const u8 {
+    return withoutBlanksAtEnd(text, " \t");
+}
+
+/// `text` without the bytes of `blanks` at its end, kept where one is the
+/// last byte of a sequence, as `withoutSpacesAtEnd` keeps a space or a tab.
+pub fn withoutBlanksAtEnd(text: []const u8, comptime blanks: []const u8) []const u8 {
     var kept: usize = 0;
     var index: usize = 0;
     while (index < text.len) {
         const sequence = text[index] == 0x1b;
         const next = if (sequence) ansiSequenceEnd(text, index) else index + @max(displayUnitAt(text, index).byte_len, 1);
-        const space = !sequence and next - index == 1 and (text[index] == ' ' or text[index] == '\t');
-        if (!space) kept = next;
+        const blank = !sequence and next - index == 1 and std.mem.findScalar(u8, blanks, text[index]) != null;
+        if (!blank) kept = next;
         index = next;
     }
     return text[0..kept];
@@ -1124,6 +1130,10 @@ test "wrapCutIgnoringAnsi keeps whole a sequence that ends in a space or a tab" 
     try std.testing.expectEqualStrings("ab", withoutSpacesAtEnd("ab \t "));
     try std.testing.expectEqualStrings("ab\x1b[0m", withoutSpacesAtEnd("ab\x1b[0m  "));
     try std.testing.expectEqualStrings("ab \x1b[0m", withoutSpacesAtEnd("ab \x1b[0m"));
+    // The same rule for the bytes a caller names, here carriage returns too.
+    try std.testing.expectEqualStrings("ab\x1b\r", withoutBlanksAtEnd("ab\x1b\r\r \t", " \t\r"));
+    try std.testing.expectEqualStrings("ab", withoutBlanksAtEnd("ab \r\t\r", " \t\r"));
+    try std.testing.expectEqualStrings("ab\r", withoutSpacesAtEnd("ab\r "));
     try std.testing.expectEqualStrings("", withoutSpacesAtEnd(" \t"));
 }
 

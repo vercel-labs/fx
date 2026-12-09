@@ -7265,7 +7265,7 @@ fn verdictLine(text: []const u8, programs: []const []const u8) ?[]const u8 {
     var reported: ?[]const u8 = null;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
+        const trimmed = trimmedLine(line);
         if (trimmed.len == 0) continue;
         switch (failureWord(trimmed)) {
             .reports => return trimmed,
@@ -7375,6 +7375,26 @@ test "a list heading keeps whole a sequence before its colon that ends in a tab"
     const words = verdictLine("Missing\x1b\t:\na.zig\nb.zig", &.{}).?;
     try std.testing.expectEqualStrings("Missing\x1b\t", words);
     try std.testing.expectEqualStrings("Unused files", verdictLine("Unused files \t:\na.zig\nb.zig", &.{}).?);
+}
+
+test "a line of output keeps whole a sequence that ends in a space, a tab, or a carriage return" {
+    // From #4902's review: verdictLine, lastNonEmptyLine, firstNonEmptyLine,
+    // and commandMessage trimmed byte by byte, which took the last byte off
+    // `ESC` and a tab, and put the rest of the sequence in the reason.
+    try std.testing.expectEqualStrings("error: bad\x1b\t", verdictLine("error: bad\x1b\t", &.{}).?);
+    try std.testing.expectEqualStrings("done\x1b\t", lastNonEmptyLine("done\x1b\t\r\n \r").?);
+    try std.testing.expectEqualStrings("bad\x1b\r", firstNonEmptyLine(" \r\n  bad\x1b\r \t").?);
+    try std.testing.expectEqualStrings("Missing\x1b\t", commandMessage(verdictLine("Missing\x1b\t:\na.zig\nb.zig", &.{}).?));
+    // A space that ends a sequence is no space between words: "'key'" is
+    // still one word, so its label stays, and "ls" is still the word before
+    // the message.
+    try std.testing.expectEqualStrings("KeyError: 'key'\x1b ", commandMessage("KeyError: 'key'\x1b "));
+    try std.testing.expectEqualStrings("No such file", commandMessage("ls\x1b F: No such file"));
+    // Spaces, tabs, and carriage returns of their own still go.
+    try std.testing.expectEqualStrings("error: bad", verdictLine(" error: bad \t\r", &.{}).?);
+    try std.testing.expectEqualStrings("done", lastNonEmptyLine("done \r\n\t\r\n").?);
+    try std.testing.expectEqualStrings("bad", firstNonEmptyLine("\t\r\n bad\r \t").?);
+    try std.testing.expectEqualStrings("No such file or directory", commandMessage(" ls: missing-file: No such file or directory \t"));
 }
 
 test "a failed command that reports no error says the heading of the list it printed" {
@@ -7497,7 +7517,7 @@ fn commandPrograms(scratch: std.mem.Allocator, record: *const ToolDetailRecord) 
 fn lastNonEmptyLine(text: []const u8) ?[]const u8 {
     var lines = std.mem.splitBackwardsScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
+        const trimmed = trimmedLine(line);
         if (trimmed.len > 0) return trimmed;
     }
     return null;
@@ -7506,10 +7526,32 @@ fn lastNonEmptyLine(text: []const u8) ?[]const u8 {
 fn firstNonEmptyLine(text: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
+        const trimmed = trimmedLine(line);
         if (trimmed.len > 0) return trimmed;
     }
     return null;
+}
+
+/// A line of output without the spaces, tabs, and carriage returns at its
+/// ends. One that is the last byte of a sequence, such as `ESC` and a tab,
+/// stays, so the sequence stays whole for `storySafeLine` to leave out.
+fn trimmedLine(line: []const u8) []const u8 {
+    return display_width.withoutBlanksAtEnd(std.mem.trimStart(u8, line, " \t\r"), " \t\r");
+}
+
+/// Whether `text` shows a space or a tab. One inside a sequence, such as
+/// the space of `ESC` and a space, shows nothing.
+fn showsSpace(text: []const u8) bool {
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            index = display_width.ansiSequenceEnd(text, index);
+            continue;
+        }
+        if (text[index] == ' ' or text[index] == '\t') return true;
+        index += 1;
+    }
+    return false;
 }
 
 noinline fn storyCallFailed(detail: ?*const ToolDetailRecord) bool {
@@ -7606,15 +7648,15 @@ fn afterErrorLabel(line: []const u8) ?[]const u8 {
 /// after each word with no space that ends in ": " while the text after it
 /// has a space. The line stays whole when nothing would be left.
 fn commandMessage(line: []const u8) []const u8 {
-    var rest = std.mem.trim(u8, line, " \t");
+    var rest = display_width.withoutSpacesAtEnd(std.mem.trimStart(u8, line, " \t"));
     if (afterErrorLabel(rest)) |message| rest = message;
     while (std.mem.find(u8, rest, ": ")) |colon| {
         const prefix = rest[0..colon];
-        if (prefix.len == 0 or std.mem.findAny(u8, prefix, " \t") != null) break;
+        if (prefix.len == 0 or showsSpace(prefix)) break;
         const after = std.mem.trimStart(u8, rest[colon + 2 ..], " \t");
         // A word before text with no space is the message's own, as in
         // "undefined: foo" or "KeyError: 'key'", so it stays.
-        if (after.len == 0 or std.mem.findAny(u8, after, " \t") == null) break;
+        if (after.len == 0 or !showsSpace(after)) break;
         rest = after;
     }
     return rest;
