@@ -1175,6 +1175,15 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
     if (cols == 0 or text.len == 0) return out.toOwnedSlice(alloc);
 
     const first = scanToolStatusLine(text, 0, cols);
+    const marker = toolStatusOmissionMarker(cols);
+    // A first character wider than the row leaves the row no text, so the
+    // preview draws only the marker, as the activity row does. The sequences
+    // before that character are for it, and the cut leaves it out, so they
+    // stay out and the marker draws plain.
+    if (first.omitted_rune) {
+        try out.appendSlice(alloc, marker);
+        return out.toOwnedSlice(alloc);
+    }
     try out.appendSlice(alloc, text[0..first.end]);
     if (!lineLeavesToolStatusContent(text, first)) {
         if (first.hard_break) try out.append(alloc, '\n');
@@ -1184,8 +1193,7 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
     const continuation_indent: usize = if (cols >= 6) 2 else 0;
     const continuation_width = @as(usize, cols) - continuation_indent;
     const full_second = scanToolStatusLine(text, first.next, continuation_width);
-    const second_fits = !first.omitted_rune and !lineLeavesToolStatusContent(text, full_second);
-    const marker = toolStatusOmissionMarker(cols);
+    const second_fits = !lineLeavesToolStatusContent(text, full_second);
     const second = if (second_fits)
         full_second
     else
@@ -6317,6 +6325,39 @@ test "tool status preview uses deterministic narrow markers" {
     const three = try formatToolStatusPreview(alloc, "abcdefg", 3);
     defer alloc.free(three);
     try std.testing.expectEqualStrings("abc\n...", three);
+}
+
+test "a tool status preview whose first character does not fit draws only a plain marker" {
+    // The preview drew a blank first row, or an empty link, and the marker
+    // on the row below it. The activity row draws only the marker there.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://x.example\x1b\\";
+    for ([_][]const u8{
+        "\u{65e5}\u{672c}",
+        "\u{6f22}ab",
+        "\x1b[1m\u{6f22}ab",
+        "\x1b[3;31m\u{6f22}\x1b[0m ab",
+        link ++ "\u{6f22}" ++ notice_osc8_close ++ "ab",
+        "\x1b[1m" ++ link ++ "\u{6f22}\u{0301}b" ++ notice_osc8_close,
+    }) |text| {
+        errdefer std.debug.print("text: {s}\n", .{text});
+        try std.testing.expect(toolStatusNeedsPreview(text, 1));
+        const preview = try formatToolStatusPreview(alloc, text, 1);
+        defer alloc.free(preview);
+        errdefer std.debug.print("preview: {s}\n", .{preview});
+        try expectRowsLinkTheirOwnText(preview);
+        const fed = try std.mem.replaceOwned(u8, alloc, preview, "\n", "\r\n");
+        defer alloc.free(fed);
+        var grid = try vt_emulator.Grid.init(alloc, 1, 2);
+        defer grid.deinit();
+        try grid.feed(fed);
+        const marker = grid.cellAt(1, 1).?;
+        try std.testing.expectEqual(@as(u21, '.'), marker.codepoint);
+        try std.testing.expect(marker.style.eql(.{}));
+        const below = grid.cellAt(2, 1).?;
+        try std.testing.expectEqual(@as(u21, ' '), below.codepoint);
+        try std.testing.expect(below.style.eql(.{}));
+    }
 }
 
 test "tool status preview skips plain status that already fits in two rows" {
