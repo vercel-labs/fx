@@ -158,9 +158,16 @@ export class PtySession {
   /// fx's user and system CPU time so far, in seconds, or null once it is gone.
   cpuSeconds(): number | null {
     try {
-      const text = execFileSync("ps", ["-o", "time=", "-p", String(this.pid)], { encoding: "utf8" }).trim();
+      const text = execFileSync("ps", ["-o", "time=", "-p", String(this.pid)], { encoding: "utf8", timeout: 10_000 }).trim();
       return text.split(":").reduce((total, part) => total * 60 + Number(part), 0);
-    } catch {
+    } catch (error) {
+      // ps exits 1 once fx is gone; any other failure, such as a ps that
+      // timed out, says nothing about fx, so it throws.
+      const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
+      if (status !== 1) {
+        const reason = code === "ETIMEDOUT" ? "did not answer: ETIMEDOUT" : signal ? `did not answer: ended by ${signal}` : `failed: ${code ?? `exit status ${status}`}`;
+        throw new Error(`ps -o time= -p ${this.pid} ${reason}`, { cause: error });
+      }
       return null;
     }
   }

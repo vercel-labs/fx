@@ -37,6 +37,7 @@ const assistant_presentation = @import("assistant_presentation.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const stream_provider = @import("stream_provider.zig");
+const event_queue = @import("event_queue.zig");
 
 /// The provider, effort, and speed a turn's requests use, copied from its
 /// queued prompt when the turn starts. The model is not copied: the turn context
@@ -858,12 +859,40 @@ pub const WorkerEvent = union(enum) {
     restore_failed_prompt: []u8,
 };
 
+pub const WorkerEventQueue = event_queue.EventQueue(WorkerEvent);
+
 pub const WorkerEventBatch = struct {
+    /// The taken list; the events from `start` on are the batch, and the
+    /// ones before it were handled by an earlier drain.
     events: std.ArrayList(WorkerEvent),
+    start: usize = 0,
     cancelled_turn_id: ?u64,
-    /// Where a time-bounded drain stopped scanning the turn segment that the
-    /// first events continue; null when they start a fresh scan.
-    head_segment: ?HeadSegmentScan = null,
+    /// How far an earlier drain scanned the turn segment that the first
+    /// events continue; null when they start a fresh scan.
+    head_segment: ?HeadSegmentProgress = null,
+};
+
+/// How far a drain that gave events back scanned the turn segment the first
+/// of them belongs to, so the next drain reads only the events after it.
+pub const HeadSegmentProgress = struct {
+    scan: HeadSegmentScan,
+    /// The waiting events, from the head of the queue, that the scan read.
+    scanned: usize,
+    /// The scan reached the segment's end and reads nothing more.
+    complete: bool,
+    /// The scan began at the event at the head, as a fresh scan of a drain
+    /// that stopped there does, not at the segment's first event.
+    starts_at_head: bool,
+};
+
+/// What a drain gives back with the events it took but did not handle.
+pub const GiveBack = struct {
+    /// How far it scanned the segment the first of them continues; null
+    /// when the next drain scans it fresh.
+    head_segment: ?HeadSegmentProgress,
+    /// It stopped at its time budget, so the main loop drains again without
+    /// waiting.
+    budget_stop: bool,
 };
 
 /// How far a scan of one turn segment has got: the turn its events named so
@@ -939,10 +968,11 @@ pub const WorkerRuntime = struct {
     queued_context_compaction: ?ContextCompactionTask = null,
     active_context_compaction: bool = false,
     history_publication_response: HistoryPublicationResponse = .idle,
-    worker_events: std.ArrayList(WorkerEvent) = .empty,
-    /// Scan state for the queue head after a time-bounded drain put events
-    /// back mid-segment; the next take hands it over. Guarded by `worker_mutex`.
-    head_segment: ?HeadSegmentScan = null,
+    /// Guarded by `worker_mutex`.
+    worker_events: WorkerEventQueue = .{},
+    /// How far the drain that gave the head events back scanned their
+    /// segment; the next take hands it over. Guarded by `worker_mutex`.
+    head_segment: ?HeadSegmentProgress = null,
     /// Set by a time-bounded put-back so the main loop runs its next
     /// iteration without waiting; read once. Guarded by `worker_mutex`.
     drain_continuation_due: bool = false,
@@ -1272,7 +1302,7 @@ pub const WorkerRuntime = struct {
         self.clearActiveToolCallsLocked();
         self.continue_selection = null;
 
-        for (self.worker_events.items) |event| freeWorkerEvent(alloc, event);
+        for (self.worker_events.pending()) |event| freeWorkerEvent(alloc, event);
         self.worker_events.deinit(alloc);
 
         self.agent_turn_settings.deinit(alloc);
@@ -1570,35 +1600,23 @@ pub const WorkerRuntime = struct {
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
-    /// Transfers already-owned events to the front of the queue on success.
-    /// Every heap payload must have been allocated by `alloc`.
-    pub fn prependOwnedEvents(
+    /// Takes back `events`, the list a drain took, whose events before
+    /// `first` it handled: the rest wait ahead of the events pushed since, in
+    /// place (`WorkerEventQueue.giveBack`). `alloc` is the allocator of the
+    /// queue's list and of every event's payload. Takes ownership of `events`
+    /// on success; on error nothing changed.
+    pub fn giveBackEvents(
         self: *WorkerRuntime,
         alloc: std.mem.Allocator,
-        events: []const WorkerEvent,
+        events: std.ArrayList(WorkerEvent),
+        first: usize,
+        give_back: GiveBack,
     ) !void {
-        if (events.len == 0) return;
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        try self.worker_events.insertSlice(alloc, 0, events);
-        self.worker_cond.broadcast(io_mod.getIo());
-    }
-
-    /// Puts back the events a time-bounded drain did not reach, ahead of newer
-    /// ones, with the scan state of the segment they continue (null when the
-    /// first of them starts a segment). Takes ownership on success.
-    pub fn prependOwnedEventsForBudget(
-        self: *WorkerRuntime,
-        alloc: std.mem.Allocator,
-        events: []const WorkerEvent,
-        head_segment: ?HeadSegmentScan,
-    ) !void {
-        if (events.len == 0) return;
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        try self.worker_events.insertSlice(alloc, 0, events);
-        self.head_segment = head_segment;
-        self.drain_continuation_due = true;
+        try self.worker_events.giveBack(alloc, events, first);
+        self.head_segment = give_back.head_segment;
+        if (give_back.budget_stop) self.drain_continuation_due = true;
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
@@ -1668,11 +1686,11 @@ pub const WorkerRuntime = struct {
     pub fn takeEventBatch(self: *WorkerRuntime) WorkerEventBatch {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        const events = self.worker_events;
-        self.worker_events = .empty;
+        const taken = self.worker_events.take();
         defer self.head_segment = null;
         return .{
-            .events = events,
+            .events = taken.events,
+            .start = taken.start,
             .cancelled_turn_id = if (self.worker_cancel_requested.load(.seq_cst) and
                 self.active_turn_id != 0 and
                 self.steering_cancel_turn_id != self.active_turn_id)
@@ -1687,7 +1705,7 @@ pub const WorkerRuntime = struct {
     pub fn hasPendingEvents(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        return self.worker_events.items.len > 0;
+        return self.worker_events.pending().len > 0;
     }
 
     /// True when the picker this agent's wait opened still waits for the main
@@ -1696,7 +1714,7 @@ pub const WorkerRuntime = struct {
     pub fn hasPendingModelPicker(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        for (self.worker_events.items) |event| {
+        for (self.worker_events.pending()) |event| {
             switch (event) {
                 .open_model_picker => return true,
                 else => {},
@@ -1705,8 +1723,13 @@ pub const WorkerRuntime = struct {
         return false;
     }
 
+    /// The waiting events as a list of their own, from index 0; the caller
+    /// owns the list and the events.
     pub fn takeEvents(self: *WorkerRuntime) std.ArrayList(WorkerEvent) {
-        return self.takeEventBatch().events;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.head_segment = null;
+        return self.worker_events.takeAll();
     }
 
     pub fn enqueuePrompt(self: *WorkerRuntime, alloc: std.mem.Allocator, prompt: QueuedPrompt) !void {
@@ -3756,7 +3779,7 @@ pub const WorkerRuntime = struct {
             .processing = self.worker_processing,
             .active_turn_id = self.active_turn_id,
             .queued_count = self.queuedWorkCountLocked(),
-            .pending_event_count = self.worker_events.items.len,
+            .pending_event_count = self.worker_events.pending().len,
             .cancel_requested = cancel_requested,
             .cancel_continues_turn = cancel_requested and
                 self.steering_cancel_turn_id == self.active_turn_id,
@@ -3830,7 +3853,7 @@ pub const WorkerRuntime = struct {
         errdefer snapshot.deinit(alloc);
         snapshot.pending_feedback = pending: {
             var count: usize = 0;
-            for (self.worker_events.items) |event| {
+            for (self.worker_events.pending()) |event| {
                 if (pendingFeedbackText(event) != null) count += 1;
             }
             if (count == 0) break :pending &.{};
@@ -3838,7 +3861,7 @@ pub const WorkerRuntime = struct {
             errdefer alloc.free(feedback);
             var written: usize = 0;
             errdefer for (feedback[0..written]) |message| alloc.free(message);
-            for (self.worker_events.items) |event| {
+            for (self.worker_events.pending()) |event| {
                 if (pendingFeedbackText(event)) |text| {
                     feedback[written] = try alloc.dupe(u8, text);
                     written += 1;
@@ -4481,7 +4504,7 @@ pub const WorkerRuntime = struct {
                 preserved = true;
             }
         }
-        for (self.worker_events.items) |*event| {
+        for (self.worker_events.pending()) |*event| {
             if (event.* != .finish_prompt) continue;
             const finished = &event.finish_prompt;
             const finished_images = historyTurnImages(finished.turn);
@@ -4952,6 +4975,24 @@ pub const WorkerRuntime = struct {
         return self.pending_question_shared != null;
     }
 
+    /// The id the next permission request gets, for the control dir's
+    /// handoff across an upgrade relaunch.
+    pub fn nextPermissionRequestId(self: *WorkerRuntime) u64 {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.next_permission_request_id;
+    }
+
+    /// Numbers this process's permission requests from `next` on, as the
+    /// process it relaunched from left off, so a controller's answer for an
+    /// old request can never match a new one. Never moves the count back.
+    pub fn continuePermissionRequestIdsFrom(self: *WorkerRuntime, next: u64) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.next_permission_request_id == 0) return;
+        if (next == 0 or next > self.next_permission_request_id) self.next_permission_request_id = next;
+    }
+
     pub fn pendingQuestionBatchSource(self: *WorkerRuntime) QuestionPromptSource {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -4966,6 +5007,24 @@ fn recoveryContinuationAdmission(
     queued_count: usize,
 ) bool {
     return queued_count == 0 and !processing;
+}
+
+test "permission request ids continue from a relaunched process's count and never move back" {
+    var runtime: WorkerRuntime = .{};
+    try std.testing.expectEqual(@as(u64, 1), runtime.nextPermissionRequestId());
+    runtime.continuePermissionRequestIdsFrom(42);
+    try std.testing.expectEqual(@as(u64, 42), runtime.nextPermissionRequestId());
+    runtime.continuePermissionRequestIdsFrom(7);
+    try std.testing.expectEqual(@as(u64, 42), runtime.nextPermissionRequestId());
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    try std.testing.expectEqual(@as(u64, 42), try runtime.allocatePermissionRequestIdLocked());
+    runtime.worker_mutex.unlock(io_mod.getIo());
+    try std.testing.expectEqual(@as(u64, 43), runtime.nextPermissionRequestId());
+    // An exhausted count, written as 0, stays exhausted.
+    runtime.continuePermissionRequestIdsFrom(0);
+    try std.testing.expectEqual(@as(u64, 0), runtime.nextPermissionRequestId());
+    runtime.continuePermissionRequestIdsFrom(5);
+    try std.testing.expectEqual(@as(u64, 0), runtime.nextPermissionRequestId());
 }
 
 fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime) !void {
@@ -6098,7 +6157,7 @@ fn checkContextCompactionCommitAllocation(
             runtime.queued_history.len,
         );
         try std.testing.expectEqualStrings("prior answer", runtime.queued_history[0].assistant.assistant);
-        try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.items.len);
+        try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.pending().len);
         return false;
     };
 
@@ -6106,7 +6165,7 @@ fn checkContextCompactionCommitAllocation(
         @as(usize, 1),
         runtime.queued_history.len,
     );
-    try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.pending().len);
     try std.testing.expectEqualStrings(turn.compacted_summary.summary, runtime.queued_history[0].compacted_summary.summary);
     return true;
 }
@@ -7239,8 +7298,8 @@ test "direct steering applies at the boundary without cancellation and seals bef
     const boundary = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .finalizing);
     try std.testing.expectEqualStrings("review feedback", boundary.continue_turn[0].text);
     try std.testing.expectEqual(SteeringDelivery.applied, receipt.state.load(.seq_cst));
-    try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.items.len);
-    try std.testing.expectEqualStrings("review feedback", runtime.worker_events.items[0].append_user_feedback);
+    try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.pending().len);
+    try std.testing.expectEqualStrings("review feedback", runtime.worker_events.pending()[0].append_user_feedback);
     try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .finalizing)) == .none);
     const late = try makePrompt(alloc, "too late", "model");
     defer freeQueuedPrompt(alloc, late);
@@ -7263,8 +7322,8 @@ test "a parent's steer that a boundary takes shows as feedback with its raw text
     const boundary = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
     try std.testing.expectEqualStrings("parent steer", boundary.continue_turn[0].text);
     try std.testing.expectEqual(SteeringDelivery.applied, receipt.state.load(.seq_cst));
-    try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.items.len);
-    try std.testing.expectEqualStrings("parent steer", runtime.worker_events.items[0].append_user_feedback);
+    try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.pending().len);
+    try std.testing.expectEqualStrings("parent steer", runtime.worker_events.pending()[0].append_user_feedback);
     try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
 }
 
@@ -7541,9 +7600,9 @@ test "active prompt admission drains steering in FIFO order" {
     try std.testing.expectEqualStrings("first", guidance[0].text);
     try std.testing.expectEqualStrings("second", guidance[1].text);
     try std.testing.expectEqual(@as(usize, 0), runtime.queued_prompts.items.len);
-    try std.testing.expectEqual(@as(usize, 2), runtime.worker_events.items.len);
-    try std.testing.expectEqualStrings("first", runtime.worker_events.items[0].append_user_feedback);
-    try std.testing.expectEqualStrings("second", runtime.worker_events.items[1].append_user_feedback);
+    try std.testing.expectEqual(@as(usize, 2), runtime.worker_events.pending().len);
+    try std.testing.expectEqualStrings("first", runtime.worker_events.pending()[0].append_user_feedback);
+    try std.testing.expectEqualStrings("second", runtime.worker_events.pending()[1].append_user_feedback);
 }
 
 test "immediate steering owns and clears only its cancellation" {
@@ -7615,7 +7674,7 @@ test "interactive prompt after explicit cancellation starts a new visible turn" 
         try std.testing.expect(runtime.cancellationStopsTurn());
         try std.testing.expect(runtime.queued_prompts.items[0].delivery == .ordinary);
         try std.testing.expect(try runtime.takeSteeringBoundary(alloc, 41, .cancelled) == .interrupt);
-        try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.items.len);
+        try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.pending().len);
 
         runtime.finishProcessing();
         const next = (try runtime.tryTakeNextPrompt(alloc)).?;
@@ -7623,11 +7682,11 @@ test "interactive prompt after explicit cancellation starts a new visible turn" 
         try std.testing.expectEqual(@as(u64, 42), next.turn_id);
         try std.testing.expectEqualStrings("ok", next.prompt);
         try std.testing.expect(!runtime.isCancelRequested());
-        try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.items.len);
+        try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.pending().len);
         if (already_presented) {
-            try std.testing.expectEqual(@as(u64, 42), runtime.worker_events.items[0].begin_presented_prompt);
+            try std.testing.expectEqual(@as(u64, 42), runtime.worker_events.pending()[0].begin_presented_prompt);
         } else {
-            try std.testing.expectEqualStrings("ok", runtime.worker_events.items[0].begin_prompt.text);
+            try std.testing.expectEqualStrings("ok", runtime.worker_events.pending()[0].begin_prompt.text);
         }
         runtime.finishProcessing();
     }
@@ -7644,9 +7703,9 @@ test "a turn that continues a yielded one begins as continued, not resumed" {
     try runtime.enqueuePrompt(alloc, prompt);
     const next = (try runtime.tryTakeNextPrompt(alloc)).?;
     defer freeQueuedPrompt(alloc, next);
-    try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.items.len);
-    try std.testing.expectEqual(@as(u64, 42), runtime.worker_events.items[0].begin_continued_prompt.turn_id);
-    try std.testing.expectEqual(MessageAuthor.user, runtime.worker_events.items[0].begin_continued_prompt.author);
+    try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.pending().len);
+    try std.testing.expectEqual(@as(u64, 42), runtime.worker_events.pending()[0].begin_continued_prompt.turn_id);
+    try std.testing.expectEqual(MessageAuthor.user, runtime.worker_events.pending()[0].begin_continued_prompt.author);
     runtime.finishProcessing();
 }
 
@@ -8188,7 +8247,7 @@ test "steering snapshot allocation failure preserves queue and feedback ownershi
             try runtime.admitInteractivePrompt(backing, try makePrompt(backing, "later", "model"));
             var snapshot = runtime.snapshotSteeringPresentation(alloc) catch |err| {
                 try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
-                try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.items.len);
+                try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.pending().len);
                 return err;
             };
             defer snapshot.deinit(alloc);
@@ -8742,8 +8801,8 @@ test "a subagent's message a boundary takes shows as the subagent's, not as the 
     const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 9, .model));
     defer freeSteeringMessages(alloc, guidance);
     try std.testing.expectEqual(types.MessageAuthor.child, guidance[0].author);
-    try std.testing.expectEqualStrings("a report", runtime.worker_events.items[0].append_agent_message);
-    try std.testing.expectEqualStrings("a steer", runtime.worker_events.items[1].append_user_feedback);
+    try std.testing.expectEqualStrings("a report", runtime.worker_events.pending()[0].append_agent_message);
+    try std.testing.expectEqualStrings("a steer", runtime.worker_events.pending()[1].append_user_feedback);
 }
 
 test "a boundary takes the turn's messages in one pass and keeps the rest in order" {
@@ -9298,7 +9357,7 @@ test "takeEventBatch snapshots cancellation with detached events" {
     try std.testing.expectEqual(@as(usize, 1), batch.events.items.len);
     try std.testing.expect(batch.events.items[0] == .assistant_presentation);
     try std.testing.expect(batch.events.items[0].assistant_presentation == .text);
-    try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.pending().len);
 }
 
 test "rich immediate steering revokes an earlier continuable cancellation" {
@@ -9414,7 +9473,7 @@ test "state snapshot reports completion queued after event batch detach" {
     try std.testing.expectEqual(@as(usize, 1), snapshot.pending_event_count);
     try std.testing.expectEqual(@as(usize, 1), batch.events.items.len);
     try std.testing.expect(batch.events.items[0] == .command_output);
-    try std.testing.expect(runtime.worker_events.items[0] == .command_output_complete);
+    try std.testing.expect(runtime.worker_events.pending()[0] == .command_output_complete);
 }
 
 fn checkStateSnapshotFailurePreservesPendingEvents(alloc: std.mem.Allocator) !void {
@@ -9432,8 +9491,8 @@ fn checkStateSnapshotFailurePreservesPendingEvents(alloc: std.mem.Allocator) !vo
         );
 
     var snapshot = runtime.snapshotState(alloc) catch |err| {
-        try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.items.len);
-        try std.testing.expect(runtime.worker_events.items[0] == .command_output_complete);
+        try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.pending().len);
+        try std.testing.expect(runtime.worker_events.pending()[0] == .command_output_complete);
         try std.testing.expectEqualStrings(
             "pending command completion",
             runtime.pending_permission_request_shared.?.label,
@@ -9442,8 +9501,8 @@ fn checkStateSnapshotFailurePreservesPendingEvents(alloc: std.mem.Allocator) !vo
     };
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), snapshot.pending_event_count);
-    try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.items.len);
-    try std.testing.expect(runtime.worker_events.items[0] == .command_output_complete);
+    try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.pending().len);
+    try std.testing.expect(runtime.worker_events.pending()[0] == .command_output_complete);
 }
 
 test "state snapshot allocation failures preserve pending event ownership" {
@@ -10675,7 +10734,7 @@ test "prompt take and grant append allocation failures preserve state" {
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
     try std.testing.expectEqualStrings("keep", runtime.queued_prompts.items[0].prompt);
     try std.testing.expect(runtime.isCancelRequested());
-    try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.pending().len);
 
     const original = runtime.queued_prompts.items[0].grants.ptr;
     var failing_grant = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
@@ -10701,10 +10760,10 @@ test "clear queued prompts preserves events and discard frees event payloads" {
     runtime.clearQueuedPrompts(alloc, &.{});
     try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
     try std.testing.expectEqual(@as(usize, 0), runtime.queued_prompts.items.len);
-    try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.items.len);
+    try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.pending().len);
 
     runtime.discardEvents(alloc);
-    try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.pending().len);
 
     freeQueuedPrompt(alloc, try makePrompt(alloc, "free", "model"));
     freeWorkerEvent(alloc, .{ .begin_prompt = try types.dupeUserTurn(alloc, .{ .text = @constCast("user"), .images = &.{} }) });
@@ -11128,37 +11187,87 @@ test "ordinary and error semantic worker events free partial duplication allocat
     );
 }
 
-test "prependOwnedEvents preserves retained order ahead of newer events" {
+/// Counts the bytes it allocates, and lets nothing grow in place, so a test
+/// sees every copy a list makes.
+const ByteCountingAllocator = struct {
+    child: std.mem.Allocator,
+    bytes: usize = 0,
+
+    fn allocator(self: *ByteCountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ByteCountingAllocator = @ptrCast(@alignCast(ptr));
+        self.bytes += len;
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *ByteCountingAllocator = @ptrCast(@alignCast(ptr));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "a give-back keeps the backlog in place" {
+    const backlog = 10_000;
+    const drains = 100;
+    var counting = ByteCountingAllocator{ .child = std.testing.allocator };
+    const alloc = counting.allocator();
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    for (0..backlog) |_| try runtime.pushOwnedEvent(alloc, .clear_route_recovery_status);
+
+    counting.bytes = 0;
+    for (0..drains) |_| {
+        // A time-bounded drain handles one event and gives back the rest
+        // while the worker pushes one more.
+        const batch = runtime.takeEventBatch();
+        try runtime.pushOwnedEvent(alloc, .clear_route_recovery_status);
+        try runtime.giveBackEvents(alloc, batch.events, batch.start + 1, .{ .head_segment = null, .budget_stop = true });
+    }
+    try std.testing.expectEqual(@as(usize, backlog), runtime.worker_events.pending().len);
+    try std.testing.expect(counting.bytes < 4 * backlog * @sizeOf(WorkerEvent));
+}
+
+/// A drain's take of the queue after it handled the first `handled` events,
+/// which start past.
+fn takeHandling(alloc: std.mem.Allocator, runtime: *WorkerRuntime, handled: usize) WorkerEventBatch {
+    var batch = runtime.takeEventBatch();
+    for (batch.events.items[batch.start..][0..handled]) |event| freeWorkerEvent(alloc, event);
+    batch.start += handled;
+    return batch;
+}
+
+fn freeBatch(alloc: std.mem.Allocator, batch: *WorkerEventBatch) void {
+    for (batch.events.items[batch.start..]) |event| freeWorkerEvent(alloc, event);
+    batch.events.deinit(alloc);
+}
+
+test "a give-back keeps the events a drain did not handle ahead of newer ones" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    try runtime.pushEvent(alloc, .{ .semantic_notice = .{
-        .topic = "system",
-        .tone = .information,
-        .body = "newer",
-    } });
-    const retained = [_]WorkerEvent{
-        .{ .assistant_presentation = .{
-            .text = try alloc.dupe(u8, "first"),
-        } },
-        try dupeWorkerEvent(alloc, .{ .semantic_notice = .{
-            .topic = "system",
-            .tone = .information,
-            .body = "second",
-        } }),
-    };
-    errdefer {
-        for (retained) |event| freeWorkerEvent(alloc, event);
+    for ([_][]const u8{ "handled", "first", "second" }) |text| {
+        try runtime.pushEvent(alloc, .{ .api_status_text = @constCast(text) });
     }
-    try runtime.prependOwnedEvents(alloc, &retained);
+    var batch = takeHandling(alloc, &runtime, 1);
+    errdefer freeBatch(alloc, &batch);
+    try runtime.pushEvent(alloc, .{ .api_status_text = @constCast("newer") });
+    try runtime.giveBackEvents(alloc, batch.events, batch.start, .{ .head_segment = null, .budget_stop = false });
 
     var events = runtime.takeEvents();
     defer freeEventList(alloc, &events);
     try std.testing.expectEqual(@as(usize, 3), events.items.len);
-    try std.testing.expectEqualStrings("first", events.items[0].assistant_presentation.text);
-    try std.testing.expectEqualStrings("second", events.items[1].semantic_notice.body);
-    try std.testing.expectEqualStrings("newer", events.items[2].semantic_notice.body);
+    try std.testing.expectEqualStrings("first", events.items[0].api_status_text);
+    try std.testing.expectEqualStrings("second", events.items[1].api_status_text);
+    try std.testing.expectEqualStrings("newer", events.items[2].api_status_text);
 }
 
 fn checkSemanticNoticeEnqueueAllocationFailure(alloc: std.mem.Allocator) !void {
@@ -12143,7 +12252,7 @@ test "question request rolls back pending state when its boundary event cannot b
     );
     try std.testing.expect(runtime.pending_question_shared == null);
     try std.testing.expect(runtime.pending_question_response == .pending);
-    try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.pending().len);
 }
 
 test "discarding queued recovery releases metadata without deleting saved images" {
@@ -12344,48 +12453,50 @@ test "a cancelled restart keeps a nudge a subagent made" {
     try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, .nudged), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
 }
 
-test "a time-bounded put-back hands its segment scan to the next take only" {
+test "a time-bounded give-back hands its segment scan to the next take only" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    try runtime.pushEvent(alloc, .{ .api_status_text = @constCast("newer") });
-    const retained = [_]WorkerEvent{
-        .{ .api_status_text = try alloc.dupe(u8, "first") },
-        .{ .api_status_text = try alloc.dupe(u8, "second") },
-    };
-    errdefer {
-        for (retained) |event| freeWorkerEvent(alloc, event);
+    for ([_][]const u8{ "handled", "first", "second" }) |text| {
+        try runtime.pushEvent(alloc, .{ .api_status_text = @constCast(text) });
     }
-    try runtime.prependOwnedEventsForBudget(alloc, &retained, .{ .turn = 7 });
+    var taken = takeHandling(alloc, &runtime, 1);
+    errdefer freeBatch(alloc, &taken);
+    try runtime.pushEvent(alloc, .{ .api_status_text = @constCast("newer") });
+    const progress: HeadSegmentProgress = .{ .scan = .{ .turn = 7 }, .scanned = 2, .complete = false, .starts_at_head = false };
+    try runtime.giveBackEvents(alloc, taken.events, taken.start, .{ .head_segment = progress, .budget_stop = true });
     try std.testing.expect(runtime.takeDrainContinuationDue());
     try std.testing.expect(!runtime.takeDrainContinuationDue());
 
     var batch = runtime.takeEventBatch();
-    defer freeEventList(alloc, &batch.events);
-    try std.testing.expectEqual(@as(usize, 3), batch.events.items.len);
-    try std.testing.expectEqualStrings("first", batch.events.items[0].api_status_text);
-    try std.testing.expectEqualStrings("second", batch.events.items[1].api_status_text);
-    try std.testing.expectEqualStrings("newer", batch.events.items[2].api_status_text);
-    try std.testing.expectEqual(@as(?HeadSegmentScan, .{ .turn = 7 }), batch.head_segment);
+    defer freeBatch(alloc, &batch);
+    const waiting = batch.events.items[batch.start..];
+    try std.testing.expectEqual(@as(usize, 3), waiting.len);
+    try std.testing.expectEqualStrings("first", waiting[0].api_status_text);
+    try std.testing.expectEqualStrings("second", waiting[1].api_status_text);
+    try std.testing.expectEqualStrings("newer", waiting[2].api_status_text);
+    try std.testing.expectEqual(@as(?HeadSegmentProgress, progress), batch.head_segment);
 
     var next = runtime.takeEventBatch();
-    defer freeEventList(alloc, &next.events);
-    try std.testing.expectEqual(@as(?HeadSegmentScan, null), next.head_segment);
+    defer freeBatch(alloc, &next);
+    try std.testing.expectEqual(@as(?HeadSegmentProgress, null), next.head_segment);
 }
 
-test "a plain put-back carries no segment scan or continuation" {
+test "a plain give-back carries no segment scan or continuation" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    const retained = [_]WorkerEvent{.{ .api_status_text = try alloc.dupe(u8, "blocked") }};
-    errdefer freeWorkerEvent(alloc, retained[0]);
-    try runtime.prependOwnedEvents(alloc, &retained);
+    try runtime.pushEvent(alloc, .{ .api_status_text = @constCast("blocked") });
+    var taken = runtime.takeEventBatch();
+    errdefer freeBatch(alloc, &taken);
+    try runtime.giveBackEvents(alloc, taken.events, taken.start, .{ .head_segment = null, .budget_stop = false });
     try std.testing.expect(!runtime.takeDrainContinuationDue());
     var batch = runtime.takeEventBatch();
-    defer freeEventList(alloc, &batch.events);
-    try std.testing.expectEqual(@as(?HeadSegmentScan, null), batch.head_segment);
+    defer freeBatch(alloc, &batch);
+    try std.testing.expectEqual(@as(usize, 1), batch.events.items.len - batch.start);
+    try std.testing.expectEqual(@as(?HeadSegmentProgress, null), batch.head_segment);
 }
 
 fn makePromptWithHistory(alloc: std.mem.Allocator, text: []const u8, earlier: []const u8) !QueuedPrompt {

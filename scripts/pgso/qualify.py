@@ -8,7 +8,6 @@ import pathlib
 import shlex
 import statistics
 import time
-import uuid
 from collections.abc import Callable, Mapping, Sequence
 
 from scripts.pgso.model import (
@@ -152,7 +151,7 @@ BENCHMARK_PLANS = (
             "ui.footer.approval_ui.",
             "ui.render_engine.transcript_blocks.",
             "ui.render_engine.transcript_measure.",
-            "core.terminal.vt_emulator.",
+            "core.terminal.engine.",
         ),
         training_argvs=(
             ("transcript", "3", "1"),

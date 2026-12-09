@@ -60,4 +60,5 @@ SubmitGate current-foreign-credential NoForeignCredential
 SubmitGate mutant-no-clear NoForeignCredential
 SubmitGate mutant-clear-after-hook-return NoForeignCredential
 SubmitGate mutant-clear-only-on-tick NoForeignCredential
+SubmitGate mutant-configured-holds-on-screen NoForeignCredential
 CHECKS

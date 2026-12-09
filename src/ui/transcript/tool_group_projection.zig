@@ -608,18 +608,14 @@ noinline fn entryShowsDiffStats(scratch: std.mem.Allocator, detail: ?*const Tool
 /// with.
 const FileChange = struct { tool: []const u8, arguments: ?[]const u8 };
 
-fn isFileChangeTool(name: []const u8) bool {
-    return std.mem.eql(u8, name, "write_file") or std.mem.eql(u8, name, "edit_file");
-}
-
 /// The edit or write a record stands for: its own call of `edit_file` or
 /// `write_file`, or the one a toolbox run of it carries, whose record can keep
 /// toolbox's name and the run's wrapped arguments. Null for any other call.
 fn fileChangeOf(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !?FileChange {
     const record = detail orelse return null;
-    if (isFileChangeTool(record.tool_name)) return .{ .tool = record.tool_name, .arguments = record.arguments_json };
+    if (file_mutation_contract.isToolName(record.tool_name)) return .{ .tool = record.tool_name, .arguments = record.arguments_json };
     const run = (try toolbox.carriedCall(scratch, record.tool_name, record.arguments_json orelse return null)) orelse return null;
-    if (!isFileChangeTool(run.name)) return null;
+    if (!file_mutation_contract.isToolName(run.name)) return null;
     return .{ .tool = run.name, .arguments = run.arguments_json };
 }
 
@@ -3376,7 +3372,7 @@ fn pendingCallRow(scratch: std.mem.Allocator, rows: []StoryRow, entry: Transcrip
         // "Subagent working · inspect auth", is its own row's.
         const phrase = std.mem.trim(u8, try entryStatus(scratch, entry) orelse "", " ");
         if (std.mem.findScalar(u8, phrase, ' ') != null) return null;
-    } else if (std.mem.eql(u8, name, "edit_file") or std.mem.eql(u8, name, "write_file")) {
+    } else if (file_mutation_contract.isToolName(name)) {
         // A status that already names its file, such as "Editing main.zig",
         // waits only in that file's row, so it shows which file it changes.
         const phrase = try entryStatus(scratch, entry) orelse "";

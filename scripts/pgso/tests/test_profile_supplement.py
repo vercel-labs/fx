@@ -284,6 +284,30 @@ attributes #4 = { cold minsize nounwind }
                 speed_functions=("core.output.diff.compute",),
             )
 
+    def test_rejects_a_stale_prefix_that_matches_no_production_functions(self) -> None:
+        production = profile_text(
+            ("fx;core.output.diff.compute", 7, (1,)),
+        )
+        benchmark = profile_text(
+            ("approval-review-bench;core.output.diff.compute", 7, (10,)),
+        )
+
+        with self.assertRaisesRegex(
+            PgsoError,
+            r"profile supplement prefix matched no production functions: core\.terminal\.vt_emulator\.",
+        ):
+            extract_compatible_profile(
+                production,
+                benchmark,
+                source_module="approval-review-bench",
+                destination_module="fx",
+                allowed_prefixes=(
+                    "core.output.diff.",
+                    "core.terminal.vt_emulator.",
+                ),
+                speed_functions=("core.output.diff.compute",),
+            )
+
     def test_normalizes_workload_counts_relative_to_production_cold_cutoff(self) -> None:
         production = profile_text(
             ("fx;core.output.diff.compute", 7, (100, 50, 25, 25)),
@@ -493,7 +517,7 @@ class ProfileSupplementPathTests(unittest.TestCase):
         profile.write_text("x", encoding="utf-8")
         destination = self.root / "production.txt"
         self.assert_messages(
-            lambda: profile_supplement._dump_profile_text(self.toolchain, profile, destination, label="production", log_dir=self.root),
+            lambda: profile_supplement._dump_profile_text(self.toolchain, profile, destination, label="production", log_dir=self.root, progress=profile_supplement._TemporaryProgress()),
             destination,
             f"could not read production text profile: {destination}: Permission denied",
             f"production text profile is missing: {destination}",
@@ -671,6 +695,49 @@ class ProfileSupplementPathTests(unittest.TestCase):
                 self.assertEqual([f"the temporary production text profile {production_text} could not be removed"], raised.exception.__notes__)
                 self.assertFalse(benchmark_text.exists())
             production_text.unlink()
+            with self.subTest(case="a text whose folder loses its search permission after the dump"):
+                # The ship gate of #5039: llvm-profdata wrote the production
+                # text, and then its folder went to 000. The text was left,
+                # and its note was lost.
+                from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+                folder = output_text.parent
+                folder.chmod(0)
+                holds = mode_holds(lambda: folder.joinpath("probe").write_text(""))
+                folder.chmod(0o755)
+                folder.joinpath("probe").unlink(missing_ok=True)
+                if holds:
+                    def locking_profdata(argv, **kwargs):
+                        result = self.profdata(argv, **kwargs)
+                        if str(production_text) in argv:
+                            folder.chmod(0)
+                        return result
+
+                    try:
+                        with mock.patch.object(profile_supplement, "run_checked", locking_profdata), self.assertRaises(PgsoError) as raised:
+                            run()
+                    finally:
+                        folder.chmod(0o755)
+                    self.assertEqual(f"could not read production text profile: {production_text}: Permission denied", str(raised.exception))
+                    self.assertEqual([f"the temporary production text profile {production_text} could not be removed"], raised.exception.__notes__)
+                    production_text.unlink()
+            with self.subTest(case="a temporary that the failed step never made"):
+                # The deep review of #5027: in a folder that cannot be
+                # searched, the removal of a file that was never made fails
+                # too, and a note said that the file was left.
+                failed = mock.patch.object(profile_supplement, "run_checked", side_effect=PgsoError("llvm-profdata failed: Permission denied"))
+                real_unlink = pathlib.Path.unlink
+
+                def refused(path, *args, **kwargs):
+                    if path.parent == output_text.parent:
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return real_unlink(path, *args, **kwargs)
+
+                with failed, mock.patch.object(pathlib.Path, "unlink", refused), self.assertRaises(PgsoError) as raised:
+                    run()
+                self.assertEqual("llvm-profdata failed: Permission denied", str(raised.exception))
+                self.assertIsNone(getattr(raised.exception, "__notes__", None))
+                self.assertFalse(production_text.exists() or benchmark_text.exists())
             with self.subTest(case="a removal refused after a run that passed"):
                 passed = mock.patch.object(profile_supplement, "extract_compatible_profile", return_value=mock.Mock(text="supplement"))
                 with passed, denied("unlink", benchmark_text), self.assertRaises(PgsoError) as raised:

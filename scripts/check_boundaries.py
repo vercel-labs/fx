@@ -314,8 +314,11 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
 # store: the journal's, the snapshot store's, and session_persistence.zig,
 # whose JsHostSessionStore also loads and commits the host's snapshots.
 SESSION_LOG_NAMES = (
-    r"@field\s*\([^,]*,\s*\"v2\"",
-    r"\bswitch\s*\([^()]*\bsink\s*\)",
+    # Both read to the end of the statement or the line, so a call in the
+    # first argument, such as `app.session().sink`, does not end the match.
+    # A switch's operand ends at its `) {`, so a `sink)` in a prong is not it.
+    r"@field\s*\([^;\n]*,\s*\"v2\"",
+    r"\bswitch\s*\([^{;\n]*\bsink\s*\)\s*\{",
     # A host import declared here, such as the snapshot store's own
     # `fx_session_load`, reaches a store with no import of its file at all.
     # Any `extern`, since a string escape can spell the library's name
@@ -611,10 +614,10 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         FrontDoor("src/core/tool_bridge", "tool_bridge.zig", "Only src/core/tool_bridge/tool_bridge.zig may be imported from outside the tool bridge module:"),
         OwnImports(
             "src/core/tool_bridge",
-            "The tool bridge may import only std, its own files, shared basics, the JSON depth limits, command_runner.zig, and the fx mcp call client that bridge.zig's tests drive:",
+            "The tool bridge may import only std, its own files, shared basics, the JSON depth limits, command_runner.zig, the child_env front door, and the fx mcp call client that bridge.zig's tests drive:",
             names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
             paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "io", "fmt_rt", "debug_trace", "poll_once", "text_utils", "json_depth"))
-            + ("src/core/mcp/server_json_depth.zig", "src/core/execution/command_runner.zig", "src/core/mcp_host/mcp_call_client.zig"),
+            + ("src/core/mcp/server_json_depth.zig", "src/core/execution/command_runner.zig", "src/core/child_env/child_env.zig", "src/core/mcp_host/mcp_call_client.zig"),
         ),
     ),
     "toolbox": (

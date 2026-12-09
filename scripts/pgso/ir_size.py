@@ -4,6 +4,7 @@
     ir_size.py --libllvm <libLLVM.dylib> outline-helpers <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> sparse-constants <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> overlay-constants <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> overlay-pointer-constants <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> expand-constant-exprs <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> swap-compares <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> widen-constants <in.bc> <out.bc>
@@ -193,6 +194,12 @@ OVERLAY_MAX_NONZERO_SHARE = 0.25
 OVERLAY_GUARD_BYTES = 64
 OVERLAY_MAX_ALIGN = 16
 OVERLAY_BLOB = b"pgso.overlaid_constants"
+OVERLAY_PTR_BLOB = b"pgso.overlaid_ptr_constants"
+OVERLAY_PTR_MIN_BYTES = 16
+OVERLAY_PTR_MIN_UNDEF_BYTES = 16
+OVERLAY_PTR_MAX_FILL_BYTES = 512
+OVERLAY_PTR_MAX_PROBES = 64
+OVERLAY_PTR_RESERVED_NAMES = ("__zig_error_name_table",)
 INFLATE_ONCE_SYMBOL = b"__pgso_inflate_once"
 INFLATE_ONCE_RO_SYMBOL = b"__pgso_inflate_once_ro"
 COMPRESS_MIN_SAVINGS_BYTES = 128
@@ -261,6 +268,20 @@ ASSUME_LIKE_INTRINSICS = (
 
 class PassError(Exception):
     pass
+
+
+def _copy_unchanged(source: pathlib.Path, output: pathlib.Path) -> None:
+    """Writes the input bitcode to `output` as it is, for a pass that skips.
+    A read or write that fails is a PassError that names the file, which
+    main reports on one escaped line."""
+    try:
+        data = source.read_bytes()
+    except OSError as error:
+        raise PassError(f"could not read input bitcode: {source}: {error.strerror or error}") from error
+    try:
+        output.write_bytes(data)
+    except OSError as error:
+        raise PassError(f"could not write output bitcode: {output}: {error.strerror or error}") from error
 
 
 class _Skip(Exception):
@@ -376,6 +397,7 @@ class Llvm:
         self.GetAlignment = f("LLVMGetAlignment", C.c_uint, P)
         self.IsAConstantDataSequential = f("LLVMIsAConstantDataSequential", P, P)
         self.GetAsString = f("LLVMGetAsString", C.c_void_p, P, C.POINTER(C.c_size_t))
+        self.GetRawDataValues = f("LLVMGetRawDataValues", C.c_void_p, P, C.POINTER(C.c_size_t))
         self.IntWidth = f("LLVMGetIntTypeWidth", C.c_uint, P)
         self.IsAGlobalValue = f("LLVMIsAGlobalValue", P, P)
         self.InstOpcode = f("LLVMGetInstructionOpcode", C.c_int, P)
@@ -413,6 +435,7 @@ class Llvm:
         self.AddFunction = f("LLVMAddFunction", P, P, C.c_char_p, P)
         self.FunctionType = f("LLVMFunctionType", P, P, C.POINTER(P), C.c_uint, C.c_int)
         self.StructType = f("LLVMStructTypeInContext", P, P, C.POINTER(P), C.c_uint, C.c_int)
+        self.ConstStruct = f("LLVMConstStructInContext", P, P, C.POINTER(P), C.c_uint, C.c_int)
         self.PointerType = f("LLVMPointerTypeInContext", P, P, C.c_uint)
         self.Int16Ty = f("LLVMInt16TypeInContext", P, P)
         self.Int32Ty = f("LLVMInt32TypeInContext", P, P)
@@ -1019,6 +1042,428 @@ def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
             llvm.ReplaceAllUses(glob, alias)
             llvm.DeleteGlobal(glob)
     summary["saved_bytes"] = summary["member_bytes"] - summary["blob_bytes"]
+    llvm.save(mod, output)
+    return summary
+
+
+def _pointer_slots(llvm: Llvm, td, value, base: int, slots: list) -> bool:
+    """Fill `slots` with each defined byte (0..255) or 8-byte aligned relocated
+    pointer tuple `("ptr", value, byte_index)`. Returns True when at least one
+    relocated pointer is seen; raises `_Skip` for unsupported leaves."""
+    if llvm.IsUndef(value):
+        return False
+    ty = llvm.TypeOf(value)
+    size = llvm.ABISize(td, ty)
+    if llvm.IsNull(value):
+        for offset in range(size):
+            slots[base + offset] = 0
+        return False
+    kind = llvm.TypeKind(ty)
+    if kind == STRUCT:
+        has_ptr = False
+        for i in range(llvm.CountStructElems(ty)):
+            elem = llvm.AggElem(value, i)
+            if not elem:
+                raise _Skip("unreadable struct element")
+            if _pointer_slots(llvm, td, elem, base + llvm.OffsetOfElement(td, ty, i), slots):
+                has_ptr = True
+        return has_ptr
+    if kind == ARRAY:
+        element = llvm.ElementType(ty)
+        if llvm.IsAConstantDataSequential(value):
+            if llvm.TypeKind(element) != INTEGER or llvm.IntWidth(element) not in (8, 16, 32, 64):
+                raise _Skip("unsupported data array")
+            length = C.c_size_t()
+            raw = C.string_at(llvm.GetRawDataValues(value, C.byref(length)), length.value)
+            if len(raw) != size:
+                raise _Skip("unexpected raw data size")
+            for offset, byte in enumerate(raw):
+                slots[base + offset] = byte
+            return False
+        stride = llvm.ABISize(td, element)
+        has_ptr = False
+        for i in range(llvm.ArrayLen(ty)):
+            elem = llvm.AggElem(value, i)
+            if not elem:
+                raise _Skip("unreadable array element")
+            if _pointer_slots(llvm, td, elem, base + i * stride, slots):
+                has_ptr = True
+        return has_ptr
+    if kind == INTEGER and llvm.IsAConstantInt(value) and llvm.IntWidth(ty) <= 64:
+        width = (llvm.IntWidth(ty) + 7) // 8
+        raw = llvm.ConstZExt(value).to_bytes(8, "little")[:width]
+        for offset, byte in enumerate(raw):
+            slots[base + offset] = byte
+        for offset in range(width, size):
+            slots[base + offset] = 0
+        return False
+    if kind == POINTER:
+        if llvm.PointerAddressSpace(ty) != 0 or size != 8:
+            raise _Skip("non-default pointer")
+        if llvm.IsAConstantExpr(value) and llvm.ConstOpcode(value) == INT_TO_PTR:
+            inner = llvm.GetOperand(value, 0)
+            if llvm.IsAConstantInt(inner) and llvm.IntWidth(llvm.TypeOf(inner)) <= 64:
+                raw = llvm.ConstZExt(inner).to_bytes(8, "little")
+                for offset, byte in enumerate(raw):
+                    slots[base + offset] = byte
+                return False
+        if base % 8 != 0 or not llvm.IsConstant(value):
+            raise _Skip("unaligned or non-constant pointer")
+        for byte_index in range(8):
+            slots[base + byte_index] = ("ptr", value, byte_index)
+        return True
+    raise _Skip("unsupported leaf")
+
+
+def _used_by_hot_code_transitive(llvm: Llvm, value, minsize: int) -> bool:
+    """True when any instruction reachable through constant expressions or
+    globals/aliases belongs to a function without `minsize`, or when reachability
+    cannot be bounded safely."""
+    stack = [(value, 0)]
+    seen: set[int] = set()
+    while stack:
+        current, depth = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        use = llvm.FirstUse(current)
+        while use:
+            user = llvm.GetUser(use)
+            if llvm.IsAInstruction(user):
+                fn = llvm.BlockParent(llvm.InstParent(user))
+                if not llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize):
+                    return True
+            else:
+                if depth >= 10:
+                    return True
+                if llvm.IsAGlobalValue(user) and llvm.GetLinkage(user) not in (INTERNAL_LINKAGE, PRIVATE_LINKAGE):
+                    return True
+                stack.append((user, depth + 1))
+            use = llvm.NextUse(use)
+    return False
+
+
+def _prepare_pointer_checks(slots: list) -> tuple[list[tuple[int, tuple]], list[tuple[int, int]], int, int]:
+    """Split a slot image into 8-byte pointer checks, byte checks (nonzero
+    ahead of zeros so conflicts reject early), and the longest contiguous run
+    of defined 8-byte qwords `(run_start_q, run_len_q)`."""
+    ptr_checks: list[tuple[int, tuple]] = []
+    nonzero_bytes: list[tuple[int, int]] = []
+    zero_bytes: list[tuple[int, int]] = []
+    size = len(slots)
+    n_q = (size + 7) // 8
+    q_def = bytearray(n_q)
+    offset = 0
+    while offset < size:
+        item = slots[offset]
+        if item is None:
+            offset += 1
+        elif isinstance(item, tuple):
+            ptr_checks.append((offset, item))
+            q_def[offset >> 3] = 1
+            offset += 8
+        elif item:
+            nonzero_bytes.append((offset, item))
+            q_def[offset >> 3] = 1
+            offset += 1
+        else:
+            zero_bytes.append((offset, item))
+            q_def[offset >> 3] = 1
+            offset += 1
+    best_start, best_len = ptr_checks[0][0] >> 3, 1
+    cur_start, cur_len = 0, 0
+    for q, is_def in enumerate(q_def):
+        if is_def:
+            if cur_len == 0:
+                cur_start = q
+            cur_len += 1
+            if cur_len > best_len:
+                best_start, best_len = cur_start, cur_len
+        else:
+            cur_len = 0
+    return ptr_checks, nonzero_bytes + zero_bytes, best_start, best_len
+
+
+def _pack_pointer_members(
+    sparse_members: list[tuple],
+    dense_members: list[tuple],
+) -> tuple[list, list[tuple], int, int]:
+    """Pack sparse pointer constants using an 8-byte occupancy bytearray and a
+    pointer-value index, then fill remaining empty holes with dense constants."""
+    blob: list = []
+    occ8 = bytearray()
+    ptr_index: dict[int, list[int]] = {}
+    placed: list[tuple] = []
+    max_align = 8
+
+    def fits(base: int, ptr_checks: list, byte_checks: list) -> bool:
+        end = len(blob)
+        for offset, pval in ptr_checks:
+            pos = base + offset
+            if pos < end and occ8[pos >> 3] and blob[pos] != pval:
+                return False
+        for offset, byte in byte_checks:
+            pos = base + offset
+            if pos < end and blob[pos] is not None and blob[pos] != byte:
+                return False
+        return True
+
+    def place(base: int, size: int, ptr_checks: list, byte_checks: list) -> None:
+        end = base + size
+        if end > len(blob):
+            blob.extend([None] * (end - len(blob)))
+            need_q = (end + 7) // 8
+            if need_q > len(occ8):
+                occ8.extend(bytes(need_q - len(occ8)))
+        for offset, pval in ptr_checks:
+            pos = base + offset
+            q = pos >> 3
+            if blob[pos] != pval:
+                ptr_val = pval[1]
+                for sub in range(8):
+                    blob[pos + sub] = ("ptr", ptr_val, sub)
+                occ8[q] = 1
+                ptr_index.setdefault(ptr_val, []).append(q)
+        for offset, byte in byte_checks:
+            pos = base + offset
+            blob[pos] = byte
+            occ8[pos >> 3] = 1
+
+    def find_aligned_run(needle: bytes, step_q: int, start_q: int, max_base: int) -> int:
+        q = start_q
+        while True:
+            found = occ8.find(needle, q)
+            if found == -1 or found * 8 > max_base:
+                return -1
+            if found % step_q == 0:
+                return found
+            q = found + 1
+
+    sparse_members.sort(key=lambda m: (-m[0], -m[1], -m[2]))
+    sparse_cursor: dict[tuple[int, int, int], int] = {}
+    for _, size, align, slots, glob in sparse_members:
+        step = max(align, 8)
+        step_q = step >> 3
+        ptr_checks, byte_checks, run_q, run_len = _prepare_pointer_checks(slots)
+        a_off, a_pval = ptr_checks[0]
+        a_q = a_off >> 3
+        a_val = a_pval[1]
+        chosen = -1
+
+        for q in ptr_index.get(a_val, ())[:OVERLAY_PTR_MAX_PROBES]:
+            cand = (q - a_q) * 8
+            if cand >= 0 and cand % step == 0 and fits(cand, ptr_checks, byte_checks):
+                chosen = cand
+                break
+
+        if chosen == -1:
+            needle = b"\x00" * run_len
+            key = (run_q, run_len, step_q)
+            q = max(run_q, sparse_cursor.get(key, run_q))
+            probes = 0
+            first_miss_q = q
+            while probes < OVERLAY_PTR_MAX_PROBES:
+                found = occ8.find(needle, q)
+                if found == -1:
+                    break
+                cand = (found - run_q) * 8
+                if cand % step == 0:
+                    probes += 1
+                    if fits(cand, ptr_checks, byte_checks):
+                        chosen = cand
+                        break
+                    if probes == 1:
+                        first_miss_q = found
+                q = found + 1
+            if chosen == -1 and probes == 0:
+                sparse_cursor[key] = max(run_q, len(occ8) - run_len + 1)
+            elif chosen != -1 and probes > 1:
+                sparse_cursor[key] = first_miss_q
+
+        if chosen == -1:
+            tail_q = max(a_q, len(occ8) - 256)
+            q = tail_q
+            probes = 0
+            while probes < OVERLAY_PTR_MAX_PROBES:
+                found = occ8.find(0, q)
+                if found == -1:
+                    break
+                cand = (found - a_q) * 8
+                if cand % step == 0:
+                    probes += 1
+                    if fits(cand, ptr_checks, byte_checks):
+                        chosen = cand
+                        break
+                q = found + 1
+
+        if chosen == -1:
+            chosen = ((len(blob) + step - 1) // step) * step
+
+        place(chosen, size, ptr_checks, byte_checks)
+        max_align = max(max_align, step)
+        placed.append((glob, chosen, size))
+
+    dense_members.sort(key=lambda m: (-m[0], -m[1]))
+    hole_filled = 0
+    max_free_q = len(occ8)
+    hole_start: dict[tuple[int, int], int] = {}
+    blob_len = len(blob)
+    for size, align, slots, glob in dense_members:
+        limit = blob_len - size
+        if limit < 0:
+            continue
+        step = max(align, 8)
+        step_q = step >> 3
+        ptr_checks, byte_checks, _, _ = _prepare_pointer_checks(slots)
+        a_off, a_pval = ptr_checks[0]
+        a_q = a_off >> 3
+        a_val = a_pval[1]
+        chosen = -1
+
+        for q in ptr_index.get(a_val, ())[:16]:
+            cand = (q - a_q) * 8
+            if 0 <= cand <= limit and cand % step == 0 and fits(cand, ptr_checks, byte_checks):
+                chosen = cand
+                break
+
+        if chosen == -1:
+            n_q = (size + 7) // 8
+            if n_q <= max_free_q:
+                key = (n_q, step_q)
+                start_q = hole_start.get(key, 0)
+                run_q = find_aligned_run(b"\x00" * n_q, step_q, start_q, limit)
+                if run_q != -1:
+                    chosen = run_q * 8
+                    hole_start[key] = run_q + n_q
+                else:
+                    if step_q == 1:
+                        max_free_q = min(max_free_q, n_q - 1)
+                    hole_start[key] = len(occ8)
+
+        if chosen != -1:
+            place(chosen, size, ptr_checks, byte_checks)
+            max_align = max(max_align, step)
+            placed.append((glob, chosen, size))
+            hole_filled += 1
+
+    return blob, placed, hole_filled, max_align
+
+
+def overlay_pointer_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
+    """Packs cold read-only `unnamed_addr` constants that hold relocated pointers
+    into one shared constant struct by overlaying `undef` holes, then filling
+    remaining holes with small dense pointer constants without growing the blob."""
+    ctx, mod = llvm.load(source)
+    td = llvm.CreateTD(llvm.GetDL(mod))
+    i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
+    ptr_ty = llvm.PointerType(ctx, 0)
+    summary = {
+        "pass": "overlay-pointer-constants",
+        "members": 0,
+        "hole_filled": 0,
+        "member_bytes": 0,
+        "blob_bytes": 0,
+        "saved_bytes": 0,
+    }
+    if (
+        _datalayout_byteorder(llvm, mod) != "little"
+        or llvm.ABISize(td, ptr_ty) != 8
+        or llvm.GetNamedGlobal(mod, OVERLAY_PTR_BLOB)
+    ):
+        llvm.save(mod, output)
+        return summary
+
+    minsize = llvm.kind("minsize")
+    listed = _listed_as_used(llvm, mod)
+    sparse_members = []
+    dense_members = []
+    glob = llvm.FirstGlobal(mod)
+    while glob:
+        try:
+            if glob in listed:
+                raise _Skip("listed as used")
+            if llvm.GetLinkage(glob) not in (INTERNAL_LINKAGE, PRIVATE_LINKAGE) or not llvm.IsGlobalConstant(glob):
+                raise _Skip("not an internal constant")
+            if llvm.GetUnnamedAddress(glob) != GLOBAL_UNNAMED_ADDR:
+                raise _Skip("significant address")
+            if llvm.PointerAddressSpace(llvm.TypeOf(glob)) != 0:
+                raise _Skip("nonzero address space")
+            if llvm.GetSection(glob) or llvm.IsThreadLocal(glob) or llvm.GetComdat(glob) or llvm.IsExternallyInitialized(glob):
+                raise _Skip("placed constant")
+            name = llvm.name(glob)
+            if name.startswith("pgso.") or name in OVERLAY_PTR_RESERVED_NAMES:
+                raise _Skip("reserved constant")
+            init = llvm.GetInitializer(glob)
+            if not init or not llvm.FirstUse(glob):
+                raise _Skip("unused")
+            val_ty = llvm.GlobalValueType(glob)
+            size = llvm.ABISize(td, val_ty)
+            align = max(llvm.GetAlignment(glob), llvm.ABIAlign(td, val_ty), 1)
+            if size < OVERLAY_PTR_MIN_BYTES or align > OVERLAY_MAX_ALIGN:
+                raise _Skip("size or alignment out of range")
+            if _has_alias_user(llvm, glob) or _string_address_used(llvm, glob):
+                raise _Skip("alias or address used")
+            if _used_by_hot_code_transitive(llvm, glob, minsize):
+                raise _Skip("hot constant")
+            slots: list = [None] * size
+            if not _pointer_slots(llvm, td, init, 0, slots):
+                raise _Skip("no relocated pointers")
+            undef_bytes = sum(1 for item in slots if item is None)
+            if undef_bytes >= OVERLAY_PTR_MIN_UNDEF_BYTES:
+                sparse_members.append((size - undef_bytes, size, align, slots, glob))
+            elif size <= OVERLAY_PTR_MAX_FILL_BYTES:
+                dense_members.append((size, align, slots, glob))
+        except _Skip:
+            pass
+        glob = llvm.NextGlobal(glob)
+
+    blob, placed, hole_filled, max_align = _pack_pointer_members(sparse_members, dense_members)
+
+    member_bytes = sum(item[2] for item in placed)
+    if len(placed) >= 2 and len(blob) < member_bytes:
+        elems = []
+        elem_tys = []
+        pos = 0
+        blob_len = len(blob)
+        while pos < blob_len:
+            slot = blob[pos]
+            if isinstance(slot, tuple) and slot[0] == "ptr":
+                elems.append(slot[1])
+                elem_tys.append(ptr_ty)
+                pos += 8
+            else:
+                end = pos
+                raw = bytearray()
+                while end < blob_len and not (isinstance(blob[end], tuple) and blob[end][0] == "ptr"):
+                    raw.append(0 if blob[end] is None else blob[end])
+                    end += 1
+                elems.append(llvm.ConstString(ctx, bytes(raw), len(raw), 1))
+                elem_tys.append(llvm.ArrayType2(i8, len(raw)))
+                pos = end
+        struct_ty = llvm.StructType(ctx, (P * len(elem_tys))(*elem_tys), len(elem_tys), 1)
+        struct_val = llvm.ConstStruct(ctx, (P * len(elems))(*elems), len(elems), 1)
+        packed_glob = llvm.AddGlobal(mod, struct_ty, OVERLAY_PTR_BLOB)
+        llvm.SetInitializer(packed_glob, struct_val)
+        llvm.SetGlobalConstant(packed_glob, 1)
+        llvm.SetLinkage(packed_glob, INTERNAL_LINKAGE)
+        llvm.SetUnnamedAddress(packed_glob, GLOBAL_UNNAMED_ADDR)
+        llvm.SetAlignment(packed_glob, max_align)
+        for glob, base, _ in placed:
+            index = (P * 1)(llvm.ConstInt(i64, base, 0))
+            target = llvm.ConstGEP2(i8, packed_glob, index, 1) if base else packed_glob
+            name = llvm.name(glob).encode()
+            llvm.SetValueName2(glob, b"", 0)
+            alias = llvm.AddAlias2(mod, llvm.GlobalValueType(glob), 0, target, name)
+            llvm.SetLinkage(alias, INTERNAL_LINKAGE)
+            llvm.SetUnnamedAddress(alias, GLOBAL_UNNAMED_ADDR)
+            llvm.ReplaceAllUses(glob, alias)
+            llvm.DeleteGlobal(glob)
+        summary["members"] = len(placed)
+        summary["hole_filled"] = hole_filled
+        summary["member_bytes"] = member_bytes
+        summary["blob_bytes"] = blob_len
+        summary["saved_bytes"] = member_bytes - blob_len
+
     llvm.save(mod, output)
     return summary
 
@@ -1851,7 +2296,7 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
                 summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(phi)))
                 raise reason
     except _Skip as reason:
-        output.write_bytes(source.read_bytes())
+        _copy_unchanged(source, output)
         summary["skipped"] = str(reason)
         return summary
 
@@ -2297,10 +2742,13 @@ def minsize_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
             if llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize):
                 small.append(name)
         fn = llvm.NextFunction(fn)
-    output.write_text(
-        json.dumps({"defined": sorted(defined), "minsize": sorted(small)}, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    try:
+        output.write_text(
+            json.dumps({"defined": sorted(defined), "minsize": sorted(small)}, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as error:
+        raise PassError(f"could not write minsize function list: {output}: {error.strerror or error}") from error
     return {"pass": "minsize-functions", "defined_functions": len(defined), "minsize_functions": len(small)}
 
 
@@ -3809,6 +4257,7 @@ def main(argv: list[str] | None = None) -> int:
             "outline-helpers",
             "sparse-constants",
             "overlay-constants",
+            "overlay-pointer-constants",
             "zero-fill-globals",
             "compact-error-names",
             "expand-constant-exprs",
@@ -3880,6 +4329,7 @@ def main(argv: list[str] | None = None) -> int:
                 "outline-helpers": outline_helpers,
                 "sparse-constants": sparse_constants,
                 "overlay-constants": overlay_constants,
+                "overlay-pointer-constants": overlay_pointer_constants,
                 "zero-fill-globals": zero_fill_globals,
                 "compact-error-names": compact_error_names,
                 "expand-constant-exprs": expand_constant_exprs,

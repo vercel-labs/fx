@@ -20,16 +20,19 @@ from scripts.pgso.model import (
     checked_is_file,
     copy_file,
     make_folder,
+    move_file,
     path_error,
     present,
     raw_profiles,
     read_sha256,
     read_size,
+    read_start,
     read_text,
     remove_file,
+    remove_left_file,
     resolved,
-    sha256_file,
     size_gate,
+    text_lines,
     write_text,
 )
 from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
@@ -755,28 +758,42 @@ def emit_bitcode(
         )
     _require_nonempty_file(paths.bitcode, "ReleaseSafe LLVM bitcode")
     # Zig's own writer never wraps; LLVM's wraps Darwin bitcode.
-    with paths.bitcode.open("rb") as stream:
-        if stream.read(4) != BITCODE_MAGICS[0]:
-            raise PgsoError(f"ReleaseSafe LLVM bitcode was not written by Zig: {paths.bitcode}")
+    if read_start(paths.bitcode, 4, "ReleaseSafe LLVM bitcode") != BITCODE_MAGICS[0]:
+        raise PgsoError(f"ReleaseSafe LLVM bitcode was not written by Zig: {paths.bitcode}")
     if not kept_found:
         make_folder(kept.parent, "unoptimized bitcode cache")
         staged = kept.with_name(kept.name + ".staged")
-        copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
-        os.replace(staged, kept)
+        made = False
+        try:
+            copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
+            made = True
+            move_file(staged, kept, "kept unoptimized bitcode")
+        except BaseException as error:
+            # copy_file removes a part it wrote; a whole copy whose move
+            # failed, or one an interrupt stopped at, is removed here.
+            remove_left_file(staged, "staged unoptimized bitcode", error, made=made)
+            raise
     # Every job derives instrumentation and profile use from this file, so
     # the helper attributes are part of the recorded bitcode identity.
     staged = paths.bitcode.with_name(paths.bitcode.name + ".staged")
-    run_checked(
-        ir_size_argv(toolchain, "outline-helpers", paths.bitcode, staged),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=300,
-        log_path=paths.logs / "outline-helpers.json",
-        require_empty_stderr=True,
-    )
-    _require_nonempty_file(staged, "outlined-helper bitcode")
-    _require_bitcode_header(staged)
-    os.replace(staged, paths.bitcode)
+    made = False
+    try:
+        run_checked(
+            ir_size_argv(toolchain, "outline-helpers", paths.bitcode, staged),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "outline-helpers.json",
+            require_empty_stderr=True,
+        )
+        made = True
+        _require_nonempty_file(staged, "outlined-helper bitcode")
+        _require_bitcode_header(staged)
+        move_file(staged, paths.bitcode, "ReleaseSafe LLVM bitcode")
+    except BaseException as error:
+        # Also on Ctrl+C: no outlined-helper bitcode is left behind.
+        remove_left_file(staged, "outlined-helper bitcode", error, made=made)
+        raise
     digest = read_sha256(paths.bitcode, "ReleaseSafe LLVM bitcode")
     if expected_sha256 is not None:
         validate_bitcode_hash(paths.bitcode, expected_sha256)
@@ -793,9 +810,8 @@ def _removed(path: pathlib.Path) -> bool:
 
 
 def _require_bitcode_header(path: pathlib.Path) -> None:
-    with path.open("rb") as stream:
-        if stream.read(4) not in BITCODE_MAGICS:
-            raise PgsoError(f"invalid LLVM bitcode header: {path}")
+    if read_start(path, 4, "LLVM bitcode") not in BITCODE_MAGICS:
+        raise PgsoError(f"invalid LLVM bitcode header: {path}")
 
 
 def _check_size_pass_not_skipped(
@@ -1024,6 +1040,20 @@ def rewrite_sparse_constants(
         )
         remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = compressed_rodata
+        ptr_overlaid = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".ptr-overlaid"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "overlay-pointer-constants", cleanup_input, ptr_overlaid),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "overlay-pointer-constants.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(ptr_overlaid, "pointer-overlaid bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = ptr_overlaid
     if toolchain.target == "aarch64-linux" and paths.selector in ("fx", "unit_tests"):
         cold_sched = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".cold-sched"
@@ -1310,22 +1340,31 @@ def _merge_profiles(
 ) -> None:
     make_folder(output.parent, "merged profile folder")
     temporary = output.with_name(f".{output.name}.{uuid.uuid4().hex}.tmp")
-    run_checked(
-        (
-            str(toolchain.llvm_profdata),
-            "merge",
-            "-o",
-            str(temporary),
-            *(str(path) for path in inputs),
-        ),
-        cwd=output.parent,
-        env=os.environ.copy(),
-        timeout_s=300,
-        log_path=log_path,
-        require_empty_stderr=True,
-    )
-    _require_nonempty_file(temporary, "temporary merged profile")
-    os.replace(temporary, output)
+    made = False
+    try:
+        run_checked(
+            (
+                str(toolchain.llvm_profdata),
+                "merge",
+                "-o",
+                str(temporary),
+                *(str(path) for path in inputs),
+            ),
+            cwd=output.parent,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=log_path,
+            require_empty_stderr=True,
+        )
+        # llvm-profdata ended well, so the profile is there, even when its
+        # folder can no longer be searched.
+        made = True
+        _require_nonempty_file(temporary, "temporary merged profile")
+        move_file(temporary, output, "merged profile")
+    except BaseException as error:
+        # Also on Ctrl+C: llvm-profdata may have made the temporary profile.
+        remove_left_file(temporary, "merged profile", error, made=made)
+        raise
 
 
 def keep_startup_profile(
@@ -1900,10 +1939,7 @@ def apply_profile(
             error.add_note(f"the staged opt-size bitcode {display(str(staged_opt_size))} could not be removed")
         raise
     if staged_opt_size is not None:
-        try:
-            staged_opt_size.unlink(missing_ok=True)
-        except OSError as error:
-            raise PgsoError(f"could not remove staged opt-size bitcode: {path_error(staged_opt_size, error)}") from error
+        remove_file(staged_opt_size, "staged opt-size bitcode", missing_ok=True)
     _require_nonempty_file(
         paths.profile_use_base_bitcode,
         "whole-program profile-use bitcode",
@@ -1913,22 +1949,29 @@ def apply_profile(
         marked = paths.profile_use_base_bitcode.with_name(
             paths.profile_use_base_bitcode.name + ".no-outline.bc"
         )
-        run_checked(
-            ir_size_argv(
-                toolchain,
-                "no-outline",
-                paths.profile_use_base_bitcode,
-                marked,
-                ("--functions", str(no_outline_functions)),
-            ),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=900,
-            log_path=paths.logs / "no-outline.json",
-            require_empty_stderr=True,
-        )
-        _require_bitcode_header(marked)
-        os.replace(marked, paths.profile_use_base_bitcode)
+        made = False
+        try:
+            run_checked(
+                ir_size_argv(
+                    toolchain,
+                    "no-outline",
+                    paths.profile_use_base_bitcode,
+                    marked,
+                    ("--functions", str(no_outline_functions)),
+                ),
+                cwd=paths.root,
+                env=os.environ.copy(),
+                timeout_s=900,
+                log_path=paths.logs / "no-outline.json",
+                require_empty_stderr=True,
+            )
+            made = True
+            _require_bitcode_header(marked)
+            move_file(marked, paths.profile_use_base_bitcode, "profile-use base bitcode")
+        except BaseException as error:
+            # Also on Ctrl+C: no no-outline bitcode is left behind.
+            remove_left_file(marked, "no-outline bitcode", error, made=made)
+            raise
     if paths.selector != "fx":
         _outline_without_folded_constants(
             toolchain,
@@ -2143,13 +2186,12 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
         "unreachable panic": re.compile(r"reached unreachable code"),
     }
     found: set[str] = set()
-    with ir_path.open("r", encoding="utf-8", errors="replace") as stream:
-        for line in stream:
-            for label, pattern in required.items():
-                if label not in found and pattern.search(line):
-                    found.add(label)
-            if len(found) == len(required):
-                return
+    for line in text_lines(ir_path, "ReleaseSafe check IR", errors="replace"):
+        for label, pattern in required.items():
+            if label not in found and pattern.search(line):
+                found.add(label)
+        if len(found) == len(required):
+            return
     missing = ", ".join(label for label in required if label not in found)
     raise PgsoError(f"ReleaseSafe evidence missing: {missing}")
 

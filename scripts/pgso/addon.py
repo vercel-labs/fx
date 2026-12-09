@@ -37,16 +37,18 @@ from scripts.pgso.model import (
     checked_is_file,
     copy_file,
     make_folder,
+    move_file,
     path_error,
     present,
     raw_profiles,
     raw_profiles_under,
     read_bytes,
     read_sha256,
+    read_start,
     remove_file,
+    remove_left_file,
     resolved,
-    sha256_file,
-    write_text,
+    write_text_replacing,
 )
 from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
 # The fx candidate's gate reads its p50 and p95 the same way (scripts/pgso/README.md).
@@ -383,18 +385,24 @@ def build_control(tools: Tools, paths: AddonPaths, target_flags: Sequence[str], 
 
 def emit_bitcode(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str], outline_helpers: bool) -> None:
     unoptimized = paths.root / "addon-unoptimized.bc"
-    run_checked(
-        bitcode_argv(compile_argv, unoptimized), cwd=REPO_ROOT, env=os.environ.copy(),
-        timeout_s=ZIG_BUILD_TIMEOUT_S, log_path=paths.logs / "emit-bitcode.json",
-    )
-    with unoptimized.open("rb") as stream:
-        if stream.read(4) != b"BC\xc0\xde":
+    made = False
+    try:
+        run_checked(
+            bitcode_argv(compile_argv, unoptimized), cwd=REPO_ROOT, env=os.environ.copy(),
+            timeout_s=ZIG_BUILD_TIMEOUT_S, log_path=paths.logs / "emit-bitcode.json",
+        )
+        made = True
+        if read_start(unoptimized, 4, "unoptimized addon bitcode") != b"BC\xc0\xde":
             raise PgsoError("Zig did not write the addon bitcode")
-    if not outline_helpers:
-        unoptimized.rename(paths.bitcode)
-        return
-    # The same helpers the fx candidate keeps out of line (ir_size.py outline-helpers).
-    _ir_size(tools, paths, "outline-helpers", unoptimized, paths.bitcode)
+        if not outline_helpers:
+            move_file(unoptimized, paths.bitcode, "addon bitcode")
+            return
+        # The same helpers the fx candidate keeps out of line (ir_size.py outline-helpers).
+        _ir_size(tools, paths, "outline-helpers", unoptimized, paths.bitcode)
+    except BaseException as error:
+        # Also on Ctrl+C: no unoptimized addon bitcode is left behind.
+        remove_left_file(unoptimized, "unoptimized addon bitcode", error, made=made)
+        raise
     remove_file(unoptimized, "unoptimized addon bitcode")
 
 
@@ -761,12 +769,7 @@ def fresh_output(path: pathlib.Path) -> AddonPaths:
 
 
 def write_manifest(paths: AddonPaths, payload: Mapping[str, object]) -> None:
-    staged = paths.manifest.with_name(paths.manifest.name + ".staged")
-    write_text(staged, json.dumps(payload, indent=2, sort_keys=True) + "\n", "addon manifest")
-    try:
-        os.replace(staged, paths.manifest)
-    except OSError as error:
-        raise PgsoError(f"could not write addon manifest: {path_error(paths.manifest, error)}") from error
+    write_text_replacing(paths.manifest, json.dumps(payload, indent=2, sort_keys=True) + "\n", "addon manifest")
 
 
 def _parser() -> argparse.ArgumentParser:

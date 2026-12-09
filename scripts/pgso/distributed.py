@@ -10,7 +10,6 @@ import os
 import pathlib
 import re
 import sys
-import uuid
 from collections.abc import Mapping, Sequence
 
 from scripts import child_process

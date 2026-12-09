@@ -644,6 +644,62 @@ else:
         self.assertFalse(self.paths.bitcode.with_name("fx.bc.staged").exists())
         emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest)
 
+    @staticmethod
+    def interrupted_move(moved):
+        """pipeline.move_file raises KeyboardInterrupt for each move whose
+        source `moved(source)` picks, as Ctrl+C right after the step that
+        wrote the staged file."""
+        from scripts.pgso import pipeline
+
+        real_move = pipeline.move_file
+
+        def move(source: pathlib.Path, destination: pathlib.Path, what: str) -> None:
+            if moved(source):
+                raise KeyboardInterrupt
+            real_move(source, destination, what)
+
+        return mock.patch.object(pipeline, "move_file", move)
+
+    def test_emitted_bitcode_leaves_no_staged_file_after_an_interrupt(self) -> None:
+        # The deep review of #5035: kept.staged and bitcode.staged stayed
+        # after an error or Ctrl+C between the write and the move.
+        actions = self.root / "emit-interrupt"
+        toolchain = dataclasses.replace(
+            self.toolchain,
+            zig=self.write_bitcode_zig(actions),
+            ir_size=self.write_ir_size(actions),
+        )
+        self.spec.repo_root.mkdir(parents=True)
+        cache = self.paths.ir_cache / "pgso-unoptimized"
+
+        def staged() -> list[pathlib.Path]:
+            folders = (cache, self.paths.bitcode.parent)
+            return sorted(path for folder in folders if folder.is_dir() for path in folder.iterdir() if path.name.endswith(".staged"))
+
+        for case, moved in (
+            ("the kept copy", lambda source: source.parent == cache),
+            ("the outlined bitcode", lambda source: source == self.paths.bitcode.with_name(self.paths.bitcode.name + ".staged")),
+        ):
+            with self.subTest(case=case):
+                with self.interrupted_move(moved), self.assertRaises(KeyboardInterrupt):
+                    emit_bitcode(toolchain, self.spec, self.paths)
+                self.assertEqual([], staged())
+
+    def test_apply_profile_leaves_no_no_outline_bitcode_after_an_interrupt(self) -> None:
+        toolchain = self.profile_use_toolchain(self.root / "no-outline-interrupt.log")
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        self.paths.startup_order.write_text("startup.cold\nstartup.shared\n")
+        marked = self.paths.profile_use_base_bitcode.with_name(self.paths.profile_use_base_bitcode.name + ".no-outline.bc")
+        with self.interrupted_move(lambda source: source == marked), self.assertRaises(KeyboardInterrupt):
+            apply_profile(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+                no_outline_functions=self.paths.startup_order,
+            )
+        self.assertFalse(marked.exists())
+
     def test_emitted_bitcode_accepts_the_darwin_bitcode_wrapper(self) -> None:
         actions = self.root / "emit-wrapper"
         wrapped = b"\xde\xc0\x17\x0bwrapped"
@@ -2210,7 +2266,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(20, len(lines))
+        self.assertEqual(21, len(lines))
         self.assertTrue(lines[0].startswith("opt "))
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
@@ -2239,7 +2295,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(19, len(lines))
+        self.assertEqual(20, len(lines))
         self.assertIn("-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc", lines[0])
         self.assertNotIn("iroutliner", lines[0])
         self.assertEqual("nm", lines[1])
@@ -2273,10 +2329,11 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertIn("cold-memops ", lines[14])
         self.assertTrue(lines[15].startswith("merge-similar-cold --libllvm "))
         self.assertIn("compress-cold-rodata ", lines[16])
-        self.assertIn("-passes=globaldce,verify", lines[17])
-        self.assertTrue(lines[17].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[18])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata"):
+        self.assertIn("overlay-pointer-constants ", lines[17])
+        self.assertIn("-passes=globaldce,verify", lines[18])
+        self.assertTrue(lines[18].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[19])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
@@ -2284,6 +2341,38 @@ print('{{"pass": "merge-similar-cold"}}')""",
             )
         self.assertTrue((self.paths.logs / "public-symbols-before.json").is_file())
         self.assertTrue((self.paths.logs / "public-symbols-after.json").is_file())
+
+    def test_compress_cold_rodata_runs_before_overlay_pointer_constants(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import rewrite_sparse_constants
+
+        for target, plat in (("aarch64-linux", linux.ARM64), ("aarch64-macos", macos)):
+            for selector in ("fx", "unit_tests"):
+                with self.subTest(target=target, selector=selector):
+                    actions = self.root / f"order-actions-{target}-{selector}"
+                    paths = PipelinePaths.create(self.root / f"order-{target}-{selector}", selector=selector)
+                    paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+                    toolchain = dataclasses.replace(
+                        self.profile_use_toolchain(actions),
+                        target=target,
+                        platform=plat,
+                    )
+                    rewrite_sparse_constants(toolchain, paths)
+                    lines = actions.read_text().splitlines()
+                    compress_idx = next(i for i, line in enumerate(lines) if "compress-cold-rodata " in line)
+                    overlay_idx = next(i for i, line in enumerate(lines) if "overlay-pointer-constants " in line)
+                    verify_idx = next(i for i, line in enumerate(lines) if "-passes=globaldce,verify" in line)
+                    self.assertLess(compress_idx, overlay_idx, lines)
+                    self.assertLess(overlay_idx, verify_idx, lines)
+                    if target == "aarch64-linux":
+                        sched_idx = next(i for i, line in enumerate(lines) if "cold-arm64-scheduling " in line)
+                        self.assertLess(overlay_idx, sched_idx, lines)
+                    for suffix in (".cold-rodata", ".ptr-overlaid"):
+                        self.assertFalse(
+                            paths.profile_use_bitcode.with_name(
+                                paths.profile_use_bitcode.name + suffix
+                            ).exists()
+                        )
 
     def test_cold_arm64_scheduling_runs_only_for_linux_arm64_fx_and_unit_tests(self) -> None:
         from scripts.pgso import linux
