@@ -72,9 +72,9 @@
 \*                                sent again from the start in place of its
 \*                                tail, and cut again, without end (busy
 \*                                loop).
-\*   "mutant_frame_while_owed"    a frame does not wait while the tail of a
-\*                                cut replay is owed: it is planned, and its
-\*                                bytes queue behind that tail.
+\*   "mutant_frame_while_owed"    the frames do not wait while the tail of a
+\*                                cut replay is owed: one is planned, and its
+\*                                rows queue behind that tail.
 \*   "mutant_drop_debt"           a live row's replacement drops the debt.
 \*   "mutant_stale_prepare"       a frame paints the live rows prepared by the
 \*                                frame before it, as a second frame source
@@ -395,7 +395,9 @@ RecoverHolds ==
 \* landed meanwhile are live rows like any other, so it ends the recovery
 \* (`recovery_tracks_semantic_progress` in `src/ui/transcript/runtime.zig`).
 \* A frame waits while a cut replay's tail is owed (OneFrameOwed). In
-\* mutant_frame_while_owed, WholeFrame and BusyFrame do not wait.
+\* mutant_frame_while_owed, WholeFrame, BusyFrame, FramePartial and the
+\* deferred paints do not wait, and a frame they plan meanwhile queues its
+\* rows behind the tail.
 FrameMayGo == owed = 0 \/ Variant = "mutant_frame_while_owed"
 
 \* What fx owes after a frame of `rows` rows: they queue behind a tail
@@ -463,7 +465,7 @@ WholeFrame ==
 \* the code).
 FramePartial ==
     /\ Take = 0
-    /\ phase = "run" /\ KeysRead /\ ~alt /\ owed = 0
+    /\ phase = "run" /\ KeysRead /\ ~alt /\ FrameMayGo
     /\ (Gap > 0 /\ CanMoveDebt) \/ recovering
     /\ LET pub == Min(K, RelGap)
            slice == SubSeq(ViewFlow, ledger + 1, Min(Len(ViewFlow), ledger + pub + S))
@@ -496,7 +498,8 @@ FramePartial ==
                /\ recovering' = TRUE /\ liveSincePartial' = FALSE
                /\ behind' = IF Variant = "mutant_recut_drops_behind" THEN pub > 0
                             ELSE pub > 0 \/ (recovering /\ behind)
-               /\ UNCHANGED <<owed, cut, base, shrunk, screenTop, grown>>
+               /\ owed' = OwedAfterFrame(c + S)
+               /\ UNCHANGED <<cut, base, shrunk, screenTop, grown>>
     /\ UNCHANGED <<preLost, live, liveFinal, card, paced, gen, alt, resets, changes, phase, key>>
 
 \* The leading rows of `rows`, written from screen row `p` + 1, that `scr`
@@ -640,7 +643,7 @@ AreaShrink ==
 DeferPaint ==
     /\ AreaShrinks /\ Variant # "mutant_defer_forever"
     /\ recovering /\ shrunk /\ screenTop = "progress"
-    /\ phase = "run" /\ owed = 0 /\ KeysRead /\ ~alt
+    /\ phase = "run" /\ FrameMayGo /\ KeysRead /\ ~alt
     /\ screen' = PaintFrom(screen, pres, ViewFlow)
     /\ framed' = TRUE /\ written' = 0 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork ELSE 0
@@ -648,7 +651,8 @@ DeferPaint ==
     /\ screenTop' = "view"
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
                    changes, phase, key>>
-    /\ UNCHANGED <<recovering, liveSincePartial, behind, owed, cut, base, shrunk, grown>>
+    /\ owed' = OwedAfterFrame(S)
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, cut, base, shrunk, grown>>
 
 \* The area grows back after a deferred frame painted the view: the draft
 \* that wrapped the composer is sent, or the gap row goes. The next view is
@@ -670,7 +674,7 @@ GrowBack ==
 CutDeferPaint ==
     /\ AreaShrinks /\ Take > 0 /\ Variant # "mutant_defer_forever"
     /\ recovering /\ shrunk /\ screenTop = "progress" /\ pres < S
-    /\ phase = "run" /\ owed = 0 /\ KeysRead /\ ~alt
+    /\ phase = "run" /\ FrameMayGo /\ KeysRead /\ ~alt
     /\ screen' = [i \in 1..S |-> IF i = pres + 1 THEN Viewport(S - pres)[1] ELSE screen[i]]
     /\ framed' = TRUE /\ written' = 1 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork + 1 ELSE 0
@@ -678,7 +682,8 @@ CutDeferPaint ==
     /\ screenTop' = "cut_view" /\ cut' = TRUE
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
                    changes, phase, key>>
-    /\ UNCHANGED <<recovering, liveSincePartial, behind, owed, base, shrunk, grown>>
+    /\ owed' = OwedAfterFrame(S)
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, base, shrunk, grown>>
 
 \* As CutDeferPaint, but the terminal took the paint only partway into the
 \* area's top row: that row is part the row it showed, part the view's first
@@ -686,7 +691,7 @@ CutDeferPaint ==
 CutDeferPaintTop ==
     /\ AreaShrinks /\ Take > 0 /\ Variant # "mutant_defer_forever"
     /\ recovering /\ shrunk /\ screenTop = "progress" /\ pres < S
-    /\ phase = "run" /\ owed = 0 /\ KeysRead /\ ~alt
+    /\ phase = "run" /\ FrameMayGo /\ KeysRead /\ ~alt
     /\ screen' = [i \in 1..S |-> IF i = pres + 1 THEN Damaged ELSE screen[i]]
     /\ framed' = TRUE /\ written' = 1 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork + 1 ELSE 0
@@ -694,7 +699,8 @@ CutDeferPaintTop ==
     /\ screenTop' = "cut_top" /\ cut' = TRUE
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
                    changes, phase, key>>
-    /\ UNCHANGED <<recovering, liveSincePartial, behind, owed, base, shrunk, grown>>
+    /\ owed' = OwedAfterFrame(S)
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, base, shrunk, grown>>
 
 \* As DeferPaint, but fx's shadow fails to follow the frame the terminal
 \* took whole, so fx does not know what the screen shows: no row is known at
@@ -702,7 +708,7 @@ CutDeferPaintTop ==
 ShadowLostPaint ==
     /\ AreaShrinks /\ Variant # "mutant_defer_forever"
     /\ recovering /\ shrunk /\ screenTop = "progress"
-    /\ phase = "run" /\ owed = 0 /\ KeysRead /\ ~alt
+    /\ phase = "run" /\ FrameMayGo /\ KeysRead /\ ~alt
     /\ screen' = PaintFrom(screen, pres, ViewFlow)
     /\ framed' = TRUE /\ written' = 0 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork ELSE 0
@@ -710,7 +716,8 @@ ShadowLostPaint ==
     /\ screenTop' = IF Variant = "mutant_shadow_lost_trusted" THEN "lost_as_progress" ELSE "unknown"
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
                    changes, phase, key>>
-    /\ UNCHANGED <<recovering, liveSincePartial, behind, owed, cut, base, shrunk, grown>>
+    /\ owed' = OwedAfterFrame(S)
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, cut, base, shrunk, grown>>
 
 ScrollFromProgress ==
     /\ ScrollsAfterDeferral /\ phase = "run" /\ owed = 0 /\ KeysRead /\ ~alt
