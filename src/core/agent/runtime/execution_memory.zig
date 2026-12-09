@@ -733,9 +733,10 @@ fn isSteering(message: ChatMessage) bool {
 /// Where the notes that join `messages` at the next step boundary go. A saved
 /// turn restores a boundary's notes before its steering (D93), so a note joins
 /// before the steering the last step ended with, such as a continuation prompt,
-/// the empty-reply nudge, or steering taken after a reply, and never after it. That steering is the longest tail of steering
-/// messages, each with the plain assistant message before it that the save keeps
-/// as its prefix. With none, the notes join at the end.
+/// the empty-reply nudge, or steering taken after a reply, and never after it.
+/// That steering is the longest tail of steering messages, each with the plain
+/// assistant message before it that the save keeps as its prefix. With none,
+/// the notes join at the end.
 ///
 /// fx marks every message it sends on its own (`recovery_prompt`), a Stop
 /// hook's message and a tool's notice, such as Vision's outage notice, among
