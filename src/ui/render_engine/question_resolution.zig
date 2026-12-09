@@ -176,10 +176,10 @@ fn writeField(
 }
 
 /// Writes `text`, a row's text after its prefix or indent, without the
-/// zero-width marks before its first character, on the blanks before it too:
-/// they have no character of the row's own to mark, so they would join the
-/// blank or the ordinal before it (FXC-3447). The blanks and the escape
-/// sequences among them stay.
+/// zero-width marks before its first character, on the blanks before it too
+/// (`blankLength`): they have no character of the row's own to mark, so they
+/// would join the blank or the ordinal before it (FXC-3447). The blanks and
+/// the escape sequences among them stay.
 pub fn writeWithoutLeadingMarks(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     // The bytes from `kept` on are still to write.
     var kept: usize = 0;
@@ -193,17 +193,26 @@ pub fn writeWithoutLeadingMarks(writer: *std.Io.Writer, text: []const u8) std.Io
         }
         const unit = display_width.displayUnitAt(text, index);
         if (unit.byte_len == 0) break;
-        const blank = text[index] == ' ';
-        if (unit.cell_width > 0 and !blank) break;
-        // A blank keeps its own byte, and a mark alone keeps none.
-        const keep: usize = if (blank) 1 else 0;
-        if (unit.byte_len > keep) {
-            try writer.writeAll(text[kept .. index + keep]);
+        const blank = blankLength(text[index..]);
+        if (unit.cell_width > 0 and blank == 0) break;
+        // A blank keeps its own bytes, and a mark alone keeps none.
+        if (unit.byte_len > blank) {
+            try writer.writeAll(text[kept .. index + blank]);
             kept = index + unit.byte_len;
         }
         index += unit.byte_len;
     }
     try writer.writeAll(text[kept..]);
+}
+
+/// The bytes of the blank that `text` starts with: a space, a no-break space
+/// (U+00A0), or an ideographic space (U+3000); 0 when it starts with
+/// anything else.
+fn blankLength(text: []const u8) usize {
+    for ([_][]const u8{ " ", "\u{00A0}", "\u{3000}" }) |blank| {
+        if (std.mem.startsWith(u8, text, blank)) return blank.len;
+    }
+    return 0;
 }
 
 pub const WrappedTextLine = struct {
@@ -253,12 +262,13 @@ test "an answered question draws no mark on the blank before its question or its
     // blank.
     const alloc = std.testing.allocator;
     const vt_emulator = @import("../../core/terminal/engine.zig");
-    // From #4844's ship gate: an answer that starts with a blank and then a
-    // mark kept the mark on that blank.
+    // From #4844's ship gate: an answer that starts with a space, a no-break
+    // space, or an ideographic space and then a mark kept the mark on it.
     const answers = [_]types.QuestionAnswer{
         .{ .question = "\u{0301}Which one?", .answer = "\u{0301}this one" },
         .{ .question = "**\u{0301}Bold** question", .answer = "an answer that wraps\n\u{0301}on its own line" },
         .{ .question = " \u{0301}Spaced?", .answer = " \u{0301}a spaced answer" },
+        .{ .question = "\u{00A0}\u{0301}No-break?", .answer = "\u{3000}\u{0301}an ideographic one" },
     };
     var cols: u16 = 10;
     while (cols <= 60) : (cols += 1) {
@@ -273,7 +283,8 @@ test "an answered question draws no mark on the blank before its question or its
             var col: u16 = 1;
             while (col <= cols) : (col += 1) {
                 const cell = grid.cellAt(1, col).?;
-                if (cell.codepoint == ' ' or cell.codepoint == 0) try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
+                const blank = cell.codepoint == ' ' or cell.codepoint == 0 or cell.codepoint == 0x00A0 or cell.codepoint == 0x3000;
+                if (blank) try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
             }
         }
     }

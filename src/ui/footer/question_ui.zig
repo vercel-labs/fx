@@ -861,13 +861,14 @@ test "a question panel draws no mark on a blank before an option label or its de
     // blank before them. The windowed panel, for a short footer, too.
     const alloc = std.testing.allocator;
     const vt_emulator = @import("../../core/terminal/engine.zig");
-    // From #4844's ship gate: a label that starts with a blank and then a
-    // mark kept the mark on that blank.
+    // From #4844's ship gate: a label that starts with a space, a no-break
+    // space, or an ideographic space and then a mark kept the mark on it.
     const options = [_]types.QuestionOption{
         .{ .label = "\u{0301}Yes", .description = "\u{0301}go ahead" },
         .{ .label = "\u{0301}No" },
         .{ .label = "Later" },
         .{ .label = " \u{0301}Maybe", .description = " \u{0301}not now" },
+        .{ .label = "\u{00A0}\u{0301}Sure", .description = "\u{3000}\u{0301}fine" },
     };
     for ([_][]const u8{ "\u{0301}Pick one", "Pick one", " \u{0301}Pick one" }) |question| for ([_]bool{ false, true }) |markdown| for ([_]u16{ unbounded_rows, 4 }) |max_rows| {
         var prompt = question_prompt.QuestionPrompt{};
@@ -891,7 +892,8 @@ test "a question panel draws no mark on a blank before an option label or its de
                 var col: u16 = 1;
                 while (col <= cols) : (col += 1) {
                     const cell = grid.cellAt(1, col).?;
-                    if (cell.codepoint == ' ' or cell.codepoint == 0) try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
+                    const blank = cell.codepoint == ' ' or cell.codepoint == 0 or cell.codepoint == 0x00A0 or cell.codepoint == 0x3000;
+                    if (blank) try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
                 }
             }
         }
