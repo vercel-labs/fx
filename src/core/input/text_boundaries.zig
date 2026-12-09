@@ -48,12 +48,14 @@ fn characterScanStart(text: []const u8, end: usize) usize {
 
 /// True when a scan from the text start always begins a character at `index`.
 /// An ASCII byte does, since none is a zero width continuation and only a
-/// keycap, which an ASCII byte begins, groups one with others. Another
-/// codepoint does when it has width and does not join the one before it.
+/// keycap, which an ASCII byte begins, groups one with others. So does a
+/// standalone character, which nothing before it joins. Another codepoint
+/// does when it has width and does not join the one before it.
 fn startsWholeCharacter(text: []const u8, index: usize) bool {
     const byte = text[index];
     if (byte < 0x80) return true;
     if (byte & 0xC0 == 0x80) return false;
+    if (isStandaloneCharacter(text, index)) return true;
     if (display_width.joinsPrevious(text, index)) return false;
     return display_width.displayUnitAt(text, index).cell_width != 0;
 }
@@ -389,6 +391,15 @@ fn previousCharacterStartFromTextStart(text: []const u8, end: usize) usize {
         current = next;
     }
     return previous;
+}
+
+test "the character scan starts at a standalone character" {
+    for ([_][]const u8{ "\u{85}", "\u{9f}", "\u{200b}", "\u{feff}" }) |mark| {
+        const run = try std.mem.concat(std.testing.allocator, u8, &.{ "foo", mark, mark, mark });
+        defer std.testing.allocator.free(run);
+        try std.testing.expectEqual(run.len - mark.len, characterScanStart(run, run.len));
+        try std.testing.expectEqual(run.len - mark.len, previousCharacterStart(run, run.len));
+    }
 }
 
 test "a character scan from the nearest whole character finds what a scan from the text start finds" {
