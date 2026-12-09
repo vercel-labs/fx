@@ -91,14 +91,14 @@ pub fn letSignalledChildrenEnd() void {
     debug_trace.logf("app", "event=signalled_children_wait left={d} wait_ms={d}", .{ left, wait });
 }
 
-/// The deadline every wait of an exit or a close shares when it begins at
-/// `now_ms`: the budget less what it keeps after the waits.
 /// How long the save waits of a close signal that cuts the host's exit, such
 /// as a third Ctrl+C, may take: the person asked fx to end now, so a lock is
 /// waited for only while a record that is being written finishes, and the
 /// servers get their grace in the rest.
 const signal_cut_waits_ms: i64 = 200;
 
+/// The deadline every wait of an exit or a close shares when it begins at
+/// `now_ms`: the budget less what it keeps after the waits.
 pub fn waitsEndFrom(now_ms: i64) i64 {
     return now_ms + exit_budget_ms - after_waits_reserve_ms;
 }
