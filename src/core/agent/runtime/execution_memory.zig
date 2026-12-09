@@ -733,8 +733,7 @@ fn isSteering(message: ChatMessage) bool {
 /// Where the notes that join `messages` at the next step boundary go. A saved
 /// turn restores a boundary's notes before its steering (D93), so a note joins
 /// before the steering the last step ended with, such as a continuation prompt,
-/// the empty-reply nudge, review mode's message, or steering taken after a
-/// reply, and never after it. That steering is the longest tail of steering
+/// the empty-reply nudge, or steering taken after a reply, and never after it. That steering is the longest tail of steering
 /// messages, each with the plain assistant message before it that the save keeps
 /// as its prefix. With none, the notes join at the end.
 ///
@@ -3069,7 +3068,7 @@ test "a turn's messages come back from a save in the order the step loop sent th
                     // would drop the later results.
                     if (random.uintLessThan(u8, 5) == 0) try live.append(arena, .{ .role = .user, .content = "None of the requested images were read by Vision.", .recovery_prompt = true });
                     if (random.boolean()) gate_notes += 1;
-                    if (random.uintLessThan(u8, 4) == 0) try live.append(arena, .{ .role = .user, .content = "Continue after the step.", .recovery_prompt = true });
+                    if (random.uintLessThan(u8, 4) == 0) try live.append(arena, .{ .role = .user, .content = "Your last reply had no text and no tool call. Continue the task: call the next tool you need, or give your final answer.", .recovery_prompt = true });
                 },
                 3 => {
                     if (random.boolean()) try live.append(arena, .{ .role = .assistant, .content = "A reply that stays.", .standalone_response = true });
