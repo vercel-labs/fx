@@ -811,17 +811,19 @@ pub fn Runtime(comptime App: type) type {
         /// Keeps a copy of what the launch's flags chose for `agent`'s
         /// sessions (`session_codec.runChoices`), in place of the one before.
         /// Its `--effort` waits in `launch_effort_choice` until a turn's check
-        /// accepts it (`saveLaunchEffort`), and its provider and model wait in
-        /// `launch_pair_choice` until the model's catalog answers
-        /// (`settleLaunchPair`).
+        /// accepts it (`saveLaunchEffort`), and a flagged `--model` waits with
+        /// its provider in `launch_pair_choice` until the model's catalog
+        /// answers (`settleLaunchPair`). A `--provider` alone pairs with that
+        /// provider's own model, which the session keeps at once, as fx ask's
+        /// does (`cli_ask` `flaggedModel`).
         pub fn adoptLaunchChoices(app: *App, agent: *AppAgent, choices: session_codec.RunChoices) !void {
             const persistence = &agent.session_persistence;
             const pair: ?session_codec.ProviderModel = if (choices.pair) |value| .{ .provider = value.provider, .model = try app.alloc.dupe(u8, value.model) } else null;
             if (persistence.launch_choices.pair) |old| app.alloc.free(old.model);
             if (persistence.launch_pair_choice) |old| app.alloc.free(old.model);
             persistence.launch_choices = choices;
-            persistence.launch_choices.pair = null;
-            persistence.launch_pair_choice = pair;
+            persistence.launch_choices.pair = if (choices.pair_model_flagged) null else pair;
+            persistence.launch_pair_choice = if (choices.pair_model_flagged) pair else null;
             // The startup notes borrow the flags' text and are shown once.
             persistence.launch_choices.provider_not_kept = null;
             persistence.launch_choices.model_not_kept = null;
@@ -847,11 +849,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Settles the provider and model the launch's flags chose for
-        /// `agent` once the catalog of the provider it runs on answers: the
-        /// session keeps them when the catalog lists the model or cannot say,
-        /// and saves them; otherwise fx says that they are not kept, as fx ask
-        /// does (`cli_ask.catalogListsModel`). The run uses them either way
-        /// (`process_model_override`). Returns whether it settled.
+        /// `agent` once the catalog of the provider its open session runs on
+        /// answers: the session keeps them when the catalog lists the model
+        /// or cannot say, and saves them; otherwise fx says that they are not
+        /// kept, as fx ask does (`cli_ask.catalogListsModel`). The run uses
+        /// them either way (`process_model_override`). An agent that no longer
+        /// runs on the pair's provider drops it, so no session moves back to
+        /// it (R4.7). Returns whether it settled.
         pub fn settleLaunchPair(app: *App, agent: *AppAgent) !bool {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             const persistence = &agent.session_persistence;
@@ -869,8 +873,13 @@ pub fn Runtime(comptime App: type) type {
                 list.deinit(app.alloc);
             };
             const catalog: LaunchCatalog = catalog: {
-                if (!pair.provider.eql(provider_runtime.providerOf(app, agent))) break :catalog .none;
-                if (!app.providerSet().select(pair.provider).capabilities.authoritative_model_catalog) break :catalog .none;
+                if (launchCatalogBeforeRead(pair.provider, .{
+                    .session_open = activeSessionId(agent) != null,
+                    .agent_provider = provider_runtime.providerOf(app, agent),
+                    .screen_provider = provider_runtime.provider(app),
+                    .catalog_provider = app.model_cache.catalog_provider,
+                    .authoritative = app.providerSet().select(pair.provider).capabilities.authoritative_model_catalog,
+                })) |known| break :catalog known;
                 if (app.isModelCacheFailed()) break :catalog .failed;
                 if (!app.model_cache.isReady()) break :catalog .loading;
                 ids = try app.snapshotCachedModelIds(app.alloc);
@@ -879,6 +888,10 @@ pub fn Runtime(comptime App: type) type {
             switch (launchPairVerdict(catalog, pair.model)) {
                 .wait => return false,
                 .keep => keepLaunchPair(app, agent, pair),
+                .cancel => {
+                    persistence.launch_pair_choice = null;
+                    app.alloc.free(pair.model);
+                },
                 .drop => {
                     persistence.launch_pair_choice = null;
                     defer app.alloc.free(pair.model);
@@ -904,10 +917,16 @@ pub fn Runtime(comptime App: type) type {
         /// once its catalog let the session keep them (`settleLaunchPair`).
         fn saveLaunchPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) void {
             const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            const model = app.alloc.dupe(u8, pair.model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
-            app.alloc.free(preferences.model);
-            preferences.provider = pair.provider;
-            preferences.model = model;
+            // A later instance runs its preferences' model, which the launch's
+            // `--model`, `--provider`, or `FX_MODEL` set already
+            // (`applyProcessModelOverride`), so only its saved session takes
+            // the pair.
+            if (!isLaterInstance(app, agent)) {
+                const model = app.alloc.dupe(u8, pair.model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+                app.alloc.free(preferences.model);
+                preferences.provider = pair.provider;
+                preferences.model = model;
+            }
             commitJsHostSnapshot(app, agent, "preferences", .keep);
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
@@ -1485,16 +1504,11 @@ pub fn Runtime(comptime App: type) type {
             var carried = agent.session_persistence.next_session_preferences;
             agent.session_persistence.next_session_preferences = null;
             defer if (carried) |*value| value.deinit(app.alloc);
-            const keeps_process_model = runsProcessModel(app, agent);
-            const run_model = try laterInstanceRunModel(app, agent);
-            defer if (run_model) |model| app.alloc.free(model);
+            const run_pair = try laterInstanceRunPair(app, agent);
+            defer if (run_pair) |pair| app.alloc.free(pair.model);
             try beginFresh(app, agent, .later, carried);
             enableSessionStores(app, agent);
-            // An instance launched after the first runs its session's model,
-            // so the --model or FX_MODEL it ran is laid over it again; the
-            // first keeps the app's selection across sessions.
-            if (keeps_process_model) try applyProcessModelOverride(app, agent);
-            if (run_model) |model| try keepRunModel(app, agent, model);
+            if (run_pair) |pair| try keepRunPair(app, agent, pair);
             try finishLiveSessionTransition(app);
             try noteStoppedSubagentTasks(app, agent);
             noteSwitchDroppedPrompts(app, agent);
@@ -1604,30 +1618,29 @@ pub fn Runtime(comptime App: type) type {
             return agent.session_persistence.session_preferences != null;
         }
 
-        /// Whether `agent`, an instance launched after the first, runs the
-        /// model `--model` or `FX_MODEL` chose, not one picked since with
-        /// `/model`.
-        fn runsProcessModel(app: *App, agent: *AppAgent) bool {
-            if (!isLaterInstance(app, agent)) return false;
-            return provider_runtime.runsProcessModel(app, agent);
-        }
-
-        /// The model a later instance runs, copied, for a fresh session that
-        /// saved no model (`keepRunModel`); null for the first. Caller owns it.
-        fn laterInstanceRunModel(app: *App, agent: *AppAgent) !?[]u8 {
+        /// The provider and model a later instance runs, its model copied,
+        /// for the fresh session it starts next (`keepRunPair`); null for the
+        /// first. Caller owns the model.
+        fn laterInstanceRunPair(app: *App, agent: *AppAgent) !?session_codec.ProviderModel {
             if (!isLaterInstance(app, agent)) return null;
-            return try app.alloc.dupe(u8, provider_runtime.modelOf(app, agent));
+            return .{
+                .provider = provider_runtime.providerOf(app, agent),
+                .model = try app.alloc.dupe(u8, provider_runtime.modelOf(app, agent)),
+            };
         }
 
-        /// A later instance's fresh session that saved no model
-        /// (`session_codec.no_model`) runs `model`, the one the instance ran,
-        /// as the first instance keeps the app's selection across sessions.
-        fn keepRunModel(app: *App, agent: *AppAgent, model: []const u8) !void {
+        /// A later instance's fresh session runs `pair`, the provider and
+        /// model the instance ran: the settings' model for a session that
+        /// saved none, `--model`, `--provider`, FX_MODEL, FX_PROVIDER, or a
+        /// pick, as the first instance keeps the app's selection across
+        /// sessions. The session saves the pair it carried
+        /// (`commitRuntimePreferences`).
+        fn keepRunPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) !void {
             const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            if (!session_codec.isNoModel(preferences.model)) return;
-            const owned = try app.alloc.dupe(u8, model);
+            const owned = try app.alloc.dupe(u8, pair.model);
             app.alloc.free(preferences.model);
             preferences.model = owned;
+            preferences.provider = pair.provider;
         }
 
         fn releaseLiveSessionTransitionHold(app: *App, agent: *AppAgent) void {
@@ -3382,6 +3395,9 @@ pub fn Runtime(comptime App: type) type {
         /// Lists the first page for `scope` and the composer's text from the
         /// held catalog, refreshing a stale or missing catalog in the background.
         fn listSessionPicker(app: *App, agent: *AppAgent, scope: SessionPickerScope) !void {
+            // The question is about a row of the list it asked on, so a new
+            // list drops it, as a move off the row does.
+            agent.session_persistence.session_picker_open.dropQuestion("list_reloaded");
             var picker = &agent.session_persistence.session_picker;
             const previous_generation = picker.generation;
             picker.deinit(app.alloc);
@@ -4283,10 +4299,9 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.v2) |v2| {
                 if (result.session_error != null) return result;
                 const preferences = agent.session_persistence.session_preferences orelse return result;
-                // An instance launched after the first runs this run's model
-                // in its preferences: the --model or FX_MODEL one, or the one
-                // it takes for a session that saved no model. The session
-                // keeps its own pair unless this change picked a model.
+                // An instance launched after the first runs this run's pair
+                // in its preferences (`keepRunPair`). The session keeps its
+                // own pair unless this change picked a model.
                 var without_run_model: ?session_codec.DurableSessionPreferences = null;
                 defer if (without_run_model) |*value| value.deinit(app.alloc);
                 if (patch.model == null and isLaterInstance(app, agent)) {
@@ -7839,21 +7854,77 @@ fn replacePreferences(
 
 /// What can speak for a launch's provider and model (`settleLaunchPair`).
 const LaunchCatalog = union(enum) {
-    /// No catalog can: the agent runs on another provider, or its provider's
-    /// catalog does not list every model it serves.
+    /// The agent has no session open for the pair yet, as while the startup
+    /// picker is open.
+    no_session,
+    /// The agent no longer runs on the pair's provider: the person moved it.
+    moved,
+    /// No catalog can: the provider's catalog does not list every model it
+    /// serves, or the app's one catalog is of another provider and will not
+    /// load this one's.
     none,
     loading,
     failed,
     ready: []const []const u8,
 };
 
+/// What `settleLaunchPair` reads of the app and the agent before the catalog.
+const LaunchPairFacts = struct {
+    session_open: bool,
+    agent_provider: model_provider.ProviderId,
+    /// The provider on screen, whose catalog the app loads.
+    screen_provider: model_provider.ProviderId,
+    /// The provider whose catalog the app holds or loads now.
+    catalog_provider: model_provider.ProviderId,
+    /// Whether the pair's provider's catalog lists every model it serves.
+    authoritative: bool,
+};
+
+/// What speaks for a launch pair of `pair_provider` before the app's catalog
+/// is read, or null when that catalog does. The app keeps one catalog, so it
+/// speaks only for its own provider.
+fn launchCatalogBeforeRead(pair_provider: model_provider.ProviderId, facts: LaunchPairFacts) ?LaunchCatalog {
+    if (!facts.session_open) return .no_session;
+    if (!pair_provider.eql(facts.agent_provider)) return .moved;
+    if (!facts.authoritative) return .none;
+    if (!facts.catalog_provider.eql(pair_provider)) return if (pair_provider.eql(facts.screen_provider)) .loading else .none;
+    return null;
+}
+
+test "a launch pair waits for its session and its own provider's catalog, and its agent moving off cancels it" {
+    const settled: LaunchPairFacts = .{ .session_open = true, .agent_provider = .gateway, .screen_provider = .gateway, .catalog_provider = .gateway, .authoritative = true };
+    try std.testing.expectEqual(@as(?LaunchCatalog, null), launchCatalogBeforeRead(.gateway, settled));
+    // `fx --resume --model`: the startup picker has opened no session yet.
+    var facts = settled;
+    facts.session_open = false;
+    try std.testing.expectEqual(@as(?LaunchCatalog, .no_session), launchCatalogBeforeRead(.gateway, facts));
+    // `/provider` moved the agent to another provider.
+    facts = settled;
+    facts.agent_provider = .codex;
+    try std.testing.expectEqual(@as(?LaunchCatalog, .moved), launchCatalogBeforeRead(.gateway, facts));
+    // A second instance on gateway while the first, on screen, holds codex's catalog.
+    facts = settled;
+    facts.screen_provider = .codex;
+    facts.catalog_provider = .codex;
+    try std.testing.expectEqual(@as(?LaunchCatalog, .none), launchCatalogBeforeRead(.gateway, facts));
+    // The agent on screen, before its own provider's catalog starts loading.
+    facts = settled;
+    facts.catalog_provider = .codex;
+    try std.testing.expectEqual(@as(?LaunchCatalog, .loading), launchCatalogBeforeRead(.gateway, facts));
+    facts = settled;
+    facts.authoritative = false;
+    try std.testing.expectEqual(@as(?LaunchCatalog, .none), launchCatalogBeforeRead(.gateway, facts));
+}
+
 /// Whether a session keeps a launch's provider and model: when the catalog
 /// lists the model or cannot say, as fx ask's run does, and only once a
-/// loading catalog has answered.
-fn launchPairVerdict(catalog: LaunchCatalog, model: []const u8) enum { keep, drop, wait } {
+/// loading catalog has answered and the agent has a session open for it.
+/// A pair whose agent moved off its provider is cancelled, never kept.
+fn launchPairVerdict(catalog: LaunchCatalog, model: []const u8) enum { keep, drop, wait, cancel } {
     return switch (catalog) {
+        .moved => .cancel,
         .none, .failed => .keep,
-        .loading => .wait,
+        .no_session, .loading => .wait,
         .ready => |ids| for (ids) |id| {
             if (std.mem.eql(u8, id, model)) break .keep;
         } else if (ids.len == 0) .keep else .drop,
@@ -7869,6 +7940,10 @@ test "a launch's model is kept once its catalog lists it or cannot say, and only
     try std.testing.expectEqual(.wait, launchPairVerdict(.loading, "acme/unlisted"));
     try std.testing.expectEqual(.keep, launchPairVerdict(.failed, "acme/unlisted"));
     try std.testing.expectEqual(.keep, launchPairVerdict(.none, "acme/unlisted"));
+    // `fx --resume --model`: the picker has not opened the session yet.
+    try std.testing.expectEqual(.wait, launchPairVerdict(.no_session, "openai/gpt-5"));
+    // A `/provider` switch moved the agent off the pair's provider.
+    try std.testing.expectEqual(.cancel, launchPairVerdict(.moved, "openai/gpt-5"));
 }
 
 /// What the launch's flags chose for a session it resumes, which ran on
@@ -8829,6 +8904,21 @@ test "a launch's flagged model resumes on the session's own provider, unless its
     try std.testing.expectEqual(model_provider.ProviderId.gateway, persistence.launch_choices.pair.?.provider);
 }
 
+test "a launch's flagged --model waits for its catalog, and a --provider alone is kept at once" {
+    const alloc = std.testing.allocator;
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    const persistence = &(&app).agent().session_persistence;
+    // `fx --provider gateway`: the provider's own model, which no catalog refuses.
+    try Runtime(TestApp).adoptLaunchChoices(&app, (&app).agent(), .{ .pair = .{ .provider = .gateway, .model = "settings/model" } });
+    try std.testing.expectEqualStrings("settings/model", persistence.launch_choices.pair.?.model);
+    try std.testing.expect(persistence.launch_pair_choice == null);
+    // `fx --model flag/model`.
+    try Runtime(TestApp).adoptLaunchChoices(&app, (&app).agent(), .{ .pair = .{ .provider = .gateway, .model = "flag/model" }, .pair_model_flagged = true });
+    try std.testing.expect(persistence.launch_choices.pair == null);
+    try std.testing.expectEqualStrings("flag/model", persistence.launch_pair_choice.?.model);
+}
+
 test "a launch's flags replace what a resumed session saved, and the session keeps them" {
     const alloc = std.testing.allocator;
     var fake = FakeJsHostSessionStore{
@@ -8856,7 +8946,7 @@ test "a launch's flags replace what a resumed session saved, and the session kee
         false,
         null,
     );
-    try Runtime(TestApp).adoptLaunchChoices(&app, (&app).agent(), .{ .pair = .{ .provider = .gateway, .model = "flag/model" }, .fast_mode = false });
+    try Runtime(TestApp).adoptLaunchChoices(&app, (&app).agent(), .{ .pair = .{ .provider = .gateway, .model = "flag/model" }, .pair_model_flagged = true, .fast_mode = false });
     // This app has no model catalog, so nothing can refuse the model.
     try std.testing.expect(try Runtime(TestApp).settleLaunchPair(&app, (&app).agent()));
     app.agent().session_persistence.js_host_store = fake.store();
