@@ -145,8 +145,18 @@ def write_text_replacing(path: pathlib.Path, text: str, what: str) -> None:
     `what`, and a temporary file that stays gets a note."""
     make_folder(path.parent, f"folder for {what}")
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    # The removal always runs: a stop can come after the open made the file
+    # and before `made` is set. A failed removal is noted only for a file
+    # that was surely made: in a folder that cannot be searched the open
+    # fails, and so does the removal of a file that is not there.
+    made = False
     try:
-        write_text(temporary, text, what)
+        try:
+            with temporary.open("x", encoding="utf-8") as writer:
+                made = True
+                writer.write(text)
+        except OSError as error:
+            raise PgsoError(f"could not write {what}: {path_error(temporary, error)}") from error
         try:
             os.replace(temporary, path)
         except OSError as error:
@@ -156,7 +166,8 @@ def write_text_replacing(path: pathlib.Path, text: str, what: str) -> None:
         try:
             temporary.unlink(missing_ok=True)
         except OSError:
-            error.add_note(f"the temporary {what} {display(str(temporary))} could not be removed")
+            if made:
+                error.add_note(f"the temporary {what} {display(str(temporary))} could not be removed")
         raise
 
 

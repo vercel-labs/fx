@@ -286,6 +286,30 @@ class ProcessStateWithoutProcTests(unittest.TestCase):
         with self.without_proc():
             self.assertIsNone(process_state.process_state(child.pid))
 
+    def test_a_process_that_proc_hides_or_another_user_owns_is_running(self) -> None:
+        # The deep review of #5022: a /proc record that refuses to be read
+        # (hidepid=1) raised PermissionError, and so did os.kill(pid, 0) for
+        # another user's pid, which is there.
+        from unittest import mock
+
+        real_exists, real_read_text = pathlib.Path.exists, pathlib.Path.read_text
+        record = f"/proc/{os.getpid()}/stat"
+
+        def exists(path, *args, **kwargs):
+            return True if str(path) == "/proc/self/stat" else real_exists(path, *args, **kwargs)
+
+        def read_text(path, *args, **kwargs):
+            if str(path) == record:
+                raise PermissionError(13, "Permission denied", record)
+            return real_read_text(path, *args, **kwargs)
+
+        with mock.patch.object(pathlib.Path, "exists", exists), mock.patch.object(pathlib.Path, "read_text", read_text):
+            self.assertIsNone(process_state.process_state(os.getpid()))
+            self.assertTrue(process_state.running(os.getpid()))
+        for state in ("S", None):
+            with self.subTest(state=state), mock.patch.object(os, "kill", side_effect=PermissionError(1, "Operation not permitted")), mock.patch.object(process_state, "process_state", return_value=state):
+                self.assertTrue(process_state.running(12345))
+
     def test_a_live_process_whose_state_cannot_be_read_is_running(self) -> None:
         # The #5017 gate: a hidden pid, or a `ps` that prints nothing for a
         # process that runs, is not a process that stopped.
