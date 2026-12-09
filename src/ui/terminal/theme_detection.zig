@@ -417,3 +417,113 @@ test "queryTerminalBackground keeps waiting across SIGWINCH until reply arrives"
     const bg = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + shell_runtime.test_winch.poll_timeout_ms, null) orelse return error.TestUnexpectedResult;
     try std.testing.expect(bg.light);
 }
+
+test "the launch reads keep every byte that is not a reply, in order, and end the last delivery, on fuzzed terminal input" {
+    try std.testing.fuzz({}, fuzzLaunchTerminalInput, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x1b[200~PASTE_A\x1b[201~\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22cworld",
+            "k\x00\x00\x1b[3;1R\x1b[3\x00\x00;2Rz\x00\x02",
+            "\x1b]11;rgb:cc\x00\x01\x1b[1;2R\x00\x03\x1b[9;1R\x1b[9;2R",
+            "\x00\x04\x00\x00\x1b[?62;\x00\x00\x00\x0222c\x1b[200~a\x1b[201~EVIL\x00\x03",
+        }) ++ @import("fuzz_corpus").launch_terminal_input.*),
+    });
+}
+
+test "every saved input of the launch_terminal_input fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").launch_terminal_input, launch_terminal_input_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzLaunchTerminalInput` reads. A saved input past it reads as empty.
+const launch_terminal_input_buffer_bytes = 1024;
+
+/// One input is what the terminal sends during fx's launch reads. Each byte is a byte the terminal sends, except a
+/// 0 byte, which makes the byte after it a step: 0 the terminal had no byte ready, 1 the background probe stops
+/// there, 2 the cursor wait gives up without the answer, 3 a read stopped at its buffer while bytes waited, and 4
+/// a 0 byte the terminal sent. The background probe reads first, as `readBackgroundBytes` does, then the cursor
+/// wait, as `awaitLaunchCursorAnswer` does, until it has the answer or gives up.
+fn fuzzLaunchTerminalInput(_: void, smith: *std.testing.Smith) !void {
+    var input: [launch_terminal_input_buffer_bytes]u8 = undefined;
+    const len: usize = smith.slice(&input);
+    var sent: [launch_terminal_input_buffer_bytes]u8 = undefined;
+    var sent_len: usize = 0;
+    var launch: launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(0);
+    var at: usize = 0;
+
+    var read: BackgroundBytes = .{};
+    probe: while (at < len and read.len < read.buf.len) {
+        var byte = input[at];
+        at += 1;
+        if (byte == 0) {
+            if (at == len) break;
+            const step = input[at] % 5;
+            at += 1;
+            switch (step) {
+                0 => if (read.len > 0) read.delivery_ends.set(read.len - 1),
+                1 => break :probe,
+                else => {},
+            }
+            if (step != 4) continue;
+            byte = 0;
+        }
+        read.buf[read.len] = byte;
+        read.len += 1;
+        sent[sent_len] = byte;
+        sent_len += 1;
+        if (backgroundReply(read.bytes()).fence_start != null) break;
+    }
+    if (read.len == read.buf.len and at < len) read.continues = true;
+    handOn(&launch, &read, backgroundReply(read.bytes()));
+    var continues = read.continues;
+
+    while (at < len and launch.waiting()) {
+        var byte = input[at];
+        at += 1;
+        if (byte == 0) {
+            if (at == len) break;
+            const step = input[at] % 5;
+            at += 1;
+            switch (step) {
+                0 => launch.endDelivery(),
+                2 => launch.giveUp(.no_answer),
+                3 => {
+                    launch.continuesInTerminal();
+                    continues = true;
+                },
+                else => {},
+            }
+            if (step != 4) continue;
+            byte = 0;
+        }
+        if (!launch.canTakeByte()) {
+            launch.giveUp(.hold_full);
+            break;
+        }
+        launch.feed(byte);
+        continues = false;
+        sent[sent_len] = byte;
+        sent_len += 1;
+    }
+    launch.giveUp(.no_answer);
+
+    // Every held byte is one the terminal sent, in the order it sent them: only replies are left out.
+    const held = launch.heldBytes();
+    try std.testing.expect(held.len <= sent_len);
+    var next: usize = 0;
+    for (held) |byte| {
+        while (next < sent_len and sent[next] != byte) next += 1;
+        if (next == sent_len) return error.TestUnexpectedResult;
+        next += 1;
+    }
+    // Each delivery end is told once, with its byte, and the last held byte ends one unless it goes on in the terminal.
+    var taken: usize = 0;
+    var last_ended = false;
+    while (launch.takeHeldByte()) |_| {
+        taken += 1;
+        last_ended = launch.takeDeliveryEnd();
+        try std.testing.expect(!launch.takeDeliveryEnd());
+    }
+    try std.testing.expectEqual(held.len, taken);
+    if (taken > 0 and !continues) try std.testing.expect(last_ended);
+}
