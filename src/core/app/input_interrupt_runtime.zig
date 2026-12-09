@@ -137,6 +137,9 @@ pub fn InterruptRuntime(comptime App: type) type {
             } else false;
             const tool_active = activeToolStatusCount(app) > 0;
             const question = cancelQuestion(app);
+            // Before the cancel, so the turn's saved end keeps what this
+            // line asks and a resume shows the same line.
+            if (comptime @hasDecl(@TypeOf(agent.worker), "noteCancelQuestion")) agent.worker.noteCancelQuestion(agent.worker.activeTurnId(), question);
             debug_trace.logf("input", "cancel active operation queued={d}", .{agent.worker.queuedPromptCount()});
             traceInterruptRequested(app, agent, "input_active_stream");
             if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
@@ -193,9 +196,9 @@ pub fn InterruptRuntime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// The cancel stops a request that failed when the status line shows
-        /// one; the resume reads the same from the turn's last model call
-        /// (`app_session_runtime.zig` `interruptedTurnCancelQuestion`).
+        /// The one decision of what the turn's "Cancelled" line asks: nothing
+        /// when the cancel stops a request that failed, as the status line
+        /// shows it (`types.RouteRecoveryStatus.stopsFailedRequest`).
         fn cancelQuestion(app: *App) shell_runtime.CancelQuestion {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return .ask;
             return if (app.shell.worker_status_state().showsFailedRequest()) .none else .ask;

@@ -4486,6 +4486,9 @@ pub const Session = struct {
             if (try encodeCancelledWait(a, event)) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, cancelled_wait_type, data) });
             }
+            if (cancelAskedNothing(event)) {
+                try batch.append(a, .{ .item = try self.itemAs(a, cancel_question_type, try a.dupe(u8, cancel_asked_nothing_data)) });
+            }
             try batch.append(a, .{ .item = try self.item(a, std.meta.activeTag(event), bytes) });
             if (comptime durable_sessions_enabled) {
                 switch (event) {
@@ -7989,6 +7992,7 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
                 .cancelled_wait = value.cancelled_wait,
                 .terminal_reason = value.terminal_reason,
                 .cancellation_origin = value.cancellation_origin,
+                .cancel_question = value.cancel_question,
                 .stopped_by_exit = value.stopped_by_exit,
                 .yielded = value.yielded,
             } };
@@ -8191,6 +8195,10 @@ noinline fn replay(
                     }
                     if (std.mem.eql(u8, piece.type, cancelled_wait_type)) {
                         try noteCancelledWait(src, pa, &builder, piece);
+                        continue;
+                    }
+                    if (std.mem.eql(u8, piece.type, cancel_question_type)) {
+                        builder.noteCancelAskedNothing();
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, subagent_started_type)) {
@@ -9208,6 +9216,20 @@ fn decodeCancelledCommand(a: Allocator, data: []const u8) Allocator.Error!?[]con
     };
     if (value.call_id.len == 0 or value.call_id.len > session_event.max_conversation_identity_bytes) return null;
     return value.call_id;
+}
+
+/// The item right before an `interruption` piece when the turn's "Cancelled"
+/// line asked nothing (`types.CancelQuestion`), so a resume shows the line the
+/// screen showed. A turn without one asks. Older fx versions skip the unknown
+/// item and ask, as they did.
+const cancel_question_type = "cancel_question";
+const cancel_asked_nothing_data = "{\"asks\":false}";
+
+fn cancelAskedNothing(event: Event) bool {
+    return switch (event) {
+        .interrupted => |value| value.cancel_question == .none,
+        else => false,
+    };
 }
 
 /// The item right before an `interruption` piece when the turn cancelled a
@@ -18820,6 +18842,56 @@ test "a wait cancelled while it waited keeps its row and names on resume and in 
     try testing.expectEqualStrings("lander", forked.history[0].interrupted.cancelled_wait.?.waited_for.?);
     try testing.expect(forked.history[1].interrupted.cancelled_wait.?.waited_for == null);
     try testing.expect(forked.history[2].interrupted.cancelled_wait == null);
+}
+
+test "a cancel's line keeps on resume and in a fork whether it asked, in an item older fx skips" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    const lang = types.ConversationLanguage.default();
+    // A cancel that stopped a request that failed, as during a sign-in
+    // wait's own resend, and one that stopped fx's own work.
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "m", .outcome = .failed, .failure = "sign_in" },
+        .{ .at_ms = 2, .provider = "gateway", .model = "m", .outcome = .cancelled },
+    };
+    try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("poll") }, .execution = .{ .model_calls = &calls }, .terminal_reason = .cancelled, .cancel_question = .none } }, lang);
+    try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("work") }, .execution = .{ .model_calls = &calls }, .terminal_reason = .cancelled } }, lang);
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes);
+    // One item, for the line that asked nothing, right before the
+    // interruption that ends its turn.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\"" ++ cancel_question_type ++ "\""));
+    const item_at = std.mem.find(u8, bytes, "\"type\":\"" ++ cancel_question_type ++ "\",\"data\":{\"asks\":false}") orelse return error.TestExpectedItem;
+    const interruption_at = std.mem.find(u8, bytes, "\"type\":\"interruption\"") orelse return error.TestExpectedInterruption;
+    try testing.expect(item_at < interruption_at);
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    {
+        var restored = try r.restore(testing.allocator);
+        defer restored.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), restored.history.len);
+        try testing.expectEqual(types.CancelQuestion.none, restored.history[0].interrupted.cancel_question);
+        try testing.expectEqual(types.CancelQuestion.ask, restored.history[1].interrupted.cancel_question);
+    }
+    const points = try r.forkPoints(testing.allocator);
+    defer Session.freeForkPoints(testing.allocator, points);
+    const copy = try r.fork(testing.allocator, .{ .before_turn = points[1].turn, .workspace = "/w", .host = .app });
+    defer copy.close();
+    var forked = try copy.restore(testing.allocator);
+    defer forked.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), forked.history.len);
+    try testing.expectEqual(types.CancelQuestion.none, forked.history[0].interrupted.cancel_question);
 }
 
 test "a cancelled wait saves only names a row may show (D102)" {

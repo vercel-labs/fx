@@ -109,16 +109,11 @@ pub const State = union(enum) {
         };
     }
 
-    /// Whether the status shown is a request that failed: fx waits to send
-    /// it again or for the user, or sends it again on its own and no answer
-    /// came yet. A resend after a relaunch or the user's answer is not.
+    /// Whether a cancel now stops a model request that failed
+    /// (`types.RouteRecoveryStatus.stopsFailedRequest`).
     pub fn showsFailedRequest(self: *const State) bool {
         return switch (self.*) {
-            .route_recovery => |*status| switch (status.status.kind) {
-                .waiting, .need_user => true,
-                .retrying => status.status.own_resend,
-                .recovered, .failed, .terminal_provider_error, .unsafe_assistant_output, .unsafe_tool_start, .content_filter => false,
-            },
+            .route_recovery => |*status| status.status.stopsFailedRequest(),
             .none, .api => false,
         };
     }
