@@ -479,8 +479,12 @@ pub const ServerState = struct {
     /// too, so the prompt after it tries again (`awaitSkills`).
     skills_load_failed: bool = false,
     /// The launch credential `initialize` left to its read beside the
-    /// request loop, until a request takes it (`settleStartupCredential`).
+    /// request loop, until the loop or a step that uses it takes it
+    /// (`settleStartupCredential`).
     startup_credential: ?PendingStartupCredential = null,
+    /// A launch credential read that another credential replaced
+    /// (`supersedeStartupCredential`), until it ends.
+    abandoned_startup_read: ?*startup_credential_read.Read = null,
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     worker: worker_runtime.WorkerRuntime = .{},
     /// What each report queued in `worker` answers, oldest first, so the
@@ -1491,6 +1495,7 @@ fn serve(
     catalog_update.openWake(&state, &reader);
     while (!state.terminate_connection) {
         reapActivePrompt(&state, false);
+        takeEndedStartupRead(&state);
         catalog_update.sendLanded(&state, alloc);
         if (catalog_update.waitForInputOrLoad(&state, &reader)) continue;
         const line_result = reader.readLine(alloc) catch break;
@@ -1550,6 +1555,11 @@ fn serve(
 
 /// The error reply to a request whose handler failed with `err`.
 fn answerDispatchFailure(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, err: anyerror) !void {
+    // The words `initialize` answered with when it found no credential.
+    if (err == error.StartupCredentialMissing) return state.writer.writeError(alloc, id, .{
+        .code = ErrorCode.invalid_request,
+        .message = missingCredentialMessage(state.provider),
+    });
     const auth_notice = auth_runtime.preparationFailureNotice(err);
     try state.writer.writeError(alloc, id, if (err == error.Cancelled) .{
         .code = ErrorCode.request_cancelled,
@@ -2138,10 +2148,6 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
             .message = "Method not found",
         });
     }
-
-    // Each request after `initialize` but a cancel takes the launch
-    // credential `initialize` left to its read.
-    if (!try settleStartupCredential(state, alloc, msg)) return;
 
     if (method == .session_prompt and state.active_prompt != null) {
         return handleSteeringPrompt(state, alloc, msg);
@@ -3156,6 +3162,14 @@ pub fn withdrawUnusedV2Input(session: *ActiveSessionState, maybe_id: ?u64) void 
     };
 }
 
+/// What a prompt's turn takes before it starts, on the reader's thread: the
+/// launch credential, which the setup replies did not wait for, and the
+/// catalog. Once the turn runs, the reader leaves both alone.
+fn prepareTurn(state: *ServerState, alloc: Allocator) !void {
+    try settleStartupCredential(state);
+    try catalog_update.beforePrompt(state, alloc);
+}
+
 fn startPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
     return startPromptWithInputId(state, alloc, msg, null);
 }
@@ -3170,9 +3184,7 @@ fn startPromptWithInputId(
     errdefer withdrawUnstartedInput(state, unused_v2_input_id);
     if (!try requireActiveSessionTarget(state, alloc, msg)) return;
     try awaitSkills(state);
-    // The turn reads the server's catalog, which the setup reply did not
-    // wait for. Once the turn runs, the reader leaves the catalog alone.
-    catalog_update.beforePrompt(state, alloc) catch |err| switch (err) {
+    prepareTurn(state, alloc) catch |err| switch (err) {
         // EOF, a `session/cancel` of the session or a `$/cancel_request` of
         // the prompt ended the wait (`input_watch`). The turn never starts,
         // so no model request goes out after the cancel, and EOF finds no
@@ -3187,6 +3199,7 @@ fn startPromptWithInputId(
             try acp_types.writePromptResponseWithUsage(&response.writer, .cancelled, .{}, .of(state.cfg.minimalKernel()));
             return state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
         },
+        else => return err,
     };
     const session = if (state.active_session) |*active| active else unreachable;
     const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
@@ -3671,9 +3684,13 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 /// request is checked, so a request that fails never waits, and once the
 /// session it replaces has ended its prompt. A catalog with Token Pass marks
 /// answers for the team, so the catalog comes first.
-pub fn awaitTokenPassForNewSession(state: *ServerState) model_capabilities.ResolveError!void {
+pub fn awaitTokenPassForNewSession(state: *ServerState) !void {
     if (comptime host_target.is_wasm) return;
     std.debug.assert(state.active_prompt == null);
+    // A start model that nothing chose follows the check, which needs the
+    // credential. A chosen one answers now, and the check starts once the
+    // launch credential read ends.
+    if (startModelWaitsForStartupCredential(state)) try settleStartupCredential(state);
     // For a client that applies `config_option_update`, only a start model
     // that nothing chose waits: the catalog's Token Pass marks can choose it.
     // A chosen model's session answers with what fx holds, and its options
@@ -4316,7 +4333,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                         });
                     }
                     state.startup_credential = .{
-                        .read = try startup_credential_read.Read.start(state.alloc, state.cfg.gateway_provider.oauth_transport, state.cfg.secret_store, deferred),
+                        .read = try startup_credential_read.Read.start(state.alloc, state.cfg.gateway_provider.oauth_transport, state.cfg.secret_store, deferred, catalog_update.startupReadEndedFd(state)),
                         .preferred = preferred,
                         .model_source = startup.model_source,
                     };
@@ -4387,10 +4404,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     // `--fast` value applies over the Token Pass start model, so with either
     // this reply waits for the read, as every reply did before.
     if (state.startup_credential != null and (startupChecksReadCatalog(state) or state.cfg.fast_override != null)) {
-        if (!try takeStartupCredential(state, alloc, msg)) return;
+        try settleStartupCredential(state);
     }
     if (comptime !host_target.is_wasm) {
-        // Else the first request starts the check (`settleStartupCredential`).
+        // Else the check starts once the read ends (`adoptStartupCredential`).
         if (!state.cfg.minimalKernel() and state.startup_credential == null) startTokenPassCheck(state, alloc, startup.model_source);
     }
     state.context_enabled = startup.context_enabled;
@@ -4413,8 +4430,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             });
         // Nothing in the reply needs the catalog, so its first load runs
         // while the client goes on (`awaitFirstCatalogLoad`). The load needs
-        // the credential: while the read runs, the first request starts it
-        // (`settleStartupCredential`).
+        // the credential: while the read runs, it starts once the read ends
+        // (`adoptStartupCredential`).
         if (state.startup_credential == null) {
             startFirstCatalogLoad(state, startup_catalog, request.client_config_option_updates);
             // The checks below read the start model, which the catalog's Token
@@ -4482,73 +4499,148 @@ fn startFirstCatalogLoad(state: *ServerState, provider: model_catalog.Provider, 
     state.capability_resolver.startLoad(state.alloc, provider, serverCatalogInput(state, null));
 }
 
-/// What `initialize` left for the first request after it, when the launch
-/// credential is in the macOS Keychain: the read it started beside the
-/// request loop, and what the checks the credential opens need. The server's
-/// provider stays the one `initialize` chose, since no request can change it
-/// first.
+/// What `initialize` left when the launch credential is in the macOS
+/// Keychain: the read it started beside the request loop, for the server's
+/// provider, and what the checks the credential opens need. The request loop
+/// takes the read once it ends (`takeEndedStartupRead`), and a step that uses
+/// the credential first waits for it (`settleStartupCredential`). A request
+/// that needs no credential, such as `session/load`, never waits for it.
 const PendingStartupCredential = struct {
-    /// Null once a read ended without a credential: the next request reads
-    /// again, as a new `initialize` would have.
+    /// Null once the read ended.
     read: ?*startup_credential_read.Read,
+    /// What an ended read gave instead of a credential, for the first use to
+    /// answer with. Null once that use took it: the use after it reads again,
+    /// as a new `initialize` would have.
+    failure: ?anyerror = null,
     preferred: ?credentials.Source,
     model_source: config_runtime.ModelSource,
 };
 
-/// How often a request that waits for the launch credential read checks for
+/// How often a step that waits for the launch credential read checks for
 /// EOF or a cancel. The read's end wakes it at once.
 const startup_credential_poll_ns: u64 = 10 * std.time.ns_per_ms;
 
-/// Gives the server the launch credential that `initialize` left to its
-/// read, and starts what the credential opens: the Token Pass check and the
-/// catalog's first load. The request waits for the read. EOF or a cancel of
-/// the request ends the wait, and the read stays for the next request.
-/// A read that failed answers this request with the error `initialize` gave
-/// before it stopped waiting for the read. Returns false after it answered
-/// `msg` with an error.
-fn settleStartupCredential(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !bool {
-    if (comptime host_target.is_wasm) return true;
-    const model_source = (state.startup_credential orelse return true).model_source;
-    if (!try takeStartupCredential(state, alloc, msg)) return false;
-    startTokenPassCheck(state, alloc, model_source);
-    const provider = catalogProviderFor(state, state.provider) orelse return true;
-    startFirstCatalogLoad(state, provider, state.client_config_option_updates);
-    return true;
+/// Whether the launch credential `initialize` left to its read is not the
+/// server's yet.
+pub fn startupCredentialPending(state: *const ServerState) bool {
+    return state.startup_credential != null;
 }
 
-/// Waits for the launch credential read and makes what it found the
-/// server's. Returns false after it answered `msg` with an error.
-fn takeStartupCredential(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !bool {
-    const pending = &state.startup_credential.?;
-    const prepared = if (pending.read) |read| read: {
-        try awaitStartupCredentialRead(state, read);
-        pending.read = null;
-        break :read auth_runtime.prepareCredentialRead(alloc, state.provider, pending.preferred, read.finish());
-    } else auth_runtime.prepareCredential(
-        alloc,
+/// Whether the launch credential read still runs, so the request loop waits
+/// for its end beside the input (`catalog_update.waitForInputOrLoad`).
+pub fn startupReadRunning(state: *const ServerState) bool {
+    const pending = state.startup_credential orelse return false;
+    const read = pending.read orelse return false;
+    return !read.isFinished();
+}
+
+/// Whether the launch credential read is the credential `provider` takes:
+/// the server's provider, whose sign-in it reads.
+pub fn startupCredentialCovers(state: *const ServerState, provider: model_provider.ProviderId) bool {
+    return state.startup_credential != null and provider.same_authority(state.provider);
+}
+
+/// Whether `session/new`'s start model waits for the launch credential: it
+/// does when nothing chose the model, since the team's Token Pass and the
+/// catalog's marks then choose it (`startTokenPassCheck`, D867).
+fn startModelWaitsForStartupCredential(state: *const ServerState) bool {
+    const pending = state.startup_credential orelse return false;
+    return state.provider == .gateway and pending.model_source == .compiled_default and !state.process_model_override;
+}
+
+/// From the request loop, with no wait: takes a launch credential read that
+/// has ended. A credential becomes the server's and the active session's,
+/// and the Token Pass check and the catalog's first load start; anything
+/// else waits for the first step that uses the credential. It also frees an
+/// ended read that another credential replaced.
+fn takeEndedStartupRead(state: *ServerState) void {
+    if (comptime host_target.is_wasm) return;
+    if (state.abandoned_startup_read) |read| if (read.isFinished()) {
+        state.abandoned_startup_read = null;
+        read.deinit();
+    };
+    // A prompt's thread reads the server's credential; a prompt takes the
+    // read before its turn starts (`prepareTurn`), so none waits here then.
+    if (state.active_prompt != null) return;
+    const pending = if (state.startup_credential) |*value| value else return;
+    const read = pending.read orelse return;
+    if (!read.isFinished()) return;
+    pending.read = null;
+    var credential = (auth_runtime.prepareCredentialRead(state.alloc, state.provider, pending.preferred, read.finish()) catch |err| {
+        debug_trace.logf("auth", "acp launch credential read failed err={s}; the first use answers with it", .{@errorName(err)});
+        pending.failure = err;
+        return;
+    }) orelse {
+        pending.failure = error.StartupCredentialMissing;
+        return;
+    };
+    defer credential.deinit(state.alloc);
+    if (credential.token.len == 0 and credential.source != .configured) {
+        pending.failure = error.StartupCredentialMissing;
+        return;
+    }
+    adoptStartupCredential(state, &credential);
+}
+
+/// For a step that uses the server's credential: waits for the launch
+/// credential read, and makes what it found the server's. EOF or a cancel of
+/// the request ends the wait with `error.Cancelled`, and the read goes on.
+/// A read that failed gives its error, with the code and text `initialize`
+/// gave before it read beside the request loop; the next use reads again.
+/// No credential gives `error.StartupCredentialMissing`
+/// (`answerDispatchFailure`).
+pub fn settleStartupCredential(state: *ServerState) !void {
+    if (comptime host_target.is_wasm) return;
+    const read = (state.startup_credential orelse return).read;
+    if (read) |running| {
+        try awaitStartupCredentialRead(state, running);
+        takeEndedStartupRead(state);
+    }
+    const pending = if (state.startup_credential) |*value| value else return;
+    if (pending.failure) |err| {
+        pending.failure = null;
+        return err;
+    }
+    var credential = (try auth_runtime.prepareCredential(
+        state.alloc,
         state.cfg.gateway_provider.oauth_transport,
         state.cfg.secret_store,
         state.provider,
         pending.preferred,
-    );
-    var credential = (try prepared) orelse {
-        try state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_request,
-            .message = missingCredentialMessage(state.provider),
-        });
-        return false;
-    };
-    defer credential.deinit(alloc);
-    if (credential.token.len == 0 and credential.source != .configured) {
-        try state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_request,
-            .message = missingCredentialMessage(state.provider),
-        });
-        return false;
-    }
-    adoptServerCredential(state, &credential);
+    )) orelse return error.StartupCredentialMissing;
+    defer credential.deinit(state.alloc);
+    if (credential.token.len == 0 and credential.source != .configured) return error.StartupCredentialMissing;
+    adoptStartupCredential(state, &credential);
+}
+
+/// Makes `credential` the server's, then starts what it opens. Inside
+/// `initialize`, which starts them in its own order, it starts nothing.
+fn adoptStartupCredential(state: *ServerState, credential: *credentials.Credential) void {
+    const model_source = state.startup_credential.?.model_source;
     state.startup_credential = null;
-    return true;
+    {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        adoptServerCredential(state, credential);
+    }
+    if (state.cfg.minimalKernel() or !state.initialized) return;
+    startTokenPassCheck(state, state.alloc, model_source);
+    const provider = catalogProviderFor(state, state.provider) orelse return;
+    startFirstCatalogLoad(state, provider, state.client_config_option_updates);
+}
+
+/// Before another credential becomes the server's, such as the one a
+/// session on another provider loads with: the launch credential read is
+/// no longer the server's, so nothing takes it. A read that still runs is
+/// freed once it ends (`takeEndedStartupRead`) or at shutdown.
+pub fn supersedeStartupCredential(state: *ServerState) void {
+    const pending = state.startup_credential orelse return;
+    state.startup_credential = null;
+    debug_trace.logf("auth", "acp launch credential read replaced by another credential", .{});
+    const read = pending.read orelse return;
+    if (read.isFinished()) return read.deinit();
+    std.debug.assert(state.abandoned_startup_read == null);
+    state.abandoned_startup_read = read;
 }
 
 /// Waits for `read` to end, or for EOF or a cancel of the request.
@@ -4565,10 +4657,14 @@ fn awaitStartupCredentialRead(state: *ServerState, read: *startup_credential_rea
     try stopWatchAfterWait(&watch);
 }
 
-/// Ends a launch credential read that no request took, at shutdown or when
+/// Ends a launch credential read that nothing took, at shutdown or when
 /// `initialize` comes again. A Keychain read cannot be interrupted, so this
 /// waits for it.
 fn dropStartupCredential(state: *ServerState) void {
+    if (state.abandoned_startup_read) |read| {
+        state.abandoned_startup_read = null;
+        read.deinit();
+    }
     const pending = state.startup_credential orelse return;
     state.startup_credential = null;
     if (pending.read) |read| read.deinit();
@@ -4638,7 +4734,8 @@ fn awaitSkills(state: *ServerState) !void {
 fn resolveSelectedModelCapabilities(
     state: *ServerState,
     provider: model_catalog.Provider,
-) model_capabilities.ResolveError!model_capabilities.Capabilities {
+) !model_capabilities.Capabilities {
+    try settleStartupCredential(state);
     var watch = inputWatch(state);
     // Only a catalog the server does not hold yet waits (`resolveWithin`).
     if (!holdsServerCatalog(state, provider)) watch.start();
@@ -4734,8 +4831,9 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 /// `resolveSelectedModelCapabilities` says. Replies that list models wait on
 /// the same load through `refreshModelCatalogForOptions`. A libfx core loads
 /// no catalog at start.
-fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
+fn awaitFirstCatalogLoad(state: *ServerState) !void {
     if (!state.initialized or state.cfg.minimalKernel()) return;
+    try settleStartupCredential(state);
     const provider = catalogProviderFor(state, state.provider) orelse return;
     var watch = inputWatch(state);
     const input = serverCatalogInput(state, &watch.cancelled);
@@ -5460,6 +5558,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 });
             };
             state.capability_resolver.adoptOwnedCatalog(alloc, catalog_provider, access, &catalog);
+            supersedeStartupCredential(state);
             if (staged_credential) |*credential| {
                 adoptServerCredential(state, credential);
             } else {
@@ -5567,6 +5666,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
 pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
     refreshModelCatalog(state) catch |err| switch (err) {
         error.Cancelled => {},
+        else => return err,
     };
 }
 
@@ -5574,9 +5674,11 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
 /// yet, such as a `session/set_config_option` that checks its change against
 /// the catalog: EOF or a cancel of the request returns `error.Cancelled`, and
 /// the request is answered as cancelled.
-pub fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void {
+pub fn refreshModelCatalog(state: *ServerState) !void {
     if (comptime host_target.is_wasm) return;
     if (state.cfg.minimalKernel()) return;
+    // The server's catalog loads with its credential.
+    try settleStartupCredential(state);
     // Not the session's own cancel flag: restoring the same session can leave
     // it set.
     var watch = inputWatch(state);
@@ -6610,8 +6712,8 @@ test "ACP initialize reads the fx login from the Keychain once, and every later 
 
     try handleInitialize(&state, alloc, &msg);
     try std.testing.expect(state.initialized);
-    // The first request takes the read `initialize` started.
-    try std.testing.expect(try settleStartupCredential(&state, alloc, &msg));
+    // The first use takes the read `initialize` started.
+    try settleStartupCredential(&state);
     try std.testing.expectEqualStrings("keychain-access", state.api_key);
     try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
 
@@ -6688,6 +6790,8 @@ const HeldKeychainFixture = struct {
             .input_reader = &self.reader,
             .sessions_v2 = session_sink.openLogStore(alloc, self.home.home),
         };
+        // As the request loop does: loads and the read wake it.
+        catalog_update.openWake(&self.state, &self.reader);
     }
 
     fn deinit(self: *HeldKeychainFixture) void {
@@ -6777,6 +6881,58 @@ const HeldKeychainFixture = struct {
         }
     }
 
+    /// Saves a session on AI Gateway with one turn, as an earlier run of
+    /// the app would, and gives its id, owned by the testing allocator.
+    fn saveSession(self: *HeldKeychainFixture) ![]u8 {
+        const alloc = std.testing.allocator;
+        const workspace = try io_mod.realpathAlloc(alloc, ".");
+        defer alloc.free(workspace);
+        const sink = try session_sink.SessionSink.createLog(alloc, &self.state.sessions_v2.?, workspace, .acp, .{
+            .preferences = .{ .provider = .gateway, .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+            .language = session_runtime.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        defer sink.close();
+        try sink.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("hold me") },
+            .assistant = @constCast("held"),
+        } }, types.ConversationLanguage.default());
+        return alloc.dupe(u8, sink.id().?);
+    }
+
+    /// The `sessionId` of the reply to request `id`, owned by the testing
+    /// allocator.
+    fn sessionIdOf(self: *HeldKeychainFixture, id: i64) ![]u8 {
+        const parsed = try self.reply(id);
+        defer parsed.deinit();
+        return std.testing.allocator.dupe(u8, parsed.value.object.get("result").?.object.get("sessionId").?.string);
+    }
+
+    /// Sends request `id` with `method` and `session_id`, and `extra` in
+    /// its params after the id.
+    fn sessionRequest(self: *HeldKeychainFixture, id: i64, method: []const u8, session_id: []const u8, extra: []const u8) !void {
+        const line = try std.testing.allocator.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{{\"sessionId\":\"{s}\"{s}}}}}", .{ id, method, session_id, extra });
+        defer std.testing.allocator.free(line);
+        try self.request(line);
+    }
+
+    /// Waits for the launch credential read to end, once the test released
+    /// it.
+    fn awaitReadEnded(self: *HeldKeychainFixture) void {
+        const read = self.state.startup_credential.?.read.?;
+        while (!read.isFinished()) read.waitFor(startup_credential_poll_ns);
+    }
+
+    fn expectStopReason(self: *HeldKeychainFixture, id: i64, reason: []const u8) !void {
+        const parsed = try self.reply(id);
+        defer parsed.deinit();
+        const result = parsed.value.object.get("result") orelse {
+            std.debug.print("request {d} got no result: {s}\n", .{ id, self.replies.items });
+            return error.TestExpectedResultReply;
+        };
+        try std.testing.expectEqualStrings(reason, result.object.get("stopReason").?.string);
+    }
+
     /// Fails when a held read waited out its limit, as one does under a
     /// reply that waits for it.
     fn expectNoHeldReadWaitedOut(self: *HeldKeychainFixture) !void {
@@ -6788,6 +6944,9 @@ const HeldKeychainFixture = struct {
 };
 
 const initialize_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}";
+/// The app's `initialize`: it applies `config_option_update`, so setup
+/// replies answer before the catalog and its options follow.
+const app_initialize_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"_meta\":{\"fx\":{\"configOptionUpdates\":true}}}}}";
 const new_session_line_2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"mcpServers\":[]}}";
 const new_session_line_3 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"mcpServers\":[]}}";
 
@@ -6816,36 +6975,95 @@ test "ACP initialize answers before a slow Keychain read of the fx login ends, a
     try fixture.expectNoHeldReadWaitedOut();
 }
 
-test "ACP's first prompt after initialize takes the fx login the slow Keychain read found" {
+const prompt_params = ",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]";
+const load_params = ",\"mcpServers\":[]";
+
+test "ACP session/load sent at once after initialize answers before a slow Keychain read ends, and the first prompt waits for that read" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const saved = try fixture.saveSession();
+    defer alloc.free(saved);
+
+    try fixture.request(app_initialize_line);
+    try fixture.expectResultReply(1);
+    fixture.keychain.awaitLoadStarted();
+    try fixture.sessionRequest(2, "session/load", saved, load_params);
+    try fixture.expectNoHeldReadWaitedOut();
+    try fixture.expectResultReply(2);
+    // The session opened while the read still runs, with no sign-in yet.
+    try std.testing.expect(startupReadRunning(&fixture.state));
+    try std.testing.expectEqual(@as(usize, 0), fixture.state.active_session.?.api_key.len);
+
+    // The prompt waits for the read; its cancel ends the wait, and no turn
+    // starts.
+    try fixture.sendInput("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":3}}\n");
+    try fixture.sessionRequest(3, "session/prompt", saved, prompt_params);
+    try fixture.expectStopReason(3, "cancelled");
+    try fixture.expectNoHeldReadWaitedOut();
+    try std.testing.expect(startupReadRunning(&fixture.state));
+
+    // The next prompt's step before its turn takes the read's login.
+    fixture.keychain.release();
+    try prepareTurn(&fixture.state, alloc);
+    try std.testing.expectEqualStrings("keychain-access", fixture.state.active_session.?.api_key);
+    try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
+    try std.testing.expectEqual(credentials.Source.fx_login, fixture.state.active_session.?.credential_source.?);
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+}
+
+test "ACP session/new with a chosen model answers before a slow Keychain read ends" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.state.cfg.model_override = "test-model";
+
+    try fixture.request(app_initialize_line);
+    try fixture.request(new_session_line_2);
+    try fixture.expectNoHeldReadWaitedOut();
+    try fixture.expectResultReply(2);
+    try std.testing.expect(startupReadRunning(&fixture.state));
+
+    fixture.keychain.release();
+    try prepareTurn(&fixture.state, alloc);
+    try std.testing.expectEqualStrings("keychain-access", fixture.state.active_session.?.api_key);
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+}
+
+test "the ACP request loop takes the fx login once the Keychain read ends, before any request uses it" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
 
     try fixture.request(initialize_line);
-    try fixture.expectNoHeldReadWaitedOut();
     fixture.keychain.release();
-    // A prompt for a session that is not open: it takes the sign-in before
-    // it finds no session.
-    try fixture.request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"none\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}");
+    fixture.awaitReadEnded();
+    takeEndedStartupRead(&fixture.state);
+    try std.testing.expect(!startupCredentialPending(&fixture.state));
     try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
-    try std.testing.expectEqual(credentials.Source.fx_login, fixture.state.credential_source.?);
-    try std.testing.expectEqualStrings("team_fixture", fixture.state.gateway_team.?);
-    try std.testing.expect(fixture.state.startup_credential == null);
+    // What the credential opens starts with it.
+    try std.testing.expect(fixture.state.token_pass_run != null);
     try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
 }
 
-test "an fx login the Keychain holds but does not hand over fails the first request after initialize with the error initialize gave before" {
+test "an fx login the Keychain holds but does not hand over fails the first prompt with the error initialize gave before" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    fixture.state.cfg.model_override = "test-model";
     fixture.keychain.hold_loads = false;
     fixture.keychain.fail_load = error.KeychainReadFailed;
 
     // What a read made before the reply gives, as `initialize` did.
     try std.testing.expectError(error.CredentialStorageUnavailable, auth_runtime.prepareCredential(
-        std.testing.allocator,
+        alloc,
         fixture.state.cfg.gateway_provider.oauth_transport,
         fixture.state.cfg.secret_store,
         .gateway,
@@ -6853,17 +7071,20 @@ test "an fx login the Keychain holds but does not hand over fails the first requ
     ));
     const before = auth_runtime.preparationFailureNotice(error.CredentialStorageUnavailable).?;
 
-    try fixture.request(initialize_line);
+    try fixture.request(app_initialize_line);
     try fixture.expectResultReply(1);
     try fixture.request(new_session_line_2);
-    try fixture.expectErrorReply(2, ErrorCode.invalid_request, before);
+    try fixture.expectResultReply(2);
+    const session_id = try fixture.sessionIdOf(2);
+    defer alloc.free(session_id);
+    try fixture.sessionRequest(3, "session/prompt", session_id, prompt_params);
+    try fixture.expectErrorReply(3, ErrorCode.invalid_request, before);
     try std.testing.expectEqual(@as(usize, 0), fixture.state.api_key.len);
 
-    // Once the Keychain hands it over, the next request reads it.
+    // Once the Keychain hands it over, the next use reads it.
     fixture.keychain.fail_load = null;
-    try fixture.request(new_session_line_3);
-    try fixture.expectResultReply(3);
-    try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
+    try prepareTurn(&fixture.state, alloc);
+    try std.testing.expectEqualStrings("keychain-access", fixture.state.active_session.?.api_key);
     try std.testing.expectEqual(@as(usize, 3), fixture.keychain.load_calls);
 }
 
@@ -7243,8 +7464,8 @@ test "ACP initialize reads the fx login once when settings prefer a sign-in of a
 
     try handleInitialize(&state, alloc, &msg);
     try std.testing.expect(state.initialized);
-    // The first request takes the read `initialize` started.
-    try std.testing.expect(try settleStartupCredential(&state, alloc, &msg));
+    // The first use takes the read `initialize` started.
+    try settleStartupCredential(&state);
     try std.testing.expectEqualStrings("keychain-access", state.api_key);
     try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
 }

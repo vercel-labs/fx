@@ -11,6 +11,7 @@ const host = @import("../hosts/host.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const host_target = @import("../hosts/target.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -19,6 +20,9 @@ pub const Read = struct {
     transport: oauth_transport.Provider,
     secret_store: host.SecretStore,
     request: auth_runtime.StartupCredentialRequest,
+    /// A pipe the read writes one byte to when it ends, so a reader that
+    /// waits for its input wakes for it, such as `fx acp`'s request loop.
+    ended_fd: ?std.posix.fd_t = null,
     /// The task that runs `run`. Null when the read ran inline in `start`.
     task: ?std.Io.Future(void) = null,
     finished: std.atomic.Value(bool) = .init(false),
@@ -29,15 +33,16 @@ pub const Read = struct {
     /// Starts the read beside the caller, or reads now when no task can run
     /// beside it. `alloc` must be safe to use from another thread; the
     /// credential the read finds is allocated with it. `transport` must stay
-    /// valid until `finish` or `deinit`.
+    /// valid until `finish` or `deinit`, and `ended_fd` open until then.
     pub fn start(
         alloc: Allocator,
         transport: oauth_transport.Provider,
         secret_store: host.SecretStore,
         request: auth_runtime.StartupCredentialRequest,
+        ended_fd: ?std.posix.fd_t,
     ) Allocator.Error!*Read {
         const self = try alloc.create(Read);
-        self.* = .{ .alloc = alloc, .transport = transport, .secret_store = secret_store, .request = request };
+        self.* = .{ .alloc = alloc, .transport = transport, .secret_store = secret_store, .request = request, .ended_fd = ended_fd };
         self.task = std.Io.concurrent(io_mod.getIo(), run, .{self}) catch |err| inline_read: {
             debug_trace.logf("auth", "startup credential read runs inline err={s}", .{@errorName(err)});
             run(self);
@@ -57,6 +62,9 @@ pub const Read = struct {
         );
         self.finished.store(true, .release);
         self.done.set(io_mod.getIo());
+        if (comptime host_target.is_wasm) return;
+        // A write that fails finds the pipe full, which already holds a wake.
+        if (self.ended_fd) |fd| _ = std.c.write(fd, &[1]u8{0}, 1);
     }
 
     pub fn isFinished(self: *const Read) bool {
@@ -109,7 +117,7 @@ test "a launch credential read runs beside its caller, which takes the login it 
         .provider = .gateway,
         .preferred = .fx_login,
         .mode = .refresh_if_needed,
-    });
+    }, null);
     keychain.awaitLoadStarted();
     try std.testing.expect(!read.isFinished());
     keychain.release();
@@ -136,7 +144,7 @@ test "a launch credential read that no step takes frees its login" {
         .provider = .gateway,
         .preferred = .fx_login,
         .mode = .refresh_if_needed,
-    });
+    }, null);
     // The testing allocator fails the test on a login left unfreed.
     read.deinit();
     try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);

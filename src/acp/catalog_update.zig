@@ -97,6 +97,13 @@ pub fn loadEndedFd(state: *const server.ServerState, client_applies_updates: boo
     return state.catalog_wake.fds[1];
 }
 
+/// The file the launch credential read writes to when it ends, so the
+/// reader takes the read at once (`waitForInputOrLoad`).
+pub fn startupReadEndedFd(state: *const server.ServerState) ?std.posix.fd_t {
+    if (!state.catalog_wake.isOpen()) return null;
+    return state.catalog_wake.fds[1];
+}
+
 /// Frees the follow-up, if one waits.
 pub fn clear(state: *server.ServerState) void {
     if (state.catalog_follow_up) |*follow_up| follow_up.deinit(state.alloc);
@@ -121,7 +128,7 @@ pub fn takeLanded(state: *server.ServerState) void {
 /// prompt during the wait returns `error.Cancelled`: the turn must not start.
 /// The follow-up then waits on for a load that still runs, and a load that
 /// ended just after the cancel was taken already, so its update goes out now.
-pub fn beforePrompt(state: *server.ServerState, alloc: Allocator) model_capabilities.ResolveError!void {
+pub fn beforePrompt(state: *server.ServerState, alloc: Allocator) !void {
     if (state.catalog_follow_up == null) return;
     defer sendLanded(state, alloc);
     try server.refreshModelCatalog(state);
@@ -137,6 +144,14 @@ pub fn beforePrompt(state: *server.ServerState, alloc: Allocator) model_capabili
 pub fn afterSetupReply(state: *server.ServerState, alloc: Allocator, sent: []const u8) void {
     clear(state);
     const request = server.sessionCatalogRequest(state, null) orelse return;
+    // The catalog loads with the launch credential, which is still being
+    // read: the load starts once the read ends, and the update follows it.
+    if (server.startupCredentialPending(state) and state.catalog_wake.isOpen()) {
+        remember(state, request.session_id, sent) catch |err| {
+            debug_trace.logf("acp", "event=catalog_update outcome=dropped session={s} reason={s}", .{ request.session_id, @errorName(err) });
+        };
+        return;
+    }
     if (!state.capability_resolver.refreshDue(request.provider, request.input.access)) return;
     if (state.catalog_wake.isOpen() and request.provider.reports_connection) {
         state.capability_resolver.startLoad(state.alloc, request.provider, request.input);
@@ -180,8 +195,11 @@ pub fn noteSent(state: *server.ServerState, sent: []const u8) void {
 /// follow-up, as well as for input. While a turn runs only its thread reads
 /// the resolver, so the reader waits for the turn's end (`wakeReader`).
 fn waitsForLoad(state: *const server.ServerState) bool {
-    if (state.catalog_follow_up == null) return false;
     if (!state.catalog_wake.isOpen()) return false;
+    // The launch credential read writes the pipe when it ends, so the reader
+    // takes it then, not at the next line.
+    if (server.startupReadRunning(state)) return true;
+    if (state.catalog_follow_up == null) return false;
     if (state.active_prompt != null) return true;
     return state.capability_resolver.loadRunning();
 }
@@ -227,6 +245,8 @@ pub fn waitForInputOrLoad(state: *server.ServerState, reader: *const jsonrpc.Rea
 pub fn sendLanded(state: *server.ServerState, alloc: Allocator) void {
     const follow_up = state.catalog_follow_up orelse return;
     if (state.active_prompt != null or !server.mayRefreshCatalog(state)) return;
+    // The load starts once the launch credential is the server's.
+    if (server.startupCredentialPending(state)) return;
     if (state.capability_resolver.loadRunning()) return;
     defer clear(state);
     const request = server.sessionCatalogRequest(state, null) orelse return;

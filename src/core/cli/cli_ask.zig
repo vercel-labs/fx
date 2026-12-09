@@ -2196,7 +2196,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // it may be there; the step that needs it waits for it.
     if (startup.deferred_credential) |request| {
         if (credentials.savedGatewayCredentialMayExist(cfg.secret_store, request.preferred)) {
-            scope.startup_read = try startup_credential_read.Read.start(alloc, startup_transport.provider(), cfg.secret_store, request);
+            scope.startup_read = try startup_credential_read.Read.start(alloc, startup_transport.provider(), cfg.secret_store, request, null);
         }
     }
     try checkHeadlessCancellation(options.deps);
