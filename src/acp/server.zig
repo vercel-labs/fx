@@ -412,6 +412,10 @@ pub const ServerState = struct {
     client_notices: bool = false,
     client_elicitation: elicitation.Capabilities = .{},
     workspace_root: []u8 = &.{},
+    /// The folder `fx acp` started in, as `initialize` found it. A session's
+    /// `cwd` moves `workspace_root`, never this; a restore whose `cwd` is gone
+    /// opens here (D112).
+    launch_workspace_root: []u8 = &.{},
     workspace_access: workspace_access.WorkspaceAccess = .{},
     api_key: []u8 = &.{},
     credential_source: ?types.CredentialSource = null,
@@ -581,6 +585,7 @@ pub const ServerState = struct {
         if (self.session_listing) |*listing| listing.deinit(self.alloc);
         self.workspace_access.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
+        if (self.launch_workspace_root.len > 0) self.alloc.free(self.launch_workspace_root);
         if (self.api_key.len > 0) secret.zeroAndFree(self.alloc, self.api_key);
         if (self.gateway_team) |team| self.alloc.free(team);
         if (self.account_id) |account_id| self.alloc.free(account_id);
@@ -4191,6 +4196,9 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     // An `initialize` that a cancel or an error reply ended before
     // `state.initialized` left its values in the state, and the client can
     // send it again: each value below frees the one it replaces.
+    const launch_root = try state.alloc.dupe(u8, startup.workspace_root);
+    if (state.launch_workspace_root.len > 0) state.alloc.free(state.launch_workspace_root);
+    state.launch_workspace_root = launch_root;
     if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = startup.takeWorkspaceRoot();
     state.workspace_access.deinit(state.alloc);

@@ -27,6 +27,7 @@ const session_codec = @import("../core/session/session_codec.zig");
 const session_display_metadata = @import("../core/session/session_display_metadata.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
+const resume_folder = @import("../core/session/resume_folder.zig");
 const session_sink = @import("../core/session/session_sink.zig");
 const session_store_paths = @import("../core/session/session_store_paths.zig");
 const session_runtime = @import("../core/session/session.zig");
@@ -818,8 +819,26 @@ fn handleRestoreSession(
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
     };
 
+    // A saved session whose client folder is gone opens in the folder `fx
+    // acp` started in, not one another session bound, and the client is
+    // told; `session/new` still refuses (D112).
+    var gone_cwd: ?[]const u8 = null;
     var workspace = workspace_binding.prepare(state, alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.CwdMissing => missing: {
+            gone_cwd = requestCwd(parsed.value) orelse return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = workspace_binding.prepareErrorMessage(err),
+            });
+            debug_trace.logf("acp", "event=restore_cwd_missing bytes={d}", .{gone_cwd.?.len});
+            break :missing workspace_binding.prepareLaunchFolder(state, alloc) catch |launch_err| switch (launch_err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.invalid_params,
+                    .message = workspace_binding.prepareErrorMessage(launch_err),
+                }),
+            };
+        },
         else => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = workspace_binding.prepareErrorMessage(err),
@@ -888,7 +907,7 @@ fn handleRestoreSession(
     const paged = kind.replaysHistory() and parsed.value == .object and (acp_types.fxMetaBool(parsed.value.object, "historyPages") orelse false);
     if (state.active_session) |*active| {
         if (sameSessionId(active.session_id, session_id)) {
-            return reloadActiveSession(state, alloc, msg, kind, paged, &mcp_configs, session_host, &session_host_owned, observer_hooks);
+            return reloadActiveSession(state, alloc, msg, kind, paged, &mcp_configs, session_host, &session_host_owned, observer_hooks, gone_cwd);
         }
     }
 
@@ -911,8 +930,14 @@ fn handleRestoreSession(
         // then close a log that never opened.
         // One try of the writer lock, so a session open in another fx is
         // busy at once; `resumeSessionWithoutWaiting` says why that is safe.
-        sink = session_sink.SessionSink.openLog(alloc, v2_store, session_id, workspace_root, .acp) catch |err|
+        sink = session_sink.SessionSink.openLog(alloc, v2_store, session_id, workspace_root, .acp) catch |err| {
+            // A session that is not saved is refused for its cwd, as before.
+            if (gone_cwd != null and namesNoSavedSession(err)) return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = workspace_binding.prepareErrorMessage(error.CwdMissing),
+            });
             return handleLoadFailure(state, alloc, msg, session_id, err);
+        };
         v2_resumed = sink.durableState(alloc, workspace_root) catch |err|
             return handleLoadFailure(state, alloc, msg, session_id, err);
     }
@@ -1011,6 +1036,7 @@ fn handleRestoreSession(
     session_rt_owned = false;
     session_host_owned = false;
     const pages = try sendLoadHistory(state, alloc, session_id, kind, paged);
+    sendGoneCwdNotice(state, alloc, session_id, gone_cwd);
     // A paged load finds the owed reports once its newest page is out.
     if (paged) server.postOwedReports(state);
     prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
@@ -1208,6 +1234,7 @@ fn reloadActiveSession(
     session_host: ?*mcp_host.Host,
     session_host_owned: *bool,
     observer_hooks: ?libfx_hooks.Config,
+    gone_cwd: ?[]const u8,
 ) !void {
     const active = &state.active_session.?;
     const session_id = active.session_id;
@@ -1251,6 +1278,7 @@ fn reloadActiveSession(
     const owed_later = paged and state.subagent_host == null;
     if (state.subagent_host == null) server.enableSubagentHostResuming(state, if (owed_later) .later else .now);
     const pages = try sendLoadHistory(state, alloc, session_id, kind, paged);
+    sendGoneCwdNotice(state, alloc, session_id, gone_cwd);
     if (owed_later) server.postOwedReports(state);
     prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
     try notifyPendingAcceptedInputs(state, alloc, session_id);
@@ -1273,6 +1301,46 @@ fn sendLoadHistory(state: *server.ServerState, alloc: Allocator, session_id: []c
     defer sources.deinit(alloc);
     try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
     return null;
+}
+
+/// The `cwd` the request names; `workspace_binding.prepare` checked that it
+/// is a string.
+fn requestCwd(params: std.json.Value) ?[]const u8 {
+    if (params != .object) return null;
+    const cwd = params.object.get("cwd") orelse return null;
+    return if (cwd == .string) cwd.string else null;
+}
+
+/// Whether the open failed because no session is saved under the id, which
+/// a restore whose `cwd` names no folder refuses for its `cwd`, as before.
+/// The store's id check fails an id no session can have with
+/// `InvalidArgument`.
+fn namesNoSavedSession(err: anyerror) bool {
+    return err == error.SessionNotFound or err == error.InvalidSessionId or err == error.InvalidArgument;
+}
+
+test "a restore whose cwd names no folder opens only a saved session (D112)" {
+    try std.testing.expect(namesNoSavedSession(error.SessionNotFound));
+    try std.testing.expect(namesNoSavedSession(error.InvalidSessionId));
+    try std.testing.expect(namesNoSavedSession(error.InvalidArgument));
+    try std.testing.expect(!namesNoSavedSession(error.SessionBusy));
+    try std.testing.expect(!namesNoSavedSession(error.InvalidSessionFormat));
+}
+
+/// The client's `cwd` named no folder, so the session opened in the folder
+/// `fx acp` started in (D112). The client reads it after the replay, as an
+/// agent message, on the channel of the other restore notices.
+fn sendGoneCwdNotice(state: *server.ServerState, alloc: Allocator, session_id: []const u8, gone_cwd: ?[]const u8) void {
+    const cwd = gone_cwd orelse return;
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    resume_folder.writeGone(&line.writer, cwd, state.launch_workspace_root) catch |err| {
+        debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+        return;
+    };
+    sendAgentHistoryChunk(state, alloc, session_id, line.written()) catch |err| {
+        debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+    };
 }
 
 /// Sets the hook config of the active session under the lock its subagents
