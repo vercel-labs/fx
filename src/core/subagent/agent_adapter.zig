@@ -369,6 +369,11 @@ pub fn run(
         return error.ProviderFailed;
     }
     defer turn.workerRuntime().finishProcessing();
+    // The run's worker runs only this work, and its begin spent the worker's
+    // own cancel: a stop that came first still holds the work's flag, so
+    // the turn begins stopped (R2.4). The child's session keeps the stop
+    // by the slot's flag (`watchChildCancel`).
+    if (cancel.load(.seq_cst)) turn.workerRuntime().requestCancel();
     var context = Context{
         .config = routed_config,
         .turn = turn,

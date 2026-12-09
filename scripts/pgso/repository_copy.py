@@ -62,7 +62,7 @@ def _head(repo_root: pathlib.Path) -> str:
         raise PgsoError(f"could not read the repository's HEAD: {error}") from error
     if result.returncode != 0:
         reason = _reason(result.stderr)
-        raise PgsoError(f"git rev-parse HEAD failed in {repo_root}" + (f": {reason}" if reason else ""))
+        raise PgsoError(f"git rev-parse HEAD failed in {display(str(repo_root))}" + (f": {reason}" if reason else ""))
     return result.stdout.decode("ascii").strip()
 
 
@@ -78,7 +78,7 @@ def require_committed(repo_root: pathlib.Path) -> None:
         raise PgsoError(f"could not read the repository's status: {error}") from error
     if result.returncode != 0:
         reason = _reason(result.stderr)
-        raise PgsoError(f"git status failed in {repo_root}" + (f": {reason}" if reason else ""))
+        raise PgsoError(f"git status failed in {display(str(repo_root))}" + (f": {reason}" if reason else ""))
     changed = []
     entries = iter(result.stdout.split(b"\0"))
     for entry in entries:
@@ -139,7 +139,10 @@ def _snapshot_folder(folder: pathlib.Path, parts: tuple[str, ...], shown: str) -
     """The folder at `parts` in the snapshot `folder`, made where it is
     missing, for `shown`. Each folder on the way must be a real folder of the
     snapshot, never a link, even one that leads back inside, so what is made
-    there stays inside the snapshot and holds only what is made for it."""
+    there stays inside the snapshot and holds only what is made for it.
+    `shown` and `parts` can come from outside, such as a name in zig-out, so
+    each message escapes them (`display`)."""
+    shown = display(shown)
     here = folder
     for count, part in enumerate(parts, 1):
         here = here / part
@@ -152,7 +155,7 @@ def _snapshot_folder(folder: pathlib.Path, parts: tuple[str, ...], shown: str) -
         except OSError as error:
             raise PgsoError(f"could not read the snapshot's {shown}: {path_error(here, error)}") from error
         if mode is not None and not stat.S_ISDIR(mode):
-            raise PgsoError(f"{shown} goes through {'/'.join(parts[:count])}, which is not a folder of the snapshot")
+            raise PgsoError(f"{shown} goes through {display('/'.join(parts[:count]))}, which is not a folder of the snapshot")
         try:
             here.mkdir(exist_ok=True)
         except OSError as error:
@@ -213,7 +216,7 @@ def _link_outputs(repo_root: pathlib.Path, folder: pathlib.Path, name: str, plac
                 except OSError as error:
                     unlisted(error)
             if holds_placed and not real_folder:
-                raise PgsoError(f"{source / entry} is not a folder, so the snapshot cannot hold a placed file inside it")
+                raise PgsoError(f"{display(str(source / entry))} is not a folder, so the snapshot cannot hold a placed file inside it")
             if real_folder and (holds_placed or os.path.lexists(target)):
                 walked.append(entry)
             elif not os.path.lexists(target):
@@ -223,7 +226,7 @@ def _link_outputs(repo_root: pathlib.Path, folder: pathlib.Path, name: str, plac
                     # The error's filename is the link's source; the link is
                     # what could not be made.
                     raise PgsoError(
-                        f"could not link the snapshot's {(relative / entry).as_posix()}: {display(str(target))}: {error.strerror or error}"
+                        f"could not link the snapshot's {display((relative / entry).as_posix())}: {display(str(target))}: {error.strerror or error}"
                     ) from error
         folders[:] = walked
 
@@ -233,6 +236,7 @@ def _place(folder: pathlib.Path, parts: tuple[str, ...], source: pathlib.Path) -
     (`_snapshot_folder`), so the file stays inside."""
     name = "/".join(parts)
     destination = _snapshot_folder(folder, parts[:-1], name) / parts[-1]
+    shown = display(name)
     # One lstat in place of is_symlink() and is_file(): on 3.12 and 3.13 they
     # raise a raw PermissionError in a folder that cannot be searched, and
     # on 3.14 they say False there.
@@ -241,14 +245,14 @@ def _place(folder: pathlib.Path, parts: tuple[str, ...], source: pathlib.Path) -
     except FileNotFoundError:
         mode = None
     except OSError as error:
-        raise PgsoError(f"could not read the snapshot's {name}: {path_error(destination, error)}") from error
+        raise PgsoError(f"could not read the snapshot's {shown}: {path_error(destination, error)}") from error
     if mode is not None and (stat.S_ISLNK(mode) or stat.S_ISREG(mode)):
-        remove_file(destination, f"the snapshot's {name}")
+        remove_file(destination, f"the snapshot's {shown}")
     elif mode is not None:
-        raise PgsoError(f"{name} is a folder in the snapshot")
+        raise PgsoError(f"{shown} is a folder in the snapshot")
     # The file was checked before (`repository_copy`), but one that cannot be
     # read, such as one at mode 000, fails only here (`copy_file`).
-    copy_file(source, destination, f"the file to place at {name}", f"the snapshot's {name}")
+    copy_file(source, destination, f"the file to place at {shown}", f"the snapshot's {shown}")
 
 
 @contextlib.contextmanager
@@ -268,9 +272,9 @@ def repository_copy(
         except OSError as error:
             # A file in a folder without search permission is an error that
             # names it, not a missing one (`checked_is_file`).
-            raise PgsoError(f"could not read the file to place at {relative}: {display(str(source))}: {error.strerror or error}") from error
+            raise PgsoError(f"could not read the file to place at {display(relative)}: {display(str(source))}: {error.strerror or error}") from error
         if missing:
-            raise PgsoError(f"the file to place at {relative} is missing or empty: {source}")
+            raise PgsoError(f"the file to place at {display(relative)} is missing or empty: {display(str(source))}")
     require_committed(repo_root)
     commit = _head(repo_root)
     folder = pathlib.Path(tempfile.mkdtemp(prefix=f"fx-pgso-{label}-"))
