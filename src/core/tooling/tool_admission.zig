@@ -3129,6 +3129,7 @@ pub const PlaceError = sandbox_policy.PlaceError;
 pub const refusal_prefix = "fx did not run this command: ";
 /// A remote run needs the sandbox. This build does not have it yet (PR 3 of the series).
 pub const remote_not_in_build_text = refusal_prefix ++ "remote runs are not in this build yet.";
+const tty_sandbox_reason = "a tty=true command cannot run in a sandbox. Run it without tty, or change the rule in ~/.fx/sandbox/config.json.";
 
 /// The refusal for a placed run whose approved placement changed before it started.
 pub const placement_changed_refusal = refusal_prefix ++
@@ -3192,12 +3193,13 @@ pub fn shellRunRefusalTexts(
     if (comptime host_target.is_wasm) return null;
     const active = sandbox orelse return null;
     const placed = placeShellCommand(sandbox, arena, workspace_root, command, native, fields.runner) catch |err| {
-        return try placeErrorText(arena, active, err);
+        return try placeErrorText(arena, active, err, fields.tty);
     };
     if (placed.placement == .local) return null;
     if (fields.shell) return .{ .model = try arena.dupe(u8, "shell applies only to local runs") };
     if (fields.reload) return .{ .model = try arena.dupe(u8, "reload applies only to local runs") };
     if (fields.profile_user) return .{ .model = try arena.dupe(u8, "profile applies only to local runs") };
+    if (fields.tty) return .{ .model = try arena.dupe(u8, refusal_prefix ++ tty_sandbox_reason) };
     if (!try cwdInsideRoot(arena, workspace_root, fields.cwd)) {
         return try model_context_encoding.formatModelAndDisplay(
             arena,
@@ -3216,6 +3218,7 @@ pub fn placeErrorText(
     arena: Allocator,
     sandbox: *const sandbox_policy.Policy,
     err: sandbox_policy.PlaceError,
+    tty: bool,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
     switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -3224,7 +3227,10 @@ pub fn placeErrorText(
             "{s}{f}{s}",
             .{ refusal_prefix, model_context_encoding.scalar(sandbox.message()), invalid_config_suffix },
         ),
-        error.RemoteRunnerUnavailable => return .{ .model = try arena.dupe(u8, remote_not_in_build_text) },
+        error.RemoteRunnerUnavailable => {
+            if (tty) return .{ .model = try arena.dupe(u8, refusal_prefix ++ tty_sandbox_reason) };
+            return .{ .model = try arena.dupe(u8, remote_not_in_build_text) };
+        },
     }
 }
 
@@ -10860,7 +10866,7 @@ test "FXC-2113: placeErrorText encodes SandboxConfigInvalid path and diagnostic"
     const invalid = try sandbox_policy.load(std.testing.allocator, bad_home, "/Users/example");
     defer invalid.destroy();
 
-    const text = (try placeErrorText(arena, invalid, error.SandboxConfigInvalid)).model;
+    const text = (try placeErrorText(arena, invalid, error.SandboxConfigInvalid, false)).model;
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x07));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
@@ -10973,7 +10979,7 @@ test "a refused shell run leaves one trace line that names the reason, and never
 
     const refusal = try commandCallRefusal(input, arena, try runnerRunCall(arena, "secret-marker-command", ",\"runner\":\"remote\",\"tty\":true"));
     const pair = refusal orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings(remote_not_in_build_text, pair.model);
+    try std.testing.expectEqualStrings(refusal_prefix ++ tty_sandbox_reason, pair.model);
 
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer file.close(io_mod.getIo());
@@ -10983,7 +10989,7 @@ test "a refused shell run leaves one trace line that names the reason, and never
     try std.testing.expect(std.mem.find(u8, text, "secret-marker-command") == null);
 }
 
-test "a remote tty run is refused with the remote text, and starts nothing" {
+test "a remote tty run is refused with the tty text, and starts nothing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -10997,7 +11003,7 @@ test "a remote tty run is refused with the remote text, and starts nothing" {
     var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
     input.sandbox_policy = policy;
 
-    try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"tty\":true", remote_not_in_build_text);
+    try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"tty\":true", refusal_prefix ++ tty_sandbox_reason);
 }
 
 test "a remote runner on a host without native tools is refused with E11 before any permission step (A4, E11)" {
@@ -11079,7 +11085,7 @@ test "a tty shell run that the rules place in a sandbox is refused before any pr
     const outcome = try requestPermissionOutcome(input, arena, try shellRunCall(arena, "zig build test", true), .ask, &.{});
     const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
     try std.testing.expectEqualStrings(
-        remote_not_in_build_text,
+        refusal_prefix ++ tty_sandbox_reason,
         text,
     );
     try std.testing.expect(outcome.execution_authority == null);

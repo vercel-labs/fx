@@ -1782,7 +1782,7 @@ fn placementFailure(
     const sandbox = ctx.sandbox_policy orelse return unavailable(ctx);
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
-    const texts = try tool_admission.placeErrorText(arena_state.allocator(), sandbox, err);
+    const texts = try tool_admission.placeErrorText(arena_state.allocator(), sandbox, err, false);
     tool_admission.traceRefusal("placement", texts.model);
     if (texts.display) |plain| {
         tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
