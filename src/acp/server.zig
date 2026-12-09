@@ -4533,12 +4533,17 @@ pub fn startupCredentialPending(state: *const ServerState) bool {
     return state.startup_credential != null;
 }
 
-/// Whether the launch credential read still runs, so the request loop waits
-/// for its end beside the input (`catalog_update.waitForInputOrLoad`).
-pub fn startupReadRunning(state: *const ServerState) bool {
-    const pending = state.startup_credential orelse return false;
-    const read = pending.read orelse return false;
-    return !read.isFinished();
+/// Where the launch credential read is, for the request loop's wait
+/// (`catalog_update.waitForInputOrLoad`): one the loop has not taken stays
+/// until it does, even once it ended.
+pub fn startupReadProgress(state: *const ServerState) catalog_update.Progress {
+    const pending = state.startup_credential orelse return .none;
+    const read = pending.read orelse return .none;
+    return if (read.isFinished()) .ended else .running;
+}
+
+fn startupReadRunning(state: *const ServerState) bool {
+    return startupReadProgress(state) == .running;
 }
 
 /// Whether the launch credential read is the credential `provider` takes:
@@ -7078,6 +7083,169 @@ test "ACP session/new with a chosen model answers before a slow Keychain read en
     try prepareTurn(&fixture.state, alloc);
     try std.testing.expectEqualStrings("keychain-access", fixture.state.active_session.?.api_key);
     try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+}
+
+/// Tests only: a model catalog that answers with two models once the test
+/// releases it, so an update that follows the load changes the options.
+const ModelsCatalog = struct {
+    released: std.Io.Event = .unset,
+
+    fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (input.connected) |connected| connected.store(true, .release);
+        const limit: std.Io.Timeout = .{ .duration = .{
+            .raw = .fromMilliseconds(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms),
+            .clock = .awake,
+        } };
+        self.released.waitTimeout(io_mod.getIo(), limit) catch return .{ .failure = .{ .category = .runtime } };
+        var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+        errdefer model_catalog.freeModelCatalog(alloc, &entries);
+        for ([_][]const u8{ "test-model", "test/later-model" }) |id| {
+            const owned_id = try alloc.dupe(u8, id);
+            errdefer alloc.free(owned_id);
+            const model_type = try alloc.dupe(u8, "language");
+            errdefer alloc.free(model_type);
+            try entries.append(alloc, .{ .id = owned_id, .model_type = model_type });
+        }
+        return .{ .catalog = entries };
+    }
+
+    fn use(self: *ModelsCatalog, state: *ServerState) void {
+        state.cfg.provider_set.gateway.model_catalog = .{ .context = self, .fetch_fn = fetch, .reports_connection = true };
+    }
+};
+
+fn sentConfigOptionUpdate(replies: []const u8) bool {
+    return std.mem.find(u8, replies, "\"sessionUpdate\":\"config_option_update\"") != null;
+}
+
+/// Goes on with `serve`'s loop from its wait, with no client line, until
+/// the update is out. Fails when the wait would leave the loop to read input,
+/// where `serve` would block until the client's next line.
+fn loopUntilConfigOptionUpdate(fixture: *HeldKeychainFixture) !void {
+    var rounds: usize = 0;
+    while (rounds < 8) : (rounds += 1) {
+        if (!catalog_update.waitForInputOrLoad(&fixture.state, &fixture.reader)) {
+            std.debug.print("the loop would wait for the client's next line; replies: {s}\n", .{fixture.replies.items});
+            return error.TestLoopWouldBlockOnInput;
+        }
+        takeEndedStartupRead(&fixture.state);
+        catalog_update.sendLanded(&fixture.state, std.testing.allocator);
+        if (sentConfigOptionUpdate(fixture.replies.items)) return;
+    }
+    return error.TestUpdateNeverSent;
+}
+
+test "a Keychain read that ends between the ACP loop's take and its wait still wakes the loop, and the catalog update comes with no client line" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    var catalog: ModelsCatalog = .{};
+    catalog.released.set(io);
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    catalog.use(&fixture.state);
+    fixture.state.cfg.model_override = "test-model";
+    try fixture.request(app_initialize_line);
+    try fixture.request(new_session_line_2);
+    try fixture.expectResultReply(2);
+
+    // The loop's steps before its wait, while the read still runs.
+    takeEndedStartupRead(&fixture.state);
+    catalog_update.sendLanded(&fixture.state, std.testing.allocator);
+    try std.testing.expect(startupReadRunning(&fixture.state));
+    // The read ends now, before the loop decides how to wait.
+    fixture.keychain.release();
+    fixture.awaitReadEnded();
+
+    try loopUntilConfigOptionUpdate(&fixture);
+    try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+}
+
+test "a catalog load that ends between the ACP loop's send and its wait still wakes the loop, and the update comes with no client line" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    var catalog: ModelsCatalog = .{};
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // Runs before `fixture.deinit` joins the load.
+    defer catalog.released.set(io);
+    catalog.use(&fixture.state);
+    fixture.state.cfg.model_override = "test-model";
+    fixture.keychain.hold_loads = false;
+    try fixture.request(app_initialize_line);
+    try fixture.request(new_session_line_2);
+    try fixture.expectResultReply(2);
+    fixture.awaitReadEnded();
+    // The loop's wait read the read's wake, and its take starts the load
+    // the catalog holds.
+    catalog_update.drainWakeForTest(&fixture.state);
+    takeEndedStartupRead(&fixture.state);
+    try std.testing.expect(fixture.state.capability_resolver.loadRunning());
+    catalog_update.sendLanded(&fixture.state, std.testing.allocator);
+
+    // The load ends now, before the loop decides how to wait: its wake byte
+    // shows it ended.
+    catalog.released.set(io);
+    var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+    try std.testing.expect(fixture.state.capability_resolver.loadEnded());
+    // Its byte is gone, as when the loop's last wait read it.
+    catalog_update.drainWakeForTest(&fixture.state);
+
+    try loopUntilConfigOptionUpdate(&fixture);
+}
+
+test "session/load and session/resume for a client without configOptionUpdates fail on an unreadable Keychain item before the session opens" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const notice = auth_runtime.preparationFailureNotice(error.CredentialStorageUnavailable).?;
+    for ([_][]const u8{ "session/load", "session/resume" }) |method| {
+        var fixture: HeldKeychainFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.keychain.hold_loads = false;
+        fixture.keychain.fail_load = error.KeychainReadFailed;
+        const saved = try fixture.saveSession();
+        defer alloc.free(saved);
+
+        try fixture.request(initialize_line);
+        try fixture.expectResultReply(1);
+        try fixture.sessionRequest(2, method, saved, load_params);
+        fixture.expectErrorReply(2, ErrorCode.invalid_request, notice) catch |err| {
+            std.debug.print("{s}\n", .{method});
+            return err;
+        };
+        try std.testing.expect(fixture.state.active_session == null);
+        try std.testing.expect(std.mem.find(u8, fixture.replies.items, "session/update") == null);
+    }
+}
+
+test "a cancel of session/load or session/resume that waits for the Keychain read answers cancelled before the session opens, and leaves the read" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "session/load", "session/resume" }) |method| {
+        var fixture: HeldKeychainFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const saved = try fixture.saveSession();
+        defer alloc.free(saved);
+
+        try fixture.request(initialize_line);
+        try fixture.keychain.awaitLoadStarted();
+        try fixture.sendInput("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}\n");
+        try fixture.sessionRequest(2, method, saved, load_params);
+        fixture.expectErrorReply(2, ErrorCode.request_cancelled, "Request cancelled") catch |err| {
+            std.debug.print("{s}\n", .{method});
+            return err;
+        };
+        try fixture.expectNoHeldReadWaitedOut();
+        try std.testing.expect(fixture.state.active_session == null);
+        try std.testing.expect(std.mem.find(u8, fixture.replies.items, "session/update") == null);
+        try std.testing.expect(startupReadRunning(&fixture.state));
+    }
 }
 
 test "the ACP request loop takes the fx login once the Keychain read ends, before any request uses it" {

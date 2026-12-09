@@ -18,8 +18,8 @@
 (*               (`input_watch`).                                          *)
 (*   "update"  - fx for a client that lists `configOptionUpdates`         *)
 (*               (`clientCapabilities._meta.fx`). The reply lists what fx  *)
-(*               holds at once. When the load was still running, the      *)
-(*               reader waits for the input and for the                    *)
+(*               holds at once. While the load it waits for is not taken,  *)
+(*               ended or not, the reader waits for the input and for the  *)
 (*               load together (a wake pipe the load writes), takes the    *)
 (*               load once it ends while no prompt runs, and sends one     *)
 (*               `config_option_update` when it changes what the client    *)
@@ -38,6 +38,10 @@
 (*   "unchanged"           - the update goes out though nothing changed.   *)
 (*   "send-on-failure"     - a failed load sends the options again.        *)
 (*   "no-wake"             - the reader waits for input only.              *)
+(*   "lost-wake"           - the reader chooses its wait from whether the  *)
+(*                           load still runs, after its take found it      *)
+(*                           running (fx before it): a load that ends in   *)
+(*                           between leaves it waiting for input only.     *)
 (*   "adopt-during-prompt" - the reader takes the load while a prompt's    *)
 (*                           turn reads the catalog.                       *)
 (*   "cancel-ignored"      - a `session/cancel` does not end the prompt's  *)
@@ -61,6 +65,7 @@ CONSTANTS Design,   \* "current" | "update"
                     \* | "send-on-failure" | "no-wake" | "adopt-during-prompt"
                     \* | "cancel-ignored" | "no-wake-after-turn"
                     \* | "turn-after-wait-ended" | "cancel-after-load-missed"
+                    \* | "lost-wake"
 
 VARIABLES pipe,      \* lines the client sent that fx has not read
           sentKinds, \* the kinds of every line the client sent, in order
@@ -74,10 +79,14 @@ VARIABLES pipe,      \* lines the client sent that fx has not read
           log,       \* what fx wrote: replies and updates, in order
           shown,     \* the options the client last got
           tookDuringPrompt,
-          subagentsBusy \* subagents work, so the prompt does not refresh
-                        \* the catalog (`mayRefreshCatalog`)
+          subagentsBusy, \* subagents work, so the prompt does not refresh
+                         \* the catalog (`mayRefreshCatalog`)
+          waitsFor  \* "none" (the reader is at the top of its loop) |
+                    \* "input" | "both" (input and the wake pipe): the
+                    \* wait the reader chose after its take found nothing
+                    \* (`catalog_update.waitForInputOrLoad`)
 
-vars == <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+vars == <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor>>
 
 Kinds == {"setup", "prompt", "cancel", "eof"}
 Options == {"none", "current", "full"}
@@ -98,6 +107,7 @@ TypeOK ==
     /\ shown \in Options
     /\ tookDuringPrompt \in BOOLEAN
     /\ subagentsBusy \in BOOLEAN
+    /\ waitsFor \in {"none", "input", "both"}
 
 Init ==
     /\ pipe = <<>>
@@ -111,6 +121,7 @@ Init ==
     /\ shown = "none"
     /\ tookDuringPrompt = FALSE
     /\ subagentsBusy \in BOOLEAN
+    /\ waitsFor = "none"
 
 Sent(k) == \E i \in 1..Len(sentKinds) : sentKinds[i] = k
 TurnRuns == prompt \in {"running", "running_after_wait_ended"}
@@ -133,7 +144,7 @@ Send(k) ==
        ELSE Sent("setup")
     /\ pipe' = Append(pipe, k)
     /\ sentKinds' = Append(sentKinds, k)
-    /\ UNCHANGED <<load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+    /\ UNCHANGED <<load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor>>
 
 LoadEnds(result) ==
     /\ load = "running"
@@ -141,7 +152,7 @@ LoadEnds(result) ==
     /\ IF Mutant = "load-thread-sends" /\ result = "ok"
        THEN Write("update", "full")
        ELSE UNCHANGED <<log, shown>>
-    /\ UNCHANGED <<pipe, sentKinds, held, followUp, prompt, rphase, tookDuringPrompt, subagentsBusy>>
+    /\ UNCHANGED <<pipe, sentKinds, held, followUp, prompt, rphase, tookDuringPrompt, subagentsBusy, waitsFor>>
 
 -----------------------------------------------------------------------------
 (* The reader's thread. *)
@@ -171,10 +182,13 @@ HandleSetup ==
        ELSE /\ held' = IF load /= "running" THEN load ELSE held
             /\ Write("reply", OptionsOf(held'))
             /\ followUp' = (load = "running" \/ Mutant = "unchanged")
+    /\ waitsFor' = "none"
     /\ UNCHANGED <<sentKinds, load, prompt, rphase, tookDuringPrompt, subagentsBusy>>
 
-\* The load a follow-up waits for ended. The reader wakes for it while it
-\* waits for input, or, with "no-wake", only when a line arrives.
+\* The load a follow-up waits for ended. The reader takes it at the top of
+\* its loop (`sendLanded`), or wakes for it while it waits for input and the
+\* wake pipe; while it waits for input only, as with "no-wake" or after
+\* "lost-wake", only a line wakes it.
 HandleLanded ==
     /\ Design = "update"
     /\ ReaderFree
@@ -183,9 +197,26 @@ HandleLanded ==
     /\ ~TurnRuns \/ Mutant = "adopt-during-prompt"
     /\ Mutant /= "no-wake" \/ pipe /= <<>>
     /\ Mutant /= "no-wake-after-turn" \/ prompt /= "done" \/ pipe /= <<>>
+    /\ waitsFor /= "input" \/ pipe /= <<>>
     /\ TakeLoad
     /\ followUp' = FALSE
+    /\ waitsFor' = "none"
     /\ UNCHANGED <<pipe, sentKinds, load, prompt, rphase, subagentsBusy>>
+
+\* After its take found nothing to take, the reader chooses its wait. It
+\* waits for the wake pipe too while a follow-up waits for a load it has not
+\* taken, ended or not: the load writes its wake after it ended, and the
+\* reader takes an ended one before it waits (`catalog_update.waitPlan`).
+\* With "lost-wake" it chooses from whether the load still runs, which can
+\* have ended since its take.
+ChooseWait ==
+    /\ Design = "update"
+    /\ ReaderFree
+    /\ waitsFor = "none"
+    /\ waitsFor' = IF followUp /\ (Mutant /= "lost-wake" \/ load = "running" \/ TurnRuns)
+                   THEN "both"
+                   ELSE "input"
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
 
 \* `beforePrompt`: a prompt sent while a follow-up waits takes the load
 \* first. While the load runs, the reader waits in the prompt (`waiting`),
@@ -206,6 +237,7 @@ HandlePrompt ==
                  /\ UNCHANGED <<held, log, shown, followUp, tookDuringPrompt>>
        ELSE /\ prompt' = "running"
             /\ UNCHANGED <<held, log, shown, followUp, tookDuringPrompt>>
+    /\ waitsFor' = "none"
     /\ UNCHANGED <<sentKinds, load, rphase, subagentsBusy>>
 
 \* The prompt's wait ends: the load ended, or the watch read the prompt's
@@ -228,6 +260,7 @@ PromptWaitEnds ==
        ELSE /\ TakeLoad
             /\ followUp' = FALSE
             /\ prompt' = "running"
+    /\ waitsFor' = "none"
     /\ UNCHANGED <<pipe, sentKinds, load, rphase, subagentsBusy>>
 
 \* The reader reads the `session/cancel`; a running turn ends cancelled.
@@ -236,13 +269,14 @@ ReadCancel ==
     /\ pipe /= <<>> /\ Head(pipe) = "cancel"
     /\ pipe' = Tail(pipe)
     /\ prompt' = IF TurnRuns THEN "done" ELSE prompt
+    /\ waitsFor' = "none"
     /\ UNCHANGED <<sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
 
 \* The prompt's own thread.
 PromptEnds ==
     /\ TurnRuns
     /\ prompt' = "done"
-    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor>>
 
 \* The reader reads EOF, and fx ends.
 ReadEof ==
@@ -250,6 +284,7 @@ ReadEof ==
     /\ pipe /= <<>> /\ Head(pipe) = "eof"
     /\ pipe' = Tail(pipe)
     /\ rphase' = "exited"
+    /\ waitsFor' = "none"
     /\ UNCHANGED <<sentKinds, load, held, followUp, prompt, log, shown, tookDuringPrompt, subagentsBusy>>
 
 Done ==
@@ -262,6 +297,7 @@ Next ==
     \/ LoadEnds("failed")
     \/ HandleSetup
     \/ HandleLanded
+    \/ ChooseWait
     \/ HandlePrompt
     \/ PromptWaitEnds
     \/ PromptEnds
@@ -274,6 +310,7 @@ FairSpec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(HandleSetup)
     /\ WF_vars(HandleLanded)
+    /\ WF_vars(ChooseWait)
     /\ WF_vars(HandlePrompt)
     /\ WF_vars(PromptWaitEnds)
     /\ WF_vars(PromptEnds)

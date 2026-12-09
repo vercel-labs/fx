@@ -358,6 +358,12 @@ pub const CapabilityResolver = struct {
         return !load.finished.load(.acquire);
     }
 
+    /// Whether a load ended that nothing has taken yet (`adoptEndedLoad`).
+    pub fn loadEnded(self: *const CapabilityResolver) bool {
+        const load = self.pending_load orelse return false;
+        return load.finished.load(.acquire);
+    }
+
     /// Takes the result of a load for `provider` and `access` that has
     /// ended, without waiting and without starting one. Returns whether it
     /// took one. A cancelled load counts as failed.
