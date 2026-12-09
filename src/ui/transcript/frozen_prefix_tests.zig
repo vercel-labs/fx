@@ -9,6 +9,8 @@ const transcript_store = @import("store.zig");
 const source_preparation = @import("source_preparation.zig");
 const frozen_prefix = @import("frozen_prefix.zig");
 const derived = @import("derived/derived.zig");
+const command_output_runtime = @import("command_output_runtime.zig");
+const resume_projection = @import("resume_projection.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
 const types = @import("../../core/shared/types.zig");
 const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
@@ -638,4 +640,121 @@ fn driveDerived(alloc: Allocator, random: std.Random) !void {
 test "a runtime reusing its projection memo matches a full render on seeded random edits" {
     var prng: std.Random.DefaultPrng = .init(20261209);
     for (0..150) |_| try driveDerived(std.testing.allocator, prng.random());
+}
+
+// Each test below keeps a projection memo, then makes one change whose
+// writer must note its floor (`derived/derived.zig`). The test build checks
+// every memo projection against a full one (`source_preparation.zig`
+// `projection_oracle`), so a writer that does not note fails it.
+
+/// A command tool's start, its output, and its end, through the lifecycle.
+fn commandRun(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metrics, call_id: []const u8, output: []const u8) !void {
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = call_id };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, metrics, .{}, id, .stdout, output, true);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Ran make" },
+    } });
+}
+
+fn editStarted(alloc: Allocator, runtime: *TranscriptRuntime, call_id: []const u8) !void {
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = call_id },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "edit_file",
+        .activity_kind = .edit,
+        .arguments_json = "{\"path\":\"notes.txt\"}",
+    } });
+}
+
+test "a notebook swapped in whole on resume does not reuse the kept memo" {
+    const alloc = std.testing.allocator;
+    var kept = testRuntime();
+    defer kept.deinit(alloc);
+    var built = testRuntime();
+    defer built.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    try commandRun(alloc, &kept, &metrics, "call-1", "line 1\n");
+    try prepare(alloc, &kept);
+    try editStarted(alloc, &built, "call-1");
+    _ = try built.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = .{ .turn_id = 1, .call_id = "call-1" },
+        .outcome = .{ .kind = .completed, .summary = "Edited" },
+    } });
+    transcript_store.swapNotebookLists(&kept, &built);
+    try prepare(alloc, &kept);
+    _ = try expectSameAsFull(alloc, &kept);
+}
+
+test "a resumed session with a kept memo projects the history it installs" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    _ = try longTurn(alloc, &runtime, &metrics, 5);
+    try commandRun(alloc, &runtime, &metrics, "call-1", "line 1\n");
+    try prepare(alloc, &runtime);
+    try std.testing.expect(runtime.notebook.derived.memo.alloc != null);
+
+    // A resume replays the saved session apart and installs it in place of
+    // the transcript the memo was kept for.
+    var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &runtime, 42, 1);
+    defer projection.deinit();
+    _ = try projection.appendUserTurn(.{ .text = @constCast("Fix the build") });
+    _ = try projection.appendToolStatus(.completed, "Edited notes.txt");
+    try projection.appendAssistantText("The build passes now.");
+    try projection.finalize();
+    projection.install(&runtime);
+
+    try prepare(alloc, &runtime);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "a resumed call's end that changes after a kept memo reaches its row" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    _ = try longTurn(alloc, &runtime, &metrics, 3);
+    const row = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Called mcp tool\n");
+    try runtime.attachHistoricalBridgeCall(alloc, row, "mcp__docs__search", .completed);
+    try prepare(alloc, &runtime);
+    // Only the terminal setter changes the detail here: its start and
+    // origin stay as they were.
+    try runtime.attachHistoricalBridgeCall(alloc, row, "mcp__docs__search", .failed);
+    try prepare(alloc, &runtime);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "a pruned command block dropped after a kept memo takes its anchors with it" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    _ = try longTurn(alloc, &runtime, &metrics, 3);
+    _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Ran printf pruned\n");
+    // The block's entries come last, so the prune leaves every kept entry
+    // where the memo has it, and only the floor says it changed.
+    try runtime.writeCommandOutputChunk(alloc, &metrics, .{}, .stdout, "pruned-0\npruned-1\n", true);
+    try runtime.flushCommandOutputSummary(alloc, &metrics, .{}, true);
+    try std.testing.expect(try command_output_runtime.trimRetainedCommandOutputLine(&runtime, alloc, 0, 0));
+    try std.testing.expect(try command_output_runtime.trimRetainedCommandOutputLine(&runtime, alloc, 0, 0));
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc);
+    const block = runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(usize, 0), block.lines.items.len);
+    try std.testing.expect(block.pruned_ranges.items.len > 0);
+    try prepare(alloc, &runtime);
+    // The block has no lines left and no detail, so the prune drops it and
+    // its anchor entries.
+    try std.testing.expect(try runtime.pruneOrphanedCommandStateAndReport(alloc));
+    try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
+    try prepare(alloc, &runtime);
+    _ = try expectSameAsFull(alloc, &runtime);
 }
