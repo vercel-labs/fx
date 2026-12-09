@@ -2183,22 +2183,21 @@ fn movedFolder(kind: session_child_store.ManagedChildKind) ?[]const u8 {
 /// A moved name's key: a folder of a few bytes and a handle of at most 160.
 const movedKeyMax = 256;
 
-/// Whether the session `fx -c` opens in `workspace` left its newest turn
-/// unfinished: still open, or ended by a crash or a closed window. A session
-/// another fx has open is working, not interrupted. Reads the index, the
-/// session's lock, and its log tail, and writes nothing.
+/// Whether the session `fx -c` opens in `workspace` left a request that a
+/// crash, a closed window, or an upgrade's restart stopped, the one its
+/// resume finds (`readStoppedTurn`, as `Session.interruptedRequest` reads
+/// it). A session another fx has open is working, not interrupted. Reads the
+/// index, the session's lock, and its log tail, and writes nothing. A log it
+/// cannot read points at nothing.
 pub fn hasInterruptedTurn(store: *Store, alloc: Allocator, workspace: []const u8) bool {
     const id = (store.manager.lastOpened(alloc, workspace, .app) catch return false) orelse return false;
     defer alloc.free(id);
     if (store.manager.isBusy(id) catch true) return false;
-    var peeked = store.manager.peek(alloc, id) catch return false;
-    defer peeked.deinit(alloc);
-    const state = peeked.state;
-    // A turn the person cancelled is not one to continue, even before a
-    // reopen ends it (D108).
-    if (state.open_turn != null) return !state.open_turn_cancelling;
-    const last = state.last_interrupted orelse return false;
-    return last.turn == state.last_turn and (last.reason == .crash or last.reason == .closed);
+    const found = readStoppedTurn(.{ .store = store, .id = id }, alloc) catch |err| {
+        debug_trace.logf("session", "event=interrupted_turn_unread session={s} err={s}", .{ id, @errorName(err) });
+        return false;
+    };
+    return found != null;
 }
 
 /// The sessions with an open v2 turn in this process, for the closer. Each
@@ -8737,105 +8736,145 @@ fn endsTurnUnfinished(events: []const sm.Event) bool {
 /// whole. Null when the newest turn did not stop that way, completed, or has
 /// no prompt. Each page goes back to `alloc` before the next.
 fn readStoppedTurn(src: Source, alloc: Allocator) !?Session.InterruptedRequest {
-    var found: Session.InterruptedRequest = .{ .record = null, .saved_ms = 0 };
-    var record_seen = false;
-    var has_prompt = false;
-    var marked_closed = false;
-    var yield_scan: YieldScan = .{};
-    // The newest end read, until the line before it shows whether its
-    // turn was superseded; the superseded turn passed over; the turn read.
-    var newest_end: ?sm.Body.Interrupted = null;
-    var passing: ?u64 = null;
-    var stopped: ?sm.Body.Interrupted = null;
-    var stale: Session.StaleRecord = .{};
+    var scan: StoppedTurnScan = .{};
     var from: sm.From = .end;
-    scan: while (true) {
+    while (true) {
         var page = try src.readTo(alloc, from, .backward, replay_page_lines);
         defer page.deinit();
         for (page.entries) |entry| {
             const body = entry.body orelse continue;
-            if (stale.ended != null) {
-                if (try stale.read(src, page.arena.allocator(), body)) break :scan;
-                continue;
-            }
-            if (stopped == null) {
-                if (passing) |turn| {
-                    if (body == .turn_started and body.turn_started.turn == turn) passing = null;
-                    continue;
-                }
-                if (newest_end) |ended| {
-                    newest_end = null;
-                    if (body == .item and std.mem.eql(u8, body.item.type, superseded_type)) {
-                        passing = ended.turn;
-                        continue;
-                    }
-                    switch (ended.reason) {
-                        .crash, .closed => {},
-                        .cancel, .failed => {
-                            stale.ended = ended;
-                            if (try stale.read(src, page.arena.allocator(), body)) break :scan;
-                            continue;
-                        },
-                    }
-                    stopped = ended;
-                } else switch (body) {
-                    .turn_interrupted => |ended| {
-                        newest_end = ended;
-                        continue;
-                    },
-                    .turn_committed, .turn_started => return null,
-                    // The newest turn is still open, and the open's repair
-                    // ends it as a crash; its cancel's mark, read below,
-                    // would end it cancelled.
-                    .item => |piece| stopped = .{ .turn = piece.turn, .reason = .crash },
-                    .turn_cancelling => return null,
-                    else => continue,
-                }
-            }
-            switch (body) {
-                .turn_started => |started| if (started.turn == stopped.?.turn) break :scan,
-                // A turn the person cancelled ends cancelled, and nothing
-                // resumes it (D108).
-                .turn_cancelling => return null,
-                .item => |piece| {
-                    yield_scan.item(piece.type);
-                    if (found.saved_ms == 0) found.saved_ms = entry.ts_ms;
-                    if (std.mem.eql(u8, piece.type, itemType(.turn_completed).?)) return null;
-                    if (std.mem.eql(u8, piece.type, itemType(.user).?)) has_prompt = true;
-                    if (std.mem.eql(u8, piece.type, closing_type)) marked_closed = true;
-                    if (std.mem.eql(u8, piece.type, continued_type)) {
-                        found.crashes = continuedCrashes(page.arena.allocator(), try src.pieceData(page.arena.allocator(), piece));
-                    }
-                    if (record_seen or !std.mem.eql(u8, piece.type, recovery_type)) continue;
-                    record_seen = true;
-                    found.saved_ms = entry.ts_ms;
-                    found.record = parseRecoveryRecord(try src.pieceData(page.arena.allocator(), piece));
-                },
-                else => {},
+            switch (try scan.line(src, page.arena.allocator(), body, entry.ts_ms)) {
+                .more => {},
+                .read => return scan.result(src.id),
+                .none => return null,
             }
         }
         from = .{ .at = page.next orelse break };
     }
-    if (stale.ended) |ended| {
-        // The turn's end wins over a record saved in it: an end that took
-        // the session's lock between a close's save and its mark is a real
-        // end, so the record that save left clean is stale. Nothing
-        // resumes the turn, and no crash is counted
-        // (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
-        if (stale.record) |record| debug_trace.logf("session", "event=sessions_v2_stale_record_ignored session={s} turn={d} end={t} clean={}", .{ src.id, ended.turn, ended.reason, recovery_rules.closedCleanly(record) });
-        return null;
-    }
-    if (stopped == null or !has_prompt) return null;
-    found.yielded = yield_scan.yielded();
-    // A close marks the turn, or saves its request clean; a closed
-    // window ends it as closed.
-    const clean_close = if (found.record) |record| recovery_rules.closedCleanly(record) else false;
-    const closed = stopped.?.reason == .closed or marked_closed or clean_close;
-    found.closed = closed;
-    const stop: recovery_rules.Stop = if (found.yielded) .yield else if (closed) .close else .crash;
-    found.crashes = recovery_rules.crashesAfter(found.crashes, stop);
-    return found;
+    return scan.result(src.id);
 }
+
+/// What `readStoppedTurn` has read of a log, newest line first.
+const StoppedTurnScan = struct {
+    found: Session.InterruptedRequest = .{ .record = null, .saved_ms = 0 },
+    record_seen: bool = false,
+    has_prompt: bool = false,
+    marked_closed: bool = false,
+    yield_scan: YieldScan = .{},
+    /// The newest end read, until the line before it shows whether its
+    /// turn was superseded.
+    newest_end: ?sm.Body.Interrupted = null,
+    /// The superseded turn passed over.
+    passing: ?u64 = null,
+    /// The end of the turn read.
+    stopped: ?sm.Body.Interrupted = null,
+    stale: Session.StaleRecord = .{},
+
+    /// `more` reads on, `read` has the whole turn, and `none` knows that
+    /// nothing resumes it.
+    const Next = enum { more, read, none };
+
+    fn line(scan: *StoppedTurnScan, src: Source, a: Allocator, body: sm.Body, ts_ms: u64) !Next {
+        if (scan.stale.ended != null) return if (try scan.stale.read(src, a, body)) .read else .more;
+        if (scan.stopped == null) {
+            if (try scan.seek(src, a, body)) |next| return next;
+        }
+        return switch (body) {
+            .turn_started => |started| if (started.turn == scan.stopped.?.turn) .read else .more,
+            // A turn the person cancelled ends cancelled, and nothing
+            // resumes it (D108).
+            .turn_cancelling => .none,
+            .item => |piece| scan.item(src, a, piece, ts_ms),
+            else => .more,
+        };
+    }
+
+    /// Reads a line before the turn to read: a superseded turn's, or the
+    /// newest end. Null once `body` is a line of the turn to read.
+    fn seek(scan: *StoppedTurnScan, src: Source, a: Allocator, body: sm.Body) !?Next {
+        if (scan.passing) |turn| {
+            if (body == .turn_started and body.turn_started.turn == turn) scan.passing = null;
+            return .more;
+        }
+        if (scan.newest_end) |ended| return scan.beforeEnd(src, a, ended, body);
+        switch (body) {
+            .turn_interrupted => |ended| {
+                scan.newest_end = ended;
+                return .more;
+            },
+            .turn_committed, .turn_started, .turn_cancelling => return .none,
+            // The newest turn is still open, and the open's repair ends it
+            // as a crash; its cancel's mark, read later, would end it
+            // cancelled.
+            .item => |piece| {
+                scan.stopped = .{ .turn = piece.turn, .reason = .crash };
+                return null;
+            },
+            else => return .more,
+        }
+    }
+
+    /// Reads the line before the newest end `ended`: a superseded turn's
+    /// mark passes the turn over, an end by a cancel or a failure leaves
+    /// nothing to resume, and any other end is the turn's to read.
+    fn beforeEnd(scan: *StoppedTurnScan, src: Source, a: Allocator, ended: sm.Body.Interrupted, body: sm.Body) !?Next {
+        scan.newest_end = null;
+        if (body == .item and std.mem.eql(u8, body.item.type, superseded_type)) {
+            scan.passing = ended.turn;
+            return .more;
+        }
+        switch (ended.reason) {
+            .crash, .closed => {
+                scan.stopped = ended;
+                return null;
+            },
+            .cancel, .failed => {
+                scan.stale.ended = ended;
+                return if (try scan.stale.read(src, a, body)) .read else .more;
+            },
+        }
+    }
+
+    fn item(scan: *StoppedTurnScan, src: Source, a: Allocator, piece: sm.Body.Piece, ts_ms: u64) !Next {
+        scan.yield_scan.item(piece.type);
+        if (scan.found.saved_ms == 0) scan.found.saved_ms = ts_ms;
+        if (std.mem.eql(u8, piece.type, itemType(.turn_completed).?)) return .none;
+        if (std.mem.eql(u8, piece.type, itemType(.user).?)) scan.has_prompt = true;
+        if (std.mem.eql(u8, piece.type, closing_type)) scan.marked_closed = true;
+        if (std.mem.eql(u8, piece.type, continued_type)) {
+            scan.found.crashes = continuedCrashes(a, try src.pieceData(a, piece));
+        }
+        if (scan.record_seen or !std.mem.eql(u8, piece.type, recovery_type)) return .more;
+        scan.record_seen = true;
+        scan.found.saved_ms = ts_ms;
+        scan.found.record = parseRecoveryRecord(try src.pieceData(a, piece));
+        return .more;
+    }
+
+    /// The request the scan found in session `id`'s log.
+    fn result(scan: *StoppedTurnScan, id: []const u8) ?Session.InterruptedRequest {
+        if (scan.stale.ended) |ended| {
+            // The turn's end wins over a record saved in it: an end that
+            // took the session's lock between a close's save and its mark is
+            // a real end, so the record that save left clean is stale.
+            // Nothing resumes the turn, and no crash is counted
+            // (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
+            if (scan.stale.record) |record| debug_trace.logf("session", "event=sessions_v2_stale_record_ignored session={s} turn={d} end={t} clean={}", .{ id, ended.turn, ended.reason, recovery_rules.closedCleanly(record) });
+            return null;
+        }
+        const stopped = scan.stopped orelse return null;
+        if (!scan.has_prompt) return null;
+        var found = scan.found;
+        found.yielded = scan.yield_scan.yielded();
+        // A close marks the turn, or saves its request clean; a closed
+        // window ends it as closed.
+        const clean_close = if (found.record) |record| recovery_rules.closedCleanly(record) else false;
+        found.closed = stopped.reason == .closed or scan.marked_closed or clean_close;
+        const stop: recovery_rules.Stop = if (found.yielded) .yield else if (found.closed) .close else .crash;
+        found.crashes = recovery_rules.crashesAfter(found.crashes, stop);
+        return found;
+    }
+};
 
 /// Whether a turn ends in the yield marker. Feed its log entries newest
 /// first: the newest item decides, except a model-recovery status or the mark
@@ -11564,6 +11603,54 @@ test "an unfinished newest turn is interrupted unless another fx has the session
     try testing.expect(!hasInterruptedTurn(&t.store, testing.allocator, "/w"));
 }
 
+test "plain fx points at an interrupted turn exactly when a resume finds its request" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const closing: sm.Event = .{ .item = .{ .type = closing_type, .data = "{}" } };
+    const completed: sm.Event = .{ .item = .{ .type = itemType(.turn_completed).?, .data = "{}" } };
+    const superseded: sm.Event = .{ .item = .{ .type = superseded_type, .data = "{}" } };
+    const Case = struct {
+        workspace: []const u8,
+        /// The turn's prompt landed before fx died.
+        prompt: bool = true,
+        /// What the turn wrote after its start, or its prompt.
+        then: []const sm.Event = &.{},
+        /// A later launch tried to continue the turn and gave up.
+        superseded: bool = false,
+        interrupted: bool,
+    };
+    const cases = [_]Case{
+        .{ .workspace = "/crashed", .interrupted = true },
+        .{ .workspace = "/closed", .then = &.{closing}, .interrupted = true },
+        .{ .workspace = "/cancelled", .then = &.{.turn_cancelling}, .interrupted = false },
+        // A resume has no request to send again for these two.
+        .{ .workspace = "/no-prompt", .prompt = false, .then = &.{closing}, .interrupted = false },
+        .{ .workspace = "/completed", .then = &.{ closing, completed }, .interrupted = false },
+        // A failed continuation's turn is passed over, and the turn it
+        // tried to continue is still the one a resume finds.
+        .{ .workspace = "/superseded", .then = &.{closing}, .superseded = true, .interrupted = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.workspace});
+        const s = try Session.create(testing.allocator, &t.store, case.workspace, .app, testSeed(&model));
+        if (case.prompt) try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{}) else _ = try s.handle.append(&.{.turn_started});
+        if (case.then.len > 0) _ = try s.handle.append(case.then);
+        const id = try crashForId(s);
+        defer testing.allocator.free(id);
+        if (case.superseded) {
+            const again = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, case.workspace, .app);
+            defer again.close();
+            _ = try again.handle.append(&.{ .turn_started, superseded, .{ .turn_interrupted = .failed } });
+        }
+        try testing.expectEqual(case.interrupted, hasInterruptedTurn(&t.store, testing.allocator, case.workspace));
+        const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, case.workspace, .app);
+        defer r.close();
+        try testing.expectEqual(case.interrupted, (try r.interruptedRequest()) != null);
+    }
+}
+
 test "a cleared record leaves the turn resumable without one" {
     var t: TestHome = undefined;
     try t.init();
@@ -11857,6 +11944,8 @@ test "a child's turn reads as stopped by fx exactly when its resume finds the re
         // (`session_manager` `endReason`), and nothing resumes it.
         .{ .id = "1786460757753-cancel-after-clean-record", .events = &.{ .turn_started, user, try recordItem(a, true), .turn_cancelling }, .stopped = false },
         .{ .id = "1786460757753-cancel-after-yield", .events = &.{ .turn_started, user, yielded, .turn_cancelling }, .stopped = false },
+        // The cancel's mark still decides when a later item follows it.
+        .{ .id = "1786460757753-closing-after-cancel", .events = &.{ .turn_started, user, .turn_cancelling, closing }, .stopped = false },
         // A turn whose prompt never landed has no request to send again.
         .{ .id = "1786460757753-closing-no-prompt", .events = &.{ .turn_started, closing }, .stopped = false },
         // A turn that completed has nothing left to continue.
