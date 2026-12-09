@@ -2591,6 +2591,120 @@ fn concurrentRefreshCase(opts: struct { fail_after_joins: bool = false }) !void 
     try testing.expectEqualStrings("ya29.shared-new", w2.token.?);
 }
 
+test "a load that holds no account yet uses, and refreshes when due, only the account active under google-auth.lock" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    const seed: [dpop.seed_bytes]u8 = @splat(0x43);
+    const encoded_key = try dpop.encodeSecretKeyAlloc(alloc, try dpop.keyPairFromSeed(seed));
+    defer secret.zeroAndFree(alloc, encoded_key);
+    const Input = struct {
+        fn of(sub: []const u8, refresh_token: []const u8, access_token: []const u8, access_exp_s: i64, key: []const u8) google_session.AccountInput {
+            return .{
+                .subject = sub,
+                .email = "user@example.com",
+                .client_id = "test-client-id",
+                .refresh_token = refresh_token,
+                .refresh_token_expires_at_s = nowSeconds() + 86400,
+                .access_token = access_token,
+                .access_token_expires_at_s = access_exp_s,
+                .dpop_private_key = key,
+                .granted_scopes = &.{ "openid", required_scope },
+            };
+        }
+    };
+    const Probe = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        sent_b: std.atomic.Value(bool) = .init(false),
+        sent_other: std.atomic.Value(bool) = .init(false),
+        fn execute(raw: ?*anyopaque, a: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .seq_cst);
+            if (std.mem.find(u8, request.payload orelse "", "fxsentinel-load-refresh-B") != null) {
+                self.sent_b.store(true, .seq_cst);
+            } else {
+                self.sent_other.store(true, .seq_cst);
+            }
+            return .{
+                .disposition = .accepted,
+                .status = 200,
+                .body = try a.dupe(u8, "{\"access_token\":\"ya29.load-B-new\",\"expires_in\":3599}"),
+            };
+        }
+    };
+    const Worker = struct {
+        transport: oauth_transport.Provider,
+        access: ?Access = null,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.access = loadAccess(std.testing.allocator, self.transport, .if_needed, null) catch |err| {
+                self.err = err;
+                return;
+            };
+        }
+    };
+    const Case = struct { b_access_exp_s: i64, b_access: []const u8, sends: usize };
+    // B's token due, so the load refreshes B; and B's token live, so it adopts it.
+    const cases = [_]Case{
+        .{ .b_access_exp_s = nowSeconds() - 10, .b_access = "ya29.load-B-new", .sends = 1 },
+        .{ .b_access_exp_s = nowSeconds() + 3600, .b_access = "ya29.load-B-live", .sends = 0 },
+    };
+    for (cases) |case| {
+        {
+            var mutation = try google_session.beginMutation(alloc);
+            defer mutation.deinit(alloc);
+            var record = google_session.Record{};
+            defer record.deinit(alloc);
+            // A, active and due, so a load that read it would refresh A.
+            try record.upsertAccount(alloc, Input.of("sub-A", "1//fxsentinel-load-refresh-A", "ya29.load-A", nowSeconds() - 10, encoded_key), true);
+            try mutation.save(alloc, record);
+        }
+        var probe: Probe = .{};
+        var worker: Worker = .{ .transport = .{ .context = &probe, .execute_fn = Probe.execute } };
+        defer if (worker.access) |*access| access.deinit(alloc);
+
+        // Another fx holds google-auth.lock while it signs in B and makes it
+        // active; the load waits for the lock and holds no account until it
+        // reads the record inside it.
+        var other_fx = (try google_session.beginExistingMutation(alloc)).?;
+        var other_fx_holds = true;
+        defer if (other_fx_holds) other_fx.deinit(alloc);
+        var load_waits: std.Io.Event = .unset;
+        leased_lock.test_busy_event.store(&load_waits, .release);
+        defer leased_lock.test_busy_event.store(null, .release);
+        const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+        {
+            defer thread.join();
+            // Lets the load go on every way out, before the join.
+            defer if (other_fx_holds) {
+                other_fx.deinit(alloc);
+                other_fx_holds = false;
+            };
+            try testing.expect(testing_event.setInTime(&load_waits));
+            const record = &(other_fx.record orelse return error.TestExpectedSavedRecord);
+            const b_access = if (case.sends == 0) case.b_access else "ya29.load-B-due";
+            try record.upsertAccount(alloc, Input.of("sub-B", "1//fxsentinel-load-refresh-B", b_access, case.b_access_exp_s, encoded_key), true);
+            try other_fx.save(alloc, record.*);
+        }
+
+        try testing.expectEqual(@as(?anyerror, null), worker.err);
+        const access = worker.access orelse return error.TestExpectedAccess;
+        try testing.expectEqualStrings("sub-B", access.account_id);
+        try testing.expectEqualStrings(case.b_access, access.access_token);
+        try testing.expectEqual(case.sends, probe.calls.load(.seq_cst));
+        try testing.expectEqual(case.sends == 1, probe.sent_b.load(.seq_cst));
+        try testing.expect(!probe.sent_other.load(.seq_cst));
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqualStrings("sub-B", saved.active_account_sub.?);
+        try testing.expectEqualStrings("1//fxsentinel-load-refresh-A", saved.findAccount("sub-A").?.refresh_token);
+        try testing.expectEqualStrings("ya29.load-A", saved.findAccount("sub-A").?.access_token);
+        try testing.expectEqualStrings(case.b_access, saved.findAccount("sub-B").?.access_token);
+    }
+}
+
 test "Google revoke posts token without DPoP and deletes local tokens even when offline" {
     const alloc = testing.allocator;
     var home = try TestHome.init(alloc, &.{.{ e2e_revoke_url_env, "http://127.0.0.1:1/revoke" }});
