@@ -62,18 +62,19 @@ def passed_body(run_url: str, commit: str) -> str:
 
 
 def run_gh(args: Sequence[str], stdin: str | None) -> str:
+    command = " ".join(args[:2])
     try:
         completed = child_process.run(
             ["gh", *args], timeout_s=GH_SECONDS, input=stdin, text=True, check=True
         )
     except subprocess.TimeoutExpired:
-        raise ReleaseDryRunError(f"gh {args[0]} did not finish in {GH_SECONDS} s") from None
+        raise ReleaseDryRunError(f"gh {command} did not finish in {GH_SECONDS} s") from None
     except OSError as error:
-        raise ReleaseDryRunError(f"cannot run gh {args[0]}: {error.strerror or error}") from None
+        raise ReleaseDryRunError(f"cannot run gh {command}: {error.strerror or error}") from None
     except subprocess.CalledProcessError as error:
         reason = (error.stderr or "").strip()
         raise ReleaseDryRunError(
-            f"gh {args[0]} failed with status {error.returncode}" + (f": {reason}" if reason else "")
+            f"gh {command} failed with status {error.returncode}" + (f": {reason}" if reason else "")
         ) from None
     return completed.stdout
 
@@ -86,9 +87,13 @@ def open_issue_number(repo: str, gh: GhRunner) -> int | None:
         ],
         None,
     )
-    for issue in json.loads(listed or "[]"):
-        if issue["title"] == ISSUE_TITLE:
-            return int(issue["number"])
+    try:
+        issues = json.loads(listed or "[]")
+        for issue in issues:
+            if issue["title"] == ISSUE_TITLE:
+                return int(issue["number"])
+    except (json.JSONDecodeError, TypeError, KeyError, ValueError):
+        raise ReleaseDryRunError("gh issue list did not return a list of issues") from None
     return None
 
 

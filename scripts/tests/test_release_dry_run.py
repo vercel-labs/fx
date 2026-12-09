@@ -5,6 +5,8 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import unittest
 from unittest import mock
 
@@ -118,6 +120,23 @@ class ReportTests(unittest.TestCase):
         self.assertEqual([], calls)
 
 
+class GhErrorTests(unittest.TestCase):
+    def test_a_list_that_is_not_issues_is_an_error_not_a_traceback(self) -> None:
+        for listed in ("not json", '{"number": 1}', '["text"]', '[{"title": "x"}, {"number": 1}]'):
+            with self.subTest(listed):
+                with self.assertRaisesRegex(ReleaseDryRunError, "gh issue list did not return"):
+                    report(
+                        {**PASSED, "package-linux": {"result": "failure"}},
+                        repo="r", run_url="u", commit="c", gh=lambda args, stdin: listed,
+                    )
+
+    def test_a_failed_gh_names_its_subcommand(self) -> None:
+        failed = subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 403")
+        with mock.patch.object(release_dry_run.child_process, "run", side_effect=failed):
+            with self.assertRaisesRegex(ReleaseDryRunError, "^gh issue close failed with status 1: HTTP 403$"):
+                release_dry_run.run_gh(["issue", "close", "9"], None)
+
+
 class MainTests(unittest.TestCase):
     def run_main(self, needs: str | None) -> tuple[int, str]:
         env = {} if needs is None else {"NEEDS": needs}
@@ -163,6 +182,7 @@ class TriggerAndSafetyTests(unittest.TestCase):
         for forbidden in (
             "secrets.", "embed-google-client-secret", "git push", "git tag", "gh release",
             "action-gh-release", "npm publish", "blob.vercel-storage.com", "sign-and-notarize",
+            "secrets: inherit",
         ):
             with self.subTest(forbidden):
                 self.assertNotIn(forbidden, workflow)
@@ -214,6 +234,18 @@ class ReleaseParityTests(unittest.TestCase):
         runs_on = re.compile(r"(?m)^    runs-on: (.*)$")
         self.assertEqual(runs_on.search(theirs).group(1), runs_on.search(ours).group(1))
 
+    def test_each_candidate_is_smoke_tested(self) -> None:
+        workflow = dry_run()
+        for job, step, binary in (
+            ("package-linux", "Smoke-test the candidate", '"$RUNNER_TEMP/fx-pgso/candidate/fx"'),
+            ("check-macos-arm64", "Smoke-test the unsigned candidate", '"$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'),
+            ("build-macos-x86_64", "Smoke-test the unsigned Intel binary", "./zig-out/bin/fx"),
+        ):
+            with self.subTest(job):
+                text = workflow_step(workflow_job(workflow, job), f"      - name: {step}\n")
+                self.assertTrue(has_line(text, f"{binary} --version"))
+                self.assertTrue(has_line(text, f"{binary} help >/dev/null"))
+
     def test_report_needs_every_job_and_reports_only_on_main(self) -> None:
         jobs = workflow_jobs(dry_run())
         body = jobs["report"]
@@ -224,6 +256,46 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertTrue(has_line(body, "if: always() && github.ref == 'refs/heads/main'", "    "))
         self.assertIn("NEEDS: ${{ toJSON(needs) }}", body)
         self.assertIn("python3 -m scripts.release_dry_run report", body)
+
+
+BENCH_PATH = WORKFLOWS / "bench.yml"
+
+
+@unittest.skipIf(shutil.which("jq") is None, "jq is not installed")
+class BenchControlTests(unittest.TestCase):
+    """bench.yml's PGSO comparison takes a main control from the PGSO workflow,
+    Release, or the dry run, which is now the PGSO workflows' nightly run."""
+
+    def accepts(self, lane: str, run: dict[str, object]) -> bool:
+        step = workflow_step(BENCH_PATH.read_text(encoding="utf-8"), "      - name: Resolve immutable qualified artifacts\n")
+        program = re.search(r"jq -e --arg repo \"\$GITHUB_REPOSITORY\" --arg lane \"\$lane\" '(.*?)'", step, re.S)
+        self.assertIsNotNone(program)
+        base = {
+            "status": "completed", "conclusion": "success", "head_branch": "main",
+            "repository": {"full_name": "vercel-labs/fx"}, "head_repository": {"full_name": "vercel-labs/fx"},
+        }
+        result = subprocess.run(
+            ["jq", "-e", "--arg", "repo", "vercel-labs/fx", "--arg", "lane", lane, program.group(1)],
+            input=json.dumps({**base, **run}), capture_output=True, text=True, timeout=30,
+        )
+        return result.returncode == 0
+
+    def test_a_nightly_dry_run_on_main_is_a_control(self) -> None:
+        for event in ("schedule", "workflow_dispatch"):
+            with self.subTest(event):
+                self.assertTrue(self.accepts("control", {"path": ".github/workflows/release-dry-run.yml", "event": event}))
+
+    def test_a_dry_run_is_never_a_candidate_or_a_control_off_main(self) -> None:
+        dry = {"path": ".github/workflows/release-dry-run.yml", "event": "schedule"}
+        self.assertFalse(self.accepts("candidate", dry))
+        self.assertFalse(self.accepts("control", {**dry, "head_branch": "fazxes/x"}))
+        self.assertFalse(self.accepts("control", {**dry, "event": "push"}))
+        self.assertFalse(self.accepts("control", {**dry, "conclusion": "failure"}))
+
+    def test_the_other_sources_still_work(self) -> None:
+        self.assertTrue(self.accepts("candidate", {"path": ".github/workflows/pgso-macos-arm64.yml", "event": "workflow_dispatch"}))
+        self.assertTrue(self.accepts("control", {"path": ".github/workflows/release.yml", "event": "push"}))
+        self.assertFalse(self.accepts("candidate", {"path": ".github/workflows/release.yml", "event": "push"}))
 
 
 class CiTests(unittest.TestCase):
