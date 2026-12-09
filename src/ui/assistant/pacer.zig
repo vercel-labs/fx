@@ -139,19 +139,23 @@ fn revealSteps(
     return revealPlan(backlog, rate_steps_per_s, tick_elapsed_ns, finish_remaining_ns, 0).steps;
 }
 
-/// An SGR parameter's value, as a terminal reads it: the digits before any
-/// colon subparameter, with no digits read as 0, and a value too large for a
-/// parameter read as the largest, which no code uses.
+/// An SGR parameter's value, as a terminal reads it: no digits read as 0,
+/// and a value too large for a parameter read as the largest, which no code
+/// uses. A parameter with colon subparameters reads whole
+/// (`SgrState.applySubparameters`).
 fn sgrParameterValue(param: []const u8) u16 {
-    const head = param[0 .. std.mem.findScalar(u8, param, ':') orelse param.len];
-    if (head.len == 0) return 0;
-    return std.fmt.parseUnsigned(u16, head, 10) catch std.math.maxInt(u16);
+    if (param.len == 0) return 0;
+    return std.fmt.parseUnsigned(u16, param, 10) catch std.math.maxInt(u16);
 }
+
+/// The most colon-separated parts tmux 3.6 reads in one SGR parameter; it
+/// ignores a parameter with more (`input_csi_dispatch_sgr_colon`).
+const max_sgr_subparameters: usize = 7;
 
 pub const SgrState = struct {
     /// The tracked foreground open. Theme-owned slots re-resolve at restore
     /// time so live theme flips retint mid-stream; anything else restores
-    /// with its original bytes.
+    /// its own color parameters.
     const Foreground = enum { none, inline_code, link, other };
 
     /// The attributes, by field name, with the code that turns each on.
@@ -166,6 +170,55 @@ pub const SgrState = struct {
         .{ "strike", "\x1b[9m" },
     };
 
+    /// The most bytes `writeOpens` writes: every attribute's open, then a
+    /// foreground and a background open of at most
+    /// `shared_theme.max_restorable_open_bytes` each.
+    pub const max_opens_bytes: usize = blk: {
+        var total: usize = 2 * shared_theme.max_restorable_open_bytes;
+        for (attribute_opens) |attribute| total += attribute[1].len;
+        break :blk total;
+    };
+
+    /// A color the text set: the open of its own parameters, which a restore
+    /// writes, so an attribute the same SGR set never comes back with it;
+    /// and the SGR that set it, kept when it is no longer than a theme slot
+    /// can be, which a live theme flip looks up in the flip's map as the
+    /// transcript looks up the text already shown (`retint`).
+    const Color = struct {
+        open_buf: [shared_theme.max_restorable_open_bytes]u8 = undefined,
+        open_len: u8 = 0,
+        escape_buf: [shared_theme.max_slot_escape_bytes]u8 = undefined,
+        escape_len: u8 = 0,
+
+        fn isSet(self: *const Color) bool {
+            return self.open_len > 0;
+        }
+
+        fn open(self: *const Color) []const u8 {
+            return self.open_buf[0..self.open_len];
+        }
+
+        fn escape(self: *const Color) []const u8 {
+            return self.escape_buf[0..self.escape_len];
+        }
+
+        /// Keeps the color that `parameters`, its own parameters in
+        /// `sequence`, set. False, and no color, when it has none or its
+        /// open is too long to restore, so a row never opens a color its
+        /// text did not set.
+        fn set(self: *Color, parameters: []const u8, sequence: []const u8) bool {
+            self.* = .{};
+            if (parameters.len == 0) return false;
+            const bytes = std.mem.print(&self.open_buf, "\x1b[{s}m", .{parameters}) catch return false;
+            self.open_len = @intCast(bytes.len);
+            if (sequence.len <= self.escape_buf.len) {
+                @memcpy(self.escape_buf[0..sequence.len], sequence);
+                self.escape_len = @intCast(sequence.len);
+            }
+            return true;
+        }
+    };
+
     bold: bool = false,
     dim: bool = false,
     italic: bool = false,
@@ -175,8 +228,9 @@ pub const SgrState = struct {
     conceal: bool = false,
     strike: bool = false,
     fg: Foreground = .none,
-    fg_buf: [shared_theme.max_restorable_open_bytes]u8 = undefined,
-    fg_len: u8 = 0,
+    /// The foreground when it is `other`.
+    fg_color: Color = .{},
+    bg: Color = .{},
     /// Whether the text opened the tracked slot with the slot's whole
     /// escape, so the slot's own attributes are the text's too and restore
     /// with it (`writeSlotOpens`). A text that opened only the slot's color
@@ -199,7 +253,7 @@ pub const SgrState = struct {
         inline for (attribute_opens) |attribute| {
             if (@field(self, attribute[0])) return true;
         }
-        return self.fg != .none;
+        return self.fg != .none or self.bg.isSet();
     }
 
     /// Update based on a complete ANSI sequence (including `\x1b[` prefix and
@@ -207,34 +261,58 @@ pub const SgrState = struct {
     /// (cursor moves, erasures, etc.) do not confuse the tracker.
     pub fn apply(self: *SgrState, seq: []const u8) void {
         const body = sgrBody(seq) orelse return;
-        switch (self.applyParameters(body)) {
+        const changes = self.applyParameters(body);
+        switch (changes.foreground) {
             .kept, .ended => {},
             .set => |parameters| self.setForeground(parameters, seq),
         }
+        switch (changes.background) {
+            .kept, .ended => {},
+            .set => |parameters| _ = self.bg.set(parameters, seq),
+        }
     }
 
-    /// What an SGR did to the foreground: left it, ended it, or set it to
-    /// its own color parameters.
-    const ForegroundChange = union(enum) { kept, ended, set: []const u8 };
+    /// What an SGR did to a color: left it, ended it, or set it to its own
+    /// color parameters.
+    const ColorChange = union(enum) {
+        kept,
+        ended,
+        set: []const u8,
 
-    /// Applies `body`, an SGR's parameters, to the attributes, and returns
-    /// what it did to the foreground, which the caller tracks.
-    fn applyParameters(self: *SgrState, body: []const u8) ForegroundChange {
+        /// The color parameters after this change to `current`.
+        fn after(change: ColorChange, current: []const u8) []const u8 {
+            return switch (change) {
+                .kept => current,
+                .ended => "",
+                .set => |parameters| parameters,
+            };
+        }
+    };
+
+    const ColorChanges = struct { foreground: ColorChange = .kept, background: ColorChange = .kept };
+
+    /// Applies `body`, an SGR's parameters, to the attributes, ends the
+    /// colors it ends, and returns what it did to the foreground and the
+    /// background, whose new colors the caller tracks.
+    fn applyParameters(self: *SgrState, body: []const u8) ColorChanges {
         // Each parameter in order, by its value, as a terminal reads it: 0
         // or an empty one resets, so `ESC[00m` and `ESC[;m` do, and an off
         // code turns its style off in a multi-parameter SGR too, such as the
         // 22 of `ESC[22;39m`. A color's parameters are not attributes, and
-        // the foreground keeps only its own, so restoring it never turns on
-        // an attribute the same SGR set and a later one ended.
-        var change: ForegroundChange = .kept;
+        // a color keeps only its own, so restoring it never turns on an
+        // attribute the same SGR set and a later one ended.
+        var changes: ColorChanges = .{};
         var params = std.mem.splitScalar(u8, body, ';');
-        var index: usize = 0;
-        while (params.next()) |param| : (index += 1) {
+        while (params.next()) |param| {
+            if (std.mem.findScalar(u8, param, ':') != null) {
+                self.applySubparameters(param, &changes);
+                continue;
+            }
             const value = sgrParameterValue(param);
             switch (value) {
                 0 => {
                     self.* = .{};
-                    change = .ended;
+                    changes = .{ .foreground = .ended, .background = .ended };
                 },
                 1 => self.bold = true,
                 2 => self.dim = true,
@@ -274,39 +352,101 @@ pub const SgrState = struct {
                     self.strike = false;
                     self.ended_since_foreground.strike = true;
                 },
-                30...37, 90...97 => {
-                    change = .{ .set = param };
-                    self.ended_since_foreground = .{};
-                },
+                30...37, 90...97 => self.setColor(38, param, &changes),
                 39 => {
                     self.fg = .none;
-                    change = .ended;
+                    changes.foreground = .ended;
+                },
+                40...47, 100...107 => self.setColor(48, param, &changes),
+                49 => {
+                    self.bg = .{};
+                    changes.background = .ended;
                 },
                 38, 48, 58 => {
-                    // The colon form holds its own operands. `38;5;N` and
-                    // `38;2;R;G;B` take theirs when that many follow; any
-                    // other form is the introducer alone, which sets no
-                    // color, and the parameters after it count on their own
-                    // (`vt_emulator.Grid.extendedColorAt`).
+                    // `38;5;N` and `38;2;R;G;B` take their operands when that
+                    // many follow; any other form is the introducer alone,
+                    // which sets no color, and the parameters after it count
+                    // on their own (`vt_emulator.Grid.extendedColorAt`).
+                    const operands = semicolonColorOperands(params.rest());
+                    if (operands == 0) continue;
                     var color = param;
-                    if (std.mem.findScalar(u8, param, ':') == null) {
-                        const operands = semicolonColorOperands(params.rest());
-                        if (operands == 0) continue;
-                        for (0..operands) |_| {
-                            const operand = params.next().?;
-                            color = body[@intFromPtr(param.ptr) - @intFromPtr(body.ptr) .. @intFromPtr(operand.ptr) - @intFromPtr(body.ptr) + operand.len];
-                            index += 1;
-                        }
+                    for (0..operands) |_| {
+                        const operand = params.next().?;
+                        color = body[@intFromPtr(param.ptr) - @intFromPtr(body.ptr) .. @intFromPtr(operand.ptr) - @intFromPtr(body.ptr) + operand.len];
                     }
-                    if (value == 38) {
-                        change = .{ .set = color };
-                        self.ended_since_foreground = .{};
-                    }
+                    self.setColor(value, color, &changes);
                 },
                 else => {},
             }
         }
-        return change;
+        return changes;
+    }
+
+    /// Applies `param`, one parameter with colon subparameters, as tmux 3.6
+    /// reads one (`input_csi_dispatch_sgr_colon`), and as T.416 and xterm
+    /// define the underline form: `4:0` turns underline off, and `4:1` to
+    /// `4:5` turn a style of it on. `38:5:N` sets the foreground, and so
+    /// does `38:2:R:G:B` with each value up to 255, alone or after a color
+    /// space (`38:2:S:R:G:B`); the `48` forms set the background. Any other
+    /// form, such as `38:5`, `38:2:1:2`, or `1:0`, more than
+    /// `max_sgr_subparameters` parts, or a part too large to read changes
+    /// nothing, so a terminal that ignores it and the restore agree.
+    fn applySubparameters(self: *SgrState, param: []const u8, changes: *ColorChanges) void {
+        // An empty part is null, as tmux reads it.
+        var parts: [max_sgr_subparameters]?u31 = undefined;
+        var count: usize = 0;
+        var split = std.mem.splitScalar(u8, param, ':');
+        while (split.next()) |part| {
+            if (count == parts.len) return;
+            parts[count] = if (part.len == 0) null else std.fmt.parseUnsigned(u31, part, 10) catch return;
+            count += 1;
+        }
+        const introducer = parts[0] orelse return;
+        switch (introducer) {
+            4 => {
+                if (count != 2) return;
+                switch (parts[1] orelse return) {
+                    0 => {
+                        self.underline = false;
+                        self.ended_since_foreground.underline = true;
+                    },
+                    1...5 => self.underline = true,
+                    else => {},
+                }
+            },
+            38, 48, 58 => {
+                if (count < 3) return;
+                switch (parts[1] orelse return) {
+                    // tmux reads an empty or too large index as the default
+                    // color, so the restore writes it as it came.
+                    5 => {},
+                    2 => {
+                        const first_value: usize = if (count == 5) 2 else 3;
+                        if (count < first_value + 3) return;
+                        for (parts[first_value .. first_value + 3]) |part| {
+                            if ((part orelse return) > 255) return;
+                        }
+                    },
+                    else => return,
+                }
+                self.setColor(introducer, param, changes);
+            },
+            else => {},
+        }
+    }
+
+    /// Records that the color `introducer` names, 38 for the foreground and
+    /// 48 for the background, takes `parameters`. A 58 underline color is
+    /// not tracked.
+    fn setColor(self: *SgrState, introducer: u32, parameters: []const u8, changes: *ColorChanges) void {
+        switch (introducer) {
+            38 => {
+                changes.foreground = .{ .set = parameters };
+                self.ended_since_foreground = .{};
+            },
+            48 => changes.background = .{ .set = parameters },
+            else => {},
+        }
     }
 
     /// Tracks the foreground that `parameters`, the color parameters of
@@ -329,29 +469,44 @@ pub const SgrState = struct {
             return;
         }
         self.slot_whole = false;
-        var open: [shared_theme.max_restorable_open_bytes]u8 = undefined;
-        const bytes = std.mem.print(&open, "\x1b[{s}m", .{parameters}) catch {
-            self.fg = .none;
-            return;
-        };
-        var color: [shared_theme.max_restorable_open_bytes]u8 = undefined;
-        if (std.mem.eql(u8, bytes, readSlot(theme.inline_code_open, &color).color)) {
+        if (std.mem.eql(u8, parameters, readSlot(theme.inline_code_open).foreground)) {
             self.fg = .inline_code;
-        } else if (std.mem.eql(u8, bytes, readSlot(theme.link_style, &color).color)) {
+        } else if (std.mem.eql(u8, parameters, readSlot(theme.link_style).foreground)) {
             self.fg = .link;
         } else {
-            @memcpy(self.fg_buf[0..bytes.len], bytes);
-            self.fg_len = @intCast(bytes.len);
-            self.fg = .other;
+            self.fg = if (self.fg_color.set(parameters, sequence)) .other else .none;
+        }
+    }
+
+    /// Takes, for a foreground that is no inline code or link slot and for
+    /// the background, the color of the escape that the SGR which set it
+    /// maps to in `map`, a live theme flip's (`theme_retint.tokens`), as the
+    /// transcript retints the text already shown. It takes only the color,
+    /// so a flip into a style that also sets bold turns no bold on. Inline
+    /// code and link foregrounds re-resolve from the active theme at restore
+    /// time.
+    fn retint(self: *SgrState, map: []const theme_retint.Token) void {
+        if (self.fg == .other) {
+            if (theme_retint.mapped(self.fg_color.escape(), map)) |next| {
+                if (!self.fg_color.set(readSlot(next).foreground, next)) {
+                    debug_trace.logf("pacer", "theme_retint_dropped_restore_color channel=foreground bytes={d}", .{next.len});
+                    self.fg = .none;
+                }
+            }
+        }
+        if (self.bg.isSet()) {
+            if (theme_retint.mapped(self.bg.escape(), map)) |next| {
+                if (!self.bg.set(readSlot(next).background, next)) {
+                    debug_trace.logf("pacer", "theme_retint_dropped_restore_color channel=background bytes={d}", .{next.len});
+                }
+            }
         }
     }
 
     /// Serialize open codes for the currently-active attributes into `buf`.
-    /// Returns the number of bytes written. The caller sizes `buf` for the
-    /// eight 4-byte attribute opens plus the active foreground open (bounded
-    /// at `shared_theme.max_restorable_open_bytes`); an oversized open is
-    /// truncated by the bounds check, degrading restore to pre-fix behavior
-    /// rather than corrupting the frame.
+    /// Returns the number of bytes written. The caller sizes `buf` with
+    /// `max_opens_bytes`; an open that does not fit is left out rather than
+    /// cut, so the frame never holds a partial escape.
     pub fn writeOpens(self: SgrState, buf: []u8) usize {
         var n: usize = 0;
         inline for (attribute_opens) |attribute| {
@@ -361,8 +516,9 @@ pub const SgrState = struct {
             .none => {},
             .inline_code => n += self.writeSlotOpens(shared_theme.current().inline_code_open, buf[n..]),
             .link => n += self.writeSlotOpens(shared_theme.current().link_style, buf[n..]),
-            .other => appendOpen(buf, &n, self.fg_buf[0..self.fg_len]),
+            .other => appendOpen(buf, &n, self.fg_color.open()),
         }
+        appendOpen(buf, &n, self.bg.open());
         return n;
     }
 
@@ -372,13 +528,15 @@ pub const SgrState = struct {
     /// opened, then its color; when the text opened only the slot's color,
     /// the color alone. So an attribute-only slot still restores, an
     /// attribute that the slot sets and the text ended stays off, and one
-    /// that the text never set stays off too.
+    /// that the text never set stays off too. The slot's background restores
+    /// as the text's own (`bg`).
     fn writeSlotOpens(self: SgrState, style: []const u8, buf: []u8) usize {
-        var color: [shared_theme.max_restorable_open_bytes]u8 = undefined;
-        const slot = readSlot(style, &color);
+        const slot = readSlot(style);
+        var open: [shared_theme.max_restorable_open_bytes]u8 = undefined;
+        const color = if (slot.foreground.len == 0) "" else std.mem.print(&open, "\x1b[{s}m", .{slot.foreground}) catch "";
         if (!self.slot_whole) {
             var n: usize = 0;
-            appendOpen(buf, &n, slot.color);
+            appendOpen(buf, &n, color);
             return n;
         }
         var missing: SgrState = .{};
@@ -387,31 +545,30 @@ pub const SgrState = struct {
             @field(missing, name) = @field(slot.attributes, name) and !@field(self, name) and !@field(self.ended_since_foreground, name);
         }
         var n = missing.writeOpens(buf);
-        appendOpen(buf, &n, slot.color);
+        appendOpen(buf, &n, color);
         return n;
     }
 
-    /// What `style`, a theme slot's escapes, sets: its attributes, and its
-    /// foreground open built from its own color parameters as
-    /// `setForeground` builds one, `ESC[38;5;141m` for `ESC[1;38;5;141m`.
-    /// The color is empty when the slot sets none; both are empty when one
-    /// of its escapes is no SGR.
-    fn readSlot(style: []const u8, buf: *[shared_theme.max_restorable_open_bytes]u8) struct { attributes: SgrState, color: []const u8 } {
-        var scratch: SgrState = .{};
-        var foreground: ?[]const u8 = null;
+    /// What a theme slot's escapes set: its attributes, and the parameters
+    /// of its foreground and background colors, `38;5;141` for the
+    /// foreground of `ESC[1;38;5;141m`, empty for a color it does not set.
+    const Slot = struct { attributes: SgrState = .{}, foreground: []const u8 = "", background: []const u8 = "" };
+
+    /// What `style`, a theme slot's escapes, sets, read as `apply` reads
+    /// them. All empty when one of its escapes is no SGR. The color
+    /// parameters point into `style`.
+    fn readSlot(style: []const u8) Slot {
+        var slot: Slot = .{};
         var index: usize = 0;
         while (index < style.len) {
-            const end = (std.mem.findScalarPos(u8, style, index, 'm') orelse return .{ .attributes = .{}, .color = "" }) + 1;
-            const body = sgrBody(style[index..end]) orelse return .{ .attributes = .{}, .color = "" };
-            switch (scratch.applyParameters(body)) {
-                .kept => {},
-                .ended => foreground = null,
-                .set => |parameters| foreground = parameters,
-            }
+            const end = (std.mem.findScalarPos(u8, style, index, 'm') orelse return .{}) + 1;
+            const body = sgrBody(style[index..end]) orelse return .{};
+            const changes = slot.attributes.applyParameters(body);
+            slot.foreground = changes.foreground.after(slot.foreground);
+            slot.background = changes.background.after(slot.background);
             index = end;
         }
-        const parameters = foreground orelse return .{ .attributes = scratch, .color = "" };
-        return .{ .attributes = scratch, .color = std.mem.print(buf, "\x1b[{s}m", .{parameters}) catch "" };
+        return slot;
     }
 
     fn appendOpen(dst: []u8, pos: *usize, src: []const u8) void {
@@ -658,19 +815,7 @@ pub const AssistantPacer = struct {
             if (replacement.len != old_len) self.retargetTailToPending();
         }
 
-        // Inline code and link opens re-emit from the active theme at restore
-        // time; another theme color restores with its saved bytes.
-        if (self.sgr.fg == .other) {
-            if (theme_retint.mapped(self.sgr.fg_buf[0..self.sgr.fg_len], tokens)) |next| {
-                if (next.len <= self.sgr.fg_buf.len) {
-                    @memcpy(self.sgr.fg_buf[0..next.len], next);
-                    self.sgr.fg_len = @intCast(next.len);
-                } else {
-                    debug_trace.logf("pacer", "theme_retint_dropped_restore_color bytes={d} reason=too_long", .{next.len});
-                    self.sgr.fg = .none;
-                }
-            }
-        }
+        self.sgr.retint(tokens);
     }
 
     pub fn deferFinish(self: *AssistantPacer, presentation: DeferredPresentation) bool {
@@ -1068,8 +1213,8 @@ pub const AssistantPacer = struct {
 
         // Restore tracked SGR state because other renderers may reset it between ticks.
         if (self.sgr.isActive()) {
-            var prefix_buf: [96]u8 = undefined;
             const reset = "\x1b[0m";
+            var prefix_buf: [reset.len + SgrState.max_opens_bytes]u8 = undefined;
             @memcpy(prefix_buf[0..reset.len], reset);
             const opens_len = self.sgr.writeOpens(prefix_buf[reset.len..]);
             try cb.emit_fn(cb.emit_ctx, prefix_buf[0 .. reset.len + opens_len]);
@@ -2189,6 +2334,161 @@ test "a link that a theme change gives a slot with no color restores its attribu
     defer alloc.free(emitted);
     try std.testing.expect(std.mem.find(u8, emitted, "\x1b[1mB") != null);
     try std.testing.expect(std.mem.find(u8, emitted, "141") == null);
+}
+
+test "a background restores with its own parameters until the text ends it" {
+    // From #4835's review: the restore wrote only the attributes and the
+    // foreground, so a theme's inline code or link background, which the
+    // slot's whole escape used to bring back, was lost on every pacer emit
+    // and wrapped row.
+    const alloc = std.testing.allocator;
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    var themed = shared_theme.fx_dark;
+    themed.inline_code_open = "\x1b[38;2;255;255;255;48;2;51;68;85m";
+    themed.link_style = "\x1b[4;38;5;75;48;5;236m";
+    shared_theme.activate(themed);
+    const Case = struct { opens: []const u8, want: []const u8, after_49: []const u8 };
+    for ([_]Case{
+        .{ .opens = themed.inline_code_open, .want = "\x1b[38;2;255;255;255m\x1b[48;2;51;68;85m", .after_49 = "\x1b[38;2;255;255;255m" },
+        .{ .opens = themed.link_style, .want = "\x1b[4m\x1b[38;5;75m\x1b[48;5;236m", .after_49 = "\x1b[4m\x1b[38;5;75m" },
+        .{ .opens = "\x1b[1;38;5;1;48;5;2m", .want = "\x1b[1m\x1b[38;5;1m\x1b[48;5;2m", .after_49 = "\x1b[1m\x1b[38;5;1m" },
+        .{ .opens = "\x1b[44m", .want = "\x1b[44m", .after_49 = "" },
+        .{ .opens = "\x1b[48:2:1:2:3m", .want = "\x1b[48:2:1:2:3m", .after_49 = "" },
+    }) |case| {
+        errdefer std.debug.print("opens {s}\n", .{case.opens[1..]});
+        var opens: [96]u8 = undefined;
+        var sgr: SgrState = .{};
+        sgr.apply(case.opens);
+        try std.testing.expectEqualStrings(case.want, opens[0..sgr.writeOpens(&opens)]);
+        sgr.apply("\x1b[49m");
+        try std.testing.expectEqualStrings(case.after_49, opens[0..sgr.writeOpens(&opens)]);
+        sgr.apply(case.opens);
+        sgr.apply("\x1b[0m");
+        try std.testing.expect(!sgr.isActive());
+    }
+
+    // The pacer's next emit opens the background again.
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    const first = try std.mem.concat(alloc, u8, &.{ themed.inline_code_open, "A" });
+    defer alloc.free(first);
+    try pacer.enqueue(alloc, first);
+    try pacer.tick(alloc, 0, cap.callbacks());
+    const shown = cap.emitted.items.len;
+    try pacer.enqueue(alloc, "B");
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+    try std.testing.expectEqualStrings("\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;51;68;85mB", cap.emitted.items[shown..]);
+}
+
+test "an attributed theme style retints on a live flip and restores only its color" {
+    // From #4835's review: the foreground kept only its color parameters,
+    // but a live theme flip still looked them up by each slot's whole
+    // escape, so a heading or keyword style that also sets bold kept the
+    // old color for the rest of the span; and a flip into a style that sets
+    // bold copied that whole escape, so the restore turned on a bold that
+    // the text never set or had ended.
+    const alloc = std.testing.allocator;
+    const Case = struct { slot: enum { heading, keyword }, before: []const u8, after: []const u8, first: []const u8, want: []const u8, old: []const u8 };
+    for ([_]Case{
+        .{ .slot = .heading, .before = "\x1b[1;38;2;0;255;0m", .after = "\x1b[1;38;2;255;0;0m", .first = "\x1b[1;38;2;0;255;0mA", .want = "\x1b[0m\x1b[1m\x1b[38;2;255;0;0mB", .old = "0;255;0" },
+        .{ .slot = .keyword, .before = "\x1b[1;38;2;130;210;206m", .after = "\x1b[1;38;2;1;2;3m", .first = "\x1b[1;38;2;130;210;206mA", .want = "\x1b[0m\x1b[1m\x1b[38;2;1;2;3mB", .old = "130;210;206" },
+        .{ .slot = .heading, .before = "\x1b[38;5;200m", .after = "\x1b[1;38;5;100m", .first = "\x1b[38;5;200mA", .want = "\x1b[0m\x1b[38;5;100mB", .old = "38;5;200" },
+        .{ .slot = .heading, .before = "\x1b[1;38;5;200m", .after = "\x1b[1;38;5;100m", .first = "\x1b[1;38;5;200mA\x1b[22m", .want = "\x1b[0m\x1b[38;5;100mB", .old = "38;5;200" },
+    }) |case| {
+        errdefer std.debug.print("{t} {s} -> {s}\n", .{ case.slot, case.before[1..], case.after[1..] });
+        var before = shared_theme.fx_dark;
+        var after = shared_theme.fx_light;
+        switch (case.slot) {
+            .heading => {
+                before.heading_open = case.before;
+                after.heading_open = case.after;
+            },
+            .keyword => {
+                before.syntax.keyword_style = case.before;
+                after.syntax.keyword_style = case.after;
+            },
+        }
+        const emitted = try emittedAfterLiveFlip(alloc, before, after, case.first);
+        defer alloc.free(emitted);
+        try std.testing.expectEqualStrings(case.want, emitted);
+        try std.testing.expect(std.mem.find(u8, emitted, case.old) == null);
+    }
+}
+
+test "a colon color form that a terminal ignores leaves the foreground" {
+    // From #4835's review: a colon parameter set the foreground to its own
+    // bytes whatever its form, so `ESC[38:5m` replaced red, and the next
+    // row opened no red where tmux kept it. tmux 3.6 applies a colon color
+    // only with an index after its 5, or three values up to 255 after its
+    // 2, alone or after a color space, in at most seven parts
+    // (`input_csi_dispatch_sgr_colon`), and ignores any other form whole.
+    const Case = struct { then: []const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .then = "\x1b[38:5m", .want = "\x1b[31m" },
+        .{ .then = "\x1b[38:m", .want = "\x1b[31m" },
+        .{ .then = "\x1b[38:2:1:2m", .want = "\x1b[31m" },
+        .{ .then = "\x1b[38:2:1:2:300m", .want = "\x1b[31m" },
+        .{ .then = "\x1b[38:2:9:1:2:3:4:5m", .want = "\x1b[31m" },
+        .{ .then = "\x1b[38:7:1m", .want = "\x1b[31m" },
+        .{ .then = "\x1b[38:2:99999999999:1:2:3m", .want = "\x1b[31m" },
+        // The forms tmux applies restore as written, so a terminal reads
+        // them again as it read them first: an empty or too large index is
+        // its default color.
+        .{ .then = "\x1b[38:5:1m", .want = "\x1b[38:5:1m" },
+        .{ .then = "\x1b[38:05:2m", .want = "\x1b[38:05:2m" },
+        .{ .then = "\x1b[38:5:m", .want = "\x1b[38:5:m" },
+        .{ .then = "\x1b[38:2:1:2:3m", .want = "\x1b[38:2:1:2:3m" },
+        .{ .then = "\x1b[38:2::1:2:3m", .want = "\x1b[38:2::1:2:3m" },
+        .{ .then = "\x1b[38:2:9:1:2:3:4m", .want = "\x1b[38:2:9:1:2:3:4m" },
+    }) |case| {
+        errdefer std.debug.print("then {s}\n", .{case.then[1..]});
+        var sgr: SgrState = .{};
+        sgr.apply("\x1b[31m");
+        sgr.apply(case.then);
+        var opens: [96]u8 = undefined;
+        try std.testing.expectEqualStrings(case.want, opens[0..sgr.writeOpens(&opens)]);
+    }
+}
+
+test "a colon underline or attribute form reads as a terminal reads it" {
+    // From #4835's review: a colon parameter read as the value before its
+    // colon, so `ESC[4:0m`, underline off in T.416, xterm, and tmux, turned
+    // underline on, and the next row opened it. tmux 3.6 reads `4:0` as
+    // off and `4:1` to `4:5` as an underline style, and ignores any other
+    // colon form whole, such as `4:6`, `4:0:0`, `0:1`, or `3:1`.
+    const Case = struct { opens: []const u8, then: []const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .opens = "\x1b[4;31m", .then = "\x1b[4:0m", .want = "\x1b[31m" },
+        .{ .opens = "\x1b[4m", .then = "\x1b[04:00m", .want = "" },
+        .{ .opens = "", .then = "\x1b[4:3m", .want = "\x1b[4m" },
+        .{ .opens = "\x1b[4m", .then = "\x1b[4:6m", .want = "\x1b[4m" },
+        .{ .opens = "\x1b[4m", .then = "\x1b[4:m", .want = "\x1b[4m" },
+        .{ .opens = "\x1b[4m", .then = "\x1b[4:0:0m", .want = "\x1b[4m" },
+        .{ .opens = "\x1b[1m", .then = "\x1b[0:1m", .want = "\x1b[1m" },
+        .{ .opens = "", .then = "\x1b[3:1m", .want = "" },
+    }) |case| {
+        errdefer std.debug.print("opens {s} then {s}\n", .{ case.opens[@min(1, case.opens.len)..], case.then[1..] });
+        var sgr: SgrState = .{};
+        if (case.opens.len > 0) sgr.apply(case.opens);
+        sgr.apply(case.then);
+        var opens: [96]u8 = undefined;
+        try std.testing.expectEqualStrings(case.want, opens[0..sgr.writeOpens(&opens)]);
+    }
+
+    // A slot that sets underline leaves it off once the text turned it off.
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    var underlined_link = shared_theme.fx_dark;
+    underlined_link.link_style = "\x1b[4;38;5;141m";
+    shared_theme.activate(underlined_link);
+    var sgr: SgrState = .{};
+    sgr.apply(underlined_link.link_style);
+    sgr.apply("\x1b[4:0m");
+    var opens: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b[38;5;141m", opens[0..sgr.writeOpens(&opens)]);
 }
 
 test "theme change retints queued custom inline code and links to their own colors" {
