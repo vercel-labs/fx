@@ -557,14 +557,18 @@ function captureFxProcessState(): string {
   try {
     return execFileSync("ps", ["-ww", "-axo", "pid,ppid,stat,etime,command"], {
       encoding: "utf8",
+      timeout: 10_000,
     }).split("\n").filter((line) =>
       line.includes("/zig-out/bin/fx") ||
       line.includes("mcp-modern-") ||
       line.includes("mcp-legacy-") ||
       line.includes("bun test")
     ).join("\n");
-  } catch {
-    return "process snapshot unavailable";
+  } catch (error) {
+    // A diagnostic for a failure already found, so it names why it has no
+    // snapshot, such as a ps that timed out, and never throws over that failure.
+    const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
+    return `process snapshot unavailable: ps ${code === "ETIMEDOUT" ? "did not answer (ETIMEDOUT)" : signal ? `ended by ${signal}` : `failed (${code ?? `exit status ${status}`})`}`;
   }
 }
 
