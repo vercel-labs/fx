@@ -34,6 +34,7 @@ test {
     _ = @import("builtins/skills.zig");
     _ = @import("builtins/tools.zig");
     _ = @import("core/agent/assistant_presentation.zig");
+    _ = @import("core/agent/event_queue.zig");
     _ = @import("core/agent/execution_memory.zig");
     _ = @import("core/agent/presentation/block_render.zig");
     _ = @import("core/agent/presentation/code_highlight.zig");
@@ -174,10 +175,10 @@ test {
     _ = @import("core/cli/agent_run_flags.zig");
     _ = @import("core/cli/cli_ask.zig");
     _ = @import("core/cli/cli_config.zig");
-    _ = @import("core/cli/cli_theme.zig");
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/cli/cli_surface.zig");
+    _ = @import("core/cli/cli_theme.zig");
     _ = @import("core/cli/completion.zig");
     _ = @import("core/cli/doctor_areas.zig");
     _ = @import("core/cli/doctor_child_status.zig");

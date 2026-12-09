@@ -4183,7 +4183,7 @@ test "empty assistant tail clear with idle pacer does not block provisional tool
     );
 
     try std.testing.expect(!app.pacer.hasPending());
-    try std.testing.expectEqual(@as(usize, 0), agent.worker.worker_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), agent.worker.worker_events.pending().len);
     try std.testing.expectEqual(@as(usize, 1), app.shell.notebook.entries.items.len);
 }
 
