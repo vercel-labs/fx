@@ -141,7 +141,7 @@ class ReportTests(unittest.TestCase):
 
 class GhErrorTests(unittest.TestCase):
     def test_a_list_that_is_not_issues_is_an_error_not_a_traceback(self) -> None:
-        for listed in ("not json", "{}", '{"number": 1}', '["text"]', '[{"title": "x"}, {"number": 1}]', "null"):
+        for listed in ("", "not json", "{}", '{"number": 1}', '["text"]', '[{"title": "x"}, {"number": 1}]', "null"):
             with self.subTest(listed):
                 with self.assertRaisesRegex(ReleaseDryRunError, "gh issue list did not return"):
                     report(

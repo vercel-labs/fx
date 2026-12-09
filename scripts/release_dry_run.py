@@ -93,7 +93,8 @@ def open_issue_numbers(repo: str, gh: GhRunner) -> list[int]:
         None,
     )
     try:
-        issues = json.loads(listed or "[]")
+        # gh prints [] when no issue matches, so empty output is a failed list.
+        issues = json.loads(listed)
         if not isinstance(issues, list):
             raise TypeError
         numbers = sorted(int(issue["number"]) for issue in issues if issue["title"] == ISSUE_TITLE)
