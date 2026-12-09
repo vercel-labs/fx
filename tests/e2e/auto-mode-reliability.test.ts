@@ -507,6 +507,45 @@ describe("lean auto mode reliability", () => {
     TIMEOUT * 2,
   );
 
+  // The #4550 deep review: a routine command that reloads the startup files
+  // was checked before its own reload and refused with exit 126 on every try.
+  test(
+    "a routine command that reloads the startup files runs after one review",
+    async () => {
+      const root = createIsolatedRoot();
+      writeFileSync(join(root.home, ".bash_profile"), "export FX_E2E_RELOADED=1\n");
+      writeFileSync(join(root.home, ".zshrc"), "export FX_E2E_RELOADED=1\n");
+      const reloadCall = (command: string, id: string) =>
+        fakeGatewayToolCall(id, "shell", {
+          request: { action: "run", command, profile: "user", reload: true, yield_time_ms: 30_000 },
+        });
+      const gateway = startGateway(
+        [
+          userCommandCall("which sh", "warmup_which"),
+          reloadCall("which sh", "reload_which"),
+          fakeGatewayFinalText("reloaded and ran"),
+        ],
+        [fakeGatewayPermissionDecision("clear", "reload_review")],
+      );
+
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Reload the shell and find sh."],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      const last = gateway.requests.at(-1)!.body as string;
+      expect(toolResultText(last, "warmup_which")).toContain('"exit_code":0');
+      // The reload call ran once its review cleared it.
+      const reloaded = toolResultText(last, "reload_which");
+      expect(reloaded).toContain('"exit_code":0');
+      expect(reloaded).toContain("/sh");
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.classifierRequests[0].body as string).toContain("which sh");
+    },
+    TIMEOUT * 2,
+  );
+
   test(
     "a configured safe command bypasses automatic review",
     async () => {

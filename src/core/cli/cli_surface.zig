@@ -18,6 +18,7 @@ const experiments = @import("../config/experiments.zig");
 const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const cli_config = @import("cli_config.zig");
+const cli_theme = @import("cli_theme.zig");
 const settings_messages = @import("settings_messages.zig");
 const settings_entries = @import("../config/settings_entries.zig");
 const settings_keys = @import("../config/settings_keys.zig");
@@ -35,6 +36,7 @@ const profiles = @import("../profiles/profiles.zig");
 const app_profile_runtime = @import("../app/app_profile_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
+const doctor_areas = @import("doctor_areas.zig");
 const doctor_probes = @import("doctor_probes.zig");
 const doctor_test_controls = @import("doctor_test_controls.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
@@ -123,6 +125,7 @@ pub const Command = union(enum) {
     replay: []const [:0]const u8,
     workspace: []const [:0]const u8,
     config: []const [:0]const u8,
+    theme: []const [:0]const u8,
     completion: []const [:0]const u8,
     unknown: []const u8,
 };
@@ -194,8 +197,25 @@ pub const LaunchModifiers = struct {
     /// `--instances <n>`: how many fx instances the host opens at startup,
     /// each with its own session.
     instances: ?usize = null,
+    /// `--control-dir <path>`: opt-in external control directory for an
+    /// interactive session. Owned.
+    control_dir: ?[]u8 = null,
+    /// `--control-key-fd <n>`: the inherited file descriptor fx reads the
+    /// control dir's signing key from, once, at startup.
+    control_key_fd: ?i32 = null,
+    /// What fx read from `control_key_fd`, read once before the app starts,
+    /// since an app start can run twice and the fd is closed after the read.
+    /// Owned; zeroed when freed.
+    control_key_input: ?[]u8 = null,
+    /// The launch flags again, as argv words (`--ask`, `--model=x`) in the
+    /// order given, for the restart in a session's folder (D112), which must
+    /// keep every choice of this launch. A relative `--add-dir` is made
+    /// absolute against the launch folder. `--instances` is left out: the
+    /// restart runs only when every other instance is closed. Owned.
+    relaunch_args: [][]u8 = &.{},
 
     pub fn deinit(self: *LaunchModifiers, alloc: Allocator) void {
+        freeArgs(alloc, self.relaunch_args);
         if (self.context_limit_overrides.len > 0) alloc.free(self.context_limit_overrides);
         if (self.tool_placement_overrides.len > 0) alloc.free(self.tool_placement_overrides);
         for (self.additional_directories) |path| alloc.free(path);
@@ -203,6 +223,11 @@ pub const LaunchModifiers = struct {
         if (self.model_override) |model| alloc.free(model);
         if (self.provider_order_override) |order| provider_order.free(alloc, order);
         if (self.profile_name) |name| alloc.free(name);
+        if (self.control_dir) |dir| alloc.free(dir);
+        if (self.control_key_input) |input| {
+            std.crypto.secureZero(u8, input);
+            alloc.free(input);
+        }
         self.* = .{};
     }
 
@@ -234,6 +259,41 @@ fn parseProviderOrderFlag(alloc: Allocator, raw: []const u8, previous: ?[][]cons
     };
     if (previous) |old| provider_order.free(alloc, old);
     return parsed;
+}
+
+/// Frees argv words that `LaunchModifiers.relaunch_args` owns.
+pub fn freeArgs(alloc: Allocator, args: []const []u8) void {
+    for (args) |arg| alloc.free(arg);
+    if (args.len > 0) alloc.free(args);
+}
+
+/// A copy of `args` that `freeArgs` frees. Caller owns it.
+pub fn dupeArgs(alloc: Allocator, args: []const []const u8) ![][]u8 {
+    if (args.len == 0) return &.{};
+    const copy = try alloc.alloc([]u8, args.len);
+    var filled: usize = 0;
+    errdefer {
+        for (copy[0..filled]) |arg| alloc.free(arg);
+        alloc.free(copy);
+    }
+    for (args) |arg| {
+        copy[filled] = try alloc.dupe(u8, arg);
+        filled += 1;
+    }
+    return copy;
+}
+
+/// One launch flag as one argv word: `--ask`, or `--model=x`, which keeps a
+/// value that starts with `-` from reading as a flag. A relative `--add-dir`
+/// joins `launch_folder`, when known. Caller owns the word.
+fn relaunchWord(alloc: Allocator, name: []const u8, value: ?[]const u8, add_dir: bool, launch_folder: ?[]const u8) ![]u8 {
+    const text = value orelse return alloc.dupe(u8, name);
+    if (add_dir and !std.Io.Dir.path.isAbsolute(text)) if (launch_folder) |folder| {
+        const absolute = try std.Io.Dir.path.join(alloc, &.{ folder, text });
+        defer alloc.free(absolute);
+        return std.mem.concat(alloc, u8, &.{ name, "=", absolute });
+    };
+    return std.mem.concat(alloc, u8, &.{ name, "=", text });
 }
 
 pub const InteractiveLaunch = struct {
@@ -654,6 +714,8 @@ const LaunchFlag = enum {
     yolo,
     profile,
     instances,
+    control_dir,
+    control_key_fd,
 };
 
 const launch_flag_ids = cli_flags.idTable(LaunchFlag, builtin_commands.launch_options);
@@ -691,7 +753,16 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
         if (modifiers.model_override) |model| alloc.free(model);
         if (modifiers.provider_order_override) |order| provider_order.free(alloc, order);
         if (modifiers.profile_name) |name| alloc.free(name);
+        if (modifiers.control_dir) |dir| alloc.free(dir);
     }
+
+    var relaunch_words: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (relaunch_words.items) |word| alloc.free(word);
+        relaunch_words.deinit(alloc);
+    }
+    var launch_folder: ?[]u8 = null;
+    defer if (launch_folder) |folder| alloc.free(folder);
 
     var prompt: ?[]const u8 = null;
     var parser: cli_flags.Parser = switch (mode) {
@@ -709,7 +780,21 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
             },
         };
         const value = match.value orelse "";
-        switch (launch_flag_ids[match.index].?) {
+        const flag_id = launch_flag_ids[match.index].?;
+        // The control flags are not kept for a restart in a session's folder:
+        // its key fd is read and closed at startup. An upgrade relaunch hands
+        // the control dir over itself (`app_control_runtime.prepareHandoff`).
+        if (flag_id != .instances and flag_id != .control_dir and flag_id != .control_key_fd) {
+            const path_flag = flag_id == .add_dir;
+            if (path_flag and launch_folder == null and !std.Io.Dir.path.isAbsolute(value)) {
+                launch_folder = io_mod.realpathAlloc(alloc, ".") catch null;
+            }
+            const name = cli_flags.flagName(builtin_commands.launch_options.flag(match.index));
+            const word = try relaunchWord(alloc, name, match.value, path_flag, launch_folder);
+            errdefer alloc.free(word);
+            try relaunch_words.append(alloc, word);
+        }
+        switch (flag_id) {
             .context_limit => try overrides.append(alloc, try config_runtime.context_limits.parseOverride(value)),
             .tool_placement => try placements.append(alloc, try config_runtime.tool_placement.parseOverride(value)),
             .add_dir => {
@@ -758,8 +843,26 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
                 if (count == 0) return error.InvalidInstancesValue;
                 modifiers.instances = count;
             },
+            .control_dir => {
+                const trimmed = std.mem.trim(u8, value, " \t\r\n");
+                if (trimmed.len == 0) return error.MissingControlDirValue;
+                const owned = try alloc.dupe(u8, trimmed);
+                if (modifiers.control_dir) |old| alloc.free(old);
+                modifiers.control_dir = owned;
+            },
+            .control_key_fd => {
+                const fd = std.fmt.parseInt(i32, value, 10) catch return error.InvalidControlKeyFdValue;
+                // 0, 1, and 2 are the terminal.
+                if (fd < 3) return error.InvalidControlKeyFdValue;
+                modifiers.control_key_fd = fd;
+            },
         }
     }
+
+    // The control dir accepts only commands signed with the key, so one never
+    // goes without the other.
+    if (modifiers.control_dir != null and modifiers.control_key_fd == null) return error.MissingControlKeyFd;
+    if (modifiers.control_key_fd != null and modifiers.control_dir == null) return error.MissingControlDirForKey;
 
     const override_slice = try overrides.toOwnedSlice(alloc);
     errdefer if (override_slice.len > 0) alloc.free(override_slice);
@@ -767,6 +870,9 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
     const placement_slice = try placements.toOwnedSlice(alloc);
     errdefer if (placement_slice.len > 0) alloc.free(placement_slice);
     modifiers.tool_placement_overrides = placement_slice;
+    const relaunch_slice = try relaunch_words.toOwnedSlice(alloc);
+    errdefer freeArgs(alloc, relaunch_slice);
+    modifiers.relaunch_args = relaunch_slice;
     modifiers.additional_directories = try directories.toOwnedSlice(alloc);
     return .{ .remaining = args[parser.index..], .modifiers = modifiers, .prompt = prompt };
 }
@@ -954,6 +1060,7 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
         },
         't' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .teams)) return .{ .teams = args[1..] };
+            if (command_specs.matchesTopLevel(command_catalog, command, .theme)) return .{ .theme = args[1..] };
         },
         'u' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .usage)) return .{ .usage = args[1..] };
@@ -2248,6 +2355,10 @@ fn runNonInteractiveWithDeps(
         try writeStderr(deps, "fx: --instances applies to interactive sessions\n");
         return usage_failure;
     }
+    if (global_args.modifiers.control_dir != null) {
+        try writeStderr(deps, "fx: --control-dir applies to interactive sessions\n");
+        return usage_failure;
+    }
 
     if (isVersionFlag(effective_args[0])) {
         if (effective_args.len != 1) {
@@ -2920,11 +3031,17 @@ fn runNonInteractiveWithDeps(
             return .handled_success;
         },
         .doctor => |rest| {
-            const opts = parseDoctorArgs(rest) catch |err| {
+            const parsed = parseDoctorArgs(rest) catch |err| {
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .doctor, "doctor", err, rest);
                 return usage_failure;
             };
-            return runDoctor(alloc, cfg, deps, opts);
+            switch (parsed) {
+                .run => |opts| return runDoctor(alloc, cfg, deps, opts),
+                .area_problem => |problem| {
+                    try writeDoctorAreaProblem(alloc, deps, problem, argsContainJson(.doctor, rest));
+                    return usage_failure;
+                },
+            }
         },
         .session => |rest| {
             if (rest.len > 0 and std.mem.eql(u8, rest[0], "fork")) {
@@ -3286,9 +3403,17 @@ fn runNonInteractiveWithDeps(
             };
             return switch (opts.action) {
                 .list, .get => runConfig(alloc, cfg, deps, opts),
-                .set, .unset => runConfigWrite(alloc, deps, opts),
+                .set, .unset => runConfigWrite(alloc, deps, opts, "config"),
                 .schema => runConfigSchema(alloc, deps, opts),
             };
+        },
+        .theme => |rest| {
+            const opts = cli_theme.parseArgs(rest) catch |err| {
+                try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .theme, "theme", err, rest);
+                return usage_failure;
+            };
+            if (opts.verb == .set) return runConfigWrite(alloc, deps, cli_theme.configSetOptions(opts), "theme");
+            return runTheme(alloc, cfg, deps, opts);
         },
         .replay => |rest| {
             const exit_code = try cli_replay.run(alloc, rest);
@@ -3425,10 +3550,6 @@ fn runPasteSetup(
     deps: RunDeps,
     command: []const u8,
 ) !bool {
-    if (secret_store.isDisabled()) {
-        try writePasteFailure(alloc, deps, command, "stored API keys are disabled by FX_DISABLE_KEYCHAIN");
-        return false;
-    }
     if (!try deps.setup_terminal_available(deps.setup_ctx)) {
         try writePasteFailure(alloc, deps, command, "an interactive terminal is required to paste an API key");
         return false;
@@ -3464,7 +3585,7 @@ fn runPasteSetup(
 
     const message = try alloc.print(
         "Saved API key to {s}.\n",
-        .{secret_store.backend_label},
+        .{secret_store.backendLabel()},
     );
     defer alloc.free(message);
     try writeStdout(deps, message);
@@ -3813,14 +3934,14 @@ const MaskedKeyRawMode = struct {
             raw.cc[vmin_idx] = 1;
             raw.cc[vtime_idx] = 0;
         }
-        try terminal_hangup.tcsetattrOrHangUp(stdin_fd, .FLUSH, raw);
+        try terminal_hangup.tcsetattrOrHangUp(stdin_fd, raw);
         self.active = true;
         return self;
     }
 
     fn disable(self: *MaskedKeyRawMode) void {
         if (!self.active) return;
-        io_mod.tcsetattr(self.stdin_fd, .FLUSH, self.original) catch {};
+        io_mod.setTerminalMode(self.stdin_fd, self.original) catch {};
         self.active = false;
     }
 };
@@ -4238,8 +4359,6 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
     var err_buffer: [512]u8 = undefined;
     var out: DepsWriter = .init(deps, .stdout, &out_buffer);
     var err: DepsWriter = .init(deps, .stderr, &err_buffer);
-    // An error message after stdout hung up would show after the hang-up.
-    err.quiet_after = &out;
     var hosts: CliMcpHosts = .{ .alloc = alloc, .cfg = cfg, .workspace_root = workspace_root };
     const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.mcp_kept };
     // A hang-up stops the kept sign-outs a login, an add, or a logout sends
@@ -4248,9 +4367,8 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
     var hangup_watch: StdoutHangupWatch = .{};
     hangup_watch.start();
     defer hangup_watch.stop();
-    err.quiet_after_watch = &hangup_watch;
     var kept_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
-    var kept_hang_up: McpKeptSignOutHangUp = .{ .watch = &hangup_watch, .out = &out, .err = &err };
+    var kept_hang_up: McpKeptSignOutHangUp = .quietAfterStdout(&err, &out, &hangup_watch);
     const code = mcp_verbs.run(.{
         .gpa = alloc,
         .out = &out.interface,
@@ -4301,19 +4419,26 @@ const CliMcpHosts = struct {
 /// sees it, or either stream that failed because its terminal hung up, such as
 /// a stderr on a terminal that closed while stdout goes to a file. Then the
 /// verb starts no sign-in or discovery after the retry
-/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). It sees every hang-up
-/// that makes `err` drop a line (`quiet_after`, `quiet_after_watch`): the
-/// retry counts its dropped-sign-outs line as told only when this sees none
-/// after the flush (`verbs.zig` "a dropped MCP sign-outs line that a hang-up
-/// drops at its flush is not told, so its count goes back").
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). It asks `err`'s own
+/// rule for when it drops a line (`DepsWriter.hungUpProbe`): the retry counts
+/// its dropped-sign-outs line as told only when this sees no hang-up after
+/// the flush (`verbs.zig` "a dropped MCP sign-outs line that a hang-up drops
+/// at its flush is not told, so its count stays").
 const McpKeptSignOutHangUp = struct {
-    watch: *StdoutHangupWatch,
-    out: *const DepsWriter,
     err: *const DepsWriter,
+
+    /// Makes `err` drop what it is given once `out` hung up or `watch` saw
+    /// the hang-up, as `fx mcp` runs, since an error message after the
+    /// hang-up would show after it; returns the check of the same streams.
+    fn quietAfterStdout(err: *DepsWriter, out: *const DepsWriter, watch: *StdoutHangupWatch) McpKeptSignOutHangUp {
+        err.quiet_after = out;
+        err.quiet_after_watch = watch;
+        return .{ .err = err };
+    }
 
     fn check(context: *anyopaque) bool {
         const self: *McpKeptSignOutHangUp = @ptrCast(@alignCast(context));
-        return self.out.hungUp() or self.err.hungUp() or self.watch.hungUp();
+        return DepsWriter.hungUpProbe(self.err);
     }
 };
 
@@ -4325,7 +4450,7 @@ test "fx mcp's kept sign-out retries see a hang-up of stderr as well as of stdou
     var err_buffer: [64]u8 = undefined;
     var out: DepsWriter = .init(.{ .stdout_ctx = &recorder, .write_stdout = StderrRecorder.write }, .stdout, &out_buffer);
     var err: DepsWriter = .init(.{ .write_stderr = writeStdoutBrokenPipe }, .stderr, &err_buffer);
-    var probe: McpKeptSignOutHangUp = .{ .watch = &watch, .out = &out, .err = &err };
+    var probe: McpKeptSignOutHangUp = .quietAfterStdout(&err, &out, &watch);
     try std.testing.expect(!McpKeptSignOutHangUp.check(&probe));
 
     // stderr fails without a hang-up, as on /dev/full: the verb goes on.
@@ -4344,6 +4469,59 @@ test "fx mcp's kept sign-out retries see a hang-up of stderr as well as of stdou
     out.deps = .{ .write_stdout = writeStdoutHungUp };
     try std.testing.expectError(error.WriteFailed, out.emit("listed\n"));
     try std.testing.expect(McpKeptSignOutHangUp.check(&probe));
+}
+
+test "every dropped-sign-outs line that fx mcp's stderr gives up at a hang-up is a hang-up its kept sign-out check sees" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const line = "fx: 3 earlier MCP sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n";
+
+    // stdout's terminal closes before anything reached it: only the watch sees it.
+    {
+        const pty = try test_pty.TestPty.open();
+        var master: ?std.posix.fd_t = pty.master;
+        defer if (master) |fd| test_pty.closeTestFd(fd);
+        defer test_pty.closeTestFd(pty.slave);
+        var recorder: StderrRecorder = .{};
+        var out_buffer: [64]u8 = undefined;
+        var err_buffer: [512]u8 = undefined;
+        var out: DepsWriter = .init(.{ .stdout_ctx = &recorder, .write_stdout = StderrRecorder.write }, .stdout, &out_buffer);
+        var err: DepsWriter = .init(.{ .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write }, .stderr, &err_buffer);
+        // The watch never started, as when its last look came just before the hang-up.
+        var watch: StdoutHangupWatch = .{ .stdout = pty.slave };
+        var probe: McpKeptSignOutHangUp = .quietAfterStdout(&err, &out, &watch);
+
+        try err.interface.print("{s}", .{line});
+        try err.interface.flush();
+        try std.testing.expectEqual(line.len, recorder.bytes);
+        try std.testing.expect(!McpKeptSignOutHangUp.check(&probe));
+
+        test_pty.closeTestFd(pty.master);
+        master = null;
+        // The flush gives the line up without an error, so only the check can tell.
+        try err.interface.print("{s}", .{line});
+        try err.interface.flush();
+        try std.testing.expectEqual(line.len, recorder.bytes);
+        try std.testing.expect(err.failure == null);
+        try std.testing.expect(McpKeptSignOutHangUp.check(&probe));
+    }
+
+    // stdout's own write found the hang-up, before the watch's next look.
+    {
+        var recorder: StderrRecorder = .{};
+        var out_buffer: [64]u8 = undefined;
+        var err_buffer: [512]u8 = undefined;
+        var out: DepsWriter = .init(.{ .write_stdout = writeStdoutHungUp }, .stdout, &out_buffer);
+        var err: DepsWriter = .init(.{ .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write }, .stderr, &err_buffer);
+        var watch: StdoutHangupWatch = .{};
+        var probe: McpKeptSignOutHangUp = .quietAfterStdout(&err, &out, &watch);
+        try std.testing.expectError(error.WriteFailed, out.emit("listed\n"));
+        try err.interface.print("{s}", .{line});
+        try err.interface.flush();
+        try std.testing.expectEqual(@as(usize, 0), recorder.bytes);
+        try std.testing.expect(err.failure == null);
+        try std.testing.expect(McpKeptSignOutHangUp.check(&probe));
+    }
 }
 
 /// Streams through `deps`, so `login` shows its address while it waits.
@@ -4375,9 +4553,29 @@ const DepsWriter = struct {
     /// terminal that hung up before the command"). The quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`.
     fn hungUpProbe(ctx: *const anyopaque) bool {
         const self: *const DepsWriter = @ptrCast(@alignCast(ctx));
-        if (self.quiet_after) |other| if (other.hungUp()) return true;
-        if (self.quiet_after_watch) |watch| if (watch.hungUp()) return true;
-        return self.hungUp();
+        return self.quietCause() != null or self.hungUp();
+    }
+
+    /// Why this stream gives up what it is given now without an error.
+    const QuietCause = enum {
+        partner_hung_up,
+        watch_saw_hang_up,
+
+        fn reason(self: QuietCause) []const u8 {
+            return switch (self) {
+                .partner_hung_up => "its terminal partner hung up",
+                .watch_saw_hang_up => "stdout hung up",
+            };
+        }
+    };
+
+    /// The one rule for when `emit` drops a line without an error, which
+    /// `hungUpProbe` also reads: a caller that asks the probe after a flush
+    /// sees every hang-up that dropped its line.
+    fn quietCause(self: *const DepsWriter) ?QuietCause {
+        if (self.quiet_after) |other| if (other.hungUp()) return .partner_hung_up;
+        if (self.quiet_after_watch) |watch| if (watch.hungUp()) return .watch_saw_hang_up;
+        return null;
     }
 
     fn init(deps: RunDeps, stream: @FieldType(DepsWriter, "stream"), buffer: []u8) DepsWriter {
@@ -4386,14 +4584,10 @@ const DepsWriter = struct {
 
     fn emit(self: *DepsWriter, bytes: []const u8) std.Io.Writer.Error!void {
         if (bytes.len == 0) return;
-        if (self.quiet_after) |other| if (other.hungUp()) {
-            debug_trace.logf("cli", "dropped {d} bytes of {s}: its terminal partner hung up", .{ bytes.len, @tagName(self.stream) });
+        if (self.quietCause()) |cause| {
+            debug_trace.logf("cli", "dropped {d} bytes of {s}: {s}", .{ bytes.len, @tagName(self.stream), cause.reason() });
             return;
-        };
-        if (self.quiet_after_watch) |watch| if (watch.hungUp()) {
-            debug_trace.logf("cli", "dropped {d} bytes of {s}: stdout hung up", .{ bytes.len, @tagName(self.stream) });
-            return;
-        };
+        }
         const written = switch (self.stream) {
             .stdout => writeStdout(self.deps, bytes),
             .stderr => writeStderr(self.deps, bytes),
@@ -4724,7 +4918,7 @@ fn writeUsageOrJsonError(
 /// absent.
 fn parsedOptions(kind: TopLevelKind) ?command_specs.PackedOptionList {
     return switch (kind) {
-        .status, .models, .permissions, .credits => builtin_commands.json_only_options,
+        .status, .models, .permissions, .credits, .theme => builtin_commands.json_only_options,
         .doctor => builtin_commands.doctor_options,
         .slack => command_specs.packed_slack_options,
         .sessions => builtin_commands.sessions_options,
@@ -4756,12 +4950,7 @@ fn writeFlagFailure(alloc: Allocator, deps: RunDeps, kind: TopLevelKind, args: a
 /// Null when the flags are fine. The caller frees the result.
 fn flagProblem(alloc: Allocator, kind: TopLevelKind, args: anytype) !?[]u8 {
     const docs = parsedOptions(kind) orelse return null;
-    // `fx session` and `fx config` read operands that may start with a dash,
-    // such as an ID or `-5`; report what their parsers hit.
-    const parser: cli_flags.Parser = switch (kind) {
-        .session, .config => .initDashOperands(docs, args),
-        else => .init(docs, args),
-    };
+    const parser = commandParser(kind, docs, args);
     var writer: std.Io.Writer.Allocating = .init(alloc);
     defer writer.deinit();
     if (cli_flags.failureOf(parser)) |failure| {
@@ -4874,10 +5063,17 @@ fn writeWorkspaceIndeterminateError(
 
 fn argsContainJson(kind: TopLevelKind, args: []const [:0]const u8) bool {
     const docs = parsedOptions(kind) orelse return false;
-    return cli_flags.hasJsonFlag(switch (kind) {
-        .session, .config => .initDashOperands(docs, args),
+    return cli_flags.hasJsonFlag(commandParser(kind, docs, args));
+}
+
+/// The parser a command reads its words with, so a usage error reports what
+/// that parser hit. `fx session`, `fx config`, and `fx theme` take operands
+/// that may start with a dash, such as an ID, `-5`, or a theme named `-dark`.
+fn commandParser(kind: TopLevelKind, docs: command_specs.PackedOptionList, args: []const [:0]const u8) cli_flags.Parser {
+    return switch (kind) {
+        .session, .config, .theme => .initDashOperands(docs, args),
         else => .init(docs, args),
-    });
+    };
 }
 
 test "argsContainJson uses cli_flags and skips flag values and operands after --" {
@@ -5564,7 +5760,7 @@ fn writeLookupFailure(
             try writeStderr(deps, "fx session: no saved sessions for this workspace\n");
         },
         error.NoReadableSessions => {
-            try writeStderr(deps, "fx session: saved sessions are unreadable; run `fx doctor` for recovery guidance\n");
+            try writeStderr(deps, "fx session: saved sessions are unreadable; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance\n");
         },
         error.SessionNotFound => {
             try writeStderr(deps, "fx session: record not found\n");
@@ -5572,7 +5768,7 @@ fn writeLookupFailure(
         error.InvalidSessionFormat => {
             try writeStderr(
                 deps,
-                "fx session: record is corrupt; run `fx doctor` for recovery guidance\n",
+                "fx session: record is corrupt; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance\n",
             );
         },
         error.UnsupportedSessionSchema => {
@@ -5635,7 +5831,7 @@ fn writeSessionDetailFailure(
 ) !void {
     const message = switch (err) {
         error.InvalidSessionFormat => if (reason.len > 0) try alloc.print(
-            "session {s} can't be read: {s}; run `fx doctor`",
+            "session {s} can't be read: {s}; run `" ++ doctor_areas.Area.command(.sessions) ++ "`",
             .{ session_id, reason },
         ) else try alloc.print(
             "session {s} is corrupt; run `fx session recover {s}`",
@@ -5692,6 +5888,7 @@ fn commandFailureMessage(err: anyerror) ?[]const u8 {
         error.InvalidResumeArgs,
         error.InvalidUpgradeArgs,
         error.InvalidConfigArgs,
+        error.InvalidThemeArgs,
         error.InvalidSlackArguments,
         => "invalid arguments",
         error.UnknownConfigSetting => "unknown setting",
@@ -5706,9 +5903,9 @@ const not_in_fx_session_message = "FX_SESSION_ID is not set, so this command doe
 fn lookupFailureMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.NoSavedSessions => "no saved sessions for this workspace",
-        error.NoReadableSessions => "saved sessions are unreadable; run `fx doctor` for recovery guidance",
+        error.NoReadableSessions => "saved sessions are unreadable; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance",
         error.SessionNotFound => "record not found",
-        error.InvalidSessionFormat => "record is corrupt; run `fx doctor` for recovery guidance",
+        error.InvalidSessionFormat => "record is corrupt; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance",
         error.UnsupportedSessionSchema => "record uses an unsupported session version",
         error.InvalidSessionId => "invalid session id",
         error.NotInFxSession => not_in_fx_session_message,
@@ -5730,14 +5927,14 @@ test "session detail failure names an older fx's damaged file and points at doct
     defer text.deinit();
     try writeSessionDetailFailure(std.testing.allocator, text.deps(), "old-session", error.InvalidSessionFormat, "events.jsonl can't be read (AccessDenied)", .text);
     try std.testing.expectEqualStrings(
-        "fx session: session old-session can't be read: events.jsonl can't be read (AccessDenied); run `fx doctor`\n",
+        "fx session: session old-session can't be read: events.jsonl can't be read (AccessDenied); run `fx doctor sessions`\n",
         text.stderr.written(),
     );
     var json = CaptureOutput.init(std.testing.allocator);
     defer json.deinit();
     try writeSessionDetailFailure(std.testing.allocator, json.deps(), "old-session", error.InvalidSessionFormat, "events.jsonl can't be read (AccessDenied)", .json);
     try std.testing.expect(std.mem.find(u8, json.stdout.written(), "\"code\":\"InvalidSessionFormat\"") != null);
-    try std.testing.expect(std.mem.find(u8, json.stdout.written(), "run `fx doctor`") != null);
+    try std.testing.expect(std.mem.find(u8, json.stdout.written(), "run `fx doctor sessions`") != null);
 }
 
 test "session detail failure shows a v1 file name's escape bytes as text and keeps them in JSON (R4.6)" {
@@ -5746,7 +5943,7 @@ test "session detail failure shows a v1 file name's escape bytes as text and kee
     defer text.deinit();
     try writeSessionDetailFailure(std.testing.allocator, text.deps(), "old-session", error.InvalidSessionFormat, reason, .text);
     try std.testing.expectEqualStrings(
-        "fx session: session old-session can't be read: images/bad\\x1b[31m\\x1b]999;owned\\x07img \u{1f469}\u{200d}\u{1f4bb}\\x0a.png can't be read (DurablePathUnsafe); run `fx doctor`\n",
+        "fx session: session old-session can't be read: images/bad\\x1b[31m\\x1b]999;owned\\x07img \u{1f469}\u{200d}\u{1f4bb}\\x0a.png can't be read (DurablePathUnsafe); run `fx doctor sessions`\n",
         text.stderr.written(),
     );
 
@@ -5975,6 +6172,10 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
         error.MissingProfileValue => "--profile requires a profile name",
         error.InvalidProfileName => "--profile names use lowercase letters, digits, '-', or '_'",
         error.InvalidInstancesValue => "--instances takes a whole number of at least 1",
+        error.MissingControlDirValue => "--control-dir requires a directory path",
+        error.MissingControlKeyFd => "--control-dir requires --control-key-fd <n>, the fd fx reads its signing key from",
+        error.MissingControlDirForKey => "--control-key-fd applies only with --control-dir",
+        error.InvalidControlKeyFdValue => "--control-key-fd takes a file descriptor number of at least 3",
         error.InvalidEffortValue => "--effort value is not a valid reasoning effort",
         error.InvalidProviderValue => agent_run_flags.valueRule(.provider),
         error.InvalidProviderOrderValue => agent_run_flags.valueRule(.provider_order),
@@ -6059,6 +6260,31 @@ fn runConfigSchema(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !R
     try settings_schema.write(&out.writer, if (opts.project) .project else .profile);
     try writeStdout(deps, out.written());
     return .handled_success;
+}
+
+fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Options) !RunResult {
+    if (opts.verb == .schema) {
+        // The schema reads no setting, so a profile fx can't read does not
+        // stop it, as fx config schema does not.
+        var schema_arena: std.heap.ArenaAllocator = .init(alloc);
+        defer schema_arena.deinit();
+        const schema = try cli_theme.render(schema_arena.allocator(), opts, null, .global);
+        try writeStdout(deps, schema.text);
+        return .handled_success;
+    }
+    var startup = deps.load_startup_state_without_credentials(alloc, cfg.default_model, cfg.default_agent_step_limit) catch |err| {
+        try writeCommandFailure(alloc, deps, "theme", err, opts.format);
+        return .handled_failure;
+    };
+    defer startup.deinit(alloc);
+    try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    // The merge that picked the value says where it is set.
+    const setting_origin: cli_theme.SettingOrigin = if (startup.theme_setting_source == .user_workspace) .workspace else .global;
+    const output = try cli_theme.render(arena_state.allocator(), opts, startup.theme, setting_origin);
+    try writeFormattedOutput(deps, output.text, opts.format);
+    return if (output.failed) .handled_failure else .handled_success;
 }
 
 fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Options) !RunResult {
@@ -6173,35 +6399,40 @@ const workspace_write_message = "preferences apply to every workspace, so set an
 
 /// Saves what `fx config set` or `fx config unset` asks for to the profile's
 /// top level and prints one line naming the key, the value, and the file.
-fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !RunResult {
+/// `command` is the group the person typed, `config` or `theme` for
+/// `fx theme set`, and names it in each message.
+fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, comptime command: []const u8) !RunResult {
+    const message_line = "fx " ++ command ++ ": {s}\n";
     var problem: cli_config.WriteProblem = .none;
     const planned = cli_config.change(opts, &problem) catch |err| {
-        const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx config");
+        const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx " ++ command);
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", err, message);
+            try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return usage_failure;
     };
     if (try cli_config.checkThemeValue(alloc, planned.patch)) |message| {
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", error.InvalidConfigValue, message);
+            try writeJsonCommandFailure(alloc, deps, command, error.InvalidConfigValue, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return usage_failure;
     }
 
-    var outcome = config_runtime.setUserPreferences(alloc, planned.patch) catch |err| {
+    var patch = planned.patch;
+    patch.from_fx_config = true;
+    var outcome = config_runtime.setUserPreferences(alloc, patch) catch |err| {
         const message = try alloc.print("failed to save {s}/settings.json: {s}", .{ profile_paths.displayRoot(), cli_config.saveFailureReason(err) });
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", err, message);
+            try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return .handled_failure;
     };
@@ -6216,6 +6447,10 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !Ru
     const text = try snapshot.render(alloc, opts.format);
     defer alloc.free(text);
     try writeFormattedOutput(deps, text, opts.format);
+    if (try cli_config.themeWarning(alloc, planned.patch)) |warning| {
+        defer alloc.free(warning);
+        try writeStderrLine(alloc, deps, message_line, warning);
+    }
     return .handled_success;
 }
 
@@ -6244,22 +6479,93 @@ const DoctorOptions = struct {
     format: output_contracts.OutputFormat = .text,
     fix: bool = false,
     deep: bool = false,
+    /// Never empty: a run that names no area is a usage error.
+    areas: doctor_areas.Selection = .empty,
 };
-const DoctorFlag = enum { json, fix, deep };
+const DoctorFlag = enum { json, all, fix, deep };
 const doctor_flag_ids = cli_flags.idTable(DoctorFlag, builtin_commands.doctor_options);
 
-fn parseDoctorArgs(args: []const [:0]const u8) !DoctorOptions {
+/// Why a `fx doctor` command line names nothing doctor can check.
+const DoctorAreaProblem = union(enum) {
+    /// No area and no `--all`.
+    missing,
+    /// A word that names no area; it borrows from the arguments.
+    unknown: []const u8,
+};
+
+const DoctorArgs = union(enum) {
+    run: DoctorOptions,
+    area_problem: DoctorAreaProblem,
+};
+
+/// The usage error for a doctor command line that names no area doctor
+/// knows: on stderr, or as JSON on stdout with `--json`. It checks nothing.
+fn writeDoctorAreaProblem(alloc: Allocator, deps: RunDeps, problem: DoctorAreaProblem, json: bool) !void {
+    var usage_error: output_contracts.DoctorAreaUsageSnapshot = .{};
+    switch (problem) {
+        .missing => {},
+        .unknown => |word| {
+            usage_error.unknown = word;
+            var nearest: cli_flags.Nearest = .{ .word = word };
+            for (std.enums.values(doctor_areas.Area)) |area| nearest.offer(@tagName(area));
+            if (nearest.best) |best| usage_error.suggestion = doctor_areas.Area.parse(best);
+        },
+    }
+    if (json) {
+        const text = try usage_error.renderJson(alloc);
+        defer alloc.free(text);
+        return writeJsonLine(deps, text);
+    }
+    const text = try usage_error.renderText(alloc);
+    defer alloc.free(text);
+    try writeStderr(deps, text);
+}
+
+/// `--fix` and `--deep` change only the session check, so either one checks
+/// sessions when no area names them.
+fn parseDoctorArgs(args: []const [:0]const u8) error{InvalidLocalSurfaceArgs}!DoctorArgs {
     var options = DoctorOptions{};
+    var all = false;
+    var unknown: ?[]const u8 = null;
     var parser: cli_flags.Parser = .init(builtin_commands.doctor_options, args);
     while (parser.next() catch return error.InvalidLocalSurfaceArgs) |item| switch (item) {
-        .positional => return error.InvalidLocalSurfaceArgs,
+        .positional => |word| if (doctor_areas.Area.parse(word)) |area| options.areas.insert(area) else if (unknown == null) {
+            unknown = word;
+        },
         .option => |match| switch (doctor_flag_ids[match.index].?) {
             .json => options.format = .json,
+            .all => all = true,
             .fix => options.fix = true,
             .deep => options.deep = true,
         },
     };
-    return options;
+    if (unknown) |word| return .{ .area_problem = .{ .unknown = word } };
+    if (all) options.areas = .full;
+    if (options.fix or options.deep) options.areas.insert(.sessions);
+    if (options.areas.count() == 0) return .{ .area_problem = .missing };
+    return .{ .run = options };
+}
+
+test "doctor checks only the areas named, every area with --all, and sessions for --fix and --deep" {
+    const Case = struct { args: []const [:0]const u8, areas: []const doctor_areas.Area };
+    const cases = [_]Case{
+        .{ .args = &.{"mcp"}, .areas = &.{.mcp} },
+        .{ .args = &.{ "themes", "--json", "mcp", "mcp" }, .areas = &.{ .mcp, .themes } },
+        .{ .args = &.{"--deep"}, .areas = &.{.sessions} },
+        .{ .args = &.{ "git", "--fix" }, .areas = &.{ .sessions, .git } },
+        .{ .args = &.{ "--all", "mcp" }, .areas = std.enums.values(doctor_areas.Area) },
+    };
+    for (cases) |case| {
+        const parsed = try parseDoctorArgs(case.args);
+        var expected: doctor_areas.Selection = .empty;
+        for (case.areas) |area| expected.insert(area);
+        try std.testing.expect(parsed.run.areas.eql(expected));
+    }
+    try std.testing.expectEqual(DoctorAreaProblem.missing, (try parseDoctorArgs(&.{})).area_problem);
+    try std.testing.expectEqual(DoctorAreaProblem.missing, (try parseDoctorArgs(&.{"--json"})).area_problem);
+    // An unknown word wins over --all, so a typo is never checked as everything.
+    try std.testing.expectEqualStrings("mpc", (try parseDoctorArgs(&.{ "--all", "mpc", "auht" })).area_problem.unknown);
+    try std.testing.expectError(error.InvalidLocalSurfaceArgs, parseDoctorArgs(&.{ "mcp", "--bogus" }));
 }
 
 /// The network and process checks `fx doctor` started, until `wait` stops
@@ -6285,17 +6591,19 @@ const DoctorProbes = struct {
     /// `GoneIsQuiet`).
     hangup_watch: *StdoutHangupWatch,
 
-    /// Starts the provider, MCP server, and gh checks. Whatever it started
-    /// before an error is still in `self`, for `wait` to stop.
-    fn start(self: *DoctorProbes, cfg: Config, deps: RunDeps, snapshot: *const doctor_runtime.Snapshot, workspace_root: []const u8) !void {
+    /// Starts the provider, MCP server, and gh checks of the areas in
+    /// `areas`, and no other. Whatever it started before an error is still in
+    /// `self`, for `wait` to stop.
+    fn start(self: *DoctorProbes, cfg: Config, deps: RunDeps, snapshot: *const doctor_runtime.Snapshot, workspace_root: []const u8, areas: doctor_areas.Selection) !void {
         const probe_alloc = std.heap.c_allocator;
         // An expired login is reported as it is: doctor never refreshes it. A
         // configured provider's model list comes from its settings, with no
         // request, so asking it would confirm nothing.
-        if (snapshot.auth.missingHelp(.cli) == null and !snapshot.auth.expired and snapshot.model.len > 0 and snapshot.provider != .configured) {
+        if (areas.contains(.auth) and snapshot.auth.missingHelp(.cli) == null and !snapshot.auth.expired and snapshot.model.len > 0 and snapshot.provider != .configured) {
             try self.startCatalog(cfg, deps, snapshot.model);
         }
-        if (cfg.load_mcp_host) |load| {
+        const load_mcp_host = if (areas.contains(.mcp)) cfg.load_mcp_host else null;
+        if (load_mcp_host) |load| {
             // A config doctor cannot load is already a check of its own.
             const doctor_host = load(probe_alloc, workspace_root, cfg.tool_set.registry, .{}) catch |err| blk: {
                 debug_trace.logf("doctor", "MCP server checks skipped: host failed to load err={s}", .{@errorName(err)});
@@ -6312,7 +6620,7 @@ const DoctorProbes = struct {
         // gh matters only to fx pr and fx issue, which need a repository; outside
         // one, doctor does not run it, so gh writes nothing on its behalf. Unit
         // tests run inside this repository and must not reach GitHub.
-        if (snapshot.in_git_repository and !builtin.is_test) {
+        if (areas.contains(.git) and snapshot.in_git_repository and !builtin.is_test) {
             self.gh = try doctor_probes.startGh(probe_alloc, &self.waiters, &self.processes, &self.hangup_watch.hung_up);
         }
     }
@@ -6456,14 +6764,15 @@ fn retryKeptSignOuts(
     const wait_line: LogoutWaitLine = .{ .deps = deps, .text = wait_text };
     const outcome = retry(alloc, transport.provider(), wait_line.notice());
     writeDroppedKeptSignOuts(alloc, deps, hangup_watch, label, outcome.dropped) catch |err| {
-        // The retry took the dropped count from the record, and nobody heard
-        // of it, so it goes back for the next retry to tell. Only a hang-up,
-        // of stdout or of stderr, ends fx quietly; a line that failed on a
-        // live terminal, such as on a full disk, leaves the command to go on
-        // and end as it would.
-        pending_revocation.restoreDropped(alloc, source, outcome.dropped);
+        // Nobody heard of the dropped count, so it stays in the record for
+        // the next retry to tell. Only a hang-up, of stdout or of stderr,
+        // ends fx quietly; a line that failed on a live terminal, such as on
+        // a full disk, leaves the command to go on and end as it would.
+        pending_revocation.endDropped(alloc, source, outcome, .not_told);
         if (err == error.TerminalHungUp or hangup_watch.hungUp()) return error.TerminalHungUp;
+        return;
     };
+    pending_revocation.endDropped(alloc, source, outcome, .told);
 }
 
 /// `retryKeptSignOuts` for a command that runs no watch of its own: stdout is
@@ -6544,13 +6853,13 @@ fn mergeDoctorChecks(
     unconfirmed: *?[]u8,
 ) !void {
     var verified_auth = false;
-    for (probe_checks) |entry| verified_auth = verified_auth or std.mem.eql(u8, entry.name, "auth");
+    for (probe_checks) |entry| verified_auth = verified_auth or entry.name == .auth;
     for (local) |entry| {
-        if (std.mem.eql(u8, entry.name, "auth") and entry.status == .ok) {
+        if (entry.name == .auth and entry.status == .ok) {
             if (verified_auth) continue;
             if (provider_asked) {
                 unconfirmed.* = try alloc.print("{s}; the provider did not confirm it", .{entry.detail});
-                try out.append(alloc, .{ .name = entry.name, .status = .warn, .detail = unconfirmed.*.?, .fix = "run fx doctor again once the provider check passes" });
+                try out.append(alloc, .{ .name = entry.name, .status = .warn, .detail = unconfirmed.*.?, .fix = doctor_areas.Area.again(.auth) ++ " once the provider check passes" });
                 continue;
             }
         }
@@ -6559,8 +6868,60 @@ fn mergeDoctorChecks(
     try out.appendSlice(alloc, probe_checks);
 }
 
-/// `fx doctor`: the local checks, then the provider, MCP, and gh checks
-/// under one deadline (`doctor_probes.zig`). Exits 1 when a check fails.
+/// The lines doctor adds to its MCP area beside the ones its checks gave. Each
+/// one stands on its own, whatever other MCP lines the area has:
+/// - an MCP config fx could not read fails, unless the profile's own line
+///   already says it could not be loaded;
+/// - servers that are configured but that doctor did not check, as with no
+///   HOME or a config fx could not read, where fx starts no MCP server, are
+///   counted with the reason;
+/// - an area with no server, nothing unread, and no other line says that no
+///   server is configured.
+/// Each detail it prints is allocated in `details`.
+fn appendMcpAreaChecks(
+    alloc: Allocator,
+    details: Allocator,
+    checks: *std.ArrayList(doctor_runtime.Check),
+    inspection: *const mcp_health.LocalConfigInspection,
+    servers_checked: bool,
+) !void {
+    if (inspection.inspection_error) |reason| if (inspection.profile_diagnostic != .failed) {
+        try checks.append(alloc, .{
+            .name = .mcp_config,
+            .status = .fail,
+            .detail = try details.print("the MCP config could not be read: {s}", .{reason}),
+            .fix = profile_paths.displayText("check that .mcp.json and ~/.fx/mcp.json can be read, then " ++ doctor_areas.Area.again(.mcp)),
+        });
+    };
+    const configured = inspection.snapshot.servers.len;
+    if (configured > 0 and !servers_checked) {
+        const Why = struct { reason: []const u8, fix: []const u8 };
+        const why: Why = if (io_mod.homeDir() == null)
+            .{ .reason = io_mod.no_home_dir_reason, .fix = "set HOME, then " ++ doctor_areas.Area.again(.mcp) }
+        else if (inspection.inspection_error != null)
+            .{ .reason = "the MCP config could not be read", .fix = "fix the MCP config, then " ++ doctor_areas.Area.again(.mcp) }
+        else
+            .{ .reason = "fx could not load them", .fix = "fx mcp list" };
+        try checks.append(alloc, .{
+            .name = .mcp,
+            .status = .warn,
+            .detail = try details.print("{d} MCP server{s} not checked: {s}", .{
+                configured,
+                if (configured == 1) " was" else "s were",
+                why.reason,
+            }),
+            .fix = why.fix,
+        });
+        return;
+    }
+    if (configured > 0 or inspection.inspection_error != null) return;
+    for (checks.items) |entry| if (entry.name.area() == .mcp) return;
+    try checks.append(alloc, .{ .name = .mcp_config, .status = .ok, .detail = "no MCP server is configured" });
+}
+
+/// `fx doctor <area>...`: the local checks of the areas named, then their
+/// provider, MCP, and gh checks under one deadline (`doctor_probes.zig`). An
+/// area the person did not name starts nothing. Exits 1 when a check fails.
 fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) !RunResult {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
     defer alloc.free(workspace_root);
@@ -6587,6 +6948,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
             .channel = cfg.build_channel.label(),
             .skill_root_policy = cfg.skill_root_policy,
             .summarize_hooks = deps.summarize_hooks,
+            .areas = opts.areas,
         },
     );
     defer snapshot.deinit(alloc);
@@ -6597,7 +6959,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     defer hangup_watch.stop();
     const deadline_ms = doctor_probes.deadlineMs();
     var probes: DoctorProbes = .{ .deadline = io_mod.milliTimestamp() + deadline_ms, .limit_ms = deadline_ms, .hangup_watch = &hangup_watch };
-    const started = probes.start(cfg, deps, &snapshot, workspace_root);
+    const started = probes.start(cfg, deps, &snapshot, workspace_root, opts.areas);
     probes.writeWaitNotice(alloc, &progress, snapshot.provider, deadline_ms) catch |err| {
         debug_trace.logf("doctor", "wait notice not written err={s}", .{@errorName(err)});
     };
@@ -6616,11 +6978,12 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
         .progress = .{ .context = &progress, .report = DoctorProgress.sessions },
         .limit_ms = if (opts.deep) null else deadline_ms,
     };
-    // Plain doctor checks the sessions while the network checks run, within
-    // their deadline. `--deep` has no limit, so it checks them after. After
-    // a hang-up or a signal, doctor checks and removes nothing.
-    doctor_test_controls.holdBeforeSessionCheck();
-    const state_result: anyerror!void = if (opts.deep or stop.haltedBeforeStart(&hangup_watch)) {} else doctor_runtime.appendStateChecks(&state_checks, alloc, state_options);
+    // Doctor checks the sessions while the network checks run, within their
+    // deadline. `--deep` has no limit, so it checks them after. After a
+    // hang-up or a signal, doctor checks and removes nothing.
+    const check_sessions = opts.areas.contains(.sessions);
+    if (check_sessions) doctor_test_controls.holdBeforeSessionCheck();
+    const state_result: anyerror!void = if (!check_sessions or opts.deep or stop.haltedBeforeStart(&hangup_watch)) {} else doctor_runtime.appendStateChecks(&state_checks, alloc, state_options);
     // Runs on every path, so nothing doctor started outlives it.
     if (probes.wait()) |sig| doctor_probes.endBySignal(sig);
     // The terminal hung up: every check has stopped, and doctor exits
@@ -6652,12 +7015,18 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     var unconfirmed: ?[]u8 = null;
     defer if (unconfirmed) |detail| alloc.free(detail);
     try mergeDoctorChecks(alloc, local.items, probe_checks.items, probes.catalog != null, &checks, &unconfirmed);
+    var mcp_details = std.heap.ArenaAllocator.init(alloc);
+    defer mcp_details.deinit();
+    if (opts.areas.contains(.mcp)) {
+        try appendMcpAreaChecks(alloc, mcp_details.allocator(), &checks, &mcp_inspection, probes.mcp_checked);
+    }
 
     var failed = false;
     for (checks.items) |entry| failed = failed or entry.status == .fail;
     var output_snapshot = doctorSnapshotFromRuntime(snapshot);
     output_snapshot.version = cfg.version;
     output_snapshot.checks = checks.items;
+    output_snapshot.areas = opts.areas;
     var mcp_view = localMcpView(&mcp_inspection);
     if (probes.mcp_checked) {
         mcp_view.connection_check = .checked;
@@ -7257,6 +7626,82 @@ test "launch flags may follow the resume word and its target" {
     try std.testing.expectError(error.InvalidFlag, parseInteractiveLaunch(alloc, bad, command_catalog));
     try std.testing.expectEqualStrings("--bogus", launchFlagFailure(bad).?.unknown.flag);
     try std.testing.expectError(error.InvalidResumeArgs, parseInteractiveLaunch(alloc, &.{ "session", "resume", "last", "hello" }, command_catalog));
+}
+
+test "control-dir launch flags parse together, stay out of relaunch_args, and refuse each other's absence" {
+    const alloc = std.testing.allocator;
+    const command_catalog = testCommandCatalog();
+    var parsed = try parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl", "--control-key-fd", "3" }, command_catalog);
+    const launch = switch (parsed) {
+        .interactive => |*launch| launch,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer launch.deinit(alloc);
+    try std.testing.expectEqualStrings("/tmp/fx-ctrl", launch.modifiers.control_dir.?);
+    try std.testing.expectEqual(@as(?i32, 3), launch.modifiers.control_key_fd);
+    try std.testing.expectEqual(@as(usize, 0), launch.modifiers.relaunch_args.len);
+    try std.testing.expectError(error.MissingControlDirValue, parseInteractiveLaunch(alloc, &.{ "--control-dir=", "--control-key-fd=3" }, command_catalog));
+    try std.testing.expectError(error.MissingControlKeyFd, parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl" }, command_catalog));
+    try std.testing.expectError(error.MissingControlDirForKey, parseInteractiveLaunch(alloc, &.{ "--control-key-fd", "3" }, command_catalog));
+    try std.testing.expectError(error.InvalidControlKeyFdValue, parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl", "--control-key-fd", "1" }, command_catalog));
+}
+
+test "a launch keeps its flags as argv words that start the same launch again in a session's folder (D112)" {
+    const alloc = std.testing.allocator;
+    const command_catalog = testCommandCatalog();
+    var parsed = try parseInteractiveLaunch(alloc, &.{ "--ask", "--model", "x", "--instances", "2", "-r", "--effort", "low", "--add-dir", "rel/extra", "--add-dir=/abs/extra", "--context-limit", "skill_file_bytes=1" }, command_catalog);
+    const launch = switch (parsed) {
+        .interactive => |*launch| launch,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer launch.deinit(alloc);
+    const words = launch.modifiers.relaunch_args;
+    try std.testing.expectEqual(@as(usize, 6), words.len);
+    try std.testing.expectEqualStrings("--ask", words[0]);
+    try std.testing.expectEqualStrings("--model=x", words[1]);
+    try std.testing.expectEqualStrings("--effort=low", words[2]);
+    const here = try io_mod.realpathAlloc(alloc, ".");
+    defer alloc.free(here);
+    const relative = try std.Io.Dir.path.join(alloc, &.{ here, "rel/extra" });
+    defer alloc.free(relative);
+    try std.testing.expect(std.mem.startsWith(u8, words[3], "--add-dir="));
+    try std.testing.expectEqualStrings(relative, words[3]["--add-dir=".len..]);
+    try std.testing.expectEqualStrings("--add-dir=/abs/extra", words[4]);
+    try std.testing.expectEqualStrings("--context-limit=skill_file_bytes=1", words[5]);
+
+    // The words and `--resume <id>` give the same launch, but in one instance.
+    var line: std.ArrayList([:0]const u8) = .empty;
+    defer {
+        for (line.items) |word| alloc.free(word);
+        line.deinit(alloc);
+    }
+    for (words) |word| try line.append(alloc, try alloc.dupeSentinel(u8, word, 0));
+    try line.append(alloc, try alloc.dupeSentinel(u8, "--resume", 0));
+    try line.append(alloc, try alloc.dupeSentinel(u8, "abc123", 0));
+    var again = try parseInteractiveLaunch(alloc, line.items, command_catalog);
+    const relaunched = switch (again) {
+        .interactive => |*value| value,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer relaunched.deinit(alloc);
+    try std.testing.expectEqualStrings("abc123", relaunched.requested_resume.?.id);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), relaunched.modifiers.permission_override);
+    try std.testing.expectEqualStrings("x", relaunched.modifiers.model_override.?);
+    try std.testing.expectEqualStrings("low", relaunched.modifiers.effort_override.?.label());
+    try std.testing.expectEqual(@as(?usize, null), relaunched.modifiers.instances);
+    try std.testing.expectEqual(@as(usize, 2), relaunched.modifiers.additional_directories.len);
+    try std.testing.expectEqualStrings(relative, relaunched.modifiers.additional_directories[0]);
+    try std.testing.expectEqual(@as(usize, 1), relaunched.modifiers.context_limit_overrides.len);
+    try std.testing.expectEqual(words.len, relaunched.modifiers.relaunch_args.len);
 }
 
 test "interactive invocation is the bare launch, not another command" {
@@ -8620,17 +9065,31 @@ test "login --api-key stores a pasted key without a warning" {
         try std.testing.expectEqual(@as(usize, 1), capture.setup_store_calls);
         try std.testing.expect(capture.setup_value_matched);
         try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "deprecated") == null);
-        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), cfg.secret_store.backend_label) != null);
+        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), cfg.secret_store.backendLabel()) != null);
     }
+
+    // With FX_DISABLE_KEYCHAIN=1, `fx login --api-key` saves to ~/.fx/api-key instead of Keychain.
+    const native_secret_store = @import("../hosts/native_secret_store.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(home);
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
 
     var capture = CaptureOutput.init(std.testing.allocator);
     defer capture.deinit();
-    capture.setup_store_disabled = true;
     var cfg = testConfig();
-    cfg.secret_store = capture.secretStore();
+    cfg.secret_store = native_secret_store.provider;
     const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ "login", "--api-key" }, cfg, capture.deps());
-    try std.testing.expectEqual(RunResult.handled_failure, result);
-    try std.testing.expectEqualStrings("fx login: stored API keys are disabled by FX_DISABLE_KEYCHAIN\n", capture.stderr.written());
+    try std.testing.expectEqual(RunResult.handled_success, result);
+    try std.testing.expectEqualStrings("Saved API key to profile file.\n", capture.stdout.written());
+    const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
+    try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
 }
 
 test "login arguments take one provider and --api-key only for vercel and google" {
@@ -9831,7 +10290,7 @@ test "status and doctor inspect MCP configuration once per command" {
     defer doctor_capture.deinit();
     const doctor_result = try runIfRequestedWithDeps(
         alloc,
-        &.{ @constCast("doctor"), @constCast("--json") },
+        &.{ @constCast("doctor"), @constCast("mcp"), @constCast("--json") },
         cfg,
         doctor_capture.deps(),
     );
@@ -9884,8 +10343,8 @@ test "writeRenderedJsonLine renders doctor json through output contract" {
     defer capture.deinit();
 
     var checks = [_]doctor_runtime.Check{
-        .{ .name = "auth", .status = .ok, .detail = "AI_GATEWAY_API_KEY is configured" },
-        .{ .name = "gh", .status = .warn, .detail = "GitHub CLI not found in PATH" },
+        .{ .name = .auth, .status = .ok, .detail = "AI_GATEWAY_API_KEY is configured" },
+        .{ .name = .gh, .status = .warn, .detail = "GitHub CLI not found in PATH" },
     };
     const snapshot = doctor_runtime.Snapshot{
         .workspace_root = @constCast("/tmp/fx"),
@@ -9905,7 +10364,7 @@ test "writeRenderedJsonLine renders doctor json through output contract" {
     );
 
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"workspace\":\"/tmp/fx\",\"model\":\"test-model\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"auto\",\"agent_step_limit\":42,\"checks\":[{\"name\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\"}]}\n",
+        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"workspace\":\"/tmp/fx\",\"model\":\"test-model\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"auto\",\"agent_step_limit\":42,\"areas\":[\"install\",\"config\",\"auth\",\"mcp\",\"sessions\",\"git\",\"skills\",\"themes\"],\"checks\":[{\"name\":\"auth\",\"area\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"area\":\"git\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\"}]}\n",
         capture.stdout.written(),
     );
 }
@@ -9917,7 +10376,6 @@ const CaptureOutput = struct {
     setup_read_calls: usize = 0,
     setup_value_matched: bool = false,
     setup_interactive_store: bool = false,
-    setup_store_disabled: bool = false,
     setup_terminal: bool = true,
     setup_terminal_hung_up: bool = false,
     gemini_interactive: bool = false,
@@ -9957,7 +10415,6 @@ const CaptureOutput = struct {
         return .{
             .context = self,
             .backend_label = "test credential store",
-            .is_disabled_fn = captureSecretStoreIsDisabled,
             .load_fn = captureSecretStoreLoad,
             .store_fn = captureSecretStoreWrite,
             .store_interactive_fn = captureSecretStoreInteractiveWrite,
@@ -10002,11 +10459,6 @@ fn captureReadMaskedKey(
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
     capture.setup_read_calls += 1;
     return alloc.dupe(u8, "paste-only-test-key");
-}
-
-fn captureSecretStoreIsDisabled(ctx: ?*anyopaque) bool {
-    const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
-    return capture.setup_store_disabled;
 }
 
 fn captureSecretStoreLoad(
@@ -10060,6 +10512,168 @@ fn clearMcpConfigInspectionForTest(
 var mcp_local_inspection_calls_for_test: usize = 0;
 var mcp_profile_add_calls_for_test: usize = 0;
 var mcp_profile_remove_calls_for_test: usize = 0;
+
+test "doctor mcp warns that configured servers were not checked when the MCP host does not load" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("PATH", "");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var cfg = testConfig();
+    cfg.inspect_mcp_local_config = oneServerMcpLocalInspectionForTest;
+    cfg.load_mcp_host = failingMcpHostLoadForTest;
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const result = try runIfRequestedWithDeps(alloc, &.{ @constCast("doctor"), @constCast("mcp"), @constCast("--json") }, cfg, capture.deps());
+    // A warning, not a failure: the server may be fine.
+    try std.testing.expectEqual(RunResult.handled_success, result);
+    try std.testing.expect(std.mem.find(
+        u8,
+        capture.stdout.written(),
+        "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"",
+    ) != null);
+}
+
+test "doctor mcp still names the servers it did not check when a config issue shares the area" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, oneServerAndIssueMcpLocalInspectionForTest);
+    defer alloc.free(run.out);
+    const out = run.out;
+    try std.testing.expect(std.mem.find(u8, out, "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"~/.fx/mcp.json server 'bad' was skipped") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"") != null);
+}
+
+const unreadable_mcp_line_for_test = "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"the MCP config could not be read: AccessDenied\",\"fix\":\"check that .mcp.json and ~/.fx/mcp.json can be read, then run fx doctor mcp again\"";
+
+test "doctor mcp says the MCP config could not be read, not that no server is configured" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, unreadableWorkspaceMcpLocalInspectionForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, unreadable_mcp_line_for_test) != null);
+    try std.testing.expect(std.mem.find(u8, run.out, "no MCP server is configured") == null);
+}
+
+test "doctor mcp fails on a config it could not read beside a profile warning" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, unreadableWorkspaceBesideProfileWarningForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, "mcp.json warning: ignored_mcp_servers_alias") != null);
+    try std.testing.expect(std.mem.find(u8, run.out, unreadable_mcp_line_for_test) != null);
+}
+
+test "doctor mcp fails on a config it could not read beside servers from the other file" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, unreadableWorkspaceBesideOneServerForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, unreadable_mcp_line_for_test) != null);
+    try std.testing.expect(std.mem.find(u8, run.out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: the MCP config could not be read\",\"fix\":\"fix the MCP config, then run fx doctor mcp again\"") != null);
+}
+
+test "doctor mcp gives a profile it could not read one line, not a second read error" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, failingMcpLocalInspectionForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, "failed to load") != null);
+    try std.testing.expect(std.mem.find(u8, run.out, "the MCP config could not be read") == null);
+    try std.testing.expect(std.mem.find(u8, run.out, "no MCP server is configured") == null);
+}
+
+/// No server listed, because the project's MCP config could not be read, and
+/// a profile warning, which gives the area a line of its own.
+fn unreadableWorkspaceBesideProfileWarningForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try unreadableWorkspaceMcpLocalInspectionForTest(alloc, workspace_root);
+    inspection.profile_diagnostic = .{ .warning = .init(.ignored_mcp_servers_alias, "mcpServers", 0) };
+    return inspection;
+}
+
+/// The profile's server `docs`, beside a project MCP config fx could not read.
+fn unreadableWorkspaceBesideOneServerForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try oneServerMcpLocalInspectionForTest(alloc, workspace_root);
+    inspection.inspection_error = "AccessDenied";
+    return inspection;
+}
+
+/// Runs `fx doctor mcp --json` with HOME set, the inspection `inspect`, and a
+/// host load that fails. The caller frees `out`, the stdout.
+fn doctorMcpJsonForTest(alloc: Allocator, inspect: mcp_health.InspectLocalConfigFn) !struct { result: RunResult, out: []u8 } {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("PATH", "");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var cfg = testConfig();
+    cfg.inspect_mcp_local_config = inspect;
+    cfg.load_mcp_host = failingMcpHostLoadForTest;
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const result = try runIfRequestedWithDeps(alloc, &.{ @constCast("doctor"), @constCast("mcp"), @constCast("--json") }, cfg, capture.deps());
+    return .{ .result = result, .out = try alloc.dupe(u8, capture.stdout.written()) };
+}
+
+/// One configured server, `docs`, and one profile entry fx skipped.
+fn oneServerAndIssueMcpLocalInspectionForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try oneServerMcpLocalInspectionForTest(alloc, workspace_root);
+    errdefer inspection.deinit(alloc);
+    alloc.free(inspection.snapshot.configuration_issues);
+    inspection.snapshot.configuration_issues = &.{};
+    const issues = try alloc.alloc(mcp_health.ConfigurationIssue, 1);
+    errdefer alloc.free(issues);
+    issues[0] = .{ .message = try alloc.dupe(u8, "~/.fx/mcp.json server 'bad' was skipped: fx can't read it."), .profile = true };
+    inspection.snapshot.configuration_issues = issues;
+    return inspection;
+}
+
+/// No server listed, because the project's MCP config could not be read.
+fn unreadableWorkspaceMcpLocalInspectionForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try mcp_health.inspectLocalConfigUnavailable(alloc, workspace_root);
+    inspection.inspection_error = "AccessDenied";
+    return inspection;
+}
+
+/// One configured server, `docs`, and nothing wrong with the config.
+fn oneServerMcpLocalInspectionForTest(
+    alloc: Allocator,
+    _: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    const servers = try alloc.alloc(mcp_health.ConfiguredServerSnapshot, 1);
+    errdefer alloc.free(servers);
+    servers[0] = .{ .configured_name = try alloc.dupe(u8, "docs"), .source = .profile, .scope = .profile, .required = false, .transport = .stdio };
+    errdefer alloc.free(servers[0].configured_name);
+    return .{ .snapshot = .{ .servers = servers, .configuration_issues = try alloc.alloc(mcp_health.ConfigurationIssue, 0) } };
+}
+
+fn failingMcpHostLoadForTest(_: Allocator, _: []const u8, _: @import("../tooling/tool_dispatch.zig").Registry, _: mcp_host.Extras) anyerror!?*mcp_host.Host {
+    return error.TestMcpHostLoadFailed;
+}
 
 fn failingMcpLocalInspectionForTest(
     alloc: Allocator,

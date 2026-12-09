@@ -804,8 +804,12 @@ test "a live list with no text chat model is refused" {
     try std.testing.expectError(error.GoogleModelListMalformed, catalogFromBody(alloc, "{\"models\":7}"));
 }
 
+/// The most bytes of an input that `fuzzLiveList` reads. A saved input past it
+/// reads as empty.
+const google_model_list_buffer_bytes = 4096;
+
 fn fuzzLiveList(_: void, smith: *std.testing.Smith) !void {
-    var body_buf: [4096]u8 = undefined;
+    var body_buf: [google_model_list_buffer_bytes]u8 = undefined;
     const body = body_buf[0..smith.slice(&body_buf)];
     {
         var out: [max_refusal_status_bytes]u8 = undefined;
@@ -832,8 +836,8 @@ test "google model list parses or refuses fuzzed list bytes cleanly" {
     });
 }
 
-test "every saved input of the google_model_list fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_model_list);
+test "every saved input of the google_model_list fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_model_list, google_model_list_buffer_bytes);
 }
 
 /// Serves one raw HTTP answer for each request, in order, and keeps the head

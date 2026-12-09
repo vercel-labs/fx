@@ -349,6 +349,7 @@ pub fn streamPrepared(
         // header bytes live in.
         const retry_after = gateway_client.retryAfterSeconds(response.head);
         var transfer: [16 * 1024]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer);
         const reader = response.reader(&transfer);
         const bounded_body = secret.allocRemaining(alloc, reader, .limited(max_error_body_bytes + 1)) catch |err| switch (err) {
             error.StreamTooLong => try alloc.dupe(u8, "xAI Grok error response exceeded the local limit"),
@@ -372,7 +373,9 @@ pub fn streamPrepared(
         };
     }
 
+    // Its frames, an error event's too, can quote the token.
     var transfer_buffer: [transfer_buffer_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &transfer_buffer);
     var result = completeFromStream(alloc, request, response.reader(&transfer_buffer), watch.progress()) catch |err| return watch.failure(err);
     if (watch.finish()) |err| {
         result.deinit(alloc);

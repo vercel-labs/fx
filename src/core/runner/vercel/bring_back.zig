@@ -339,6 +339,10 @@ const OneChunk = struct {
     }
 };
 
+/// The most bytes of an input that `fuzzBackArchive` reads. A saved input past it
+/// reads as empty.
+const vercel_back_archive_buffer_bytes = 64 * 1024;
+
 /// The script's stdout as fuzzed bytes: base64 of a gzip tar, decoded and applied through the real
 /// write rules into a temporary folder (V9). Each file it writes is one whose name passes the path
 /// rules, and each is recorded once.
@@ -346,7 +350,7 @@ fn fuzzBackArchive(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const raw = try arena.alloc(u8, 64 * 1024);
+    const raw = try arena.alloc(u8, vercel_back_archive_buffer_bytes);
     const len = smith.slice(raw);
     var one: OneChunk = .{ .bytes = raw[0..len] };
     var feed: Feed = undefined;
@@ -384,13 +388,17 @@ fn escapeForTest(arena: Allocator, text: []const u8) Allocator.Error![]const u8 
     return out.items;
 }
 
+/// The most bytes of an input that `fuzzBackText` reads. A saved input past it
+/// reads as empty.
+const vercel_back_text_buffer_bytes = 64 * 1024;
+
 /// The text the script prints on stderr, and a name the path rules accept (V9). A deferred line that
 /// unescapes escapes back to the same text, and an accepted name has no empty, dot, or `.git` part.
 fn fuzzBackText(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const raw = try arena.alloc(u8, 64 * 1024);
+    const raw = try arena.alloc(u8, vercel_back_text_buffer_bytes);
     const len = smith.slice(raw);
     const bytes = raw[0..len];
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -424,8 +432,8 @@ test "the bring-back archive decodes and writes only files whose names pass the 
     });
 }
 
-test "every saved input of the vercel_back_archive fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_back_archive);
+test "every saved input of the vercel_back_archive fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_back_archive, vercel_back_archive_buffer_bytes);
 }
 
 test "a stderr note and a deferred path parse or are ignored, a deferred path survives its escaping, and an accepted name is clean, on fuzzed bytes" {
@@ -434,8 +442,8 @@ test "a stderr note and a deferred path parse or are ignored, a deferred path su
     });
 }
 
-test "every saved input of the vercel_back_text fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_back_text);
+test "every saved input of the vercel_back_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_back_text, vercel_back_text_buffer_bytes);
 }
 
 test "a deferred path unescapes exactly, and a bad escape is refused (V9)" {

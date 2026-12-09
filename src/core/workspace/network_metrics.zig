@@ -522,8 +522,12 @@ test "gateway diagnostics default empty truncate and survive snapshot" {
     try std.testing.expectEqual(@as(u8, 'r'), buf[0].gatewayRequestShape()[0]);
 }
 
+/// The most bytes of an input that `fuzzGatewayErrorMessage` reads. A saved input past it
+/// reads as empty.
+const network_error_message_buffer_bytes = 4096;
+
 fn fuzzGatewayErrorMessage(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [network_error_message_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var call: NetworkCall = .{};
     call.setGatewayErrorMessage(buffer[0..len]);
@@ -546,8 +550,8 @@ test "fuzzed gateway error messages stay one bounded line of UTF-8" {
     });
 }
 
-test "every saved input of the network_error_message fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").network_error_message);
+test "every saved input of the network_error_message fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").network_error_message, network_error_message_buffer_bytes);
 }
 
 const TextField = struct {
@@ -592,8 +596,12 @@ test "network call text cuts end on a UTF-8 boundary" {
     }
 }
 
+/// The most bytes of an input that `fuzzNetworkCallText` reads. A saved input past it
+/// reads as empty.
+const network_call_text_buffer_bytes = max_gateway_request_shape_len + 64;
+
 fn fuzzNetworkCallText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_gateway_request_shape_len + 64]u8 = undefined;
+    var buffer: [network_call_text_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     const value = buffer[0..len];
     const valid = std.unicode.utf8ValidateSlice(value);
@@ -635,8 +643,8 @@ test "fuzzed network call text stays a bounded prefix that keeps UTF-8 whole" {
     });
 }
 
-test "every saved input of the network_call_text fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").network_call_text);
+test "every saved input of the network_call_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").network_call_text, network_call_text_buffer_bytes);
 }
 
 /// Records one call whose `subagent_id` and `step_id` name it in tests.

@@ -283,7 +283,7 @@ async function realRun(helpers: any, saved: any, sig: string, phase: Phase): Pro
       await waitForFile(heldPath);
     }
     const wrapperPid = session.processPid();
-    const children = execFileSync("pgrep", ["-P", String(wrapperPid)], { encoding: "utf8" }).trim().split("\n");
+    const children = execFileSync("pgrep", ["-P", String(wrapperPid)], { encoding: "utf8", timeout: 10_000 }).trim().split("\n");
     if (children.length !== 1) throw new Error(`expected one child of wrapper ${wrapperPid}, saw ${children.length}`);
     process.kill(Number(children[0]), `SIG${sig}` as NodeJS.Signals);
     if ((phase === "shut_idle" || phase === "shut_turn") && sig === "INT") {

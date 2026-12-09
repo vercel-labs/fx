@@ -10,7 +10,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
 const managed_contract = @import("../../core/execution/managed_execution_contract.zig");
 const quiet_notice = @import("../../core/execution/quiet_notice.zig");
-const mcp_call_bridge = @import("../../core/mcp_host/mcp_call_bridge.zig");
+const mcp_call_bridge = @import("../../core/tool_bridge/tool_bridge.zig").bridge;
 const io_mod = @import("../../core/shared/io.zig");
 const testing_threads = @import("../../core/shared/testing_threads.zig");
 const testing_pid = @import("../../core/shared/testing_pid.zig");
@@ -892,7 +892,7 @@ fn callRun(
     var execution_id_buffer: [64]u8 = undefined;
     const execution_id = runtime.generatedId(&execution_id_buffer) catch |err|
         return runtimeFailure(ctx, err);
-    const bridge_registration = registerWithBridge(ctx);
+    const bridge_registration = if (bridgeServes(placed_ctx.placement)) registerWithBridge(ctx) else null;
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var prepared = runtime.startCaptured(ctx.allocator, .{
         .execution_id = execution_id,
@@ -1033,10 +1033,24 @@ fn bridgeEndNotice(registration: *const mcp_call_bridge.Registration) managed_ex
     return .{ .id = mcp_call_bridge.commandId(registration), .notify = mcp_call_bridge.commandEnded };
 }
 
+/// Whether a command placed at `placement` can reach the bridge. Its socket
+/// is a path on this machine, so only a local command is registered. A remote
+/// or isolated one gets no access, and loses any it would inherit
+/// (`child_env.bridge_socket_name`). A tty run is always local.
+fn bridgeServes(placement: command_environment.Placement) bool {
+    return placement == .local;
+}
+
+test "only a command that runs on this machine reaches the fx mcp call bridge" {
+    try std.testing.expect(bridgeServes(.local));
+    try std.testing.expect(!bridgeServes(.isolated));
+    try std.testing.expect(!bridgeServes(.remote));
+}
+
 /// Registers the command this `run` is about to start, captured or in a
 /// terminal: while it runs, it can reach the session's MCP tools with
 /// `fx mcp call`, as this agent at the moment of each call
-/// (`mcp_call_bridge.zig`), whether or not a shell call follows it. While
+/// (`src/core/tool_bridge/bridge.zig`), whether or not a shell call follows it. While
 /// this call or a later `interact` follows it, their rows show here. Null
 /// where the bridge does not exist, for an agent with none, or when the
 /// bridge refuses; the command then runs without it. The caller must

@@ -156,8 +156,12 @@ test "a deeply nested answer is .other" {
     try std.testing.expectEqual(plan.RecordState.other, answerState(wrapped, test_pid));
 }
 
+/// The most bytes of an input that `fuzzOwnRecord` reads. A saved input past it
+/// reads as empty.
+const rex_rule_records_buffer_bytes = max_answer_bytes + 1;
+
 fn fuzzOwnRecord(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_answer_bytes + 1]u8 = undefined;
+    var buffer: [rex_rule_records_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -178,6 +182,6 @@ test "rex_rule records decoder never fails" {
     });
 }
 
-test "every saved input of the rex_rule_records fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").rex_rule_records);
+test "every saved input of the rex_rule_records fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").rex_rule_records, rex_rule_records_buffer_bytes);
 }

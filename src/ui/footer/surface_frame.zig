@@ -68,7 +68,7 @@ pub const SurfaceFooterFrame = struct {
     activity_label: std.ArrayList(u8) = .empty,
     tool_activity_label: std.ArrayList(u8) = .empty,
     shimmer_pos: i16 = -render_request.animation_padding,
-    thinking_blink: ?bool = null,
+    thinking_blink: render_request.ActivityBlink = .animation,
     trace_paint_frame: bool = false,
 
     pub fn deinit(self: *SurfaceFooterFrame, alloc: Allocator) void {
@@ -1587,7 +1587,7 @@ test "surface footer frame snapshots manual compaction blink with an inactive st
     ctx.now_ms = 1_500;
     var frame = try prepareSurfaceFooterFrameWithReservation(alloc, &shell, &metrics, &force_redraw, null, ctx, .{}, FrameInvalidationSet.empty());
     defer frame.deinit(alloc);
-    try std.testing.expectEqual(@as(?bool, false), frame.thinking_blink);
+    try std.testing.expectEqual(render_request.ActivityBlink.dark, frame.thinking_blink);
     try std.testing.expect(std.mem.find(u8, frame.activity_label.items, "Compacting 0% (0s)") != null);
     try std.testing.expect(!ctx.stream.active);
 }
@@ -1626,8 +1626,45 @@ test "surface footer frame snapshots the thinking blink from the frame clock" {
         );
         defer frame.deinit(alloc);
 
-        try std.testing.expectEqual(@as(?bool, case.expected), frame.thinking_blink);
+        try std.testing.expectEqual(render_request.ActivityBlink.of(case.expected), frame.thinking_blink);
     }
+}
+
+test "a wait's grace paints its bullet whatever animation phase the last animated row left" {
+    const shimmer_runtime = @import("../transcript/shimmer_runtime.zig");
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var shell = surfaceTestShell(24, 80);
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var force_redraw = false;
+    // A prompt sent while "waiting on 1 subagent" was animating, at a phase
+    // in the bullet's off half.
+    var ctx = surfaceTestContext(&input);
+    ctx.pending_prompt_activity = true;
+    ctx.now_ms = 20_000;
+    ctx.shimmer_pos = 4;
+    try std.testing.expect(!render_request.markerBlinkVisible(ctx.shimmer_pos));
+
+    var frame = try prepareSurfaceFooterFrameWithReservation(alloc, &shell, &metrics, &force_redraw, null, ctx, .{}, FrameInvalidationSet.empty());
+    defer frame.deinit(alloc);
+    try std.testing.expectEqualStrings("•", frame.label());
+
+    var shadow = try vt_emulator.Grid.init(alloc, 80, 24);
+    defer shadow.deinit();
+    var surface = try render_engine.frame_surface.FrameSurface.initFromShadow(alloc, frame.paint, shadow);
+    defer surface.deinit();
+    const painted = try shimmer_runtime.paintActivityIntoSurface(&surface, .{
+        .label = frame.label(),
+        .tool_label = frame.toolLabel(),
+        .shimmer_pos = frame.shimmer_pos,
+        .style = .live,
+        .thinking_blink = frame.thinking_blink,
+    });
+    try std.testing.expect(painted.painted);
+    try std.testing.expectEqual(@as(u21, '•'), surface.cellAt(painted.row, 1).?.codepoint);
 }
 
 fn surfaceTestShell(rows: u16, cols: u16) TranscriptRuntime {

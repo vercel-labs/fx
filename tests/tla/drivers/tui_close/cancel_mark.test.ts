@@ -219,6 +219,8 @@ test("the model's shown-cancel verdicts", async () => {
   const design = await run("design", "resume.cfg");
   expect({ exitCode: design.exitCode, violated: design.violated }).toEqual({ exitCode: 0, violated: null });
   expect((await run("at-esc", "resume-mutation-shows-cancelled-at-esc.cfg")).violated).toBe("ShownCancelKept");
+  expect((await run("when-done", "resume-mutation-shows-cancelled-when-done.cfg")).violated).toBe("ShownCancelKept");
+  expect((await run("when-end-unsaved", "resume-mutation-shows-cancelled-when-end-unsaved.cfg")).violated).toBe("ShownCancelKept");
 }, TIMEOUT * 4);
 
 test.skipIf(!canRun())("Esc says Cancelling… until the mark is saved, and a close then writes the mark, which no later start continues", async () => {
@@ -258,6 +260,70 @@ test.skipIf(!canRun())("Esc says Cancelling… until the mark is saved, and a cl
       closing: false,
     });
     await nextLaunchSendsNothing(run);
+    expect(readFileSync(join(run.root, "stderr.log"), "utf8")).toBe("");
+  } finally {
+    if (session) await session.kill();
+    run.stop();
+    rmSync(run.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+// /new closes the cancelled turn's session, whose close or end keeps the
+// cancel; its "Cancelling…" line goes with its transcript, and the new
+// session's screen never says "Cancelled" for it (ShownCancelKept).
+test.skipIf(!canRun())("a /new after Esc never says Cancelled on the new session's screen, and the closed session keeps the cancel", async () => {
+  const run = await startRun("new-session", true);
+  let session: any = null;
+  try {
+    session = await startScreen(run);
+    await session.waitForText(CANCELLING, TIMEOUT);
+    const saved = await targetModule("saved-sessions.ts");
+    const closedId = saved.onlySessionId(run.home);
+    // The switch waits for the turn to stop; the release lets its held end go on.
+    await session.sendText("/new");
+    writeFileSync(join(run.root, "cancel-end-release"), "");
+    // The new session's screen no longer has the closed one's line.
+    let pane: string = await session.waitForPane((shown: string) => !shown.includes(CANCELLING), TIMEOUT);
+    // Nothing on the new screen says "Cancelled", which gives no sign to
+    // wait for, so the run looks at the screen for one second, many frames.
+    let cancelledShown = false;
+    const lookUntil = Date.now() + 1_000;
+    while (Date.now() < lookUntil && !cancelledShown) {
+      pane = await session.capturePane();
+      cancelledShown = pane.includes("Cancelled");
+    }
+    expect({ step: "NewSession", cancelled: cancelledShown, pane: cancelledShown ? pane : "" }).toEqual({
+      step: "NewSession",
+      cancelled: false,
+      pane: "",
+    });
+    const log = readFileSync(join(saved.sessionDir(run.home, closedId), "log.jsonl"), "utf8");
+    keep(run, "new-session", log);
+    const ends = (saved.parseEndedJsonlLines(log) as any[])
+      .map((entry) => entry.kind)
+      .filter((kind) => kind === "turn_cancelling" || kind === "turn_interrupted");
+    expect({ rule: "CancelNeverResumes", kept: ends.length > 0 }).toEqual({ rule: "CancelNeverResumes", kept: true });
+    expect(readFileSync(join(run.root, "stderr.log"), "utf8")).toBe("");
+  } finally {
+    if (session) await session.kill();
+    run.stop();
+    rmSync(run.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+// With the marker held back, only the turn's own end keeps the cancel:
+// "Cancelled" shows once the loop saved it, never before (ShownCancelKept).
+test.skipIf(!canRun())("with no mark, Esc says Cancelled once the turn's end is saved", async () => {
+  const run = await startRun("end-saved", true);
+  let session: any = null;
+  try {
+    session = await startScreen(run);
+    await session.waitForText(CANCELLING, TIMEOUT);
+    expect((await session.capturePane()).includes("Cancelled")).toBe(false);
+    writeFileSync(join(run.root, "cancel-end-release"), "");
+    await session.waitForText("Cancelled", TIMEOUT);
+    const ends = (await kinds(run)).filter((kind) => kind === "turn_cancelling" || kind === "turn_interrupted");
+    expect({ step: "EscEnd", ends }).toEqual({ step: "EscEnd", ends: ["turn_interrupted"] });
     expect(readFileSync(join(run.root, "stderr.log"), "utf8")).toBe("");
   } finally {
     if (session) await session.kill();

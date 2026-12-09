@@ -178,9 +178,6 @@ pub const StreamChunkContext = struct {
     /// failed attempt cannot run it again without checking.
     saw_unrepeatable_provider_tool_start: bool = false,
     saw_visible_text_after_tool_start: bool = false,
-    /// `raw_text`'s length when the last tool start arrived, so text that
-    /// arrived after it is known even when it is shown later.
-    raw_text_len_at_tool_start: usize = 0,
     last_byte_was_newline: bool = false,
     trailing_newline_count: u8 = 0,
     first_model_output_at_ms: ?i64 = null,
@@ -216,12 +213,6 @@ pub const StreamChunkContext = struct {
     committed_since_tail: bool = false,
     /// Tail previews this stream has rendered. A test reads it to see that a sink with no tail builds none.
     tail_previews_built: usize = 0,
-
-    /// Whether the reply's text arrived last: no tool start came, or text
-    /// arrived after the last one.
-    pub fn textArrivedLast(self: *const StreamChunkContext) bool {
-        return !self.saw_tool_start or self.raw_text.items.len > self.raw_text_len_at_tool_start;
-    }
 
     fn markModelOutput(self: *StreamChunkContext) void {
         if (self.first_model_output_at_ms == null) self.first_model_output_at_ms = io_mod.milliTimestamp();
@@ -294,6 +285,16 @@ pub const StreamChunkContext = struct {
         self.interrupted_source.clearRetainingCapacity();
     }
 
+    /// The text the request's attempts wrote joined the turn, as steering
+    /// that joins a request waiting to be sent again does
+    /// (`orchestrator.zig` `StepCancel.waitForResend`), so the stream holds
+    /// none of it: the next attempt neither restarts that text nor saves it
+    /// again.
+    pub fn forgetAttemptText(self: *StreamChunkContext) void {
+        self.raw_text.clearRetainingCapacity();
+        self.interrupted_source.clearRetainingCapacity();
+    }
+
     pub fn beginRecoveryAttempt(self: *StreamChunkContext) !void {
         if (self.response_language_staging()) {
             self.drop_staged_response_language_candidate();
@@ -325,7 +326,6 @@ pub const StreamChunkContext = struct {
         self.saw_provider_tool_start = false;
         self.saw_unrepeatable_provider_tool_start = false;
         self.saw_visible_text_after_tool_start = false;
-        self.raw_text_len_at_tool_start = 0;
         self.first_model_output_at_ms = null;
         self.streamed_output_bytes = 0;
         self.published_phase = null;
@@ -391,7 +391,8 @@ pub const StreamChunkContext = struct {
         };
     }
 
-    fn response_language_staging(self: *const StreamChunkContext) bool {
+    /// Text of the reply is held for the language check and has not shown yet.
+    pub fn response_language_staging(self: *const StreamChunkContext) bool {
         return self.response_language_expected != null and
             !self.response_language_accepted;
     }
@@ -545,7 +546,6 @@ pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []cons
 pub fn recordStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     stream_ctx.saw_tool_start = true;
-    stream_ctx.raw_text_len_at_tool_start = stream_ctx.raw_text.items.len;
     stream_ctx.tool_starts.record(tool_id, tool_name);
     if (runtime_tool_presentation.streamStartMayHaveExecutedAtProvider(
         stream_ctx.hooks.tool_registry,
@@ -1448,7 +1448,7 @@ const StreamCapture = struct {
     fn captureText(raw: *anyopaque, emission: runtime_deps.TextEmission) !void {
         const self: *StreamCapture = @ptrCast(@alignCast(raw));
         switch (emission) {
-            .assistant_started => return,
+            .assistant_started, .answer_break => return,
             .assistant_source => |text| {
                 self.source_calls += 1;
                 if (self.source_error) |err| return err;
@@ -1464,7 +1464,7 @@ const StreamCapture = struct {
         if (self.text_error) |err| return err;
 
         const text = switch (emission) {
-            .assistant_started => unreachable,
+            .assistant_started, .answer_break => unreachable,
             .assistant_source => unreachable,
             .assistant_rendered => |text| text,
             .assistant_restarted => |text| text,
@@ -2127,30 +2127,6 @@ test "assistant prose before the first tool starts a new presentation group" {
         types.ToolPresentationGroupId{ .turn_id = 7, .anchor_step_id = 12 },
         capture.lifecycle_events.items[0].provisional.presentation_group_id.?,
     );
-}
-
-test "a reply's text arrived last until a tool start comes after it" {
-    const alloc = std.testing.allocator;
-    var capture = StreamCapture{};
-    defer capture.deinit(alloc);
-    var hook_set = capture.hooks();
-    var stream_ctx = StreamChunkContext{
-        .hooks = &hook_set,
-        .turn_id = 7,
-        .step_id = 11,
-        .alloc = alloc,
-        .provisional_statuses = .{
-            .presentation_group_id = .{ .turn_id = 7, .anchor_step_id = 11 },
-        },
-    };
-    defer stream_ctx.deinit();
-
-    try streamAssistantChunk(&stream_ctx, "Writing numbers.txt now.");
-    try std.testing.expect(stream_ctx.textArrivedLast());
-    onStreamToolStart(&stream_ctx, "write_1", "write_file", null, null);
-    try std.testing.expect(!stream_ctx.textArrivedLast());
-    try streamAssistantChunk(&stream_ctx, " Then the rest.");
-    try std.testing.expect(stream_ctx.textArrivedLast());
 }
 
 test "assistant prose between streamed sibling tools keeps their presentation group" {

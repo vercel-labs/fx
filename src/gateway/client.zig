@@ -261,6 +261,7 @@ pub const GatewayJsonResult = union(enum) {
 pub const StreamCallback = agent_stream_provider.StreamCallback;
 pub const ToolStartCallback = agent_stream_provider.ToolStartCallback;
 pub const ToolInputProgressCallback = agent_stream_provider.ToolInputProgressCallback;
+pub const ProviderToolResultCallback = agent_stream_provider.ProviderToolResultCallback;
 
 const gateway_retry_base_delay_ns: u64 = 150 * std.time.ns_per_ms;
 /// Max time the post-stream body drain may take before the pooled connection
@@ -856,9 +857,13 @@ test "gateway JSON reader returns the gzip decoder's error for a body marked gzi
     ));
 }
 
+/// The most bytes of an input that `fuzzGatewayJsonDecode` reads. A saved input past it
+/// reads as empty.
+const gateway_json_decode_buffer_bytes = 4096;
+
 fn fuzzGatewayJsonDecode(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
-    var buf: [4096]u8 = undefined;
+    var buf: [gateway_json_decode_buffer_bytes]u8 = undefined;
     const raw = buf[0..smith.slice(&buf)];
     const max_bytes: usize = 4096;
 
@@ -909,8 +914,8 @@ test "gateway JSON body decode stays bounded and round-trips gzip on fuzzed byte
     });
 }
 
-test "every saved input of the gateway_json_decode fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_json_decode);
+test "every saved input of the gateway_json_decode fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gateway_json_decode, gateway_json_decode_buffer_bytes);
 }
 
 fn failedGatewayJsonStatus(status: std.http.Status) ?std.http.Status {
@@ -1978,6 +1983,7 @@ pub const StreamRequest = struct {
     on_reasoning_chunk: ?StreamCallback = null,
     on_tool_input_chunk: ?StreamCallback = null,
     on_tool_input_progress: ?ToolInputProgressCallback = null,
+    on_provider_tool_result: ?ProviderToolResultCallback = null,
     provider_attempt_owner: ProviderAttemptOwner = .transport,
     /// The conversation the reply answers, borrowed until the stream returns:
     /// the reply's calls may not take its call ids.
@@ -2480,6 +2486,7 @@ fn streamGatewayCompletionCoreWithOptions(
             var err_out: std.Io.Writer.Allocating = .init(err_wiping.allocator());
             defer err_out.deinit();
             var err_buf: [4096]u8 = undefined;
+            defer std.crypto.secureZero(u8, &err_buf);
             const err_reader = response.reader(&err_buf);
             _ = err_reader.streamRemaining(&err_out.writer) catch {};
             if (cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -2502,7 +2509,9 @@ fn streamGatewayCompletionCoreWithOptions(
             };
         }
 
+        // Its frames, an error event's too, can quote the key.
         var transfer_buf: [gateway_transfer_buffer_bytes]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer_buf);
         const body_reader = response.reader(&transfer_buf);
         debug_trace.eventf("gateway", "before_sse_consume", trace_ctx, "attempt={d}", .{attempt + 1});
         var completion = consumeSseStreamTraced(
@@ -2514,6 +2523,7 @@ fn streamGatewayCompletionCoreWithOptions(
             request.on_reasoning_chunk,
             request.on_tool_input_chunk,
             request.on_tool_input_progress,
+            request.on_provider_tool_result,
             cancel_flag,
             .{ .requested_model = model, .ctx = trace_ctx },
             expected_provider_tool_name,
@@ -2739,6 +2749,7 @@ test "gateway extra headers derive session identity and affinity together" {
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: session id {?s}\n", .{case.session_id});
         const headers = gatewayExtraHeaders(
             &buf,
             "test/model",
@@ -2803,14 +2814,16 @@ test "gateway extra headers leave out trace ids AI Gateway would refuse" {
     var buf: [gateway_extra_headers_max]std.http.Header = undefined;
     const too_long: [gateway_trace_id_max_bytes + 1]u8 = @splat('a');
     const cases = [_]struct {
+        name: []const u8,
         session_id: ?[]const u8,
         agent_trace: ?agent_stream_provider.AgentTrace,
     }{
-        .{ .session_id = null, .agent_trace = .{ .kind = .subagent, .parent_session_id = "" } },
-        .{ .session_id = &too_long, .agent_trace = .{ .kind = .subagent, .parent_session_id = &too_long } },
-        .{ .session_id = "has space", .agent_trace = .{ .kind = .subagent, .parent_session_id = "has/slash" } },
+        .{ .name = "no session and an empty parent", .session_id = null, .agent_trace = .{ .kind = .subagent, .parent_session_id = "" } },
+        .{ .name = "ids past the length limit", .session_id = &too_long, .agent_trace = .{ .kind = .subagent, .parent_session_id = &too_long } },
+        .{ .name = "ids with a space and a slash", .session_id = "has space", .agent_trace = .{ .kind = .subagent, .parent_session_id = "has/slash" } },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const headers = gatewayExtraHeaders(&buf, "test/model", null, case.session_id, case.agent_trace);
         try std.testing.expect(headerValue(headers, "x-ai-trace-id") == null);
         try std.testing.expect(headerValue(headers, "x-ai-parent-trace-id") == null);
@@ -4521,6 +4534,22 @@ const SseToolCallAccumulator = struct {
     final_identity: types.FinalToolIdentity = .valid,
     provenance: types.ToolExecutionProvenance = .fx_local,
 
+    /// The call as the stream has it so far, borrowing this accumulator's
+    /// buffers until they next change.
+    fn borrowedCall(self: *const SseToolCallAccumulator) types.ToolCall {
+        return .{
+            .id = self.id.items,
+            .name = self.name.items,
+            .arguments_json = self.arguments.items,
+            .argument_integrity = self.argument_integrity,
+            .argument_diagnostic = self.argument_diagnostic,
+            .provisional_id = if (self.provisional_id.items.len > 0) self.provisional_id.items else null,
+            .provider_result = if (self.provider_result_state == .final) self.provider_result else null,
+            .final_identity = self.final_identity,
+            .provenance = self.provenance,
+        };
+    }
+
     fn deinit(self: *SseToolCallAccumulator, alloc: std.mem.Allocator) void {
         self.id.deinit(alloc);
         self.name.deinit(alloc);
@@ -4777,7 +4806,8 @@ fn deinitGatewayCompletion(alloc: std.mem.Allocator, completion: *types.ModelCom
         if (call.provider_result) |provider_result| alloc.free(provider_result);
     }
     if (completion.tool_calls.len > 0) alloc.free(completion.tool_calls);
-    if (completion.provider_failure_detail) |detail| alloc.free(@constCast(detail));
+    // Unmasked, it can quote the key.
+    if (completion.provider_failure_detail) |detail| secret.zeroAndFree(alloc, @constCast(detail));
     if (completion.provider_state_json) |state| alloc.free(state);
     completion.* = .{};
 }
@@ -5607,7 +5637,7 @@ fn consumeSseStream(
     on_tool_start: ?ToolStartCallback,
     cancel_flag: *std.atomic.Value(bool),
 ) !types.ModelCompletion {
-    return consumeSseStreamTraced(alloc, reader, callback_ctx, on_content_chunk, on_tool_start, null, null, null, cancel_flag, null, null, null, null, .{});
+    return consumeSseStreamTraced(alloc, reader, callback_ctx, on_content_chunk, on_tool_start, null, null, null, null, cancel_flag, null, null, null, null, .{});
 }
 
 /// Decodes an AI Gateway SSE response from a transport-owned reader.
@@ -5622,6 +5652,7 @@ pub fn consumeGatewaySseStream(
     on_content_chunk: StreamCallback,
     on_tool_start: ?ToolStartCallback,
     on_reasoning_chunk: ?StreamCallback,
+    on_provider_tool_result: ?ProviderToolResultCallback,
     cancel_flag: *std.atomic.Value(bool),
     content_capture_limit: ?usize,
     conversation: tool_call_ids.Conversation,
@@ -5635,6 +5666,7 @@ pub fn consumeGatewaySseStream(
         on_reasoning_chunk,
         null,
         null,
+        on_provider_tool_result,
         cancel_flag,
         null,
         null,
@@ -5649,6 +5681,9 @@ pub fn consumeGatewaySseStream(
 /// errdefer chains across every early exit in the stream loop.
 const SseStreamScope = struct {
     alloc: std.mem.Allocator,
+    /// An error event can quote the key, so each event's parse and the
+    /// failure detail built from it give their blocks back wiped.
+    wiping: secret.Wiping,
     on_error: bool = false,
     content_buf: std.ArrayList(u8) = .empty,
     content_buf_live: bool = false,
@@ -5675,7 +5710,7 @@ const SseStreamScope = struct {
             if (self.completion) |completion| deinitGatewayCompletion(alloc, completion);
         }
         if (self.event_reader_live) self.event_reader.deinit(alloc);
-        if (self.provider_failure_detail) |detail| alloc.free(detail);
+        if (self.provider_failure_detail) |detail| secret.zeroAndFree(alloc, detail);
         if (self.resolved_model) |model| alloc.free(model);
         if (self.generation_id) |id| alloc.free(id);
         if (self.finish_resolved_provider) |provider| alloc.free(@constCast(provider));
@@ -5703,6 +5738,7 @@ fn consumeSseStreamTraced(
     on_reasoning_chunk: ?StreamCallback,
     on_tool_input_chunk: ?StreamCallback,
     on_tool_input_progress: ?ToolInputProgressCallback,
+    on_provider_tool_result: ?ProviderToolResultCallback,
     cancel_flag: *std.atomic.Value(bool),
     resolved_model_trace: ?ResolvedModelTrace,
     expected_provider_tool_name: ?[]const u8,
@@ -5710,8 +5746,10 @@ fn consumeSseStreamTraced(
     progress_watch: ?*ConnectedRequestWatch,
     conversation: tool_call_ids.Conversation,
 ) !types.ModelCompletion {
-    var scope = SseStreamScope{ .alloc = alloc };
+    var scope = SseStreamScope{ .alloc = alloc, .wiping = .init(alloc) };
     defer scope.release();
+    // Blocks come straight from `alloc`, so the completion may own them.
+    const wiping_alloc = scope.wiping.allocator();
     errdefer scope.on_error = true;
 
     scope.content_buf_live = true;
@@ -5720,7 +5758,7 @@ fn consumeSseStreamTraced(
     scope.call_ids = try SseCallIds.init(alloc, conversation);
     var text_messages: TextMessageBoundary = .{};
     // Reuse event storage instead of pinning old response buffers in the caller's arena.
-    scope.event_arena = std.heap.ArenaAllocator.init(alloc);
+    scope.event_arena = std.heap.ArenaAllocator.init(wiping_alloc);
     scope.event_arena_live = true;
     scope.streamed_tool_inputs_live = true;
     scope.tool_accumulators_live = true;
@@ -5838,10 +5876,10 @@ fn consumeSseStreamTraced(
             if (ErrorEventClass.decides(error_event_class, event_class)) {
                 error_event_class = event_class;
                 // The notice names the event that decided the class.
-                if (scope.provider_failure_detail) |earlier| alloc.free(earlier);
+                if (scope.provider_failure_detail) |earlier| secret.zeroAndFree(alloc, earlier);
                 scope.provider_failure_detail = null;
             }
-            try captureProviderFailureDetail(alloc, &scope.provider_failure_detail, root);
+            try captureProviderFailureDetail(wiping_alloc, &scope.provider_failure_detail, root);
         } else if (std.mem.eql(u8, event_type, "text-delta")) {
             if (root.object.get("delta")) |delta_val| {
                 if (delta_val == .string and delta_val.string.len > 0) {
@@ -6147,9 +6185,12 @@ fn consumeSseStreamTraced(
             if (acc.provider_result) |old_result| alloc.free(old_result);
             acc.provider_result = owned_result;
             acc.provider_result_state = if (preliminary) .preliminary else .final;
+            if (!preliminary) {
+                if (on_provider_tool_result) |callback| callback(callback_ctx, acc.borrowedCall());
+            }
         } else if (std.mem.eql(u8, event_type, "finish")) {
             finish_timeout = providerFailureCause(root) == .gateway_stream_timeout;
-            const finish_event = parseSseFinishEvent(alloc, root, &scope.provider_failure_detail) catch |err| switch (err) {
+            const finish_event = parseSseFinishEvent(wiping_alloc, root, &scope.provider_failure_detail) catch |err| switch (err) {
                 // A finish fx cannot read ends the stream as one without a
                 // finish, so the turn resends it like any stream that ended
                 // early.
@@ -6477,7 +6518,7 @@ fn fuzzGatewayChunkedStream(_: void, smith: *std.testing.Smith) !void {
     var source = fixed.limited(.unlimited, read_buffer);
     var deltas: stream_fuzz.Deltas = .{ .alloc = arena };
     var cancelled = std.atomic.Value(bool).init(false);
-    var completion = try consumeSseStreamTraced(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, &cancelled, null, null, null, null, .{});
+    var completion = try consumeSseStreamTraced(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, null, &cancelled, null, null, null, null, .{});
     defer deinitGatewayCompletion(std.testing.allocator, &completion);
 
     try std.testing.expectEqualStrings(content.text.items, completion.content orelse "");
@@ -6613,6 +6654,7 @@ test "consumeSseStream leaves missing and unknown service tiers unconfirmed" {
     };
 
     for (payloads) |payload| {
+        errdefer std.debug.print("failed case: {s}\n", .{payload});
         var reader = std.Io.Reader.fixed(payload);
         var cancel_flag = std.atomic.Value(bool).init(false);
         var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
@@ -6703,6 +6745,52 @@ test "consumeSseStream preserves provider error detail" {
     try std.testing.expectEqual(@as(u64, 1), completion.usage.output_tokens.?);
 }
 
+const test_error_finish = "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"error\",\"raw\":\"provider_error\"}}\n\n";
+
+test "consumeSseStream wipes the parse and the detail of an error event that quotes the key when a late cancel drops them" {
+    // The framing holds an escaped key only as `\u0053ECRET_MARK`, so only
+    // the parse and the detail it builds can give the decoded key back. The
+    // last stream's first detail quotes the key and a coded error replaces it.
+    for ([_][]const u8{
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK\"}}\n\n" ++ test_error_finish,
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK\"}}\n\n" ++ test_error_finish,
+        "data: {\"type\":\"error\",\"message\":\"refused \\u0053ECRET_MARK\"}\n\n" ++
+            "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused\"}}\n\n" ++ test_error_finish,
+    }) |wire| for ([_]usize{ 1, 7, 64 }) |size| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var buffer: [64]u8 = undefined;
+        var fixed = std.Io.Reader.fixed(wire);
+        var source = fixed.limited(.unlimited, buffer[0..size]);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const Noop = struct {
+            fn chunk(_: *anyopaque, _: []const u8) void {}
+        };
+        var completion = try consumeSseStream(scan.allocator(), &source.interface, undefined, Noop.chunk, null, &cancel_flag);
+        try std.testing.expectEqual(types.ProviderFinishReason.provider_error, completion.finish_reason.?);
+        try std.testing.expect(std.mem.startsWith(u8, completion.provider_failure_detail.?, "invalid_api_key: refused"));
+        // A cancel after the stream drops the unmasked completion, as
+        // `streamGatewayCompletionCoreWithOptions` does.
+        deinitGatewayCompletion(scan.allocator(), &completion);
+        try scan.expectWiped();
+    };
+}
+
+test "consumeSseStream wipes the detail of an error event that quotes the key when a later event fails the stream" {
+    for ([_][]const u8{
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK\"}}\n\ndata: {not json\n\n",
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK\"}}\n\ndata: {not json\n\n",
+    }) |wire| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var reader = std.Io.Reader.fixed(wire);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const Noop = struct {
+            fn chunk(_: *anyopaque, _: []const u8) void {}
+        };
+        try std.testing.expectError(error.MalformedGatewaySseEvent, consumeSseStream(scan.allocator(), &reader, undefined, Noop.chunk, null, &cancel_flag));
+        try scan.expectWiped();
+    }
+}
+
 test "consumeSseStream classifies gateway stream timeout by structured code" {
     const payload =
         "data: {\"type\":\"error\",\"error\":{\"code\":\"gateway_stream_timeout\",\"message\":\"stream exceeded maximum duration\"}}\n" ++
@@ -6771,17 +6859,18 @@ test "httpFailureKind ends the turn only for a 429 that names a used-up quota" {
     const alloc = std.testing.allocator;
     const Kind = agent_stream_provider.FailureKind;
     const quota_body = "{\"error\":{\"message\":\"You exceeded your current quota\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}";
-    const cases = [_]struct { kind: Kind, body: ?[]const u8, expected: Kind }{
-        .{ .kind = .rate_limited, .body = quota_body, .expected = .quota_exhausted },
-        .{ .kind = .rate_limited, .body = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}", .expected = .rate_limited },
-        .{ .kind = .rate_limited, .body = "Too Many Requests", .expected = .rate_limited },
-        .{ .kind = .rate_limited, .body = null, .expected = .rate_limited },
+    const cases = [_]struct { name: []const u8, kind: Kind, body: ?[]const u8, expected: Kind }{
+        .{ .name = "a 429 that names a used-up quota", .kind = .rate_limited, .body = quota_body, .expected = .quota_exhausted },
+        .{ .name = "a 429 with a rate limit code", .kind = .rate_limited, .body = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}", .expected = .rate_limited },
+        .{ .name = "a 429 with a plain text body", .kind = .rate_limited, .body = "Too Many Requests", .expected = .rate_limited },
+        .{ .name = "a 429 with no body", .kind = .rate_limited, .body = null, .expected = .rate_limited },
         // Only a 429 changes kind.
-        .{ .kind = .forbidden, .body = quota_body, .expected = .forbidden },
-        .{ .kind = .server_error, .body = quota_body, .expected = .server_error },
-        .{ .kind = .invalid_request, .body = quota_body, .expected = .invalid_request },
+        .{ .name = "a 403 that names a quota", .kind = .forbidden, .body = quota_body, .expected = .forbidden },
+        .{ .name = "a server error that names a quota", .kind = .server_error, .body = quota_body, .expected = .server_error },
+        .{ .name = "a bad request that names a quota", .kind = .invalid_request, .body = quota_body, .expected = .invalid_request },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         try std.testing.expectEqual(case.expected, httpFailureKind(alloc, case.kind, case.body));
     }
 }
@@ -6857,12 +6946,10 @@ test "errorEventClass retries only server errors, overload, and upstream timeout
         .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"something_new\",\"message\":\"odd\",\"status\":503}}", .class = .non_retryable },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.event});
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.event, .{});
         defer parsed.deinit();
-        std.testing.expectEqual(case.class, errorEventClass(parsed.value)) catch |err| {
-            std.debug.print("event: {s}\n", .{case.event});
-            return err;
-        };
+        try std.testing.expectEqual(case.class, errorEventClass(parsed.value));
     }
     // A code or a usable status beats neither, a stream timeout beats a
     // transient class, a classified one beats both, and the first classified
@@ -7733,37 +7820,38 @@ test "Gateway separates provider message items in assistant text" {
         .{ .id = "A", .item = .{ .phase = "commentary" }, .fragments = &.{ "Hi! What would ", "you like help with?" } },
         .{ .id = "B", .item = .{ .phase = "final_answer" }, .fragments = &.{ "Hi! What can ", "I help you with?" } },
     };
-    const cases = [_]struct { messages: []const Message, expected: []const u8, separators: usize }{
-        .{ .messages = &captured, .expected = "Hi! What would you like help with?\n\nHi! What can I help you with?", .separators = 1 },
-        .{ .messages = &.{
+    const cases = [_]struct { name: []const u8, messages: []const Message, expected: []const u8, separators: usize }{
+        .{ .name = "captured items with phases", .messages = &captured, .expected = "Hi! What would you like help with?\n\nHi! What can I help you with?", .separators = 1 },
+        .{ .name = "two items with no phase", .messages = &.{
             .{ .id = "A", .fragments = &.{"First."} },
             .{ .id = "B", .fragments = &.{"Second."} },
         }, .expected = "First.\n\nSecond.", .separators = 1 },
-        .{ .messages = &.{
+        .{ .name = "three final answers", .messages = &.{
             .{ .id = "A", .item = .{ .phase = "final_answer" }, .fragments = &.{"One."} },
             .{ .id = "B", .item = .{ .phase = "final_answer" }, .fragments = &.{"Two."} },
             .{ .id = "C", .item = .{ .phase = "final_answer" }, .fragments = &.{"Three."} },
         }, .expected = "One.\n\nTwo.\n\nThree.", .separators = 2 },
-        .{ .messages = &.{
+        .{ .name = "an empty commentary item between", .messages = &.{
             .{ .id = "A", .item = .{ .phase = "commentary" }, .fragments = &.{"Checking."} },
             .{ .id = "E", .item = .{ .phase = "commentary" }, .fragments = &.{} },
             .{ .id = "B", .item = .{ .phase = "final_answer" }, .fragments = &.{"Done."} },
         }, .expected = "Checking.\n\nDone.", .separators = 1 },
-        .{ .messages = &.{
+        .{ .name = "two parts with no item", .messages = &.{
             .{ .id = "0", .item = null, .fragments = &.{"Paris is "} },
             .{ .id = "1", .item = null, .fragments = &.{"the capital."} },
         }, .expected = "Paris is the capital.", .separators = 0 },
         // Both neighbors must be message items before they are separated.
-        .{ .messages = &.{
+        .{ .name = "a message item, then a part with no item", .messages = &.{
             .{ .id = "A", .item = .{ .phase = "final_answer" }, .fragments = &.{"Paris is "} },
             .{ .id = "1", .item = null, .fragments = &.{"the capital."} },
         }, .expected = "Paris is the capital.", .separators = 0 },
-        .{ .messages = &.{
+        .{ .name = "a part with no item, then a message item", .messages = &.{
             .{ .id = "0", .item = null, .fragments = &.{"Paris is "} },
             .{ .id = "B", .item = .{ .phase = "final_answer" }, .fragments = &.{"the capital."} },
         }, .expected = "Paris is the capital.", .separators = 0 },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var payload: std.Io.Writer.Allocating = .init(alloc);
         defer payload.deinit();
         for (case.messages) |message| try Fixture.message(&payload.writer, message);
@@ -7875,7 +7963,7 @@ test "Gateway separates provider message items in assistant text" {
         var reader = std.Io.Reader.fixed(payload.written());
         var cancelled = std.atomic.Value(bool).init(false);
         const first_len = "Hi! What would you like help with?".len;
-        var completion = try consumeGatewaySseStream(alloc, &reader, &chunks, Chunks.record, null, null, &cancelled, first_len + 1, .{});
+        var completion = try consumeGatewaySseStream(alloc, &reader, &chunks, Chunks.record, null, null, null, &cancelled, first_len + 1, .{});
         defer deinitGatewayCompletion(alloc, &completion);
         try std.testing.expectEqualStrings("Hi! What would you like help with?\n", completion.content.?);
         try std.testing.expectEqualStrings(cases[0].expected, chunks.text.items);
@@ -8321,17 +8409,19 @@ test "consumeSseStream preserves valid serialized scalar roots" {
 
 test "consumeSseStream replaces malformed trailing or duplicate-key serialized final input with safe JSON" {
     const Case = struct {
+        name: []const u8,
         input: []const u8,
         failure: types.ToolArgumentDiagnostic.Failure,
     };
     const cases = [_]Case{
-        .{ .input = "{]FX_FINAL_MALFORMED_SENTINEL", .failure = .syntax_error },
-        .{ .input = "{} FX_FINAL_TRAILING_SENTINEL", .failure = .syntax_error },
-        .{ .input = "{\"depth\":1,\"depth\":2}", .failure = .rejected_value },
-        .{ .input = "{\"request\":{\"task\":\"FX_FINAL_TRUNCATED_SENTINEL", .failure = .truncated },
+        .{ .name = "a closing bracket with no opening", .input = "{]FX_FINAL_MALFORMED_SENTINEL", .failure = .syntax_error },
+        .{ .name = "trailing text", .input = "{} FX_FINAL_TRAILING_SENTINEL", .failure = .syntax_error },
+        .{ .name = "a key given twice", .input = "{\"depth\":1,\"depth\":2}", .failure = .rejected_value },
+        .{ .name = "input cut short", .input = "{\"request\":{\"task\":\"FX_FINAL_TRUNCATED_SENTINEL", .failure = .truncated },
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var event: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer event.deinit();
         try event.writer.writeAll("{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"ask_user_question\",\"input\":");
@@ -8450,23 +8540,27 @@ test "consumeSseStream present unsupported final input does not use streamed fal
 
 test "consumeSseStream rejects absent outer input without exact ended fallback" {
     const Case = struct {
+        name: []const u8,
         streamed_events: []const u8,
         call_id: []const u8,
         expected: types.ProviderResultIdentityFailure,
     };
     const cases = [_]Case{
         .{
+            .name = "no events",
             .streamed_events = "",
             .call_id = "c1",
             .expected = .invalid_tool_input,
         },
         .{
+            .name = "a streamed input cut short",
             .streamed_events = "data: {\"type\":\"tool-input-start\",\"id\":\"c1\",\"toolName\":\"read_file\"}\n\n" ++
                 "data: {\"type\":\"tool-input-delta\",\"id\":\"c1\",\"delta\":\"{\\\"path\\\":\\\"partial\"}\n\n",
             .call_id = "c1",
             .expected = .incomplete_streamed_input,
         },
         .{
+            .name = "a streamed input for another call",
             .streamed_events = "data: {\"type\":\"tool-input-start\",\"id\":\"other\",\"toolName\":\"read_file\"}\n\n" ++
                 "data: {\"type\":\"tool-input-delta\",\"id\":\"other\",\"delta\":\"{\\\"path\\\":\\\"README.md\\\"}\"}\n\n" ++
                 "data: {\"type\":\"tool-input-end\",\"id\":\"other\"}\n\n",
@@ -8476,6 +8570,7 @@ test "consumeSseStream rejects absent outer input without exact ended fallback" 
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const payload = try std.testing.allocator.print(
             "{s}data: {{\"type\":\"tool-call\",\"toolCallId\":\"{s}\"}}\n\n" ++
                 "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"tool-calls\"}}}}\n\n",
@@ -8641,19 +8736,21 @@ test "consumeSseStream malformed final identity borrows no streamed state" {
 
 test "consumeSseStream preserves final identity states without recency aliases" {
     const Case = struct {
+        name: []const u8,
         final_field: []const u8,
         expected: types.FinalToolIdentity,
         expected_id: []const u8,
     };
     const cases = [_]Case{
         // A missing or empty id gets an fx id; one of the wrong type stays refused.
-        .{ .final_field = "", .expected = .valid, .expected_id = "fx_call_1" },
-        .{ .final_field = ",\"toolCallId\":\"\"", .expected = .valid, .expected_id = "fx_call_1" },
-        .{ .final_field = ",\"toolCallId\":7", .expected = .wrong_type, .expected_id = "" },
-        .{ .final_field = ",\"toolCallId\":\"final_1\"", .expected = .valid, .expected_id = "final_1" },
+        .{ .name = "no id", .final_field = "", .expected = .valid, .expected_id = "fx_call_1" },
+        .{ .name = "an empty id", .final_field = ",\"toolCallId\":\"\"", .expected = .valid, .expected_id = "fx_call_1" },
+        .{ .name = "an id of the wrong type", .final_field = ",\"toolCallId\":7", .expected = .wrong_type, .expected_id = "" },
+        .{ .name = "its own id", .final_field = ",\"toolCallId\":\"final_1\"", .expected = .valid, .expected_id = "final_1" },
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const payload = try std.testing.allocator.print(
             "data: {{\"type\":\"tool-input-start\",\"id\":\"provisional_1\",\"toolName\":\"read_file\"}}\n\n" ++
                 "data: {{\"type\":\"tool-call\",\"toolName\":\"read_file\",\"input\":{{\"path\":\"README.md\"}}{s}}}\n\n" ++
@@ -9134,7 +9231,7 @@ fn consumeTestReply(alloc: std.mem.Allocator, payload: []const u8, conversation:
     const Noop = struct {
         fn chunk(_: *anyopaque, _: []const u8) void {}
     };
-    return consumeSseStreamTraced(alloc, &reader, undefined, Noop.chunk, null, null, null, null, &cancel_flag, null, null, null, null, conversation);
+    return consumeSseStreamTraced(alloc, &reader, undefined, Noop.chunk, null, null, null, null, null, &cancel_flag, null, null, null, null, conversation);
 }
 
 fn testCallIds(alloc: std.mem.Allocator, completion: types.ModelCompletion) ![]u8 {
@@ -9544,24 +9641,29 @@ test "consumeSseStream preliminary-only results do not satisfy admission" {
 
 test "consumeSseStream rejects malformed and late provider result events" {
     const Case = struct {
+        name: []const u8,
         result_events: []const u8,
         expected: types.ProviderResultIdentityFailure,
     };
     const cases = [_]Case{
         .{
+            .name = "a preliminary flag that is not a bool",
             .result_events = "data: {\"type\":\"tool-result\",\"toolCallId\":\"call_1\",\"preliminary\":\"yes\",\"result\":{\"bad\":true}}\n\n",
             .expected = .malformed_preliminary,
         },
         .{
+            .name = "a null result",
             .result_events = "data: {\"type\":\"tool-result\",\"toolCallId\":\"call_1\",\"result\":null}\n\n",
             .expected = .missing_result,
         },
         .{
+            .name = "a preliminary result after the final one",
             .result_events = "data: {\"type\":\"tool-result\",\"toolCallId\":\"call_1\",\"result\":{\"final\":1}}\n\n" ++
                 "data: {\"type\":\"tool-result\",\"toolCallId\":\"call_1\",\"preliminary\":true,\"result\":{\"late\":2}}\n\n",
             .expected = .duplicate_result,
         },
         .{
+            .name = "a second final result",
             .result_events = "data: {\"type\":\"tool-result\",\"toolCallId\":\"call_1\",\"result\":{\"final\":1}}\n\n" ++
                 "data: {\"type\":\"tool-result\",\"toolCallId\":\"call_1\",\"result\":{\"late\":2}}\n\n",
             .expected = .duplicate_result,
@@ -9569,6 +9671,7 @@ test "consumeSseStream rejects malformed and late provider result events" {
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const payload = try std.testing.allocator.print(
             "data: {{\"type\":\"tool-call\",\"toolCallId\":\"call_1\",\"toolName\":\"parallel_search\",\"input\":{{}},\"providerExecuted\":true}}\n\n" ++
                 "{s}" ++
@@ -9703,6 +9806,48 @@ test "consumeSseStream replaces preliminary results and preserves the first fina
         types.AuthoritativeToolAdmission.admitted,
         types.authoritativeToolAdmission(completion),
     );
+}
+
+test "consumeSseStream hands over a provider-run call once its final result streams in" {
+    const payload =
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"exa_search\",\"input\":{\"query\":\"q\"},\"providerExecuted\":true}\n\n" ++
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"c1\",\"preliminary\":true,\"result\":{\"partial\":true}}\n\n" ++
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"c1\",\"result\":{\"final\":true}}\n\n" ++
+        "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"after\"}\n\n" ++
+        "data: [DONE]\n\n";
+    const Recorder = struct {
+        log: [4][]const u8 = undefined,
+        len: usize = 0,
+        result_ok: bool = false,
+
+        fn chunk(raw: *anyopaque, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, text, "after")) self.push("text");
+        }
+
+        fn providerResult(raw: *anyopaque, call: types.ToolCall) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result_ok = std.mem.eql(u8, call.id, "c1") and
+                call.provenance == .provider_executed and
+                std.mem.eql(u8, call.provider_result orelse "", "{\"final\":true}");
+            self.push("result");
+        }
+
+        fn push(self: *@This(), entry: []const u8) void {
+            if (self.len < self.log.len) self.log[self.len] = entry;
+            self.len += 1;
+        }
+    };
+    var recorder = Recorder{};
+    var reader = std.Io.Reader.fixed(payload);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var completion = try consumeSseStreamTraced(std.testing.allocator, &reader, &recorder, Recorder.chunk, null, null, null, null, Recorder.providerResult, &cancel_flag, null, null, null, null, .{});
+    defer deinitGatewayCompletion(std.testing.allocator, &completion);
+
+    try std.testing.expectEqual(@as(usize, 2), recorder.len);
+    try std.testing.expectEqualStrings("result", recorder.log[0]);
+    try std.testing.expectEqualStrings("text", recorder.log[1]);
+    try std.testing.expect(recorder.result_ok);
 }
 
 fn checkConsumeSseAllocationFailures(alloc: std.mem.Allocator) !void {
@@ -14385,6 +14530,7 @@ test "consumeSseStreamTraced releases every owned resource cleanly on OOM and er
                 onChunk,
                 onChunk,
                 null,
+                null,
                 &cancel_flag,
                 null,
                 null,
@@ -14421,6 +14567,7 @@ test "consumeSseStreamTraced releases every owned resource cleanly on OOM and er
             Check.onChunk,
             Check.onChunk,
             null,
+            null,
             &cancel_flag,
             null,
             null,
@@ -14453,6 +14600,7 @@ test "consumeSseStreamTraced releases every owned resource cleanly on OOM and er
             Check.onToolStart,
             null,
             Check.onChunk,
+            null,
             null,
             &cancel_flag,
             null,

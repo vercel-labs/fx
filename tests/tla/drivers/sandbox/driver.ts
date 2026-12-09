@@ -144,13 +144,26 @@ async function waitForEvent(providerHome: string, ev: string, timeoutMs = 30_000
   throw new Error(`no ${ev} event within ${timeoutMs} ms`);
 }
 
+// In a catch that reads a failed ps or pgrep as "no process": returns only
+// for the tool's own "nothing found", exit status 1. A run that timed out,
+// also one that exited 1 on its deadline's SIGTERM, that a signal ended, or
+// that failed any other way throws, so the orphan check cannot pass on it.
+function rethrowUnlessNothingFound(error: unknown, label: string): void {
+  const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
+  if (status === 1 && code === undefined && !signal) return;
+  const reason = code === "ETIMEDOUT" ? "did not answer: ETIMEDOUT" : signal ? `did not answer: ended by ${signal}` : `failed: ${code ?? `exit status ${status}`}`;
+  throw new Error(`${label} ${reason}`, { cause: error });
+}
+
 // The provider is the oldest process whose command line names this run's
 // private state folder; only this run starts such processes.
 function providerPid(stateDir: string): number | null {
   try {
-    const out = execFileSync("pgrep", ["-o", "-f", stateDir], { encoding: "utf8" }).trim();
+    const out = execFileSync("pgrep", ["-o", "-f", stateDir], { encoding: "utf8", timeout: 10_000 }).trim();
     return out ? Number(out.split("\n")[0]) : null;
-  } catch {
+  } catch (error) {
+    // pgrep exits 1 for no match.
+    rethrowUnlessNothingFound(error, `pgrep -o -f ${stateDir}`);
     return null;
   }
 }
@@ -164,9 +177,11 @@ function commandPids(events: Array<Record<string, unknown>>): number[] {
 // the process state is read instead.
 function alive(pid: number): boolean {
   try {
-    const state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    const state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
     return state !== "" && !state.startsWith("Z");
-  } catch {
+  } catch (error) {
+    // ps exits 1 for a process that is gone.
+    rethrowUnlessNothingFound(error, `ps -o stat= -p ${pid}`);
     return false;
   }
 }

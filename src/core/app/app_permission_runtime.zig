@@ -322,9 +322,19 @@ pub fn Runtime(comptime App: type) type {
             } else {
                 app.permission_engine.mode = mode;
             }
+            if (comptime agents.hasAgentField(App, "permission_mode_chosen")) agent.permission_mode_chosen = true;
             unlockAuthority(app);
             updateYoloWarningForMode(app);
             syncQueuedPermissionSnapshot(app, agent);
+        }
+
+        /// Whether the person chose `agent`'s instance mode in this run
+        /// (`setMode`, or the reset), rather than startup or a profile.
+        pub fn chosenMode(app: *App, agent: *AppAgent) bool {
+            if (comptime !per_instance or !agents.hasAgentField(App, "permission_mode_chosen")) return false;
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            return permissionOwner(app, agent).permission_mode_chosen;
         }
 
         pub fn initializeYoloWarning(app: *App) void {
@@ -511,6 +521,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime per_instance) {
                 const owner = permissionOwner(app, agent);
                 owner.permission_mode = .ask;
+                if (comptime agents.hasAgentField(App, "permission_mode_chosen")) owner.permission_mode_chosen = true;
                 permissions.clearAllowedTools(app.alloc, &owner.session_grants);
             } else {
                 app.permission_engine.mode = .ask;

@@ -14,6 +14,8 @@ for its target:
   which add to the control build and keep what the later links reuse;
 - `STARTUP_SCENARIOS`, the corpus scenarios whose cold functions profile use
   must not compile for size, or `()` for none;
+- `STARTUP_EXCLUDE_SCENARIOS`, the startup scenarios whose executed functions
+  are excluded from cold-function merging and cold-rodata compression;
 - `ZIG_CC_LINK_FLAGS`, the dead-code removal flags for `zig cc` links, and
   `external_control_strip_argv(toolchain, binary)`, the command that strips
   such a link afterward, or `()` when the link already strips it;

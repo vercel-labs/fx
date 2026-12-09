@@ -10,6 +10,7 @@ const google_oauth = @import("google_oauth.zig");
 const grok_oauth = @import("grok_oauth.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
+const native_keychain = @import("../hosts/native_keychain.zig");
 const login_flow = @import("login_flow.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
 const team_readiness = @import("../team_readiness/team_readiness.zig");
@@ -1447,17 +1448,25 @@ const RemoteRevocationTask = struct {
 /// Revokes, on a worker, the sign-outs that earlier logouts kept because their
 /// provider did not confirm them (`pending_revocation`). The TUI starts one at
 /// launch, and shutdown cancels it: what it did not revoke stays kept, and so
-/// does what it found dropped and the TUI did not tell yet.
+/// does what it found dropped and the TUI did not tell yet. The records keep
+/// the dropped counts until the TUI told them, so a TUI killed first leaves
+/// them for the next start (`tests/tla/auth/KeptDropped.tla` `NeverLost`).
 const KeptSignOutRetryTask = struct {
     transport: oauth_transport.Provider,
     future: std.Io.Future(void) = undefined,
     cancel: std.atomic.Value(bool) = .init(false),
     /// Sign-outs of every source that were dropped before fx could revoke
-    /// them, set by the worker when it ends and taken once by the main
-    /// thread (`takeDropped`).
+    /// them, set by the worker when its retries end and taken once by the
+    /// main thread (`takeDropped`), which tells them.
     dropped: std.atomic.Value(u32) = .init(0),
-    /// Each source's outcome, in `sources` order. The worker writes them
-    /// before it ends, and `stop` reads them after it joins the worker.
+    /// Set once the main thread took `dropped` to tell it.
+    told: std.atomic.Value(bool) = .init(false),
+    /// Wakes the worker, which waits after its retries to end its holds on
+    /// the dropped counts, once they were told or the TUI stops. The worker
+    /// writes the records, so the main thread never waits on them (R2.1).
+    told_or_stopping: std.Io.Event = .unset,
+    /// Each source's outcome, in `sources` order. Only the worker reads and
+    /// writes them.
     outcomes: [sources.len]pending_revocation.RetryOutcome = @splat(.{}),
 
     const sources = [_]pending_revocation.Source{ .codex, .grok, .google, .fx_login, .mcp };
@@ -1499,6 +1508,18 @@ const KeptSignOutRetryTask = struct {
             failed,
             dropped,
         });
+        if (dropped == 0) return;
+        // `stop` sets the event too, so this wait ends with the TUI.
+        self.told_or_stopping.waitUncancelable(io_mod.getIo());
+        const end: pending_revocation.DroppedEnd = if (self.told.load(.acquire)) .told else .not_told;
+        for (sources, self.outcomes) |source, outcome| endDropped(alloc, source, outcome, end);
+    }
+
+    fn endDropped(alloc: Allocator, source: pending_revocation.Source, outcome: pending_revocation.RetryOutcome, end: pending_revocation.DroppedEnd) void {
+        switch (source) {
+            .mcp => if (io_mod.homeDir()) |home| mcp_kept_sign_outs.endDropped(alloc, home, outcome, end),
+            else => pending_revocation.endDropped(alloc, source, outcome, end),
+        }
     }
 
     fn retrySource(alloc: Allocator, source: pending_revocation.Source, transport: oauth_transport.Provider) pending_revocation.RetryOutcome {
@@ -1511,27 +1532,24 @@ const KeptSignOutRetryTask = struct {
         };
     }
 
-    /// The sign-outs the worker found dropped, once: 0 before it ends and
-    /// after the first call.
+    /// The sign-outs the worker found dropped, once: 0 before its retries end
+    /// and after the first call. The caller tells them; the worker then takes
+    /// them out of their records.
     fn takeDropped(self: *KeptSignOutRetryTask) u32 {
-        return self.dropped.swap(0, .acq_rel);
+        const dropped = self.dropped.swap(0, .acq_rel);
+        if (dropped != 0) {
+            self.told.store(true, .release);
+            self.told_or_stopping.set(io_mod.getIo());
+        }
+        return dropped;
     }
 
+    /// A count the TUI did not tell yet stays in its record for the next
+    /// retry to tell.
     fn stop(self: *KeptSignOutRetryTask) void {
         self.cancel.store(true, .seq_cst);
+        self.told_or_stopping.set(io_mod.getIo());
         self.future.await(io_mod.getIo());
-        // The retry took these counts from their records; the TUI quit
-        // before it told them, so they go back for the next retry to tell.
-        if (self.takeDropped() != 0) {
-            const alloc = std.heap.c_allocator;
-            for (sources, self.outcomes) |source, outcome| {
-                if (outcome.dropped == 0) continue;
-                switch (source) {
-                    .mcp => if (io_mod.homeDir()) |home| mcp_kept_sign_outs.restoreDropped(alloc, home, outcome.dropped),
-                    else => pending_revocation.restoreDropped(alloc, source, outcome.dropped),
-                }
-            }
-        }
         std.heap.c_allocator.destroy(self);
     }
 };
@@ -1611,6 +1629,8 @@ const StartupCredentialTask = struct {
         outcome.deinit();
     }
 };
+
+pub const ProviderPreparationKind = std.meta.Tag(ProviderPreparationIntent);
 
 pub const ProviderPreparationIntent = union(enum) {
     provider: struct {
@@ -2671,10 +2691,16 @@ pub const StatusSnapshot = struct {
         if (self.active_source != null) return null;
         if (self.stored_key_status == .unavailable) {
             if (self.required_source == .stored_key) return switch (surface) {
-                .cli => "The selected stored API key could not be read from " ++ credentials.stored_key_backend_label ++ ". Start fx and open /provider to choose an available credential; no other credential was selected.",
-                .interactive => "The selected stored API key could not be read from " ++ credentials.stored_key_backend_label ++ ". Run /provider to choose an available credential; no other credential was selected.",
+                .cli => if (native_keychain.mayUseKeychain())
+                    "The selected stored API key could not be read from " ++ credentials.keychain_backend_label ++ ". Start fx and open /provider to choose an available credential; no other credential was selected."
+                else
+                    "The selected stored API key could not be read from " ++ credentials.profile_file_backend_label ++ ". Start fx and open /provider to choose an available credential; no other credential was selected.",
+                .interactive => if (native_keychain.mayUseKeychain())
+                    "The selected stored API key could not be read from " ++ credentials.keychain_backend_label ++ ". Run /provider to choose an available credential; no other credential was selected."
+                else
+                    "The selected stored API key could not be read from " ++ credentials.profile_file_backend_label ++ ". Run /provider to choose an available credential; no other credential was selected.",
             };
-            return credentials.unreadable_store_message;
+            return credentials.unreadableStoreMessage();
         }
         if (self.failure) |failure| {
             if (failure.source == .google_subscription and failure.reason == .invalid_credential) {
@@ -2923,6 +2949,10 @@ pub const Runtime = struct {
     secret_store: host.SecretStore = host.unavailable_secret_store,
     auth_mode: credentials.AuthMode = .local,
     selected_credential: ?credentials.Credential = null,
+    /// The configured connection `selected_credential` was resolved for, or null. Every configured connection's
+    /// credential has the source `.configured`, so only this says whose it is. `selectForProvider` sets it, and every
+    /// other adoption clears it (R4.8).
+    configured_for: ?model_provider.ProviderId = null,
     credential_failure: ?struct {
         failure: CredentialFailure,
         /// The screens that showed this failure's notice
@@ -3029,7 +3059,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 45) {
+            if (@typeInfo(Self).@"struct".field_names.len != 46) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3039,6 +3069,7 @@ pub const Runtime = struct {
         storage.secret_store = secret_store;
         storage.auth_mode = auth_mode;
         storage.selected_credential = null;
+        storage.configured_for = null;
         storage.credential_failure = null;
         storage.source_inventory = .empty;
         storage.unavailable_sources = .empty;
@@ -3249,6 +3280,14 @@ pub const Runtime = struct {
         return credential.source;
     }
 
+    /// The configured connection the selected credential was resolved for, or null when the credential is no
+    /// configured connection's, or none is selected.
+    pub fn configuredCredentialFor(self: *const Self) ?model_provider.ProviderId {
+        const credential = self.selected_credential orelse return null;
+        if (credential.source != .configured) return null;
+        return self.configured_for;
+    }
+
     pub fn accountId(self: *const Self) ?[]const u8 {
         if (self.auth_mode == .host_managed) return null;
         const credential = self.selected_credential orelse return null;
@@ -3356,6 +3395,13 @@ pub const Runtime = struct {
 
     pub fn providerPreparationPending(self: *const Self) bool {
         return self.provider_preparation != null;
+    }
+
+    /// Whether the preparation that runs switches the provider or the
+    /// team, or null with none.
+    pub fn providerPreparationKind(self: *const Self) ?ProviderPreparationKind {
+        const task = self.provider_preparation orelse return null;
+        return std.meta.activeTag(task.input.intent);
     }
 
     pub fn cancelProviderPreparation(self: *Self) bool {
@@ -3669,7 +3715,7 @@ pub const Runtime = struct {
             .api_key_backend_label = if (self.api_key_target == .google)
                 gemini_api_key.backendLabel()
             else
-                credentials.stored_key_backend_label,
+                credentials.storedKeyBackendLabel(),
             .google_plan_label = self.google_plan_label_buf[0..self.google_plan_label_len],
             .google_plan_current_label = self.google_plan_current_label_buf[0..self.google_plan_current_label_len],
         };
@@ -4402,6 +4448,7 @@ pub const Runtime = struct {
         if (self.selected_credential) |*selected| selected.deinit(alloc);
 
         self.selected_credential = credential.*;
+        self.configured_for = null;
         self.credential_failure = null;
         credential.token = &.{};
         credential.account_id = null;
@@ -4471,7 +4518,9 @@ pub const Runtime = struct {
         };
         defer if (resolution.credential) |*credential| credential.deinit(alloc);
         if (resolution.credential) |*credential| {
-            return if (self.adoptCredential(alloc, credential)) .selected else .unchanged;
+            const changed = self.adoptCredential(alloc, credential);
+            if (provider == .configured) self.configured_for = provider;
+            return if (changed) .selected else .unchanged;
         }
         if (resolution.failure) |failure| return .{ .failed = failure };
         return .missing;
@@ -5052,15 +5101,10 @@ const ApiKeySaveFixture = struct {
         return .{
             .context = self,
             .backend_label = "test credential store",
-            .is_disabled_fn = secretStoreIsDisabled,
             .load_fn = secretStoreLoad,
             .store_fn = secretStoreWrite,
             .store_interactive_fn = secretStoreInteractiveWrite,
         };
-    }
-
-    fn secretStoreIsDisabled(_: ?*anyopaque) bool {
-        return false;
     }
 
     fn secretStoreLoad(
@@ -5711,7 +5755,7 @@ test "provider status snapshot preserves loaded and host-managed authority" {
 test "startup credential failures reach only the matching provider status" {
     for ([_]credentials.Source{ .stored_key, .fx_login, .chatgpt_subscription, .grok_subscription }) |source| {
         const help = if (source == .stored_key)
-            credentials.unreadable_store_message
+            credentials.unreadableStoreMessage()
         else
             preparationFailureNotice(error.CredentialStorageUnavailable).?;
         var runtime: Runtime = .{};
@@ -5937,12 +5981,12 @@ test "auth status snapshot distinguishes an absent store from an unreadable one"
         .stored_key_status = .unavailable,
         .failure = .{ .source = .stored_key, .reason = .invalid_storage },
     };
-    try std.testing.expectEqualStrings(credentials.unreadable_store_message, unreadable.missingHelp(.cli).?);
-    try std.testing.expectEqualStrings(credentials.unreadable_store_message, unreadable.missingHelp(.interactive).?);
+    try std.testing.expectEqualStrings(credentials.unreadableStoreMessage(), unreadable.missingHelp(.cli).?);
+    try std.testing.expectEqualStrings(credentials.unreadableStoreMessage(), unreadable.missingHelp(.interactive).?);
 
     const detail = try unreadable.formatDoctorDetail(alloc);
     defer alloc.free(detail);
-    try std.testing.expectEqualStrings(credentials.unreadable_store_message, detail);
+    try std.testing.expectEqualStrings(credentials.unreadableStoreMessage(), detail);
 
     const resolved = StatusSnapshot{ .active_source = .fx_login, .stored_key_status = .unavailable };
     try std.testing.expect(resolved.missingHelp(.cli) == null);
@@ -5980,12 +6024,12 @@ test "auth status preserves selected stored-key read failure without suggesting 
     for ([_]MissingHelpSurface{ .cli, .interactive }) |surface| {
         const help = status.missingHelp(surface).?;
         try std.testing.expect(std.mem.find(u8, help, "could not be read") != null);
-        try std.testing.expect(std.mem.find(u8, help, credentials.stored_key_backend_label) != null);
+        try std.testing.expect(std.mem.find(u8, help, credentials.storedKeyBackendLabel()) != null);
         try std.testing.expect(std.mem.find(u8, help, "/provider") != null);
         try std.testing.expect(std.mem.find(u8, help, "AI_GATEWAY_API_KEY") == null);
     }
     status.required_source = null;
-    try std.testing.expectEqualStrings(credentials.unreadable_store_message, status.missingHelp(.cli).?);
+    try std.testing.expectEqualStrings(credentials.unreadableStoreMessage(), status.missingHelp(.cli).?);
     status.active_source = .ai_gateway_api_key;
     try std.testing.expect(status.missingHelp(.cli) == null);
 }
@@ -6315,6 +6359,27 @@ test "provider selection leaves compatible expired credentials for deferred refr
     try std.testing.expectEqual(ProviderCredentialSelection.unchanged, try runtime.selectForProvider(alloc, .gateway, .stored_key));
     try std.testing.expectEqual(@as(usize, 0), fixture.load_calls);
     try std.testing.expectEqual(@as(?i64, 0), runtime.selected_credential.?.refresh_after_ms);
+}
+
+test "a configured credential names its connection only after a check resolved it for that connection" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    const connection: model_provider.ProviderId = .{ .configured = .{ .len = 0 } };
+    var configured = try makeTestCredential(alloc, "", .configured, null, null);
+    defer configured.deinit(alloc);
+    // An adoption that no check made for a connection names none, so no configured check holds on it.
+    _ = runtime.adoptCredential(alloc, &configured);
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, null), runtime.configuredCredentialFor());
+    // As `selectForProvider` records it.
+    runtime.configured_for = connection;
+    try std.testing.expect(runtime.configuredCredentialFor().?.eql(connection));
+    // Any later adoption, such as a source choice, forgets the connection.
+    var gateway = try makeTestCredential(alloc, "gateway-key", .ai_gateway_api_key, null, null);
+    defer gateway.deinit(alloc);
+    _ = runtime.adoptCredential(alloc, &gateway);
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, null), runtime.configured_for);
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, null), runtime.configuredCredentialFor());
 }
 
 test "host-managed provider selection never reads local credentials" {
@@ -7882,4 +7947,45 @@ test "the start retry hands its dropped sign-out count to the main thread once" 
     task.dropped.store(3, .release);
     try std.testing.expectEqual(@as(u32, 3), task.takeDropped());
     try std.testing.expectEqual(@as(u32, 0), task.takeDropped());
+}
+
+test "performApiKeySave for gateway stores and reloads .stored_key when FX_DISABLE_KEYCHAIN=1" {
+    const native_secret_store = @import("../hosts/native_secret_store.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var runtime: Runtime = .{ .secret_store = native_secret_store.provider };
+    defer runtime.deinit(alloc);
+    var fixture: ApiKeySaveFixture = .{ .validation = .accepted };
+    const sentinel = "fxsentinel-k1-tui-save";
+
+    var outcome = performApiKeySave(alloc, sentinel, .{
+        .ctx = @ptrCast(&runtime),
+        .target = .gateway,
+        .validator = fixture.validator(),
+        .store = storeRuntimeSecret,
+        .loader = loadRuntimeCredentialSource,
+    });
+    defer outcome.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), fixture.validate_calls);
+    switch (outcome) {
+        .loaded => |credential| {
+            try std.testing.expectEqual(credentials.Source.stored_key, credential.source);
+            try std.testing.expectEqualStrings(sentinel, credential.token);
+        },
+        else => return error.TestExpectedLoadedStoredKey,
+    }
+    const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
+    try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
 }

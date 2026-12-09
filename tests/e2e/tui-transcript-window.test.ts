@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { onlySessionId, sessionDir } from "./saved-sessions";
 
 // The shared tmux helper imports eval helpers; do not load repository dotenv files.
@@ -11,7 +11,7 @@ const { FAKE_GATEWAY_MODEL, TmuxSession, shellQuote, fakeGatewayFinalText, fakeG
   hasEmptyComposer,
 } = await import("./tmux-helpers");
 
-const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
+const { FX_BIN } = await import("../evals/eval-helpers");
 const TIMEOUT = 30_000;
 const NAVIGATION = "esc close · pgup/pgdn scroll";
 const marker = (n: number) => `WINDOW_C${String(n).padStart(2, "0")}`;
@@ -83,7 +83,7 @@ async function buildSession(cycles: number, replyBytes: number) {
     FX_PERMISSION_MODE: "full-access",
     FX_SOUND: "0",
   };
-  const session = await TmuxSession.create({ cmd: shellQuote(binary), cwd: workspace, env, width: 200, height: 60, isolated: true });
+  const session = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: workspace, env, width: 200, height: 60, isolated: true });
   await session.waitForComposer(TIMEOUT);
   let log = "";
   for (let n = 0; n < cycles; n += 1) {
@@ -161,7 +161,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
         await session.kill();
         session = await TmuxSession.create({
-          cmd: `${shellQuote(binary)} --resume ${id}`, cwd: built.workspace, env: built.env, width: 200, height: 60, isolated: true,
+          cmd: `${shellQuote(FX_BIN)} --resume ${id}`, cwd: built.workspace, env: built.env, width: 200, height: 60, isolated: true,
         });
         await session.waitForComposer(TIMEOUT);
         // The newest cycle's first prompt is far above the screen: read the
@@ -203,7 +203,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
         damaged[at] ^= 0x01;
         writeFileSync(log, damaged);
         session = await TmuxSession.create({
-          cmd: `${shellQuote(binary)} --resume ${id}`,
+          cmd: `${shellQuote(FX_BIN)} --resume ${id}`,
           cwd: built.workspace,
           env: built.env,
           width: 200,
@@ -215,7 +215,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
         // The search for cycle 1's start stops at the damage, so Ctrl+O
         // goes from cycle 2 to the log's first cycle.
         expect(walk.seen).toEqual([marker(3), marker(2), marker(0)]);
-        expect(walk.top).toContain("part of older history couldn't be read · fx doctor");
+        expect(walk.top).toContain("part of older history couldn't be read · fx doctor sessions");
         expect(walk.top).not.toContain("couldn't load older history");
         // Reopened, Ctrl+O can show the page it built without reading the
         // log again; the damaged line is still there, so it still says so.
@@ -311,7 +311,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
       };
 
       const session = await TmuxSession.create({
-        cmd: shellQuote(binary),
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env,
         width: 120,
@@ -435,7 +435,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
       );
 
       const session = await TmuxSession.create({
-        cmd: shellQuote(binary),
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -593,7 +593,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
         );
 
         const session = await TmuxSession.create({
-          cmd: shellQuote(binary),
+          cmd: shellQuote(FX_BIN),
           cwd: workspace,
           env: {
             HOME: home,

@@ -77,6 +77,31 @@ fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
 
+test "a command the bridge did not register loses the inherited fx mcp call names, and a registered one gets its own" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    // An outer fx's command started this fx, so fx's own environment holds
+    // that command's access to the outer chat.
+    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
+    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
+    try environment.put("PATH", "/usr/bin");
+
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1 });
+    try std.testing.expect(environment.get("FX_MCP_CALL_SOCKET") == null);
+    try std.testing.expect(environment.get("FX_MCP_CALL_TOKEN") == null);
+    try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
+
+    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
+    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
+    const registered = [_]EnvironmentVariable{
+        .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp-inner/s" },
+        .{ .name = "FX_MCP_CALL_TOKEN", .value = "inner-token" },
+    };
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &registered });
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-inner/s", environment.get("FX_MCP_CALL_SOCKET").?);
+    try std.testing.expectEqualStrings("inner-token", environment.get("FX_MCP_CALL_TOKEN").?);
+}
+
 pub const CallbackProjection = enum {
     model_safe,
     raw,

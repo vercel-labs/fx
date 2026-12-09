@@ -19,6 +19,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
+const session_codec = @import("../session/session_codec.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -46,10 +47,14 @@ pub const Seed = struct {
     /// `experimental.workspace_capture`, read once at startup (D98).
     workspace_capture: bool = false,
     profile_name: ?[]u8 = null,
+    /// What the launch's flags chose, which each instance's sessions save as
+    /// the first's do. Owns its model.
+    launch_choices: session_codec.RunChoices = .{},
 
     pub fn deinit(self: *Seed, alloc: Allocator) void {
         alloc.free(self.configured_model);
         alloc.free(self.selected_model);
+        if (self.launch_choices.pair) |pair| alloc.free(pair.model);
         self.turn_settings.deinit(alloc);
         if (self.profile_name) |name| alloc.free(name);
         self.* = .{};
@@ -90,6 +95,17 @@ pub const Seed = struct {
         self.effort_process_override = effort_process_override;
         self.fast_process_override = fast_process_override;
         self.provider_process_override = provider_process_override;
+    }
+
+    /// Keeps a copy of what the launch's flags chose, in place of the one
+    /// before.
+    pub fn captureLaunchChoices(self: *Seed, alloc: Allocator, choices: session_codec.RunChoices) !void {
+        const pair: ?session_codec.ProviderModel = if (choices.pair) |value| .{ .provider = value.provider, .model = try alloc.dupe(u8, value.model) } else null;
+        if (self.launch_choices.pair) |old| alloc.free(old.model);
+        self.launch_choices = choices;
+        self.launch_choices.pair = pair;
+        // The note borrows the flag's text and is shown once, at startup.
+        self.launch_choices.model_not_kept = null;
     }
 
     /// The first instance's turn settings, permission mode, and effort once
@@ -223,6 +239,12 @@ test "instance failures read as sentences, not error names" {
     try std.testing.expect(std.mem.find(u8, failureText(error.ThreadQuotaExceeded), "Thread") == null);
 }
 
+/// Who starts an instance. The launch's own are the ones `--instances` asks
+/// for, a resumed host's group, and a `/launch` with no profile name, which
+/// starts the launch profile: a mode the launch named wins over their
+/// profile's. A `/launch <name>` starts one in that profile's own mode.
+pub const Starter = enum { startup, later_launch };
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AgentsRuntime = app_agents_runtime.Runtime(App);
@@ -234,17 +256,17 @@ pub fn Runtime(comptime App: type) type {
         /// Its worker starts now, as the first instance's does;
         /// it shows its welcome when it is first on screen. Returns it,
         /// listed last among the instances.
-        pub fn launch(app: *App, profile_name: ?[]const u8) !*ChildAgent {
-            return launchWith(app, profile_name, null);
+        pub fn launch(app: *App, profile_name: ?[]const u8, starter: Starter) !*ChildAgent {
+            return launchWith(app, profile_name, null, starter);
         }
 
         /// Launches an instance that resumes saved session `session_id`, for
         /// a resumed host's group, in `profile_name`, the profile it ran in,
         /// or the launch profile when its record names none. Its
         /// conversation is drawn into its own transcript now, in its own
-        /// screen context.
+        /// screen context. Only startup brings a group back.
         pub fn launchResumed(app: *App, session_id: []const u8, profile_name: ?[]const u8) !*ChildAgent {
-            return launchWith(app, profile_name, session_id);
+            return launchWith(app, profile_name, session_id, .startup);
         }
 
         /// The saved session a resumed instance loads, and the instance it loads into.
@@ -254,13 +276,13 @@ pub fn Runtime(comptime App: type) type {
             try SessionRuntime.resumeSessionById(app, agent, resumed.session_id);
         }
 
-        fn launchWith(app: *App, profile_name: ?[]const u8, resume_id: ?[]const u8) !*ChildAgent {
+        fn launchWith(app: *App, profile_name: ?[]const u8, resume_id: ?[]const u8, starter: Starter) !*ChildAgent {
             const seed = &app.instances.seed;
             if (!seed.captured) return error.HostNotStarted;
             const child = try AgentsRuntime.addInstance(app);
-            errdefer AgentsRuntime.dropHosted(app, child);
+            errdefer _ = AgentsRuntime.dropHosted(app, child);
             const agent = &child.agent;
-            app_session_runtime.Persistence.initInto(&agent.session_persistence);
+            app_session_runtime.initPersistence(&agent.session_persistence);
             agent.session_persistence.workspace_capture = seed.workspace_capture;
             const name = profile_name orelse seed.profile_name;
             if (name) |value| try app.applyInstanceProfile(agent, value);
@@ -280,6 +302,7 @@ pub fn Runtime(comptime App: type) type {
                 seed.fast_process_override,
                 seed.provider_process_override,
             );
+            try SessionRuntime.adoptLaunchChoices(app, agent, seed.launch_choices);
             // Worker-owned memory uses the C allocator, matching worker deinit.
             agent.worker.adoptTurnSettings(std.heap.c_allocator, try seed.turn_settings.clone(std.heap.c_allocator));
             // Its screen starts in its worker's fast mode, so a change made on
@@ -299,7 +322,7 @@ pub fn Runtime(comptime App: type) type {
                 const own = (if (name != null) agent.profile.profile.effort else null) orelse seed.effort;
                 agent.worker.syncQueuedPromptLaunchEffort(launch_effort, own);
             } else agent.worker.syncQueuedPromptEffort(agent.effort);
-            agent.permission_mode = app.instanceProfileMode(agent, seed.permission_mode);
+            agent.permission_mode = app.instanceProfileMode(agent, seed.permission_mode, starter);
             try SessionRuntime.initializePersistence(app, agent, resume_id != null);
             if (resume_id) |id| {
                 try AgentsRuntime.visit(app, child, ResumeInContext{ .session_id = id, .child = child }, resumeInContext);
@@ -308,7 +331,8 @@ pub fn Runtime(comptime App: type) type {
                 try SessionRuntime.beginInstanceSession(app, agent);
                 SessionRuntime.enableSessionStores(app, agent);
                 // A fresh session starts in its profile's model; `--model`,
-                // `--provider`, or `FX_MODEL` still wins for this run.
+                // `--provider`, or `FX_MODEL` still wins for this run, and the
+                // session keeps a flag's (`launch_choices`).
                 try SessionRuntime.applyProcessModelOverride(app, agent);
             }
             try AgentsRuntime.nameInstance(app, child, SessionRuntime.activeSessionId(agent));
@@ -514,7 +538,11 @@ pub fn Runtime(comptime App: type) type {
         /// Launches another instance on the host and shows it. A failure
         /// leaves the host as it was and says why.
         pub fn launchAndShow(app: *App, profile_name: ?[]const u8) !void {
-            const child = launch(app, profile_name) catch |err| {
+            // With no name, `/launch` starts the launch's own profile, so the
+            // launch's mode wins. A name chooses that profile and its mode,
+            // even the launch profile's.
+            const starter: Starter = if (profile_name == null) .startup else .later_launch;
+            const child = launch(app, profile_name, starter) catch |err| {
                 debug_trace.logf("host", "instance launch failed profile={s} err={s}", .{ profile_name orelse "default", @errorName(err) });
                 writeFailure(app, .@"error", "Couldn't start another fx instance", profile_name, err);
                 return;
@@ -532,7 +560,7 @@ pub fn Runtime(comptime App: type) type {
                 restoreGroup(app);
             }
             while (app.instances.launched < app.instances.startup_count) {
-                _ = launch(app, null) catch |err| {
+                _ = launch(app, null, .startup) catch |err| {
                     debug_trace.logf("host", "startup instance launch failed index={d} err={s}", .{ app.instances.launched, @errorName(err) });
                     var prefix_buf: [128]u8 = undefined;
                     const prefix = std.mem.print(&prefix_buf, "Started {d} of {d} fx instances", .{

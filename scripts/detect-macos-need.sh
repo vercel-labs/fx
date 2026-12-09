@@ -7,7 +7,9 @@
 # Zig file with a macOS, BSD, or Linux code path before or after the change,
 # build.zig, the macOS signing script, the native SDK addon, an E2E file listed
 # in tests/e2e/macos-platform-tests.json, a shared E2E helper that reads the
-# platform before or after the change, or the macOS checks themselves. A Linux
+# platform before or after the change, a TLA+ driver that only macOS runs (one
+# that macos.yml names) or a local file it imports or a model it checks, or
+# the macOS checks themselves. A Linux
 # branch counts because macOS takes its other path. A Windows-only branch does
 # not, because macOS and Linux share its other path. Set MACOS_REQUESTED to a
 # reason to force the checks, and SDK_NATIVE_REQUESTED=true to force the native
@@ -76,6 +78,72 @@ is_platform_test() {
   jq -e --arg file "$1" 'index($file) != null' "$platform_list" >/dev/null
 }
 
+# The TLA+ drivers that only macOS runs are the ones macos.yml names, on
+# either side of the change. Each needs macOS when it changes, when a local
+# file it imports changes, at any depth, and when a model it checks changes:
+# its `module: "Name"`, the files tests/tla/<area>/Name* for its folder
+# tests/tla/drivers/<area>/. Linux CI runs every other driver.
+driver_inputs=""
+driver_models=""
+
+# Prints `path` with its `.` and `..` parts resolved, as a path from the repository root.
+normalize_path() {
+  local rest="$1/" part path=""
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    rest="${rest#*/}"
+    case "$part" in
+      "" | .) ;;
+      ..) case "$path" in */*) path="${path%/*}" ;; *) path="" ;; esac ;;
+      *) path="${path:+$path/}$part" ;;
+    esac
+  done
+  printf '%s\n' "$path"
+}
+
+in_list() {
+  case $'\n'"$2" in *$'\n'"$1"$'\n'*) return 0 ;; esac
+  return 1
+}
+
+# Reads each driver and file once per revision, so a file that only the head
+# imports is read on the head even when the base already listed its importer.
+collect_driver_inputs() {
+  local revision="$1" queue file spec target area name visited=""
+  queue="$(git show "$revision:.github/workflows/macos.yml" 2>/dev/null | grep -oE 'tests/tla/drivers/[A-Za-z0-9_./-]+\.test\.ts' | sort -u || true)"
+  while [ -n "$queue" ]; do
+    file="${queue%%$'\n'*}"
+    if [ "$file" = "$queue" ]; then queue=""; else queue="${queue#*$'\n'}"; fi
+    in_list "$file" "$visited" && continue
+    visited+="$file"$'\n'
+    in_list "$file" "$driver_inputs" || driver_inputs+="$file"$'\n'
+    while IFS= read -r spec; do
+      target="$(normalize_path "${file%/*}/$spec")"
+      case "$target" in *.ts | *.js | *.mjs | *.json) ;; *) target="$target.ts" ;; esac
+      queue+="${queue:+$'\n'}$target"
+    done < <(git show "$revision:$file" 2>/dev/null | grep -oE "from [\"']\.\.?/[^\"']+[\"']" | sed -E "s/^from [\"'](.*)[\"']$/\1/" || true)
+    area="${file#tests/tla/drivers/}"
+    area="${area%%/*}"
+    while IFS= read -r name; do
+      in_list "tests/tla/$area/$name" "$driver_models" || driver_models+="tests/tla/$area/$name"$'\n'
+    done < <(git show "$revision:$file" 2>/dev/null | grep -oE 'module: "[A-Za-z0-9_]+"' | sed -E 's/^module: "(.*)"$/\1/' || true)
+  done
+}
+
+collect_driver_inputs "$base"
+collect_driver_inputs "$head"
+
+# Whether a macOS-only driver runs `path`: the driver, a file it imports, or a model it checks.
+driver_runs() {
+  local model
+  in_list "$1" "$driver_inputs" && return 0
+  while IFS= read -r model; do
+    [ -n "$model" ] || continue
+    case "$1" in "$model"*) return 0 ;; esac
+  done <<<"$driver_models"
+  return 1
+}
+
 if [ -n "${MACOS_REQUESTED:-}" ]; then
   require "$MACOS_REQUESTED"
 fi
@@ -110,6 +178,9 @@ while IFS= read -r -d '' path; do
         require "$path: shared E2E helper has a platform branch"
       fi ;;
   esac
+  if driver_runs "$path"; then
+    require "$path: a TLA+ driver that only macOS runs uses it (.github/workflows/macos.yml)"
+  fi
 done < "$tmp"
 
 if [ "$needed" = true ]; then

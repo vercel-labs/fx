@@ -97,7 +97,7 @@ pub const SecretStorePresence = enum {
 pub const SecretStore = struct {
     context: ?*anyopaque = null,
     backend_label: []const u8,
-    is_disabled_fn: *const fn (?*anyopaque) bool,
+    backend_label_fn: ?*const fn (?*anyopaque) []const u8 = null,
     presence_fn: *const fn (?*anyopaque) SecretStorePresence = unavailableSecretStorePresence,
     load_fn: *const fn (
         ?*anyopaque,
@@ -112,8 +112,10 @@ pub const SecretStore = struct {
         ?*anyopaque,
     ) SecretStoreWriteError!bool,
 
-    pub fn isDisabled(self: SecretStore) bool {
-        return self.is_disabled_fn(self.context);
+    /// Names the backend currently answering for this store.
+    pub fn backendLabel(self: SecretStore) []const u8 {
+        if (self.backend_label_fn) |label_fn| return label_fn(self.context);
+        return self.backend_label;
     }
 
     /// Reports only whether a secret exists. No secret bytes are returned or
@@ -151,16 +153,11 @@ pub const SecretStore = struct {
 
 pub const unavailable_secret_store: SecretStore = .{
     .backend_label = "configured credential store",
-    .is_disabled_fn = unavailableSecretStoreIsDisabled,
     .presence_fn = missingSecretStorePresence,
     .load_fn = unavailableSecretStoreLoad,
     .store_fn = unavailableSecretStoreWrite,
     .store_interactive_fn = unavailableSecretStoreInteractiveWrite,
 };
-
-fn unavailableSecretStoreIsDisabled(_: ?*anyopaque) bool {
-    return false;
-}
 
 fn unavailableSecretStorePresence(_: ?*anyopaque) SecretStorePresence {
     return .unavailable;
@@ -410,7 +407,7 @@ test "unavailable URL opener keeps the manual fallback available" {
 }
 
 test "unavailable secret store reports absence and refuses writes" {
-    try std.testing.expect(!unavailable_secret_store.isDisabled());
+    try std.testing.expectEqualStrings("configured credential store", unavailable_secret_store.backendLabel());
     try std.testing.expect((try unavailable_secret_store.load(std.testing.allocator)) == null);
     try std.testing.expectError(
         error.StoredKeyWriteFailed,

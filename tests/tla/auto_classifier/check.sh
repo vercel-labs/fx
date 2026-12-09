@@ -29,6 +29,10 @@
 # and must pass. review-wait-hold-child.cfg is fx before it, which held a
 # subagent's action silently (NoSilentHold), and review-wait-today.cfg is fx
 # before both, which held it silently with a person present (NoSilentHold).
+# fx before both also gave a held action no second review; that config leaves
+# out ReviewsAgain, so it breaks one rule and its verdict does not depend on
+# which TLC worker finds a violation first. review-wait.cfg and
+# review-wait-mutation-no-review-again.cfg check ReviewsAgain.
 # Each review-wait-mutation-*.cfg plants one defect:
 #
 #   retry-permanent    a 401, 400, or content filter is sent again       NoRetryAfterPermanent

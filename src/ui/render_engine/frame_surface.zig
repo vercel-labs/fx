@@ -31,6 +31,9 @@ pub const FrameSurfaceError = error{
     OutOfMemory,
     InvalidGridSize,
     AnsiBandOverflow,
+    /// A band's bytes failed the terminal engine for a reason other than
+    /// memory; the trace names it.
+    AnsiBandUnreadable,
     OutOfBounds,
     OwnerConflict,
     PreservedShellMutation,
@@ -300,10 +303,12 @@ pub const FrameSurface = struct {
 
         var stats: vt_emulator.FeedStats = .{};
         temp.feedWithStats(bytes, &stats) catch |err| {
-            // Only a failed allocation is left; the trace names any other
-            // error the band's own bytes hit.
-            if (err != error.OutOfMemory) debug_trace.logf("frame_surface", "band feed failed err={s} bytes={d}", .{ @errorName(err), bytes.len });
-            return error.OutOfMemory;
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            // Under `.drop` only bytes fx should never write are left, such
+            // as a CSI with more parameters than the engine reads. They end
+            // the frame under their own name, never as a failed allocation.
+            debug_trace.logf("frame_surface", "band feed failed err={s} bytes={d}", .{ @errorName(err), bytes.len });
+            return error.AnsiBandUnreadable;
         };
         if (plan.overflowed(temp, stats)) return error.AnsiBandOverflow;
 
@@ -1011,6 +1016,36 @@ test "frame surface draws a row with a link or marks past the engine's limits, u
     try std.testing.expectEqual(@as(u32, 0), surface.cellAt(5, 1).?.style.hyperlink_id);
     try std.testing.expectEqual(@as(u21, 'e'), surface.cellAt(5, 3).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'f'), surface.cellAt(5, 4).?.codepoint);
+}
+
+test "a band the terminal engine cannot read ends its frame under its own name, and the trace names why" {
+    // From #4644's review: such a band ended fx with "out of memory".
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    defer debug_trace.resetForTest();
+
+    var shadow = try shadowGrid(alloc, 8, 6);
+    defer shadow.deinit();
+    var surface = try FrameSurface.initFromShadow(alloc, testPlan(.transcript), shadow);
+    defer surface.deinit();
+    // A CSI with more parameters than the engine reads, which fx never writes.
+    const too_many = "\x1b[" ++ text_utils.repeat("1;", 20) ++ "1mab";
+    try std.testing.expectError(error.AnsiBandUnreadable, surface.writeAnsiBandNoWrap(5, 1, too_many, .footer, .same_owner));
+
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    var read_buf: [1024]u8 = undefined;
+    var reader = file.reader(std.testing.io, &read_buf);
+    const trace = try reader.interface.allocRemaining(alloc, .limited(64 * 1024));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "band feed failed err=TooManyCsiParameters") != null);
 }
 
 test "frame surface writeAnsiBandNoWrap still rejects hard-newline footer overflow" {

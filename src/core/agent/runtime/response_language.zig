@@ -723,8 +723,8 @@ test "response language evidence gives no script for short text" {
     try std.testing.expect(evidence("ok").script == null);
 }
 
-test "every saved input of the response_language_expectation fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").response_language_expectation);
+test "every saved input of the response_language_expectation fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").response_language_expectation, fuzz_prompt_capacity);
 }
 
 test "response language decision is pure conservative and bounded" {

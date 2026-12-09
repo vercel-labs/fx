@@ -24,6 +24,7 @@ import {
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
+import { execFxSync } from "./fx-spawn";
 
 const TIMEOUT = 30_000;
 const sessions: TmuxSession[] = [];
@@ -186,7 +187,7 @@ function askEnv(
 
 /** Pids of processes whose command line contains `fragment`. */
 function processesMatching(fragment: string, options: { exact?: boolean } = {}): number[] {
-  const listing = execFileSync("ps", ["-ww", "-axo", "pid=,command="], { encoding: "utf8" });
+  const listing = execFileSync("ps", ["-ww", "-axo", "pid=,command="], { encoding: "utf8", timeout: 10_000 });
   return listing.split("\n").flatMap((line) => {
     const match = line.trim().match(/^(\d+)\s+(.*)$/);
     if (!match) return [];
@@ -474,7 +475,7 @@ test.skipIf(!tmuxAvailable())(
 
     // Every frame the terminal drew: once the row says the command ran, it
     // never says it waits for it again while a later check runs.
-    const replay = execFileSync(FX_BIN, ["replay", tapePath, "--frames"], {
+    const replay = execFxSync(["replay", tapePath, "--frames"], {
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
     });

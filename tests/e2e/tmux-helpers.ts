@@ -19,7 +19,7 @@ import {
   fxEnvChanges,
   PANE_OWN_ENV_KEYS,
   REPO_ROOT,
-  RUNNER_CANARY_ENV_KEY,
+  refuseCopiedEnv,
 } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 
@@ -240,6 +240,66 @@ export function isVolatileTokenStatusRow(line: string): boolean {
   );
 }
 
+/// A process tool, such as ps, pgrep or lsof, that failed in a way that says
+/// nothing about the process, such as a missing tool or exit status 2. A
+/// caller must not read that as "no process", because a check that must
+/// fail would then pass at once.
+export class ProcessToolFailed extends Error {}
+
+/// A process tool that did not answer: its deadline ended it, or a signal did.
+export class ProcessToolDidNotAnswer extends ProcessToolFailed {}
+
+/// One run of a process tool, from Bun.spawnSync or node's spawnSync.
+type ToolRun = {
+  exitCode?: number | null;
+  signalCode?: string | null;
+  exitedDueToTimeout?: boolean;
+  status?: number | null;
+  signal?: string | null;
+  error?: Error;
+};
+
+/// `run` when the tool answered with 0 or 1: pgrep's 1 for no match and
+/// ps's 1 for no such process keep their meaning. Throws
+/// ProcessToolDidNotAnswer, naming `label`, when it timed out or a signal
+/// ended it, and ProcessToolFailed for any other failure, such as a missing
+/// tool or exit status 2, which say nothing about the process either. The
+/// timeout is checked first: a tool that its deadline's SIGTERM makes exit
+/// 1 did not answer. Bun.spawnSync then gives exitCode 1 and
+/// exitedDueToTimeout, and node's spawnSync gives status 1 and ETIMEDOUT.
+/// The run's own error, if any, is the cause.
+export function answeredToolRun<T extends ToolRun>(run: T, label: string): T {
+  const failure = (run.error as NodeJS.ErrnoException | undefined)?.code;
+  const signal = run.signalCode ?? run.signal ?? null;
+  const status = "exitCode" in run ? run.exitCode : run.status;
+  if (failure === "ETIMEDOUT" || run.exitedDueToTimeout) {
+    throw new ProcessToolDidNotAnswer(`${label} did not answer: ETIMEDOUT`, { cause: run.error });
+  }
+  if (signal || (!failure && (status === null || status === undefined))) {
+    throw new ProcessToolDidNotAnswer(`${label} did not answer: ${signal ? `ended by ${signal}` : "no exit status"}`, { cause: run.error });
+  }
+  if (failure || (status !== 0 && status !== 1)) {
+    throw new ProcessToolFailed(`${label} failed: ${failure ?? `exit status ${status}`}`, { cause: run.error });
+  }
+  return run;
+}
+
+/// For an execFileSync whose catch reads a failed run as "nothing found":
+/// returns only for the tool's own "nothing found", exit status 1, so the
+/// catch keeps its meaning. Throws ProcessToolDidNotAnswer when the run
+/// timed out (ETIMEDOUT) or a signal ended it, also when the tool exited 1
+/// on its deadline's SIGTERM, and ProcessToolFailed for any other failure,
+/// such as a missing tool (ENOENT) or exit status 2. Each keeps `error` as
+/// its cause.
+export function rethrowUnlessNothingFound(error: unknown, label: string): void {
+  const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
+  if (code === "ETIMEDOUT" || signal) {
+    throw new ProcessToolDidNotAnswer(`${label} did not answer: ${code === "ETIMEDOUT" ? "ETIMEDOUT" : `ended by ${signal}`}`, { cause: error });
+  }
+  if (status === 1 && code === undefined) return;
+  throw new ProcessToolFailed(`${label} failed: ${code ?? `exit status ${status}`}`, { cause: error });
+}
+
 export function parseSingleChildPid(output: string, parentPid: number): number {
   const lines = output.trim().length === 0 ? [] : output.trim().split(/\s+/);
   if (lines.length !== 1) {
@@ -261,8 +321,11 @@ function processCommandLine(pid: number): string {
     return execFileSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
     });
-  } catch {
+  } catch (error) {
+    // ps exits 1 for a process that is gone; any other failure throws.
+    rethrowUnlessNothingFound(error, `ps -ww -o args= -p ${pid}`);
     return "";
   }
 }
@@ -303,6 +366,9 @@ export function hasEmptyComposer(pane: string): boolean {
 
 const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
+// The row of a prompt that waits to start, or of a turn that waits for the model list, with its seconds (`Name.words` in src/core/wait/wait.zig).
+const LIVE_WAIT_ROW =
+  /^(?:•\s+|\s*)(?:Starting|Reading saved sign-in|Refreshing sign-in|Switching provider|Switching team|Checking Token Pass|Loading skills|Loading models) \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
   /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
@@ -375,10 +441,11 @@ function isLiveCauseStatusRow(row: string[]): boolean {
   );
 }
 
-/** The pane shows no running turn: none of the live turn, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
+/** The pane shows no running turn: none of the live turn, wait, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
 export function turnSettled(pane: string): boolean {
   if (
     LIVE_TURN_STATUS_ROW.test(pane) ||
+    LIVE_WAIT_ROW.test(pane) ||
     LIVE_TURN_RECOVERY_ROWS.some((pattern) => pattern.test(pane))
   ) {
     return false;
@@ -985,25 +1052,6 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 // test run ends, even when a timed-out test's body is still waiting.
 const liveSessions = new Set<TmuxSession>();
 
-/// Throws when `env` carries `RUNNER_CANARY_ENV_KEY` at the value `inherited`
-/// holds. Only a copy of this process's environment, such as
-/// `{ ...process.env }`, carries it, since no test sets it. The launch does not
-/// unset a name the test sets, so the copy would hand the pane every name on
-/// `DEFAULT_UNSET_ENV_KEYS` that the developer's or the runner's shell holds.
-/// A test's own value of such a name passes, even when the shell holds the
-/// same value.
-function refuseCopiedEnv(
-  env: Record<string, string | undefined>,
-  inherited: Record<string, string | undefined>,
-): void {
-  const canary = inherited[RUNNER_CANARY_ENV_KEY];
-  if (canary === undefined || env[RUNNER_CANARY_ENV_KEY] !== canary) return;
-  throw new Error(
-    `TmuxSession env is a copy of process.env: it carries ${RUNNER_CANARY_ENV_KEY}. ` +
-      "Build it with fxChildEnv(...), or set only the names the test needs.",
-  );
-}
-
 /// Builds the `tmux new-session` command, credential `-e` flags, and private
 /// launcher script for a pane. Non-credential env overrides and unsets live in
 /// `launchScript` instead of `tmuxCommand`, so large environments (such as a
@@ -1026,7 +1074,14 @@ export function buildTmuxLaunchCommand(opts: {
   tmuxCommand: string;
 } {
   const inherited = opts.inheritedEnv ?? process.env;
-  refuseCopiedEnv(opts.env, inherited);
+  refuseCopiedEnv(
+    "TmuxSession",
+    opts.env,
+    inherited,
+    "Set only the names the test needs: the pane's launch script in the temp directory holds every name of the " +
+      "env but the credentials, and stays there if the test process dies before kill(). fxChildEnv(...) passes " +
+      "too, but puts the whole shell environment in that file.",
+  );
   const env = localCreditsEnv(opts.env);
   const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
   const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
@@ -1142,6 +1197,8 @@ export class TmuxSession {
     startupWaitMs?: number;
     isolated?: boolean;
     socketName?: string;
+    /** The pane's background, as tmux reports it to a background query (OSC 11), set before fx starts. */
+    paneBackground?: string;
   }): Promise<TmuxSession> {
     const {
       cmd = shellQuote(FX_BIN),
@@ -1155,6 +1212,7 @@ export class TmuxSession {
       startupWaitMs = 1000,
       isolated = false,
       socketName,
+      paneBackground,
     } = opts ?? {};
 
     if (
@@ -1177,7 +1235,7 @@ export class TmuxSession {
     rmSync(exitStatusPath, { force: true });
     rmSync(launchScriptPath, { force: true });
 
-    const gatedLaunch = remainOnExit || minimumHistoryLines !== undefined;
+    const gatedLaunch = remainOnExit || minimumHistoryLines !== undefined || paneBackground !== undefined;
     const { sessionEnvArgs, launchScript, tmuxCommand } = buildTmuxLaunchCommand({
       cmd,
       cwd,
@@ -1365,6 +1423,10 @@ export class TmuxSession {
             `tmux history limit ${inherited} is below required minimum ${minimumHistoryLines}`,
           );
         }
+      }
+
+      if (paneBackground !== undefined) {
+        execFileSync("tmux", [...tmuxPrefix, "select-pane", "-t", `${name}:0`, "-P", `bg=${paneBackground}`], { stdio: "pipe" });
       }
 
       if (gatedLaunch) {
@@ -1696,8 +1758,12 @@ export class TmuxSession {
         children = execFileSync("pgrep", ["-P", String(parent)], {
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
+          timeout: 10_000,
         });
-      } catch {}
+      } catch (error) {
+        // pgrep exits 1 for no child; any other failure throws.
+        rethrowUnlessNothingFound(error, `pgrep -P ${parent}`);
+      }
       const child = parseSingleChildPid(children, parent);
       const childCmd = processCommandLine(child);
       if (!childCmd.includes(this.exitStatusPath) && !childCmd.includes(this.launchScriptPath)) return child;

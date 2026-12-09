@@ -4274,8 +4274,8 @@ test "maskSecretPieces masks every piece of a wrapped value and keeps other byte
     });
 }
 
-test "every saved input of the secret_pieces fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").secret_pieces);
+test "every saved input of the secret_pieces fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").secret_pieces, piece_input_capacity);
 }
 
 test "sanitizeAssistantText strips first-line assistant intro" {

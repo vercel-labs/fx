@@ -61,6 +61,10 @@
 #   fail-open           a failed turn left open reads as a crash           NoFalseCrash
 #   shows-cancelled-at-esc  Esc shows "Cancelled" before the mark is
 #                       synced                                             ShownCancelKept
+#   shows-cancelled-when-done  "Cancelled" once the worker is done, before
+#                       its end is saved or the mark synced                ShownCancelKept
+#   shows-cancelled-when-end-unsaved  "Cancelled" after the end's save
+#                       failed, with no mark synced                        ShownCancelKept
 #   tools-run-unsaved   a failed save of the tool calls still runs them    ToolsRunSaved
 #   tools-run-unsaved-later  the same, only on a step after one that ran  ToolsRunSaved
 #                       tools
@@ -99,15 +103,19 @@
 # without faults.
 #
 # ChildResume.tla models how a subagent's work continues across a Ctrl+G
-# restart. The child's turn yields and holds at a step boundary, the restart's
-# exit leaves its work open and cancelled, and the next launch repairs what was
-# left open, saves one continuation work that names the work it replaces, and
-# delivers the owed reports that no later work replaces. childresume.cfg is
-# the design without crashes and must pass, with its TaskReported liveness;
-# childresume-crash.cfg is the design with crashes, and childresume-simulate.cfg
-# runs random behaviors with crashes. childresume-current.cfg is fx today, which
-# saves no continuation, so the yielded turn is never resumed
-# (YieldedTurnKeptOpen). Each childresume-mutation-*.cfg plants one defect:
+# restart or a close, such as a closed window. The child's turn yields and
+# holds at a step boundary, or a close marks it at any time; the restart's
+# exit leaves its work open and cancelled, a close leaves it open, and the
+# next launch repairs what was left open, saves one continuation work that
+# names the work it replaces, and delivers the owed reports that no later work
+# replaces. childresume.cfg is the design without crashes and must pass, with
+# its TaskReported liveness; childresume-crash.cfg is the design with crashes,
+# and childresume-simulate.cfg runs random behaviors with crashes.
+# childresume-current.cfg is fx before the continuation, which saves none, so
+# the yielded turn is never resumed, and childresume-close-current.cfg is fx
+# before a close's turn was continued, so the closed turn is never resumed
+# (StoppedTurnKeptOpen for both). Each childresume-mutation-*.cfg plants one
+# defect:
 #
 #   no-replaces       the continuation does not name the work it replaces   OneReport
 #   reports-first     owed reports go out before the continuation is saved  NoReplacedReport
@@ -267,6 +275,8 @@ Resume resume-mutation-tools-run-unsaved-later ToolsRunSaved
 Resume resume-cancel-today CloseKeepsCancel
 Resume resume-mutation-close-ignores-cancel CloseKeepsCancel
 Resume resume-mutation-shows-cancelled-at-esc ShownCancelKept
+Resume resume-mutation-shows-cancelled-when-done ShownCancelKept
+Resume resume-mutation-shows-cancelled-when-end-unsaved ShownCancelKept
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting
@@ -292,7 +302,8 @@ RestartWait restart-wait-simulate-ideal simulate -simulate num=20000 -depth 20 -
 RestartWait restart-wait-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 ChildResume childresume -
 ChildResume childresume-crash -
-ChildResume childresume-current YieldedTurnKeptOpen
+ChildResume childresume-current StoppedTurnKeptOpen
+ChildResume childresume-close-current StoppedTurnKeptOpen
 ChildResume childresume-mutation-no-replaces OneReport
 ChildResume childresume-mutation-reports-first NoReplacedReport
 ChildResume childresume-mutation-double OneContinuation

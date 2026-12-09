@@ -342,10 +342,14 @@ test "every Gateway id binds its reasoning exactly when its provider compacts it
     }
 }
 
+/// The most bytes of an input that `fuzzBindsReasoning` reads. A saved input past it
+/// reads as empty.
+const model_reasoning_binding_buffer_bytes = 96;
+
 /// The fuzzed bytes up to their first 0 byte are a model id, and the rest
 /// give a suffix. Their letters and digits also build a Gateway id.
 fn fuzzBindsReasoning(_: void, smith: *std.testing.Smith) anyerror!void {
-    var input: [96]u8 = undefined;
+    var input: [model_reasoning_binding_buffer_bytes]u8 = undefined;
     const bytes = input[0..@intCast(smith.slice(&input))];
     const split = std.mem.findScalar(u8, bytes, 0) orelse bytes.len;
     const model = bytes[0..split];
@@ -436,8 +440,8 @@ test "a model id binds its reasoning the same way in every form on fuzzed bytes"
     });
 }
 
-test "every saved input of the model_reasoning_binding fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").model_reasoning_binding);
+test "every saved input of the model_reasoning_binding fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").model_reasoning_binding, model_reasoning_binding_buffer_bytes);
 }
 
 /// Whether `model` takes OpenAI's `promptCacheOptions`: GPT-5.6 and later.

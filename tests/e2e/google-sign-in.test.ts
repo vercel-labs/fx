@@ -1,5 +1,4 @@
 import { afterEach, expect, test } from "bun:test";
-import { spawn as nodeSpawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -22,6 +21,7 @@ import {
 } from "./gemini-review-fake";
 import { startFakeGateway, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { endedLogLines } from "./saved-sessions";
+import { spawnFx } from "./fx-spawn";
 
 /**
  * The Google provider ships dark: fx offers it only when the profile sets
@@ -285,7 +285,7 @@ function spawnFxLoginGoogle(
     if (v === undefined) delete childEnv[k];
     else childEnv[k] = v;
   }
-  const proc = nodeSpawn(FX_BIN, ["login", "google"], {
+  const proc = spawnFx(["login", "google"], {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: [options.pipeStdin ? "pipe" : "ignore", "pipe", "pipe"],

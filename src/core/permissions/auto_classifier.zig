@@ -4798,18 +4798,19 @@ test "each reason stored answers do not count is named" {
 
 test "stored answer reads stay inside their limits and their text on fuzzed reviewer calls" {
     const fuzz_seed = @import("fuzz_seed");
-    try std.testing.fuzz({}, fuzzStoredAnswerReads, .{
-        .corpus = &(fuzz_seed.slices(.{
-            fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 1, 2 } ++ fuzz_range_read ++ fuzz_range_read_rest),
-            fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 1, 1 } ++ fuzz_query_read),
-            fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 1, 1 } ++ fuzz_foreign_read),
-            fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 6 } ++ fuzz_six_rounds),
-        }) ++ @import("fuzz_corpus").stored_answer_reads.*),
-    });
+    // Each script is the inner reader's input, so it is checked read whole there.
+    const scripts = comptime [_][]const u8{
+        fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 1, 2 } ++ fuzz_range_read ++ fuzz_range_read_rest),
+        fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 1, 1 } ++ fuzz_query_read),
+        fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 1, 1 } ++ fuzz_foreign_read),
+        fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 6 } ++ fuzz_six_rounds),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzStoredAnswerScript, &scripts);
+    try std.testing.fuzz({}, fuzzStoredAnswerReads, .{ .corpus = &(fuzz_seed.slices(scripts) ++ @import("fuzz_corpus").stored_answer_reads.*) });
 }
 
-test "every saved input of the stored_answer_reads fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").stored_answer_reads);
+test "every saved input of the stored_answer_reads fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").stored_answer_reads, fuzz_max_script_bytes);
 }
 
 const fuzz_answers_json = "[{\"question\":\"Which branch?\",\"answer\":\"main\"},{\"question\":\"Delete fixtures?\",\"answer\":\"No, keep them\"}]";
@@ -4841,12 +4842,18 @@ const fuzz_six_rounds = fuzz_round_of_reads ++ fuzz_round_of_reads ++ fuzz_round
 /// The fuzzer's bytes are one script. An inner `Smith` picks the stored
 /// answers, the reviewer's rounds, and each read call from it.
 fn fuzzStoredAnswerReads(_: void, smith: *std.testing.Smith) anyerror!void {
+    const script_buf = try std.testing.allocator.alloc(u8, fuzz_max_script_bytes);
+    defer std.testing.allocator.free(script_buf);
+    var picks: std.testing.Smith = .{ .in = script_buf[0..smith.slice(script_buf)] };
+    try fuzzStoredAnswerScript({}, &picks);
+}
+
+/// One script of `fuzzStoredAnswerReads`, read through `picks`.
+fn fuzzStoredAnswerScript(_: void, picks: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const script_buf = try arena.alloc(u8, fuzz_max_script_bytes);
-    var picks: std.testing.Smith = .{ .in = script_buf[0..smith.slice(script_buf)] };
     const text_buf = try arena.alloc(u8, fuzz_max_text_bytes);
     const text = text_buf[0..picks.slice(text_buf)];
     const stored_bytes: usize = if (picks.value(bool)) text.len else picks.value(u32);
@@ -4870,7 +4877,7 @@ fn fuzzStoredAnswerReads(_: void, smith: *std.testing.Smith) anyerror!void {
     for (0..rounds) |_| {
         const call_count = picks.valueRangeAtMost(u8, 1, 3);
         const calls = try arena.alloc(types.ToolCall, call_count);
-        for (calls, 0..) |*call, index| call.* = try fuzzReadCall(&picks, arena, index);
+        for (calls, 0..) |*call, index| call.* = try fuzzReadCall(picks, arena, index);
         try reads.answer(arena, .{ .tool_calls = calls }, &follow_up);
         try expectStoredReadsHold(&reads, follow_up.items, arena);
     }
@@ -6581,15 +6588,19 @@ fn expectCommandEnvironmentEvidence(
     }
 }
 
+/// The most bytes of an input that `fuzzCommandEnvironmentEvidence` reads. A saved input past it
+/// reads as empty.
+const command_environment_evidence_buffer_bytes = 1024;
+
 fn fuzzCommandEnvironmentEvidence(_: void, smith: *std.testing.Smith) anyerror!void {
-    var input_buffer: [1024]u8 = undefined;
+    var input_buffer: [command_environment_evidence_buffer_bytes]u8 = undefined;
     const input_len: usize = @intCast(smith.slice(&input_buffer));
     const environment = fuzzedCommandEnvironment(input_buffer[0..input_len]);
     try expectCommandEnvironmentEvidence(std.testing.allocator, environment);
 }
 
-test "every saved input of the command_environment_evidence fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").command_environment_evidence);
+test "every saved input of the command_environment_evidence fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").command_environment_evidence, command_environment_evidence_buffer_bytes);
 }
 
 test "command environment evidence keeps its lines on fuzzed shells" {

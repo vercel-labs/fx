@@ -24,6 +24,9 @@ pub const Facts = struct {
     gesture_armed: bool = false,
     resize_pending: bool = false,
     open_ui_waiting: bool = false,
+    /// Milliseconds until the wait row next changes (`waitRowWakeMs`), or
+    /// null with no wait row. The loop sleeps no longer than this.
+    wait_row_wake_ms: ?i32 = null,
 
     fn focused(self: Facts) bool {
         return self.first_frame_pending or
@@ -51,9 +54,14 @@ pub const Facts = struct {
 /// never hangs.
 pub fn timeoutMs(facts: Facts) i32 {
     if (facts.next_iteration_due) return 0;
-    if (facts.focused()) return @min(active_ms, focused_ms);
-    if (facts.active()) return active_ms;
-    return idle_ms;
+    const base: i32 = if (facts.focused())
+        @min(active_ms, focused_ms)
+    else if (facts.active())
+        active_ms
+    else
+        idle_ms;
+    const wake_ms = facts.wait_row_wake_ms orelse return base;
+    return @min(base, @max(0, wake_ms));
 }
 
 test "focused UI workers retain a bounded native poll timeout" {
@@ -100,4 +108,14 @@ test "timeoutMs returns active 8 ms timeout for each active fact" {
     for (active_cases) |facts| {
         try std.testing.expectEqual(@as(i32, 8), timeoutMs(facts));
     }
+}
+
+test "a wait row wakes the loop at its next change, and never later than the loop would wake anyway" {
+    // An idle loop waits only until the wait row's next blink or second.
+    try std.testing.expectEqual(@as(i32, 120), timeoutMs(.{ .wait_row_wake_ms = 120 }));
+    try std.testing.expectEqual(@as(i32, 0), timeoutMs(.{ .wait_row_wake_ms = 0 }));
+    try std.testing.expectEqual(idle_ms, timeoutMs(.{ .wait_row_wake_ms = 400 }));
+    // A wait row is not an animation, so on its own it never keeps the loop at the active rate.
+    try std.testing.expectEqual(active_ms, timeoutMs(.{ .agent_active = true, .wait_row_wake_ms = 400 }));
+    try std.testing.expectEqual(focused_ms, timeoutMs(.{ .skills_refresh_active = true, .wait_row_wake_ms = 400 }));
 }

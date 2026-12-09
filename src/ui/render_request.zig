@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const activity_status = @import("../core/output/activity_status.zig");
 const paint_plan = @import("render_engine/paint_plan.zig");
+const wait = @import("../core/wait/wait.zig");
 
 pub const Reason = enum {
     first_frame,
@@ -91,6 +92,29 @@ pub fn markerBlinkVisible(phase: i16) bool {
     return @mod(phase + animation_padding, 2 * blink_half_period_frames) < blink_half_period_frames;
 }
 
+/// How the activity row's bullet shows in one frame. A row with a clock of
+/// its own, such as a turn's, a wait's, or a compaction's, is lit or dark on
+/// that clock. Only a row with no clock follows the animation phase.
+pub const ActivityBlink = enum {
+    lit,
+    dark,
+    /// With the frame's animation phase (`markerBlinkVisible`).
+    animation,
+
+    pub fn of(lit: bool) ActivityBlink {
+        return if (lit) .lit else .dark;
+    }
+
+    /// Whether the bullet shows at animation phase `phase`.
+    pub fn visible(self: ActivityBlink, phase: i16) bool {
+        return switch (self) {
+            .lit => true,
+            .dark => false,
+            .animation => markerBlinkVisible(phase),
+        };
+    }
+};
+
 fn nextAnimationPhase(phase: i16) i16 {
     const next = phase + 1;
     if (next > animation_max_phase) return -animation_padding;
@@ -119,6 +143,10 @@ pub const RenderRequestState = struct {
     next_animation_generation: u64 = 1,
     consecutive_input_pending_aborts: u8 = 0,
     observed_compaction_revision: u64 = 0,
+    /// The oldest wait the wait row last asked a frame for, and when that
+    /// row next looks different (`requestWaitRowDue`).
+    wait_row_wait: ?wait.Wait = null,
+    wait_row_next_ms: i64 = 0,
 
     pub fn observeCompactionRevision(self: *RenderRequestState, revision: u64) void {
         if (self.observed_compaction_revision == revision) return;
@@ -258,6 +286,28 @@ pub const RenderRequestState = struct {
         if (!self.animation_visible or self.animation_next_deadline_ms == 0) return false;
         if (now_ms < self.animation_next_deadline_ms) return false;
         return !self.animation_candidate_in_flight and self.animation_candidate_len == 0;
+    }
+
+    /// Asks for a frame when the wait row changes: when its oldest wait is
+    /// another one, when the waits end, or when its look next changes
+    /// (`wait.nextChangeMs`). A wait row changes only then, so it needs no
+    /// animation frames. Returns whether it asked.
+    pub fn requestWaitRowDue(self: *RenderRequestState, waits: []const ?wait.Wait, now_ms: i64) bool {
+        const oldest = wait.oldest(waits);
+        if (oldest == null and self.wait_row_wait == null) return false;
+        const changed = !std.meta.eql(oldest, self.wait_row_wait);
+        if (!changed and now_ms < self.wait_row_next_ms) return false;
+        self.request(.footer);
+        self.wait_row_wait = oldest;
+        self.wait_row_next_ms = wait.nextChangeMs(waits, now_ms) orelse 0;
+        return true;
+    }
+
+    /// How long the event loop may sleep before the wait row next changes,
+    /// or null with no wait row.
+    pub fn waitRowWakeMs(self: RenderRequestState, now_ms: i64) ?i32 {
+        if (self.wait_row_wait == null) return null;
+        return @intCast(std.math.clamp(self.wait_row_next_ms - now_ms, 0, std.math.maxInt(i32)));
     }
 
     pub fn requestAnimationDue(self: *RenderRequestState, now_ms: i64) bool {
@@ -402,6 +452,17 @@ test "marker blink is on and off for equal halves of the 40-frame cycle" {
     try std.testing.expectEqual(@as(usize, 20), on);
     try std.testing.expect(!markerBlinkVisible(31));
     try std.testing.expect(markerBlinkVisible(-8));
+}
+
+test "a bullet on a clock of its own ignores the animation phase, and only one with none follows it" {
+    var pos: i16 = -8;
+    while (pos <= 31) : (pos += 1) {
+        try std.testing.expect(ActivityBlink.lit.visible(pos));
+        try std.testing.expect(!ActivityBlink.dark.visible(pos));
+        try std.testing.expectEqual(markerBlinkVisible(pos), ActivityBlink.animation.visible(pos));
+    }
+    try std.testing.expectEqual(ActivityBlink.lit, ActivityBlink.of(true));
+    try std.testing.expectEqual(ActivityBlink.dark, ActivityBlink.of(false));
 }
 
 test "compaction revisions request footer repaint without restarting animation" {
@@ -737,4 +798,36 @@ test "animation retry preserves the same candidate and later requests" {
     try std.testing.expect(retry.snapshot.reasons.contains(.animation));
     try std.testing.expect(retry.snapshot.reasons.contains(.footer));
     retry.restore();
+}
+
+test "the wait row asks for a frame only when its wait changes or its look next changes" {
+    var state: RenderRequestState = .{};
+    const skills: wait.Wait = .{ .name = .loading_skills, .started_ms = 10_000 };
+    try std.testing.expect(!state.requestWaitRowDue(&.{ null, null }, 10_000));
+    try std.testing.expectEqual(@as(?i32, null), state.waitRowWakeMs(10_000));
+
+    // A new wait: its bullet shows now, and its words when the grace ends.
+    try std.testing.expect(state.requestWaitRowDue(&.{ skills, null }, 10_000));
+    try std.testing.expect(state.hasReason(.footer));
+    state.clearReason(.footer);
+    try std.testing.expectEqual(@as(?i32, wait.wait_grace_ms), state.waitRowWakeMs(10_000));
+    try std.testing.expect(!state.requestWaitRowDue(&.{ skills, null }, 10_150));
+    try std.testing.expect(!state.hasReason(.footer));
+    try std.testing.expect(state.requestWaitRowDue(&.{ skills, null }, 10_300));
+    try std.testing.expectEqual(@as(?i32, 200), state.waitRowWakeMs(10_300));
+    try std.testing.expect(!state.requestWaitRowDue(&.{ skills, null }, 10_499));
+    try std.testing.expect(state.requestWaitRowDue(&.{ skills, null }, 10_500));
+
+    // Another wait takes over at once.
+    state.clearReason(.footer);
+    const models: wait.Wait = .{ .name = .loading_models, .started_ms = 10_520 };
+    try std.testing.expect(state.requestWaitRowDue(&.{ null, models }, 10_520));
+    try std.testing.expect(state.hasReason(.footer));
+
+    // The waits end: one frame, so the row changes at once, then none.
+    state.clearReason(.footer);
+    try std.testing.expect(state.requestWaitRowDue(&.{ null, null }, 10_600));
+    state.clearReason(.footer);
+    try std.testing.expect(!state.requestWaitRowDue(&.{ null, null }, 10_700));
+    try std.testing.expectEqual(@as(?i32, null), state.waitRowWakeMs(10_700));
 }

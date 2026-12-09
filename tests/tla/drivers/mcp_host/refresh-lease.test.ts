@@ -18,6 +18,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { artifacts, binary } from "../lib/context";
 import { cliLogin, fixture, fxEnv, save, startFake, storePath, waitFor, writeProfile, type Fixture } from "./driver";
+import { pastRecords, traceOrder } from "./lock-trace";
 import { checkTrace, type TraceRecord, type Verdict } from "./trace";
 
 /** runtime.zig refresh_answer_ms, credentials.zig call_budget_ms and hold_slack_ms. */
@@ -112,6 +113,11 @@ function seen(s: Scene, p: Proc): Seen {
   return out;
 }
 
+/** Waits until the scene's clock is past every record that `procs`, which have ended, wrote (`pastRecords`). */
+async function afterRecordsOf(s: Scene, procs: Proc[]) {
+  await pastRecords(procs.flatMap((p) => seen(s, p).events.map((e) => e.at)), () => awakeMs() - s.t0);
+}
+
 async function waitForTake(s: Scene, p: Proc) {
   await waitFor(`${p.label} taking the refresh lock`, () => seen(s, p).takes.length > 0, 30_000, 10);
 }
@@ -125,15 +131,8 @@ async function finish(s: Scene): Promise<{ verdict: Verdict; seen: Seen[]; resul
       s.records.push({ event: e.event, data: { p: p.label, at: e.at, ...(e.started === undefined ? {} : { started: e.started }) }, at: e.at });
     }
   }
-  // Time order. One process's lines keep the order it wrote them; between
-  // processes, at the same millisecond a release comes before a take.
-  const rank: Record<string, number> = { kill: 0, release: 0, foreign_release: 0, thaw: 1, freeze: 2, goahead: 3, take: 4, foreign: 4, stamp: 5 };
-  const order = new Map(s.records.map((r, k) => [r, k]));
-  const who = (r: TraceRecord) => (r.data as { p?: string } | undefined)?.p;
-  s.records.sort((a, b) => (a.at ?? 0) - (b.at ?? 0)
-    || (who(a) === who(b) ? order.get(a)! - order.get(b)! : (rank[a.event] ?? 6) - (rank[b.event] ?? 6)));
   const verdict = await checkTrace({
-    module: "RefreshLease", records: s.records, dir: join(s.f.base, "trace"),
+    module: "RefreshLease", records: traceOrder(s.records), dir: join(s.f.base, "trace"),
     constants: { ObsRefreshMax: REFRESH_MAX, ObsBudget: BUDGET, ObsSlack: SLACK, ObsTolerance: TOLERANCE },
   });
   save(join(s.f.base, "seen.json"), { seen: all, results: results.map((r) => ({ code: r.code, err: r.err })), refreshes: refreshes(s).length });
@@ -176,8 +175,9 @@ test("a refresher frozen with its refresh out: the next fx goes ahead 32 s after
     note(s, "freeze", "first");
     const second = start(s, "second");
     await second.done;
-    first.child.kill("SIGKILL");
+    await afterRecordsOf(s, [second]);
     note(s, "kill", "first");
+    first.child.kill("SIGKILL");
     const { verdict, seen: all } = await finish(s);
     // It went ahead once, 32 s after the frozen one's last stamp, and its refresh went out.
     expect(all[1]!.goaheads.length).toBe(1);
@@ -204,8 +204,9 @@ test("an older fx holds the refresh lock and stamps nothing: the next fx goes ah
     note(s, "foreign", "older");
     const waiter = start(s, "waiter");
     await waiter.done;
-    holder.kill();
+    await afterRecordsOf(s, [waiter]);
     note(s, "foreign_release", "older");
+    holder.kill();
     const { verdict, seen: all } = await finish(s);
     const g = all[1]!.goaheads[0]!;
     expect(g.at - g.started).toBeGreaterThanOrEqual(REFRESH_MAX + SLACK - TOLERANCE);
@@ -222,8 +223,9 @@ test("a refresher killed mid-refresh: the next fx takes the lock at once and ref
     await waitFor("the first refresh", () => refreshes(s).length === 1, 10_000, 10);
     const second = start(s, "second");
     await Bun.sleep(2_000);
-    first.child.kill("SIGKILL");
+    // Noted before it is sent: the kill frees the lock at once, and the second's take must not come first.
     note(s, "kill", "first");
+    first.child.kill("SIGKILL");
     const killedAt = awakeMs() - s.t0;
     const r = await second.done;
     const { verdict, seen: all } = await finish(s);

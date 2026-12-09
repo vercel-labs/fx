@@ -9,6 +9,7 @@ const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const render_request = @import("../render_request.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const SessionMenuProjection = render_input.SessionMenuProjection;
@@ -24,6 +25,17 @@ const maximum_title_column_width: usize = 60;
 // in the title row's right cluster, so there is no separate path row or gap.
 const path_rows: u16 = 0;
 const item_gap_rows: u16 = 0;
+
+const compact_retry_text = " · retry";
+const compact_question_text = " · restart there?";
+
+/// The keys the folder question takes, widest first (D112).
+pub const folder_question_hint_variants = [_][]const u8{
+    "enter restart there     n open here     esc back",
+    "enter restart there  n open here  esc back",
+    "enter restart  n here  esc back",
+    "enter n esc",
+};
 
 const SessionMenuLayout = struct {
     session_count: usize = 0,
@@ -66,7 +78,7 @@ const SessionMenuLayout = struct {
                 .row_count = 1,
             };
         }
-        if (projection.selection_failure != null and row_budget == 2) {
+        if (projection.hasFeedback() and row_budget == 2) {
             return .{
                 .session_count = session_count,
                 .navigation_count = navigation_count,
@@ -78,7 +90,7 @@ const SessionMenuLayout = struct {
                 .row_count = 2,
             };
         }
-        if (projection.selection_failure != null and row_budget == 3) {
+        if (projection.hasFeedback() and row_budget == 3) {
             return .{
                 .session_count = session_count,
                 .navigation_count = navigation_count,
@@ -90,7 +102,7 @@ const SessionMenuLayout = struct {
                 .row_count = 3,
             };
         }
-        if (projection.selection_failure != null and projection.has_more and row_budget <= 5) {
+        if (projection.hasFeedback() and projection.has_more and row_budget <= 5) {
             const compact_item_stride: u16 = if (row_budget == 4)
                 title_rows
             else
@@ -110,7 +122,7 @@ const SessionMenuLayout = struct {
         }
         if (projection.has_more) {
             var layout = buildPaged(session_count, navigation_count, selected, row_budget);
-            if (projection.selection_failure != null) layout.feedback_row = 1;
+            if (projection.hasFeedback()) layout.feedback_row = 1;
             return layout;
         }
         if (row_budget == 2) {
@@ -149,7 +161,7 @@ const SessionMenuLayout = struct {
             .visible_session_items = visible_items,
             .first_item_row = first_item_row,
             .item_stride = item_stride,
-            .feedback_row = if (projection.selection_failure != null) 1 else null,
+            .feedback_row = if (projection.hasFeedback()) 1 else null,
             .row_count = first_item_row + visible_items * item_stride - item_gap_rows,
         };
     }
@@ -216,6 +228,7 @@ pub fn composeSessionMenuRow(
     if (row_index >= layout.row_count) return row;
     if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, projection, width);
     if (layout.feedback_row == row_index) {
+        if (projection.folder_question) |question| return composeFolderQuestionRow(alloc, question, width);
         return composeSelectionFailureRow(alloc, projection.selection_failure.?, width);
     }
     if (projection.load_state != .ready or layout.navigation_count == 0) {
@@ -250,6 +263,7 @@ pub fn composeSessionMenuRow(
             projection.now_ms,
             columns,
             width,
+            if (projection.folder_question != null) compact_question_text else compact_retry_text,
         );
     }
     const opening: ?OpeningMark = if (projection.isOpening(summary.*)) .{ .marker_phase = projection.marker_phase } else null;
@@ -522,6 +536,32 @@ fn composeSelectionFailureRow(
     return row;
 }
 
+/// The row that asks where the picked session works: restart fx in its own
+/// folder, or open it here. While the restart would stop other work, it
+/// says what to do instead.
+fn composeFolderQuestionRow(
+    alloc: Allocator,
+    question: SessionMenuProjection.FolderQuestion,
+    width: u16,
+) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    const indent_width: usize = if (width > 4) 2 else 0;
+    if (indent_width > 0) try row.appendSlice(alloc, "  ");
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    const folder = text_utils.terminalSafe(question.folder);
+    if (question.refused) {
+        try text.writer.print("A restart would stop the other agents. Close them, or run fx --resume {f} in {f}.", .{ text_utils.terminalSafe(question.session_id), folder });
+        try row.appendSlice(alloc, ui_render.red_style);
+    } else {
+        try text.writer.print("This session works in {f}. Restart fx there?", .{folder});
+    }
+    try row_text.appendSingleLineEllipsized(alloc, &row, text.written(), @as(usize, width) -| indent_width);
+    if (question.refused) try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
 fn composeCompactFailureTitleRow(
     alloc: Allocator,
     summary: session_store.SessionSummary,
@@ -529,8 +569,8 @@ fn composeCompactFailureTitleRow(
     now_ms: i64,
     columns: MetadataColumns,
     width: u16,
+    retry_text: []const u8,
 ) !std.ArrayList(u8) {
-    const retry_text = " · retry";
     const retry_width: u16 = @intCast(display_width.visibleWidth(retry_text));
     const suffix_width = @min(width, retry_width);
     var row = try composeTitleRow(
@@ -552,6 +592,8 @@ fn cloneClippedRow(alloc: Allocator, bytes: []const u8, width: u16) !std.ArrayLi
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     try row_text.appendClipped(alloc, &row, bytes, width);
+    // A cut can leave a tab's style open; the next row must not draw in it.
+    try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
@@ -1278,4 +1320,38 @@ test "resume menu escapes terminal control sequences in saved workspace basename
         display_width.visibleWidth(bad_text[0..bad_age]),
         display_width.visibleWidth(plain_text[0..plain_age]),
     );
+}
+
+test "a resume menu header cut at the row's edge leaves no style open" {
+    // From #4803's review: the header was cut inside a tab's style with no
+    // reset after it, so on a narrow row the next row drew in that style.
+    const alloc = std.testing.allocator;
+    const summaries = [_]session_store.SessionSummary{.{
+        .id = @constCast("one"),
+        .workspace_root = @constCast("/workspace/one"),
+        .title = @constCast("First session"),
+        .created_at_ms = 1,
+        .updated_at_ms = std.time.ms_per_min,
+        .conversation_language = .literal("en"),
+        .history_len = 4,
+    }};
+    for (std.enums.values(session_catalog.Scope)) |scope| {
+        const projection: SessionMenuProjection = .{
+            .active = true,
+            .load_state = .ready,
+            .summaries = &summaries,
+            .now_ms = 2 * std.time.ms_per_min,
+            .scope = scope,
+        };
+        var width: u16 = 1;
+        while (width <= 60) : (width += 1) {
+            errdefer std.debug.print("scope {t} at {d} columns\n", .{ scope, width });
+            var row = try composeSessionMenuRow(alloc, projection, 0, width, 10);
+            defer row.deinit(alloc);
+            var grid = try vt_emulator.Grid.init(alloc, width, 1);
+            defer grid.deinit();
+            try grid.feed(row.items);
+            try std.testing.expect(grid.current_style.eql(.{}));
+        }
+    }
 }

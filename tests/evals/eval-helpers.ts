@@ -557,14 +557,18 @@ function captureFxProcessState(): string {
   try {
     return execFileSync("ps", ["-ww", "-axo", "pid,ppid,stat,etime,command"], {
       encoding: "utf8",
+      timeout: 10_000,
     }).split("\n").filter((line) =>
       line.includes("/zig-out/bin/fx") ||
       line.includes("mcp-modern-") ||
       line.includes("mcp-legacy-") ||
       line.includes("bun test")
     ).join("\n");
-  } catch {
-    return "process snapshot unavailable";
+  } catch (error) {
+    // A diagnostic for a failure already found, so it names why it has no
+    // snapshot, such as a ps that timed out, and never throws over that failure.
+    const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
+    return `process snapshot unavailable: ps ${code === "ETIMEDOUT" ? "did not answer (ETIMEDOUT)" : signal ? `ended by ${signal}` : `failed (${code ?? `exit status ${status}`})`}`;
   }
 }
 
@@ -684,6 +688,7 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_MCP_CALL_ROOM_WAIT_MS",
   "FX_TEST_MCP_CALL_TURN_WAIT_MS",
   "FX_TEST_MCP_IDLE_MS",
+  "FX_TEST_MCP_OWNER_BUILD",
   "FX_TEST_MONITOR_GAP_MS",
   "FX_TEST_RECOVERY_RETRY_BUDGET_MS",
   "FX_TEST_REPORT_DELIVERY_HELD",
@@ -746,6 +751,25 @@ export const PANE_OWN_ENV_KEYS: readonly string[] = ["TMUX", "TMUX_PANE"];
 
 process.env[RUNNER_CANARY_ENV_KEY] = "1";
 
+/// Throws when `env`, which `door` (such as "TmuxSession") was given for fx,
+/// carries `RUNNER_CANARY_ENV_KEY` at the value `inherited` holds. Only a copy
+/// of this process's environment, such as `{ ...process.env }`, carries it,
+/// since no test sets it. A door does not unset a name the test sets, so the
+/// copy would hand fx every name on `DEFAULT_UNSET_ENV_KEYS` that the
+/// developer's or the runner's shell holds. A test's own value of such a name
+/// passes, even when the shell holds the same value. `advice` ends the error:
+/// what the caller of `door` should pass instead.
+export function refuseCopiedEnv(
+  door: string,
+  env: Record<string, string | undefined>,
+  inherited: Record<string, string | undefined> = process.env,
+  advice = "Build it with fxChildEnv(...), or set only the names the test needs.",
+): void {
+  const canary = inherited[RUNNER_CANARY_ENV_KEY];
+  if (canary === undefined || env[RUNNER_CANARY_ENV_KEY] !== canary) return;
+  throw new Error(`${door} env is a copy of process.env: it carries ${RUNNER_CANARY_ENV_KEY}. ${advice}`);
+}
+
 /// How a test changes the environment it starts fx with: each name of
 /// `DEFAULT_UNSET_ENV_KEYS` removed, `FX_SOUND=0`, then `own` on top, so each
 /// key the caller sets, even one on that list, reaches fx as given, and a key
@@ -759,6 +783,18 @@ export function fxEnvChanges(
   own: Record<string, string | undefined> = {},
   options: { keepCredentials?: boolean } = {},
 ): { unset: string[]; set: Record<string, string> } {
+  return envChanges("fxEnvChanges", own, options, process.env);
+}
+
+/// `fxEnvChanges` for `door`, which refuses an `own` that is a copy of
+/// `inherited`: `own` is what the test sets on top of the environment.
+function envChanges(
+  door: string,
+  own: Record<string, string | undefined>,
+  options: { keepCredentials?: boolean },
+  inherited: Record<string, string | undefined>,
+): { unset: string[]; set: Record<string, string> } {
+  refuseCopiedEnv(door, own, inherited, "Pass only the names the test sets on top of the environment that fx inherits.");
   const kept = new Set<string>(options.keepCredentials ? CREDENTIAL_ENV_KEYS : []);
   const set: Record<string, string> = { FX_SOUND: "0" };
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS.filter((key) => !kept.has(key)));
@@ -779,8 +815,9 @@ export function fxChildEnv(
   own: Record<string, string | undefined> = {},
   options: { keepCredentials?: boolean; inherited?: Record<string, string | undefined> } = {},
 ): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...(options.inherited ?? process.env) };
-  const changes = fxEnvChanges(own, options);
+  const inherited = options.inherited ?? process.env;
+  const env: Record<string, string | undefined> = { ...inherited };
+  const changes = envChanges("fxChildEnv", own, options, inherited);
   for (const key of changes.unset) delete env[key];
   for (const key of Object.keys(own)) if (own[key] === undefined) env[key] = undefined;
   return { ...env, ...changes.set };
@@ -792,7 +829,7 @@ export function fxChildEnv(
 /// it, so a server that runs already, such as a developer's with
 /// `FX_SOUND=max`, would give the pane its own values without them.
 export function fxPaneEnvArgs(own: Record<string, string | undefined> = {}): string[] {
-  const changes = fxEnvChanges(own);
+  const changes = envChanges("fxPaneEnvArgs", own, {}, process.env);
   const kept = (key: string) => PANE_OWN_ENV_KEYS.includes(key) && !Object.prototype.hasOwnProperty.call(own, key);
   return [
     ...changes.unset.filter((key) => !kept(key)).flatMap((key) => ["-u", shellQuoteArg(key)]),
@@ -816,6 +853,7 @@ export async function runFx(
     processSnapshot?: boolean;
   } = {},
 ): Promise<FxRunResult> {
+  refuseCopiedEnv("runFx", opts.env ?? {}, process.env, "Pass only the names the test sets; runFx builds the rest.");
   if (!existsSync(FX_BIN)) {
     throw new Error(`fx binary not found at ${FX_BIN}. Run 'zig build' first.`);
   }

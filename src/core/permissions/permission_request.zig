@@ -11,6 +11,9 @@ pub const max_external_scope_tail_bytes =
 pub const max_tool_arguments_preview_bytes = diff_mod.max_encoded_label_bytes;
 const max_explanation_bytes: usize = 256;
 const max_subagent_origin_bytes: usize = 128;
+/// The longest MCP server or tool name a request carries. MCP tool names are
+/// at most 128 characters, and fx's own server names are short config keys.
+pub const max_mcp_name_bytes: usize = 256;
 pub const FileApprovalIntent = file_mutation_contract.FileApprovalIntent;
 pub const FileApprovalScope = file_mutation_contract.FileApprovalScope;
 
@@ -36,6 +39,9 @@ pub const PermissionRequest = struct {
     /// Renderers must still treat these bytes as untrusted terminal input.
     /// Execution must continue to use the original tool call payload.
     tool_arguments_preview: ?[]const u8 = null,
+    /// The MCP server and the tool's own name on it, for a call that runs an
+    /// MCP tool, so a prompt shown outside the terminal names what it allows.
+    mcp_tool: ?types.McpToolName = null,
     command: ?[]const u8 = null,
     file: ?FileApprovalRequest = null,
     amendment_allowed: bool = true,
@@ -49,6 +55,7 @@ pub const PermissionRequest = struct {
         if (a.explanation) |explanation| if (!std.mem.eql(u8, explanation, b.explanation.?)) return false;
         if ((a.tool_arguments_preview == null) != (b.tool_arguments_preview == null)) return false;
         if (a.tool_arguments_preview) |preview| if (!std.mem.eql(u8, preview, b.tool_arguments_preview.?)) return false;
+        if (!mcpToolNameEql(a.mcp_tool, b.mcp_tool)) return false;
         if ((a.command == null) != (b.command == null)) return false;
         if (a.command) |command| if (!std.mem.eql(u8, command, b.command.?)) return false;
         if (a.amendment_allowed != b.amendment_allowed) return false;
@@ -97,6 +104,35 @@ test "owned permission request carries an independent tool arguments preview" {
         request.tool_arguments_preview.?.ptr != view.tool_arguments_preview.?.ptr,
     );
     try std.testing.expect(PermissionRequest.eql(request, view));
+}
+
+test "owned permission request carries an independent MCP server and tool name, bounded" {
+    const request: PermissionRequest = .{
+        .label = "Fixture to echo",
+        .tool_arguments_preview = "{\"text\":\"sentinel\"}",
+        .mcp_tool = .{ .server = "fixture", .tool = "echo" },
+    };
+    var owned = try OwnedPermissionRequest.dupe(std.testing.allocator, request);
+    defer owned.deinit(std.testing.allocator);
+    const view = owned.view();
+    try std.testing.expectEqualStrings("fixture", view.mcp_tool.?.server);
+    try std.testing.expectEqualStrings("echo", view.mcp_tool.?.tool);
+    try std.testing.expect(view.mcp_tool.?.server.ptr != request.mcp_tool.?.server.ptr);
+    try std.testing.expect(PermissionRequest.eql(request, view));
+    var other = request;
+    other.mcp_tool = .{ .server = "other", .tool = "echo" };
+    try std.testing.expect(!PermissionRequest.eql(request, other));
+    other.mcp_tool = null;
+    try std.testing.expect(!PermissionRequest.eql(request, other));
+
+    const long: [max_mcp_name_bytes + 1]u8 = @splat('x');
+    const too_long: types.McpToolName = .{ .server = &long, .tool = "echo" };
+    try std.testing.expectEqual(@as(?types.McpToolName, null), boundedMcpToolName(too_long));
+    try std.testing.expectEqualStrings("echo", boundedMcpToolName(request.mcp_tool).?.tool);
+    try std.testing.expectError(error.McpToolNameTooLong, OwnedPermissionRequest.dupe(std.testing.allocator, .{
+        .label = "Fixture to echo",
+        .mcp_tool = too_long,
+    }));
 }
 
 test "owned permission request carries an independent subagent origin" {
@@ -173,6 +209,7 @@ pub const PreviewCloneError = diff_mod.PreviewValidationError || error{
 pub const RequestCloneError = PreviewCloneError || error{
     ExplanationTooLong,
     LabelTooLong,
+    McpToolNameTooLong,
     ScopeProjectionTooLarge,
     SubagentOriginTooLong,
     ToolArgumentsPreviewTooLong,
@@ -185,6 +222,7 @@ pub const OwnedPermissionRequest = struct {
     origin: RequestOrigin = .active_session,
     explanation: ?[]u8 = null,
     tool_arguments_preview: ?[]u8 = null,
+    mcp_tool: ?types.McpToolName = null,
     command: ?[]u8 = null,
     file: ?FileApprovalRequest = null,
     amendment_allowed: bool = true,
@@ -207,6 +245,8 @@ pub const OwnedPermissionRequest = struct {
         else
             null;
         errdefer if (tool_arguments_preview) |value| alloc.free(value);
+        const mcp_tool = try dupeMcpToolName(alloc, request.mcp_tool);
+        errdefer deinitMcpToolName(alloc, mcp_tool);
         const command = if (request.command) |value| try alloc.dupe(u8, value) else null;
         errdefer if (command) |value| alloc.free(value);
         const file = if (request.file) |file_request|
@@ -220,6 +260,7 @@ pub const OwnedPermissionRequest = struct {
             .origin = origin,
             .explanation = explanation,
             .tool_arguments_preview = tool_arguments_preview,
+            .mcp_tool = mcp_tool,
             .command = command,
             .file = file,
             .amendment_allowed = request.amendment_allowed,
@@ -234,6 +275,7 @@ pub const OwnedPermissionRequest = struct {
             .origin = self.origin,
             .explanation = self.explanation,
             .tool_arguments_preview = self.tool_arguments_preview,
+            .mcp_tool = self.mcp_tool,
             .command = self.command,
             .file = self.file,
             .amendment_allowed = self.amendment_allowed,
@@ -247,6 +289,7 @@ pub const OwnedPermissionRequest = struct {
         }
         if (self.command) |command| alloc.free(command);
         if (self.tool_arguments_preview) |preview| alloc.free(preview);
+        deinitMcpToolName(alloc, self.mcp_tool);
         if (self.explanation) |explanation| alloc.free(explanation);
         deinitRequestOrigin(alloc, self.origin);
         alloc.free(self.label);
@@ -262,6 +305,33 @@ fn requestOriginEql(a: RequestOrigin, b: RequestOrigin) bool {
             .subagent => |b_name| std.mem.eql(u8, a_name, b_name),
         },
     };
+}
+
+fn mcpToolNameEql(a: ?types.McpToolName, b: ?types.McpToolName) bool {
+    const a_name = a orelse return b == null;
+    const b_name = b orelse return false;
+    return std.mem.eql(u8, a_name.server, b_name.server) and std.mem.eql(u8, a_name.tool, b_name.tool);
+}
+
+/// `name` when both of its parts fit `max_mcp_name_bytes`, else null, so a
+/// request never fails for a long name and only goes without it.
+pub fn boundedMcpToolName(name: ?types.McpToolName) ?types.McpToolName {
+    const value = name orelse return null;
+    if (value.server.len > max_mcp_name_bytes or value.tool.len > max_mcp_name_bytes) return null;
+    return value;
+}
+
+fn dupeMcpToolName(alloc: Allocator, name: ?types.McpToolName) error{OutOfMemory}!?types.McpToolName {
+    const value = name orelse return null;
+    const server = try alloc.dupe(u8, value.server);
+    errdefer alloc.free(server);
+    return .{ .server = server, .tool = try alloc.dupe(u8, value.tool) };
+}
+
+fn deinitMcpToolName(alloc: Allocator, name: ?types.McpToolName) void {
+    const value = name orelse return;
+    alloc.free(value.server);
+    alloc.free(value.tool);
 }
 
 fn dupeRequestOrigin(
@@ -509,6 +579,9 @@ fn deinitPreview(alloc: Allocator, preview: diff_mod.FileChangePreview) void {
 fn preflightRequest(request: PermissionRequest) RequestCloneError!void {
     if (request.label.len > diff_mod.max_encoded_label_bytes) {
         return error.LabelTooLong;
+    }
+    if (request.mcp_tool != null and boundedMcpToolName(request.mcp_tool) == null) {
+        return error.McpToolNameTooLong;
     }
     if (request.file != null) {
         _ = try fileRequestFootprint(request);

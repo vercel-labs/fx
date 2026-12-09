@@ -12,11 +12,6 @@ const Allocator = std.mem.Allocator;
 
 pub const InsertResult = editor_state.InsertResult;
 
-pub const PickerPolicy = enum {
-    preserve,
-    clear,
-};
-
 /// Borrows the state changed by one layout-independent composer insertion.
 /// The containing runtime retains ownership of every pointer and allocation.
 pub const State = struct {
@@ -69,9 +64,8 @@ pub const State = struct {
         self: State,
         alloc: Allocator,
         byte: u8,
-        picker_policy: PickerPolicy,
     ) Allocator.Error!void {
-        try self.insertSlice(alloc, &.{byte}, picker_policy);
+        try self.insertSlice(alloc, &.{byte});
     }
 
     pub fn insertByteBounded(
@@ -79,19 +73,17 @@ pub const State = struct {
         alloc: Allocator,
         byte: u8,
         max_len: usize,
-        picker_policy: PickerPolicy,
     ) Allocator.Error!InsertResult {
-        return self.insertSliceBounded(alloc, &.{byte}, max_len, picker_policy);
+        return self.insertSliceBounded(alloc, &.{byte}, max_len);
     }
 
     pub fn insertSlice(
         self: State,
         alloc: Allocator,
         bytes: []const u8,
-        picker_policy: PickerPolicy,
     ) Allocator.Error!void {
         if (bytes.len == 0) return;
-        if (bytes.len == 1 and self.claimPendingAutoSeparator(bytes[0], picker_policy)) return;
+        if (bytes.len == 1 and self.claimPendingAutoSeparator(bytes[0])) return;
 
         const insert_start = self.edit.cursor;
         var prepared = if (self.entities.entityContaining(
@@ -111,7 +103,6 @@ pub const State = struct {
         defer prepared.deinit(alloc);
         self.entities.discardPendingAutoSeparator();
         self.vertical_navigation.reset();
-        self.applyPickerPolicy(picker_policy);
         self.entities.convertSkillTokenContaining(alloc, insert_start);
         try self.edit.insertSlice(alloc, bytes);
         self.entities.shiftForInsert(alloc, insert_start, bytes.len);
@@ -124,12 +115,11 @@ pub const State = struct {
         alloc: Allocator,
         bytes: []const u8,
         max_len: usize,
-        picker_policy: PickerPolicy,
     ) Allocator.Error!InsertResult {
         if (!self.canInsert(bytes.len, max_len)) {
             if (bytes.len == 1) {
                 const pending_auto_separator = self.entities.pending_auto_separator;
-                if (self.claimPendingAutoSeparator(bytes[0], picker_policy)) {
+                if (self.claimPendingAutoSeparator(bytes[0])) {
                     self.input_limit_rejection.* = input_limit_rejection.clear();
                     return .inserted;
                 }
@@ -138,7 +128,7 @@ pub const State = struct {
             return .limit_exceeded;
         }
 
-        try self.insertSlice(alloc, bytes, picker_policy);
+        try self.insertSlice(alloc, bytes);
         self.input_limit_rejection.* = input_limit_rejection.clear();
         return .inserted;
     }
@@ -161,7 +151,6 @@ pub const State = struct {
     fn claimPendingAutoSeparator(
         self: State,
         byte: u8,
-        picker_policy: PickerPolicy,
     ) bool {
         if (!self.entities.claimPendingAutoSeparator(
             self.edit.input.items,
@@ -170,16 +159,8 @@ pub const State = struct {
         )) return false;
 
         self.vertical_navigation.reset();
-        self.applyPickerPolicy(picker_policy);
         self.reconcilePickerAfterEdit();
         return true;
-    }
-
-    fn applyPickerPolicy(self: State, picker_policy: PickerPolicy) void {
-        switch (picker_policy) {
-            .preserve => {},
-            .clear => self.picker.clearModelPickerFlow(),
-        }
     }
 
     fn reconcilePickerAfterEdit(self: State) void {
@@ -198,7 +179,8 @@ test "bounded insertion rejects before applying the successful transition" {
 
     var picker: picker_state.State = .{};
     defer picker.deinit(alloc);
-    try picker.beginModelPickerFlow(alloc, "openai/gpt-5", 2, false, false, .effort);
+    picker.effort_highlight = .auto;
+    picker.speed_highlight = "fast";
     picker.file_completion_index = 3;
     picker.file_completion_window_start = 1;
 
@@ -226,23 +208,23 @@ test "bounded insertion rejects before applying the successful transition" {
 
     try std.testing.expectEqual(
         editor_state.InsertResult.limit_exceeded,
-        try insertion.insertSliceBounded(alloc, "!", "expanded".len, .clear),
+        try insertion.insertSliceBounded(alloc, "!", "expanded".len),
     );
     try std.testing.expectEqualStrings(placeholder, edit.input.items);
     try std.testing.expectEqual(@as(?usize, 7), vertical.preferredColumn());
     try std.testing.expectEqual(text_scalar.Owner.composer, rejection.owner.?);
-    try std.testing.expectEqual(picker_state.ModelPickerStage.effort, picker.model_picker_stage);
+    try std.testing.expect(picker.effort_highlight != null);
     try std.testing.expectEqual(@as(usize, 3), picker.file_completion_index);
     try std.testing.expectEqual(@as(usize, 1), picker.file_completion_window_start);
 
     try std.testing.expectEqual(
         editor_state.InsertResult.inserted,
-        try insertion.insertSliceBounded(alloc, "!", "expanded!".len, .clear),
+        try insertion.insertSliceBounded(alloc, "!", "expanded!".len),
     );
     try std.testing.expectEqualStrings(placeholder ++ "!", edit.input.items);
     try std.testing.expectEqual(@as(?usize, null), vertical.preferredColumn());
     try std.testing.expect(rejection.owner == null);
-    try std.testing.expectEqual(picker_state.ModelPickerStage.model, picker.model_picker_stage);
+    try std.testing.expect(picker.effort_highlight == null);
     try std.testing.expectEqual(@as(usize, 3), picker.file_completion_index);
     try std.testing.expectEqual(@as(usize, 1), picker.file_completion_window_start);
     try std.testing.expectEqual(@as(?usize, "expanded!".len), pasted_blocks.expandedLen(
@@ -282,11 +264,11 @@ test "bounded rejection preserves a pending auto separator" {
 
     try std.testing.expectEqual(
         InsertResult.limit_exceeded,
-        try insertion.insertByteBounded(alloc, 'x', edit.input.items.len, .clear),
+        try insertion.insertByteBounded(alloc, 'x', edit.input.items.len),
     );
     try std.testing.expectEqual(
         InsertResult.inserted,
-        try insertion.insertByteBounded(alloc, ' ', edit.input.items.len, .clear),
+        try insertion.insertByteBounded(alloc, ' ', edit.input.items.len),
     );
     try std.testing.expectEqualStrings("@AGENTS.md ", edit.input.items);
 }

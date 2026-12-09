@@ -729,17 +729,21 @@ fn writeRedactedJsonValue(
                 first = false;
                 try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
-                if (policy.web_fetch and
-                    std.mem.eql(u8, entry.key_ptr.*, "url") and
-                    entry.value_ptr.* == .string)
-                {
+                if (policy.web_fetch and std.mem.eql(u8, entry.key_ptr.*, "url")) {
                     // The display rule is the whole mask here: a second
                     // `maskSecrets` pass would cut a URL's tail after a
                     // `key=` it sees (FXC-2944), so ACP, `fx ask` and
-                    // libfx show what `url_reader.writeDisplay` shows.
-                    const display_url = try url_reader.displayAlloc(alloc, entry.value_ptr.string);
-                    defer alloc.free(display_url);
-                    try text_utils.writeJsonCompact(display_url, writer);
+                    // libfx show what `url_reader.writeDisplay` shows. A
+                    // `url` that is not a string holds no URL a reader
+                    // reads, so none of it shows.
+                    switch (entry.value_ptr.*) {
+                        .string => |url| {
+                            const display_url = try url_reader.displayAlloc(alloc, url);
+                            defer alloc.free(display_url);
+                            try text_utils.writeJsonCompact(display_url, writer);
+                        },
+                        else => try text_utils.writeJsonCompact(url_reader.unreadable_text, writer),
+                    }
                 } else {
                     try writeRedactedJsonValue(
                         alloc,
@@ -1094,6 +1098,28 @@ test "redactToolArgumentsJson shows none of a web_fetch call's arguments that do
     const shell = try redactToolArgumentsJson(alloc, "shell", "{\"command\":\"API_KEY=FAKEVALUE77777");
     defer alloc.free(shell);
     try std.testing.expectEqualStrings("{\"command\":\"API_KEY=[redacted]", shell);
+}
+
+test "redactToolArgumentsJson shows a web_fetch url that is not a string as [redacted URL], since no reader reads a URL from it" {
+    const alloc = std.testing.allocator;
+    const arguments = [_][]const u8{
+        "{\"url\":[\"https://user:pw@host:tok_test_NONSTR1/x\"]}",
+        "{\"url\":{\"u\":\"https://user:pw@host:tok_test_NONSTR2/x\"}}",
+        "{\"url\":[[\"https://user:tok_test_NONSTR3@host/x\"]]}",
+        "{\"url\":42}",
+        "{\"url\":true}",
+        "{\"url\":null}",
+    };
+    for (arguments) |raw| {
+        const redacted = try redactToolArgumentsJson(alloc, "web_fetch", raw);
+        defer alloc.free(redacted);
+        errdefer std.debug.print("arguments: {s}\nshown: {s}\n", .{ raw, redacted });
+        try std.testing.expectEqualStrings("{\"url\":\"[redacted URL]\"}", redacted);
+    }
+    // Another tool's `url` is masked as any other value.
+    const other = try redactToolArgumentsJson(alloc, "mcp__fixture__echo", "{\"url\":[1]}");
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings("{\"url\":[1]}", other);
 }
 
 test "redactToolArgumentsJson redacts credential keys without hiding benign metadata" {

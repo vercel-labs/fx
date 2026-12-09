@@ -28,6 +28,8 @@ pub const ToolStartCallback = *const fn (
     label_value: ?[]const u8,
     arguments_json: ?[]const u8,
 ) void;
+/// A provider-run call with its final result, borrowed for the call only.
+pub const ProviderToolResultCallback = *const fn (ctx: *anyopaque, call: types.ToolCall) void;
 
 pub const Event = union(enum) {
     content_delta: []const u8,
@@ -47,6 +49,10 @@ pub const Event = union(enum) {
         id: []const u8,
         arguments: []const u8,
     },
+    /// A call the provider ran whose final result streamed in, while the
+    /// reply may still stream text after it. Borrowed only for synchronous
+    /// event delivery.
+    provider_tool_result: types.ToolCall,
 };
 
 pub const EventSink = struct {
@@ -84,6 +90,10 @@ pub const EventSink = struct {
         arguments_json: ?[]const u8,
     ) void {
         fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json } });
+    }
+
+    pub fn onProviderToolResult(context: *anyopaque, call: types.ToolCall) void {
+        fromContext(context).emit(.{ .provider_tool_result = call });
     }
 
     fn fromContext(context: *anyopaque) *EventSink {
@@ -720,7 +730,9 @@ pub const Result = union(enum) {
     }
 
     /// Providers mark allocated response fields as `owned`; test and embedded
-    /// providers may return stable borrowed fields instead.
+    /// providers may return stable borrowed fields instead. A failure's detail
+    /// is the provider's own words until a transport masks it, and a cancel
+    /// or deadline can drop it before, so it is freed wiped.
     pub fn deinit(self: *Result, alloc: Allocator) void {
         switch (self.*) {
             .completed => |completed| if (completed.ownership == .owned) {
@@ -729,11 +741,11 @@ pub const Result = union(enum) {
                 if (completed.completion.resolved_provider) |provider| alloc.free(@constCast(provider));
                 if (completed.completion.served_model) |model| alloc.free(@constCast(model));
                 types.freeToolCallSlice(alloc, @constCast(completed.completion.tool_calls));
-                if (completed.completion.provider_failure_detail) |detail| alloc.free(@constCast(detail));
+                if (completed.completion.provider_failure_detail) |detail| secret.zeroAndFree(alloc, @constCast(detail));
                 if (completed.completion.provider_state_json) |state| alloc.free(@constCast(state));
             },
             .failed => |failure| if (failure.ownership == .owned) {
-                if (failure.detail) |detail| alloc.free(detail);
+                if (failure.detail) |detail| secret.zeroAndFree(alloc, detail);
                 if (failure.interactive_detail) |detail| alloc.free(detail);
                 // A schema copies names from the provider's error body.
                 if (failure.diagnostics.schema) |schema| secret.zeroAndFree(alloc, schema);
@@ -821,6 +833,24 @@ test "an owned failure wipes its schema diagnostic before it frees it" {
         .ownership = .owned,
     } };
     result.deinit(alloc);
+    try scan.expectWiped();
+}
+
+test "an owned result wipes the unmasked failure detail a cancel or deadline drops" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var failed: Result = .{ .failed = .{
+        .kind = .unauthorized,
+        .detail = try alloc.dupe(u8, "{\"error\":{\"message\":\"refused SECRET_MARK\"}}"),
+        .ownership = .owned,
+    } };
+    failed.deinit(alloc);
+    var completed: Result = .{ .completed = .{
+        .completion = .{ .finish_reason = .provider_error, .provider_failure_detail = try alloc.dupe(u8, "invalid_api_key: refused SECRET_MARK") },
+        .ownership = .owned,
+    } };
+    completed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), scan.released);
     try scan.expectWiped();
 }
 

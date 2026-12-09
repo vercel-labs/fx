@@ -1,15 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type { Body, Message, ProviderGatewayOptions } from "./provider-compaction-gateway";
 import { compactionRecordPath, logLines, logLinesWithCopies, rebuildLog, rewriteLogLines, saveAsOlderFx, savedText, sessionDir } from "./saved-sessions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leadingSystem, startProviderGateway, withoutCacheMarkers, blockKeyOf } = await import("./provider-compaction-gateway");
 const { TmuxSession, shellQuote, tmuxAvailable } = await import("./tmux-helpers");
+const { bunSpawnFx, bunSpawnFxSync } = await import("./fx-spawn");
+const { FX_BIN } = await import("../evals/eval-helpers");
 type Gateway = ReturnType<typeof startProviderGateway>;
-const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
 
 // Claude 4.6 and later, and OpenAI GPT-6 and later, bind each reply's
 // reasoning to everything sent before it. fx compacts their conversations with
@@ -56,7 +57,7 @@ function fixture(model: string) {
 
 async function ask(env: Record<string, string>, cwd: string, root: string, label: string, args: string[], prompt: string, onChild?: (child: ReturnType<typeof Bun.spawn>) => void) {
   const stdout = join(root, `${label}.stdout`), stderr = join(root, `${label}.stderr`);
-  const child = Bun.spawn([binary, "ask", "--json", "--full-access", ...args, prompt], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+  const child = bunSpawnFx(["ask", "--json", "--full-access", ...args, prompt], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
   onChild?.(child);
   const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
   try {
@@ -196,7 +197,7 @@ async function withTerminal(model: string, options: Partial<ProviderGatewayOptio
     FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
     FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
   };
-  const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} --full-access`;
+  const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --full-access`;
   const terminal = await TmuxSession.create({ cmd: command, cwd, env: { HOME: home, FX_SOUND: "0" }, isolated: true, stderrPath: join(root, "tui.stderr"), width: 100, height: 32, startupWaitMs: 0 });
   let passed = false;
   try {
@@ -366,7 +367,7 @@ describe("provider compaction", () => {
       await withSession(family.model, { step: refusing }, async (session, { observed, counts, edits }) => {
         const { root, home, cwd, env, sessionId, before } = session;
         saveAsOlderFx(home, sessionId);
-        const acp = Bun.spawn([binary, "acp", "--full-access"], { cwd, env: { ...env, FX_AUTO_COMPACT_PERCENT: "10" }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+        const acp = bunSpawnFx(["acp", "--full-access"], { cwd, env: { ...env, FX_AUTO_COMPACT_PERCENT: "10" }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
         const reader = acp.stdout.getReader();
         const decoder = new TextDecoder();
         let buffered = "";
@@ -940,7 +941,7 @@ describe("provider compaction", () => {
 
       const fork = async (label: string) => {
         const stdout = join(root, `${label}.stdout`), stderr = join(root, `${label}.stderr`);
-        const child = Bun.spawn([binary, "session", "fork", sessionId, "--json"], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+        const child = bunSpawnFx(["session", "fork", sessionId, "--json"], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
         const code = await child.exited;
         expect(readFileSync(stderr, "utf8")).toBe("");
         expect(code).toBe(0);
@@ -996,7 +997,7 @@ describe("provider compaction", () => {
       FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
       FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     };
-    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} --full-access`;
+    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --full-access`;
     const terminal = await TmuxSession.create({ cmd: command, cwd, env: { HOME: home, FX_SOUND: "0" }, isolated: true, stderrPath: join(root, "tui.stderr"), width: 100, height: 32, startupWaitMs: 0 });
     let passed = false;
     try {
@@ -1167,7 +1168,7 @@ describe("provider compaction", () => {
       const hooksPath = join(cwd, ".fx", "hooks.json");
       mkdirSync(join(cwd, ".fx"), { recursive: true });
       writeFileSync(hooksPath, JSON.stringify({ hooks: { PreCompact: [{ hooks: [{ type: "command", command: "echo 'repair deny' >&2; exit 2" }] }] } }));
-      const trust = Bun.spawnSync([binary, "hook", "trust"], { cwd, env, stdout: "pipe", stderr: "pipe" });
+      const trust = bunSpawnFxSync(["hook", "trust"], { cwd, env, stdout: "pipe", stderr: "pipe" });
       expect(trust.exitCode).toBe(0);
 
       // Each turn stops before any request: no summary, and no turn sent
@@ -1232,7 +1233,7 @@ describe("provider compaction", () => {
     writeFileSync(settingsPath, JSON.stringify({ ...settings, experimental: { ...(settings.experimental ?? {}), hooks: true } }));
     mkdirSync(join(cwd, ".fx"), { recursive: true });
     writeFileSync(join(cwd, ".fx", "hooks.json"), JSON.stringify({ hooks: { PreCompact: [{ hooks: [{ type: "command", command: "echo 'repair deny' >&2; exit 2" }] }] } }));
-    expect(Bun.spawnSync([binary, "hook", "trust"], { cwd, env, stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0);
+    expect(bunSpawnFxSync(["hook", "trust"], { cwd, env, stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0);
     return boundSonnet;
   }
 
@@ -1248,7 +1249,7 @@ describe("provider compaction", () => {
       const from = observed.length;
       // Plain `fx ask`, as a person runs it: the notices go to stderr.
       const stderrPath = join(root, "t9.stderr");
-      const child = Bun.spawn([binary, "ask", "--full-access", "--resume", sessionId, "--model", model, "TURN 9 Continue."], { cwd, env: { ...env, FX_MODEL: model }, stdin: "ignore", stdout: "ignore", stderr: Bun.file(stderrPath) });
+      const child = bunSpawnFx(["ask", "--full-access", "--resume", sessionId, "--model", model, "TURN 9 Continue."], { cwd, env: { ...env, FX_MODEL: model }, stdin: "ignore", stdout: "ignore", stderr: Bun.file(stderrPath) });
       expect(await child.exited).not.toBe(0);
       const stderr = readFileSync(stderrPath);
       expect(stderr.includes(0x1b)).toBe(false);
@@ -1263,7 +1264,7 @@ describe("provider compaction", () => {
     await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
       const { cwd, env, sessionId } = session;
       const model = await blockedRepairWithEscapedModel(session, injected);
-      const acp = Bun.spawn([binary, "acp", "--full-access", "--model", model], { cwd, env: { ...env, FX_MODEL: model }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+      const acp = bunSpawnFx(["acp", "--full-access", "--model", model], { cwd, env: { ...env, FX_MODEL: model }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
       const messages: any[] = [];
       const reader = acp.stdout.getReader();
       const decoder = new TextDecoder();
@@ -1320,7 +1321,7 @@ describe("provider compaction", () => {
       const { root, home, cwd, env, sessionId } = session;
       const model = await blockedRepairWithEscapedModel(session, injected);
       const tuiEnv = { ...env, FX_MODEL: model, FX_TEST_SKIP_ONBOARDING: "1" };
-      const command = `/usr/bin/env -i ${Object.entries(tuiEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} --full-access --resume ${shellQuote(sessionId)} --model ${shellQuote(model)}`;
+      const command = `/usr/bin/env -i ${Object.entries(tuiEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --full-access --resume ${shellQuote(sessionId)} --model ${shellQuote(model)}`;
       const terminal = await TmuxSession.create({ cmd: command, cwd, env: { HOME: home, FX_SOUND: "0" }, isolated: true, stderrPath: join(root, "tui.stderr"), width: 160, height: 40, startupWaitMs: 0 });
       try {
         await terminal.waitForStableComposer(20_000);

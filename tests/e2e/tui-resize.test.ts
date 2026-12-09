@@ -3,7 +3,6 @@
  * structure, not by absolute terminal row.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -46,6 +45,7 @@ import {
 } from "./tui-render-assertions";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { logLines, onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
+import { bunSpawnFxSync, execFxSync } from "./fx-spawn";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -2232,7 +2232,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             expect(responses).toEqual([oldResponse, laterResponse]);
           });
           check("recording replay", () => {
-            const replay = Bun.spawnSync([FX_BIN, "replay", tapePath, "--json"], {
+            const replay = bunSpawnFxSync(["replay", tapePath, "--json"], {
               cwd: workspace, env: { ...env, FX_RECORD: undefined, FX_TRACE_LOG: undefined },
             });
             writeFileSync(join(root, "replay.json"), replay.stdout);
@@ -2557,7 +2557,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(gateway.requests).toHaveLength(2);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       const replay = JSON.parse(
-        execFileSync(FX_BIN, ["replay", tapePath, "--json"], { encoding: "utf8" }),
+        execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }),
       ) as { resize_count: number };
       expect(replay.resize_count).toBe(1);
       expect(active.paneStatus()).toEqual({ dead: false, status: null });
@@ -2814,7 +2814,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(active.paneStatus()).toEqual({ dead: true, status: 0 });
       expectEmptyStderr(stderrPath);
 
-      const replay = Bun.spawnSync([FX_BIN, "replay", tapePath, "--json"], {
+      const replay = bunSpawnFxSync(["replay", tapePath, "--json"], {
         cwd: workspace,
         env: fxChildEnv({ HOME: home, FX_SOUND: "0", FX_AUTO_UPGRADE: "0" }),
       });
@@ -3310,6 +3310,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
     width: number;
     height: number;
     surfaceMarker: string;
+    edit?: string;
     editedInput: string;
     fakeModels?: boolean;
     openSurface(active: TmuxSession): Promise<void>;
@@ -3389,7 +3390,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       width: 120,
       height: 36,
       surfaceMarker: "AGENTS.md",
-      editedInput: "@AGx",
+      edit: " x",
+      editedInput: "@AG x",
       async openSurface(active) {
         await active.sendLiteral("@AG");
         await active.waitForText("AGENTS.md", TIMEOUT);
@@ -3436,7 +3438,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         const releasedGrid = await waitForSettledFooter(session);
         const releasedFooter = findFooter(releasedGrid)!;
 
-        await session.sendLiteral("x");
+        await session.sendLiteral(surfaceCase.edit ?? "x");
         await session.waitForPane(
           (pane) =>
             pane.split("\n").some((line) =>
@@ -4334,7 +4336,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(resizeFrameIndex).toBeGreaterThanOrEqual(0);
       expect(inputFrameIndex).toBeGreaterThanOrEqual(0);
 
-      execFileSync(FX_BIN, ["replay", tapePath, "--frames-dir", replayDir], {
+      execFxSync(["replay", tapePath, "--frames-dir", replayDir], {
         cwd: workspace,
         stdio: "pipe",
       });

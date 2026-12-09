@@ -104,6 +104,9 @@ pub const Theme = struct {
     /// text and everything else fx writes without a color. Null leaves the
     /// terminal's own color.
     foreground: ?Rgb = null,
+    /// The terminal's background while the theme is active, set at the top
+    /// of a theme file. Null leaves the terminal's own.
+    background: ?Rgb = null,
     /// Only the terminal's own colors: its default text color and its 16
     /// palette colors, with bold and reverse, and no fills.
     palette_only: bool = false,
@@ -348,6 +351,11 @@ pub const max_restorable_open_bytes: usize = 24;
 /// three-value color, two for a palette color.
 const max_added_zeros: usize = 2;
 
+/// The longest escape a loaded theme gives a slot: bold, italic, and a
+/// truecolor foreground and background (`slotEscape`), with the most zeros
+/// `zeroPaddedEscape` adds.
+pub const max_slot_escape_bytes: usize = "\x1b[1;3;38;2;255;255;255;48;2;255;255;255m".len + max_added_zeros;
+
 /// Gives every escape slot a loaded theme sets its own bytes. Theme files
 /// often use one color for several slots, and the transcript keeps text as
 /// drawn bytes, so a light/dark flip could not tell which slot drew a color
@@ -538,6 +546,69 @@ pub fn activate(theme: Theme) void {
     active_theme = theme;
 }
 
+/// The terminal's own light or dark mode, as the ui last detected it at
+/// startup or heard it from a terminal theme notification: 0 when it never
+/// did, 1 for dark, 2 for light. The ui writes it, and an agent's thread
+/// reads it for the programs that agent starts, so it is atomic.
+var terminal_mode: std.atomic.Value(u8) = .init(0);
+
+pub fn noteTerminalMode(light: bool) void {
+    terminal_mode.store(if (light) 2 else 1, .release);
+}
+
+/// The terminal's mode, or null when fx never detected it: with no terminal,
+/// as in ACP and libfx, or with the theme pinned to light or dark.
+pub fn terminalLight() ?bool {
+    return modeLight(terminal_mode.load(.acquire));
+}
+
+/// The mode of the background fx gives the terminal: 0 while it gives none,
+/// 1 for a dark theme's, 2 for a light one's. Atomic as `terminal_mode`.
+var shown_background_mode: std.atomic.Value(u8) = .init(0);
+
+/// Records the background the ui shows: the theme's type while it gives the
+/// terminal the theme's background, or null while the terminal shows its own.
+pub fn noteShownBackground(light: ?bool) void {
+    shown_background_mode.store(if (light) |l| (if (l) 2 else 1) else 0, .release);
+}
+
+/// The mode of the background the person sees, which the programs an
+/// agent starts get as COLORFGBG: the theme's type while fx gives the
+/// terminal the theme's background, else the terminal's own mode.
+pub fn backgroundLight() ?bool {
+    return modeLight(shown_background_mode.load(.acquire)) orelse terminalLight();
+}
+
+fn modeLight(mode: u8) ?bool {
+    return switch (mode) {
+        1 => false,
+        2 => true,
+        else => null,
+    };
+}
+
+/// Test-only: forgets the detected mode, as a process that never asked the
+/// terminal has none.
+pub fn resetTerminalModeForTest() void {
+    if (comptime !@import("builtin").is_test) @compileError("resetTerminalModeForTest is test-only");
+    terminal_mode.store(0, .release);
+    shown_background_mode.store(0, .release);
+}
+
+test "programs get the mode of the background the person sees" {
+    defer resetTerminalModeForTest();
+    resetTerminalModeForTest();
+    try std.testing.expectEqual(@as(?bool, null), backgroundLight());
+    noteTerminalMode(true);
+    try std.testing.expectEqual(@as(?bool, true), backgroundLight());
+    // A dark theme's background in a light terminal: the person sees dark.
+    noteShownBackground(false);
+    try std.testing.expectEqual(@as(?bool, false), backgroundLight());
+    try std.testing.expectEqual(@as(?bool, true), terminalLight());
+    noteShownBackground(null);
+    try std.testing.expectEqual(@as(?bool, true), backgroundLight());
+}
+
 /// A theme the configuration fixes, which terminal light/dark flips leave
 /// alone: fx's own light or dark colors, or `off`.
 pub const Pin = enum { none, light, dark, off };
@@ -718,38 +789,60 @@ fn writeColorParam(writer: *std.Io.Writer, prefix: []const u8, rgb: Rgb, truecol
 
 /// True when an SGR open sets the given parameter ("1" bold, "3" italic, "48"
 /// background), parsed from the parameter list rather than substring matched.
-/// An empty parameter, as in `ESC[m`, is "". The arguments of a foreground,
-/// background, or underline color are not parameters of their own. Handles
-/// slots built from multiple concatenated SGR escapes.
+/// Parameters are read by value, as the terminal engine reads them
+/// (`vt_emulator.Grid.applySgr`): `01` is bold, and an empty parameter, as in
+/// `ESC[m`, is 0, so "0" finds it too; "" finds only an empty parameter. A
+/// colon form such as `38:5:1` is a 38. The operands of a foreground,
+/// background, or underline color are not parameters of their own, but a 38
+/// takes them only after a `5` or a `2` that as many follow, so the 1 of
+/// `38;1` is bold. Handles slots built from multiple concatenated SGR
+/// escapes.
 pub fn sgrHasParam(open: []const u8, param: []const u8) bool {
+    const wanted: ?u16 = if (param.len == 0) null else sgrParameterValue(param) orelse return false;
     var rest = open;
     while (std.mem.find(u8, rest, "\x1b[")) |start| {
         const after = rest[start + 2 ..];
         const end = std.mem.findScalar(u8, after, 'm') orelse return false;
-        var it = std.mem.splitScalar(u8, after[0..end], ';');
-        var skip: usize = 0;
-        while (it.next()) |part| {
-            if (skip > 0) {
-                skip -= 1;
-                continue;
-            }
-            if (std.mem.eql(u8, part, "38") or std.mem.eql(u8, part, "48") or std.mem.eql(u8, part, "58")) {
-                if (std.mem.eql(u8, part, param)) return true;
-                // Color introducer: 5;n consumes one parameter, 2;r;g;b three.
-                // Skipping keeps RGB triples from reading as bold/italic.
-                const mode = it.next() orelse break;
-                if (std.mem.eql(u8, mode, "2")) {
-                    skip = 3;
-                } else if (std.mem.eql(u8, mode, "5")) {
-                    skip = 1;
-                }
-                continue;
-            }
-            if (std.mem.eql(u8, part, param)) return true;
+        var parts = std.mem.splitScalar(u8, after[0..end], ';');
+        while (parts.next()) |part| {
+            const value = sgrParameterValue(part) orelse continue;
+            if (if (wanted) |number| value == number else part.len == 0) return true;
+            const color = value == 38 or value == 48 or value == 58;
+            if (!color or std.mem.findScalar(u8, part, ':') != null) continue;
+            // Skipping the operands keeps RGB triples from reading as bold
+            // or italic.
+            for (0..semicolonColorOperands(parts.rest())) |_| _ = parts.next();
         }
         rest = after[end + 1 ..];
     }
     return false;
+}
+
+/// The value of an SGR parameter, before any colon: an empty one is 0, and
+/// null for one that is not a number fx can read.
+fn sgrParameterValue(part: []const u8) ?u16 {
+    const head = part[0 .. std.mem.findScalar(u8, part, ':') orelse part.len];
+    if (head.len == 0) return 0;
+    return std.fmt.parseUnsigned(u16, head, 10) catch null;
+}
+
+/// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
+/// no colon, belong to its color: 2 for `5;N` and 4 for `2;R;G;B` when that
+/// many are there, and none otherwise, as `vt_emulator.Grid.extendedColorAt`
+/// reads them. A mode with a colon, such as the `5:1` of `38;5:1;0`, is no
+/// semicolon mode. It reads at most 4 parameters, however long `rest` is.
+fn semicolonColorOperands(rest: []const u8) usize {
+    var parts = std.mem.splitScalar(u8, rest, ';');
+    const mode = parts.next() orelse return 0;
+    if (std.mem.findScalar(u8, mode, ':') != null) return 0;
+    const operands: usize = switch (sgrParameterValue(mode) orelse return 0) {
+        5 => 2,
+        2 => 4,
+        else => return 0,
+    };
+    var present: usize = 1;
+    while (present < operands and parts.next() != null) present += 1;
+    return if (present == operands) operands else 0;
 }
 
 /// The closing sequence that fully neutralizes an SGR open: always resets the
@@ -832,7 +925,226 @@ test "slot escapes join their parameters with single semicolons" {
 pub const max_theme_bytes: usize = 1024 * 1024;
 
 pub const ParseError = error{ InvalidTheme, OutOfMemory };
-pub const ParseOptions = struct { truecolor: bool = true };
+pub const ParseOptions = struct {
+    truecolor: bool = true,
+    /// Collects every problem of a theme in fx's own format, in place of
+    /// stopping at the first. The parse still fails when one is an error.
+    report: ?*Report = null,
+};
+
+/// The keys a theme file in fx's own format takes at its top level.
+pub const top_level_keys = [_][]const u8{ "$schema", "type", "name", "background", "colors", "syntax" };
+
+/// The keys `syntax` takes, in the order the docs list them.
+pub const syntax_slot_names = [_][]const u8{ "keyword", "string", "number", "comment", "function", "variable", "operator", "constant", "type", "punctuation" };
+
+/// The keys `colors` takes: each style field of `Theme` without its `_style`
+/// or `_open` end, then the slots that take one color only.
+pub const color_slot_names: []const []const u8 = &colorSlotNames();
+
+/// The `colors` slots that take one color and no style.
+pub const single_color_slots = [_][]const u8{ "diff_added_marker", "diff_removed_marker", "foreground" };
+
+fn colorSlotNames() [colorSlotCount()][]const u8 {
+    var names: [colorSlotCount()][]const u8 = undefined;
+    var count: usize = 0;
+    for (@typeInfo(Theme).@"struct".field_names, @typeInfo(Theme).@"struct".field_types) |field_name, field_type| {
+        if (!isStyleField(field_name, field_type)) continue;
+        names[count] = slotKey(field_name);
+        count += 1;
+    }
+    for (single_color_slots) |name| {
+        names[count] = name;
+        count += 1;
+    }
+    return names;
+}
+
+fn colorSlotCount() usize {
+    var count: usize = single_color_slots.len;
+    for (@typeInfo(Theme).@"struct".field_names, @typeInfo(Theme).@"struct".field_types) |field_name, field_type| {
+        if (isStyleField(field_name, field_type)) count += 1;
+    }
+    return count;
+}
+
+/// A `Theme` field a theme's `colors` sets by its own name: a style escape
+/// that is not the name, nor one of the two forms fx derives from a marker
+/// color.
+fn isStyleField(comptime field_name: []const u8, comptime field_type: type) bool {
+    if (field_type != []const u8 or std.mem.eql(u8, field_name, "name")) return false;
+    return !std.mem.endsWith(u8, field_name, "_marker_truecolor") and !std.mem.endsWith(u8, field_name, "_marker_fallback");
+}
+
+fn slotKey(comptime field_name: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, field_name, "_style")) return field_name[0 .. field_name.len - "_style".len];
+    if (std.mem.endsWith(u8, field_name, "_open")) return field_name[0 .. field_name.len - "_open".len];
+    return field_name;
+}
+
+fn isColorSlot(key: []const u8) bool {
+    for (color_slot_names) |name| {
+        if (std.mem.eql(u8, key, name)) return true;
+    }
+    return false;
+}
+
+/// What is wrong with one part of a theme file.
+pub const Issue = enum {
+    not_json,
+    not_an_object,
+    bad_type,
+    bad_name,
+    colors_not_an_object,
+    syntax_not_an_object,
+    not_a_color,
+    color_has_alpha,
+    style_needs_color,
+    bad_style_field,
+    color_only,
+    not_a_plain_color,
+    /// The one warning: fx loads the file and ignores the key.
+    unknown_key,
+
+    pub fn isError(self: Issue) bool {
+        return self != .unknown_key;
+    }
+
+    /// What is wrong, as the end of a sentence that starts with the key.
+    pub fn text(self: Issue) []const u8 {
+        return switch (self) {
+            .not_json => "is not valid JSON",
+            .not_an_object => "is not a JSON object",
+            .bad_type => "must be \"dark\" or \"light\"",
+            .bad_name => "must be a string that is not empty",
+            .colors_not_an_object => "must be an object of slots",
+            .syntax_not_an_object => "must be an object of code slots, or false",
+            .not_a_color => "is not a color: use \"#RGB\", \"#RRGGBB\", or {\"fg\", \"bg\", \"bold\", \"italic\"}",
+            .color_has_alpha => "has an alpha part, which fx's own format does not take",
+            .style_needs_color => "needs \"fg\" or \"bg\"",
+            .bad_style_field => "must be a color for fg and bg, and true or false for bold and italic",
+            .color_only => "takes one color and no other style",
+            .not_a_plain_color => "is not a color: use \"#RGB\" or \"#RRGGBB\"",
+            .unknown_key => "is not a key fx reads, so fx ignores it",
+        };
+    }
+};
+
+/// One problem in a theme file, by where it is.
+pub const Finding = struct {
+    /// Where, as `colors.divider` or `syntax.comment.fg`; empty for the
+    /// whole file.
+    path: []const u8,
+    issue: Issue,
+    /// The string the key holds, when it holds one.
+    value: ?[]const u8 = null,
+    /// The file the parse read, as `Report.file` named it then.
+    file: []const u8 = "",
+};
+
+/// The problems that parses found, in memory from `arena`. Keeps at most
+/// `max_findings` and counts the rest. When it is full, an error takes the
+/// place of the last warning it kept, so the errors that fail a load stay
+/// in view.
+pub const Report = struct {
+    arena: std.mem.Allocator,
+    findings: std.ArrayList(Finding) = .empty,
+    /// Problems counted and not kept.
+    left_out: usize = 0,
+    /// The errors among `left_out`.
+    left_out_errors: usize = 0,
+    /// The file the next parse reads, which each finding keeps. A report
+    /// that one load fills for a theme and its sibling says which is which.
+    file: []const u8 = "",
+
+    pub const max_findings = 200;
+
+    /// Every error found, kept or not.
+    pub fn errorCount(self: *const Report) usize {
+        var count: usize = self.left_out_errors;
+        for (self.findings.items) |finding| {
+            if (finding.issue.isError()) count += 1;
+        }
+        return count;
+    }
+
+    /// Every warning found, kept or not.
+    pub fn warningCount(self: *const Report) usize {
+        return self.findings.items.len + self.left_out - self.errorCount();
+    }
+
+    fn add(self: *Report, where: Where, issue: Issue, value: ?[]const u8) error{OutOfMemory}!void {
+        if (self.findings.items.len == max_findings) {
+            self.left_out += 1;
+            if (!issue.isError()) return;
+            const warning = self.lastWarning() orelse {
+                self.left_out_errors += 1;
+                return;
+            };
+            _ = self.findings.orderedRemove(warning);
+        }
+        const path = try where.join(self.arena);
+        const kept_value = if (value) |text| try self.arena.dupe(u8, text) else null;
+        try self.findings.append(self.arena, .{ .path = path, .issue = issue, .value = kept_value, .file = self.file });
+    }
+
+    fn lastWarning(self: *const Report) ?usize {
+        var index = self.findings.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (!self.findings.items[index].issue.isError()) return index;
+        }
+        return null;
+    }
+};
+
+test "a full report keeps the errors that fail a load in view" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var report: Report = .{ .arena = arena_state.allocator() };
+    for (0..Report.max_findings) |_| try report.add(.{}, .unknown_key, null);
+    try report.add(.{}, .not_a_color, "red");
+    try std.testing.expectEqual(@as(usize, Report.max_findings), report.findings.items.len);
+    try std.testing.expectEqual(@as(usize, 1), report.errorCount());
+    try std.testing.expectEqual(Issue.not_a_color, report.findings.items[Report.max_findings - 1].issue);
+    try std.testing.expectEqual(@as(usize, Report.max_findings), report.warningCount());
+
+    // With no warning left to give up, an error is counted.
+    var errors: Report = .{ .arena = arena_state.allocator() };
+    for (0..Report.max_findings + 3) |_| try errors.add(.{}, .not_a_color, null);
+    try std.testing.expectEqual(@as(usize, Report.max_findings + 3), errors.errorCount());
+    try std.testing.expectEqual(@as(usize, 0), errors.warningCount());
+}
+
+/// The key a problem is at, up to three levels down.
+const Where = struct {
+    parts: [3][]const u8 = .{ "", "", "" },
+    len: usize = 0,
+
+    fn at(self: Where, key: []const u8) Where {
+        var next = self;
+        if (next.len < next.parts.len) {
+            next.parts[next.len] = key;
+            next.len += 1;
+        }
+        return next;
+    }
+
+    fn join(self: Where, alloc: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+        return std.mem.join(alloc, ".", self.parts[0..self.len]);
+    }
+};
+
+/// Notes `issue` at `where`. Without a report, an error ends the parse and a
+/// warning is dropped, as fx loads a theme; with one, both are kept and the
+/// parse goes on.
+fn note(options: ParseOptions, where: Where, issue: Issue, value: ?[]const u8) ParseError!void {
+    const report = options.report orelse {
+        if (issue.isError()) return error.InvalidTheme;
+        return;
+    };
+    try report.add(where, issue, value);
+}
 
 /// Parses a theme.json document, auto-detecting the native fx slot schema and
 /// the VS Code theme schema. Slots the file does not mention inherit from the
@@ -841,13 +1153,23 @@ pub const ParseOptions = struct { truecolor: bool = true };
 /// The returned Theme borrows from `alloc`; themes are process-lifetime state,
 /// so the caller keeps the allocation alive rather than freeing per theme.
 pub fn parse(alloc: std.mem.Allocator, bytes: []const u8, options: ParseOptions) ParseError!Theme {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch return error.InvalidTheme;
+    const errors_before = if (options.report) |report| report.errorCount() else 0;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch {
+        try note(options, .{}, .not_json, null);
+        return error.InvalidTheme;
+    };
     defer parsed.deinit();
     const root = switch (parsed.value) {
         .object => |object| object,
-        else => return error.InvalidTheme,
+        else => {
+            try note(options, .{}, .not_an_object, null);
+            return error.InvalidTheme;
+        },
     };
     var theme = if (looksLikeVsCode(root)) try parseVsCode(alloc, root, options) else try parseNative(alloc, root, options);
+    if (options.report) |report| {
+        if (report.errorCount() > errors_before) return error.InvalidTheme;
+    }
     try giveSlotsDistinctEscapes(alloc, &theme);
     return theme;
 }
@@ -894,54 +1216,84 @@ fn assignSlotEscape(theme: *Theme, json_key: []const u8, escape: []const u8) voi
     }
 }
 
-fn parseSlotSpec(value: std.json.Value) ParseError!SlotSpec {
-    return switch (value) {
-        .string => |s| blk: {
-            const parsed = parseHexColor(s) orelse return error.InvalidTheme;
-            if (parsed.alpha != 0xff) return error.InvalidTheme;
-            break :blk SlotSpec{ .fg = parsed.rgb };
+/// A slot's value: a color, or an object of `fg`, `bg`, `bold`, and
+/// `italic`. Null when it is wrong, which `note` has noted.
+fn parseSlotSpec(value: std.json.Value, options: ParseOptions, where: Where) ParseError!?SlotSpec {
+    switch (value) {
+        .string => |text| {
+            const rgb = try parseColor(text, options, where) orelse return null;
+            return .{ .fg = rgb };
         },
-        .object => |object| blk: {
+        .object => |object| {
             var spec: SlotSpec = .{};
-            if (object.get("fg")) |fg| {
-                const parsed = parseHexColor(jsonString(fg) orelse return error.InvalidTheme) orelse return error.InvalidTheme;
-                if (parsed.alpha != 0xff) return error.InvalidTheme;
-                spec.fg = parsed.rgb;
+            var valid = true;
+            var it = object.iterator();
+            while (it.next()) |field| {
+                const name = field.key_ptr.*;
+                const field_where = where.at(name);
+                if (std.mem.eql(u8, name, "fg") or std.mem.eql(u8, name, "bg")) {
+                    const text = jsonString(field.value_ptr.*) orelse {
+                        try note(options, field_where, .bad_style_field, null);
+                        valid = false;
+                        continue;
+                    };
+                    const rgb = try parseColor(text, options, field_where) orelse {
+                        valid = false;
+                        continue;
+                    };
+                    if (name[0] == 'f') spec.fg = rgb else spec.bg = rgb;
+                } else if (std.mem.eql(u8, name, "bold") or std.mem.eql(u8, name, "italic")) {
+                    if (field.value_ptr.* != .bool) {
+                        try note(options, field_where, .bad_style_field, null);
+                        valid = false;
+                        continue;
+                    }
+                    if (name[0] == 'b') spec.bold = field.value_ptr.bool else spec.italic = field.value_ptr.bool;
+                } else {
+                    try note(options, field_where, .unknown_key, null);
+                }
             }
-            if (object.get("bg")) |bg| {
-                const parsed = parseHexColor(jsonString(bg) orelse return error.InvalidTheme) orelse return error.InvalidTheme;
-                if (parsed.alpha != 0xff) return error.InvalidTheme;
-                spec.bg = parsed.rgb;
+            if (!valid) return null;
+            if (spec.fg == null and spec.bg == null) {
+                try note(options, where, .style_needs_color, null);
+                return null;
             }
-            if (object.get("bold")) |bold| {
-                if (bold != .bool) return error.InvalidTheme;
-                spec.bold = bold.bool;
-            }
-            if (object.get("italic")) |italic| {
-                if (italic != .bool) return error.InvalidTheme;
-                spec.italic = italic.bool;
-            }
-            if (spec.fg == null and spec.bg == null) return error.InvalidTheme;
-            break :blk spec;
+            return spec;
         },
-        else => error.InvalidTheme,
-    };
+        else => {
+            try note(options, where, .not_a_color, null);
+            return null;
+        },
+    }
 }
 
-fn applySlot(theme: *Theme, alloc: std.mem.Allocator, json_key: []const u8, spec: SlotSpec, options: ParseOptions) ParseError!void {
+/// A `#RGB` or `#RRGGBB` color. Null when it is not one, which `note` has
+/// noted.
+fn parseColor(text: []const u8, options: ParseOptions, where: Where) ParseError!?Rgb {
+    const parsed = parseHexColor(text) orelse {
+        try note(options, where, .not_a_color, text);
+        return null;
+    };
+    if (parsed.alpha != 0xff) {
+        try note(options, where, .color_has_alpha, text);
+        return null;
+    }
+    return parsed.rgb;
+}
+
+fn applySlot(theme: *Theme, alloc: std.mem.Allocator, json_key: []const u8, spec: SlotSpec, options: ParseOptions, where: Where) ParseError!void {
     if (std.mem.eql(u8, json_key, "foreground")) {
         // The terminal's default color, not an escape fx writes before text,
         // so it takes one color and nothing else.
-        const fg = spec.fg orelse return error.InvalidTheme;
-        if (spec.bg != null or spec.bold or spec.italic) return error.InvalidTheme;
-        theme.foreground = fg;
+        if (spec.fg == null or spec.bg != null or spec.bold or spec.italic) return note(options, where, .color_only, null);
+        theme.foreground = spec.fg.?;
         return;
     }
     if (std.mem.eql(u8, json_key, "diff_added_marker") or std.mem.eql(u8, json_key, "diff_removed_marker")) {
         // Markers resolve both capability forms from one color so the
         // terminal picks at render time, matching the builtin contract.
-        const fg = spec.fg orelse return error.InvalidTheme;
-        if (spec.bg != null or spec.bold or spec.italic) return error.InvalidTheme;
+        if (spec.fg == null or spec.bg != null or spec.bold or spec.italic) return note(options, where, .color_only, null);
+        const fg = spec.fg.?;
         const truecolor = try slotEscapeChecked(alloc, .{ .fg = fg }, true);
         const fallback = try slotEscapeChecked(alloc, .{ .fg = fg }, false);
         if (json_key[5] == 'a') {
@@ -959,70 +1311,104 @@ fn applySlot(theme: *Theme, alloc: std.mem.Allocator, json_key: []const u8, spec
 fn parseNative(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: ParseOptions) ParseError!Theme {
     var light = false;
     if (root.get("type")) |type_value| {
-        const type_string = jsonString(type_value) orelse return error.InvalidTheme;
+        const type_string = jsonString(type_value) orelse "";
         if (std.ascii.eqlIgnoreCase(type_string, "light")) {
             light = true;
         } else if (!std.ascii.eqlIgnoreCase(type_string, "dark")) {
-            return error.InvalidTheme;
+            try note(options, Where.at(.{}, "type"), .bad_type, jsonString(type_value));
         }
     }
     var theme = builtin(light);
     if (root.get("name")) |name_value| {
-        const name = jsonString(name_value) orelse return error.InvalidTheme;
-        if (name.len == 0) return error.InvalidTheme;
-        theme.name = try alloc.dupe(u8, name);
+        const name = jsonString(name_value) orelse "";
+        if (name.len == 0) {
+            try note(options, Where.at(.{}, "name"), .bad_name, null);
+        } else {
+            theme.name = try alloc.dupe(u8, name);
+        }
+    }
+    if (root.get("background")) |background_value| {
+        const where = Where.at(.{}, "background");
+        if (jsonString(background_value)) |text| {
+            if (parseHexColor(text) == null) {
+                try note(options, where, .not_a_plain_color, text);
+            } else if (try parseColor(text, options, where)) |rgb| {
+                theme.background = rgb;
+            }
+        } else {
+            try note(options, where, .not_a_plain_color, null);
+        }
     }
     if (root.get("colors")) |colors_value| {
-        if (colors_value != .object) return error.InvalidTheme;
-        var it = colors_value.object.iterator();
-        while (it.next()) |entry| {
-            const spec = try parseSlotSpec(entry.value_ptr.*);
-            try applySlot(&theme, alloc, entry.key_ptr.*, spec, options);
-        }
-        // Themes written before `accent` colored the activity marker
-        // through `permission_auto`; keep that for them.
-        if (colors_value.object.get("accent") == null and colors_value.object.get("permission_auto") != null) {
-            theme.accent_style = theme.permission_auto_style;
+        if (colors_value == .object) {
+            try applyColors(&theme, alloc, colors_value.object, options);
+        } else {
+            try note(options, Where.at(.{}, "colors"), .colors_not_an_object, null);
         }
     }
     if (root.get("syntax")) |syntax_value| {
         switch (syntax_value) {
             .object => |syntax_object| try applySyntax(&theme, alloc, syntax_object, options),
             .bool => |enabled| theme.syntax.enabled = enabled,
-            else => return error.InvalidTheme,
+            else => try note(options, Where.at(.{}, "syntax"), .syntax_not_an_object, null),
         }
+    }
+    var keys = root.iterator();
+    while (keys.next()) |entry| {
+        if (!isKnownKey(entry.key_ptr.*, &top_level_keys)) try note(options, Where.at(.{}, entry.key_ptr.*), .unknown_key, null);
     }
     return theme;
 }
 
+fn applyColors(theme: *Theme, alloc: std.mem.Allocator, colors: std.json.ObjectMap, options: ParseOptions) ParseError!void {
+    const section = Where.at(.{}, "colors");
+    var it = colors.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const where = section.at(key);
+        if (!isColorSlot(key)) {
+            try note(options, where, .unknown_key, null);
+            continue;
+        }
+        const spec = try parseSlotSpec(entry.value_ptr.*, options, where) orelse continue;
+        try applySlot(theme, alloc, key, spec, options, where);
+    }
+    // Themes written before `accent` colored the activity marker
+    // through `permission_auto`; keep that for them.
+    if (colors.get("accent") == null and colors.get("permission_auto") != null) {
+        theme.accent_style = theme.permission_auto_style;
+    }
+}
+
+fn isKnownKey(key: []const u8, known: []const []const u8) bool {
+    for (known) |name| {
+        if (std.mem.eql(u8, key, name)) return true;
+    }
+    return false;
+}
+
 fn applySyntax(theme: *Theme, alloc: std.mem.Allocator, syntax: std.json.ObjectMap, options: ParseOptions) ParseError!void {
     defer followSyntaxSlots(theme, syntax.get("constant") != null);
+    const section = Where.at(.{}, "syntax");
     var it = syntax.iterator();
     while (it.next()) |entry| {
-        const spec = try parseSlotSpec(entry.value_ptr.*);
-        const resolved = try slotEscapeChecked(alloc, spec, options.truecolor);
-        if (std.mem.eql(u8, entry.key_ptr.*, "keyword")) {
-            theme.syntax.keyword_style = resolved;
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "string")) {
-            theme.syntax.string_style = resolved;
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "number")) {
-            theme.syntax.number_style = resolved;
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "comment")) {
-            theme.syntax.comment_style = resolved;
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "function")) {
-            theme.syntax.function_style = resolved;
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "variable")) {
-            theme.syntax.variable_style = resolved;
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "operator")) {
-            theme.syntax.operator_style = resolved;
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "constant")) {
-            theme.syntax.constant_style = resolved;
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "type")) {
-            theme.syntax.type_style = resolved;
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "punctuation")) {
-            theme.syntax.punctuation_style = resolved;
-        }
+        const key = entry.key_ptr.*;
+        const where = section.at(key);
+        const field = syntaxField(theme, key) orelse {
+            try note(options, where, .unknown_key, null);
+            continue;
+        };
+        const spec = try parseSlotSpec(entry.value_ptr.*, options, where) orelse continue;
+        field.* = try slotEscapeChecked(alloc, spec, options.truecolor);
     }
+}
+
+/// The style a `syntax` key sets, or null for a key fx does not read.
+fn syntaxField(theme: *Theme, key: []const u8) ?*[]const u8 {
+    inline for (syntax_slot_names) |name| {
+        if (std.mem.eql(u8, key, name)) return &@field(theme.syntax, name ++ "_style");
+    }
+    return null;
 }
 
 /// Slots that older themes colored through another one keep following it:
@@ -1191,12 +1577,16 @@ fn parseVsCode(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: Pars
     const declared_bg = vscodeColor(colors, &.{"editor.background"}, .{ .r = 0, .g = 0, .b = 0 });
     var light = false;
     if (root.get("type")) |type_value| {
-        const type_string = jsonString(type_value) orelse return error.InvalidTheme;
+        const type_string = jsonString(type_value) orelse {
+            try note(options, Where.at(.{}, "type"), .bad_type, null);
+            return error.InvalidTheme;
+        };
         if (std.ascii.eqlIgnoreCase(type_string, "light") or std.ascii.eqlIgnoreCase(type_string, "hc-light")) {
             light = true;
         } else if (std.ascii.eqlIgnoreCase(type_string, "dark") or std.ascii.eqlIgnoreCase(type_string, "hc")) {
             light = false;
         } else {
+            try note(options, Where.at(.{}, "type"), .bad_type, type_string);
             return error.InvalidTheme;
         }
     } else if (declared_bg) |bg| {
@@ -1220,7 +1610,7 @@ fn parseVsCode(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: Pars
         const bg = vscodeColor(colors, mapping.bg_sources, blend_bg);
         if (fg == null and bg == null) continue;
         const spec: SlotSpec = .{ .fg = fg, .bg = bg, .bold = mapping.bold };
-        try applySlot(&theme, alloc, mapping.key, spec, options);
+        try applySlot(&theme, alloc, mapping.key, spec, options, .{});
     }
 
     if (root.get("tokenColors")) |token_colors| {
@@ -1233,7 +1623,7 @@ fn parseVsCode(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: Pars
             }
             inline for (vscode_markdown_scopes) |target| {
                 if (tokenColorMatch(token_colors.array.items, target.scope, blend_bg)) |match| {
-                    try applySlot(&theme, alloc, target.slot, .{ .fg = match.rgb, .bold = match.bold, .italic = match.italic }, options);
+                    try applySlot(&theme, alloc, target.slot, .{ .fg = match.rgb, .bold = match.bold, .italic = match.italic }, options, .{});
                 }
             }
             followSyntaxSlots(&theme, !std.mem.eql(u8, theme.syntax.constant_style, builtin(light).syntax.constant_style));
@@ -1826,6 +2216,31 @@ test "sgrHasParam parses the parameter list exactly" {
     try std.testing.expect(!sgrHasParam("\x1b[38;5;245", "38"));
 }
 
+test "sgrHasParam reads parameters by value, as the terminal engine does" {
+    // From #4786's and #4810's reviews: parameters were compared as text, and
+    // the parameter after a 38, 48, or 58 was always taken as its mode.
+    // A leading zero names the same parameter, and an empty one is 0.
+    try std.testing.expect(sgrHasParam("\x1b[01m", "1"));
+    try std.testing.expect(sgrHasParam("\x1b[00m", "0"));
+    try std.testing.expect(sgrHasParam("\x1b[m", "0"));
+    // A mode with a leading zero still takes the color's operands.
+    try std.testing.expect(!sgrHasParam("\x1b[38;05;1m", "1"));
+    try std.testing.expect(!sgrHasParam("\x1b[48;02;1;2;3m", "3"));
+    try std.testing.expect(!sgrHasParam("\x1b[38;05;0m", "0"));
+    try std.testing.expect(sgrHasParam("\x1b[48;02;1;2;3m", "48"));
+    // A 38 with no `5` or `2` after it, or with too few operands, is the
+    // introducer alone, and the parameters after it count on their own.
+    try std.testing.expect(sgrHasParam("\x1b[38;1m", "1"));
+    try std.testing.expect(sgrHasParam("\x1b[48;0m", "0"));
+    try std.testing.expect(sgrHasParam("\x1b[38;2;1m", "1"));
+    // A mode with a colon takes no operands, so the 0 after it is a reset.
+    try std.testing.expect(sgrHasParam("\x1b[38;5:1;0m", "0"));
+    // The colon form is the color it names, and holds its own operands.
+    try std.testing.expect(sgrHasParam("\x1b[38:5:1m", "38"));
+    try std.testing.expect(sgrHasParam("\x1b[38:2::1:2:3;1m", "1"));
+    try std.testing.expect(!sgrHasParam("\x1b[38:2::1:2:3m", "1"));
+}
+
 test "native themes set the markdown, diff word, agent, accent, and new syntax slots" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2144,4 +2559,187 @@ test "VS Code themes follow the same accent, constant, and call rules as native 
     try std.testing.expectEqualStrings(try withoutPadding(alloc, theme.permission_auto_style), try withoutPadding(alloc, theme.accent_style));
     try std.testing.expectEqualStrings(try withoutPadding(alloc, theme.syntax.number_style), try withoutPadding(alloc, theme.syntax.constant_style));
     try std.testing.expectEqualStrings(try withoutPadding(alloc, theme.syntax.function_style), try withoutPadding(alloc, theme.syntax.code_function_style));
+}
+
+test "a theme report names every problem by its key, and the theme still loads when all are warnings" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const camel = "{\"type\":\"dark\",\"palette\":\"#0b3d0b\",\"colors\":{\"statusLine\":\"#ff0000\",\"hint\":\"#00ff00\",\"dim\":{\"fg\":\"#888\",\"underline\":true}}}";
+
+    // Loading ignores what it does not read, as before.
+    const loaded = try parse(arena, camel, .{});
+    try std.testing.expectEqualStrings("\x1b[38;2;0;255;0m", loaded.hint_style);
+
+    var report: Report = .{ .arena = arena };
+    _ = try parse(arena, camel, .{ .report = &report });
+    try std.testing.expectEqual(@as(usize, 0), report.errorCount());
+    var paths: [8][]const u8 = undefined;
+    for (report.findings.items, 0..) |finding, i| {
+        try std.testing.expectEqual(Issue.unknown_key, finding.issue);
+        paths[i] = finding.path;
+    }
+    const found = paths[0..report.findings.items.len];
+    try std.testing.expectEqual(@as(usize, 3), found.len);
+    for ([_][]const u8{ "colors.statusLine", "colors.dim.underline", "palette" }) |want| {
+        var seen = false;
+        for (found) |path| seen = seen or std.mem.eql(u8, path, want);
+        try std.testing.expect(seen);
+    }
+}
+
+test "a theme's top-level background is one color, and a bad one is an error on its key" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var clean: Report = .{ .arena = arena };
+    const holly = try parse(arena, "{ \"type\": \"dark\", \"background\": \"#0B3D0B\" }", .{ .report = &clean });
+    try std.testing.expectEqual(@as(usize, 0), clean.findings.items.len);
+    try std.testing.expectEqual(Rgb{ .r = 0x0b, .g = 0x3d, .b = 0x0b }, holly.background.?);
+    try std.testing.expect(fx_dark.background == null and fx_light.background == null);
+    for (named_themes) |named| {
+        try std.testing.expect((try parse(arena, named.bytes(false), .{})).background == null);
+        try std.testing.expect((try parse(arena, named.bytes(true), .{})).background == null);
+    }
+
+    for ([_]struct { json: []const u8, value: ?[]const u8, issue: Issue }{
+        .{ .json = "{ \"background\": \"red\" }", .value = "red", .issue = .not_a_plain_color },
+        .{ .json = "{ \"background\": \"#0b3d0b80\" }", .value = "#0b3d0b80", .issue = .color_has_alpha },
+        .{ .json = "{ \"background\": 5 }", .value = null, .issue = .not_a_plain_color },
+        .{ .json = "{ \"background\": { \"fg\": \"#0b3d0b\" } }", .value = null, .issue = .not_a_plain_color },
+    }) |case| {
+        try std.testing.expectError(error.InvalidTheme, parse(arena, case.json, .{}));
+        var report: Report = .{ .arena = arena };
+        try std.testing.expectError(error.InvalidTheme, parse(arena, case.json, .{ .report = &report }));
+        try std.testing.expectEqual(@as(usize, 1), report.findings.items.len);
+        const finding = report.findings.items[0];
+        try std.testing.expectEqualStrings("background", finding.path);
+        try std.testing.expectEqual(case.issue, finding.issue);
+        if (case.value) |value| try std.testing.expectEqualStrings(value, finding.value.?) else try std.testing.expect(finding.value == null);
+    }
+}
+
+test "a theme report keeps every error, and the parse still fails" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bad = "{\"type\":\"dim\",\"colors\":{\"divider\":\"red\",\"link\":\"#5AF8FF80\",\"foreground\":{\"fg\":\"#fff\",\"bold\":true},\"tag\":{\"bold\":\"yes\"}},\"syntax\":{\"keyword\":42}}";
+    try std.testing.expectError(error.InvalidTheme, parse(arena, bad, .{}));
+
+    var report: Report = .{ .arena = arena };
+    try std.testing.expectError(error.InvalidTheme, parse(arena, bad, .{ .report = &report }));
+    const Want = struct { path: []const u8, issue: Issue, value: ?[]const u8 = null };
+    const wants = [_]Want{
+        .{ .path = "type", .issue = .bad_type, .value = "dim" },
+        .{ .path = "colors.divider", .issue = .not_a_color, .value = "red" },
+        .{ .path = "colors.link", .issue = .color_has_alpha, .value = "#5AF8FF80" },
+        .{ .path = "colors.foreground", .issue = .color_only },
+        .{ .path = "colors.tag.bold", .issue = .bad_style_field },
+        .{ .path = "syntax.keyword", .issue = .not_a_color },
+    };
+    try std.testing.expectEqual(wants.len, report.findings.items.len);
+    for (wants) |want| {
+        var seen = false;
+        for (report.findings.items) |finding| {
+            if (!std.mem.eql(u8, finding.path, want.path)) continue;
+            try std.testing.expectEqual(want.issue, finding.issue);
+            if (want.value) |value| try std.testing.expectEqualStrings(value, finding.value.?);
+            seen = true;
+        }
+        try std.testing.expect(seen);
+    }
+
+    var not_json: Report = .{ .arena = arena };
+    try std.testing.expectError(error.InvalidTheme, parse(arena, "{ \"colors\": ", .{ .report = &not_json }));
+    try std.testing.expectEqual(Issue.not_json, not_json.findings.items[0].issue);
+    try std.testing.expectEqualStrings("", not_json.findings.items[0].path);
+}
+
+test "a theme report holds at most max_findings and counts the rest" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var json: std.Io.Writer.Allocating = .init(arena);
+    try json.writer.writeAll("{\"colors\":{");
+    for (0..Report.max_findings + 5) |i| {
+        if (i > 0) try json.writer.writeByte(',');
+        try json.writer.print("\"slot_{d}\":\"#fff\"", .{i});
+    }
+    try json.writer.writeAll("}}");
+    var report: Report = .{ .arena = arena };
+    _ = try parse(arena, json.written(), .{ .report = &report });
+    try std.testing.expectEqual(Report.max_findings, report.findings.items.len);
+    try std.testing.expectEqual(@as(usize, 5), report.left_out);
+}
+
+test "the color slots are the style fields a theme sets, and no derived one" {
+    for ([_][]const u8{ "statusline", "accent", "inline_code", "heading", "agent_6", "foreground", "diff_added_marker", "diff_removed_word" }) |name| {
+        try std.testing.expect(isColorSlot(name));
+    }
+    for ([_][]const u8{ "name", "light", "statusline_style", "diff_added_marker_truecolor", "diff_removed_marker_fallback", "syntax", "palette_only" }) |name| {
+        try std.testing.expect(!isColorSlot(name));
+    }
+    // Every slot a VS Code theme maps to is one a file may set too.
+    for (vscode_slot_map) |mapping| try std.testing.expect(isColorSlot(mapping.key));
+}
+
+test "a theme file loads the same with and without a report on fuzzed bytes" {
+    const seeds = @import("fuzz_seed").slices(.{
+        "{\"type\":\"dark\",\"colors\":{\"hint\":\"#00ff00\"}}",
+        "{\"type\":\"dark\",\"colors\":{\"statusLine\":\"#f00\",\"divider\":\"red\",\"accentColor\":7}}",
+        "{\"type\":\"light\",\"syntax\":{\"comment\":{\"fg\":\"#888\",\"italic\":true},\"nope\":1}}",
+        "{\"type\":\"dark\",\"syntax\":false,\"colors\":{\"agent_1\":{\"fg\":\"#123\",\"bold\":\"yes\"}}}",
+        "{\"colors\":{\"editor.background\":\"#000000\"},\"tokenColors\":[]}",
+        "{\"type\":\"bogus\",\"tokenColors\":[]}",
+        "[1,2]",
+        "{",
+    });
+    try std.testing.fuzz({}, fuzzThemeParse, .{ .corpus = &(seeds ++ @import("fuzz_corpus").theme_parse.*) });
+}
+
+test "every saved input of the theme_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").theme_parse, theme_parse_buffer_bytes);
+}
+
+/// The most bytes of a theme file that `fuzzThemeParse` reads. A saved
+/// input past it reads as empty.
+const theme_parse_buffer_bytes = 2048;
+
+/// A report only records what a parse finds: a file loads with one exactly
+/// when it loads without one, a reported error always fails the load, and
+/// the report keeps at most `Report.max_findings`.
+fn fuzzThemeParse(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [theme_parse_buffer_bytes]u8 = undefined;
+    const bytes = buffer[0..smith.slice(&buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const loads_plain = if (parse(arena, bytes, .{})) |_| true else |err| switch (err) {
+        error.InvalidTheme => false,
+        error.OutOfMemory => return err,
+    };
+    var report: Report = .{ .arena = arena };
+    const loads_reported = if (parse(arena, bytes, .{ .report = &report })) |_| true else |err| switch (err) {
+        error.InvalidTheme => false,
+        error.OutOfMemory => return err,
+    };
+    try std.testing.expectEqual(loads_plain, loads_reported);
+    // A file loads exactly when its report holds no error, so every
+    // failure says where.
+    try std.testing.expectEqual(report.errorCount() == 0, loads_reported);
+    try std.testing.expect(report.findings.items.len <= Report.max_findings);
+}
+
+test "a VS Code theme with a type fx can't read reports it on its key" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "{\"type\":\"bogus\",\"tokenColors\":[]}", "{\"type\":123,\"colors\":{\"editor.background\":\"#000\"}}" }) |bytes| {
+        var report: Report = .{ .arena = arena };
+        try std.testing.expectError(error.InvalidTheme, parse(arena, bytes, .{ .report = &report }));
+        try std.testing.expectEqual(@as(usize, 1), report.errorCount());
+        try std.testing.expectEqualStrings("type", report.findings.items[0].path);
+        try std.testing.expectEqual(Issue.bad_type, report.findings.items[0].issue);
+    }
 }

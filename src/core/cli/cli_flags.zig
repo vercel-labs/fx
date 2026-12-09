@@ -329,9 +329,13 @@ test "the flag parser keeps its laws on fuzzed command lines" {
     });
 }
 
-test "every saved input of the cli_flags fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").cli_flags);
+test "every saved input of the cli_flags fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").cli_flags, cli_flags_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzParserLaws` reads. A saved input past it
+/// reads as empty.
+const cli_flags_buffer_bytes = 512;
 
 /// The input splits at zero bytes into up to 16 arguments, which parse
 /// against `fx ask`'s options. The parser must stop on its own, return only
@@ -339,7 +343,7 @@ test "every saved input of the cli_flags fuzz target starts with the length of t
 /// `firstFailure`, give the same answer twice, and describe every failure,
 /// and every value outside a flag's range, in terminal-safe text.
 fn fuzzParserLaws(_: void, smith: *std.testing.Smith) !void {
-    var input: [512]u8 = undefined;
+    var input: [cli_flags_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&input));
 
     var storage: [input.len + 16]u8 = undefined;

@@ -3,7 +3,7 @@
 //! shows a permission request only inside a prompt turn, through that turn's
 //! context, so each turn lends its prompter at its start and takes it back at
 //! its end. A call that needs a person between turns finds no prompter and
-//! waits for the next turn (`src/core/mcp_host/mcp_call.zig` `awaiting_turn`).
+//! waits for the next turn (`src/core/tool_bridge/core.zig` `awaiting_turn`).
 //! A turn that ends while its prompter shows a call's question takes the
 //! question back: the call hears that it needs a turn, and asks again in the
 //! next one.
@@ -18,7 +18,7 @@ const types = @import("../core/shared/types.zig");
 const diff_mod = @import("../core/output/diff.zig");
 const permission_prompter = @import("../core/permissions/permission_prompter.zig");
 const permission_request = @import("../core/permissions/permission_request.zig");
-const capability_mod = @import("../core/tooling/mcp_call_capability.zig");
+const capability_mod = @import("../core/tool_bridge/tool_bridge.zig").capability;
 
 const Allocator = std.mem.Allocator;
 

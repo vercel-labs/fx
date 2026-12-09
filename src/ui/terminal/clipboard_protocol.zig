@@ -1701,15 +1701,19 @@ test "the clipboard reader stays bounded and gives one outcome per request on fu
     });
 }
 
-test "every saved input of the terminal_clipboard_reply fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").terminal_clipboard_reply);
+test "every saved input of the terminal_clipboard_reply fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").terminal_clipboard_reply, terminal_clipboard_reply_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzReaderOnTerminalInput` reads. A saved input past it
+/// reads as empty.
+const terminal_clipboard_reply_buffer_bytes = 2048;
 
 /// The bytes that reach fx while one request is open. A NUL stands for a
 /// pause longer than every deadline, and Ctrl+V asks again when no request
 /// is pending, as the input loop does.
 fn fuzzReaderOnTerminalInput(_: void, smith: *std.testing.Smith) !void {
-    var input: [2048]u8 = undefined;
+    var input: [terminal_clipboard_reply_buffer_bytes]u8 = undefined;
     const len: usize = smith.slice(&input);
     const max_image_bytes = 64;
     var drive: FuzzDrive = .{ .max_image_bytes = max_image_bytes };

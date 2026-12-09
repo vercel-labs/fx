@@ -155,6 +155,29 @@
 # "a wait that starts as a subagent's work ends with nothing to report still
 # returns" in tests/e2e/gateway-stream-lifecycle.test.ts hold fx in the gap.
 #
+# The TurnStop configs:
+#
+# TurnStop models a parent's stop of a subagent's work on the child's own
+# agent, whose one worker runs that work's turn among the person's turns and
+# its own child's reports (stopHostedTurn, hostedPromptNamed and
+# hostedTurnBegins in managed_owner.zig, stopTurnWorkLocked in tool_host.zig,
+# and stopTurnById in src/core/agent/worker_runtime.zig), and the "Cancelled"
+# the child's screen says for a cancel (finishCancelNotice in
+# src/core/app/app_worker_runtime.zig, Session.watchCancelSynced).
+# turn-stop.cfg is the design and must pass. Each turn-stop-mutation-*.cfg
+# plants one defect, and the rule it names must catch it:
+#
+#   counted          fx in #4922: a stop latches "the next turn" by a count
+#                    of turns begun, which a failed start leaves armed      StopOnlyItsTurn
+#   counted-skips    the same: a turn queued ahead moves the count, so the
+#                    stop cancels it and the work's own turn runs           StopReachesItsTurn
+#   unlabeled-mark   fx in #4922: one synced flag, so a later turn's mark
+#                    settles an earlier turn whose end failed to save        ShownCancelKept
+#
+# No trace driver runs fx along it: the tests that name it in
+# managed_owner.zig, tool_host.zig, worker_runtime.zig and
+# app_worker_runtime.zig hold fx at each step.
+#
 # The ParentApproval configs:
 #
 # ParentApproval models a subagent's approval request reaching main and main
@@ -286,6 +309,10 @@ QuietRelay quiet-relay-mutation-relay-after-close NoRelayAfterClose
 QuietRelay quiet-relay-mutation-silent-drop EveryCrossingAccounted
 QuietRelay quiet-relay-mutation-no-cap MailboxBounded
 QuietRelay quiet-relay-mutation-check-first NoSleepOnMail
+TurnStop turn-stop -
+TurnStop turn-stop-mutation-counted StopOnlyItsTurn
+TurnStop turn-stop-mutation-counted-skips StopReachesItsTurn
+TurnStop turn-stop-mutation-unlabeled-mark ShownCancelKept
 WaitNudge wait-nudge -
 WaitNudge wait-nudge-today deadlock
 WaitNudge wait-nudge-mutation-check-first deadlock
@@ -314,9 +341,11 @@ QuestionRoute question-route-mutation-idle-only temporal
 # copy outliving its wait), a breaks NoStalePrompt (the call frees its review).
 # a2, b and c must pass; c is the code in this change (the prompt owns its
 # copy, so NoStalePrompt holds by construction).
-# lend_routed, free_anyway, note_typed and screen_worker each break the rule
-# named on its row. screen_worker is a screen that cannot open, submitting its
-# deny through the screen's own worker instead of the request's owner.
+# lend_routed, free_anyway, note_typed, screen_worker and flag_left_behind each
+# break the rule named on its row. screen_worker is a screen that cannot open,
+# submitting its deny through the screen's own worker instead of the request's
+# owner. flag_left_behind reads the mark that keeps a command's fx mcp call
+# with the person from the kid's own prompt, which a lend empties.
 # Two defects have no config because they cannot fail: no_withdraw (one request
 # per kid) and b_note_keeps_prompt (b's free guard waits on the prompt).
 # The simulate pair runs under ideal and non-ideal conditions.
@@ -333,6 +362,7 @@ TuiParentApproval tui-approval-mutant-lend-routed NoPersonPromptForParentRouted
 TuiParentApproval tui-approval-mutant-free-anyway NoStalePrompt
 TuiParentApproval tui-approval-mutant-note-typed TypedStaysWithPerson
 TuiParentApproval tui-approval-mutant-screen-worker NoAnswerToNonOwner
+TuiParentApproval tui-approval-mutant-flag-left-behind BlockedWhileShown
 TuiParentApproval tui-approval-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 TuiParentApproval tui-approval-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 # The ViewWaits configs:

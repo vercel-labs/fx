@@ -1,5 +1,6 @@
-//! The MCP owner process: one per profile, running every shared server once
-//! for all fx sessions (`tests/tla/mcp_host/SharedServers.tla`). It is started
+//! The MCP owner process: one per profile and build, running every shared
+//! server once for all fx sessions of that build
+//! (`tests/tla/mcp_host/SharedServers.tla`). It is started
 //! detached as `fx --fx-internal-mcp-owner <fx_home>` (`run`), or on a thread
 //! by a test (`serve`).
 //!
@@ -19,6 +20,7 @@ const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -38,10 +40,71 @@ const engine = mcp.engine;
 /// The internal mode's flag; exactly one argument follows it, fx's home.
 pub const mode = "--fx-internal-mcp-owner";
 pub const run_dir_name = "run";
-/// The socket and the lock carry the wire version, so a build that speaks
-/// another protocol gets its own and two versions never misread each other.
-pub const socket_name = std.fmt.comptimePrint("mcp-owner-v{d}.sock", .{wire.version});
-pub const lock_name = std.fmt.comptimePrint("mcp-owner-v{d}.lock", .{wire.version});
+
+/// Set by tests, 1 to 64 bytes: the build the owner's names carry in place of
+/// the version and the commit, so one binary can run two builds' owners.
+const test_build_env = "FX_TEST_MCP_OWNER_BUILD";
+const test_build_max_bytes = 64;
+const name_prefix = "mcp-owner-";
+/// 40 bits of the hash: one person's builds never meet on a collision.
+const build_id_bytes = 5;
+const name_bytes = name_prefix.len + 2 * build_id_bytes + ".sock".len;
+
+pub const Names = struct {
+    socket: [name_bytes]u8,
+    lock: [name_bytes]u8,
+};
+
+/// The socket's and the lock's names. They carry a hash of the wire version
+/// and this build's version and commit, so a session joins only an owner of
+/// its own build and never one that speaks another protocol
+/// (`tests/tla/mcp_host/SharedServers.tla` OwnerMatchesBuild).
+pub fn names() Names {
+    return namesFor(testBuild(io_mod.getenv(test_build_env)) orelse .{ .release = .{
+        .version = build_options.app_version,
+        .commit = build_options.git_commit,
+    } });
+}
+
+const BuildId = union(enum) {
+    release: struct { version: []const u8, commit: []const u8 },
+    test_build: []const u8,
+};
+
+/// A test's build, or null when `text` is absent, empty, or over the limit.
+fn testBuild(text: ?[]const u8) ?BuildId {
+    const build = text orelse return null;
+    if (build.len == 0 or build.len > test_build_max_bytes) return null;
+    return .{ .test_build = build };
+}
+
+fn namesFor(build: BuildId) Names {
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    hashPart(&hash, std.fmt.comptimePrint("{d}", .{wire.version}));
+    switch (build) {
+        .release => |release| {
+            hashPart(&hash, release.version);
+            hashPart(&hash, release.commit);
+        },
+        .test_build => |test_build| hashPart(&hash, test_build),
+    }
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hash.final(&digest);
+    const id = std.fmt.bytesToHex(digest[0..build_id_bytes].*, .lower);
+    return .{
+        .socket = name_prefix.* ++ id ++ ".sock".*,
+        .lock = name_prefix.* ++ id ++ ".lock".*,
+    };
+}
+
+/// Each part goes in after its length, so no two lists of parts hash alike.
+fn hashPart(hash: *std.crypto.hash.sha2.Sha256, part: []const u8) void {
+    var length: [4]u8 = undefined;
+    std.mem.writeInt(u32, &length, @intCast(part.len), .little);
+    hash.update(&length);
+    hash.update(part);
+}
+
 /// How long the owner waits for a client to reconnect after the last one left.
 pub const exit_grace_ms: i64 = 500;
 const poll_ms = 20;
@@ -274,6 +337,7 @@ const Owner = struct {
                 .gone => |id| id,
                 .bye => |id| id,
                 .need => |n| n.client,
+                .peek => |p| p.client,
                 .call => |c| c.client,
                 .cancel => |c| c.client,
                 .respond => |r| r.client,
@@ -845,13 +909,14 @@ fn serveInternal(
     };
     var dir: io_mod.VerifiedDir = .{ .dir = try std.Io.Dir.openDirAbsolute(io, run_dir, .{ .iterate = true }) };
     defer dir.close();
-    var held = io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0) catch |err| switch (err) {
+    const build_names = names();
+    var held = io_mod.acquireTimedAdvisoryLock(&dir, &build_names.lock, 0) catch |err| switch (err) {
         error.LockBusy => return error.LockBusy,
         else => return err,
     };
     defer held.release();
 
-    const socket_path = try std.Io.Dir.path.join(gpa, &.{ run_dir, socket_name });
+    const socket_path = try std.Io.Dir.path.join(gpa, &.{ run_dir, &build_names.socket });
     defer gpa.free(socket_path);
     // A socket file an owner that was killed left behind; often there is none.
     std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
@@ -1061,6 +1126,7 @@ fn frameAbout(a: Allocator, message: wire.OwnerMessage) Allocator.Error![]const 
         .stopped_idle => |m| fmt_rt.allocPrint(a, "key={s}", .{m.key[0..]}),
         .refused => |m| if (m.key) |key| fmt_rt.allocPrint(a, "key={s} reason={s}", .{ key[0..], @tagName(m.reason) }) else a.print("call={?d} reason={s}", .{ m.call, @tagName(m.reason) }),
         .status => |m| fmt_rt.allocPrint(a, "key={s}", .{m.key[0..]}),
+        .peeked => |m| fmt_rt.allocPrint(a, "key={s} peek={d}", .{ m.key[0..], m.id }),
         .called => |m| fmt_rt.allocPrint(a, "call={d}", .{m.id}),
         .progress => |m| fmt_rt.allocPrint(a, "call={d}", .{m.id}),
         .input => |m| fmt_rt.allocPrint(a, "call={d}", .{m.id}),
@@ -1158,6 +1224,10 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
             const index = liveSlotOf(owner, engine_value, need.key) orelse continue;
             if (engine_value.status(index).tools_pending) owner.push(.{ .core = .{ .engine_status = .{ .key = need.key } } });
         },
+        .peek => |peek| {
+            const conn = owner.connectionOf(peek.to) orelse continue;
+            sendFrame(owner, conn, peekedMessage(owner, engine_value, peek.id, peek.key, peek.held), a);
+        },
         .call => |call| {
             const handle = engine_value.call(&call.key, call.tool, call.arguments) catch |err| {
                 debug_trace.logf("mcp-owner", "owner call not issued err={s}", .{@errorName(err)});
@@ -1217,6 +1287,24 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
         },
         .log => |log| debug_trace.logf("mcp-owner", "owner dropped user state what={s} client={?d}", .{ @tagName(log.what), if (log.client) |c| @backingInt(c) else null }),
     };
+}
+
+/// What the owner runs for one peeked key, read from the engine's status. A
+/// key the owner holds no slot for, or whose slot the engine does not have,
+/// answers not held.
+fn peekedMessage(owner: *Owner, engine_value: *engine.Engine, id: u32, key: core.Key, held: bool) wire.OwnerMessage {
+    const not_held: wire.OwnerMessage = .{ .peeked = .{ .id = id, .key = key, .held = false } };
+    if (!held) return not_held;
+    const index = liveSlotOf(owner, engine_value, key) orelse return not_held;
+    const status = engine_value.status(index);
+    return .{ .peeked = .{
+        .id = id,
+        .key = key,
+        .held = true,
+        .phase = status.phase,
+        .tools = std.math.cast(u32, status.tools) orelse std.math.maxInt(u32),
+        .tools_known = status.tools_known,
+    } };
 }
 
 fn broadcastMessage(owner: *Owner, engine_value: *engine.Engine, a: Allocator, key: core.Key, what: core.Broadcast) ?wire.OwnerMessage {
@@ -1476,6 +1564,7 @@ fn readerLoop(conn: *Connection) !void {
                     owner.push(.{ .core = .{ .bye = conn.id } });
                     return error.Left;
                 },
+                .peek => |peek| for (peek.keys) |key| owner.push(.{ .core = .{ .peek = .{ .client = conn.id, .id = peek.id, .key = key } } }),
             },
             // The owner's messages are not for it.
             .owner => return error.WrongDirection,
@@ -1543,8 +1632,58 @@ const test_key: core.Key = "00112233445566778899aabbccddeeff".*;
 /// What a test owner tells every server it runs, in place of the fx version.
 pub const test_client_version = "0.0.0-test";
 
-fn socketPath(alloc: Allocator, home: []const u8) ![]u8 {
-    return std.Io.Dir.path.join(alloc, &.{ home, run_dir_name, socket_name });
+/// The owner's socket path under `home`, for tests. The caller frees it.
+pub fn socketPathForTest(alloc: Allocator, home: []const u8) ![]u8 {
+    return std.Io.Dir.path.join(alloc, &.{ home, run_dir_name, &names().socket });
+}
+
+/// `part` after its length as 4 little-endian bytes, as `hashPart` writes it.
+fn lengthPrefixed(comptime part: []const u8) []const u8 {
+    return &std.mem.toBytes(std.mem.nativeToLittle(u32, part.len)) ++ part;
+}
+
+test "the owner's names hash the wire version, the version, and the commit, each after its length" {
+    const input = comptime lengthPrefixed(std.fmt.comptimePrint("{d}", .{wire.version})) ++
+        lengthPrefixed("0.0.19") ++ lengthPrefixed("0242551abcde");
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(input, &digest, .{});
+    const id = std.fmt.bytesToHex(digest[0..5].*, .lower);
+
+    const built = namesFor(.{ .release = .{ .version = "0.0.19", .commit = "0242551abcde" } });
+    try testing.expectEqualStrings("mcp-owner-" ++ id ++ ".sock", &built.socket);
+    try testing.expectEqualStrings("mcp-owner-" ++ id ++ ".lock", &built.lock);
+    // A new version, a new commit, or the same bytes split another way is another build.
+    const other_version = namesFor(.{ .release = .{ .version = "0.0.20", .commit = "0242551abcde" } });
+    const other_commit = namesFor(.{ .release = .{ .version = "0.0.19", .commit = "3fb3179abcde" } });
+    const split_elsewhere = namesFor(.{ .release = .{ .version = "0.0.190242551abcde", .commit = "" } });
+    try testing.expect(!std.mem.eql(u8, &built.socket, &other_version.socket));
+    try testing.expect(!std.mem.eql(u8, &built.socket, &other_commit.socket));
+    try testing.expect(!std.mem.eql(u8, &built.socket, &split_elsewhere.socket));
+}
+
+test "a test build of 1 to 64 bytes takes the place of the version and the commit" {
+    try testing.expect(testBuild(null) == null);
+    try testing.expect(testBuild("") == null);
+    const at_limit: [test_build_max_bytes]u8 = @splat('x');
+    const over_limit: [test_build_max_bytes + 1]u8 = @splat('x');
+    try testing.expect(testBuild(&at_limit) != null);
+    try testing.expect(testBuild(&over_limit) == null);
+
+    const one = namesFor(testBuild("one").?);
+    const two = namesFor(testBuild("two").?);
+    const release = namesFor(.{ .release = .{ .version = build_options.app_version, .commit = build_options.git_commit } });
+    try testing.expect(!std.mem.eql(u8, &one.socket, &two.socket));
+    try testing.expect(!std.mem.eql(u8, &one.socket, &release.socket));
+    // Without the variable, a session's names are its own build's.
+    if (io_mod.getenv(test_build_env) == null) try testing.expectEqualSlices(u8, &release.socket, &names().socket);
+}
+
+test "the names fit 25 bytes, so an fx home of up to 73 bytes keeps the socket path within 103" {
+    try testing.expectEqual(@as(usize, 25), name_bytes);
+    const built = names();
+    try testing.expect(std.mem.startsWith(u8, &built.socket, name_prefix));
+    try testing.expect(std.mem.endsWith(u8, &built.socket, ".sock"));
+    try testing.expect(std.mem.endsWith(u8, &built.lock, ".lock"));
 }
 
 fn serveThread(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic.Value(bool)) void {
@@ -1852,7 +1991,7 @@ test "an owner takes 300 connections in turn and still serves a new one" {
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     const listen_deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + reap_timeout_ms;
     ListeningSignal.mutex.lockUncancelable(testing.io);
@@ -2162,7 +2301,7 @@ test "every key a session leaves is free for the next one, past the slot limit" 
         stop.store(true, .release);
         thread.join();
     }
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2254,7 +2393,7 @@ test "two clients registered for one key share one server process" {
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2300,7 +2439,7 @@ test "a client's 33rd key is refused for that key, and the connection keeps the 
         stop.store(true, .release);
         thread.join();
     }
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2402,7 +2541,7 @@ test "a client that leaves during a slow call does not end the other client's ca
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2447,7 +2586,7 @@ test "a server stops when its last client leaves, and the owner returns" {
     defer fixture.deinit();
     var stop = std.atomic.Value(bool).init(false);
     const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, alloc, home, &stop });
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2484,7 +2623,7 @@ test "a second owner on one fx home returns at once with the lock busy" {
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2504,7 +2643,7 @@ test "stopping the owner with a connected client returns within 2 s, and the cli
     defer removeHome(alloc, home);
     var stop = std.atomic.Value(bool).init(false);
     const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, alloc, home, &stop });
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
     var client = try TestClient.connect(path);
@@ -2540,7 +2679,7 @@ test "a registered client hears connecting and ready before the tool list" {
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2626,7 +2765,7 @@ test "a need that lists a ready server's tools again tells its clients the list 
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
     var client = try TestClient.connect(path);
@@ -2702,7 +2841,7 @@ test "the owner's list holds the first tool that passes both checks, and its cou
         stop.store(true, .release);
         thread.join();
     }
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2764,7 +2903,7 @@ test "a failing server's status reaches a client before the phase frame that end
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2944,7 +3083,7 @@ test "a server process spawned by the owner starts with the default SIGPIPE disp
     var byte: [1]u8 = undefined;
     try testing.expectEqual(@as(isize, 1), std.c.read(out.handle, &byte, 1));
 
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     var client = try TestClient.connect(path);
     defer client.close();

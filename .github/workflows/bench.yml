@@ -186,7 +186,7 @@ jobs:
           names="$RUNNER_TEMP/changed-files"
           git diff --name-only --no-renames -z "$base" HEAD > "$names"
           changed="$(tr '\0' '\n' < "$names")"
-          pattern='^(src/tools/shell/|src/core/execution/|src/core/shell_command/|src/core/tooling/|src/core/mcp_host/mcp_call|benchmarks/shell_command_overhead|\.github/workflows/bench\.yml$|scripts/ci-diff-base\.sh$|build\.zig$|build\.zig\.zon$)'
+          pattern='^(src/tools/shell/|src/core/execution/|src/core/shell_command/|src/core/tooling/|src/core/mcp_host/mcp_call|src/core/tool_bridge/|benchmarks/shell_command_overhead|\.github/workflows/bench\.yml$|scripts/ci-diff-base\.sh$|build\.zig$|build\.zig\.zon$)'
           if grep -Eq "$pattern" <<<"$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
@@ -430,7 +430,9 @@ jobs:
               .status == "completed" and .conclusion == "success" and
               (.path == ".github/workflows/pgso-macos-arm64.yml" or
                 ($lane == "control" and .path == ".github/workflows/release.yml" and
-                  .head_branch == "main" and (.event == "push" or .event == "workflow_dispatch"))) and
+                  .head_branch == "main" and (.event == "push" or .event == "workflow_dispatch")) or
+                ($lane == "control" and .path == ".github/workflows/release-dry-run.yml" and
+                  .head_branch == "main" and (.event == "schedule" or .event == "workflow_dispatch"))) and
               .repository.full_name == $repo and .head_repository.full_name == $repo
             ' "$FX_PGSO_COMPARE_INPUT/$lane-run.json"
             echo "${lane}_run=$run_id" >> "$GITHUB_OUTPUT"

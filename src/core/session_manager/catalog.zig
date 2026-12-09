@@ -37,6 +37,9 @@ pub const Summary = struct {
     host: schema.Host,
     /// The workspace in effect.
     workspace: []const u8,
+    /// The workspace line 1 names: where the session was made (D113). Null
+    /// in an entry an older fx wrote, which the next list reads again.
+    origin: ?[]const u8 = null,
     /// Raw JSON string, as set.
     title: ?[]const u8 = null,
     /// Raw JSON string, as set (D18).
@@ -79,6 +82,10 @@ fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record)
             try schema.appendJsonString(gpa, &payload, p.id);
             try payload.print(gpa, ",\"role\":\"{s}\",\"host\":\"{s}\",\"workspace\":", .{ @tagName(p.role), @tagName(p.host) });
             try schema.appendJsonString(gpa, &payload, p.workspace);
+            if (p.origin) |origin| {
+                try payload.appendSlice(gpa, ",\"origin\":");
+                try schema.appendJsonString(gpa, &payload, origin);
+            }
             if (p.title) |title| {
                 try payload.appendSlice(gpa, ",\"title\":");
                 try payload.appendSlice(gpa, title);
@@ -98,9 +105,9 @@ fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record)
             }
             try payload.append(gpa, ']');
             // The log the entry was made from, and the rules its time and
-            // turn count follow. An entry without them, such as one an
-            // older fx wrote, is repaired by the next list (D107, D110,
-            // D111).
+            // turn count follow. An entry without them or without its
+            // origin, such as one an older fx wrote, is repaired by the next
+            // list (D107, D110, D111, D113).
             try payload.print(gpa, ",\"log\":{d},\"log_mtime\":{d},\"updated_key\":\"{s}\",\"turns_key\":\"{s}\"", .{ p.log.len, p.log.mtime_ms, updated_key, turns_key });
         },
         .opened => |o| {
@@ -145,6 +152,7 @@ pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemor
             .role = f.req(schema.Role, "role") catch |err| return unreadable(err),
             .host = f.req(schema.Host, "host") catch |err| return unreadable(err),
             .workspace = f.req([]const u8, "workspace") catch |err| return unreadable(err),
+            .origin = f.opt([]const u8, "origin") catch |err| return unreadable(err),
             .title = f.raw("title"),
             .language = f.raw("language"),
             .parent = f.opt([]const u8, "parent") catch |err| return unreadable(err),
@@ -165,10 +173,13 @@ pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemor
         // An entry an older fx wrote may count a continued turn twice, so it
         // is re-read once too (D111).
         const turns_rule = f.opt([]const u8, "turns_key") catch |err| return unreadable(err);
-        const current_key = (if (key) |name| std.mem.eql(u8, name, updated_key) else false) and
-            (if (turns_rule) |name| std.mem.eql(u8, name, turns_key) else false);
+        // An entry an older fx wrote cannot say where the session was made,
+        // so it is re-read once too (D113).
+        const current = (if (key) |name| std.mem.eql(u8, name, updated_key) else false) and
+            (if (turns_rule) |name| std.mem.eql(u8, name, turns_key) else false) and
+            summary.origin != null;
         if (log_len) |len| {
-            if (current_key) summary.log = .{ .len = len, .mtime_ms = log_mtime.? };
+            if (current) summary.log = .{ .len = len, .mtime_ms = log_mtime.? };
         }
         const opened = f.raw("opened") orelse return null;
         summary.opened_ms = plainTimes(opened) orelse blk: {
@@ -853,6 +864,7 @@ fn copySummary(arena: std.mem.Allocator, s: Summary) error{OutOfMemory}!Summary 
     var copy = s;
     copy.id = try arena.dupe(u8, s.id);
     copy.workspace = try arena.dupe(u8, s.workspace);
+    if (s.origin) |o| copy.origin = try arena.dupe(u8, o);
     if (s.title) |t| copy.title = try arena.dupe(u8, t);
     if (s.language) |l| copy.language = try arena.dupe(u8, l);
     if (s.parent) |p| copy.parent = try arena.dupe(u8, p);
@@ -873,6 +885,7 @@ fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary) er
         .role = identity.role,
         .host = identity.host,
         .workspace = try arena.dupe(u8, workspace),
+        .origin = try arena.dupe(u8, identity.workspace),
         .title = if (state.title) |t| try arena.dupe(u8, t) else null,
         .language = if (state.language) |l| try arena.dupe(u8, l) else null,
         .parent = if (identity.parent) |p| try arena.dupe(u8, p) else null,
@@ -890,7 +903,7 @@ const testing = std.testing;
 const testing_allocator = @import("testing_allocator.zig");
 
 fn sample(id: []const u8, updated: u64) Summary {
-    return .{ .id = id, .role = .root, .host = .app, .workspace = "/w", .created_ms = 1, .updated_ms = updated, .turns = 2 };
+    return .{ .id = id, .role = .root, .host = .app, .workspace = "/w", .origin = "/w", .created_ms = 1, .updated_ms = updated, .turns = 2 };
 }
 
 test "records round trip" {
@@ -958,6 +971,47 @@ test "a put names the rule of its turn count, and one that names none is re-read
     const put = (try decodeRecord(a, older.items)).?.put;
     try testing.expectEqual(@as(u64, 3), put.turns);
     try testing.expect(!put.log.same(summary.log));
+}
+
+/// A put as this fx writes it for a session made in /a that works in /b now,
+/// with `origin` set to `origin_field`, or none when it is empty.
+fn movedPut(a: std.mem.Allocator, origin_field: []const u8) ![]u8 {
+    var line: std.ArrayList(u8) = .empty;
+    try log_mod.appendFramed(a, &line, try std.mem.concat(a, u8, &.{
+        "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/b\"",
+        origin_field,
+        ",\"created\":1,\"updated\":7,\"turns\":2,\"opened\":[0,0,0,0,0],\"log\":40,\"log_mtime\":9,\"updated_key\":\"message\",\"turns_key\":\"ended\"",
+    }));
+    return line.items;
+}
+
+test "a put keeps the folder its session was made in through a write and a read (D113)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const put = (try decodeRecord(a, try movedPut(a, ",\"origin\":\"/a\""))).?.put;
+    try testing.expect(put.log.same(.{ .len = 40, .mtime_ms = 9 }));
+    var out: std.ArrayList(u8) = .empty;
+    try encodeRecord(a, &out, .{ .put = put });
+    try testing.expect(std.mem.find(u8, out.items, "\"workspace\":\"/b\",\"origin\":\"/a\",") != null);
+    const again = (try decodeRecord(a, out.items)).?.put;
+    try testing.expectEqualStrings("/b", again.workspace);
+    try testing.expectEqualStrings("/a", again.origin.?);
+    try testing.expect(again.log.same(put.log));
+}
+
+test "a put that names no origin, as an older fx wrote it, is re-read by the next list (D113)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // The stamp and both rules are current, but the entry cannot say where
+    // the session was made, so its stamp proves nothing about that.
+    const put = (try decodeRecord(a, try movedPut(a, ""))).?.put;
+    try testing.expectEqualStrings("/b", put.workspace);
+    try testing.expect(put.origin == null);
+    try testing.expect(!put.log.same(.{ .len = 40, .mtime_ms = 9 }));
+    // An origin that is not text is a damaged line, as a bad parent is.
+    try testing.expect((try decodeRecord(a, try movedPut(a, ",\"origin\":7"))) == null);
 }
 
 test "the fold keeps the newest put, merges open times, and a tombstone is final" {
@@ -1156,7 +1210,7 @@ test "an index line with a malformed stamp is dropped, not read as unstamped (D1
     // A whole stamp still decodes, so the rule costs no valid entry.
     var good: std.ArrayList(u8) = .empty;
     defer good.deinit(a);
-    try log_mod.appendFramed(a, &good, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0],\"log\":7,\"log_mtime\":9,\"updated_key\":\"message\",\"turns_key\":\"ended\"");
+    try log_mod.appendFramed(a, &good, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"origin\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0],\"log\":7,\"log_mtime\":9,\"updated_key\":\"message\",\"turns_key\":\"ended\"");
     const parsed = (try decodeRecord(a, good.items)).?;
     try testing.expectEqual(@as(u64, 7), parsed.put.log.len);
     try testing.expectEqual(@as(u64, 9), parsed.put.log.mtime_ms);

@@ -773,6 +773,7 @@ fn streamAgentCompletion(
         .on_reasoning_chunk = agent_stream_provider_contract.EventSink.onReasoningChunk,
         .on_tool_input_chunk = agent_stream_provider_contract.EventSink.onToolInputChunk,
         .on_tool_input_progress = agent_stream_provider_contract.EventSink.onToolInputProgress,
+        .on_provider_tool_result = agent_stream_provider_contract.EventSink.onProviderToolResult,
         .provider_attempt_owner = switch (request.provider_attempt_owner) {
             .transport => .transport,
             .agent => .agent,
@@ -3493,11 +3494,16 @@ fn parsePickerModelIds(alloc: std.mem.Allocator, json_text: []const u8) !std.Arr
     return parseModelIdsForView(alloc, json_text, .picker);
 }
 
+fn isChatModelType(model_type: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(model_type, "language") or
+        std.ascii.eqlIgnoreCase(model_type, "router");
+}
+
 fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?ModelCatalogEntry {
     if (entry != .object) return null;
 
     const model_type = if (entry.object.get("type")) |type_value| blk: {
-        if (type_value == .string and !std.ascii.eqlIgnoreCase(type_value.string, "language")) {
+        if (type_value == .string and !isChatModelType(type_value.string)) {
             return null;
         }
         break :blk if (type_value == .string) type_value.string else "";
@@ -3913,6 +3919,44 @@ test "gateway catalog accepts an explicit empty data array" {
     defer freeModelCatalog(std.testing.allocator, &catalog);
 
     try std.testing.expectEqual(@as(usize, 0), catalog.items.len);
+}
+
+test "gateway catalog keeps router entries and skips other non-chat types" {
+    const json_text =
+        \\{"object":"list","data":[
+        \\  {"id":"provider/chat-model","type":"language","released":20,"tags":["tool-use"]},
+        \\  {"id":"vercel/auto","type":"router","tags":["reasoning","tool-use","vision"],"context_window":1000000,"max_tokens":128000},
+        \\  {"id":"router/example-router","type":"Router","tags":["tool-use"]},
+        \\  {"id":"provider/embedding-model","type":"embedding"},
+        \\  {"id":"provider/image-model","type":"image"}
+        \\]}
+    ;
+
+    var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
+    defer freeModelCatalog(std.testing.allocator, &catalog);
+
+    try std.testing.expectEqual(@as(usize, 3), catalog.items.len);
+    var saw_chat = false;
+    var saw_auto = false;
+    var saw_router = false;
+    for (catalog.items) |entry| {
+        if (std.mem.eql(u8, entry.id, "provider/chat-model")) {
+            saw_chat = true;
+        } else if (std.mem.eql(u8, entry.id, "vercel/auto")) {
+            saw_auto = true;
+            try std.testing.expectEqualStrings("router", entry.model_type);
+            try std.testing.expect(entry.has_tool_use);
+            try std.testing.expect(entry.has_reasoning);
+            try std.testing.expect(entry.has_vision);
+            try std.testing.expectEqual(@as(u32, 1_000_000), entry.context_window);
+            try std.testing.expectEqual(@as(u32, 128_000), entry.max_tokens);
+        } else if (std.mem.eql(u8, entry.id, "router/example-router")) {
+            saw_router = true;
+        } else {
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(saw_chat and saw_auto and saw_router);
 }
 
 test "gateway catalog retains broad capability metadata" {

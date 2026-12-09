@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const wait = @import("../wait/wait.zig");
 
 pub const Agent = @import("agent.zig").Agent;
 /// One request's tool context for a command's `fx mcp call`, which the app
@@ -60,6 +61,28 @@ pub fn loadTotal(total: *const u64) u64 {
     return @atomicLoad(u64, total, .monotonic);
 }
 
+/// What an agent waits for, one slot for each owner: its waiting prompt's
+/// wait, then its worker's (`WorkerRuntime.turnWait`). `wait.shown` picks
+/// the one the activity row names.
+pub const Waits = [2]?wait.Wait;
+
+/// The waits `agent` publishes now. A queued prompt can wait behind a turn
+/// the worker started first, and that turn shows its own row, so the
+/// prompt's wait counts only while no turn runs, and the worker's only
+/// while its turn is on screen.
+pub fn waitsOf(agent: anytype) Waits {
+    const AgentType = @TypeOf(agent.*);
+    var waits: Waits = .{ null, null };
+    const turn_runs = if (comptime @hasField(AgentType, "stream")) agent.stream.active else false;
+    if (comptime @hasField(AgentType, "submission")) {
+        if (!turn_runs) waits[0] = agent.submission.wait();
+    }
+    if (comptime @hasField(AgentType, "worker") and @hasDecl(@FieldType(AgentType, "worker"), "turnWait")) {
+        if (turn_runs) waits[1] = agent.worker.turnWait();
+    }
+    return waits;
+}
+
 /// Asserts, in debug and test builds, that the main loop's own thread is
 /// calling once the loop runs: whose transcript the screen holds is the
 /// loop's to know, never a worker's. fx builds keep no frame pointers
@@ -82,6 +105,41 @@ pub fn screenAgentOf(app: anytype) @TypeOf(&app.main_agent) {
 test {
     _ = @import("agent.zig");
     _ = @import("child_run.zig");
+}
+
+test "an agent's waits are its waiting prompt's and its worker's" {
+    const submission_state = @import("../session/submission_state.zig");
+    const FakeAgent = struct {
+        submission: submission_state.State = .{},
+        stream: struct { active: bool = false } = .{},
+        worker: struct {
+            published: ?wait.Wait = null,
+            pub fn turnWait(self: *const @This()) ?wait.Wait {
+                return self.published;
+            }
+        } = .{},
+    };
+    var agent: FakeAgent = .{};
+    try std.testing.expectEqual(Waits{ null, null }, waitsOf(&agent));
+
+    agent.submission.pending = .{
+        .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} },
+        .wait = .{ .name = .loading_skills, .started_ms = 4_000 },
+    };
+    try std.testing.expectEqual(Waits{ .{ .name = .loading_skills, .started_ms = 4_000 }, null }, waitsOf(&agent));
+
+    // A queued prompt behind a turn the worker started first: the turn shows its own row.
+    agent.stream.active = true;
+    try std.testing.expectEqual(Waits{ null, null }, waitsOf(&agent));
+
+    // The worker's wait, such as its start before the first request, counts while its turn runs.
+    agent.worker.published = .{ .name = .starting_turn, .started_ms = 5_000 };
+    try std.testing.expectEqual(Waits{ null, .{ .name = .starting_turn, .started_ms = 5_000 } }, waitsOf(&agent));
+    // Once the turn leaves the screen, as a cancel ends it there, its wait no longer counts.
+    agent.stream.active = false;
+    try std.testing.expectEqual(Waits{ .{ .name = .loading_skills, .started_ms = 4_000 }, null }, waitsOf(&agent));
+    agent.submission.pending = null;
+    try std.testing.expectEqual(Waits{ null, null }, waitsOf(&agent));
 }
 
 test "an agent's totals are stored, loaded, and added to saturating" {

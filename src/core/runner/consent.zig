@@ -276,11 +276,15 @@ fn oracleText(value: ?std.json.Value, max: usize) ?[]const u8 {
     return found.string;
 }
 
+/// The most bytes of an input that `fuzzConsentRecord` reads. A saved input past it
+/// reads as empty.
+const vercel_consent_record_buffer_bytes = max_bytes + 1;
+
 fn fuzzConsentRecord(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const raw = try arena.alloc(u8, max_bytes + 1);
+    const raw = try arena.alloc(u8, vercel_consent_record_buffer_bytes);
     const bytes = raw[0..smith.slice(raw)];
 
     const expected = oracleValid(arena, bytes);
@@ -316,6 +320,6 @@ test "a consent record parses or is refused on fuzzed bytes, and what parses wri
     });
 }
 
-test "every saved input of the vercel_consent_record fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_consent_record);
+test "every saved input of the vercel_consent_record fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_consent_record, vercel_consent_record_buffer_bytes);
 }

@@ -377,11 +377,15 @@ test "a saved file-index snapshot loads or is refused on fuzzed bytes" {
     try std.testing.fuzz(SnapshotFuzz{ .dir = dir }, fuzzSnapshot, .{ .corpus = &(seeds ++ @import("fuzz_corpus").file_index_snapshot.*) });
 }
 
-test "every saved input of the file_index_snapshot fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").file_index_snapshot);
+test "every saved input of the file_index_snapshot fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").file_index_snapshot, file_index_snapshot_buffer_bytes);
 }
 
 const SnapshotFuzz = struct { dir: []const u8 };
+
+/// The most bytes of an input that `fuzzSnapshot` reads. A saved input past it
+/// reads as empty.
+const file_index_snapshot_buffer_bytes = 512;
 
 /// Saves a tree whose skipped entries come from the input and loads it back,
 /// then writes more input over the saved payload under a digest that matches
@@ -393,7 +397,7 @@ fn fuzzSnapshot(context: SnapshotFuzz, smith: *std.testing.Smith) anyerror!void 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [512]u8 = undefined;
+    var buffer: [file_index_snapshot_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..smith.slice(&buffer)];
     var skipped: std.ArrayList([]const u8) = .empty;
     var parts = std.mem.splitScalar(u8, bytes, 0);

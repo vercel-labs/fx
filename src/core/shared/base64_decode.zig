@@ -231,12 +231,16 @@ test "base64_decode matches std.base64 across standard, url-safe, and ignore-whi
     });
 }
 
-test "every saved input of the base64_decode fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").base64_decode);
+test "every saved input of the base64_decode fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").base64_decode, base64_decode_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzBase64Decode` reads. A saved input past it
+/// reads as empty.
+const base64_decode_buffer_bytes = 512;
+
 fn fuzzBase64Decode(_: void, smith: *std.testing.Smith) anyerror!void {
-    var input_buf: [512]u8 = undefined;
+    var input_buf: [base64_decode_buffer_bytes]u8 = undefined;
     const input = input_buf[0..@intCast(smith.slice(&input_buf))];
 
     var ours_buf: [512]u8 = undefined;

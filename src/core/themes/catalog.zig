@@ -35,6 +35,8 @@ pub const Entry = struct {
     light: ?bool = null,
     /// Why the file does not load; null when it does.
     problem: ?source.Problem = null,
+    /// The parser's first error, for a file that is not a theme fx can read.
+    detail: ?[]const u8 = null,
 };
 
 /// A theme name that more than one enabled mod has, so neither mod's loads.
@@ -64,6 +66,9 @@ pub const Snapshot = struct {
     entries: []const Entry = &.{},
     clashes: []const Clash = &.{},
     stamps: []const Stamp = &.{},
+    /// A folder held more than `max_files_per_folder` theme files, so the
+    /// list leaves some out.
+    capped: bool = false,
 
     pub fn deinit(self: *Snapshot) void {
         self.arena.deinit();
@@ -77,8 +82,10 @@ pub const Snapshot = struct {
     /// Whether `other` lists the same themes the same way.
     fn sameList(self: *const Snapshot, other: *const Snapshot) bool {
         if (self.entries.len != other.entries.len or self.clashes.len != other.clashes.len) return false;
+        if (self.capped != other.capped) return false;
         for (self.entries, other.entries) |a, b| {
             if (!std.mem.eql(u8, a.name, b.name) or a.kind != b.kind or a.light != b.light or a.problem != b.problem) return false;
+            if (!std.mem.eql(u8, a.detail orelse "", b.detail orelse "")) return false;
             if (!std.mem.eql(u8, a.mod orelse "", b.mod orelse "")) return false;
         }
         for (self.clashes, other.clashes) |a, b| {
@@ -137,6 +144,7 @@ pub fn scan(gpa: Allocator, dirs: Dirs, previous: ?*const Snapshot, cancel: ?*co
     snapshot.entries = try entries.toOwnedSlice(arena);
     snapshot.clashes = try clashes.toOwnedSlice(arena);
     snapshot.stamps = try stamps.toOwnedSlice(arena);
+    snapshot.capped = scanner.capped;
     return snapshot;
 }
 
@@ -146,6 +154,7 @@ const FolderScanner = struct {
     previous: ?*const Snapshot,
     stamps: *std.ArrayList(Stamp),
     cancel: ?*const std.atomic.Value(bool),
+    capped: bool = false,
 
     fn cancelled(self: *const FolderScanner) bool {
         const flag = self.cancel orelse return false;
@@ -173,6 +182,7 @@ const FolderScanner = struct {
             if (!std.mem.endsWith(u8, item.name, ".json") or item.name.len == ".json".len) continue;
             if (listed == max_files_per_folder) {
                 debug_trace.logf("theme", "theme_catalog_folder_capped max={d}", .{max_files_per_folder});
+                self.capped = true;
                 break;
             }
             listed += 1;
@@ -197,7 +207,13 @@ const FolderScanner = struct {
         const inspection = try self.inspect(dir, dir_path, stem, if (mod_name == null) .follow else .no_follow);
         return switch (inspection) {
             .light => |light| .{ .name = name, .kind = kind, .mod = mod, .light = light },
-            .broken => |problem| .{ .name = name, .kind = kind, .mod = mod, .problem = problem },
+            .broken => |failure| .{
+                .name = name,
+                .kind = kind,
+                .mod = mod,
+                .problem = failure.problem,
+                .detail = if (failure.detail.text()) |text| try self.arena.dupe(u8, text) else null,
+            },
             // Removed while the folder was read.
             .absent => .{ .name = name, .kind = kind, .mod = mod, .problem = .unreadable },
         };
@@ -436,26 +452,42 @@ pub const Live = struct {
     }
 };
 
-/// The rows the `/theme` menu draws, working themes first and broken files
-/// last, with the current theme marked.
-fn buildRows(alloc: Allocator, entries: []const Entry, current: []const u8) ![]const mod_registry.ArgumentCompletion {
-    const rows = try alloc.alloc(mod_registry.ArgumentCompletion, entries.len);
+/// `entries` in the order `/theme` and `fx theme list` show them: working
+/// themes first and broken files last, each in scan order.
+pub fn menuOrder(alloc: Allocator, entries: []const Entry) ![]const *const Entry {
+    const ordered = try alloc.alloc(*const Entry, entries.len);
     var next: usize = 0;
     for ([_]bool{ false, true }) |broken| {
         for (entries) |*entry| {
             if ((entry.problem != null) != broken) continue;
-            const description = try describe(alloc, entry);
-            rows[next] = .{
-                .full = try fmt_rt.allocPrint(alloc, "/theme {s}", .{entry.name}),
-                // A file that does not load is never the theme showing,
-                // even when its name is the one in effect.
-                .description = if (entry.problem == null and std.mem.eql(u8, entry.name, current))
-                    try fmt_rt.allocPrint(alloc, "{s} · current", .{description})
-                else
-                    description,
-            };
+            ordered[next] = entry;
             next += 1;
         }
+    }
+    return ordered;
+}
+
+/// Whether `entry` is the theme showing when the theme value is `current`.
+/// A file that does not load is never the theme showing, even when its name
+/// is the one in effect.
+pub fn isCurrent(entry: *const Entry, current: []const u8) bool {
+    return entry.problem == null and std.mem.eql(u8, entry.name, current);
+}
+
+/// The rows the `/theme` menu draws, in `menuOrder`, with the current theme
+/// marked.
+fn buildRows(alloc: Allocator, entries: []const Entry, current: []const u8) ![]const mod_registry.ArgumentCompletion {
+    const ordered = try menuOrder(alloc, entries);
+    const rows = try alloc.alloc(mod_registry.ArgumentCompletion, entries.len);
+    for (ordered, rows) |entry, *row| {
+        const description = try describe(alloc, entry);
+        row.* = .{
+            .full = try fmt_rt.allocPrint(alloc, "/theme {s}", .{entry.name}),
+            .description = if (isCurrent(entry, current))
+                try fmt_rt.allocPrint(alloc, "{s} · current", .{description})
+            else
+                description,
+        };
     }
     return rows;
 }
@@ -631,6 +663,48 @@ test "a scan reads again only the files that changed, and sees added and removed
     try std.testing.expectEqual(source.Problem.not_json, third.find("a").?.problem.?);
     try std.testing.expect(third.find("b") == null);
     try std.testing.expectEqual(@as(?bool, true), third.find("c").?.light);
+}
+
+test "a folder of more theme files than the catalog lists says it left some out" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "themes");
+    var name_buf: [32]u8 = undefined;
+    for (0..max_files_per_folder) |i| {
+        var name: std.Io.Writer = .fixed(&name_buf);
+        try name.print("themes/t{d}.json", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name.buffered(), .data = "{}" });
+    }
+    const user_dir = try io_mod.dirRealpathAlloc(gpa, tmp.dir, "themes");
+    defer gpa.free(user_dir);
+
+    var full = try scan(gpa, .{ .user = user_dir }, null, null);
+    defer full.deinit();
+    try std.testing.expect(!full.capped);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "themes/one-more.json", .data = "{}" });
+    var over = try scan(gpa, .{ .user = user_dir }, &full, null);
+    defer over.deinit();
+    try std.testing.expect(over.capped);
+    try std.testing.expect(!full.sameList(&over));
+}
+
+test "the menu order puts broken files last and keeps scan order within each group" {
+    const entries = [_]Entry{
+        .{ .name = "fx", .kind = .reserved },
+        .{ .name = "a", .kind = .file, .problem = .not_json },
+        .{ .name = "b", .kind = .file, .light = false },
+        .{ .name = "c", .kind = .file, .problem = .bad_name },
+        .{ .name = "d", .kind = .file, .light = true },
+    };
+    const ordered = try menuOrder(std.testing.allocator, &entries);
+    defer std.testing.allocator.free(ordered);
+    var names: [entries.len][]const u8 = undefined;
+    for (ordered, &names) |entry, *name| name.* = entry.name;
+    try std.testing.expectEqualDeep([_][]const u8{ "fx", "b", "d", "a", "c" }, names);
 }
 
 test "mod themes follow the person's files, and a name two mods have is listed with why" {

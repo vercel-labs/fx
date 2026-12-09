@@ -666,8 +666,12 @@ test "ACP MCP parser rejects invalid remote transports" {
     );
 }
 
+/// The most bytes of an input that `fuzzParse` reads. A saved input past it
+/// reads as empty.
+const acp_mcp_servers_buffer_bytes = 4096;
+
 fn fuzzParse(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [acp_mcp_servers_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     if (parse(std.testing.allocator, buffer[0..len])) |configs| {
         var owned = configs;
@@ -805,6 +809,6 @@ test "ACP MCP parser handles fuzzed request bytes" {
     });
 }
 
-test "every saved input of the acp_mcp_servers fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").acp_mcp_servers);
+test "every saved input of the acp_mcp_servers fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_mcp_servers, acp_mcp_servers_buffer_bytes);
 }

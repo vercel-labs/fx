@@ -4634,8 +4634,12 @@ test "parseLinuxStat rejects invalid required numbers and zeros invalid cpu tick
     try std.testing.expectEqual(@as(u64, 98765), bad_ticks.start_ticks);
 }
 
+/// The most bytes of an input that `fuzzLinuxProcParsers` reads. A saved input past it
+/// reads as empty.
+const linux_proc_parse_buffer_bytes = 4096;
+
 fn fuzzLinuxProcParsers(_: void, smith: *std.testing.Smith) !void {
-    var buf: [4096]u8 = undefined;
+    var buf: [linux_proc_parse_buffer_bytes]u8 = undefined;
     const input = buf[0..smith.slice(&buf)];
 
     if (parseLinuxStat(input)) |parsed| {
@@ -4668,8 +4672,8 @@ test "Linux /proc stat and io write_bytes parsers stay bounded and valid on fuzz
     });
 }
 
-test "every saved input of the linux_proc_parse fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").linux_proc_parse);
+test "every saved input of the linux_proc_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").linux_proc_parse, linux_proc_parse_buffer_bytes);
 }
 
 test "parseLinuxStat includes waited-for child cutime and cstime in cpu_time" {

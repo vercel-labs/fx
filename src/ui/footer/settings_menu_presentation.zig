@@ -1,6 +1,7 @@
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const settings_catalog = @import("../../core/config/settings_catalog.zig");
+const model_menu_presentation = @import("model_menu_presentation.zig");
 const picker_presentation = @import("picker_presentation.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
@@ -95,7 +96,9 @@ pub fn composeSettingsMenuRow(
 }
 
 fn buildBrowseLayout(projection: SettingsMenuProjection, width: u16, max_rows: u16) Layout {
-    if (max_rows == 0) return .{};
+    // A menu with no columns draws nothing (`composeSettingsMenuRow`), so it
+    // needs no rows.
+    if (max_rows == 0 or width == 0) return .{};
     const match_count = projection.filteredItemCount();
     const selected = if (match_count == 0) 0 else projection.selected_index % match_count;
     const show_header = max_rows > 2;
@@ -183,6 +186,7 @@ fn browseBodyRowAt(projection: SettingsMenuProjection, layout: Layout, target: u
 }
 
 fn composeBrowseHeader(alloc: Allocator, projection: SettingsMenuProjection, width: u16) !std.ArrayList(u8) {
+    if (projection.models.active) return composeModelListHeader(alloc, projection, width);
     var wide: std.ArrayList(u8) = .empty;
     defer wide.deinit(alloc);
     try appendHeaderTitle(alloc, &wide, projection.filteredItemCount());
@@ -207,6 +211,26 @@ fn composeBrowseHeader(alloc: Allocator, projection: SettingsMenuProjection, wid
     compact.clearRetainingCapacity();
     try appendCategoryTab(alloc, &compact, projection.category, true);
     return cloneClipped(alloc, compact.items, width);
+}
+
+/// While the model list is open, Tab changes its provider tab, so the
+/// header names that tab where the categories were.
+fn composeModelListHeader(alloc: Allocator, projection: SettingsMenuProjection, width: u16) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    defer row.deinit(alloc);
+    try appendHeaderTitle(alloc, &row, projection.filteredItemCount());
+    try row.appendSlice(alloc, "  ");
+    try appendCategoryTab(alloc, &row, projection.category, true);
+    try row.appendSlice(alloc, "  ");
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row.appendSlice(alloc, "models  ");
+    try row.appendSlice(alloc, ui_render.reset_style);
+    try row.appendSlice(alloc, ui_render.selected_completion_style);
+    try row.appendSlice(alloc, "< ");
+    try row.appendSlice(alloc, model_menu_presentation.activeProviderLabel(projection.models));
+    try row.appendSlice(alloc, " >");
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return cloneClipped(alloc, row.items, width);
 }
 
 fn appendHeaderTitle(alloc: Allocator, row: *std.ArrayList(u8), count: usize) !void {
@@ -264,7 +288,11 @@ fn composeItemRow(
 
     var option_index: usize = 0;
     while (option_index < option_count) : (option_index += 1) {
-        if (option_index > 0) try row.appendSlice(alloc, "  ");
+        // The gap before an option stops at the row's edge, as in the
+        // compact command menu's options.
+        const before_option = display_width.visibleWidthIgnoringAnsi(row.items);
+        if (before_option >= width) break;
+        if (option_index > 0) try row.appendNTimes(alloc, ' ', @min(@as(usize, 2), @as(usize, width) - before_option));
         const option = settings_catalog.optionAt(&snapshot, item.id, option_index) orelse continue;
         const current = std.ascii.eqlIgnoreCase(option, item.value);
         try row.appendSlice(alloc, if (current) ui_render.selected_completion_style else ui_render.dim_style);
@@ -343,6 +371,8 @@ fn cloneClipped(alloc: Allocator, text: []const u8, width: u16) !std.ArrayList(u
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     try row_text.appendClipped(alloc, &row, text, width);
+    // A cut can leave a tab's style open; the next row must not draw in it.
+    try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
@@ -357,6 +387,28 @@ const test_snapshot: settings_catalog.Snapshot = .{
     .prompt_history = true,
     .sound_level = "on",
 };
+
+test "the settings header names the model list's provider tab while the list is open" {
+    const alloc = std.testing.allocator;
+    const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
+    const models = [_]model_cache_runtime.ModelMenuItem{
+        .{ .id = @constCast("anthropic/one"), .provider = "anthropic", .capabilities = .{} },
+    };
+    const projection: render_input.SettingsMenuProjection = .{
+        .active = true,
+        .snapshot = test_snapshot,
+        .models = .{ .active = true, .load_state = .ready, .items = &models },
+    };
+    var header = try composeSettingsMenuRow(alloc, projection, 0, 100, menuRowCount(projection, 100, 40));
+    defer header.deinit(alloc);
+    var grid = try vt_emulator.Grid.init(alloc, 100, 1);
+    defer grid.deinit();
+    try grid.feed(header.items);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try grid.rowTextTrimmed(1, &text);
+    try std.testing.expect(std.mem.find(u8, text.items, "[All]  models  < All >") != null);
+}
 
 test "settings menu renders each setting on one row at wide and narrow widths" {
     const alloc = std.testing.allocator;
@@ -591,4 +643,51 @@ test "settings menu renders category tabs and a flat full list through the VT" {
     text.clearRetainingCapacity();
     try grid.rowTextTrimmed(17, &text);
     try std.testing.expect(std.mem.find(u8, text.items, "Rex session names") != null);
+}
+
+test "a settings row's options never pass the row's edge" {
+    // From #4720's review: the gap before an option took no account of the
+    // row's edge, so a row whose first option ended one column before it
+    // was a column too wide.
+    const alloc = std.testing.allocator;
+    const projection: render_input.SettingsMenuProjection = .{ .active = true, .snapshot = test_snapshot };
+    var width: u16 = 1;
+    while (width <= 100) : (width += 1) {
+        const rows = menuRowCount(projection, width, 40);
+        var row_index: u16 = 0;
+        while (row_index < rows) : (row_index += 1) {
+            var row = try composeSettingsMenuRow(alloc, projection, row_index, width, rows);
+            defer row.deinit(alloc);
+            errdefer std.debug.print("width {d} row {d}: {s}\n", .{ width, row_index, row.items });
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+        }
+    }
+}
+
+test "a settings menu with no columns needs no rows" {
+    // From #4683's review: the menu measured and reserved its rows at 0
+    // columns, though it draws none.
+    const projection: render_input.SettingsMenuProjection = .{ .active = true, .snapshot = test_snapshot };
+    try std.testing.expect(menuRowCount(projection, 40, 40) > 0);
+    try std.testing.expectEqual(@as(u16, 0), menuRowCount(projection, 0, 40));
+    try std.testing.expectEqual(@as(u16, 0), visibleModelItemsForBudget(projection, 0, 40));
+}
+
+test "a settings menu header cut at the row's edge leaves no style open" {
+    // From #4803's review: the header was cut inside a tab's style with no
+    // reset after it, so on a narrow row the next row drew in that style.
+    const alloc = std.testing.allocator;
+    for (std.enums.values(settings_catalog.Category)) |category| {
+        const projection: render_input.SettingsMenuProjection = .{ .active = true, .category = category, .snapshot = test_snapshot };
+        var width: u16 = 1;
+        while (width <= 60) : (width += 1) {
+            errdefer std.debug.print("category {t} at {d} columns\n", .{ category, width });
+            var row = try composeSettingsMenuRow(alloc, projection, 0, width, menuRowCount(projection, width, 17));
+            defer row.deinit(alloc);
+            var grid = try vt_emulator.Grid.init(alloc, width, 1);
+            defer grid.deinit();
+            try grid.feed(row.items);
+            try std.testing.expect(grid.current_style.eql(.{}));
+        }
+    }
 }
