@@ -24,7 +24,7 @@ import shlex
 from collections.abc import Mapping, Sequence
 from typing import ClassVar
 
-from scripts.pgso.model import PgsoError, checked_is_file, path_error, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_file, path_error, resolved, sha256_file
 from scripts.pgso.pipeline import (
     _OUTLINED_IR_CALL,
     PipelinePaths,
@@ -108,7 +108,7 @@ def discover_tools(
     profile_runtime_triple: str,
 ) -> tuple[Tools, pathlib.Path]:
     """LLVM's linker and ELF reader from the configured root, and the profile runtime."""
-    llvm_root = clang.resolve().parent
+    llvm_root = resolved(clang, "LLVM tool").parent
     found: dict[str, pathlib.Path] = {}
     for name in ("ld.lld", "llvm-readelf"):
         candidate = llvm_root / name
@@ -120,9 +120,9 @@ def discover_tools(
             raise PgsoError(f"could not read LLVM tool: {path_error(candidate, error)}") from error
         if not usable:
             raise PgsoError(f"missing executable: {name}")
-        resolved = candidate.resolve()
-        if resolved.parent != llvm_root:
-            raise PgsoError(f"LLVM tool escapes configured root: {name}: {resolved}")
+        tool = resolved(candidate, "LLVM tool")
+        if tool.parent != llvm_root:
+            raise PgsoError(f"LLVM tool escapes configured root: {name}: {tool}")
         # Keep the name: `ld.lld` links to `lld`, which picks its linker
         # flavor from the name it was run as.
         found[name] = candidate
@@ -743,6 +743,7 @@ class Platform:
     LIBLLVM_NAME: ClassVar[str] = LIBLLVM_NAME
     CONTROL_BUILD_FLAGS: ClassVar[tuple[str, ...]] = CONTROL_BUILD_FLAGS
     STARTUP_SCENARIOS: ClassVar[tuple[str, ...]] = STARTUP_SCENARIOS
+    STARTUP_EXCLUDE_SCENARIOS: ClassVar[tuple[str, ...]] = STARTUP_SCENARIOS
     ZIG_CC_LINK_FLAGS: ClassVar[tuple[str, ...]] = ZIG_CC_LINK_FLAGS
 
     os_versions = staticmethod(os_versions)

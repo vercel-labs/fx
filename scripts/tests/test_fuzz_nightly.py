@@ -338,8 +338,8 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertEqual(2, len(runner.calls))
 
     def test_a_build_whose_test_ran_nothing_is_missing_test(self) -> None:
-        # A test that returns before it fuzzes exits 0 with an empty report
-        # and leaves the run counts as they were, here one an earlier run left.
+        # A test that skips in fuzz mode (`error.SkipZigTest`) and never runs
+        # leaves the run counts as they were, here one an earlier run left.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             add_runs(root / ".zig-cache", 5)
@@ -483,9 +483,8 @@ class DebugFuzzCheckTests(unittest.TestCase):
         # Old workflow step only checked returncode == 0 and would pass here.
         self.assertEqual(0, outcome.returncode)
 
-        status, _ = check_debug_fuzz(
-            TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            status, _ = check_debug_fuzz(TARGET, pathlib.Path(tmp), iterations=1000, runner=lambda *_: outcome)
 
         self.assertEqual("failure", status)
 
@@ -494,9 +493,13 @@ class DebugFuzzCheckTests(unittest.TestCase):
         # Old workflow step only checked returncode == 0 and would pass here.
         self.assertEqual(0, outcome.returncode)
 
-        status, _ = check_debug_fuzz(
-            TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
-        )
+        # The test ran, so only the report, which names no test, decides.
+        def runner(command, cwd, timeout):
+            add_runs(cwd / ".zig-cache", 1000)
+            return outcome
+
+        with tempfile.TemporaryDirectory() as tmp:
+            status, _ = check_debug_fuzz(TARGET, pathlib.Path(tmp), iterations=1000, runner=runner)
 
         self.assertEqual("missing-test", status)
 
@@ -571,6 +574,8 @@ class DebugFuzzCheckTests(unittest.TestCase):
                 "run_process",
                 return_value=Outcome("Build Summary: 1/1\n", 0),
             ),
+            # No run counts change, so the check reads none from this checkout.
+            mock.patch.object(fuzz_nightly, "run_counts", return_value={}),
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):

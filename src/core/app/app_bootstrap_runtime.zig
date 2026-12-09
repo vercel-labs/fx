@@ -513,6 +513,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
                 // Own theme protocol bytes even under FX_THEME; probing stays gated.
                 app.terminal_input_runtime.terminal_theme_monitor.start();
+                // tmux answers the color-scheme report from its pane's
+                // background, which fx's own OSC 11 sets.
+                app.terminal_input_runtime.terminal_theme_monitor.report_follows_background = shared_io.getenv("TMUX") != null;
                 if (startup.theme_monitor_enabled) {
                     app.terminal.enableThemeNotifications() catch |err| {
                         debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});

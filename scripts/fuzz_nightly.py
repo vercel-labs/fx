@@ -182,9 +182,7 @@ def classify(outcome: Outcome, test: str, *, ran: bool) -> str:
     comes from Zig 0.17's build runner (`lib/compiler/Maker/Step/Run.zig`,
     `FuzzTestRunner.listen`), which stops reading the test process once its
     stderr ends, so the message that names the test can be left unread when
-    the process exits right after it sends it, as a one-iteration run can. A
-    test that returns before it fuzzes leaves the same empty report, but runs
-    nothing."""
+    the process exits right after it sends it, as a one-iteration run can."""
     if outcome.returncode is None:
         return STATUS_HANG
     lines = outcome.output.splitlines()

@@ -489,9 +489,7 @@ pub const Auth = struct {
                 a.revoke_key = 0;
             };
         };
-        a.dropTokens();
-        a.rejection_status = 0;
-        a.refusal = null;
+        a.forgetLogin();
         try a.actions.append(a.gpa, .save);
         try a.stepFlow(.signed_out);
         try a.stepGate(.signed_out);
@@ -501,9 +499,7 @@ pub const Auth = struct {
     /// nothing is revoked and nothing is saved, so the login the store holds
     /// stays as it was. Registrations stay.
     pub fn discardLogin(a: *Auth) Error!void {
-        a.dropTokens();
-        a.rejection_status = 0;
-        a.refusal = null;
+        a.forgetLogin();
         try a.stepFlow(.signed_out);
         try a.stepGate(.signed_out);
     }
@@ -601,7 +597,7 @@ pub const Auth = struct {
             .authorize => |mask| try a.authorize(mask),
             .redeem => try a.redeem(),
             .drop_token => {
-                a.dropTokens();
+                a.forgetLogin();
                 try a.actions.append(a.gpa, .save);
                 try a.stepGate(.signed_out);
             },
@@ -907,6 +903,17 @@ pub const Auth = struct {
         a.skew_ms = if (lifetime_ms) |ms| @min(30_000, @divTrunc(ms, 2)) else 30_000;
     }
 
+    /// Forgets the login: its tokens, the refusal and the 401 that ended it,
+    /// and that a sign-in was asked for, so with no login the next 401 asks
+    /// for one again. A sign-out, a discarded login, and an issuer change
+    /// all end the login this way.
+    fn forgetLogin(a: *Auth) void {
+        a.dropTokens();
+        a.rejection_status = 0;
+        a.refusal = null;
+        a.announced = .none;
+    }
+
     fn dropTokens(a: *Auth) void {
         free(a.gpa, &a.access);
         free(a.gpa, &a.bearer);
@@ -1200,11 +1207,57 @@ test "a sign-out, or a discarded login, forgets the refused refresh before it" {
         try testing.expectEqual(@as(?oauth.Refusal, null), a.lastRefusal());
         // A 401 after it, to a request that carried no login, asks for a sign-in with no refusal named.
         a.actions.clearRetainingCapacity();
-        a.announced = .none;
         try a.announce(false);
         const asked = neededSignIn(&a) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(?oauth.Refusal, null), asked.refused);
     }
+}
+
+test "a sign-in at a new authorization server forgets the refused refresh and the 401 of the login before it" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true, .client_id = "c1" }, null);
+    defer a.deinit();
+    const saved = "{\"access\":\"at1\",\"refresh\":\"rt-1\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    try testing.expect(try a.restore(saved));
+    // The server refuses the token, and the authorization server then refuses its refresh.
+    try a.beforeSend(1);
+    _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
+    a.refresh_due = false;
+    a.refresh_key = a.newKey();
+    _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+    try testing.expect(a.lastRefusal() != null);
+    try testing.expect(a.rejection_status != 0);
+    // The login came from one authorization server; the next sign-in finds another, so the old tokens go.
+    const old = try a.internIssuer("https://as-old.example");
+    const new = try a.internIssuer("https://as-new.example");
+    a.flow.token_issuer = old;
+    a.flow.phase = .discovering;
+    a.prm = .{ .resource = "http://127.0.0.1:9/mcp", .issuer = "https://as-new.example", .scopes = null };
+    a.meta = .{
+        .issuer = "https://as-new.example",
+        .authorization_endpoint = "https://as-new.example/authorize",
+        .token_endpoint = "https://as-new.example/token",
+        .registration_endpoint = null,
+        .revocation_endpoint = null,
+        .iss_supported = false,
+        .cimd_supported = false,
+        .auth_methods = null,
+        .scopes = null,
+    };
+    try a.stepFlow(.{ .discovered = .{ .issuer = new, .scopes = 0 } });
+    try testing.expectEqual(@as(u8, 0), a.flow.token_issuer);
+    try testing.expectEqual(@as(?oauth.Refusal, null), a.lastRefusal());
+    try testing.expectEqual(@as(?Rejected, null), a.rejection());
+    // A 401 after it, to a request that carried no login, asks for a sign-in with no refusal named.
+    a.actions.clearRetainingCapacity();
+    try a.announce(false);
+    const asked = neededSignIn(&a) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?oauth.Refusal, null), asked.refused);
+    try testing.expectEqual(@as(?Rejected, null), asked.rejected);
 }
 
 test "a saved skew or expiry at the edge of i64 saturates the expiry check instead of overflowing" {
@@ -1457,6 +1510,39 @@ test "a login that asked for more scopes and then drops asks for a sign-in again
     try a.announce(false);
     try a.announce(true);
     try testing.expect(neededSignIn(&a) == null);
+}
+
+test "a sign-out, or a discarded login, after a drop asks for a sign-in again at the next 401" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const login = "{\"access\":\"at\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://as/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    var key: u64 = 0;
+    for ([_]bool{ false, true }) |discard| {
+        try testing.expect(try a.restore(login));
+        // The token stops working and its refresh is refused: the drop asks for a sign-in.
+        key += 1;
+        try a.beforeSend(key);
+        a.actions.clearRetainingCapacity();
+        _ = try a.ended(key, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
+        a.refresh_due = false;
+        a.refresh_key = a.newKey();
+        _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+        try testing.expect(neededSignIn(&a) != null);
+        if (discard) try a.discardLogin() else try a.signOut();
+        // The next request goes out with no login, and its 401 asks for a sign-in again.
+        a.actions.clearRetainingCapacity();
+        key += 1;
+        try a.beforeSend(key);
+        _ = try a.ended(key, .{ .rejected = .{ .status = 401, .challenge = "Bearer" } });
+        const asked = neededSignIn(&a) orelse return error.TestUnexpectedResult;
+        try testing.expect(!asked.step_up);
+        try testing.expectEqual(@as(?oauth.Refusal, null), asked.refused);
+    }
 }
 
 test "a saved credential whose endpoints discovery may not reach is ignored" {

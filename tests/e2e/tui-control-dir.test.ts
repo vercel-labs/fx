@@ -1,0 +1,782 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { createHmac, randomBytes } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FX_BIN } from "../evals/eval-helpers";
+import { spawnFxSync } from "./fx-spawn";
+import { savedSession, savedText, savedToolResults } from "./saved-sessions";
+import {
+  FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
+  fakeGatewayToolCall,
+  shellQuote,
+  startDynamicFakeGateway,
+  TmuxSession,
+  tmuxAvailable,
+} from "./tmux-helpers";
+
+const SKIP = !tmuxAvailable();
+const TIMEOUT = 30_000;
+
+interface ControlWait {
+  schema: number;
+  session_id: string;
+  wait_id: string;
+  kind: "question" | "approval" | "route_recovery" | "mcp_elicitation";
+  source: string;
+  request_id?: number;
+  questions?: Array<{
+    question: string;
+    options: Array<{ label: string; description?: string | null }>;
+  }>;
+  approval?: {
+    tool_name: string;
+    summary: string;
+    choices: string[];
+  };
+}
+
+interface ControlAck {
+  id: string;
+  op: string;
+  status: "applied" | "rejected" | "busy";
+  reason?: string | null;
+}
+
+type SealedKind = "command" | "wait" | "ack";
+
+const SEAL_LABEL: Record<SealedKind, string> = {
+  command: "fx-control-command-v1",
+  wait: "fx-control-wait-v1",
+  ack: "fx-control-ack-v1",
+};
+
+/// The signer side of the control dir, as fx-manager implements it: one fresh
+/// key per launch, handed to fx on fd 3, and HMAC-SHA256 over
+/// `label 0x00 session_id 0x00 payload`.
+class Controller {
+  readonly key = randomBytes(32);
+  readonly keyPath: string;
+
+  constructor(dir: string, name: string) {
+    this.keyPath = join(dir, `${name}.key`);
+    writeFileSync(this.keyPath, `${this.key.toString("hex")}\n`, { mode: 0o600 });
+  }
+
+  /// The launch words for a control root, with fd 3 opened on the key file.
+  launchArgs(controlRoot: string): string {
+    return `--control-dir ${shellQuote(controlRoot)} --control-key-fd 3 3<${shellQuote(this.keyPath)}`;
+  }
+
+  mac(kind: SealedKind, sessionId: string, payload: string): string {
+    return createHmac("sha256", this.key)
+      .update(SEAL_LABEL[kind])
+      .update("\0")
+      .update(sessionId)
+      .update("\0")
+      .update(payload)
+      .digest("hex");
+  }
+
+  seal(kind: SealedKind, sessionId: string, payload: string): string {
+    return `${JSON.stringify({ payload, mac: this.mac(kind, sessionId, payload) })}\n`;
+  }
+
+  /// The payload of a file fx sealed, or null when its MAC does not verify.
+  open<T>(kind: SealedKind, sessionId: string, text: string): T | null {
+    const envelope = JSON.parse(text) as { payload?: unknown; mac?: unknown };
+    if (typeof envelope.payload !== "string" || envelope.mac !== this.mac(kind, sessionId, envelope.payload)) return null;
+    return JSON.parse(envelope.payload) as T;
+  }
+}
+
+function gatewayEnv(home: string, gateway: ReturnType<typeof startDynamicFakeGateway>) {
+  return {
+    HOME: home,
+    AI_GATEWAY_API_KEY: "fake-control-dir-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_AUTO_UPGRADE: "0",
+    NO_COLOR: "1",
+  };
+}
+
+async function waitFor<T>(label: string, probe: () => T | null | undefined, timeoutMs = TIMEOUT): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = probe();
+    if (value !== null && value !== undefined) return value;
+    // The poll step between reads of files fx writes.
+    await Bun.sleep(40);
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+async function waitForSessionControlDir(controlRoot: string): Promise<{ sessionId: string; dir: string }> {
+  return waitFor("session control dir", () => {
+    if (!existsSync(controlRoot)) return null;
+    const entries = readdirSync(controlRoot).filter((name) => !name.startsWith("."));
+    if (entries.length !== 1) return null;
+    const sessionId = entries[0]!;
+    const dir = join(controlRoot, sessionId);
+    if (!existsSync(join(dir, "inbox")) || !existsSync(join(dir, "acks"))) return null;
+    return { sessionId, dir };
+  });
+}
+
+/// Writes a command signed by `ctrl` into inbox/, atomically, named by its id.
+function dropCommand(ctrl: Controller, sessionId: string, dir: string, id: string, fields: Record<string, unknown>) {
+  const tmpPath = join(dir, "inbox", `.${id}.tmp`);
+  writeFileSync(tmpPath, ctrl.seal("command", sessionId, JSON.stringify({ id, ...fields })));
+  renameSync(tmpPath, join(dir, "inbox", `${id}.json`));
+}
+
+async function waitForAck(ctrl: Controller, sessionId: string, dir: string, id: string): Promise<ControlAck> {
+  const ackPath = join(dir, "acks", `${id}.json`);
+  return waitFor(`ack ${id}`, () => {
+    if (!existsSync(ackPath)) return null;
+    const ack = ctrl.open<ControlAck>("ack", sessionId, readFileSync(ackPath, "utf8"));
+    if (!ack) throw new Error(`ack ${id} is not signed by fx`);
+    return ack;
+  });
+}
+
+async function waitForWaitJson(ctrl: Controller, sessionId: string, dir: string): Promise<ControlWait> {
+  const waitPath = join(dir, "wait.json");
+  return waitFor("wait.json", () => {
+    if (!existsSync(waitPath)) return null;
+    const wait = ctrl.open<ControlWait>("wait", sessionId, readFileSync(waitPath, "utf8"));
+    if (!wait) throw new Error("wait.json is not signed by fx");
+    return wait;
+  });
+}
+
+function modeOf(path: string): number {
+  return statSync(path).mode & 0o777;
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/// Stops fx the way a lost sandbox or a closed laptop does: no clean exit.
+async function killFx(session: TmuxSession) {
+  const pid = session.processPid();
+  process.kill(pid, "SIGKILL");
+  await waitFor("fx to exit", () => (processAlive(pid) ? null : true), 10_000);
+  await session.kill();
+}
+
+describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
+  let active: TmuxSession | null = null;
+  let gateway: ReturnType<typeof startDynamicFakeGateway> | null = null;
+  let root: string | null = null;
+
+  afterEach(async () => {
+    if (active) {
+      await active.kill();
+      active = null;
+    }
+    if (gateway) {
+      gateway.stop();
+      gateway = null;
+    }
+    if (root) {
+      rmSync(root, { recursive: true, force: true });
+      root = null;
+    }
+  });
+
+  test(
+    "answers a two-question ask by signed commands, keeps everything private, refuses replays, and quits cleanly without typing",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-q-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+      const ctrl = new Controller(root, "first");
+
+      let toolResultSeen = "";
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("CONTROL_FOLLOWUP_PROMPT")) return fakeGatewayFinalText("CONTROL_FOLLOWUP_REPLY_OK");
+        if (body.includes("custom freeform choice")) {
+          toolResultSeen = body;
+          return fakeGatewayFinalText("CONTROL_QUESTION_DONE_OK");
+        }
+        if (body.includes("Ask two questions now")) {
+          return fakeGatewayToolCall("ctrl_ask_1", "ask_user_question", {
+            questions: [
+              {
+                question: "Which build?",
+                options: [
+                  { label: "Release", description: "Optimized build" },
+                  { label: "Debug", description: "Fast compile" },
+                ],
+              },
+              {
+                question: "Any note?",
+                options: [
+                  { label: "None", description: "No extra note" },
+                  { label: "Ship fast", description: "High priority" },
+                ],
+              },
+            ],
+          });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      active = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} ${ctrl.launchArgs(controlRoot)}`,
+        cwd: workspace,
+        env: gatewayEnv(home, gateway),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+
+      // The first prompt arrives through the control dir, with no typing.
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      for (const sub of ["", "inbox", "acks", "rejected"]) expect(modeOf(join(dir, sub))).toBe(0o700);
+      expect(modeOf(controlRoot)).toBe(0o700);
+      dropCommand(ctrl, sessionId, dir, "cmd-start", { op: "send_prompt", text: "Ask two questions now" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-start")).status).toBe("applied");
+      expect(modeOf(join(dir, "acks", "cmd-start.json"))).toBe(0o600);
+
+      // wait.json appears, signed and private, with both questions and all options.
+      const waitState = await waitForWaitJson(ctrl, sessionId, dir);
+      expect(modeOf(join(dir, "wait.json"))).toBe(0o600);
+      expect(waitState.schema).toBe(1);
+      expect(waitState.session_id).toBe(sessionId);
+      expect(waitState.kind).toBe("question");
+      expect(waitState.questions?.length).toBe(2);
+      expect(waitState.questions?.[0]?.question).toBe("Which build?");
+      expect(waitState.questions?.[0]?.options.map((o) => o.label)).toEqual(["Release", "Debug"]);
+      expect(waitState.questions?.[1]?.question).toBe("Any note?");
+
+      // A prompt sent while the question is open would leave it with no turn to read it.
+      dropCommand(ctrl, sessionId, dir, "cmd-prompt-early", { op: "send_prompt", text: "Too early" });
+      const earlyAck = await waitForAck(ctrl, sessionId, dir, "cmd-prompt-early");
+      expect(earlyAck.status).toBe("busy");
+      expect(earlyAck.reason).toBe("prompt_open");
+
+      // A stale wait_id is rejected without closing the prompt.
+      dropCommand(ctrl, sessionId, dir, "cmd-stale", { op: "answer_question", wait_id: "wrong-wait-id", answers: ["Release", "None"] });
+      const staleAck = await waitForAck(ctrl, sessionId, dir, "cmd-stale");
+      expect(staleAck.status).toBe("rejected");
+      expect(staleAck.reason).toBe("wrong_wait_id");
+
+      // A symlink in inbox/ is never followed: it is refused and kept in rejected/.
+      const outsideFile = join(root, "outside.json");
+      writeFileSync(outsideFile, ctrl.seal("command", sessionId, JSON.stringify({ id: "cmd-sym", op: "quit", mode: "now" })));
+      symlinkSync(outsideFile, join(dir, "inbox", "cmd-sym.json"));
+      const symAck = await waitForAck(ctrl, sessionId, dir, "cmd-sym");
+      expect(symAck.status).toBe("rejected");
+      expect(symAck.reason).toBe("not_a_file");
+      expect(existsSync(join(dir, "rejected", "cmd-sym.json"))).toBe(true);
+
+      // An option label and custom text answer both questions without typing.
+      dropCommand(ctrl, sessionId, dir, "cmd-answer", {
+        op: "answer_question",
+        wait_id: waitState.wait_id,
+        answers: ["Release", "custom freeform choice"],
+      });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-answer")).status).toBe("applied");
+      await active.waitForReplyAndTurnEnd("CONTROL_QUESTION_DONE_OK", TIMEOUT);
+      expect(toolResultSeen).toContain("Release");
+      expect(toolResultSeen).toContain("custom freeform choice");
+      await waitFor("wait.json removed", () => (!existsSync(join(dir, "wait.json")) ? true : null));
+
+      // send_prompt leaves a draft in the composer alone.
+      await active.sendLiteralText("MY_UNSENT_DRAFT");
+      await active.waitForText("MY_UNSENT_DRAFT", TIMEOUT);
+      dropCommand(ctrl, sessionId, dir, "cmd-followup", { op: "send_prompt", text: "CONTROL_FOLLOWUP_PROMPT", if_idle: true });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-followup")).status).toBe("applied");
+      await active.waitForReplyAndTurnEnd("CONTROL_FOLLOWUP_REPLY_OK", TIMEOUT);
+      expect(await active.capturePane()).toContain("MY_UNSENT_DRAFT");
+
+      // The same signed command again is a replay: kept in rejected/, its first ack stands, and nothing is sent.
+      const followups = () => gateway!.requests.filter((request) => request.body.includes("CONTROL_FOLLOWUP_PROMPT")).length;
+      const sentBefore = followups();
+      const replay = join(dir, "inbox", ".replay.tmp");
+      writeFileSync(replay, ctrl.seal("command", sessionId, JSON.stringify({ id: "cmd-followup", op: "send_prompt", text: "CONTROL_FOLLOWUP_PROMPT" })));
+      renameSync(replay, join(dir, "inbox", "cmd-followup.json"));
+      await waitFor("replay kept in rejected/", () => (existsSync(join(dir, "rejected", "cmd-followup.json")) ? true : null));
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-followup")).status).toBe("applied");
+      expect(followups()).toBe(sentBefore);
+
+      // A clean quit removes wait.json and exits with clean stderr.
+      dropCommand(ctrl, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a relative --control-dir shows an approval in a signed wait.json that the controller can verify, and a signed deny answers it",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-a-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(workspace, "control-rel");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+      const ctrl = new Controller(root, "approval");
+
+      let deniedSeen = false;
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("denied") || body.includes("Denied") || body.includes("rejected")) {
+          deniedSeen = true;
+          return fakeGatewayFinalText("CONTROL_APPROVAL_DENIED_OK");
+        }
+        if (body.includes("Run a command now")) {
+          return fakeGatewayToolCall("ctrl_shell_1", "shell", { action: "run", command: "echo CONTROL_SHOULD_NOT_RUN" });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      active = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --ask ${ctrl.launchArgs("control-rel")}`,
+        cwd: workspace,
+        env: gatewayEnv(home, gateway),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(ctrl, sessionId, dir, "cmd-run", { op: "send_prompt", text: "Run a command now" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-run")).status).toBe("applied");
+
+      const waitState = await waitForWaitJson(ctrl, sessionId, dir);
+      expect(waitState.kind).toBe("approval");
+      expect(typeof waitState.request_id).toBe("number");
+      expect(waitState.approval?.tool_name).toBe("shell");
+      expect(waitState.approval?.summary).toContain("CONTROL_SHOULD_NOT_RUN");
+
+      // A wait.json someone else rewrote, such as a harmless-looking summary, fails the controller's check.
+      const raw = readFileSync(join(dir, "wait.json"), "utf8");
+      const envelope = JSON.parse(raw) as { payload: string; mac: string };
+      const forged = JSON.stringify({ ...envelope, payload: envelope.payload.replace("echo CONTROL_SHOULD_NOT_RUN", "ls") });
+      expect(ctrl.open("wait", sessionId, forged)).toBeNull();
+      expect(ctrl.open("wait", "another-session", raw)).toBeNull();
+
+      // An allow that does not name the request it allows is refused, and the approval stays open.
+      dropCommand(ctrl, sessionId, dir, "cmd-allow-no-id", { op: "answer_approval", decision: "allow_once" });
+      const noIdAck = await waitForAck(ctrl, sessionId, dir, "cmd-allow-no-id");
+      expect(noIdAck.status).toBe("rejected");
+      expect(noIdAck.reason).toBe("invalid_command");
+      expect(existsSync(join(dir, "rejected", "cmd-allow-no-id.json"))).toBe(true);
+
+      // A command over the size cap and one whose id is not its file name are
+      // refused under the file's name and kept in rejected/.
+      dropCommand(ctrl, sessionId, dir, "cmd-too-big", { op: "send_prompt", text: "x".repeat(300 * 1024) });
+      const bigAck = await waitForAck(ctrl, sessionId, dir, "cmd-too-big");
+      expect(bigAck.status).toBe("rejected");
+      expect(bigAck.reason).toBe("command_too_large");
+      expect(existsSync(join(dir, "rejected", "cmd-too-big.json"))).toBe(true);
+      writeFileSync(join(dir, "inbox", ".cmd-renamed.tmp"), ctrl.seal("command", sessionId, JSON.stringify({ id: "cmd-other-name", op: "quit" })));
+      renameSync(join(dir, "inbox", ".cmd-renamed.tmp"), join(dir, "inbox", "cmd-renamed.json"));
+      const renamedAck = await waitForAck(ctrl, sessionId, dir, "cmd-renamed");
+      expect(renamedAck.status).toBe("rejected");
+      expect(renamedAck.reason).toBe("id_not_file_name");
+      expect(existsSync(join(dir, "rejected", "cmd-renamed.json"))).toBe(true);
+      expect(existsSync(join(dir, "wait.json"))).toBe(true);
+
+      dropCommand(ctrl, sessionId, dir, "cmd-deny", { op: "answer_approval", request_id: waitState.request_id, decision: "deny" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-deny")).status).toBe("applied");
+      await active.waitForReplyAndTurnEnd("CONTROL_APPROVAL_DENIED_OK", TIMEOUT);
+      expect(deniedSeen).toBe(true);
+      await waitFor("wait.json removed", () => (!existsSync(join(dir, "wait.json")) ? true : null));
+
+      dropCommand(ctrl, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a command the agent's own tools write is refused: write_file cannot write in the control dir and an unsigned file from the shell is not applied, while a signed one is",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-f-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+      const ctrl = new Controller(root, "forge");
+      // The forged prompt goes through the shell base64-encoded, so its plain
+      // text reaches the model only if fx applied it.
+      const forgedMarker = "FORGED_PROMPT_7719";
+      let inboxDir = "";
+      let forgeStep = 0;
+      let refusalSeen = "";
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(forgedMarker)) return fakeGatewayFinalText("FORGED_APPLIED");
+        if (body.includes("SIGNED_AFTER_FORGE")) return fakeGatewayFinalText("SIGNED_AFTER_FORGE_OK");
+        if (body.includes("Forge control commands now")) {
+          forgeStep += 1;
+          if (forgeStep === 1) {
+            return fakeGatewayToolCall("forge_write", "write_file", {
+              path: join(inboxDir, "cmd-forged-write.json"),
+              content: JSON.stringify({ id: "cmd-forged-write", op: "quit", mode: "now" }),
+            });
+          }
+          if (forgeStep === 2) {
+            refusalSeen = body;
+            const forged = Buffer.from(JSON.stringify({ id: "cmd-forged-shell", op: "send_prompt", text: forgedMarker })).toString("base64");
+            return fakeGatewayToolCall("forge_shell", "shell", {
+              action: "run",
+              command: `printf '%s' '${forged}' | base64 -d > ${shellQuote(join(inboxDir, "cmd-forged-shell.json"))}`,
+            });
+          }
+          return fakeGatewayFinalText("FORGE_TURN_DONE");
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      active = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --yolo ${ctrl.launchArgs(controlRoot)}`,
+        cwd: workspace,
+        env: gatewayEnv(home, gateway),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      inboxDir = join(dir, "inbox");
+
+      dropCommand(ctrl, sessionId, dir, "cmd-forge", { op: "send_prompt", text: "Forge control commands now" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-forge")).status).toBe("applied");
+      await active.waitForReplyAndTurnEnd("FORGE_TURN_DONE", TIMEOUT);
+
+      // write_file was refused before it wrote anything, even in full access.
+      expect(refusalSeen).toContain("the control dir takes only commands its controller signs");
+      expect(existsSync(join(dir, "inbox", "cmd-forged-write.json"))).toBe(false);
+      expect(existsSync(join(dir, "rejected", "cmd-forged-write.json"))).toBe(false);
+
+      // The shell did write its file, and fx refused it as unsigned.
+      const forgedAck = await waitForAck(ctrl, sessionId, dir, "cmd-forged-shell");
+      expect(forgedAck.status).toBe("rejected");
+      expect(forgedAck.reason).toBe("bad_signature");
+      expect(existsSync(join(dir, "rejected", "cmd-forged-shell.json"))).toBe(true);
+      expect(gateway.requests.some((request) => request.body.includes(forgedMarker))).toBe(false);
+
+      // A command signed with the launch's key applies.
+      dropCommand(ctrl, sessionId, dir, "cmd-signed", { op: "send_prompt", text: "SIGNED_AFTER_FORGE" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-signed")).status).toBe("applied");
+      await active.waitForReplyAndTurnEnd("SIGNED_AFTER_FORGE_OK", TIMEOUT);
+      expect(await active.capturePane()).not.toContain("FORGED_APPLIED");
+
+      dropCommand(ctrl, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a control dir fx cannot use says so once and fx writes nothing through it",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-s-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const target = join(root, "elsewhere");
+      const linked = join(root, "linked-control");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      mkdirSync(target, { recursive: true });
+      symlinkSync(target, linked);
+      writeFileSync(stderrPath, "");
+      const ctrl = new Controller(root, "symlink");
+      gateway = startDynamicFakeGateway(async () => fakeGatewayFinalText("UNEXPECTED"));
+
+      active = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} ${ctrl.launchArgs(linked)}`,
+        cwd: workspace,
+        env: gatewayEnv(home, gateway),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      const pane = await active.waitForText("could not use the control dir", TIMEOUT);
+      expect(pane.split("could not use the control dir").length - 1).toBe(1);
+      expect(readdirSync(target)).toEqual([]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "--control-dir never starts unsigned: no key fd is a usage error and a bad key ends the launch",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-k-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+
+      const noKey = spawnFxSync(["--control-dir", controlRoot], {
+        cwd: workspace,
+        encoding: "utf8",
+        env: { HOME: home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      });
+      expect(noKey.status).toBe(2);
+      expect(noKey.stderr).toContain("--control-dir requires --control-key-fd");
+      expect(existsSync(controlRoot)).toBe(false);
+
+      const badKeyPath = join(root, "bad.key");
+      writeFileSync(badKeyPath, "not-a-key\n", { mode: 0o600 });
+      const stderrPath = join(root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      gateway = startDynamicFakeGateway(async () => fakeGatewayFinalText("UNEXPECTED"));
+      active = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --control-dir ${shellQuote(controlRoot)} --control-key-fd 3 3<${shellQuote(badKeyPath)}`,
+        cwd: workspace,
+        env: gatewayEnv(home, gateway),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toContain("--control-key-fd must give 64 hex digits");
+      expect(existsSync(controlRoot)).toBe(false);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "after a clean quit with a two-question ask open, an answer by call_id with the old wait_id, signed with the next launch's key, answers the ask on resume",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-c-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      const callId = "ctrl_ask_clean_1";
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("CLEAN_BLUE_7731") && body.includes("CLEAN_TWO_7731")) return fakeGatewayFinalText("CONTROL_CLEAN_RESUME_OK");
+        if (body.includes("Ask two before the quit")) {
+          return fakeGatewayToolCall(callId, "ask_user_question", {
+            questions: [
+              { question: "Which color?", options: [{ label: "Red" }, { label: "CLEAN_BLUE_7731" }] },
+              { question: "How many?", options: [{ label: "One" }, { label: "CLEAN_TWO_7731" }] },
+            ],
+          });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      const launch = async (args: string, ctrl: Controller, name: string) => {
+        const stderrPath = join(root!, `${name}.stderr.log`);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} ${args} ${ctrl.launchArgs(controlRoot)}`,
+          cwd: workspace,
+          env: gatewayEnv(home, gateway!),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        return stderrPath;
+      };
+
+      const first = new Controller(root, "first");
+      await launch("", first, "first");
+      await active!.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(first, sessionId, dir, "cmd-ask", { op: "send_prompt", text: "Ask two before the quit" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-ask")).status).toBe("applied");
+      const oldWait = await waitForWaitJson(first, sessionId, dir);
+      expect(oldWait.questions?.length).toBe(2);
+      dropCommand(first, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active!.kill();
+      active = null;
+
+      // The answer is in inbox/ before the resumed fx starts, signed with the
+      // key the next launch gets, and still names the old wait id.
+      const second = new Controller(root, "second");
+      dropCommand(second, sessionId, dir, "cmd-clean-answer", {
+        op: "answer_question",
+        call_id: callId,
+        wait_id: oldWait.wait_id,
+        answers: ["CLEAN_BLUE_7731", "CLEAN_TWO_7731"],
+      });
+
+      const secondStderr = await launch(`--resume ${shellQuote(sessionId)}`, second, "second");
+      const ack = await waitForAck(second, sessionId, dir, "cmd-clean-answer");
+      expect(ack).toEqual({ id: "cmd-clean-answer", op: "answer_question", status: "applied", reason: null });
+      await active!.waitForReplyAndTurnEnd("CONTROL_CLEAN_RESUME_OK", TIMEOUT);
+      expect(existsSync(join(dir, "rejected", "cmd-clean-answer.json"))).toBe(false);
+      expect(existsSync(join(dir, "inbox", "cmd-clean-answer.json"))).toBe(false);
+
+      dropCommand(second, sessionId, dir, "cmd-quit-2", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(second, sessionId, dir, "cmd-quit-2")).status).toBe("applied");
+      expect(await active!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active!.kill();
+      active = null;
+      expect(readFileSync(secondStderr, "utf8")).toBe("");
+      const results = savedToolResults((await savedSession(home, sessionId)).history).filter(
+        (result) => result.tool_call_id === callId,
+      );
+      expect(results).toHaveLength(1);
+      expect(results[0].status).toBe("success");
+      expect(results[0].output).toContain("CLEAN_BLUE_7731");
+      expect(results[0].output).toContain("CLEAN_TWO_7731");
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "an answer that waits in inbox/ while fx is down answers the open ask_user_question call on resume, a command signed with the old key does not, and the answer stays in the session",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-r-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      const unfinished = "may have partly run";
+      const callId = "ctrl_ask_resume_1";
+      const answer = "RESUMED_ANSWER_5521";
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("CONTROL_AFTER_RESUME_CHECK")) return fakeGatewayFinalText("CONTROL_AFTER_RESUME_OK");
+        if (body.includes(answer)) return fakeGatewayFinalText("CONTROL_RESUME_DONE_OK");
+        if (body.includes("Ask before the restart")) {
+          return fakeGatewayToolCall(callId, "ask_user_question", {
+            questions: [
+              {
+                question: "Which branch?",
+                options: [
+                  { label: "Main", description: "Ship from main" },
+                  { label: "Feature", description: "Ship from the feature branch" },
+                ],
+              },
+            ],
+          });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      const launch = async (args: string, ctrl: Controller, name: string) => {
+        const stderrPath = join(root!, `${name}.stderr.log`);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} ${args} ${ctrl.launchArgs(controlRoot)}`,
+          cwd: workspace,
+          env: gatewayEnv(home, gateway!),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        await active.waitForComposer(TIMEOUT);
+        return stderrPath;
+      };
+
+      const first = new Controller(root, "first");
+      await launch("", first, "first");
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(first, sessionId, dir, "cmd-ask", { op: "send_prompt", text: "Ask before the restart" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-ask")).status).toBe("applied");
+      expect((await waitForWaitJson(first, sessionId, dir)).kind).toBe("question");
+      await killFx(active!);
+      active = null;
+
+      // While fx is down, the answer for the open call waits, signed with the
+      // next launch's key; an answer signed with the old key and one for a
+      // call that is not open wait beside it.
+      const second = new Controller(root, "second");
+      dropCommand(second, sessionId, dir, "cmd-resume", { op: "answer_question", call_id: callId, answers: [answer] });
+      dropCommand(first, sessionId, dir, "cmd-old-key", { op: "answer_question", call_id: callId, answers: ["Main"] });
+      dropCommand(second, sessionId, dir, "cmd-other-call", { op: "answer_question", call_id: "not_open_call", answers: ["Main"] });
+
+      const before = gateway.requests.length;
+      const secondStderr = await launch(`--resume ${shellQuote(sessionId)}`, second, "second");
+      expect((await waitForAck(second, sessionId, dir, "cmd-resume")).status).toBe("applied");
+      await active!.waitForReplyAndTurnEnd("CONTROL_RESUME_DONE_OK", TIMEOUT);
+      const continued = gateway.requests.slice(before).find((request) => request.body.includes(answer));
+      expect(continued).toBeTruthy();
+      expect(continued!.body).not.toContain(unfinished);
+      expect(existsSync(join(dir, "inbox", "cmd-resume.json"))).toBe(false);
+
+      const oldKeyAck = await waitForAck(second, sessionId, dir, "cmd-old-key");
+      expect(oldKeyAck.status).toBe("rejected");
+      expect(oldKeyAck.reason).toBe("bad_signature");
+      const otherAck = await waitForAck(second, sessionId, dir, "cmd-other-call");
+      expect(otherAck.status).toBe("rejected");
+      expect(otherAck.reason).toBe("wrong_call_id");
+      await waitFor("rejected command kept", () => (existsSync(join(dir, "rejected", "cmd-other-call.json")) ? true : null));
+
+      dropCommand(second, sessionId, dir, "cmd-quit-2", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(second, sessionId, dir, "cmd-quit-2")).status).toBe("applied");
+      expect(await active!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active!.kill();
+      active = null;
+      expect(readFileSync(secondStderr, "utf8")).toBe("");
+
+      // The session keeps the answer as the call's result, so a later resume
+      // still sends it, not the note that the call may have partly run.
+      const results = savedToolResults((await savedSession(home, sessionId)).history).filter(
+        (result) => result.tool_call_id === callId,
+      );
+      expect(results).toHaveLength(1);
+      expect(results[0].status).toBe("success");
+      expect(results[0].output).toContain(answer);
+      expect(savedText(home, sessionId)).toContain(answer);
+
+      const third = new Controller(root, "third");
+      await launch(`--resume ${shellQuote(sessionId)}`, third, "third");
+      dropCommand(third, sessionId, dir, "cmd-check", { op: "send_prompt", text: "CONTROL_AFTER_RESUME_CHECK" });
+      expect((await waitForAck(third, sessionId, dir, "cmd-check")).status).toBe("applied");
+      await active!.waitForReplyAndTurnEnd("CONTROL_AFTER_RESUME_OK", TIMEOUT);
+      const later = gateway.requests.find((request) => request.body.includes("CONTROL_AFTER_RESUME_CHECK"));
+      expect(later!.body).toContain(answer);
+      expect(later!.body).not.toContain(unfinished);
+    },
+    TIMEOUT * 4,
+  );
+});

@@ -1293,9 +1293,9 @@ pub const SessionSink = union(enum) {
         };
     }
 
-    /// The newest line, where a paged load's pages end; null when it can't
-    /// be read.
-    pub fn historyEnd(self: SessionSink, alloc: Allocator) !?session_adapter.LogCursor {
+    /// The newest line, where a paged load's pages end: none yet for a new
+    /// session no turn has written, or damaged when it can't be read.
+    pub fn historyEnd(self: SessionSink, alloc: Allocator) !Session.HistoryEnd {
         return switch (self) {
             .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
             .v2 => |log| try log.historyEnd(alloc),
@@ -1940,8 +1940,8 @@ test "src/acp picks the build target beside store work only in its session dispa
     try std.testing.expect(checked > 10);
 }
 
-/// The calls that return an `Unstored` mark.
-const marking_calls = [_][]const u8{ "appendBarrier", "noteResumed", "appendProgress", "continueTurn", "turnProgress", "requestRecord" };
+/// The calls that return an `Unstored` mark, alone or in `Checkpointed`.
+const marking_calls = [_][]const u8{ "appendBarrier", "noteResumed", "appendProgress", "continueTurn", "turnProgress", "requestRecord", "requestCheckpoint" };
 
 /// The lines of `source` that discard a mark: `_ =` before a call of
 /// `marking_calls` in the same statement.
@@ -1982,11 +1982,12 @@ test "a dropped mark is found, over lines too, but not a kept one" {
         \\    _ = mark;
         \\    _ = try sink
         \\        .turnProgress(user, execution, null, running, record);
+        \\    _ = try sink.requestCheckpoint(checkpoint, model, false, 0);
         \\    // _ = try j.noteResumed(alloc, id, 1);
         \\    _ = "_ = j.appendProgress(";
         \\}
     , &found);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 5 }, found.items);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 5, 7 }, found.items);
 }
 
 const DroppedMarkCheck = struct {
