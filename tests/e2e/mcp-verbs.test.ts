@@ -1214,7 +1214,7 @@ describe("/mcp in the shell", () => {
     // at the next prompt's start, and the person keeps it.
     expect((await mcp(root, "add", "outside", "--", process.execPath, MODERN_FIXTURE)).code).toBe(0);
     await tui.sendText("first prompt");
-    await tui.waitForText("~/.fx/mcp.json changed outside this session. Keep it?", 15_000);
+    await tui.waitForText("Keep the change to the file ~/.fx/mcp.json?", 15_000);
     await tui.sendLiteralText("1");
     await tui.waitForReplyAndTurnEnd("first done", 15_000);
     expect(gateway.requests).toHaveLength(1);

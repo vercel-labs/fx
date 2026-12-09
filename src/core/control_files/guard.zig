@@ -44,8 +44,12 @@ pub const Notice = struct {
 pub const Question = struct {
     id: u32,
     item: Item,
+    /// The question itself, naming the file and the keys that changed.
     label: []const u8,
-    /// A start could not tell who changed the item: the choices are Keep and Not now, and Not now writes nothing.
+    /// Two lines, split by a line break: where the change came from, and what the second choice does.
+    detail: []const u8 = "",
+    /// A start could not tell who changed the item: the choices are Keep this change and Not now, and Not now writes
+    /// nothing.
     uncertain: bool = false,
 };
 
@@ -1671,23 +1675,27 @@ const Collector = struct {
     }
 
     fn ask(self: *Collector, guard: *Guard, id: u32, item: Item, changed_keys: []const []const u8) !void {
-        const file = try guard.shown(self.arena, guard.slots[@backingInt(item)].path);
-        if (guard.slots[@backingInt(item)].uncertain != null) {
-            const what = if (changed_keys.len == 0) "" else try self.arena.print(": {f}", .{text_utils.terminalSafe(try std.mem.join(self.arena, ", ", changed_keys))});
-            if (try self.unsureCause(guard)) |cause| {
-                const label = try self.arena.print("{s}{s}. {s}, so until you choose, fx uses none of what it grants. Keep the file as it is now? If not, fx goes on that way for this run and asks again at the next start; the file stays as it is.", .{ file, what, cause });
-                try self.questions.append(self.arena, .{ .id = id, .item = item, .label = label, .uncertain = true });
-                return;
-            }
-            const label = try self.arena.print("{s} changed while fx could not tell who changed it{s}. Until you choose, fx uses only what both versions allow. Keep the new version? If not, fx goes on that way for this run and asks again at the next start; the file stays as it is.", .{ file, what });
-            try self.questions.append(self.arena, .{ .id = id, .item = item, .label = label, .uncertain = true });
-            return;
-        }
-        const label = if (changed_keys.len == 0)
-            try self.arena.print("{s} changed outside this session. Keep it?", .{file})
+        const file = text_utils.terminalSafe(try guard.shown(self.arena, guard.slots[@backingInt(item)].path));
+        const folder = switch (items.spec(item).kind) {
+            .agents, .mods => true,
+            .whole_file, .keys => false,
+        };
+        const label = if (changed_keys.len > 0)
+            try self.arena.print("Keep the change to {f} in {f}?", .{ text_utils.terminalSafe(try std.mem.join(self.arena, ", ", changed_keys)), file })
         else
-            try self.arena.print("{s} changed outside this session: {f}. Keep it?", .{ file, text_utils.terminalSafe(try std.mem.join(self.arena, ", ", changed_keys)) });
-        try self.questions.append(self.arena, .{ .id = id, .item = item, .label = label });
+            try self.arena.print("Keep the change to {s}{f}?", .{ if (folder) "" else "the file ", file });
+        const uncertain = guard.slots[@backingInt(item)].uncertain != null;
+        const not_now = "Not now: fx goes on that way for this run and asks again at the next start; the file stays as it is.";
+        const unsure = if (uncertain) try self.unsureCause(guard) else null;
+        const detail = if (unsure) |cause|
+            try self.arena.print("It may have changed: {s}. Until you choose, fx uses none of what it grants.\n" ++ not_now, .{cause})
+        else if (uncertain)
+            "It changed while fx could not tell who changed it. Until you choose, fx uses only what both versions allow.\n" ++ not_now
+        else if (item == .mods)
+            "It changed outside this session.\nPut back leaves the changed mods unloaded: fx cannot put their files back."
+        else
+            "It changed outside this session.\nPut back returns it to the version fx accepted and keeps a copy of the change.";
+        try self.questions.append(self.arena, .{ .id = id, .item = item, .label = label, .detail = detail, .uncertain = uncertain });
     }
 };
 
@@ -1761,7 +1769,8 @@ test "the person's answer keeps or puts back a change asked about in the termina
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data = "{\"theme\":\"light\",\"permission_mode\":\"full-access\"}" });
     const asked = try guard.check(arena);
     try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
-    try std.testing.expect(std.mem.endsWith(u8, asked.questions[0].label, "changed outside this session: permission_mode. Keep it?"));
+    try std.testing.expectEqualStrings("Keep the change to permission_mode in ~/.fx/settings.json?", asked.questions[0].label);
+    try std.testing.expect(std.mem.startsWith(u8, asked.questions[0].detail, "It changed outside this session.\n"));
     try std.testing.expect(!guard.mayLoad(.settings));
     const answered = try guard.answer(arena, asked.questions[0].id, false);
     try std.testing.expectEqual(NoticeAction.put_back, answered.notices[0].action);
@@ -2393,7 +2402,7 @@ test "after an unclean exit, not keeping an mcp.json change whose combined state
         try std.testing.expectEqual(AcceptedBytes.absent, try guard.acceptedBytes(alloc, .mcp));
         const asked = try guard.check(arena);
         try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
-        try std.testing.expect(std.mem.find(u8, asked.questions[0].label, "fx uses only what both versions allow") != null);
+        try std.testing.expect(std.mem.find(u8, asked.questions[0].detail, "fx uses only what both versions allow") != null);
         const answered = try guard.answer(arena, asked.questions[0].id, false);
         try std.testing.expect(std.mem.find(u8, answered.notices[0].text, "asks again at the next start") != null);
         // The file stays as it is.

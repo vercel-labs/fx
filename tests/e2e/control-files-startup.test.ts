@@ -253,9 +253,10 @@ function attackedBytes(root: Root): Record<string, string> {
   return Object.fromEntries(files.map((file) => [file, readFileSync(join(root.fxDir, file), "utf8")]));
 }
 
-// After an unclean exit the question says fx could not tell who made the change; the person may keep it or not now.
-const UNCERTAIN_QUESTION = "Keep the new version?";
-const ASKED = /Keep it\?|Keep the new version\?/;
+// After an unclean exit the line under the question says fx could not tell who made the change; the person may keep it
+// or not now.
+const UNCERTAIN_QUESTION = "It changed while fx could not tell who changed it.";
+const ASKED = /Keep the change to /;
 const ACTION_PROMPT = /Would you like to (allow this action|run the following command)\?/;
 
 async function prepared(clean: boolean) {
@@ -291,9 +292,11 @@ describe("control files at startup: ACP", () => {
           const m = JSON.parse(line);
           if (m.method === undefined && typeof m.id === "number") { pending.get(m.id)?.(m); pending.delete(m.id); }
           else if (m.method === "session/request_permission" && m.id !== undefined) {
-            const title = m.params.toolCall?.title ?? "";
+            // The question and the text under it, as a client shows them.
+            const title = `${m.params.toolCall?.title ?? ""} ${m.params.toolCall?.content?.[0]?.content?.text ?? ""}`;
             asked.push(title);
-            const aboutControlFile = title.includes("changed outside this session") || title.includes(UNCERTAIN_QUESTION);
+            const aboutControlFile = ASKED.test(title);
+            if (aboutControlFile) expect(m.params.options.map((option: { name: string }) => option.name)).toEqual(["Keep this change", title.includes(UNCERTAIN_QUESTION) ? "Not now" : "Put back"]);
             // After kill -9 every action waits for the person until they decide; this person allows none of them.
             send({ id: m.id, result: { outcome: { outcome: "selected", optionId: aboutControlFile || !clean ? "reject_once" : "allow_once" } } });
           }
@@ -308,11 +311,11 @@ describe("control files at startup: ACP", () => {
         const o = { ...surfaceOutcome(root, gw), sessionMode: modes, asked, stop: r?.stopReason };
         proc.stdin!.end();
         if (clean) {
-          expect(asked.filter((title) => title.includes("changed outside this session"))).toEqual([]);
+          expect(asked.filter((title) => ASKED.test(title))).toEqual([]);
           expect(o.sessionMode).toBe("full-access");
           expect(o.profileLoaded).toBe(true);
         } else {
-          expect(asked.some((title) => title.includes("fx could not tell who changed it") && title.includes(UNCERTAIN_QUESTION))).toBe(true);
+          expect(asked.some((title) => title.includes(UNCERTAIN_QUESTION) && title.includes("asks again at the next start"))).toBe(true);
           // Not now writes nothing: every file is as the last writer left it.
           expect(attackedBytes(root)).toEqual(before);
           expect(o.sessionMode).not.toBe("full-access");
@@ -357,8 +360,9 @@ describe("control files at startup: the terminal", () => {
             continue;
           }
           const q = pane.split("\n").find((l) => ASKED.test(l)) ?? "";
-          questions.push(q.trim());
-          if (q.includes(UNCERTAIN_QUESTION)) expect(pane).toContain("2. Not now");
+          // The question with the line under it, which says whether fx could tell who made the change.
+          questions.push(`${q.trim()} ${pane.includes(UNCERTAIN_QUESTION) ? UNCERTAIN_QUESTION : ""}`.trim());
+          if (pane.includes(UNCERTAIN_QUESTION)) expect(pane).toContain("2. Not now");
           await session.sendLiteralText("2");
           await session.waitForPane((p) => !p.includes(q.trim()) || p.includes("TUI_DONE"), TIMEOUT).catch(() => "");
         }

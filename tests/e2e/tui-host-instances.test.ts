@@ -1117,7 +1117,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         writeProfile(home, "reviewer", { description: "Reviews code for bugs", model: "anthropic/claude-opus-4-7", effort: "high", tools: ["*"] });
         writeProfile(home, "installer", { description: "Installs skills", tools: ["install_skill"] });
         await session.sendText("HOST_A after saving the profiles");
-        const asked = await waitShows(session, "the question about the saved profiles", (pane) => pane.includes("~/.fx/agents changed outside this session. Keep it?"));
+        const asked = await waitShows(session, "the question about the saved profiles", (pane) => pane.includes("Keep the change to ~/.fx/agents?"));
         expect(asked).toMatch(/1\.?\s+Keep/);
         await session.sendKeys("1");
         await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);

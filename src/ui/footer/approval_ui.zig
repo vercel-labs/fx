@@ -1539,7 +1539,7 @@ pub fn composeApprovalPanelRow(alloc: Allocator, approval: ApprovalProjection, w
     if (row_index == 0) {
         return composeApprovalHeaderRow(alloc, approval, label.bytes, width);
     }
-    if (approvalActionRowIndex(row_index, row_count)) {
+    if (approvalActionRowIndex(row_index, row_count) and !isFileChangeQuestion(approval.request)) {
         var preview = if (approval.request.tool_arguments_preview) |raw_preview|
             try text_utils.encodeTerminalSafe(
                 alloc,
@@ -1622,6 +1622,7 @@ fn buildApprovalPanelLineWithLabel(
     const explanation = approval.request.explanation;
     const dynamic_mcp = approval.request.tool_arguments_preview != null;
 
+    if (isFileChangeQuestion(approval.request)) return fileChangePanelLine(buf, approval, label, row_index, row_count, width);
     if (row_count >= interaction_state.approval_panel_rows_spacious) {
         return switch (row_index) {
             0 => "  Permission needed · Choose one",
@@ -1650,6 +1651,57 @@ fn buildApprovalPanelLineWithLabel(
         7 => std.mem.print(buf, "  {s}{s}{s}", .{ dim, approvalHint(approval, width -| 2), r }) catch interaction_state.approval_hint,
         else => "",
     };
+}
+
+/// A question about a control file that changed (`ChoiceWords.keep_or_put_back`, `keep_or_not_now`). No action waits
+/// on it, so it has its own frame: the question names the file and the change, and the two rows under it say where the
+/// change came from and what the second choice does.
+fn isFileChangeQuestion(request: permission_request.PermissionRequest) bool {
+    return request.confirmation_only and request.choice_words != .confirm_or_cancel;
+}
+
+fn approvalHeader(request: permission_request.PermissionRequest) []const u8 {
+    return if (isFileChangeQuestion(request)) "File changed · Choose one" else "Permission needed · Choose one";
+}
+
+/// Line `index` of the request's explanation, split at line breaks, or "".
+fn explanationLine(request: permission_request.PermissionRequest, index: usize) []const u8 {
+    var lines = std.mem.splitScalar(u8, request.explanation orelse return "", '\n');
+    var at: usize = 0;
+    while (lines.next()) |line| : (at += 1) {
+        if (at == index) return line;
+    }
+    return "";
+}
+
+fn fileChangePanelLine(buf: []u8, approval: ApprovalProjection, label: []const u8, row_index: u16, row_count: u16, width: u16) []const u8 {
+    const spacious = row_count >= interaction_state.approval_panel_rows_spacious;
+    const first: u16 = if (spacious) 2 else 1;
+    if (row_index == 0) return "  File changed · Choose one";
+    if (spacious and row_index == 1) return "";
+    if (row_index == first) return std.mem.print(buf, "  {s}{s}{s}", .{ ui_render.bold_style, label, ui_render.reset_style }) catch "  File changed";
+    if (row_index == first + 1) return fileChangeDetailLine(buf, explanationLine(approval.request, 0));
+    if (row_index == first + 2) return fileChangeDetailLine(buf, explanationLine(approval.request, 1));
+    const choices: u16 = if (spacious) 6 else 4;
+    if (row_index >= choices and row_index < choices + 2) {
+        const choice: u8 = @intCast(row_index - choices);
+        return approvalChoiceLine(buf, approval.choice_index == choice, approvalChoiceLabel(approval, choice));
+    }
+    const hint: u16 = if (spacious) 10 else 7;
+    if (row_index == hint) return std.mem.print(buf, "  {s}{s}{s}", .{ ui_render.dim_style, approvalHint(approval, width -| 2), ui_render.reset_style }) catch interaction_state.approval_hint;
+    return "";
+}
+
+/// A dim line of the explanation, drawn as text: its controls show as escapes (R4.6).
+fn fileChangeDetailLine(buf: []u8, text: []const u8) []const u8 {
+    const dim = ui_render.dim_style;
+    const r = ui_render.reset_style;
+    const lead = std.mem.print(buf, "  {s}", .{dim}) catch return "";
+    if (buf.len - lead.len < r.len) return "";
+    const shown = text_utils.writeTerminalSafePrefix(buf[lead.len .. buf.len - r.len], text);
+    const end = lead.len + shown.len;
+    @memcpy(buf[end..][0..r.len], r);
+    return buf[0 .. end + r.len];
 }
 
 fn approvalChoiceIndexForPanelRow(row_index: u16, row_count: u16) ?u8 {
@@ -1821,12 +1873,12 @@ fn requestChoiceLabel(request: permission_request.PermissionRequest, choice: u8)
             else => "",
         },
         .keep_or_put_back => switch (choice) {
-            0 => "1. Keep",
+            0 => "1. Keep this change",
             1 => "2. Put back",
             else => "",
         },
         .keep_or_not_now => switch (choice) {
-            0 => "1. Keep",
+            0 => "1. Keep this change",
             1 => "2. Not now",
             else => "",
         },
@@ -1952,10 +2004,10 @@ fn composeApprovalHeaderRow(
     var title = try approvalTitle(
         alloc,
         approval.request.origin,
-        "Permission needed · Choose one",
+        approvalHeader(approval.request),
     );
     defer title.deinit(alloc);
-    const kind = approvalKind(
+    const kind = if (isFileChangeQuestion(approval.request)) "" else approvalKind(
         label,
         approval.request.tool_arguments_preview != null,
     );
@@ -1970,7 +2022,7 @@ fn composeApprovalHeaderRow(
     try row.appendSlice(alloc, ui_render.bold_style);
     _ = try appendTerminalSafeClipped(alloc, &row, title.text, inner_width);
     try row.appendSlice(alloc, ui_render.reset_style);
-    if (title_width + kind_width + 1 > inner_width) {
+    if (kind_width == 0 or title_width + kind_width + 1 > inner_width) {
         return row;
     }
     const gap = inner_width - title_width - kind_width;
@@ -2265,6 +2317,48 @@ test "program status permission choices match the prompt's numbered choices" {
     };
     try std.testing.expectEqualStrings("1. Yes", approvalChoiceLabel(projection, 0));
     try std.testing.expectEqualStrings("3. No", approvalChoiceLabel(projection, 2));
+}
+
+test "a question about a changed control file names the file and the change, and its choices say what they do" {
+    const alloc = std.testing.allocator;
+    const label = "Keep the change to permission_mode in ~/.fx/settings.json?";
+    const Case = struct { words: permission_request.ChoiceWords, first: []const u8, second: []const u8, choice: []const u8 };
+    const cases = [_]Case{
+        .{ .words = .keep_or_put_back, .first = "It changed outside this session.", .second = "Put back returns it to the version fx accepted.", .choice = "2. Put back" },
+        .{ .words = .keep_or_not_now, .first = "It changed while fx could not tell who changed it.", .second = "Not now: fx asks again at the next start; the file stays as it is.", .choice = "2. Not now" },
+    };
+    for (cases) |case| {
+        const detail = try std.mem.concat(alloc, u8, &.{ case.first, "\n", case.second });
+        defer alloc.free(detail);
+        for ([_]u16{ interaction_state.approval_panel_rows_spacious, interaction_state.approval_panel_rows_compact }) |row_count| {
+            const projection: ApprovalProjection = .{
+                .request = .{ .label = label, .explanation = detail, .amendment_allowed = false, .confirmation_only = true, .choice_words = case.words },
+                .choice_index = 0,
+                .amendment_choice = null,
+                .allow_draft = "",
+                .allow_draft_cursor = 0,
+                .deny_draft = "",
+                .deny_draft_cursor = 0,
+                .review = null,
+            };
+            var screen: std.ArrayList(u8) = .empty;
+            defer screen.deinit(alloc);
+            for (0..row_count) |row| {
+                var line = try composeApprovalPanelRow(alloc, projection, 160, @intCast(row), row_count);
+                defer line.deinit(alloc);
+                try screen.appendSlice(alloc, line.items);
+                try screen.append(alloc, '\n');
+            }
+            errdefer std.debug.print("rows={d}\n{s}\n", .{ row_count, screen.items });
+            for ([_][]const u8{ "File changed · Choose one", label, case.first, case.second, "1. Keep this change", case.choice }) |want| {
+                try std.testing.expect(std.mem.find(u8, screen.items, want) != null);
+            }
+            // No action waits on the answer.
+            for ([_][]const u8{ "this action", "needs approval", "Permission needed" }) |unwanted| {
+                try std.testing.expect(std.mem.find(u8, screen.items, unwanted) == null);
+            }
+        }
+    }
 }
 
 test "file approval full frame uses canonical vertical copy and spacing" {

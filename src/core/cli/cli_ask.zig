@@ -4756,7 +4756,8 @@ fn pushControlFileNotice(raw_ctx: *anyopaque, notice: control_files.Notice) !voi
         try writeControlFileMembers(&members.writer, notice);
         ctx.notice_log.recordWithExtra(ctx.alloc, "control_file", @tagName(tone), notice.text, members.written());
     }
-    if (ctx.presenter) |presenter| return presenter.pushNotice(.{ .topic = "control_file", .tone = tone, .body = notice.text });
+    // The JSON keeps the topic; the person reads the text alone, which names the file.
+    if (ctx.presenter) |presenter| return presenter.pushNotice(.{ .topic = "", .tone = tone, .body = notice.text });
     try writeNoticeLine(ctx, notice.text);
 }
 

@@ -1496,9 +1496,10 @@ pub fn Bindings(comptime App: type) type {
         fn agentPushControlFileNotice(ctx: *anyopaque, notice: control_files.Notice) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            // The guard makes the paths and names in its text terminal-safe where it builds them (R4.6).
+            // The guard makes the paths and names in its text terminal-safe where it builds them (R4.6). No topic: the
+            // text names the file, and `control_file` is fx's own word for it.
             try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
-                .topic = "control_file",
+                .topic = "",
                 .tone = if (notice.action == .narrowed) .neutral else .warning,
                 .body = notice.text,
             });
@@ -1513,7 +1514,7 @@ pub fn Bindings(comptime App: type) type {
             const call_id = try alloc.print("control-file-{d}", .{question.id});
             var response = try tool_admission.workerPrompter(&agent.worker).request(
                 alloc,
-                .{ .label = question.label, .amendment_allowed = false, .confirmation_only = true, .choice_words = if (question.uncertain) .keep_or_not_now else .keep_or_put_back },
+                .{ .label = question.label, .explanation = question.detail, .amendment_allowed = false, .confirmation_only = true, .choice_words = if (question.uncertain) .keep_or_not_now else .keep_or_put_back },
                 .{ .id = call_id, .name = control_files.question_tool_name, .arguments_json = "{}" },
                 null,
                 null,

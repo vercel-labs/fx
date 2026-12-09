@@ -135,7 +135,8 @@ fn collect(app: anytype, state: *State) !bool {
         debug_trace.logf("control_files", "idle check questions left for the turn start count={d}", .{job.outcome.questions.len});
     }
     for (job.outcome.notices) |notice| {
-        try app.writeDomainNotice(.{ .topic = "control_file", .tone = .warning, .body = notice.text }, true);
+        // No topic label: the text names the file.
+        try app.writeDomainNotice(.{ .topic = "", .tone = .warning, .body = notice.text }, true);
     }
     return job.outcome.notices.len > 0;
 }

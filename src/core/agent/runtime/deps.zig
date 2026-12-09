@@ -437,7 +437,7 @@ pub const AgentRuntimeDeps = struct {
     push_context_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
     /// Shows a hook's notice with its tone, under topic `hooks`. Null: the notice goes to `push_system_notice`.
     push_hook_notice: ?*const fn (ctx: *anyopaque, tone: HookNoticeTone, text: []const u8) anyerror!void = null,
-    /// Shows a control-file guard notice under topic `control_file`, with its fields for `fx ask --json`. Null: the
+    /// Shows a control-file guard notice, with no topic label, and with its fields for `fx ask --json`. Null: the
     /// text goes out as a warning notice.
     push_control_file_notice: ?*const fn (ctx: *anyopaque, notice: control_files.Notice) anyerror!void = null,
     /// Asks the person, through the host's permission prompt, whether to keep a change to a control file made
@@ -531,7 +531,7 @@ pub const AgentRuntimeDeps = struct {
 
     pub fn pushControlFileNotice(self: *const AgentRuntimeDeps, notice: control_files.Notice) !void {
         if (self.push_control_file_notice) |push| return push(self.ctx, notice);
-        if (self.push_interactive_notice) |push| return push(self.ctx, .{ .topic = "control_file", .tone = .warning, .body = notice.text });
+        if (self.push_interactive_notice) |push| return push(self.ctx, .{ .topic = "", .tone = .warning, .body = notice.text });
         return self.push_system_notice(self.ctx, notice.text);
     }
 

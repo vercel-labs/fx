@@ -175,7 +175,7 @@ test("a change fx mcp makes outside the session waits for the next check: a remo
     // Added back, it gives more access: fx keeps the profile as the person accepted it and asks at the next prompt's
     // start; the person keeps it, and the turn runs.
     await shell.type("next prompt");
-    await shell.tui.waitForText("~/.fx/mcp.json changed outside this session", 15_000);
+    await shell.tui.waitForText("Keep the change to the file ~/.fx/mcp.json?", 15_000);
     await shell.tui.sendLiteralText("1");
     await shell.tui.waitForText("OUTSIDE_TURN_DONE", 20_000);
     await shell.type("/mcp list");

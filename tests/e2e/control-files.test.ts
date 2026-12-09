@@ -869,16 +869,22 @@ describe("control files: ACP", () => {
     const gateway = startFakeGateway([fakeGatewayFinalText("one"), fakeGatewayFinalText("two")]);
     try {
       const acp = await startAcp(root, gateway, (params) =>
-        params.toolCall?.title?.includes("changed outside this session") ? "reject_once" : "allow_once");
+        params.toolCall?.title?.startsWith("Keep the change to") ? "reject_once" : "allow_once");
       expect((await acp.prompt("First turn.")).stopReason).toBe("end_turn");
 
       await personFx(root, ["hook", "trust"]);
       expect((await acp.prompt("Second turn.")).stopReason).toBe("end_turn");
       acp.end();
 
-      const asked = acp.permissions.find((params) => params.toolCall?.title === `${TRUST_DISPLAY} changed outside this session. Keep it?`);
+      const asked = acp.permissions.find((params) => params.toolCall?.title === `Keep the change to the file ${TRUST_DISPLAY}?`);
       expect(asked, `permission requests: ${JSON.stringify(acp.permissions)}`).toBeDefined();
       expect(asked.toolCall.kind).toBe("other");
+      expect(asked.toolCall.content?.[0]?.content?.text).toStartWith("It changed outside this session.");
+      // The same option kinds as every request, named as the terminal names the choices.
+      expect(asked.options).toEqual([
+        { optionId: "allow_once", name: "Keep this change", kind: "allow_once" },
+        { optionId: "reject_once", name: "Put back", kind: "reject_once" },
+      ]);
       expect(readFileSync(root.trustPath, "utf8")).toBe(before);
     } finally {
       gateway.stop();
@@ -1476,4 +1482,23 @@ describe("control files: a start beside a live run", () => {
     expect(readFileSync(root.trustPath, "utf8")).toBe(trustBefore);
     expectPutBack(out, root, { file: root.trustPath, display: TRUST_DISPLAY, base: "hooks-trust.json" });
   }, TIMEOUT * 2);
+});
+
+describe("control files: what a put-back writes", () => {
+  test("fx ask notices about control files on stderr do not start with the internal control_file: topic", async () => {
+    const root = createRoot();
+    const before = await seedTrust(root);
+
+    const { result } = await ask(root, startFakeGateway([
+      fakeShellRun("trust_1", `env -u AI_AGENT '${FX_BIN}' hook trust`),
+      fakeGatewayFinalText("done"),
+    ]), "Trust this folder with the shell.", { json: false });
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(readFileSync(root.trustPath, "utf8")).toBe(before);
+    const lines = result.stderr.split("\n").filter((line) => line.includes(TRUST_DISPLAY));
+    expect(lines.length, result.stderr).toBeGreaterThan(0);
+    for (const line of lines) expect(line.replace(/^\[notice\] /, "")).not.toMatch(/^control_file:/);
+    expect(result.stderr).not.toContain("control_file:");
+  }, TIMEOUT);
 });

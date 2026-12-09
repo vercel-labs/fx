@@ -9122,8 +9122,9 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("FOURTH_PROMPT");
       // The test wrote its whole settings object back, over what `/model` saved: a person's edit between turns of a
       // key that names where requests go, so fx asks at the turn's start. The person keeps it.
-      const asked = await active.waitForText("Keep it?", TIMEOUT);
-      expect(stripAnsi(asked)).toContain("~/.fx/settings.json changed outside this session");
+      const asked = await active.waitForText("Keep the change to", TIMEOUT);
+      expect(stripAnsi(asked)).toContain("in ~/.fx/settings.json?");
+      expect(stripAnsi(asked)).toContain("It changed outside this session.");
       await active.sendLiteralText("1");
       await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
       const fourth = f.requests.at(-1)!;

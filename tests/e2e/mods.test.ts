@@ -1657,7 +1657,7 @@ async function openTui(f: Fixture): Promise<TmuxSession> {
 }
 
 /** The guard's question about a change to the mod links that another process made while no turn ran (`src/core/control_files/guard.zig`). */
-const MODS_QUESTION = "~/.fx/mods changed outside this session. Keep it?";
+const MODS_QUESTION = "Keep the change to ~/.fx/mods?";
 /** The guard's notice for a change to the mod links that only turns mods off: used at once, never asked. */
 const MODS_NARROWED = "~/.fx/mods changed outside this session. It only takes access away, so fx uses it now.";
 
@@ -1669,7 +1669,7 @@ const MODS_NARROWED = "~/.fx/mods changed outside this session. It only takes ac
 async function keepOutsideChange(session: TmuxSession, question: string, reply: string, held: string[] = []): Promise<void> {
   const pane = await waitForPane(session, p => p.includes(question) || p.includes(reply));
   expect(pane).toContain(question);
-  expect(pane).toContain("1. Keep");
+  expect(pane).toContain("1. Keep this change");
   expect(pane).toContain("2. Put back");
   for (const name of held) expect(pane).toContain(`fx did not load the mod ${name} yet: its files changed outside this session.`);
   await session.sendLiteralText("1");
@@ -3561,7 +3561,7 @@ describe("mod connections in fx models and fx provider", () => {
       f.settings.providers.local.base_url = `${f.settings.providers.local.base_url}/moved`;
       f.save();
       await session.sendText("hello before the switch");
-      await keepOutsideChange(session, "~/.fx/settings.json changed outside this session: providers. Keep it?", "GATEWAY_TURN_DONE");
+      await keepOutsideChange(session, "Keep the change to providers in ~/.fx/settings.json?", "GATEWAY_TURN_DONE");
       await session.waitForReplyAndTurnEnd("GATEWAY_TURN_DONE", TIMEOUT_MS);
 
       await session.sendLiteral("/provider ");

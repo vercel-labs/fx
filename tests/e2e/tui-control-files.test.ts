@@ -21,9 +21,10 @@ import {
 const TIMEOUT = 60_000;
 const TEST_TIMEOUT = 150_000;
 const TRUST_DISPLAY = "~/.fx/hooks-trust.json";
-const QUESTION = `${TRUST_DISPLAY} changed outside this session. Keep it?`;
-// After an unclean exit fx cannot tell who made a change: the question says so, and its choices are Keep and Not now.
-const UNCERTAIN_QUESTION = "Keep the new version?";
+const QUESTION = `Keep the change to the file ${TRUST_DISPLAY}?`;
+// After an unclean exit fx cannot tell who made a change: the line under the question says so, and the choices are
+// Keep this change and Not now.
+const UNCERTAIN_QUESTION = "It changed while fx could not tell who changed it.";
 const NARROWED = `${TRUST_DISPLAY} changed outside this session. It only takes access away, so fx uses it now.`;
 
 type Root = { top: string; home: string; fxDir: string; workspace: string; other: string; hookRan: string; trustPath: string };
@@ -136,9 +137,14 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText("Second turn.");
     const pane = await waitForEither(session, QUESTION, "TURN_TWO_DONE");
     expect(pane).toContain(QUESTION);
-    // The permission prompt names its two choices for what they do to the file.
-    expect(pane).toContain("1. Keep");
+    // The question names the file and says where the change came from, and its two choices say what they do. No
+    // action waits on it, so it does not read as a permission prompt.
+    expect(pane).toContain("File changed · Choose one");
+    expect(pane).toContain("It changed outside this session.");
+    expect(pane).toContain("1. Keep this change");
     expect(pane).toContain("2. Put back");
+    expect(pane).not.toContain("this action");
+    expect(pane).not.toContain("Permission needed");
     await session.sendLiteralText("1");
     await session.waitForReplyAndTurnEnd("TURN_TWO_DONE", TIMEOUT);
     expect(hookRuns(root)).toBe(1);
@@ -169,8 +175,10 @@ for (const step of [["hook", "disable", "guard"], ["hook", "untrust"]]) {
       await session.waitForReplyAndTurnEnd("TURN_TWO_DONE", TIMEOUT);
       expect(hookRuns(root)).toBe(1);
       const scrollback = await session.captureFullScrollback();
-      expect(scrollback).not.toContain("Keep it?");
+      expect(scrollback).not.toContain("Keep the change to");
       expect(scrollback).toContain(NARROWED);
+      // The notice is the text alone: no `control_file:` label of fx's own.
+      expect(scrollback).not.toContain("control_file:");
     },
     TEST_TIMEOUT,
   );
@@ -228,8 +236,10 @@ test.skipIf(!tmuxAvailable())(
     ]));
     await second.sendText("Run the shell.");
     const pane = await waitForEither(second, UNCERTAIN_QUESTION, "AFTER_CRASH_DONE");
+    expect(pane).toContain(QUESTION);
     expect(pane).toContain(UNCERTAIN_QUESTION);
-    expect(pane).toContain("fx could not tell who changed it");
+    expect(pane).toContain("Until you choose, fx uses only what both versions allow.");
+    expect(pane).toContain("1. Keep this change");
     expect(pane).toContain("2. Not now");
     await second.sendLiteralText("2");
     await second.waitForText("asks again at the next start", TIMEOUT);
@@ -289,10 +299,98 @@ test.skipIf(!tmuxAvailable())(
 
     expect(existsSync(marker)).toBe(false);
     const scrollback = await session.captureFullScrollback();
-    expect(scrollback).not.toContain("Keep it?");
+    expect(scrollback).not.toContain("Keep the change to");
     expect(scrollback).not.toMatch(/full[ -]access ·/);
     expect(readFileSync(mcpPath, "utf8")).toBe(mcpBefore);
     expect(JSON.parse(readFileSync(settingsPath, "utf8")).permission_mode).toBe("auto");
+  },
+  TEST_TIMEOUT,
+);
+
+// The words of the guard's question and notices. No action waits when fx asks about a file changed outside the
+// session, so the question names the file and what changed, never "this action", and each choice says what it does
+// to the file. These tests check only those facts, so a small change of words does not break them.
+const NO_ACTION_WORDS = ["Would you like to allow this action?", "This action needs approval"];
+
+test.skipIf(!tmuxAvailable())(
+  "the between-turn question about settings.json changed outside the session names the file and the key, asks about no action, and offers Keep this change or Put back",
+  async () => {
+    const root = createRoot({ experimental: { hooks: false } });
+    const session = await launch(root, startFakeGateway([
+      fakeGatewayFinalText("TURN_ONE_DONE"),
+      fakeGatewayFinalText("TURN_TWO_DONE"),
+    ]));
+
+    await session.sendText("First turn.");
+    await session.waitForReplyAndTurnEnd("TURN_ONE_DONE", TIMEOUT);
+    await personFx(root, ["config", "set", "experimental.hooks", "true"]);
+
+    await session.sendText("Second turn.");
+    const pane = await waitForEither(session, "1. Keep", "TURN_TWO_DONE");
+    expect(pane).toContain("~/.fx/settings.json");
+    expect(pane).toContain("experimental");
+    for (const words of NO_ACTION_WORDS) expect(pane).not.toContain(words);
+    expect(pane).toContain("1. Keep this change");
+    expect(pane).toContain("2. Put back");
+    await session.sendLiteralText("1");
+    await session.waitForReplyAndTurnEnd("TURN_TWO_DONE", TIMEOUT);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a control-file notice in the TUI does not start with the internal control_file: topic",
+  async () => {
+    const root = createRoot();
+    await personFx(root, ["hook", "trust"]);
+    const session = await launch(root, startFakeGateway([
+      fakeGatewayFinalText("TURN_ONE_DONE"),
+      fakeShellRun("shell_2", "echo turn-two"),
+      fakeGatewayFinalText("TURN_TWO_DONE"),
+    ]));
+
+    await session.sendText("First turn.");
+    await session.waitForReplyAndTurnEnd("TURN_ONE_DONE", TIMEOUT);
+    // Taking trust away only narrows, so fx uses it at once and shows a notice.
+    await personFx(root, ["hook", "untrust"]);
+    await session.sendText("Second turn.");
+    await session.waitForReplyAndTurnEnd("TURN_TWO_DONE", TIMEOUT);
+
+    const scrollback = await session.captureFullScrollback();
+    const lines = scrollback.split("\n").filter((line) => line.includes(TRUST_DISPLAY));
+    expect(lines.length, scrollback).toBeGreaterThan(0);
+    expect(scrollback).not.toContain("control_file:");
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "after `kill -9` of the TUI mid-turn, the question about a changed file asks about no action and offers Keep this change or Not now",
+  async () => {
+    const root = createRoot();
+    await personFx(root, ["hook", "trust"], root.other);
+
+    // The first TUI's agent runs a command that waits, and the test kills fx in that step.
+    const started = join(root.top, "step-started");
+    const first = await launch(root, startFakeGateway([fakeShellRun("shell_0", `touch '${started}'; sleep 20`), fakeGatewayFinalText("never")]));
+    await first.sendText("Run the shell.");
+    const deadline = Date.now() + TIMEOUT;
+    while (!existsSync(started)) {
+      if (Date.now() > deadline) throw new Error("the first TUI's command never started");
+      await Bun.sleep(20);
+    }
+    const pid = first.processPid();
+    process.kill(pid, "SIGKILL");
+    await first.waitForPane(() => !processAlive(pid), TIMEOUT);
+
+    await personFx(root, ["hook", "trust"]);
+    const second = await launch(root, startFakeGateway([fakeGatewayFinalText("AFTER_CRASH_DONE")]));
+    await second.sendText("Say hello.");
+    const pane = await waitForEither(second, "1. Keep", "AFTER_CRASH_DONE");
+    expect(pane).toContain(TRUST_DISPLAY);
+    for (const words of NO_ACTION_WORDS) expect(pane).not.toContain(words);
+    expect(pane).toContain("1. Keep this change");
+    expect(pane).toContain("2. Not now");
   },
   TEST_TIMEOUT,
 );

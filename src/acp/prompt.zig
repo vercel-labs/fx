@@ -4131,7 +4131,7 @@ fn askControlFile(raw_ctx: *anyopaque, alloc: Allocator, question: control_files
     var response = try requestAcpPermission(
         raw_ctx,
         alloc,
-        .{ .label = question.label, .amendment_allowed = false },
+        .{ .label = question.label, .explanation = question.detail, .amendment_allowed = false, .confirmation_only = true, .choice_words = if (question.uncertain) .keep_or_not_now else .keep_or_put_back },
         .{ .id = call_id, .name = control_files.question_tool_name, .arguments_json = "{}" },
         null,
         null,
@@ -4325,11 +4325,21 @@ fn askAcpPermission(
         try params.writer.writeAll("}}]");
     }
     try params.writer.writeAll("},\"options\":[");
-    try writePermissionOption(&params.writer, "allow_once", "Allow once", "allow_once");
-    try params.writer.writeByte(',');
-    try writePermissionOption(&params.writer, "allow_always", "Allow for this session", "allow_always");
-    try params.writer.writeByte(',');
-    try writePermissionOption(&params.writer, "reject_once", "Reject", "reject_once");
+    switch (request.choice_words) {
+        .confirm_or_cancel => {
+            try writePermissionOption(&params.writer, "allow_once", "Allow once", "allow_once");
+            try params.writer.writeByte(',');
+            try writePermissionOption(&params.writer, "allow_always", "Allow for this session", "allow_always");
+            try params.writer.writeByte(',');
+            try writePermissionOption(&params.writer, "reject_once", "Reject", "reject_once");
+        },
+        // A changed control file: the same kinds, named as the terminal names them.
+        .keep_or_put_back, .keep_or_not_now => {
+            try writePermissionOption(&params.writer, "allow_once", "Keep this change", "allow_once");
+            try params.writer.writeByte(',');
+            try writePermissionOption(&params.writer, "reject_once", if (request.choice_words == .keep_or_put_back) "Put back" else "Not now", "reject_once");
+        },
+    }
     try params.writer.writeAll("]}");
 
     try ctx.state.writer.writeRequest(

@@ -226,7 +226,7 @@ describe("TUI custom connection errors", () => {
       f.settings.providers.local.protocol = "anthropic-messages";
       f.save();
       await tui.sendText("second turn");
-      await tui.waitForText("~/.fx/settings.json changed outside this session: providers. Keep it?", 15000);
+      await tui.waitForText("Keep the change to providers in ~/.fx/settings.json?", 15000);
       await tui.sendLiteralText("1");
       await tui.waitForPane((pane) => pane.split("local reply").length === 3, 15000);
       expect(f.requests).toHaveLength(2);
