@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import pathlib
@@ -9,7 +10,7 @@ import re
 import uuid
 from collections.abc import Sequence
 
-from scripts.pgso.model import PgsoError, make_folder, missing_or_empty, path_error, read_text, write_text
+from scripts.pgso.model import PgsoError, make_folder, missing_or_empty, path_error, read_text, remove_left_file, write_text
 from scripts.pgso.pipeline import parse_llvm_function_name
 from scripts.pgso.runner import run_checked
 from scripts.pgso.toolchain import Toolchain
@@ -410,9 +411,6 @@ class _TemporaryProgress:
     started: set[pathlib.Path] = dataclasses.field(default_factory=set)
     made: set[pathlib.Path] = dataclasses.field(default_factory=set)
 
-    def may_be_left(self, path: pathlib.Path) -> bool:
-        return path in self.made or (path in self.started and os.path.lexists(path))
-
 
 def _note_temporaries_left(
     error: BaseException,
@@ -420,14 +418,15 @@ def _note_temporaries_left(
     progress: _TemporaryProgress,
 ) -> None:
     """Removes each `(path, what)` of `temporaries` after `error`, all of
-    them. A file that may be left (progress.may_be_left) and cannot be
-    removed is a note on `error`, so `error` stays the one raised."""
+    them. A file that stays is a note on `error`, so `error` stays the one
+    raised, when a step made it, or when a step started it and it is still
+    to be seen (model.remove_left_file). A file no step started gets none."""
     for path, what in temporaries:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            if progress.may_be_left(path):
-                error.add_note(f"the temporary {what} {display(str(path))} could not be removed")
+        if path in progress.made or path in progress.started:
+            remove_left_file(path, what, error, made=path in progress.made)
+        else:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
 
 
 def _remove_temporaries(temporaries: Sequence[tuple[pathlib.Path, str]]) -> None:

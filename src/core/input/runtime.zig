@@ -279,16 +279,6 @@ pub const Runtime = struct {
         return true;
     }
 
-    pub fn hasActiveMenu(self: *const Runtime) bool {
-        return self.help_menu.active or
-            self.settings_menu.active or
-            self.statusline_menu.active or
-            self.info_panel.active or
-            self.effort_menu.active or
-            self.usage_menu.active or
-            self.workspace_menu.active;
-    }
-
     pub fn hasStashedDraft(self: *const Runtime) bool {
         if (self.model_picker_draft) |*set_aside| {
             if (set_aside.draft.holdsInput()) return true;

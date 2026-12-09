@@ -644,6 +644,62 @@ else:
         self.assertFalse(self.paths.bitcode.with_name("fx.bc.staged").exists())
         emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest)
 
+    @staticmethod
+    def interrupted_move(moved):
+        """pipeline.move_file raises KeyboardInterrupt for each move whose
+        source `moved(source)` picks, as Ctrl+C right after the step that
+        wrote the staged file."""
+        from scripts.pgso import pipeline
+
+        real_move = pipeline.move_file
+
+        def move(source: pathlib.Path, destination: pathlib.Path, what: str) -> None:
+            if moved(source):
+                raise KeyboardInterrupt
+            real_move(source, destination, what)
+
+        return mock.patch.object(pipeline, "move_file", move)
+
+    def test_emitted_bitcode_leaves_no_staged_file_after_an_interrupt(self) -> None:
+        # The deep review of #5035: kept.staged and bitcode.staged stayed
+        # after an error or Ctrl+C between the write and the move.
+        actions = self.root / "emit-interrupt"
+        toolchain = dataclasses.replace(
+            self.toolchain,
+            zig=self.write_bitcode_zig(actions),
+            ir_size=self.write_ir_size(actions),
+        )
+        self.spec.repo_root.mkdir(parents=True)
+        cache = self.paths.ir_cache / "pgso-unoptimized"
+
+        def staged() -> list[pathlib.Path]:
+            folders = (cache, self.paths.bitcode.parent)
+            return sorted(path for folder in folders if folder.is_dir() for path in folder.iterdir() if path.name.endswith(".staged"))
+
+        for case, moved in (
+            ("the kept copy", lambda source: source.parent == cache),
+            ("the outlined bitcode", lambda source: source == self.paths.bitcode.with_name(self.paths.bitcode.name + ".staged")),
+        ):
+            with self.subTest(case=case):
+                with self.interrupted_move(moved), self.assertRaises(KeyboardInterrupt):
+                    emit_bitcode(toolchain, self.spec, self.paths)
+                self.assertEqual([], staged())
+
+    def test_apply_profile_leaves_no_no_outline_bitcode_after_an_interrupt(self) -> None:
+        toolchain = self.profile_use_toolchain(self.root / "no-outline-interrupt.log")
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        self.paths.startup_order.write_text("startup.cold\nstartup.shared\n")
+        marked = self.paths.profile_use_base_bitcode.with_name(self.paths.profile_use_base_bitcode.name + ".no-outline.bc")
+        with self.interrupted_move(lambda source: source == marked), self.assertRaises(KeyboardInterrupt):
+            apply_profile(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+                no_outline_functions=self.paths.startup_order,
+            )
+        self.assertFalse(marked.exists())
+
     def test_emitted_bitcode_accepts_the_darwin_bitcode_wrapper(self) -> None:
         actions = self.root / "emit-wrapper"
         wrapped = b"\xde\xc0\x17\x0bwrapped"
