@@ -2039,6 +2039,10 @@ pub const Persistence = struct {
     /// moves it into `launch_choices`, or does not list it, which drops it, as
     /// fx ask does. Owns its model.
     launch_pair_choice: ?session_codec.ProviderModel = null,
+    /// Whether the person chose the provider and model in a session of this
+    /// launch (`personChose`), so `FX_PROVIDER` no longer moves a session
+    /// it resumes (R4.7).
+    chose_pair: bool = false,
     session_picker: SessionPicker = .{},
     session_picker_load: SessionPickerLoad = .{},
     /// The picker's open of the session Enter chose, off the UI thread.
@@ -2107,7 +2111,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 51) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 52) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2133,6 +2137,7 @@ pub const Persistence = struct {
         storage.launch_choices = .{};
         storage.launch_effort_choice = null;
         storage.launch_pair_choice = null;
+        storage.chose_pair = false;
         storage.session_picker = .{};
         storage.session_picker_load = .{};
         storage.session_picker_open = .{};
@@ -2177,7 +2182,8 @@ pub const Persistence = struct {
     /// launch's flags, its profile, and the environment chose, here and in
     /// every session this launch opens later. A launch pair that still waits
     /// for its catalog is dropped too, so it never moves the session back to
-    /// the launch's provider (R4.7).
+    /// the launch's provider, and `FX_PROVIDER` no longer moves a session
+    /// this launch resumes (R4.7).
     pub fn personChose(self: *Persistence, alloc: Allocator, choice: PersonChoice) void {
         switch (choice) {
             .pair => {
@@ -2189,6 +2195,7 @@ pub const Persistence = struct {
                 if (self.process_model_override) |model| alloc.free(model);
                 self.process_model_override = null;
                 self.process_provider_override = null;
+                self.chose_pair = true;
             },
             .effort => {
                 self.process_effort_override = null;
@@ -2983,6 +2990,7 @@ test "a person's choice in a session replaces the launch's for it, and leaves th
     try std.testing.expect(persistence.launch_pair_choice == null and persistence.launch_choices.pair == null);
     try std.testing.expect(!persistence.launch_choices.pair_model_flagged);
     try std.testing.expect(persistence.process_model_override == null and persistence.process_provider_override == null);
+    try std.testing.expect(persistence.chose_pair);
     try std.testing.expectEqual(@as(?bool, true), persistence.launch_choices.fast_mode);
     try std.testing.expectEqual(@as(?bool, true), persistence.process_fast_override);
 

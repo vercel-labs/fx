@@ -3272,6 +3272,67 @@ describe("a custom connection as a run's choice", () => {
     } finally { f.close(); }
   });
 
+  // `--provider local` wins over an inherited FX_PROVIDER, and a `/model`
+  // choice since then is the person's own: FX_PROVIDER never moves a session
+  // this launch resumes to its provider (R4.7).
+  test.skipIf(!tmuxAvailable())("under FX_PROVIDER=remote, after --provider local and /model, or /provider local, an in-app /resume of a local session sends nothing to remote", async () => {
+    const f = fixture();
+    let tui: TmuxSession | null = null;
+    const chats = (model: string) => f.requests.filter((request) => request.path === "/v1/chat/completions" && request.body.model === model).length;
+    const settle = async (session: TmuxSession, prompt: string, before: number) => {
+      await session.sendText(prompt);
+      await session.waitForPane(() => f.requests.filter((request) => request.path === "/v1/chat/completions").length > before, 15000);
+      await session.waitForComposer(15000);
+    };
+    try {
+      const start = async (args: string, extraEnv: Record<string, string>) => {
+        const session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} ${args}`, cwd: f.workspace, env: { ...f.env, ...extraEnv, TMPDIR: f.home }, width: 200, height: 40 });
+        await session.waitForComposer(30000);
+        return session;
+      };
+      tui = await start("--provider local", {});
+      await settle(tui, "first local prompt", 0);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      await tui.kill();
+      expect(chats("local-model")).toBe(1);
+
+      tui = await start("--provider local", { FX_PROVIDER: "remote" });
+      await tui.sendText("/model local-model");
+      await tui.waitForText("local-model", 10000);
+      // This launch saved no turn yet, so the picker lists the local session only.
+      await tui.sendText("/resume");
+      await tui.waitForPane((pane) => pane.includes("enter resume"), 15000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText("session resumed", 15000);
+      await tui.waitForComposer(10000);
+      await settle(tui, "second local prompt", 1);
+      expect(chats("remote-model")).toBe(0);
+      expect(chats("local-model")).toBe(2);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      await tui.kill();
+
+      // A `/provider` switch is the person's choice the same way.
+      tui = await start("", { FX_PROVIDER: "remote" });
+      await tui.sendText("/provider local");
+      await tui.waitForText("Switched to local", 10000);
+      await tui.sendText("/resume");
+      await tui.waitForPane((pane) => pane.includes("enter resume"), 15000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText("session resumed", 15000);
+      await tui.waitForComposer(10000);
+      await settle(tui, "third local prompt", 2);
+      expect(chats("remote-model")).toBe(0);
+      expect(chats("local-model")).toBe(3);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 90_000);
+
   test.skipIf(!tmuxAvailable())("the terminal app's launch says, as fx ask does, that it keeps neither a --model under FX_PROVIDER nor a --provider with no model of its own", async () => {
     const f = fixture();
     let tui: TmuxSession | null = null;

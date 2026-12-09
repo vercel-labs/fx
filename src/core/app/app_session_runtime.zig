@@ -7731,11 +7731,23 @@ pub fn Runtime(comptime App: type) type {
                 const persistence = &agent.session_persistence;
                 if (persistence.process_model_override != null or persistence.process_provider_override != null) return null;
             }
-            if (config_runtime.providerEnvOverride() != null) return null;
+            if (envProviderMovesResume(agent)) return null;
             var settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
             defer settings.deinit(app.alloc);
             const default_model = if (comptime @hasDecl(App, "default_gateway_model")) App.default_gateway_model else "";
             return try app.alloc.dupe(u8, try config_runtime.settingsModelFor(default_model, &settings.models, preferences.provider, null));
+        }
+
+        /// Whether `FX_PROVIDER` moves a session `agent` resumes to its
+        /// provider: only until the person chose the provider and model in a
+        /// session of this launch, after which a resumed session stays on
+        /// its own provider (R4.7).
+        fn envProviderMovesResume(agent: *AppAgent) bool {
+            if (config_runtime.providerEnvOverride() == null) return false;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                if (agent.session_persistence.chose_pair) return false;
+            }
+            return true;
         }
 
         fn restoreRuntimePreferences(
@@ -7756,7 +7768,7 @@ pub fn Runtime(comptime App: type) type {
                 // --provider pins the provider for this resumed launch; the
                 // resolved model arrives through process_model_override below.
                 .{ .provider = override_provider, .model = preferences.model }
-            else if (config_runtime.providerEnvOverride() != null) env: {
+            else if (envProviderMovesResume(agent)) env: {
                 settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
                 const selected = settings.?.provider orelse return error.InvalidProviderValue;
                 const model = settings.?.models.get(selected) orelse fallback: {
