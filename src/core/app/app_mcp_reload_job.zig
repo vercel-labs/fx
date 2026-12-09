@@ -154,8 +154,7 @@ pub const State = struct {
         return self.job != null;
     }
 
-    /// Each pass of the loop, and before a prompt's turn: a reload a prompt started may change the host only while
-    /// no turn runs. The gate opens when none runs and closes when one does, unless the load already went on or a
+    /// Each pass of the loop: a reload a prompt started may change the host only while no turn runs. The gate opens when none runs and closes when one does, unless the load already went on or a
     /// person asked for MCP (`changeNow`).
     pub fn gate(self: *State, no_turn: bool) void {
         const job = self.job orelse return;
@@ -164,6 +163,16 @@ pub const State = struct {
         } else if (!self.now) {
             _ = job.gate.cmpxchgStrong(gate_go, gate_wait, .acq_rel, .acquire);
         }
+    }
+
+    /// Right before a prompt's turn starts while the reload still runs: closes the gate, so a reload that waits for
+    /// no turn changes the host only after the turn. False while the load is changing the host, since it passed the
+    /// gate: the prompt waits for it, so no turn starts on servers that change under it.
+    pub fn closeForTurn(self: *State) bool {
+        const job = self.job orelse return true;
+        if (self.now) return job.gate.load(.acquire) != gate_passed;
+        const seen = job.gate.cmpxchgStrong(gate_go, gate_wait, .acq_rel, .acquire) orelse return true;
+        return seen != gate_passed;
     }
 
     /// A person asked for MCP, such as with `/mcp`: the running reload changes the host at once, even while a turn runs.
@@ -333,6 +342,39 @@ test "a gate opened while the reload waits on a pin closes again when a turn sta
     state.awaitForTest();
     try testing.expect(state.finished().? == .loaded);
     try testing.expectEqual(gate_passed, state.job.?.gate.load(.acquire));
+    state.finish();
+}
+
+test "a prompt that stops waiting closes the gate for its turn, but waits while the load is changing the host" {
+    HeldLoad.reset();
+    var state: State = .{};
+    try state.start(testing.allocator, heldRequest(.between_turns));
+    try HeldLoad.waitStarted();
+    // The prompt waits with no turn, so a pass opens the gate; then the prompt passes its limit, still on a pin.
+    state.gate(true);
+    try testing.expect(state.closeForTurn());
+    try testing.expectEqual(gate_wait, state.job.?.gate.load(.acquire));
+    // Its turn runs: the load reads the config and waits; the pass after the turn lets it change the host.
+    HeldLoad.letGo();
+    try HeldLoad.waitRead();
+    try testing.expectEqual(@as(?Outcome, null), state.finished());
+    state.gate(true);
+    state.awaitForTest();
+    try testing.expect(state.finished().? == .loaded);
+    // The load went on to change the host and the loop has not taken it: the next prompt waits for that.
+    try testing.expect(!state.closeForTurn());
+    state.finish();
+    try testing.expect(state.closeForTurn());
+
+    // A person asked for MCP: the load changes the host at once, so the gate stays open for the turn.
+    HeldLoad.reset();
+    try state.start(testing.allocator, heldRequest(.now));
+    try HeldLoad.waitStarted();
+    try testing.expect(state.closeForTurn());
+    try testing.expectEqual(gate_go, state.job.?.gate.load(.acquire));
+    HeldLoad.letGo();
+    state.awaitForTest();
+    try testing.expect(!state.closeForTurn());
     state.finish();
 }
 

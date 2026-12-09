@@ -1537,6 +1537,7 @@ test "a waiting prompt's activity row says what it waits for, with seconds, and 
         .{ .name = .checking_token_pass, .label = "• Checking Token Pass (2s)" },
         .{ .name = .loading_skills, .label = "• Loading skills (2s)" },
         .{ .name = .loading_models, .label = "• Loading models (2s)" },
+        .{ .name = .loading_mcp_config, .label = "• Loading MCP config (2s)" },
     };
     for (cases) |case| {
         ctx.shown_wait = .{ .name = case.name, .started_ms = 18_000 };

@@ -226,8 +226,10 @@ pub const State = struct {
         /// once, even while a turn runs.
         files,
         /// The config files, before a prompt while no turn runs. The prompt
-        /// goes on with the servers fx has: the reload reads the config at
-        /// once, and changes the host only between turns (`gateReload`).
+        /// waits for the reload until a limit (`input_submit_runtime`), and
+        /// a reload it started changes the host only while no turn runs
+        /// (`gateReload`), so a prompt that stops waiting goes with the
+        /// servers fx has, and the change comes after its turn.
         prompt,
     };
 
@@ -253,9 +255,8 @@ pub const State = struct {
         self.host_reload_due = null;
         if (!requested and due == null and check == .requested) return false;
         const now = requested or check == .files;
-        // A person asked for MCP, so a reload a prompt started may change the host now. A prompt's turn starts
-        // next: from here, a reload a prompt started waits for it.
-        if (now) self.host_reload.changeNow() else if (check == .prompt) self.host_reload.gate(false);
+        // A person asked for MCP, so a reload a prompt started may change the host now.
+        if (now) self.host_reload.changeNow();
         // Read before the reload reads the files, as in `loadHost`.
         const stamp = configStamp(alloc, home, workspace_root);
         if (!requested and due == null) if (self.host_config_stamp) |last| if (last == stamp) return false;
@@ -314,6 +315,21 @@ pub const State = struct {
     /// Whether a reload runs, for the `/mcp` menu.
     pub fn reloading(self: *const State) bool {
         return self.host_reload.running();
+    }
+
+    /// Whether a reload runs or one more is due, which a waiting prompt
+    /// waits for. A prompt never starts a second reload: it waits for the
+    /// one that runs, and the one more a change during it asked for.
+    pub fn reloadPending(self: *const State) bool {
+        return self.host_reload.running() or self.host_reload_due != null or self.host_reload_again != null;
+    }
+
+    /// Right before a prompt's turn starts while a reload runs: the reload
+    /// changes the host after the turn, and its read and any change after
+    /// it still load. False while it is changing the host, so the prompt
+    /// waits for that.
+    pub fn holdReloadPastTurn(self: *State) bool {
+        return self.host_reload.closeForTurn();
     }
 
     /// On the UI thread, each pass of the loop: takes a reload that ended.

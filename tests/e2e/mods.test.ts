@@ -1924,9 +1924,10 @@ describe("mods change a running fx", () => {
 
   // The same hold as the test above: a prompt sent now waits about 5 s for its
   // skill refresh, in the adopted phase. Returns once the composer shows.
-  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean; env?: Record<string, string | undefined> } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
+  // Each locked mod's pin waits 2 s, so `mods` sets how long a load waits.
+  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean; env?: Record<string, string | undefined>; mods?: number } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
     const mods: Array<{ link: string; target: string; pin: string }> = [];
-    for (let i = 1; i <= 4; i++) {
+    for (let i = 1; i <= (options.mods ?? 4); i++) {
       const name = `locked-${i}`;
       const folder = makeModFolder(f, name, { name, version: "1.0.0", description: "Locked" }, { [`skills/${name}/SKILL.md`]: skillMd(name, "A locked mod's skill") });
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
@@ -2332,12 +2333,15 @@ describe("mods change a running fx", () => {
 
   // The same hold reaches the MCP config: reading it pins every mod, and waits
   // up to 2 s on each pin another process holds, so a reload of a changed
-  // config takes about 8 s. It runs off the terminal's thread
-  // (`src/core/app/app_mcp_reload_job.zig`), so keys show at once meanwhile.
+  // config takes about 2 s for each locked mod. It runs off the terminal's
+  // thread (`src/core/app/app_mcp_reload_job.zig`), so keys show at once
+  // meanwhile, and a prompt waits for it at most
+  // `submission_state.mcp_reload_wait_ms`.
   const MCP_STDIO_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
   const mcpServersJson = (...names: string[]) =>
     JSON.stringify({ mcpServers: Object.fromEntries(names.map(name => [name, { command: process.execPath, args: [MCP_STDIO_FIXTURE] }])) });
   const MCP_RELOADING = "loading the changed config…";
+  const MCP_RELOAD_SKIPPED = "The MCP config is still loading, so this prompt uses the servers fx had.";
   const reloadsApplied = (tracePath: string) => (readFileSync(tracePath, "utf8").match(/MCP config reload applied outcome=\w+/g) ?? []);
 
   /** Types `text` and presses Enter, then types `zq`; returns how long the keys after Enter took to show in the composer. */
@@ -2351,7 +2355,7 @@ describe("mods change a running fx", () => {
     return Date.now() - pressed;
   }
 
-  test.skipIf(!tmuxAvailable())("a prompt sent while a changed MCP config waits on mod pin locks keeps typing live, its turn keeps the servers fx had, and the change lands after it", async () => {
+  test.skipIf(!tmuxAvailable())("a prompt sent while a changed MCP config waits on mod pin locks keeps typing live, waits at most the limit, says it uses the servers fx had, and the change lands after its turn", async () => {
     const prompt = "prompt under locked pins";
     let releaseFirst: (() => void) | null = null;
     let replies = 0;
@@ -2368,17 +2372,29 @@ describe("mods change a running fx", () => {
     writeFileSync(mcpPath, mcpServersJson("first-srv"));
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
-      held = await launchWithHeldSkillRefresh(f, tracePath);
+      // Six pins hold the reload about 12 s: past the prompt's 5 s for its skill refresh and its 5 s for the reload.
+      held = await launchWithHeldSkillRefresh(f, tracePath, { mods: 6 });
       const session = held.session;
       writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
+      const first = f.requests.length;
 
-      // Before, the submit read the config on the terminal's thread, and the keys showed about 8 s later.
+      // Before, the submit read the config on the terminal's thread, and the keys showed about 12 s later.
       expect(await msUntilTypingShows(session, prompt)).toBeLessThan(3000);
       await session.sendKeys("BSpace");
       await session.sendKeys("BSpace");
 
-      // The turn runs. Once the pins are free, the reload reads the config, and waits for the turn to end.
+      // The prompt waits for the reload, and says so; at the limit it goes with the servers fx had, and says that.
+      expect(await waitForPane(session, p => p.includes("Loading MCP config"), TIMEOUT_MS)).toContain("Loading MCP config");
+      expect(await waitForPane(session, p => p.includes(MCP_RELOAD_SKIPPED), TIMEOUT_MS)).toContain(MCP_RELOAD_SKIPPED);
       expect(await waitForCondition(() => releaseFirst !== null, TIMEOUT_MS)).toBe(true);
+      const skipped = /event=pending_prompt_mcp_reload_skipped turn_id=\d+ waited_ms=(\d+) limit_ms=5000 reason=reload_not_finished sent_with=current_servers/.exec(readFileSync(tracePath, "utf8"));
+      expect(skipped).not.toBeNull();
+      expect(Number(skipped![1])).toBeGreaterThanOrEqual(5000);
+      expect(Number(skipped![1])).toBeLessThan(7500);
+      expect(sentSince(f, first)).toContain("first-srv");
+      expect(sentSince(f, first)).not.toContain("second-srv");
+
+      // The turn runs. Once the pins are free, the reload reads the config, and waits for the turn to end.
       held.locks.release();
       expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("MCP config reload read; it changes the host once no turn runs"), TIMEOUT_MS)).toBe(true);
       expect(reloadsApplied(tracePath)).toEqual([]);
@@ -2387,6 +2403,12 @@ describe("mods change a running fx", () => {
 
       expect(await waitForCondition(() => reloadsApplied(tracePath).length === 1, TIMEOUT_MS)).toBe(true);
       expect(reloadsApplied(tracePath)).toEqual(["MCP config reload applied outcome=loaded"]);
+      // The next prompt has the change, with no wait and no notice.
+      const second = f.requests.length;
+      await session.sendText("prompt after the reload");
+      await session.waitForReplyAndTurnEnd("mcp reload reply 2", TIMEOUT_MS);
+      expect(sentSince(f, second)).toContain("second-srv");
+      expect(readFileSync(tracePath, "utf8").match(/event=pending_prompt_mcp_reload_skipped/g)).toHaveLength(1);
       await session.sendText("/mcp");
       const menu = await waitForPane(session, p => p.includes("second-srv"));
       expect(menu).toContain("first-srv");

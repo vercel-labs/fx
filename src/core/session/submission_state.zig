@@ -46,6 +46,9 @@ pub const PendingSubmission = struct {
     /// When the prompt began to wait for its skill refresh, on the awake
     /// clock; null until it waits.
     skill_refresh_wait_started_ms: ?i64 = null,
+    /// When the prompt began to wait for an MCP config reload, on the awake
+    /// clock; null until it waits.
+    mcp_reload_wait_started_ms: ?i64 = null,
     /// What the prompt waits for now, which the activity row names. Cleared
     /// when it leaves a state that shows itself, so its next wait starts
     /// then.
@@ -94,6 +97,13 @@ pub const PendingSkillRefresh = enum {
     current,
 };
 
+/// Whether a reload of a changed MCP config still runs before a waiting
+/// prompt's turn.
+pub const PendingMcpReload = enum {
+    pending,
+    current,
+};
+
 /// How long a prompt waits for the skill refresh it asked for. A prompt
 /// holds the turn start while it waits, so a refresh that never finishes
 /// would hold every turn behind it (R2.3).
@@ -112,6 +122,26 @@ test "a prompt waits for its skill refresh only until the limit" {
     try std.testing.expect(!waitsForSkillRefresh(1_000, 1_000 + skill_refresh_wait_ms));
     // A clock that moved back counts as no wait yet.
     try std.testing.expect(waitsForSkillRefresh(1_000, 500));
+}
+
+/// How long a prompt waits for the reload of a changed MCP config, as long
+/// as it waits for a skill refresh. The reload reads the config off the
+/// terminal's thread and waits on each mod pin another fx holds, so a busy
+/// pin would otherwise hold the turn too (R2.3).
+pub const mcp_reload_wait_ms: i64 = skill_refresh_wait_ms;
+
+/// Whether a prompt that began to wait for an MCP reload at `started_ms`
+/// still waits at `now_ms`. After that it goes with the servers fx has.
+pub fn waitsForMcpReload(started_ms: i64, now_ms: i64) bool {
+    return now_ms - started_ms < mcp_reload_wait_ms;
+}
+
+test "a prompt waits for an MCP reload only until the limit, as long as for a skill refresh" {
+    try std.testing.expectEqual(skill_refresh_wait_ms, mcp_reload_wait_ms);
+    try std.testing.expect(waitsForMcpReload(1_000, 1_000));
+    try std.testing.expect(waitsForMcpReload(1_000, 1_000 + mcp_reload_wait_ms - 1));
+    try std.testing.expect(!waitsForMcpReload(1_000, 1_000 + mcp_reload_wait_ms));
+    try std.testing.expect(waitsForMcpReload(1_000, 500));
 }
 
 /// What the composer sends when Enter is pressed.

@@ -2745,11 +2745,11 @@ const App = struct {
         if (changed) self.shell.render_requests.request(.footer);
     }
 
-    /// Each pass of the loop: takes a reload that ended off this thread, then
-    /// starts the one a `/mcp` command asked for, or the one more that a
-    /// change during the last reload asked for. A reload a prompt started
-    /// changes the host only while no turn of any agent runs, so each turn
-    /// keeps the servers it started with.
+    /// Each pass of the loop, and a waiting prompt's check: takes a reload
+    /// that ended off this thread, then starts the one a `/mcp` command
+    /// asked for, or the one more that a change during the last reload asked
+    /// for. A reload a prompt started changes the host only while no turn of
+    /// any agent runs, so each turn keeps the servers it started with.
     pub fn applyMcpHostReload(self: *App, agent: *agents.Agent) void {
         self.mcp.gateReload(self.noTurnGoing());
         if (self.mcp.takeReload()) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
@@ -2757,13 +2757,25 @@ const App = struct {
         self.mcp.signInAfterAdd();
     }
 
-    /// Whether no agent's turn runs, is queued, or waits to start, as a
-    /// prompt that waits for a skill refresh does. Main loop only.
+    /// Whether no agent's turn runs or is queued. A prompt that waits to
+    /// start does not count: it closes the reload's gate right before its
+    /// turn starts (`holdMcpReloadPastTurn`). Main loop only.
     fn noTurnGoing(self: *App) bool {
-        if (AgentsAppRuntime.anyWorkGoing(self)) return false;
-        if (self.main_agent.submission.pending != null) return false;
-        for (self.child_agents.items) |child| if (child.agent.submission.pending != null) return false;
-        return true;
+        return !AgentsAppRuntime.anyWorkGoing(self);
+    }
+
+    /// Before a waiting prompt's turn: takes a reload that ended and starts
+    /// the one more a change during it asked for, as each pass does, then
+    /// says whether one still loads, which the prompt waits for.
+    pub fn collectPendingMcpReload(self: *App) input_submit_runtime.PendingMcpReload {
+        self.applyMcpHostReload(self.screenAgent());
+        return if (self.mcp.reloadPending()) .pending else .current;
+    }
+
+    /// A waiting prompt stops waiting for the MCP reload: the reload changes
+    /// the host after its turn. False while the reload is changing it.
+    pub fn holdMcpReloadPastTurn(self: *App) bool {
+        return self.mcp.holdReloadPastTurn();
     }
 
     pub fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
@@ -2773,9 +2785,11 @@ const App = struct {
     /// Before `agent`'s prompt: starts a reload of the MCP config when it
     /// changed outside this session, such as through `fx mcp add` in a shell
     /// or another fx. Every agent uses the same servers, so a running or
-    /// queued turn of any of them keeps the servers it has. The prompt goes
-    /// on at once with them too: the reload changes the host after its turn,
-    /// and a later turn has the change. True when a reload started.
+    /// queued turn of any of them keeps the servers it has. The prompt waits
+    /// for the reload, with typing live, so its turn has the change; past
+    /// the limit it goes with the servers fx has, and the reload changes
+    /// them after its turn (`collectPendingMcpReload`). True when a reload
+    /// started.
     pub fn refreshMcpHostForPrompt(self: *App, agent: *agents.Agent) bool {
         if (AgentsAppRuntime.anyWorkGoing(self)) return false;
         return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .prompt);
