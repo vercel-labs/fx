@@ -12,6 +12,7 @@ const gateway_client = @import("client.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const gemini_errors = @import("gemini_errors.zig");
 const google_oauth = @import("../core/auth/google_oauth.zig");
+const google_plan_pause = @import("../core/auth/google_plan_pause.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");
 const google_gemini_models = @import("google_gemini_models.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
@@ -47,6 +48,9 @@ const plan_allowance_used_up = "Monthly Google AI Ultra plan allowance used up";
 const plan_allowance_shared = ". All Gemini models share it";
 const plan_allowance_cli_suffix = plan_allowance_shared ++ ". Use a Gemini API key: fx login google --api-key. Help: " ++ google_oauth.plan_help_url;
 const plan_allowance_tui_suffix = plan_allowance_shared ++ " \u{00b7} Use a Gemini API key: /provider google api-key \u{00b7} Help: " ++ google_oauth.plan_help_url;
+/// Google's rule for the plan's 503 and 504: wait 2 s, then 4 s, and resend at
+/// most twice, since every resend spends the per-minute burst quota.
+const plan_unavailable_resend_waits_ms = [_]u32{ 2_000, 4_000 };
 
 pub const bundle_capabilities: provider_set.Bundle.Capabilities = .{ .sends_output_limit = false };
 
@@ -313,7 +317,17 @@ pub const HttpFailurePlan = struct {
     message: []u8,
     interactive_message: ?[]u8 = null,
     retry_after_seconds: ?u64,
+    resend_waits_ms: ?[]const u32 = null,
 };
+
+/// The plan's own resend waits for a 503 or 504, or null to keep fx's backoff.
+fn resendWaitsForServerError(route: Route, status: std.http.Status) ?[]const u32 {
+    if (route != .plan) return null;
+    return switch (status) {
+        .service_unavailable, .gateway_timeout => &plan_unavailable_resend_waits_ms,
+        else => null,
+    };
+}
 
 /// Maps an HTTP error response through `gemini_errors.classify` to fx's
 /// `FailureKind`, a route-appropriate short user message, and preserved `Retry-After`.
@@ -384,6 +398,7 @@ pub fn classifyHttpFailure(
             .kind = stream_provider.FailureKind.fromHttpStatus(status),
             .message = try alloc.print("Gemini service error (HTTP {d}); please retry.", .{status_code}),
             .retry_after_seconds = parsed_retry_after,
+            .resend_waits_ms = resendWaitsForServerError(route, status),
         },
         .other => |other| blk: {
             const kind = stream_provider.FailureKind.fromHttpStatus(status);
@@ -563,6 +578,41 @@ fn formatAllowanceLimitMessage(
     }
 }
 
+/// While the plan's monthly allowance is paused, a request fx sends on its
+/// own fails here with the allowance message, and nothing goes to Google
+/// (`google_plan_pause.zig`). Null sends the request. Caller owns the result.
+fn failureWhileAllowancePaused(
+    alloc: Allocator,
+    request: stream_provider.ModelRequest,
+) Allocator.Error!?stream_provider.Result {
+    const now_ms = io_mod.milliTimestamp();
+    const pause = google_plan_pause.current();
+    const sender: google_plan_pause.Sender = if (request.starts_user_turn) .person else .automatic;
+    const agent = if (request.agent_trace) |trace| @tagName(trace.kind) else "none";
+    const reset_s = google_plan_pause.secondsUntilReset(pause, now_ms);
+    switch (google_plan_pause.decide(pause, sender, now_ms)) {
+        .send => {
+            if (pause.paused and sender == .person) {
+                debug_trace.logf("gateway", "google_plan_request_sent_while_paused reason=person_retry purpose={s} agent={s} reset_in_s={?d}", .{ @tagName(request.purpose), agent, reset_s });
+            }
+            return null;
+        },
+        .skip => {},
+    }
+    debug_trace.logf("gateway", "google_plan_request_skipped reason=monthly_allowance_paused purpose={s} agent={s} reset_in_s={?d}", .{ @tagName(request.purpose), agent, reset_s });
+    const message = try formatAllowanceLimitMessage(alloc, .plan, null, reset_s, false);
+    errdefer secret.zeroAndFree(alloc, message);
+    const interactive_message = try formatAllowanceLimitMessage(alloc, .plan, null, reset_s, true);
+    return .{ .failed = .{
+        .kind = .quota_exhausted,
+        .daily_limit = true,
+        .detail = message,
+        .interactive_detail = interactive_message,
+        .retry_after_seconds = reset_s,
+        .ownership = .owned,
+    } };
+}
+
 fn streamCompletion(
     _: ?*anyopaque,
     alloc: Allocator,
@@ -616,6 +666,20 @@ pub fn streamPrepared(
     var extra_headers_buf: [max_extra_headers]std.http.Header = undefined;
     const api_key: ?[]const u8 = if (route == .api_key) request.credential.secret() else null;
     const extra_headers = extraHeaders(&extra_headers_buf, api_key);
+
+    if (route == .plan) {
+        if (try failureWhileAllowancePaused(alloc, request)) |paused| {
+            var result = paused;
+            // A failed result is always an admitted one (`gateway_step.zig`
+            // streamModelCompletion), as Google's own answer would be; the
+            // request stays definitely unsent.
+            request.admission.admit() catch |err| {
+                result.deinit(alloc);
+                return err;
+            };
+            return result;
+        }
+    }
 
     var connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
         .clock = .awake,
@@ -681,6 +745,10 @@ pub fn streamPrepared(
             retry_after_str,
             request.credential.secret(),
         );
+        if (route == .plan and plan.daily_limit) {
+            google_plan_pause.pause(io_mod.milliTimestamp(), plan.retry_after_seconds);
+            debug_trace.logf("gateway", "google_plan_paused reason=monthly_allowance reset_after_s={?d}", .{plan.retry_after_seconds});
+        }
         var pending_interactive = plan.interactive_message;
         errdefer if (pending_interactive) |msg| secret.zeroAndFree(alloc, msg);
         const detail = try chat_completions_protocol.redactOwnedErrorBody(
@@ -706,10 +774,13 @@ pub fn streamPrepared(
                 .detail = detail,
                 .interactive_detail = interactive_detail,
                 .retry_after_seconds = plan.retry_after_seconds,
+                .resend_waits_ms = plan.resend_waits_ms,
                 .ownership = .owned,
             },
         };
     }
+    // Google checks the allowance before it answers 200, so it is back.
+    if (route == .plan) google_plan_pause.clear();
 
     // Its frames, an error event's too, can quote the key.
     var transfer_buffer: [stream_transfer_buffer_bytes]u8 = undefined;
@@ -1701,6 +1772,9 @@ test "Google Gemini wipes every message it prints from a refusal's model or plan
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        // A subscription's allowance 429 pauses the plan; each case is a
+        // fresh account.
+        defer google_plan_pause.clear();
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         const run = try TestServerRun.start(scan.allocator(), .{ .http_error = .{
             .status_line = case.status_line,
@@ -1732,6 +1806,9 @@ test "Google Gemini wipes a refusal's messages when it runs out of memory readin
         var fail_index: usize = 0;
         while (true) : (fail_index += 1) {
             errdefer std.debug.print("failing allocation: {d}\n", .{fail_index});
+            // The plan token's allowance 429 pauses the plan; each run reads
+            // the refusal from the server again.
+            defer google_plan_pause.clear();
             var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
             var once: testing_allocator.OneShotFailure = .{ .child = scan.allocator(), .fail_index = fail_index };
             const run = try TestServerRun.start(std.testing.allocator, .{ .http_error = .{
@@ -1900,6 +1977,112 @@ test "Google Gemini plan request goes to createPerUserQuota with Bearer and no A
     try std.testing.expect(run.fixture.captured.headerValue("x-goog-api-key") == null);
     try std.testing.expect(run.fixture.captured.headerValue("dpop") == null);
     try std.testing.expect(run.fixture.captured.headerValue("x-goog-user-project") == null);
+}
+
+const plan_allowance_429_body =
+    \\{"error":{"code":"too_many_requests","message":"You've reached your monthly Google AI Ultra allowance in third-party apps. Switch to a Gemini API key (https://aistudio.google.com/apikey) or wait for it to reset."}}
+;
+
+test "after the plan's monthly allowance 429, every request fx sends on its own fails with the allowance message and sends nothing" {
+    const alloc = std.testing.allocator;
+    defer google_plan_pause.clear();
+    // The server answers once, then refuses connections, so a request that
+    // is sent fails to connect instead of reaching any other host.
+    const run = try TestServerRun.start(alloc, .{ .http_error = .{
+        .status_line = "429 Too Many Requests",
+        .retry_after = "86400",
+        .body = plan_allowance_429_body,
+    } });
+    defer run.deinit();
+    var limited = try run.stream("ya29.plan-access-token", .google_subscription);
+    defer limited.deinit(alloc);
+    try std.testing.expectEqual(stream_provider.FailureKind.quota_exhausted, limited.failed.kind);
+
+    const Purpose = @FieldType(stream_provider.ModelRequest, "purpose");
+    for ([_]Purpose{ .agent, .title, .compaction, .permission_review, .vision, .auxiliary }) |purpose| {
+        for ([_]?stream_provider.AgentTrace{ null, .{ .kind = .main }, .{ .kind = .subagent } }) |agent_trace| {
+            errdefer std.debug.print("failed purpose={s} agent={s}\n", .{ @tagName(purpose), if (agent_trace) |trace| @tagName(trace.kind) else "none" });
+            var state: TestRequestState = .{};
+            var request = state.request("ya29.plan-access-token", .google_subscription);
+            request.purpose = purpose;
+            request.agent_trace = agent_trace;
+            var skipped = try agent_stream_provider.stream(alloc, request);
+            defer skipped.deinit(alloc);
+            // Admitted, as Google's own refusal would be, and never sent.
+            try std.testing.expectEqual(@as(usize, 1), state.admission.calls);
+            try std.testing.expectEqual(stream_provider.DeliveryCertainty.State.definitely_unsent, state.delivery.load());
+            try std.testing.expectEqual(stream_provider.FailureKind.quota_exhausted, skipped.failed.kind);
+            try std.testing.expect(skipped.failed.daily_limit);
+            try std.testing.expect(std.mem.startsWith(u8, skipped.failed.detail.?, "Monthly Google AI Ultra plan allowance used up; resets in "));
+            try std.testing.expect(std.mem.find(u8, skipped.failed.detail.?, "fx login google --api-key") != null);
+            try std.testing.expect(std.mem.find(u8, skipped.failed.interactive_detail.?, "/provider google api-key") != null);
+            try std.testing.expect(skipped.failed.retry_after_seconds.? <= 86_400);
+        }
+    }
+}
+
+test "the person's new turn still goes to Google while the plan is paused, and its reply ends the pause" {
+    const alloc = std.testing.allocator;
+    defer google_plan_pause.clear();
+    google_plan_pause.pause(io_mod.milliTimestamp(), 86_400);
+    const run = try TestServerRun.start(alloc, .{ .ok_sse = testInteractionSse("int_plan_retry", "allowance is back", "3") });
+    defer run.deinit();
+    var request = run.state.request("ya29.plan-access-token", .google_subscription);
+    request.starts_user_turn = true;
+    var result = try agent_stream_provider.stream(alloc, request);
+    defer result.deinit(alloc);
+    run.fixture.stop();
+    try std.testing.expectEqual(@as(usize, 1), run.state.admission.calls);
+    try std.testing.expectEqualStrings("allowance is back", result.completed.completion.content.?);
+    try std.testing.expectEqual(google_plan_pause.State{}, google_plan_pause.current());
+}
+
+test "a paused plan's skipped request frees its messages when memory runs out" {
+    defer google_plan_pause.clear();
+    google_plan_pause.pause(io_mod.milliTimestamp(), null);
+    const Probe = struct {
+        fn run(alloc: Allocator) !void {
+            var state: TestRequestState = .{};
+            const request = state.request("ya29.plan-access-token", .google_subscription);
+            var result = (try failureWhileAllowancePaused(alloc, request)).?;
+            result.deinit(alloc);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(@import("../core/shared/testing_allocator.zig").no_resize, Probe.run, .{});
+}
+
+test "the plan's 503 and 504 carry Google's 2 s and 4 s waits, and every other failure keeps fx's backoff" {
+    const alloc = std.testing.allocator;
+    const unavailable_body = "{\"error\":{\"code\":\"service_unavailable\",\"message\":\"Unable to verify your Google AI subscription.\"}}";
+    const cases = [_]struct { route: Route, status: std.http.Status, waits: ?[]const u32 }{
+        .{ .route = .plan, .status = .service_unavailable, .waits = &.{ 2_000, 4_000 } },
+        .{ .route = .plan, .status = .gateway_timeout, .waits = &.{ 2_000, 4_000 } },
+        .{ .route = .plan, .status = .internal_server_error, .waits = null },
+        .{ .route = .plan, .status = .bad_gateway, .waits = null },
+        .{ .route = .api_key, .status = .service_unavailable, .waits = null },
+        .{ .route = .api_key, .status = .gateway_timeout, .waits = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed route={s} status={d}\n", .{ @tagName(case.route), @backingInt(case.status) });
+        const plan = try classifyHttpFailure(alloc, case.route, case.status, unavailable_body, "30", null);
+        defer alloc.free(plan.message);
+        try std.testing.expectEqual(case.waits == null, plan.resend_waits_ms == null);
+        try std.testing.expectEqualSlices(u32, case.waits orelse &.{}, plan.resend_waits_ms orelse &.{});
+    }
+}
+
+test "the plan's 503 reaches the agent with Google's waits" {
+    const alloc = std.testing.allocator;
+    const run = try TestServerRun.start(alloc, .{ .http_error = .{
+        .status_line = "503 Service Unavailable",
+        .retry_after = "30",
+        .body = "{\"error\":{\"code\":\"service_unavailable\",\"message\":\"Unable to verify your Google AI subscription.\"}}",
+    } });
+    defer run.deinit();
+    var result = try run.stream("ya29.plan-access-token", .google_subscription);
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(stream_provider.FailureKind.unavailable, result.failed.kind);
+    try std.testing.expectEqualSlices(u32, &.{ 2_000, 4_000 }, result.failed.resend_waits_ms orelse &.{});
 }
 
 test "a project permission 403 on the plan route says Google is still setting up the plan" {

@@ -91,6 +91,13 @@ pub const Failure = struct {
     /// The server's Retry-After, for `rate_limited` and `server`. Zero counts
     /// as absent.
     retry_after_ms: ?u32 = null,
+    /// A transient failure's own waits before each resend, in order, from
+    /// the provider, such as the Google AI Ultra plan's for a 503 or 504.
+    /// They replace the backoff, the jitter, and `retry_after_ms`, and their
+    /// count caps the resends after such failures: one more ends the request
+    /// as `failed` (`tests/tla/recovery/Recovery.tla` ScheduleEnds). Borrowed
+    /// for the `step` call.
+    resend_waits_ms: ?[]const u32 = null,
     /// With `rejected`: the server refused the effort update messages this
     /// send carried, as a provider the AI Gateway falls back to that takes
     /// none does. Sending again without them is then a real option.
@@ -239,6 +246,9 @@ pub const State = struct {
     retry_budget_ms: ?u64 = null,
     /// When the first failure of this request happened, for `retry_budget_ms`.
     first_failure_ms: ?u64 = null,
+    /// Resends after failures that named their own waits
+    /// (`Failure.resend_waits_ms`). A new process counts from zero.
+    scheduled_resends: u8 = 0,
 };
 
 const Phase = enum(u8) { idle = 0, sending = 1, waiting = 2, need_user = 3 };
@@ -593,6 +603,7 @@ fn sendPlanned(state: *State, now_ms: u64) Plan {
 /// NoHotRetry, BudgetEnds).
 fn waitAfter(state: *State, failure: Failure, now_ms: u64) Plan {
     if (state.first_failure_ms == null) state.first_failure_ms = now_ms;
+    if (failure.resend_waits_ms) |waits| return waitOnSchedule(state, failure, waits, now_ms);
     state.phase = .waiting;
     noteCause(state, failure.kind, failure.cause_text);
     state.retry_label = .after_failure;
@@ -605,22 +616,49 @@ fn waitAfter(state: *State, failure: Failure, now_ms: u64) Plan {
         if (failure.retry_after_ms) |hint| if (hint > 0) break :blk hint;
         break :blk delay_ms;
     } else delay_ms;
-    if (state.retry_budget_ms) |budget_ms| {
-        const elapsed_ms = now_ms -| state.first_failure_ms.?;
-        if (elapsed_ms +| requested_delay_ms > budget_ms) {
-            const plan: Plan = .{
-                .status = if (state.shown != 0) Status{ .kind = .clear } else null,
-                .finish = .failed,
-            };
-            state.* = .{};
-            return plan;
-        }
-    }
+    if (passesBudget(state, requested_delay_ms, now_ms)) return finishFailed(state);
     state.wait_until_ms = now_ms +| delay_ms;
     return .{
         .save = encode(state, now_ms),
         .status = show(state, waitingStatus(state, now_ms)),
     };
+}
+
+/// Waits exactly the provider's next wait, or ends the request once its waits
+/// are spent (`tests/tla/recovery/Recovery.tla` ScheduleEnds). A budgeted
+/// host's budget still ends it first.
+fn waitOnSchedule(state: *State, failure: Failure, waits_ms: []const u32, now_ms: u64) Plan {
+    if (state.scheduled_resends >= waits_ms.len) return finishFailed(state);
+    const delay_ms = waits_ms[state.scheduled_resends];
+    if (passesBudget(state, delay_ms, now_ms)) return finishFailed(state);
+    state.scheduled_resends +|= 1;
+    state.phase = .waiting;
+    state.offline_step = 0;
+    noteCause(state, failure.kind, failure.cause_text);
+    noteStreak(state, failure.kind);
+    state.retry_label = .after_failure;
+    state.wait_until_ms = now_ms +| delay_ms;
+    return .{
+        .save = encode(state, now_ms),
+        .status = show(state, waitingStatus(state, now_ms)),
+    };
+}
+
+/// Whether waiting `delay_ms` more would pass a budgeted host's retry budget
+/// (`tests/tla/recovery/Recovery.tla` BudgetEnds).
+fn passesBudget(state: *const State, delay_ms: u64, now_ms: u64) bool {
+    const budget_ms = state.retry_budget_ms orelse return false;
+    const elapsed_ms = now_ms -| (state.first_failure_ms orelse now_ms);
+    return elapsed_ms +| delay_ms > budget_ms;
+}
+
+fn finishFailed(state: *State) Plan {
+    const plan: Plan = .{
+        .status = if (state.shown != 0) Status{ .kind = .clear } else null,
+        .finish = .failed,
+    };
+    state.* = .{};
+    return plan;
 }
 
 fn offlineDelay(state: *State) u32 {
@@ -2597,6 +2635,60 @@ test "with a retry budget, transient failures end once the budget passes and kee
     const fresh_wait = step(&next_state, .{ .failed = .{ .kind = .server } }, 100_000);
     try testing.expect(fresh_wait.finish == null);
     try testing.expectEqual(Phase.waiting, next_state.phase);
+}
+
+test "a failure that names its own waits waits exactly those, then ends the request" {
+    const waits = [_]u32{ 2_000, 4_000 };
+    var state: State = .{};
+    _ = step(&state, .{ .start = .{} }, 10_000);
+
+    // The Retry-After hint and the jitter never change the provider's waits.
+    const first = step(&state, .{ .failed = .{ .kind = .server, .retry_after_ms = 30_000, .resend_waits_ms = &waits } }, 10_000);
+    try testing.expect(first.finish == null);
+    try testing.expectEqual(@as(u64, 12_000), state.wait_until_ms);
+    try testing.expect(step(&state, .tick, 11_999).send == null);
+    try testing.expectEqual(Send{}, step(&state, .tick, 12_000).send.?);
+
+    const second = step(&state, .{ .failed = .{ .kind = .server, .resend_waits_ms = &waits } }, 12_500);
+    try testing.expect(second.finish == null);
+    try testing.expectEqual(@as(u64, 16_500), state.wait_until_ms);
+    try testing.expectEqual(Send{}, step(&state, .tick, 16_500).send.?);
+
+    // A third failure has no wait left: the request ends on its error, on a
+    // host that can ask the user too.
+    const third = step(&state, .{ .failed = .{ .kind = .server, .resend_waits_ms = &waits } }, 17_000);
+    try testing.expectEqual(@as(?Finish, .failed), third.finish);
+    try testing.expectEqual(Status.Kind.clear, third.status.?.kind);
+    try testing.expectEqual(Phase.idle, state.phase);
+    try testing.expect(nextAutomaticTry(&state) == null);
+}
+
+test "a new request gets the provider's waits again, and failures without them keep the backoff" {
+    const waits = [_]u32{ 2_000, 4_000 };
+    var state: State = .{};
+    _ = step(&state, .{ .start = .{} }, 0);
+    _ = step(&state, .{ .failed = .{ .kind = .server, .resend_waits_ms = &waits } }, 0);
+    var resend = tickUntilSend(&state, 0);
+    _ = step(&state, .{ .failed = .{ .kind = .server, .resend_waits_ms = &waits } }, resend.at_ms);
+    resend = tickUntilSend(&state, resend.at_ms);
+    try testing.expectEqual(@as(?Finish, .succeeded), step(&state, .succeeded, resend.at_ms).finish);
+
+    _ = step(&state, .{ .start = .{} }, 100_000);
+    const fresh = step(&state, .{ .failed = .{ .kind = .server, .resend_waits_ms = &waits } }, 100_000);
+    try testing.expect(fresh.finish == null);
+    try testing.expectEqual(@as(u64, 102_000), state.wait_until_ms);
+
+    // A plain 5xx in the same request waits on the module's backoff and never
+    // spends the provider's waits.
+    resend = tickUntilSend(&state, 100_000);
+    for (0..10) |_| {
+        const plain = step(&state, .{ .failed = .{ .kind = .server } }, resend.at_ms);
+        try testing.expect(plain.finish == null);
+        resend = tickUntilSend(&state, resend.at_ms);
+    }
+    const scheduled = step(&state, .{ .failed = .{ .kind = .server, .resend_waits_ms = &waits } }, resend.at_ms);
+    try testing.expect(scheduled.finish == null);
+    try testing.expectEqual(resend.at_ms + 4_000, state.wait_until_ms);
 }
 
 test "retryBudgetFromValue takes whole milliseconds in range" {
