@@ -258,8 +258,13 @@ pub const keys = [_]Key{
 
 const names = blk: {
     var list: [keys.len][]const u8 = undefined;
-    for (keys, 0..) |key, index| list[index] = key.name;
-    break :blk list;
+    var count: usize = 0;
+    for (keys) |key| {
+        if (key.where == .retired) continue;
+        list[count] = key.name;
+        count += 1;
+    }
+    break :blk list[0..count].*;
 };
 
 pub fn find(name: []const u8) ?Key {
@@ -573,7 +578,7 @@ test "unknown keys are found at the top level, in fixed objects, and in workspac
 
     try std.testing.expectEqualStrings("fast_mdoe", unknown[0].name);
     try std.testing.expect(unknown[0].parent == null and unknown[0].workspace == null);
-    try std.testing.expectEqual(@as(usize, keys.len), unknown[0].known.len);
+    try std.testing.expectEqual(liveKeyCount(), unknown[0].known.len);
 
     // An older name is a known setting, so only a mistyped child is reported.
     try std.testing.expectEqualStrings("contxt", unknown[1].name);
@@ -631,7 +636,7 @@ test "dotted paths name listed keys, fixed children, and paths into maps" {
 
     const top = unknownPart("fast_mdoe").?;
     try std.testing.expectEqualStrings("fast_mdoe", top.name);
-    try std.testing.expect(top.parent == null and top.known.len == keys.len);
+    try std.testing.expect(top.parent == null and top.known.len == liveKeyCount());
 
     const child = unknownPart("status_line.contxt").?;
     try std.testing.expectEqualStrings("contxt", child.name);
@@ -674,6 +679,30 @@ test "a non-object file has no unknown keys" {
     const unknown = try findUnknown(std.testing.allocator, .{ .integer = 3 }, .profile);
     defer std.testing.allocator.free(unknown);
     try std.testing.expectEqual(@as(usize, 0), unknown.len);
+}
+
+/// The keys a did-you-mean suggestion may name: every key but the retired ones.
+fn liveKeyCount() usize {
+    var count: usize = 0;
+    for (keys) |key| {
+        if (key.where != .retired) count += 1;
+    }
+    return count;
+}
+
+test "a retired key is never a did-you-mean suggestion" {
+    for (names) |name| {
+        try std.testing.expect(find(name).?.where != .retired);
+    }
+    const typo = unknownPart("sandbax").?;
+    for (typo.known) |name| {
+        try std.testing.expect(!std.mem.eql(u8, name, "sandbox"));
+    }
+    const retired = unknownPart("sandbox").?;
+    try std.testing.expect(retired.parent == null);
+    for (retired.known) |name| {
+        try std.testing.expect(!std.mem.eql(u8, name, "sandbox"));
+    }
 }
 
 test "sandbox names are profile settings that take a Vercel name" {
