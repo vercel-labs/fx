@@ -6862,12 +6862,14 @@ test(
     expect(persisted.team_slug).toBe("vercel-labs");
     expect(statSync(authPath).mode & 0o777).toBe(0o600);
     expect(savedCredentialSource(home)).toBe("fx_login");
-    expect(gateway.modelRequests).toHaveLength(1);
-    expect(gateway.modelRequests[0]!.headers.get("authorization")).toBe(
-      `Bearer ${ACQUIRED_LOGIN_TOKEN}`,
-    );
-    expect(gateway.modelRequests[0]!.headers.get("x-vercel-ai-gateway-team")).toBeNull();
-    expect(new URL(gateway.modelRequests[0]!.url).searchParams.get("teamId")).toBe("team_123");
+    // A login is saved, so fx asks about the new login's team before the
+    // save, then loads the model list for the provider.
+    expect(gateway.modelRequests).toHaveLength(2);
+    for (const request of gateway.modelRequests) {
+      expect(request.headers.get("authorization")).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
+      expect(request.headers.get("x-vercel-ai-gateway-team")).toBeNull();
+      expect(new URL(request.url).searchParams.get("teamId")).toBe("team_123");
+    }
     expect(result.stdout.match(/Code: TEST-CODE/g) ?? []).toHaveLength(1);
     expect(result.stdout).not.toContain(oauth.providerDetail);
     expect(result.stderr).toBe("");
