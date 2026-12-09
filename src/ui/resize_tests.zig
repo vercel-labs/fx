@@ -13034,9 +13034,108 @@ test "the /trace report shows that a rewrite kept the rows owed behind the view"
     const count = diagnostics.snapshotRenderEvents(&events);
     var kept: usize = 0;
     for (events[0..count]) |*event| {
-        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) kept += 1;
+        if (event.kind != .source_rewrite or !std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) continue;
+        kept += 1;
+        // From #4768's review: the report holds the whole line, with every
+        // count, and the rows owed are the ones between the view and the
+        // history.
+        try std.testing.expect(!event.truncated);
+        const detail = event.detail();
+        try std.testing.expectEqualStrings("replaceable_tail_replacement", renderEventField(detail, "reason").?);
+        try std.testing.expect(try renderEventCount(detail, "old_bytes") > 0);
+        try std.testing.expect(try renderEventCount(detail, "new_bytes") > 0);
+        const view = try renderEventCount(detail, "view");
+        const history = try renderEventCount(detail, "history");
+        const owed = try renderEventCount(detail, "owed");
+        try std.testing.expect(owed >= 1);
+        try std.testing.expectEqual(view - history, owed);
+        try std.testing.expect(try renderEventCount(detail, "start") > 0);
     }
     try std.testing.expectEqual(@as(usize, 1), kept);
+}
+
+/// The value of `key` in a render event's detail, `key=value` up to the next
+/// space, or null when the detail has no such field.
+fn renderEventField(detail: []const u8, key: []const u8) ?[]const u8 {
+    var fields = std.mem.splitScalar(u8, detail, ' ');
+    while (fields.next()) |field| {
+        if (field.len > key.len and std.mem.startsWith(u8, field, key) and field[key.len] == '=') return field[key.len + 1 ..];
+    }
+    return null;
+}
+
+/// The count `key` holds in a render event's detail.
+fn renderEventCount(detail: []const u8, key: []const u8) !u64 {
+    const value = renderEventField(detail, key) orelse return error.TestRenderEventFieldMissing;
+    return std.fmt.parseUnsigned(u64, value, 10);
+}
+
+/// The render events of `kind` whose detail starts with `prefix`, copied
+/// into `out`; returns how many there are.
+fn renderEventsStarting(kind: @FieldType(diagnostics.RenderEvent, "kind"), prefix: []const u8, out: []diagnostics.RenderEvent) usize {
+    var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
+    const count = diagnostics.snapshotRenderEvents(&events);
+    var found: usize = 0;
+    for (events[0..count]) |event| {
+        if (event.kind != kind or !std.mem.startsWith(u8, event.detail(), prefix)) continue;
+        if (found < out.len) out[found] = event;
+        found += 1;
+    }
+    return found;
+}
+
+test "the /trace report shows an invalidation that a published projection deferred" {
+    // From #4768's review: a deferred invalidation wrote only a debug trace
+    // line, so the report showed no outcome for it. It records the reset's
+    // event, with the anchor it keeps.
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    try expectFillSteps(&.{.{ .frame = 1, .published = true, .invalidate = true }});
+    var deferred: [1]diagnostics.RenderEvent = undefined;
+    try std.testing.expectEqual(@as(usize, 1), renderEventsStarting(.source_invalidated, "action=defer ", &deferred));
+    try std.testing.expect(!deferred[0].truncated);
+    const detail = deferred[0].detail();
+    try std.testing.expectEqualStrings("fill_step", renderEventField(detail, "reason").?);
+    try std.testing.expectEqualStrings("stable", renderEventField(detail, "state").?);
+    // The rows owed behind the view keep the deferral from asking for a
+    // recovery, and the history replay still writes them.
+    try std.testing.expectEqualStrings("false", renderEventField(detail, "recovery").?);
+    try std.testing.expectEqualStrings("true", renderEventField(detail, "catchup").?);
+}
+
+test "the /trace report says that a preserve over owed rows takes no recovery" {
+    // From #4768's review: a preserve recorded `recovery=...->true` even
+    // when the rows owed behind the view kept it from asking for one.
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    h.shell.history_slice_bytes = 1024;
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    try installNumberedHistoryForTest(&h, 400);
+    var frames: usize = 0;
+    while (!fillRowsOwedBehindView(&h)) : (frames += 1) {
+        try std.testing.expect(frames < 8);
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    // A flow that keeps the first half of the anchor's and rewrites the rest,
+    // as a structured rewrite in the same epoch does.
+    const flow = h.shell.transcript_commit_state.stable.flow;
+    const rewritten = try std.mem.concat(alloc, u8, &.{ flow[0 .. flow.len / 2], "rewritten row\n" });
+    defer alloc.free(rewritten);
+    h.shell.reconcileTranscriptCommitSourceWithRewriteMode(rewritten, false, "test_rewrite", .preserve_same_epoch);
+    try std.testing.expect(fillRowsOwedBehindView(&h));
+    var preserved: [1]diagnostics.RenderEvent = undefined;
+    try std.testing.expectEqual(@as(usize, 1), renderEventsStarting(.source_rewrite, "action=preserve ", &preserved));
+    try std.testing.expect(!preserved[0].truncated);
+    try std.testing.expectEqualStrings("false->false", renderEventField(preserved[0].detail(), "recovery").?);
 }
 
 test "Esc's Cancelled while the full transcript is open keeps every owed row and the live view" {

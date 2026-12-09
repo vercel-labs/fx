@@ -10,6 +10,7 @@ import { FX_BIN } from "../evals/eval-helpers";
 import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
 import { DONE, FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, owedFrameTails, paintedRead, resumeWithLiveTurn } from "./resume-fill-harness";
 import { tmuxAvailable, turnSettled } from "./tmux-helpers";
+import { type TraceRecord, traceReportNames, waitForNewTraceReport } from "./trace-report";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
 /// minutes, and the resize one reports numbers rather than checking them.
@@ -288,6 +289,41 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     expect(result.kept_owed_rewrites).toBeGreaterThan(0);
     expect({ blank_bottom: result.frames.blank_bottom, first_blank_bottom: result.frames.first_blank_bottom })
       .toEqual({ blank_bottom: 0, first_blank_bottom: "" });
+  }, TIMEOUT * 6);
+
+  test("Esc during the fill: the /trace report shows that \"Cancelled\" kept the rows the fill owed", async () => {
+    // From #4768's review: the unit test read fx's render events, but no test
+    // read them in a real /trace report. The report takes them from fx's own
+    // record of its last 256 events, not from its trace log, so it runs while
+    // the fill goes on: the fill's frames would push the rewrite out.
+    let keptOwed: TraceRecord[] = [];
+    const result = await resumeWithLiveTurn({
+      lines: 3000,
+      send: "launch",
+      escOnly: true,
+      sliceBytes: 4096,
+      afterEsc: async (terminal, tmp) => {
+        await terminal.waitForText("Cancelled", TIMEOUT);
+        const before = new Set(traceReportNames(tmp));
+        await terminal.sendText("/trace");
+        const report = await waitForNewTraceReport(tmp, before);
+        keptOwed = report.all("renderer_event")
+          .filter((event) => event.kind === "source_rewrite" && String(event.detail).startsWith("action=keep_owed "));
+      },
+    });
+    expect(result.scrollback).toEqual({ history_rows: 3000, repeats: 0, out_of_order: 0, first_missing: [] });
+    expect(result.kept_owed_rewrites).toBeGreaterThan(0);
+    expect(keptOwed.length).toBeGreaterThan(0);
+    for (const event of keptOwed) {
+      const detail = String(event.detail);
+      const count = (key: string) => Number(new RegExp(` ${key}=(\\d+)`).exec(detail)?.[1]);
+      expect(event.truncated).toBe(false);
+      expect(detail).toContain(" reason=replaceable_tail_replacement ");
+      expect(count("owed")).toBeGreaterThanOrEqual(1);
+      expect(count("owed")).toBe(count("view") - count("history"));
+      // The event holds counts and the rewrite's reason, never text.
+      expect(detail).not.toContain("history line");
+    }
   }, TIMEOUT * 6);
 
   test("a busy terminal stopped at fx's start: the unsent tail of the partial frame is owed, drains in order, and the fill finishes once", async () => {
