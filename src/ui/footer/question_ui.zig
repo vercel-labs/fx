@@ -471,23 +471,38 @@ fn writeWindowedQuestionPanel(
         above += @intFromBool(start < window.top);
         below += @intFromBool(start >= window_end);
     }
-    if (window.top > 0) try writeScrollMarker(writer, "↑", above);
+    if (window.top > 0) try writeScrollMarker(writer, "↑", above, row_budget);
     for (lines.items[window.top..window_end]) |line| {
         try writer.writeAll(line);
         try writer.writeByte('\n');
     }
-    if (window_end < total) try writeScrollMarker(writer, "↓", below);
+    if (window_end < total) try writeScrollMarker(writer, "↓", below, row_budget);
 }
 
 /// A dim row that stands for the option rows scrolled out of the window.
-/// `count` is 0 when only the rest of a visible option is hidden.
-fn writeScrollMarker(writer: *std.Io.Writer, arrow: []const u8, count: usize) !void {
+/// `count` is 0 when only the rest of a visible option is hidden. On a row
+/// too narrow for `    ↓ 2 more`, it takes the first shorter form that fits:
+/// without the indent, then `↓ 2`, then the arrow alone.
+fn writeScrollMarker(writer: *std.Io.Writer, arrow: []const u8, count: usize, row_budget: usize) !void {
+    var words_buf: [32]u8 = undefined;
+    var count_buf: [32]u8 = undefined;
+    const words = if (count > 0)
+        try std.mem.print(&words_buf, "{s} {d} more", .{ arrow, count })
+    else
+        try std.mem.print(&words_buf, "{s} more", .{arrow});
+    const counted = if (count > 0) try std.mem.print(&count_buf, "{s} {d}", .{ arrow, count }) else arrow;
+    const indent = question_freeform_layout.option_row_indent;
+    const words_width = display_width.visibleWidth(words);
     try writer.writeAll(ui_render.dim_style);
-    try writer.writeAll(question_freeform_layout.option_row_indent);
-    if (count > 0) {
-        try writer.print("{s} {d} more", .{ arrow, count });
+    if (display_width.visibleWidth(indent) + words_width <= row_budget) {
+        try writer.writeAll(indent);
+        try writer.writeAll(words);
+    } else if (words_width <= row_budget) {
+        try writer.writeAll(words);
+    } else if (display_width.visibleWidth(counted) <= row_budget) {
+        try writer.writeAll(counted);
     } else {
-        try writer.print("{s} more", .{arrow});
+        try writer.writeAll(arrow);
     }
     try writer.writeAll(ui_render.reset_style);
     try writer.writeByte('\n');
@@ -1065,6 +1080,43 @@ test "tall question panel counts the options outside its window" {
     try std.testing.expect(std.mem.find(u8, text, "↓ 2 more") != null);
     try std.testing.expect(std.mem.find(u8, text, "3) Charlie") == null);
     try std.testing.expect(std.mem.find(u8, text, "6) Foxtrot") == null);
+}
+
+test "a tall question panel's scroll markers fit a narrow terminal" {
+    // From #4844's ship gate: a marker such as `    ↓ 2 more` is 12 columns
+    // wide, and it was never cut, so a windowed panel under 12 columns drew
+    // a row wider than the terminal.
+    const alloc = std.testing.allocator;
+    const Case = struct { question: []const u8, labels: []const []const u8 };
+    for ([_]Case{
+        .{ .question = "Pick one", .labels = &.{"Yes"} },
+        .{ .question = "Pick one", .labels = &.{ "Yes", "No" } },
+        .{ .question = "Which file should I keep?", .labels = &.{ "Yes", "No", "Maybe", "Later" } },
+    }) |case| {
+        var options: [4]types.QuestionOption = undefined;
+        for (case.labels, 0..) |label, index| options[index] = .{ .label = label };
+        var prompt = question_prompt.QuestionPrompt{};
+        defer prompt.deinit(alloc);
+        const entries = [_]types.QuestionBatchEntry{.{ .question = case.question, .options = options[0..case.labels.len] }};
+        try prompt.syncFrom(alloc, &entries);
+        var markers: usize = 0;
+        // Under 8 columns an option row is wider than the panel too, its
+        // indent and ordinal alone (FXC-3560), so the check starts at 8.
+        var cols: u16 = 8;
+        while (cols <= 20) : (cols += 1) {
+            const text = try composeQuestionPanelText(alloc, prompt.projection().?, cols, 4);
+            defer alloc.free(text);
+            var line_start: usize = 0;
+            while (line_start < text.len) {
+                const line = nextPanelLine(text, &line_start);
+                errdefer std.debug.print("{s} at {d} columns: {s}\n", .{ case.question, cols, line });
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+                if (std.mem.find(u8, line, "↓") != null) markers += 1;
+            }
+        }
+        // The marker still shows, cut to fit.
+        try std.testing.expect(markers > 0);
+    }
 }
 
 test "tall question panel shortens a long question before it hides the options" {
