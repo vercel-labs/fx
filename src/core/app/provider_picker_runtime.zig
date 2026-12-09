@@ -120,6 +120,10 @@ fn methodNamed(provider: model_provider.ProviderId, word: []const u8) ?provider_
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
+        /// The auth runtime that acts on what the picker hands off: a switch,
+        /// a sign-in, a team list, a team pick. A test app names a fake of
+        /// its own with `ProviderPickerAuth`.
+        const AuthRuntime = if (@hasDecl(App, "ProviderPickerAuth")) App.ProviderPickerAuth else app_auth_runtime.Runtime(App);
 
         /// The `/provider` column the composer text is in, read from the text
         /// alone: a provider or method counts as picked when it names an
@@ -487,7 +491,7 @@ pub fn Runtime(comptime App: type) type {
                             if (try commitGooglePlanSource(app, agents.screenAgentOf(app))) return true;
                         }
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                        try app_auth_runtime.Runtime(App).beginGoogleSignInForProviderPicker(app, agents.screenAgentOf(app));
+                        try AuthRuntime.beginGoogleSignInForProviderPicker(app, agents.screenAgentOf(app));
                         app.shell.render_requests.request(.footer);
                         return true;
                     }
@@ -498,7 +502,7 @@ pub fn Runtime(comptime App: type) type {
                     // so the team column only earns a place once a session
                     // exists to list teams for. Listing talks to the network,
                     // so it may finish in `collectProviderPickerTeams`.
-                    const teams = (try app_auth_runtime.Runtime(App).beginTeamsForProviderPicker(app)) orelse {
+                    const teams = (try AuthRuntime.beginTeamsForProviderPicker(app)) orelse {
                         app.shell.render_requests.request(.footer);
                         return true;
                     };
@@ -691,7 +695,7 @@ pub fn Runtime(comptime App: type) type {
             // screen, and a leftover `/provider ...` line under it reads as if the
             // picker were still waiting for input.
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            try app_auth_runtime.Runtime(App).applyPickerChoice(app, agents.screenAgentOf(app), choice);
+            try AuthRuntime.applyPickerChoice(app, agents.screenAgentOf(app), choice);
             app.shell.render_requests.request(.footer);
         }
 
@@ -716,7 +720,7 @@ pub fn Runtime(comptime App: type) type {
                 if (active != null) app.shell.render_requests.request(.footer);
                 return;
             }
-            const teams = try app_auth_runtime.Runtime(App).finishTeamsForProviderPicker(app, loaded);
+            const teams = try AuthRuntime.finishTeamsForProviderPicker(app, loaded);
             try continueOauthChoice(app, query.?.prefix, query.?.provider, teams);
         }
 
@@ -725,7 +729,7 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             query_prefix: []const u8,
             provider: model_provider.ProviderId,
-            teams: app_auth_runtime.Runtime(App).TeamColumn,
+            teams: AuthRuntime.TeamColumn,
         ) !void {
             // Rewriting the composer replaces the text these borrow.
             const prefix = try app.alloc.dupe(u8, query_prefix);
@@ -743,7 +747,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                     if (teams == .blocked) return;
                     app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                    try app_auth_runtime.Runtime(App).beginSignInForProviderPicker(app, agents.screenAgentOf(app));
+                    try AuthRuntime.beginSignInForProviderPicker(app, agents.screenAgentOf(app));
                     app.shell.render_requests.request(.footer);
                     return;
                 },
@@ -777,14 +781,13 @@ pub fn Runtime(comptime App: type) type {
 
         fn commitGooglePlanSource(app: *App, agent: *AppAgent) !bool {
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            const auth_rt = app_auth_runtime.Runtime(App);
-            const switched = auth_rt.applySourceChoice(app, agent, .google_subscription) catch |err| switch (err) {
+            const switched = AuthRuntime.applySourceChoice(app, agent, .google_subscription) catch |err| switch (err) {
                 error.GoogleSignInRequired => return false,
                 else => return err,
             };
             if (!switched) return false;
             if (!provider_runtime.providerOf(app, agent).eql(.google)) {
-                try auth_rt.applyPickerChoice(app, agent, .{ .provider = .google });
+                try AuthRuntime.applyPickerChoice(app, agent, .{ .provider = .google });
             }
             app.shell.render_requests.request(.footer);
             return true;
@@ -794,13 +797,12 @@ pub fn Runtime(comptime App: type) type {
         /// source, then the provider it authenticates.
         fn commitSource(app: *App, agent: *AppAgent, source: credentials.Source, provider: model_provider.ProviderId) !void {
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            const auth_rt = app_auth_runtime.Runtime(App);
             // The provider only follows a credential that actually applied;
             // switching after a failed selection would strand the provider
             // without the credential the user just asked it to use.
-            if (try auth_rt.applySourceChoice(app, agent, source)) {
+            if (try AuthRuntime.applySourceChoice(app, agent, source)) {
                 if (!provider_runtime.providerOf(app, agent).eql(provider)) {
-                    try auth_rt.applyPickerChoice(app, agent, .{ .provider = provider });
+                    try AuthRuntime.applyPickerChoice(app, agent, .{ .provider = provider });
                 }
             }
             app.shell.render_requests.request(.footer);
@@ -809,15 +811,14 @@ pub fn Runtime(comptime App: type) type {
         /// The team is the last column, so this is where the whole path
         /// (provider, method, team) finally takes effect.
         fn commitTeam(app: *App, agent: *AppAgent, index: usize, provider: model_provider.ProviderId) !void {
-            const auth_rt = app_auth_runtime.Runtime(App);
             // A refusal keeps the list open, so the person can pick another
             // team; every other pick leaves the list.
-            if (auth_rt.teamPickPlan(app, index) != .show_refusal) {
+            if (AuthRuntime.teamPickPlan(app, index) != .show_refusal) {
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
             }
-            if (try auth_rt.chooseTeam(app, agent, index) == .switched) {
+            if (try AuthRuntime.chooseTeam(app, agent, index) == .switched) {
                 if (!provider_runtime.providerOf(app, agent).eql(provider)) {
-                    try auth_rt.applyPickerChoice(app, agent, .{ .provider = provider });
+                    try AuthRuntime.applyPickerChoice(app, agent, .{ .provider = provider });
                 }
             }
             app.shell.render_requests.request(.footer);
@@ -1051,11 +1052,20 @@ const ColumnTestApp = struct {
     input_runtime: core_input_runtime.Runtime = .{},
     provider_selection: provider_runtime.Runtime,
     auth: TestAuth = .{},
+    main_agent: TestAgent = .{},
     shell: struct {
         render_requests: struct {
             fn request(_: *@This(), _: enum { footer }) void {}
         } = .{},
     } = .{},
+
+    pub const ProviderPickerAuth = FakeAuthRuntime;
+
+    const TestAgent = struct { id: u8 = 0 };
+
+    pub fn agent(self: *ColumnTestApp) *TestAgent {
+        return &self.main_agent;
+    }
 
     const TestAuth = struct {
         source: ?credentials.Source = null,
@@ -1068,6 +1078,14 @@ const ColumnTestApp = struct {
         google_plan_current_label: []const u8 = "",
         key_entry_active: bool = true,
         teams: ?login_flow.TeamSelection = null,
+        /// What the auth runtime answers to Enter on oauth (`FakeAuthRuntime`).
+        team_outcome: TeamOutcome = .ready,
+        /// A team list that finished loading, for `takeTeamList`.
+        arrived_teams: ?anyerror!login_flow.TeamSelection = null,
+        /// How often Enter on oauth got each `TeamOutcome`.
+        team_outcomes_seen: [@typeInfo(TeamOutcome).@"enum".field_names.len]usize = @splat(0),
+        /// The choices handed to the auth runtime: switches, sign-ins, picks.
+        handoffs: usize = 0,
 
         fn sourceInventoryRefreshActive(self: *const TestAuth) bool {
             return self.inventory_refresh_active;
@@ -1110,8 +1128,15 @@ const ColumnTestApp = struct {
             return &self.teams.?;
         }
 
-        fn releaseLoadedTeamSelection(self: *TestAuth, _: std.mem.Allocator) void {
+        fn releaseLoadedTeamSelection(self: *TestAuth, alloc: std.mem.Allocator) void {
+            if (self.teams) |*selection| selection.deinit(alloc);
             self.teams = null;
+        }
+
+        pub fn takeTeamList(self: *TestAuth, _: anytype) ?anyerror!login_flow.TeamSelection {
+            const arrived = self.arrived_teams orelse return null;
+            self.arrived_teams = null;
+            return arrived;
         }
 
         fn refreshSourceInventory(_: *TestAuth, _: std.mem.Allocator) !void {}
@@ -1134,8 +1159,89 @@ const ColumnTestApp = struct {
     }
 
     fn deinit(self: *ColumnTestApp) void {
+        self.auth.releaseLoadedTeamSelection(self.alloc);
+        if (self.auth.arrived_teams) |arrived| {
+            var selection = arrived catch login_flow.TeamSelection{};
+            selection.deinit(self.alloc);
+        }
         self.input_runtime.deinit(self.alloc);
         self.provider_selection.deinit();
+    }
+};
+
+/// How the team list answers Enter on oauth, as `continueOauthChoice`
+/// handles each answer. `loading` answers later, through `takeTeamList`.
+const TeamOutcome = enum { ready, loading, needs_sign_in, blocked, unavailable };
+
+/// One team the fake Vercel login lists. Caller owns the result.
+fn fakeTeamsForTest(alloc: std.mem.Allocator) !login_flow.TeamSelection {
+    var selection: login_flow.TeamSelection = .{};
+    errdefer selection.deinit(alloc);
+    try selection.teams.ensureTotalCapacity(alloc, 1);
+    const id = try alloc.dupe(u8, "team_1");
+    errdefer alloc.free(id);
+    const slug = try alloc.dupe(u8, "acme");
+    errdefer alloc.free(slug);
+    const name = try alloc.dupe(u8, "Acme");
+    selection.teams.appendAssumeCapacity(.{ .id = id, .slug = slug, .name = name });
+    return selection;
+}
+
+/// Stands in for `app_auth_runtime.Runtime` behind `Runtime.submit`: it
+/// records what the picker hands off and gives the answer the real one gives,
+/// with no sign-in, network, or credential store.
+const FakeAuthRuntime = struct {
+    pub const TeamColumn = enum { ready, needs_sign_in, unavailable, blocked };
+    pub const TeamPickOutcome = enum { switched, not_switched, refusal_shown };
+    const Agent = ColumnTestApp.TestAgent;
+
+    pub fn applyPickerChoice(app: *ColumnTestApp, _: *Agent, _: auth_runtime.Choice) !void {
+        app.auth.handoffs += 1;
+    }
+
+    pub fn applySourceChoice(app: *ColumnTestApp, _: *Agent, _: credentials.Source) error{ GoogleSignInRequired, OutOfMemory }!bool {
+        app.auth.handoffs += 1;
+        return true;
+    }
+
+    pub fn beginGoogleSignInForProviderPicker(app: *ColumnTestApp, _: *Agent) !void {
+        app.auth.handoffs += 1;
+    }
+
+    pub fn beginSignInForProviderPicker(app: *ColumnTestApp, _: *Agent) !void {
+        app.auth.handoffs += 1;
+    }
+
+    pub fn beginTeamsForProviderPicker(app: *ColumnTestApp) !?TeamColumn {
+        app.auth.team_outcomes_seen[@backingInt(app.auth.team_outcome)] += 1;
+        return switch (app.auth.team_outcome) {
+            .ready => try finishTeamsForProviderPicker(app, fakeTeamsForTest(app.alloc)),
+            .loading => {
+                app.auth.team_list_loading = true;
+                return null;
+            },
+            .needs_sign_in => .needs_sign_in,
+            .blocked => .blocked,
+            .unavailable => .unavailable,
+        };
+    }
+
+    /// Adopts a list that loaded, as the real one does, or answers
+    /// `unavailable` for a list that could not load.
+    pub fn finishTeamsForProviderPicker(app: *ColumnTestApp, loaded: anyerror!login_flow.TeamSelection) !TeamColumn {
+        var selection = loaded catch return .unavailable;
+        app.auth.releaseLoadedTeamSelection(app.alloc);
+        app.auth.teams = selection.take();
+        return .ready;
+    }
+
+    pub fn teamPickPlan(_: *ColumnTestApp, _: usize) ?team_readiness.PickPlan {
+        return null;
+    }
+
+    pub fn chooseTeam(app: *ColumnTestApp, _: *Agent, _: usize) !TeamPickOutcome {
+        app.auth.handoffs += 1;
+        return .switched;
     }
 };
 
@@ -1805,51 +1911,24 @@ fn expectSameProviderColumnForTest(expected: ?Query, actual: ?Query) !void {
     if (want.stage != .provider) try std.testing.expect(want.provider.eql(got.provider));
 }
 
-/// Enter in the picker, as `Runtime.submit` acts on the row it shows. The
-/// picker opens the next column itself where it can (`openNextColumn`). For
-/// a row only the auth runtime acts on, this gives that runtime's answer: the
-/// oauth team list loads, as `continueOauthChoice` goes on with `.ready`, and
-/// every other row commits, which clears the composer first.
-fn pressEnterForTest(app: *ColumnTestApp) !bool {
-    const rt = Runtime(ColumnTestApp);
-    const query = rt.columnQuery(app) orelse return false;
-    var column: ColumnBuffer = .{};
-    _ = rt.columnOptions(app, query, &column);
-    const picked = rt.selectedIndex(app, query, &column) orelse return false;
-    if (try rt.openNextColumn(app, query, &column, picked)) return true;
-    switch (query.stage) {
-        .api_key => return false,
-        .method => if (provider_picker_catalog.parseMethod(column.labels[picked]) == .oauth) {
-            app.auth.releaseLoadedTeamSelection(app.alloc);
-            app.auth.teams = .{};
-            try rt.openTeamColumn(app, query.prefix, query.provider);
-            return true;
-        },
-        .provider, .key_source, .team => {},
-    }
-    app.input_runtime.inputResetState().clearCurrent(app.alloc);
-    return true;
-}
-
-/// Applies one key the person can press in the `/provider` picker, through
-/// the runtime functions that key reaches in `app_input_runtime.zig`.
+/// One key the person presses in the `/provider` picker, sent to the
+/// runtime function that key reaches in `app_input_runtime.zig`. Enter and
+/// Right at the end of the text go through `Runtime.submit`. Enter that
+/// `submit` leaves sends the line, which clears the composer.
 fn applyRandomPickerKeyForTest(app: *ColumnTestApp, random: std.Random) !void {
     const rt = Runtime(ColumnTestApp);
     const editor = &app.input_runtime.edit_state;
-    // While the masked key field is open, keys go to the field, and Esc or
-    // a save ends it, which retires the key column.
-    if (app.input_runtime.picker.key_field_open and app.auth.key_entry_active) {
-        app.auth.key_entry_active = false;
-        rt.closeKeyColumn(app);
-        return;
-    }
     const Key = enum { enter, right, left, tab, space, up, down, escape };
     switch (random.enumValue(Key)) {
-        .enter => if (rt.hasQuery(app)) {
-            _ = try pressEnterForTest(app);
+        .enter => {
+            // Enter on oauth gets one of the answers the team list gives.
+            app.auth.team_outcome = random.enumValue(TeamOutcome);
+            if (rt.hasQuery(app) and try rt.submit(app)) return;
+            app.input_runtime.inputResetState().clearCurrent(app.alloc);
         },
         .right => {
-            if (editor.cursor == editor.input.items.len and rt.hasQuery(app) and try pressEnterForTest(app)) return;
+            app.auth.team_outcome = random.enumValue(TeamOutcome);
+            if (editor.cursor == editor.input.items.len and rt.hasQuery(app) and try rt.submit(app)) return;
             _ = editor.setCursor(@min(editor.cursor + 1, editor.input.items.len));
         },
         .left => {
@@ -1858,13 +1937,8 @@ fn applyRandomPickerKeyForTest(app: *ColumnTestApp, random: std.Random) !void {
         },
         .tab => if (rt.hasQuery(app)) try rt.autocomplete(app),
         .space => {
-            if (editor.cursor == editor.input.items.len and rt.hasQuery(app)) {
-                switch (rt.spaceAction(app)) {
-                    .consumed => return,
-                    .submits => if (try pressEnterForTest(app)) return,
-                    .types => {},
-                }
-            }
+            app.auth.team_outcome = random.enumValue(TeamOutcome);
+            if (rt.hasQuery(app) and try rt.advanceOnSpace(app)) return;
             try app.input_runtime.insertionState().insertSlice(app.alloc, " ");
         },
         .up => rt.navigate(app, -1, list_window.default_max_picker_rows),
@@ -1876,64 +1950,161 @@ fn applyRandomPickerKeyForTest(app: *ColumnTestApp, random: std.Random) !void {
     }
 }
 
-fn initPropertyAppForTest(alloc: std.mem.Allocator) ColumnTestApp {
-    var app = ColumnTestApp.init(alloc);
-    app.auth.available = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
-    app.auth.key_entry_active = false;
-    return app;
+/// One key in the masked key field. While the field is open,
+/// `app_auth_runtime.routeAuthPickerByte` takes every key and the field
+/// takes every paste, so no key or paste reaches the composer or the picker.
+fn applyRandomKeyFieldKeyForTest(app: *ColumnTestApp, random: std.Random) void {
+    const Key = enum { byte, backspace, enter, escape };
+    switch (random.enumValue(Key)) {
+        .byte => app.auth.mask_count += 1,
+        .backspace => app.auth.mask_count -|= 1,
+        // `submitApiKeyEntry`: with a key typed, the entry ends and the save starts.
+        .enter => if (app.auth.mask_count > 0) {
+            app.auth.key_entry_active = false;
+            app.auth.mask_count = 0;
+            app.auth.save_in_flight = true;
+        },
+        .escape => {
+            app.auth.key_entry_active = false;
+            app.auth.mask_count = 0;
+        },
+    }
+}
+
+/// What the walk did in one step.
+const WalkStep = enum { picker_key, composer_edit, key_field_key, teams_arrived, save_finished };
+
+/// One step a person or fx can take: a key in the key field while it is open,
+/// a team list or key save that finishes, a picker key, or a composer edit.
+/// Then the tick that retires a key column whose entry ended
+/// (`collectApiKeySaveFacts`).
+fn applyRandomStepForTest(app: *ColumnTestApp, random: std.Random, pieces: []const []const u8) !WalkStep {
+    const rt = Runtime(ColumnTestApp);
+    defer rt.closeKeyColumn(app);
+    if (app.auth.key_entry_active) {
+        applyRandomKeyFieldKeyForTest(app, random);
+        return .key_field_key;
+    }
+    if (app.auth.team_list_loading and random.uintLessThan(u8, 3) == 0) {
+        app.auth.team_list_loading = false;
+        app.auth.arrived_teams = if (random.boolean()) fakeTeamsForTest(app.alloc) else error.TeamRequestFailed;
+        try rt.collectProviderPickerTeams(app);
+        return .teams_arrived;
+    }
+    if (app.auth.save_in_flight and random.uintLessThan(u8, 3) == 0) {
+        app.auth.save_in_flight = false;
+        // A saved key is a detected key from then on; a refused one is not.
+        if (random.boolean()) app.auth.available.insert(.stored_key);
+        return .save_finished;
+    }
+    if (random.boolean()) {
+        try applyRandomPickerKeyForTest(app, random);
+        return .picker_key;
+    }
+    try input_completion_runtime.applyRandomComposerEditForTest(app, random, pieces);
+    return .composer_edit;
+}
+
+/// The keys fx detected for one walk: none, the environment's, a saved
+/// one, or both.
+fn randomDetectedKeysForTest(random: std.Random) auth_runtime.SourceSet {
+    return switch (random.uintLessThan(u8, 4)) {
+        0 => .empty,
+        1 => auth_runtime.SourceSet.initOne(.ai_gateway_api_key),
+        2 => auth_runtime.SourceSet.initOne(.stored_key),
+        else => auth_runtime.SourceSet.initMany(&.{ .ai_gateway_api_key, .stored_key }),
+    };
 }
 
 /// A fresh app that holds only what the column may depend on: the text,
 /// the cursor, the facts the column lists (loaded teams, detected keys),
 /// and what the person did to the picker itself (Esc, the key field).
 fn freshAppForTest(alloc: std.mem.Allocator, edited: *const ColumnTestApp) !ColumnTestApp {
-    var fresh = initPropertyAppForTest(alloc);
+    var fresh = ColumnTestApp.init(alloc);
     errdefer fresh.deinit();
     const editor = &edited.input_runtime.edit_state;
     try fresh.input_runtime.edit_state.setText(alloc, editor.input.items);
     _ = fresh.input_runtime.edit_state.setCursor(editor.cursor);
     if (editor.hiddenListReason()) |reason| fresh.input_runtime.edit_state.hideListUntilEdit(reason);
+    fresh.auth.available = edited.auth.available;
     fresh.auth.teams = if (edited.auth.teams != null) .{} else null;
     fresh.auth.key_entry_active = edited.auth.key_entry_active;
     fresh.input_runtime.picker.key_field_open = edited.input_runtime.picker.key_field_open;
     return fresh;
 }
 
+fn hasDetectedKeyForTest(app: *const ColumnTestApp) bool {
+    return app.auth.available.contains(.ai_gateway_api_key) or app.auth.available.contains(.stored_key);
+}
+
 test "a /provider column follows its text whatever edits and picker keys made it" {
     const alloc = std.testing.allocator;
     const rt = Runtime(ColumnTestApp);
     const pieces = [_][]const u8{ "/provider ", "/login ", "/prov", "vercel", "verc", "VERCEL", "google", "codex", "oauth", "oaut", "api-key", "plan", "new", " ", "  ", "x" };
+    // Texts a walk starts from, as typed or pasted, so it reaches the later
+    // columns often.
+    const starts = [_][]const u8{ "/provider ", "/provider vercel ", "/provider vercel oauth", "/provider vercel api-key", "/provider vercel api-key ", "/login google " };
     var prng = std.Random.DefaultPrng.init(0x7072_6f76_6964_6572);
     const random = prng.random();
     const sequence_count = 2000;
-    const max_steps = 24;
+    const max_steps = 32;
+    const stage_count = @typeInfo(ProviderPickerStage).@"enum".field_names.len;
     // How often an edit followed a picker key into each column, so the walk
     // is known to reach every column and edit it.
-    var edited_in: [@typeInfo(ProviderPickerStage).@"enum".field_names.len]usize = @splat(0);
+    var edited_in: [stage_count]usize = @splat(0);
+    var team_outcomes_seen: [@typeInfo(TeamOutcome).@"enum".field_names.len]usize = @splat(0);
+    var walk_steps: [@typeInfo(WalkStep).@"enum".field_names.len]usize = @splat(0);
+    // `api-key` with no detected key: the method column stays open
+    // (`columnAfterMethod`), and Enter opens the key field.
+    var no_key_method_column: usize = 0;
+    var no_key_field: usize = 0;
+    var handoffs: usize = 0;
     for (0..sequence_count) |_| {
-        var edited = initPropertyAppForTest(alloc);
+        var edited = ColumnTestApp.init(alloc);
         defer edited.deinit();
-        try edited.input_runtime.edit_state.setText(alloc, "/provider ");
+        edited.auth.key_entry_active = false;
+        edited.auth.available = randomDetectedKeysForTest(random);
+        try edited.input_runtime.edit_state.setText(alloc, starts[random.uintLessThan(usize, starts.len)]);
         var after_picker_key = false;
         for (0..random.intRangeAtMost(usize, 1, max_steps)) |_| {
-            if (random.boolean()) {
-                try applyRandomPickerKeyForTest(&edited, random);
-                after_picker_key = true;
-            } else {
-                if (after_picker_key) {
-                    if (rt.columnQuery(&edited)) |query| edited_in[@backingInt(query.stage)] += 1;
-                }
-                try input_completion_runtime.applyRandomComposerEditForTest(&edited, random, &pieces);
+            const before = rt.columnQuery(&edited);
+            const step = try applyRandomStepForTest(&edited, random, &pieces);
+            walk_steps[@backingInt(step)] += 1;
+            switch (step) {
+                .picker_key => after_picker_key = true,
+                .composer_edit => if (after_picker_key) {
+                    if (before) |query| edited_in[@backingInt(query.stage)] += 1;
+                },
+                .key_field_key, .teams_arrived, .save_finished => {},
             }
             var fresh = try freshAppForTest(alloc, &edited);
             defer fresh.deinit();
-            try expectSameProviderColumnForTest(rt.columnQuery(&fresh), rt.columnQuery(&edited));
+            const shown = rt.columnQuery(&edited);
+            try expectSameProviderColumnForTest(rt.columnQuery(&fresh), shown);
+            if (shown) |query| if (!hasDetectedKeyForTest(&edited)) {
+                const words = edited.input_runtime.edit_state.input.items[query.token_start..];
+                if (query.stage == .method and std.ascii.startsWithIgnoreCase(words, "api-key ")) no_key_method_column += 1;
+                if (query.stage == .api_key) no_key_field += 1;
+            };
         }
+        for (edited.auth.team_outcomes_seen, 0..) |count, outcome| team_outcomes_seen[outcome] += count;
+        handoffs += edited.auth.handoffs;
     }
+    // An edit reaches the key column only while its key saves: the open
+    // field takes every key.
     for (edited_in, 0..) |count, stage| {
-        // The key field takes every key, so no edit reaches its column.
-        if (stage == @backingInt(ProviderPickerStage.api_key)) continue;
         if (count == 0) std.debug.print("no edit reached the {t} column\n", .{@as(ProviderPickerStage, @fromBackingInt(@intCast(stage)))});
         try std.testing.expect(count > 0);
     }
+    for (team_outcomes_seen, 0..) |count, outcome| {
+        if (count == 0) std.debug.print("no Enter on oauth got {t}\n", .{@as(TeamOutcome, @fromBackingInt(@intCast(outcome)))});
+        try std.testing.expect(count > 0);
+    }
+    for (walk_steps, 0..) |count, step| {
+        if (count == 0) std.debug.print("the walk never took a {t} step\n", .{@as(WalkStep, @fromBackingInt(@intCast(step)))});
+        try std.testing.expect(count > 0);
+    }
+    try std.testing.expect(no_key_method_column > 0);
+    try std.testing.expect(no_key_field > 0);
+    try std.testing.expect(handoffs > 0);
 }
