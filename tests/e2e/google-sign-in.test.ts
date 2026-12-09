@@ -764,6 +764,7 @@ test("fx ask on the Google plan stops at the monthly allowance once, with its re
   );
   expect(combined).not.toContain("Rate limited");
   expect(combined).not.toContain("Switch models");
+  expect(combined).not.toContain("one.google.com");
   expect(combined.toLowerCase()).not.toContain("upgrade");
   expect(gemini.modelRequests()).toBe(1);
 }, TIMEOUT);
@@ -928,6 +929,7 @@ tmuxTest(
     expect(pane).not.toContain("Switch to another model");
     expect(pane).not.toContain("resets in");
     expect(pane).not.toContain("Out of credits");
+    expect(pane).not.toContain("I added credits, retry");
     expect(gemini.modelRequests()).toBe(1);
 
     // Notices wrap to the pane width, so join the wrapped rows before reading them.
