@@ -126,6 +126,17 @@ pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u
     return redact_error_detail(alloc, body, secret);
 }
 
+/// Masks `credential` in the provider failure detail that `completion` owns,
+/// as `redactOwnedErrorBody` masks an error body: an error event in a reply
+/// can quote the key as an error body can, and the detail reaches the
+/// transcript, the trace, and `fx ask --json`. The unmasked detail goes back
+/// wiped, on failure too, which leaves the completion without one.
+pub fn redactCompletionFailureDetail(alloc: Allocator, completion: *types.ModelCompletion, credential: ?[]const u8) Allocator.Error!void {
+    const detail = completion.provider_failure_detail orelse return;
+    completion.provider_failure_detail = null;
+    completion.provider_failure_detail = try redactOwnedErrorBody(alloc, @constCast(detail), credential);
+}
+
 test "an owned error body loses the credential it quotes, and stays bounded" {
     const alloc = std.testing.allocator;
     const raw = try alloc.dupe(u8, "refused secret-token");

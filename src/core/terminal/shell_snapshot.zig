@@ -21,6 +21,7 @@ const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const child_env = @import("../child_env/child_env.zig");
 const packed_words = @import("../shared/packed_words.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -868,7 +869,9 @@ pub fn parsePayload(generation: *Generation, payload: []const u8, nonce: []const
                 if (separator == 0) return error.InvalidEntry;
                 const key = entry[0..separator];
                 const value = entry[separator + 1 ..];
-                if (isShellOwned(key)) continue;
+                // The capture shell gets no bridge names, but a startup file
+                // can set them; a snapshot never carries them to a command.
+                if (isShellOwned(key) or child_env.isBridgeName(key)) continue;
                 if (std.mem.eql(u8, key, "ZDOTDIR") and value.len != 0) {
                     generation.zdotdir = try alloc.dupe(u8, value);
                 }
@@ -933,6 +936,11 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     const invocation = try shell_resolver.capturedInvocation(scratch, .{ .user = request.shell_path }, script);
     const end_marker = try markerText(scratch, &nonce, "END", "\x00", "\x00");
 
+    // The user's startup files run in this shell, so it never gets the
+    // `fx mcp call` access an outer fx's command gave this fx.
+    var environment = if (request.environ) |given| try given.clone(scratch) else try io_mod.cloneEnvironMap(scratch);
+    child_env.removeBridgeNames(&environment);
+
     // The capture runs an interactive login shell. Without its own session
     // it would share fx's controlling terminal, stop on job control, and its
     // startup files could write over the fx interface.
@@ -940,7 +948,7 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
         scratch,
         invocation.argv(),
         request.cwd,
-        request.environ,
+        &environment,
     ) catch |err| {
         debug_trace.logf("core", "shell snapshot capture spawn failed err={s}", .{@errorName(err)});
         return .{ .failed = .spawn_failed };
@@ -1076,6 +1084,8 @@ fn testPayload(alloc: Allocator, nonce: []const u8, chatter: []const u8) ![]u8 {
         "PATH=/opt/fx-marker/bin:/usr/bin\x00",
         "PWD=/capture/cwd\x00",
         "SHLVL=2\x00",
+        "FX_MCP_CALL_SOCKET=/tmp/fx-mcp-outer/s\x00",
+        "FX_MCP_CALL_TOKEN=outer-token\x00",
         "MULTI=line one\nline two\x00",
         "ZDOTDIR=/home/user/.config/zsh\x00",
         "FXSNAP:",
@@ -1111,6 +1121,18 @@ test "snapshot payload parsing ignores startup output and shell-owned variables"
         "alias ll='ls -l'\nfx_function () {\n\tprint ok\n}\n",
         generation.replay,
     );
+}
+
+test "snapshot payload parsing drops the fx mcp call names a startup file set" {
+    const generation = try Generation.create();
+    defer generation.destroy();
+    const nonce = "00112233445566778899aabbccddeeff";
+    const payload = try testPayload(generation.arena.allocator(), nonce, "");
+    try parsePayload(generation, payload, nonce);
+
+    try testing.expect(generation.environ.get(child_env.bridge_socket_name) == null);
+    try testing.expect(generation.environ.get(child_env.bridge_token_name) == null);
+    try testing.expectEqualStrings("/opt/fx-marker/bin:/usr/bin", generation.environ.get("PATH").?);
 }
 
 test "snapshot payload parsing rejects truncated or malformed payloads" {

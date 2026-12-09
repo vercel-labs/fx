@@ -2,7 +2,7 @@
   { "file": "cli.test.ts", "weight": 15 },
   { "file": "file-tool-permissions.test.ts", "weight": 1 },
   { "file": "gateway-stream-lifecycle.test.ts", "weight": 359 },
-  { "file": "mcp-auth.test.ts", "weight": 376 },
+  { "file": "mcp-auth.test.ts", "weight": 501 },
   { "file": "mcp-shared.test.ts", "weight": 16 },
   { "file": "mods.test.ts", "weight": 181 },
   { "file": "oauth-keychain-migration.test.ts", "weight": 2 },
