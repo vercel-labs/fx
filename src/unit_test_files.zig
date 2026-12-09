@@ -102,6 +102,7 @@ test {
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");
     _ = @import("core/app/app_control_files_runtime.zig");
+    _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_folder_trust_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
@@ -126,7 +127,6 @@ test {
     _ = @import("core/app/copy_targets.zig");
     _ = @import("core/app/crash_panic.zig");
     _ = @import("core/app/host_record.zig");
-    _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/app/input_approval_runtime.zig");
     _ = @import("core/app/input_completion_runtime.zig");
     _ = @import("core/app/input_interrupt_runtime.zig");
@@ -228,6 +228,8 @@ test {
     _ = @import("core/control_files/guard.zig");
     _ = @import("core/control_files/items.zig");
     _ = @import("core/control_files/keys.zig");
+    _ = @import("core/control_files/live_answer.zig");
+    _ = @import("core/control_files/live_runs.zig");
     _ = @import("core/control_files/meet.zig");
     _ = @import("core/control_files/narrows.zig");
     _ = @import("core/control_files/plan.zig");
