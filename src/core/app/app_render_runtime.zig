@@ -2426,11 +2426,6 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn modelMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "model_cache")) return app.model_cache.menu.active;
-            return false;
-        }
-
         fn agentsMenuActive(app: *const App) bool {
             if (comptime !@hasField(App, "instances")) return false;
             return app.instances.agents_menu.open;
@@ -2461,15 +2456,6 @@ pub fn Runtime(comptime App: type) type {
         fn forkMenuActive(_: *const App, agent: *const AppAgent) bool {
             if (comptime agents.hasAgentField(App, "session_persistence")) return agent.session_persistence.fork_menu.active();
             return false;
-        }
-
-        fn settingsMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "input_runtime")) return app.input_runtime.settings_menu.active;
-            return false;
-        }
-
-        fn catalogMenuActive(app: *const App) bool {
-            return modelMenuActive(app) and !settingsMenuActive(app);
         }
 
         /// Whether the footer shows a menu that a frame redraws after an
