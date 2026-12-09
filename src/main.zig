@@ -926,7 +926,8 @@ const App = struct {
         app.launch_args = try cli_surface.dupeArgs(alloc, launch.modifiers.relaunch_args);
         errdefer cli_surface.freeArgs(alloc, app.launch_args);
         if (comptime !host_target.is_wasm) {
-            try app.control.configure(alloc, launch.modifiers.control_dir, launch.modifiers.control_key_fd);
+            try app.control.configure(alloc, launch.modifiers.control_dir, launch.modifiers.control_key_input);
+            ControlAppRuntime.adoptHandoffState(&app);
         }
         errdefer app.control.deinit(alloc);
         // The `fx "<prompt>"` prompt is the first instance's.
@@ -1374,6 +1375,21 @@ const App = struct {
         self: *App,
     ) ?auto_upgrade.RelaunchRequest {
         return UpgradeAppRuntime.takeRelaunchForExit(self);
+    }
+
+    /// Reads `--control-key-fd` once, before the app starts: a start can run
+    /// twice, and the fd is closed after the read.
+    pub fn readControlKeyInput(alloc: std.mem.Allocator, modifiers: *cli_surface.LaunchModifiers) !void {
+        if (comptime host_target.is_wasm) return;
+        const fd = modifiers.control_key_fd orelse return;
+        if (modifiers.control_key_input != null) return;
+        modifiers.control_key_input = try app_control_runtime.readKeyInputAtStartup(alloc, fd);
+    }
+
+    /// The control dir's handoff to the fx an upgrade relaunch starts.
+    pub fn takeControlHandoff(self: *App) app_control_runtime.HandoffResult {
+        if (comptime host_target.is_wasm) return .off;
+        return ControlAppRuntime.prepareHandoff(self);
     }
 
     pub fn takeSessionFolderRelaunch(self: *App) ?app_session_runtime.FolderRelaunch {
@@ -4914,6 +4930,8 @@ pub fn runWasmTerminal(init: std.process.Init) !void {
 }
 
 pub fn main(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) callconv(.c) c_int {
+    // First, so a key fd is never readable by another process while fx starts.
+    app_control_runtime.protectBeforeStart(c_argc, c_argv);
     // fx exports its own C main, so Zig's start code does not set up the signal stack or the segfault handler.
     std.Thread.maybeAttachSignalStack();
     std.debug.maybeEnableSegfaultHandler();

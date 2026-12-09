@@ -203,6 +203,10 @@ pub const LaunchModifiers = struct {
     /// `--control-key-fd <n>`: the inherited file descriptor fx reads the
     /// control dir's signing key from, once, at startup.
     control_key_fd: ?i32 = null,
+    /// What fx read from `control_key_fd`, read once before the app starts,
+    /// since an app start can run twice and the fd is closed after the read.
+    /// Owned; zeroed when freed.
+    control_key_input: ?[]u8 = null,
     /// The launch flags again, as argv words (`--ask`, `--model=x`) in the
     /// order given, for the restart in a session's folder (D112), which must
     /// keep every choice of this launch. A relative `--add-dir` is made
@@ -220,6 +224,10 @@ pub const LaunchModifiers = struct {
         if (self.provider_order_override) |order| provider_order.free(alloc, order);
         if (self.profile_name) |name| alloc.free(name);
         if (self.control_dir) |dir| alloc.free(dir);
+        if (self.control_key_input) |input| {
+            std.crypto.secureZero(u8, input);
+            alloc.free(input);
+        }
         self.* = .{};
     }
 
@@ -773,8 +781,9 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
         };
         const value = match.value orelse "";
         const flag_id = launch_flag_ids[match.index].?;
-        // The control flags are not kept for a restart: its key fd is read
-        // and closed at startup, so a restarted fx could not read it again.
+        // The control flags are not kept for a restart in a session's folder:
+        // its key fd is read and closed at startup. An upgrade relaunch hands
+        // the control dir over itself (`app_control_runtime.prepareHandoff`).
         if (flag_id != .instances and flag_id != .control_dir and flag_id != .control_key_fd) {
             const path_flag = flag_id == .add_dir;
             if (path_flag and launch_folder == null and !std.Io.Dir.path.isAbsolute(value)) {
