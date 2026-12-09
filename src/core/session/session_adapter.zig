@@ -6070,11 +6070,8 @@ const Source = struct {
         var from: sm.From = .{ .at = line };
         var piece_arena = std.heap.ArenaAllocator.init(src.store.manager.gpa);
         defer piece_arena.deinit();
-        var pages = std.heap.ArenaAllocator.init(src.store.manager.gpa);
-        defer pages.deinit();
         while (true) {
-            _ = pages.reset(.retain_capacity);
-            var page = try src.read(pages.allocator(), from, replay_page_lines);
+            var page = try src.read(src.store.manager.gpa, from, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
                 _ = piece_arena.reset(.retain_capacity);
@@ -8145,9 +8142,10 @@ fn classifyForPageStart(entry: sm.Entry) PageStartLine {
     }
 }
 
-/// It reads every page into one scratch arena of the store's allocator and
-/// clears it before the next, so a replay over a long log holds one page at
-/// a time whatever `alloc` is, and asks the allocator for that space once.
+/// It reads every page with the store's allocator and frees it before the
+/// next, so a replay over a long log holds one page at a time whatever
+/// `alloc` is. A page owns its arena (`sm.Page`): one more arena around it
+/// would keep the largest page's blocks until the replay ends.
 noinline fn replay(
     src: Source,
     alloc: Allocator,
@@ -8201,11 +8199,8 @@ noinline fn replay(
     // step's own assistant piece supersedes it (D51).
     var running_text: ?[]const u8 = null;
     var from = start;
-    var pages = std.heap.ArenaAllocator.init(src.store.manager.gpa);
-    defer pages.deinit();
     reading: while (true) {
-        _ = pages.reset(.retain_capacity);
-        var page = try src.read(pages.allocator(), from, replay_page_lines);
+        var page = try src.read(src.store.manager.gpa, from, replay_page_lines);
         defer page.deinit();
         for (page.entries) |entry| {
             if (sink.stop_offset) |stop| if (entry.offset >= stop) break :reading;
@@ -11067,6 +11062,58 @@ fn historyReadPeaks(lines: usize) !struct { restore: usize, range: usize } {
     try testing.expect(!try r.visitHistoryRange(counted, null, null, &visitor));
     try testing.expectEqual(@as(usize, 2), visitor.turns);
     return .{ .restore = restore_peak, .range = live.peak - range_before };
+}
+
+/// The most bytes a resume's `restore` holds at once over a log that opens
+/// with one page of about 1 KB settings lines, when `big_page`, and then
+/// `turns` short turns, whose history the restore keeps. Each page of the
+/// turns is far smaller than the settings page. The store and the session
+/// share one counted allocator.
+fn restorePeakAfterBigPage(big_page: bool, turns: usize) !usize {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(home);
+    var live: testing_allocator.LiveBytes = .{ .child = testing.allocator };
+    const counted = live.allocator();
+    var store = try Store.open(counted, home);
+    defer store.deinit(counted);
+    var model = "m".*;
+    const s = try Session.create(counted, &store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    if (big_page) {
+        var name: [1024]u8 = @splat('m');
+        for (0..replay_page_lines) |line| {
+            name[0] = if (line % 2 == 0) 'a' else 'b';
+            try s.setPreferences(.{ .model = &name, .effort = .auto, .fast_mode = false });
+        }
+    }
+    var reply: [256]u8 = @splat('r');
+    for (0..turns) |_| try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = &reply } }, types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(counted, &store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    const before = live.live;
+    live.peak = before;
+    var restored = try r.restore(counted);
+    const peak = live.peak - before;
+    defer restored.deinit(counted);
+    try testing.expectEqual(turns + 1, restored.history.len);
+    return peak;
+}
+
+test "a resume frees a big page of the log before it keeps the turns after it" {
+    // The big page alone, the turns alone, then both. The page's memory is
+    // free before the turns' history grows past it, so the page adds next
+    // to nothing to the turns' peak. A read that keeps the blocks of the
+    // largest page until the end adds about half the page's own peak.
+    const page_only = try restorePeakAfterBigPage(true, 0);
+    const turns_only = try restorePeakAfterBigPage(false, 1500);
+    const both = try restorePeakAfterBigPage(true, 1500);
+    try testing.expect(both -| turns_only < page_only / 4);
 }
 
 test "a resume and a history range hold one page of the log at a time, however long the log is" {
