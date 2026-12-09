@@ -614,10 +614,10 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         FrontDoor("src/core/tool_bridge", "tool_bridge.zig", "Only src/core/tool_bridge/tool_bridge.zig may be imported from outside the tool bridge module:"),
         OwnImports(
             "src/core/tool_bridge",
-            "The tool bridge may import only std, its own files, shared basics, the JSON depth limits, command_runner.zig, and the fx mcp call client that bridge.zig's tests drive:",
+            "The tool bridge may import only std, its own files, shared basics, the JSON depth limits, command_runner.zig, the child_env front door, and the fx mcp call client that bridge.zig's tests drive:",
             names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
             paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "io", "fmt_rt", "debug_trace", "poll_once", "text_utils", "json_depth"))
-            + ("src/core/mcp/server_json_depth.zig", "src/core/execution/command_runner.zig", "src/core/mcp_host/mcp_call_client.zig"),
+            + ("src/core/mcp/server_json_depth.zig", "src/core/execution/command_runner.zig", "src/core/child_env/child_env.zig", "src/core/mcp_host/mcp_call_client.zig"),
         ),
     ),
     "toolbox": (
