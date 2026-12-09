@@ -29,7 +29,7 @@
   { "file": "toolbox.test.ts", "weight": 1 },
   { "file": "mcp-verbs.test.ts", "weight": 158 },
   { "file": "mcp-subagent-bridge.test.ts", "weight": 14 },
-  { "file": "mcp-shared.test.ts", "weight": 23 },
+  { "file": "mcp-shared.test.ts", "weight": 29 },
   { "file": "hooks-cli.test.ts", "weight": 1 },
   { "file": "hooks-ask.test.ts", "weight": 10 },
   { "file": "tui-hooks.test.ts", "weight": 89 },
