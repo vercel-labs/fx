@@ -7322,6 +7322,39 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(seen[2]).toContain(`TEND=${masked.slice(0, 20)}`);
   }, 120_000);
 
+  // FXC-1391 with an outer fx's access in this fx's environment: a `profile: user` command, whose shell reads the
+  // user's startup files, and a terminal each get their own token, which fx masks, and never the outer token, which
+  // is not a secret of theirs and leaves as it came.
+  test.skipIf(!existsSync("/bin/bash"))("a profile: user command and a terminal get their own token masked, not an outer fx's token", async () => {
+    const outerToken = "ab".repeat(32);
+    const root = bridgeRoot("bridge-mask-outer");
+    writeFileSync(join(root.home, ".bashrc"), "export STARTUP_FILES_RAN=yes\n");
+    writeFileSync(join(root.home, ".bash_profile"), "export STARTUP_FILES_RAN=yes\n");
+    const print = (index: number) =>
+      `${keepToken(index)}; printf 'RAN=%s\\n' "$STARTUP_FILES_RAN"; printf 'OWN=%s\\n' "$t"; ` +
+      `printf 'SPLIT=%s' ${tokenPart(1, 20)}; sleep 0.3; printf '%s\\n' ${tokenPart(21, 64)}; printf 'OUTER=${outerToken}\\n'`;
+    const seen = await runShellCalls(root, [
+      { action: "run", profile: "user", command: print(0) },
+      { action: "run", tty: true, command: print(1) },
+    ], { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: outerToken, SHELL: "/bin/bash" });
+    const saved = filesUnder(join(root.home, ".fx"));
+    for (const index of [0, 1]) {
+      const token = readFileSync(join(root.workspace, `token-${index}.txt`), "utf8");
+      const label = { command: index };
+      expect({ ...label, own: /^[0-9a-f]{64}$/.test(token) && token !== outerToken }).toEqual({ ...label, own: true });
+      expect(seen[index]).toContain(`OWN=${masked}`);
+      expect(seen[index]).toContain(`SPLIT=${masked}`);
+      expect(seen[index]).toContain(`OUTER=${outerToken}`);
+      expect({
+        ...label,
+        result: seen[index]!.includes(token.slice(0, 16)),
+        files: saved.filter((path) => readFileSync(path).includes(token.slice(0, 16))),
+      }).toEqual({ ...label, result: false, files: [] });
+    }
+    // The captured command ran with the user's startup files.
+    expect(seen[0]).toContain("RAN=yes");
+  }, 120_000);
+
   test("output that only resembles the token leaves byte for byte, and a short start of it at the end shows", async () => {
     const root = bridgeRoot("bridge-mask-resembles");
     const seen = await runShellCalls(root, [
