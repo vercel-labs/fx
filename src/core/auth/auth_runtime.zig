@@ -6375,7 +6375,7 @@ const ConfiguredConnectionsHome = struct {
             .data = "{\"providers\":{" ++
                 "\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"none\"}}," ++
                 "\"remote\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:2/v1\",\"auth\":{\"type\":\"none\"}}," ++
-                "\"keyed\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:3/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"FX_TEST_UNSET_CONNECTION_KEY\"}}}}",
+                "\"keyed\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:3/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"FIXTURE_UNSET_CONNECTION_KEY\"}}}}",
             .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
         });
         self.registry = try config_runtime.loadConfiguredProviders(alloc);
