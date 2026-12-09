@@ -436,6 +436,69 @@ fn interruptedTurnEnd(entry: types.InterruptedHistoryTurn, wrote_cancelled_call:
     };
 }
 
+/// Whether a replayed cancel asks what fx can do differently, as it did
+/// live (`input_interrupt_runtime.zig` `cancelQuestion`). Live, a cancel asks
+/// nothing while the status line shows a request that failed: fx waits to
+/// send it again or for the user, or sends it again and no answer came yet.
+/// The turn's last model call says the same: it failed, or it was such a
+/// resend and was cancelled before it showed text.
+fn interruptedTurnCancelQuestion(model_calls: []const types.ModelCallRecord) transcript_runtime.CancelQuestion {
+    var index = model_calls.len;
+    while (index > 0) {
+        index -= 1;
+        const call = model_calls[index];
+        if (call.purpose != .turn) continue;
+        return switch (call.outcome) {
+            .failed => .none,
+            .cancelled => if (call.resent_as_try != null and !call.showed_text) .none else .ask,
+            .completed => .ask,
+        };
+    }
+    return .ask;
+}
+
+test "a replayed cancel asks what fx can do differently unless it stopped a request fx was retrying" {
+    const call: types.ModelCallRecord = .{ .at_ms = 1, .provider = "gateway", .model = "moonshotai/kimi-k3.1-pro" };
+    const failed: types.ModelCallRecord = blk: {
+        var record = call;
+        record.outcome = .failed;
+        record.failure = "rate_limited";
+        break :blk record;
+    };
+    const resend_cancelled: types.ModelCallRecord = blk: {
+        var record = call;
+        record.outcome = .cancelled;
+        record.resent_as_try = 3;
+        break :blk record;
+    };
+    const resend_cancelled_after_text: types.ModelCallRecord = blk: {
+        var record = resend_cancelled;
+        record.showed_text = true;
+        break :blk record;
+    };
+    const first_cancelled: types.ModelCallRecord = blk: {
+        var record = call;
+        record.outcome = .cancelled;
+        break :blk record;
+    };
+    const compaction: types.ModelCallRecord = blk: {
+        var record = call;
+        record.purpose = .compaction;
+        break :blk record;
+    };
+    const cases = [_]struct { calls: []const types.ModelCallRecord, question: transcript_runtime.CancelQuestion }{
+        .{ .calls = &.{}, .question = .ask },
+        .{ .calls = &.{call}, .question = .ask },
+        .{ .calls = &.{first_cancelled}, .question = .ask },
+        .{ .calls = &.{failed}, .question = .none },
+        .{ .calls = &.{ failed, compaction }, .question = .none },
+        .{ .calls = &.{ failed, resend_cancelled }, .question = .none },
+        .{ .calls = &.{ failed, resend_cancelled_after_text }, .question = .ask },
+        .{ .calls = &.{ failed, call }, .question = .ask },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.question, interruptedTurnCancelQuestion(case.calls));
+}
+
 /// What a JavaScript host snapshot does with the recovery checkpoint it saves.
 const CheckpointAction = union(enum) {
     /// Keeps the stored checkpoint: preferences and compaction.
@@ -5028,12 +5091,8 @@ pub fn Runtime(comptime App: type) type {
                     try self.app.writeTranscript(text, true);
                 }
 
-                fn appendTurnCancellation(self: *Self) !void {
-                    const line = try transcript_runtime.formatHistoricalToolStatusLine(
-                        self.app.alloc,
-                        .cancelled,
-                        "Cancelled",
-                    );
+                fn appendTurnCancellation(self: *Self, question: transcript_runtime.CancelQuestion) !void {
+                    const line = try transcript_runtime.formatHistoricalTurnCancellation(self.app.alloc, question);
                     defer self.app.alloc.free(line);
                     try self.app.writeTranscriptClassified(
                         line,
@@ -5314,12 +5373,8 @@ pub fn Runtime(comptime App: type) type {
                     _ = try self.projection.appendRawClassified(text, .unknown_raw);
                 }
 
-                fn appendTurnCancellation(self: *Self) !void {
-                    const line = try transcript_runtime.formatHistoricalToolStatusLine(
-                        self.projection.alloc,
-                        .cancelled,
-                        "Cancelled",
-                    );
+                fn appendTurnCancellation(self: *Self, question: transcript_runtime.CancelQuestion) !void {
+                    const line = try transcript_runtime.formatHistoricalTurnCancellation(self.projection.alloc, question);
                     defer self.projection.alloc.free(line);
                     _ = try self.projection.appendRawClassified(
                         line,
@@ -6074,7 +6129,7 @@ pub fn Runtime(comptime App: type) type {
                         // it did live.
                         switch (interruptedTurnEnd(entry, wrote_cancelled_call)) {
                             .none => {},
-                            .cancellation => try sink.appendTurnCancellation(),
+                            .cancellation => try sink.appendTurnCancellation(interruptedTurnCancelQuestion(entry.execution.model_calls)),
                             .notice => try sink.appendNotice(
                                 session_runtime.interruptedTurnNotice(entry),
                             ),

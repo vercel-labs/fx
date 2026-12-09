@@ -12776,8 +12776,8 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
             if (step.published) try publishLastEntryForTest(&h);
             switch (step.cancel) {
                 .none => {},
-                .cancelling => try h.shell.writeTurnCancelling(alloc, &h.metrics),
-                .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics),
+                .cancelling => try h.shell.writeTurnCancelling(alloc, &h.metrics, .ask),
+                .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics, .ask),
             }
             if (step.invalidate) h.shell.invalidateTranscriptAnchor("fill_step");
             if (step.tail_append) |text| _ = try h.shell.appendReplaceableTranscriptLine(alloc, &h.metrics, text);

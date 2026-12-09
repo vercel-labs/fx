@@ -109,6 +109,16 @@ pub const State = union(enum) {
         };
     }
 
+    /// Whether the status shown is the recovery module's: a request that
+    /// failed and that fx waits to send again, sends again, or holds for the
+    /// user.
+    pub fn showsRequestRecovery(self: *const State) bool {
+        return switch (self.*) {
+            .route_recovery => |*status| status.status.fromModule(),
+            .none, .api => false,
+        };
+    }
+
     /// Whether the status shown is a request waiting for the user to sign in.
     pub fn waitsForSignIn(self: *const State) bool {
         return switch (self.*) {

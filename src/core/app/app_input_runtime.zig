@@ -17396,6 +17396,30 @@ test "app_input_runtime active Ctrl-C cancels stream and arms exit window" {
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
+test "a cancel that stops a request fx is retrying does not ask what fx can do differently" {
+    const alloc = std.testing.allocator;
+    const statuses = [_]types.RouteRecoveryStatus{
+        .{ .kind = .waiting, .attempt = 2, .failure = .rate_limited, .text = types.testRecoveryText("Rate limited · retrying in 4s (try 3)") },
+        .{ .kind = .retrying, .attempt = 3, .failure = .rate_limited, .text = types.testRecoveryText("Rate limited · retrying (try 3)") },
+        .{ .kind = .need_user, .attempt = 1, .need = .quota, .failure = .quota, .text = types.testRecoveryText("Out of credits") },
+    };
+    for (statuses) |status| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        app.shell.worker_status_state().set_route_recovery(status);
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 100);
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 101);
+
+        try std.testing.expect(app.agent().worker.cancel_requested);
+        var rendered = try app.shell.prepareTranscriptSource(alloc, null);
+        defer rendered.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, rendered.bytes, "Cancelled") != null);
+        try std.testing.expect(std.mem.find(u8, rendered.bytes, "What can fx do differently?") == null);
+    }
+}
+
 test "automatic compaction cancellation is silent only while compaction is active" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |settled| {

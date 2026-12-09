@@ -708,14 +708,11 @@ pub fn presentActiveToolCancelling(alloc: Allocator, shell: anytype) !bool {
     return shell.presentActiveToolCancelling(alloc);
 }
 
-pub fn writeTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics) !void {
-    if (comptime !@hasDecl(@TypeOf(shell.*), "writeTurnCancelling")) return;
-    try shell.writeTurnCancelling(alloc, metrics);
-}
+pub const CancelQuestion = transcript_runtime.CancelQuestion;
 
-pub fn finishTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics) !void {
-    if (comptime !@hasDecl(@TypeOf(shell.*), "finishTurnCancelling")) return;
-    try shell.finishTurnCancelling(alloc, metrics);
+pub fn writeTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics, question: CancelQuestion) !void {
+    if (comptime !@hasDecl(@TypeOf(shell.*), "writeTurnCancelling")) return;
+    try shell.writeTurnCancelling(alloc, metrics, question);
 }
 
 pub fn writeTurnCancellation(
@@ -723,10 +720,11 @@ pub fn writeTurnCancellation(
     shell: anytype,
     metrics: *Metrics,
     record: bool,
+    question: CancelQuestion,
 ) !void {
     const Shell = @TypeOf(shell.*);
     if (comptime !@hasDecl(Shell, "writeTurnCancellation")) return;
-    try shell.writeTurnCancellation(alloc, metrics, record);
+    try shell.writeTurnCancellation(alloc, metrics, record, question);
 }
 
 pub fn requestRedraw(
