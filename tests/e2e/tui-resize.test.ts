@@ -23,6 +23,7 @@ import {
   fakeGatewayToolCall,
   fakeShellRun,
   hasEmptyComposer,
+  heldFakeGatewayFinalText,
   paneExitMatches,
   startFakeGateway,
   startDynamicFakeGateway,
@@ -159,6 +160,122 @@ async function launchRecordedSurfaceSession(
 
 function expectEmptyStderr(path: string): void {
   expect(readFileSync(path, "utf8")).toBe("");
+}
+
+/** A cell's style: its colors as `38;`/`48;` parameters without the introducer, such as `2;255;0;0`, empty for the default, and whether it is bold. */
+type CellStyle = { fg: string; bg: string; bold: boolean };
+type StyledCell = { ch: string; style: CellStyle };
+
+/** Applies one SGR's parameters, in the forms tmux's `capture-pane -e` writes, to `style`. */
+function applyCapturedSgr(style: CellStyle, params: string): CellStyle {
+  const next = { ...style };
+  const parts = params === "" ? ["0"] : params.split(";");
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index]!;
+    if (part.includes(":")) continue;
+    const code = Number(part);
+    if (code === 0) {
+      next.fg = "";
+      next.bg = "";
+      next.bold = false;
+    } else if (code === 1) next.bold = true;
+    else if (code === 22) next.bold = false;
+    else if (code === 39) next.fg = "";
+    else if (code === 49) next.bg = "";
+    else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) next.fg = part;
+    else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) next.bg = part;
+    else if (code === 38 || code === 48) {
+      const width = parts[index + 1] === "5" ? 2 : 4;
+      const value = parts.slice(index + 1, index + 1 + width).join(";");
+      if (code === 38) next.fg = value;
+      else next.bg = value;
+      index += width;
+    }
+  }
+  return next;
+}
+
+/** Each row of a pane as `capture-pane -e` writes it, with the style of each character. */
+function styledRows(escapes: string): StyledCell[][] {
+  let style: CellStyle = { fg: "", bg: "", bold: false };
+  return escapes.split("\n").map((line) => {
+    const row: StyledCell[] = [];
+    let index = 0;
+    while (index < line.length) {
+      if (line[index] === "\x1b") {
+        const rest = line.slice(index);
+        const sgr = /^\x1b\[([0-9;:]*)m/.exec(rest);
+        const other = sgr ?? /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/.exec(rest) ?? /^\x1b\[[0-9;?]*[A-Za-z]/.exec(rest);
+        if (sgr) style = applyCapturedSgr(style, sgr[1]!);
+        index += other ? other[0].length : 1;
+        continue;
+      }
+      row.push({ ch: line[index]!, style });
+      index += 1;
+    }
+    return row;
+  });
+}
+
+/** The style of the first character of `word` on the pane, or null when it is not there. */
+function styleOfWord(escapes: string, word: string): CellStyle | null {
+  for (const row of styledRows(escapes)) {
+    const at = row.map((cell) => cell.ch).join("").indexOf(word);
+    if (at >= 0) return row[at]!.style;
+  }
+  return null;
+}
+
+function sameStyle(got: CellStyle | null, want: CellStyle): boolean {
+  return got !== null && got.fg === want.fg && got.bg === want.bg && got.bold === want.bold;
+}
+
+/**
+ * Checks every cell of the span of words `<prefix>01` to `<prefix><count>`:
+ * on each row, from the span's first word there to its last, every cell has
+ * the style `want`.
+ */
+function expectWordCells(escapes: string, prefix: string, count: number, want: CellStyle): void {
+  let found = 0;
+  for (const row of styledRows(escapes)) {
+    const text = row.map((cell) => cell.ch).join("");
+    const words = [...text.matchAll(new RegExp(`${prefix}\\d\\d`, "g"))];
+    if (words.length === 0) continue;
+    found += words.length;
+    const first = words[0]!.index!;
+    const last = words[words.length - 1]!.index! + prefix.length + 2;
+    for (let col = first; col < last; col++) {
+      const cell = row[col]!;
+      if (!sameStyle(cell.style, want)) {
+        throw new Error(
+          `${prefix} cell ${col} '${cell.ch}' in "${text.trimEnd()}" has ${JSON.stringify(cell.style)}, want ${JSON.stringify(want)}`,
+        );
+      }
+    }
+  }
+  expect(found).toBe(count);
+}
+
+/** `<prefix>01 <prefix>02 ...` up to `count` words. */
+function numberedWords(prefix: string, count: number): string {
+  return Array.from({ length: count }, (_, index) => `${prefix}${String(index + 1).padStart(2, "0")}`).join(" ");
+}
+
+/** The pane's escapes once `ready` holds for them and two captures in a row agree. */
+async function waitForStableEscapes(
+  active: TmuxSession,
+  ready: (escapes: string) => boolean,
+  timeoutMs = TIMEOUT,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let previous = "";
+  while (Date.now() < deadline) {
+    const escapes = await active.capturePaneEscapes();
+    if (ready(escapes) && escapes === previous) return escapes;
+    previous = escapes;
+    await Bun.sleep(25);
+  }
+  throw new Error(`Timed out waiting for a settled pane.\nLast pane:\n${previous}`);
 }
 
 function countOccurrences(value: string, needle: string): number {
@@ -1769,6 +1886,88 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expectEmptyStderr(stderrPath);
     },
     LARGE_SKILL_TIMEOUT,
+  );
+
+  test(
+    "a resize signal at fx's own size repaints a screen the terminal moved, so the footer stays on the last row",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resize-bounce-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      const markers = Array.from(
+        { length: 40 },
+        (_, index) => `BOUNCE_RESIZE_MARKER_${String(index).padStart(3, "0")}`,
+      );
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText(markers.map((marker) => `${marker} fills the screen above the footer.`).join("\n")),
+      ]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-bounce-resize-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "resize",
+          NO_COLOR: "1",
+        },
+        width: 100,
+        height: 30,
+        stderrPath,
+        remainOnExit: true,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("render the bounce transcript");
+      await session.waitForReplyAndTurnEnd(markers.at(-1)!, 30_000);
+      await session.waitForStableComposer(10_000);
+      const idle = await waitForSettledFooter(session);
+      const footerRow = idle.at(-1)!;
+      expect(footerRow.trim()).not.toBe("");
+
+      // A terminal that goes to fewer rows and back before fx reads its size,
+      // as a hidden tab of a terminal built on Ghostty can, leaves the screen
+      // moved up: its top rows in history and blank rows at the bottom. Move
+      // it the same way here.
+      const paneTty = session.run(
+        ["display-message", "-p", "-t", session.name, "#{pane_tty}"],
+        { encoding: "utf8", stdio: "pipe" },
+      ).trim();
+      writeFileSync(paneTty, "\x1b[30;1H\n\n");
+      await session.waitForPane((text) => {
+        const rows = text.replace(/\n$/, "").split("\n");
+        return rows.at(-3) === footerRow && rows.at(-1)!.trim() === "";
+      }, 10_000);
+
+      // fx reads one size, its own, for the signal.
+      const resetsBefore = countOccurrences(
+        readTraceLines(tracePath).join("\n"),
+        "settled_reset_committed",
+      );
+      process.kill(session.processPid(), "SIGWINCH");
+      await waitForTraceCount(tracePath, "settled_reset_committed", resetsBefore + 1, 10_000);
+      const repainted = (await session.waitForPane(
+        (text) => text.replace(/\n$/, "").split("\n").at(-1) === footerRow,
+        10_000,
+      )).replace(/\n$/, "").split("\n");
+      expect(findFooterBlocks(repainted)).toHaveLength(1);
+      expect(repainted.join("\n")).toContain(markers.at(-1)!);
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    60_000,
   );
 
   test(
@@ -5154,6 +5353,163 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expectEmptyStderr(stderrPath);
     },
     90_000,
+  );
+
+  test(
+    "a /theme switch recolors every cell of a wrapped inline code span and link, backgrounds included",
+    async () => {
+      // From #5182's review: a theme's inline code and link backgrounds on
+      // wrapped rows, before and after a live /theme switch.
+      const root = mkdtempSync(join(tmpdir(), "fx-wrapped-background-switch-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx", "themes"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(
+        join(home, ".fx", "themes", "probe-bg-one.json"),
+        JSON.stringify({
+          type: "dark",
+          name: "probe-bg-one",
+          colors: { inline_code: { fg: "#ff0000", bg: "#112233" }, link: { fg: "#ff8800", bg: "#223344" } },
+        }),
+      );
+      writeFileSync(
+        join(home, ".fx", "themes", "probe-bg-two.json"),
+        JSON.stringify({
+          type: "dark",
+          name: "probe-bg-two",
+          colors: { inline_code: { fg: "#00ff00", bg: "#224466" }, link: { fg: "#00aaff", bg: "#443322" } },
+        }),
+      );
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ theme: "probe-bg-one" }));
+      writeFileSync(stderrPath, "");
+      const one = { code: { fg: "2;255;0;0", bg: "2;17;34;51", bold: false }, link: { fg: "2;255;136;0", bg: "2;34;51;68", bold: false } };
+      const two = { code: { fg: "2;0;255;0", bg: "2;34;68;102", bold: false }, link: { fg: "2;0;170;255", bg: "2;68;51;34", bold: false } };
+
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText(`See \`${numberedWords("CODE", 30)}\` and [${numberedWords("LINK", 20)}](https://example.com/paced) WRAPPED_BG_TAIL\n`),
+      ]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-wrapped-background-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        stderrPath,
+        width: 32,
+        height: 50,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Show a long code span and a long link.");
+      await session.waitForReplyAndTurnEnd("WRAPPED_BG_TAIL", TIMEOUT);
+      const before = await session.capturePaneEscapes();
+      expectWordCells(before, "CODE", 30, one.code);
+      expectWordCells(before, "LINK", 20, one.link);
+
+      await session.sendText("/theme probe-bg-two");
+      await session.waitForText("theme: probe-bg-two", TIMEOUT);
+      const switched = await waitForStableEscapes(session, (escapes) => sameStyle(styleOfWord(escapes, "CODE01"), two.code));
+      expectWordCells(switched, "CODE", 30, two.code);
+      expectWordCells(switched, "LINK", 20, two.link);
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    60_000,
+  );
+
+  test(
+    "a /theme switch recolors the inline code and heading cells that later pacer ticks showed",
+    async () => {
+      // From #5182's review: while a reply's finish is still on its way, the
+      // pacer shows a long span over several ticks, and each later tick
+      // opens with a restore of the span's style. That restore wrote the
+      // slot's color and background as escapes of their own, which the
+      // transcript's retint, keyed on each slot's whole escape, does not
+      // map, so after /theme the later ticks' cells kept the old colors.
+      const root = mkdtempSync(join(tmpdir(), "fx-paced-theme-switch-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx", "themes"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      const themes = [
+        { name: "paced-one", code: { fg: "#ff0000", bg: "#112233" }, heading: { fg: "#ff0000", bold: true } },
+        { name: "paced-two", code: { fg: "#00ff00", bg: "#224466" }, heading: { fg: "#0000ff", bold: true } },
+        { name: "paced-three", code: { fg: "#ffff00", bg: "#664422" }, heading: { fg: "#00ffff", bold: true } },
+      ];
+      for (const theme of themes) {
+        writeFileSync(
+          join(home, ".fx", "themes", `${theme.name}.json`),
+          JSON.stringify({ type: "dark", name: theme.name, colors: { inline_code: theme.code, heading: theme.heading } }),
+        );
+      }
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ theme: "paced-one" }));
+      writeFileSync(stderrPath, "");
+      const looks = {
+        "paced-one": { code: { fg: "2;255;0;0", bg: "2;17;34;51", bold: false }, heading: { fg: "2;255;0;0", bg: "", bold: true } },
+        "paced-two": { code: { fg: "2;0;255;0", bg: "2;34;68;102", bold: false }, heading: { fg: "2;0;0;255", bg: "", bold: true } },
+        "paced-three": { code: { fg: "2;255;255;0", bg: "2;102;68;34", bold: false }, heading: { fg: "2;0;255;255", bg: "", bold: true } },
+      };
+      const expectLook = (escapes: string, name: keyof typeof looks): void => {
+        expectWordCells(escapes, "HEAD", 30, looks[name].heading);
+        expectWordCells(escapes, "CODE", 30, looks[name].code);
+      };
+
+      const held = heldFakeGatewayFinalText();
+      const gateway = startFakeGateway([() => held.response]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-paced-theme-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        stderrPath,
+        width: 60,
+        height: 40,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Stream a long heading and a long code span.");
+      // One piece holds the heading and the span; the finish waits until the
+      // pacer has shown the span's last word, so it shows the span over
+      // several ticks instead of at once with the finish.
+      held.send(`## ${numberedWords("HEAD", 30)}\n\n\`${numberedWords("CODE", 30)}\`\n\n`);
+      await session.waitForText("CODE01", TIMEOUT);
+      await session.waitForText("CODE30", TIMEOUT);
+      held.release("PACED_DONE\n");
+      await session.waitForReplyAndTurnEnd("PACED_DONE", TIMEOUT);
+      expectLook(await session.capturePaneEscapes(), "paced-one");
+
+      for (const name of ["paced-two", "paced-three"] as const) {
+        await session.sendText(`/theme ${name}`);
+        await session.waitForText(`theme: ${name}`, TIMEOUT);
+        const switched = await waitForStableEscapes(session, (escapes) => sameStyle(styleOfWord(escapes, "CODE01"), looks[name].code));
+        expectLook(switched, name);
+      }
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    60_000,
   );
 
   test(

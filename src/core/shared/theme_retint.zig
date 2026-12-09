@@ -74,7 +74,9 @@ pub fn tokens(from: Theme, to: Theme, buf: *[max_tokens]Token) []const Token {
 }
 
 fn appendPair(buf: *[max_tokens]Token, n: usize, from: []const u8, to: []const u8) usize {
-    if (from.len == 0 or std.mem.eql(u8, from, to) or n >= buf.len) return n;
+    // Text holds a close after every span, so a map from one would recolor
+    // the text after each of them.
+    if (from.len == 0 or shared_theme.isPlainClose(from) or std.mem.eql(u8, from, to) or n >= buf.len) return n;
     for (buf[0..n]) |existing| {
         if (std.mem.eql(u8, existing.from, from)) return n;
     }
@@ -188,6 +190,27 @@ test "slots that share a color in one loaded theme still map to their own colors
     const back = tokens(dark, light, &buf);
     try std.testing.expectEqualStrings(light.diff_removed_style, mapped(dark.diff_removed_style, back).?);
     try std.testing.expectEqualStrings(light.syntax.operator_style, mapped(dark.syntax.operator_style, back).?);
+}
+
+test "a slot with the bytes of a close maps to nothing, so the closes after spans stay" {
+    var from = shared_theme.fx_dark;
+    from.name = "probe-close";
+    from.hint_style = "\x1b[39m";
+    from.inline_code_open = "\x1b[38;5;1m";
+    var to = shared_theme.fx_dark;
+    to.name = "probe-after";
+    to.hint_style = "\x1b[38;5;2m";
+    to.inline_code_open = "\x1b[38;5;3m";
+
+    var buf: [max_tokens]Token = undefined;
+    const map = tokens(from, to, &buf);
+    try std.testing.expect(mapped("\x1b[39m", map) == null);
+    try std.testing.expectEqualStrings(to.inline_code_open, mapped(from.inline_code_open, map).?);
+
+    const alloc = std.testing.allocator;
+    const out = (try rewrite(alloc, "\x1b[38;5;1mcode\x1b[39m after", map)).?;
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("\x1b[38;5;3mcode\x1b[39m after", out);
 }
 
 test "same variant needs no map and rewrites nothing" {

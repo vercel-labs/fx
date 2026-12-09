@@ -2584,6 +2584,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(instructions[0].length).toBeGreaterThan(0);
     expect(instructions[1]).toEqual(instructions[0]);
     expect(instructions[2]).toEqual(instructions[0]);
+    const instructionText = JSON.stringify(instructions[0]);
+    expect(instructionText).not.toContain("Tests under tests/evals");
+    expect(instructionText).not.toContain("verify with focused checks");
     expect(readFileSync(join(root!, "workspace", "first.txt"), "utf8")).toBe("first\n");
     expect(readFileSync(join(root!, "workspace", "second.txt"), "utf8")).toBe("second\n");
     expect(await session!.captureFullScrollback()).toContain("STABLE_VERIFICATION_DONE");
@@ -4868,12 +4871,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         TIMEOUT,
       );
       await session!.sendInterruptEscapePair(TIMEOUT);
-      await session!.waitForText("What can fx do differently?", TIMEOUT);
+      await session!.waitForText("▪ Cancelled", TIMEOUT);
       await session!.waitForComposer(TIMEOUT);
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests).toHaveLength(3);
-      expect(scrollback).toContain("What can fx do differently?");
+      // The cancel stopped a wait for the gateway, not fx's work.
+      expect(scrollback).not.toContain("What can fx do differently?");
       expect(scrollback).not.toContain("⊘ Cancelled");
       expect(scrollback).not.toContain("Cancelling");
       expect(scrollback).not.toContain("Request failed: ModelError");

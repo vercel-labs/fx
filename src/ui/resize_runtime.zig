@@ -448,6 +448,16 @@ fn observeDirtyResize(
     const recovering_invalid_dimensions = shell.terminal_dimensions_invalid;
     const size_changed = next_layout.rows != shell.layout.rows or
         next_layout.cols != shell.layout.cols;
+    if (!size_changed and !settledReflowOutstanding(shell)) {
+        // A signal means the terminal had another size, even when fx reads
+        // its own size again: the terminal can go there and back before fx
+        // reads it, and reflow or scroll the screen meanwhile. Ghostty moves
+        // the top rows into history when the rows shrink and adds blank rows
+        // at the bottom when they grow back. So the screen owes the settled
+        // replay a new size owes (`tests/tla/resize_runtime/ResizeLifecycle.tla`
+        // RepaintsAfterBurst).
+        shell.render_requests.oweSettledReplay();
+    }
     if (!size_changed and recovering_invalid_dimensions) {
         // The recovery settles the resize, and the read ends here.
         try applyResizeWithLayoutResolved(shell, metrics, next_layout, true, null);
@@ -460,24 +470,20 @@ fn observeDirtyResize(
     const queued_reset = settledResetQueued(shell);
 
     if (!size_changed) {
-        if (settledReflowOutstanding(shell)) {
-            const phase: ResizeObservationPhase = if (queued_reset)
-                .reset_queued
-            else if (resizeLightCommitted(shell.pending_resize_observation))
-                .settle_pending
-            else
-                .live;
-            shell.pending_resize_observation = .{
-                .layout = next_layout,
-                .apply_after_ms = shell.render_requests.resize_apply_after_ms,
-                .expected_row = null,
-                .result = .unavailable,
-                .phase = phase,
-            };
-            if (queued_reset) return;
-        } else {
-            shell.pending_resize_observation = null;
-        }
+        const phase: ResizeObservationPhase = if (queued_reset)
+            .reset_queued
+        else if (resizeLightCommitted(shell.pending_resize_observation))
+            .settle_pending
+        else
+            .live;
+        shell.pending_resize_observation = .{
+            .layout = next_layout,
+            .apply_after_ms = shell.render_requests.resize_apply_after_ms,
+            .expected_row = null,
+            .result = .unavailable,
+            .phase = phase,
+        };
+        if (queued_reset) return;
         shell.render_requests.completeResizeGeometry(false);
         logResizeBlockEnd(shell);
         return;
@@ -1411,6 +1417,53 @@ test "every resize signal drops the kept start of a cut paint, even one that bri
     try shell.screen_paint_cut.appendSlice(alloc, kept);
     try std.testing.expect(!admitResizeSignal(&shell, &interlock, 0, 0, "test"));
     try std.testing.expectEqualStrings(kept, shell.screen_paint_cut.items);
+}
+
+test "a resize signal that finds fx's own size again still replays the screen with one reset" {
+    if (!supports_resize_signal) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    var shell = TranscriptRuntime{ .layout = launchTestLayout(), .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    var interlock = ResizeApprovalInterlock{};
+    const same_size = LiveResizeTerminal{ .layout = launchTestLayout() };
+
+    // The terminal went to another size and back before fx read it, as a
+    // hidden terminal tab can, and may have scrolled the screen there.
+    interlock.noteResizeSignal();
+    try collectResizeFacts(same_size, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try collectResizeFacts(same_size, &shell, &metrics, &probe, &interlock, 4, 0, true);
+
+    try std.testing.expectEqual(launchTestLayout(), shell.layout);
+    try std.testing.expectEqual(@as(usize, 1), QueuedResetTest.resetRequests());
+    try std.testing.expectEqual(FrameCommit.reset, pendingFrameCommit(&shell, true));
+    acknowledgeFrameCommit(&shell, .reset);
+    try std.testing.expect(lifecycleIdle(&shell));
+}
+
+test "a recovery from an unreadable size at fx's own size replays the screen with one reset" {
+    if (!supports_resize_signal) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    var shell = TranscriptRuntime{ .layout = launchTestLayout(), .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    var interlock = ResizeApprovalInterlock{};
+
+    interlock.noteResizeSignal();
+    try collectResizeFacts(InvalidLayoutTerminal{}, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try std.testing.expect(shell.terminal_dimensions_invalid);
+    interlock.noteResizeSignal();
+    try collectResizeFacts(LiveResizeTerminal{ .layout = launchTestLayout() }, &shell, &metrics, &probe, &interlock, 4, 0, true);
+
+    try std.testing.expect(!shell.terminal_dimensions_invalid);
+    try std.testing.expectEqual(@as(usize, 1), QueuedResetTest.resetRequests());
+    try std.testing.expectEqual(FrameCommit.reset, pendingFrameCommit(&shell, true));
+    acknowledgeFrameCommit(&shell, .reset);
+    try std.testing.expect(lifecycleIdle(&shell));
 }
 
 /// A live resize whose light frame is applied, so the settle still reads the
