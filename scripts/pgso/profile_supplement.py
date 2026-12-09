@@ -257,6 +257,7 @@ def extract_compatible_profile(
     speed_function_set = set(speed_functions)
 
     production_records = _parse_profile(production_text)
+    benchmark_records = _parse_profile(benchmark_text)
     production = {record.name: record for record in production_records}
     maximum_counter = (
         _cold_counter_threshold(production_records)
@@ -264,9 +265,24 @@ def extract_compatible_profile(
     )
     source_prefix = f"{source_module};"
     destination_prefix = f"{destination_module};"
+    production_functions = tuple(
+        record.name[len(destination_prefix) :]
+        for record in production_records
+        if record.name.startswith(destination_prefix)
+    )
+    unmatched_prefixes = tuple(
+        prefix
+        for prefix in allowed_prefixes
+        if not any(name.startswith(prefix) for name in production_functions)
+    )
+    if unmatched_prefixes:
+        raise PgsoError(
+            "profile supplement prefix matched no production functions: "
+            + ", ".join(display(prefix) for prefix in unmatched_prefixes)
+        )
     selected: list[tuple[ProfileRecord, str]] = []
     total_counter_value = 0
-    for record in _parse_profile(benchmark_text):
+    for record in benchmark_records:
         if not record.name.startswith(source_prefix):
             continue
         function_name = record.name[len(source_prefix) :]
