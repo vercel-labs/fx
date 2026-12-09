@@ -768,9 +768,15 @@ def emit_bitcode(
             copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
             made = True
             move_file(staged, kept, "kept unoptimized bitcode")
+        except PgsoError as error:
+            # A copy that failed was removed by copy_file, or named in its
+            # error as a partial copy that stays, so it is reported once. A
+            # whole copy whose move failed is removed here.
+            if made:
+                remove_left_file(staged, "staged unoptimized bitcode", error, made=True)
+            raise
         except BaseException as error:
-            # copy_file removes a part it wrote; a whole copy whose move
-            # failed, or one an interrupt stopped at, is removed here.
+            # Ctrl+C during or right after the copy: no copy is left behind.
             remove_left_file(staged, "staged unoptimized bitcode", error, made=made)
             raise
     # Every job derives instrumentation and profile use from this file, so
@@ -1857,6 +1863,7 @@ def apply_profile(
     _require_nonempty_file(profile, "merged profile")
     profile_use_input: pathlib.Path | None = None
     staged_opt_size: pathlib.Path | None = None
+    listed = ""
     if opt_size_functions is not None:
         try:
             if not checked_is_file(opt_size_functions):
@@ -1876,6 +1883,10 @@ def apply_profile(
             raise PgsoError(
                 f"could not read opt-size function list: {display(str(opt_size_functions))}: {error.strerror or error}"
             ) from error
+    # The opt-size run that writes the staged module is inside the cleanup
+    # too, so a failed run, a bad header, or Ctrl+C there leaves no module.
+    opt_size_made = False
+    try:
         if listed.strip():
             staged_opt_size = paths.candidate / f"{paths.binary_name}.opt-size.bc"
             run_checked(
@@ -1892,9 +1903,11 @@ def apply_profile(
                 log_path=paths.logs / "opt-size.json",
                 require_empty_stderr=True,
             )
+            # ir_size ended well, so the module is there, even when its
+            # folder can no longer be searched.
+            opt_size_made = True
             _require_bitcode_header(staged_opt_size)
             profile_use_input = staged_opt_size
-    try:
         profile_use = run_checked(
             profile_use_argv(
                 toolchain,
@@ -1911,8 +1924,10 @@ def apply_profile(
         check_profile_use_stderr(profile_use.stderr)
     except BaseException as error:
         # The first error stays the one raised; a staged module left behind
-        # is noted on it.
-        if staged_opt_size is not None and not _removed(staged_opt_size):
+        # is noted on it, when ir_size made it or it is still to be seen. A
+        # module never made gets no note: in a folder that cannot be
+        # searched its removal fails too.
+        if staged_opt_size is not None and not _removed(staged_opt_size) and (opt_size_made or os.path.lexists(staged_opt_size)):
             error.add_note(f"the staged opt-size bitcode {display(str(staged_opt_size))} could not be removed")
         raise
     if staged_opt_size is not None:
