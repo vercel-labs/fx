@@ -237,6 +237,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         stream_provider.EventSink.onContentChunk,
         stream_provider.EventSink.onToolStart,
         stream_provider.EventSink.onReasoningChunk,
+        stream_provider.EventSink.onProviderToolResult,
         request.cancel_flag,
         request.content_capture_limit,
         .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },

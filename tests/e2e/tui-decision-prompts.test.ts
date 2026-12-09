@@ -2669,7 +2669,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await waitForPaneState(ctx.session, "approval alt-d alias", (value) =>
         hasApprovalSelection(value, 3, "No, beta"),
       );
-      await ctx.session.sendHexBytes(["05", "1b", "7f"]);
+      await ctx.session.sendHexBytes(["05", "1b", "7f", "1b", "7f"]);
       await waitForPaneState(ctx.session, "approval alt-backspace alias", (value) =>
         hasApprovalSelection(value, 3, "No"),
       );
@@ -3186,7 +3186,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await waitForQuestionPane(ctx.session, "question alt-d alias", (value) =>
         hasQuestionSelection(value, 3, "beta"),
       );
-      await ctx.session.sendHexBytes(["05", "1b", "7f"]);
+      await ctx.session.sendHexBytes(["05", "1b", "7f", "1b", "7f"]);
       await waitForQuestionPane(ctx.session, "question alt-backspace alias", (value) =>
         hasQuestionSelection(value, 3, ""),
       );

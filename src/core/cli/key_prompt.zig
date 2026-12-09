@@ -3,6 +3,7 @@
 //! for each byte of the paste.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const secret = @import("../auth/secret.zig");
@@ -113,7 +114,7 @@ pub const Mode = struct {
             .flags = 0,
         };
         for (restore_signals, &self.old_actions) |sig, *old| std.posix.sigaction(sig, &action, old);
-        terminal_hangup.tcsetattrOrHangUp(in_fd, .FLUSH, readMode(found)) catch |err| {
+        terminal_hangup.tcsetattrOrHangUp(in_fd, readMode(found)) catch |err| {
             self.leave();
             return err;
         };
@@ -126,7 +127,7 @@ pub const Mode = struct {
         if (self.left) |left| left.* = true;
         const found = self.found orelse return;
         // A terminal that hung up has no mode left to restore.
-        io_mod.tcsetattr(self.fd, .FLUSH, found) catch {};
+        io_mod.setTerminalMode(self.fd, found) catch {};
         held_fd.store(-1, .seq_cst);
         for (restore_signals, &self.old_actions) |sig, *old| std.posix.sigaction(sig, old, null);
     }
@@ -139,12 +140,18 @@ var held_found: std.posix.termios = undefined;
 var held_fd: std.atomic.Value(std.posix.fd_t) = .init(-1);
 
 /// Restores the terminal, then ends fx by the same signal, so the shell sees
-/// 130, 143, or 129 as before. Async-signal-safe: only `tcsetattr(3)`,
-/// `sigaction(2)`, and `raise(3)`. `TCSAFLUSH` also drops the rest of a paste,
-/// so the shell never reads it.
+/// 130, 143, or 129 as before. It drops the unread input first, so the rest
+/// of a paste never reaches the shell, and sets the mode at once: TCSAFLUSH
+/// would wait for output a stalled terminal never reads, and fx would never
+/// end (as `io_mod.setTerminalMode` says). Async-signal-safe: only the
+/// `TCFLSH` ioctl or `tcflush(3)`, `tcsetattr(3)`, `sigaction(2)`, and
+/// `raise(3)`, called directly.
 fn restoreThenEnd(sig: std.posix.SIG) callconv(.c) void {
     const fd = held_fd.load(.seq_cst);
-    if (fd >= 0) _ = std.c.tcsetattr(fd, .FLUSH, &held_found);
+    if (fd >= 0) {
+        dropUnreadInput(fd);
+        _ = std.c.tcsetattr(fd, .NOW, &held_found);
+    }
     const default_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.posix.sigemptyset(),
@@ -152,6 +159,19 @@ fn restoreThenEnd(sig: std.posix.SIG) callconv(.c) void {
     };
     std.posix.sigaction(sig, &default_action, null);
     _ = std.c.raise(sig);
+}
+
+/// The queue selector of `tcflush(3)` that drops received input not read yet.
+const tciflush: c_int = if (builtin.target.os.tag == .linux) 0 else 1;
+extern "c" fn tcflush(fd: c_int, queue_selector: c_int) c_int;
+
+/// A failure leaves the input queued; the mode is still set after it.
+fn dropUnreadInput(fd: std.posix.fd_t) void {
+    if (builtin.target.os.tag == .linux) {
+        _ = std.os.linux.ioctl(fd, std.os.linux.T.CFLSH, @intCast(tciflush));
+    } else {
+        _ = tcflush(fd, tciflush);
+    }
 }
 
 fn readMode(found: std.posix.termios) std.posix.termios {

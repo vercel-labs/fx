@@ -5359,6 +5359,57 @@ test "a wrapped tool status row does not open again a style its text ended befor
     }
 }
 
+test "a wrapped tool status row draws each character in the style an unwrapped row gives it" {
+    // From #4802's review: the row's reopen kept a foreground SGR whole, so
+    // after an off code that stayed on the row above, `ESC[1;31m` turned
+    // bold on again; and it read `48;0` and `58;0` as colors, where a
+    // terminal reads the 0 as a reset. (`SgrState`'s own tests cover the
+    // bytes that make no SGR.)
+    const alloc = std.testing.allocator;
+    const Case = struct { open: []const u8, end: []const u8 };
+    for ([_]Case{
+        .{ .open = "\x1b[1;31m", .end = "\x1b[22m" },
+        .{ .open = "\x1b[1;38;5;245m", .end = "\x1b[22m" },
+        .{ .open = "\x1b[2;31m", .end = "\x1b[22m" },
+        .{ .open = "\x1b[3;31m", .end = "\x1b[23m" },
+        .{ .open = "\x1b[4;31m", .end = "\x1b[24m" },
+        .{ .open = "\x1b[9;31m", .end = "\x1b[29m" },
+        .{ .open = "\x1b[1m", .end = "\x1b[48;0m" },
+        .{ .open = "\x1b[1m", .end = "\x1b[58;0m" },
+        .{ .open = "\x1b[31m", .end = "\x1b[038;5;1m" },
+        .{ .open = "\x1b[31m", .end = "\x1b[38;02;1;2;3m" },
+        .{ .open = "\x1b[1;38;2;1;2;3m", .end = "\x1b[22m" },
+    }) |case| {
+        errdefer std.debug.print("open {s} end {s}\n", .{ case.open[1..], case.end[1..] });
+        const text = try std.mem.concat(alloc, u8, &.{ "abcd", case.open, "efgh", case.end, "ijkl" });
+        defer alloc.free(text);
+        var wide = try vt_emulator.Grid.init(alloc, 40, 1);
+        defer wide.deinit();
+        try wide.feed(text);
+        const wrapped = try wrapFullToolStatus(alloc, text, 8, "");
+        defer alloc.free(wrapped);
+        const fed = try std.mem.replaceOwned(u8, alloc, wrapped, "\n", "\r\n");
+        defer alloc.free(fed);
+        var narrow = try vt_emulator.Grid.init(alloc, 8, 4);
+        defer narrow.deinit();
+        try narrow.feed(fed);
+        var seen: usize = 0;
+        var row: u16 = 1;
+        while (row <= 4) : (row += 1) {
+            var col: u16 = 1;
+            while (col <= 8) : (col += 1) {
+                const cell = narrow.cellAt(row, col).?;
+                if (cell.codepoint < 'a' or cell.codepoint > 'l') continue;
+                const want = wide.cellAt(1, @intCast(cell.codepoint - 'a' + 1)).?;
+                try std.testing.expectEqual(want.codepoint, cell.codepoint);
+                try std.testing.expect(want.style.eql(cell.style));
+                seen += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 12), seen);
+    }
+}
+
 test "tool status preview leaves the sequences of the text it cuts out of its marker" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, want: []const u8 };

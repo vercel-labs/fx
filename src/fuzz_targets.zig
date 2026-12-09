@@ -153,4 +153,5 @@ test {
     _ = @import("core/shared/base64_decode.zig");
     _ = @import("core/shared/theme.zig");
     _ = @import("core/shared/zstd_decompress.zig");
+    _ = @import("core/regex/regex_fuzz.zig");
 }

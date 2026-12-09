@@ -11,6 +11,7 @@ const types = @import("../../core/shared/types.zig");
 const ui_render = @import("../render.zig");
 const markdown_document = @import("markdown_document.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
+const unicode_classes = @import("../../core/agent/presentation/unicode_classes.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -137,7 +138,7 @@ fn writeMarkdownQuestion(
     while (rows.next()) |row| {
         if (!markdown_document.isBlankRow(row)) {
             try writer.writeAll(if (first) first_prefix else indent);
-            try writer.writeAll(if (std.mem.startsWith(u8, row, "  ")) row[gutter..] else row);
+            try writeWithoutLeadingMarks(writer, if (std.mem.startsWith(u8, row, "  ")) row[gutter..] else row);
         }
         try writer.writeByte('\n');
         first = false;
@@ -165,7 +166,7 @@ fn writeField(
 
         if (style) |row_style| try writer.writeAll(row_style);
         try writer.writeAll(prefix);
-        try writer.writeAll(text[start..line.content_end]);
+        try writeWithoutLeadingMarks(writer, text[start..line.content_end]);
         if (style != null) try writer.writeAll(ui_render.reset_style);
         try writer.writeByte('\n');
 
@@ -173,6 +174,47 @@ fn writeField(
         first = false;
         start = line.next_start;
     }
+}
+
+/// Writes `text`, a row's text after its prefix or indent, without the
+/// zero-width marks before its first character, on the blanks before it too
+/// (`blankLength`): they have no character of the row's own to mark, so they
+/// would join the blank or the ordinal before it (FXC-3447). The blanks and
+/// the escape sequences among them stay.
+pub fn writeWithoutLeadingMarks(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    // The bytes from `kept` on are still to write.
+    var kept: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(text, index);
+            if (end <= index) break;
+            index = end;
+            continue;
+        }
+        const unit = display_width.displayUnitAt(text, index);
+        if (unit.byte_len == 0) break;
+        const blank = blankLength(text[index..]);
+        if (unit.cell_width > 0 and blank == 0) break;
+        // A blank keeps its own bytes, and a mark alone keeps none.
+        if (unit.byte_len > blank) {
+            try writer.writeAll(text[kept .. index + blank]);
+            kept = index + unit.byte_len;
+        }
+        index += unit.byte_len;
+    }
+    try writer.writeAll(text[kept..]);
+}
+
+/// The bytes of the blank that `text` starts with: a space separator
+/// (Unicode Zs), such as a space, a no-break space, an em space, or an
+/// ideographic space; 0 when it starts with anything else, a tab too.
+pub fn blankLength(text: []const u8) usize {
+    if (text.len == 0) return 0;
+    if (text[0] == ' ') return 1;
+    if (text[0] < 0x80) return 0;
+    const rune = display_width.decodeNextRune(text, 0);
+    return if (unicode_classes.isWhitespace(rune.codepoint)) rune.len else 0;
 }
 
 pub const WrappedTextLine = struct {
@@ -214,6 +256,44 @@ pub fn nextWrappedTextLine(text: []const u8, start: usize, content_width: usize)
         .content_end = segment_end,
         .next_start = if (segment_end < text.len) segment_end + 1 else segment_end,
     };
+}
+
+test "an answered question draws no mark on the blank before its question or its answer" {
+    // From #4788's review: the answered rows wrote the text straight after
+    // the ordinal's space or the indent, so a mark at its start joined that
+    // blank.
+    const alloc = std.testing.allocator;
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    // From #4844's ship gate: an answer that starts with a space, a no-break
+    // space, or an ideographic space and then a mark kept the mark on it.
+    const answers = [_]types.QuestionAnswer{
+        .{ .question = "\u{0301}Which one?", .answer = "\u{0301}this one" },
+        .{ .question = "**\u{0301}Bold** question", .answer = "an answer that wraps\n\u{0301}on its own line" },
+        .{ .question = " \u{0301}Spaced?", .answer = " \u{0301}a spaced answer" },
+        .{ .question = "\u{00A0}\u{0301}No-break?", .answer = "\u{3000}\u{0301}an ideographic one" },
+        // From #4844's deep review: the other Unicode spaces kept the mark.
+        .{ .question = "\u{202F}\u{0301}Narrow?", .answer = "\u{2003}\u{0301}an em one" },
+        .{ .question = "\u{2000}\u{0301}En quad?", .answer = "\u{205F}\u{0301}a math one" },
+        .{ .question = "\u{1680}\u{0301}Ogham?", .answer = "\u{200A}\u{0301}a hair one" },
+    };
+    var cols: u16 = 10;
+    while (cols <= 60) : (cols += 1) {
+        const text = try compose(alloc, &answers, cols);
+        defer alloc.free(text);
+        var rows = std.mem.splitScalar(u8, text, '\n');
+        while (rows.next()) |row| {
+            errdefer std.debug.print("cols {d}: {s}\n", .{ cols, row });
+            var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+            defer grid.deinit();
+            try grid.feed(row);
+            var col: u16 = 1;
+            while (col <= cols) : (col += 1) {
+                const cell = grid.cellAt(1, col).?;
+                const blank = cell.codepoint == ' ' or cell.codepoint == 0 or (cell.codepoint >= 0x80 and unicode_classes.isWhitespace(cell.codepoint));
+                if (blank) try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
+            }
+        }
+    }
 }
 
 test "nextWrappedTextLine leaves no blank row when only spaces come between the cut and a line break" {
