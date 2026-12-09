@@ -13290,6 +13290,7 @@ fn processQueuedPromptLoop(
                 try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, assistant_text, provider_replay, .finalizing))
             {
                 try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                try deps.push_text(deps.ctx, .answer_break);
                 continue :agent_steps_loop;
             }
             if (stop_state.retained_candidate != null) {
@@ -13396,6 +13397,7 @@ fn processQueuedPromptLoop(
                 try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
                 try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                try deps.push_text(deps.ctx, .answer_break);
                 continue;
             }
 
@@ -13492,6 +13494,10 @@ fn processQueuedPromptLoop(
                 try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
             }
             try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+            // A Stop hook or steering may ask for another reply; it starts a
+            // new answer. With none, no answer text follows and the host
+            // shows nothing for it.
+            try deps.push_text(deps.ctx, .answer_break);
 
             // fx's own Stop runs only when a Stop hook exists and has not run for this turn.
             var stop_outcome: hooks.StopOutcome = .allow;
