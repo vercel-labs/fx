@@ -412,20 +412,26 @@ pub fn inspectLocalConfig(
     var profile_notes: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
     defer freeDiagnostics(alloc, &profile_notes);
     var profile_diagnostic: mcp_contract.ProfileConfigDiagnostic = .clear;
+    // A file fx can't read stops every MCP server, but the servers the other
+    // files configure are still listed, beside the error.
+    var inspection_error: ?[]const u8 = null;
     if (io_mod.homeDir()) |home| {
         const config_path = try configPathFromHome(alloc, home);
         defer alloc.free(config_path);
-        var document = loadProfileDocumentFromPath(alloc, config_path, &profile_notes) catch |err| {
+        if (loadProfileDocumentFromPath(alloc, config_path, &profile_notes)) |loaded| {
+            var document = loaded;
+            defer document.deinit(alloc);
+            profile_diagnostic = if (document.diagnostic) |warning|
+                .{ .warning = warning }
+            else
+                .clear;
+            profile = document.configs;
+            document.configs = .empty;
+        } else |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            return emptyLocalInspection(alloc, .{ .failed = err }, @errorName(err));
-        };
-        defer document.deinit(alloc);
-        profile_diagnostic = if (document.diagnostic) |warning|
-            .{ .warning = warning }
-        else
-            .clear;
-        profile = document.configs;
-        document.configs = .empty;
+            profile_diagnostic = .{ .failed = err };
+            inspection_error = @errorName(err);
+        }
         if (comptime !build_options.libfx) {
             mod_configs = try loadModServersForProfile(alloc, home, profile.items, null, &mod_pins, &mods_root);
         }
@@ -442,7 +448,7 @@ pub fn inspectLocalConfig(
             fallback.items,
             profile_notes.items,
             profile_diagnostic,
-            null,
+            inspection_error,
         );
     };
     defer choice_load.deinit(alloc);
@@ -451,13 +457,10 @@ pub fn inspectLocalConfig(
         workspace_root,
         .workspace,
         choice_load.choices,
-    ) catch |err| {
+    ) catch |err| workspace: {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return emptyLocalInspection(
-            alloc,
-            profile_diagnostic,
-            @errorName(err),
-        );
+        inspection_error = inspection_error orelse @errorName(err);
+        break :workspace project_config.WorkspaceParseResult{};
     };
     defer workspace.deinit(alloc);
     var configs = project_config.mergeNativeWithMods(
@@ -481,7 +484,7 @@ pub fn inspectLocalConfig(
         configs.items,
         notes,
         profile_diagnostic,
-        null,
+        inspection_error,
     );
 }
 
@@ -518,20 +521,6 @@ fn composeForInspection(
 fn freeDiagnostics(alloc: Allocator, notes: *std.ArrayList(project_config.WorkspaceDiagnostic)) void {
     for (notes.items) |*note| note.deinit(alloc);
     notes.deinit(alloc);
-}
-
-fn emptyLocalInspection(
-    alloc: Allocator,
-    profile_diagnostic: mcp_contract.ProfileConfigDiagnostic,
-    inspection_error: ?[]const u8,
-) error{OutOfMemory}!mcp_health.LocalConfigInspection {
-    return localInspectionFromConfigs(
-        alloc,
-        &.{},
-        &.{},
-        profile_diagnostic,
-        inspection_error,
-    );
 }
 
 fn localInspectionFromConfigs(

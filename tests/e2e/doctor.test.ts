@@ -894,8 +894,25 @@ describe("fx doctor MCP", () => {
     const unreadable = makeRoot();
     writeFileSync(join(unreadable.workspace, ".mcp.json"), "{not json\n");
     const whole = await doctor(unreadable, env(unreadable, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
-    expect(whole.stdout).toContain("  ✗ mcp_config .mcp.json server 'unknown' was skipped: invalid_json.\n               fix: fix .mcp.json, then run fx doctor mcp again\n");
+    expect(whole.stdout).toContain("  ✗ mcp_config .mcp.json was skipped: it isn't valid JSON, so fx loads none of its servers.\n               fix: fix .mcp.json, then run fx doctor mcp again\n");
+    expect(whole.stdout).not.toContain("unknown");
     expect(whole.code).toBe(1);
+
+    // A .mcp.json that is not a regular file is named as the file, not as a server.
+    const folder = makeRoot();
+    mkdirSync(join(folder.workspace, ".mcp.json"));
+    const notFile = await doctor(folder, env(folder, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
+    expect(notFile.stdout).toContain("  ✗ mcp_config .mcp.json was skipped: it isn't a regular file of at most 1 MiB that fx can read, so fx loads none of its servers.\n");
+
+    // A ~/.fx/mcp.json fx can't read stops every MCP server, so the
+    // project's server is still listed, and doctor says it was not checked.
+    const brokenProfile = makeRoot();
+    writeFileSync(join(brokenProfile.home, ".fx", "mcp.json"), "{not json\n");
+    writeFileSync(join(brokenProfile.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj1: { command: "/bin/true" } } }));
+    const profileJson = JSON.parse((await doctor(brokenProfile, env(brokenProfile, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp", "--json"])).stdout);
+    expect(profileJson.mcp.servers.map((server: any) => server.name)).toEqual(["proj1"]);
+    expect(profileJson.checks.map((check: any) => [check.name, check.status])).toEqual([["mcp_config", "fail"], ["mcp", "warn"]]);
+    expect(profileJson.checks[1]).toMatchObject({ detail: "1 MCP server was not checked: the MCP config could not be read", fix: "fix the MCP config, then run fx doctor mcp again" });
 
     const oneBad = makeRoot();
     writeFileSync(join(oneBad.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { odd: { type: "weird", url: "x" }, docs: { command: "/bin/sh", args: ["-c", "exit 0"] } } }));

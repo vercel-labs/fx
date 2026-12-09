@@ -6969,17 +6969,23 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
         for (checks.items) |entry| mcp_lines = mcp_lines or entry.name.area() == .mcp;
         const configured = mcp_inspection.snapshot.servers.len;
         if (configured > 0 and !probes.mcp_checked) {
-            const no_home = io_mod.homeDir() == null;
+            const Why = struct { reason: []const u8, fix: []const u8 };
+            const why: Why = if (io_mod.homeDir() == null)
+                .{ .reason = io_mod.no_home_dir_reason, .fix = "set HOME, then " ++ doctor_areas.Area.again(.mcp) }
+            else if (mcp_inspection.inspection_error != null)
+                .{ .reason = "the MCP config could not be read", .fix = "fix the MCP config, then " ++ doctor_areas.Area.again(.mcp) }
+            else
+                .{ .reason = "fx could not load them", .fix = "fx mcp list" };
             unchecked_mcp = try alloc.print("{d} MCP server{s} not checked: {s}", .{
                 configured,
                 if (configured == 1) " was" else "s were",
-                if (no_home) io_mod.no_home_dir_reason else "fx could not load them",
+                why.reason,
             });
             try checks.append(alloc, .{
                 .name = .mcp,
                 .status = .warn,
                 .detail = unchecked_mcp.?,
-                .fix = if (no_home) "set HOME, then " ++ doctor_areas.Area.again(.mcp) else "fx mcp list",
+                .fix = why.fix,
             });
         } else if (!mcp_lines) {
             // A config fx could not read lists no server, but that does not

@@ -253,6 +253,11 @@ pub fn renderWorkspaceDiagnostic(
         defer alloc.free(words);
         return fmt_rt.allocPrint(alloc, "{s}: {s}.", .{ file, words });
     }
+    if (diagnostic.server_name == null) if (wholeFileWords(diagnostic)) |why| return fmt_rt.allocPrint(
+        alloc,
+        "{s} was skipped: {s}, so fx loads none of its servers.",
+        .{ file, why },
+    );
     if (diagnostic.cause == .mod_clash) return fmt_rt.allocPrint(
         alloc,
         "MCP server '{s}' is defined by multiple mods ({s}), so neither loads.",
@@ -268,6 +273,17 @@ pub fn renderWorkspaceDiagnostic(
         "{s} server '{s}' was skipped: {s}.",
         .{ file, encoded_server.bytes, why },
     );
+}
+
+/// Why fx skips a whole file, for a note that names no server.
+fn wholeFileWords(diagnostic: WorkspaceDiagnostic) ?[]const u8 {
+    return switch (diagnostic.cause) {
+        .invalid_json => "it isn't valid JSON",
+        .root_must_be_object => "it isn't a JSON object",
+        .servers_must_be_object => if (diagnostic.profile) "its \"mcp\" isn't a JSON object" else "its \"mcpServers\" isn't a JSON object",
+        .invalid_entry => "it isn't a regular file of at most 1 MiB that fx can read",
+        else => null,
+    };
 }
 
 /// Why fx skips an entry, in words that end a sentence such as "skipped: ..."
@@ -2674,6 +2690,21 @@ test "a profile server defaults to shared" {
     try std.testing.expectEqual(@as(usize, 2), result.configs.items.len);
     try std.testing.expect(result.configs.items[0].shared);
     try std.testing.expect(!result.configs.items[1].shared);
+}
+
+test "a note about a whole MCP config file names the file and why, not a server" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { diagnostic: WorkspaceDiagnostic, want: []const u8 }{
+        .{ .diagnostic = .{ .cause = .invalid_json }, .want = ".mcp.json was skipped: it isn't valid JSON, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .root_must_be_object }, .want = ".mcp.json was skipped: it isn't a JSON object, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .servers_must_be_object }, .want = ".mcp.json was skipped: its \"mcpServers\" isn't a JSON object, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_entry }, .want = ".mcp.json was skipped: it isn't a regular file of at most 1 MiB that fx can read, so fx loads none of its servers." },
+    };
+    for (cases) |case| {
+        const rendered = try renderWorkspaceDiagnostic(alloc, case.diagnostic);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(case.want, rendered);
+    }
 }
 
 test "parseProfileServerMap with mod policy and renderWorkspaceDiagnostic name the mod" {
