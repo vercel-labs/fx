@@ -200,6 +200,9 @@ jobs:
       - name: Check tmux door boundary
         run: ./scripts/check-tmux-door-boundary.sh
 
+      - name: Check transcript write boundary
+        run: ./scripts/check-transcript-write-boundary.sh
+
       - name: Check turn settings boundary
         run: ./scripts/check-turn-settings-boundary.sh
 
@@ -1417,7 +1420,7 @@ jobs:
           curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
           export TLA2TOOLS_JAR="$jar"
-          tests/tla/subagent/check.sh steer-queue steer-queue-deep stop-message stop-message-deep main-mail main-mail-acp main-mail-handoff quiet-relay quiet-relay-deep wait-nudge view-waits-design-a view-waits-chart question-route question-route-deep
+          tests/tla/subagent/check.sh steer-queue steer-queue-deep stop-message stop-message-deep main-mail main-mail-acp main-mail-handoff quiet-relay quiet-relay-deep wait-nudge turn-stop view-waits-design-a view-waits-chart question-route question-route-deep
           tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
           bun tests/tla/drivers/subagent/driver.ts
           bun test ./tests/tla/drivers/subagent/stop-message.test.ts
@@ -1799,6 +1802,7 @@ jobs:
             scripts/check-tmux-door-boundary.sh
             scripts/check-tool-bridge-boundary.sh
             scripts/check-toolbox-boundary.sh
+            scripts/check-transcript-write-boundary.sh
             scripts/check-turn-settings-boundary.sh
             scripts/check-unused-imports.sh
             scripts/check-worker-wait-boundary.sh

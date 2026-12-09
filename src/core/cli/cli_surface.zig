@@ -3272,7 +3272,7 @@ fn runNonInteractiveWithDeps(
                 if (usage_host.fromCredential(c, &label_buf)) |credential| {
                     dashboard.open(credential);
                 } else {
-                    dashboard.openUnavailable(.unsupported_provider);
+                    dashboard.openUnavailable(usage_host.unavailableFor(c.source));
                 }
             } else {
                 dashboard.openUnavailable(.no_gateway_sign_in);
@@ -6873,7 +6873,8 @@ fn mergeDoctorChecks(
 /// - an MCP config fx could not read fails, unless the profile's own line
 ///   already says it could not be loaded;
 /// - servers that are configured but that doctor did not check, as with no
-///   HOME, where fx starts no MCP server, are counted;
+///   HOME or a config fx could not read, where fx starts no MCP server, are
+///   counted with the reason;
 /// - an area with no server, nothing unread, and no other line says that no
 ///   server is configured.
 /// Each detail it prints is allocated in `details`.
@@ -6894,16 +6895,22 @@ fn appendMcpAreaChecks(
     };
     const configured = inspection.snapshot.servers.len;
     if (configured > 0 and !servers_checked) {
-        const no_home = io_mod.homeDir() == null;
+        const Why = struct { reason: []const u8, fix: []const u8 };
+        const why: Why = if (io_mod.homeDir() == null)
+            .{ .reason = io_mod.no_home_dir_reason, .fix = "set HOME, then " ++ doctor_areas.Area.again(.mcp) }
+        else if (inspection.inspection_error != null)
+            .{ .reason = "the MCP config could not be read", .fix = "fix the MCP config, then " ++ doctor_areas.Area.again(.mcp) }
+        else
+            .{ .reason = "fx could not load them", .fix = "fx mcp list" };
         try checks.append(alloc, .{
             .name = .mcp,
             .status = .warn,
             .detail = try details.print("{d} MCP server{s} not checked: {s}", .{
                 configured,
                 if (configured == 1) " was" else "s were",
-                if (no_home) io_mod.no_home_dir_reason else "fx could not load them",
+                why.reason,
             }),
-            .fix = if (no_home) "set HOME, then " ++ doctor_areas.Area.again(.mcp) else "fx mcp list",
+            .fix = why.fix,
         });
         return;
     }
@@ -10569,7 +10576,7 @@ test "doctor mcp fails on a config it could not read beside servers from the oth
     defer alloc.free(run.out);
     try std.testing.expectEqual(RunResult.handled_failure, run.result);
     try std.testing.expect(std.mem.find(u8, run.out, unreadable_mcp_line_for_test) != null);
-    try std.testing.expect(std.mem.find(u8, run.out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\"") != null);
+    try std.testing.expect(std.mem.find(u8, run.out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: the MCP config could not be read\",\"fix\":\"fix the MCP config, then run fx doctor mcp again\"") != null);
 }
 
 test "doctor mcp gives a profile it could not read one line, not a second read error" {

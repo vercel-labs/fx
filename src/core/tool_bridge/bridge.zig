@@ -32,6 +32,7 @@ const command_runner = @import("../execution/command_runner.zig");
 const capability_mod = @import("capability.zig");
 const mcp_call = @import("core.zig");
 const wire = @import("wire.zig");
+const sweep = @import("sweep.zig");
 
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
@@ -542,9 +543,12 @@ fn startLocked(io: std.Io) !void {
     const tmp = std.mem.trimEnd(u8, io_mod.getenv("TMPDIR") orelse "/tmp", "/");
     // A Unix socket path is at most 104 bytes on macOS.
     const base = if (tmp.len + 40 < 100) tmp else "/tmp";
-    const dir_path = try fmt_rt.allocPrint(gpa, "{s}/fx-mcp-{s}", .{ base, &hex });
+    // Before its own folder, so a killed fx's folders do not pile up
+    // (`tests/tla/tool_bridge/SocketSweep.tla`).
+    _ = sweep.sweep(io, base);
+    const dir_path = try fmt_rt.allocPrint(gpa, "{s}/" ++ sweep.folder_prefix ++ "{s}", .{ base, &hex });
     errdefer gpa.free(dir_path);
-    const socket_path = try fmt_rt.allocPrint(gpa, "{s}/s", .{dir_path});
+    const socket_path = try fmt_rt.allocPrint(gpa, "{s}/" ++ sweep.socket_name, .{dir_path});
     errdefer gpa.free(socket_path);
     try std.Io.Dir.cwd().createDir(io, dir_path, .fromMode(0o700));
     errdefer std.Io.Dir.cwd().deleteDir(io, dir_path) catch {};

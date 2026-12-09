@@ -777,6 +777,51 @@ pub fn sourcePresence(
     };
 }
 
+/// Whether reading the Gateway's credential with `preferred` can find a saved
+/// one, from presence alone: no secret is read and nothing asks the person,
+/// so a run can answer before its read ends. False only when each source the
+/// read would try is missing; storage that cannot tell may hold one. An
+/// environment credential counts as missing: a caller asks only when none
+/// is set.
+pub fn savedGatewayCredentialMayExist(secret_store: host.SecretStore, preferred: ?Source) bool {
+    const sources: []const Source = if (effectivePreferred(.gateway, preferred)) |source| &.{source} else &.{ .fx_login, .stored_key };
+    for (sources) |source| {
+        switch (source) {
+            .fx_login, .stored_key => if (sourcePresence(secret_store, source) != .missing) return true,
+            else => return true,
+        }
+    }
+    return false;
+}
+
+test "a saved Gateway credential may exist unless each source the read tries is missing" {
+    const Store = struct {
+        fn presence(raw: ?*anyopaque) host.SecretStorePresence {
+            const value: *const host.SecretStorePresence = @ptrCast(@alignCast(raw.?));
+            return value.*;
+        }
+    };
+    var stored: host.SecretStorePresence = .missing;
+    var store = host.unavailable_secret_store;
+    store.context = &stored;
+    store.presence_fn = Store.presence;
+    // Tests keep the fx login in a profile that holds none.
+    var home: @import("stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(std.testing.allocator);
+    defer home.deinit();
+    try std.testing.expect(!savedGatewayCredentialMayExist(store, null));
+    try std.testing.expect(!savedGatewayCredentialMayExist(store, .fx_login));
+    try std.testing.expect(!savedGatewayCredentialMayExist(store, .stored_key));
+    // A ChatGPT preference reads as none for the Gateway.
+    try std.testing.expect(!savedGatewayCredentialMayExist(store, .chatgpt_subscription));
+    stored = .present;
+    try std.testing.expect(savedGatewayCredentialMayExist(store, null));
+    try std.testing.expect(!savedGatewayCredentialMayExist(store, .fx_login));
+    stored = .unavailable;
+    try std.testing.expect(savedGatewayCredentialMayExist(store, .stored_key));
+    try std.testing.expect(savedGatewayCredentialMayExist(host.unavailable_secret_store, .ai_gateway_api_key));
+}
+
 /// Shared admission for reading a saved OAuth credential.
 pub fn requireSourceStorage(source: Source) error{CredentialStorageUnavailable}!void {
     if (!sourceRefreshable(source)) return;

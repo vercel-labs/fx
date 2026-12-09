@@ -11,7 +11,7 @@ const types = @import("../../core/shared/types.zig");
 const ui_render = @import("../render.zig");
 const markdown_document = @import("markdown_document.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
-const unicode_classes = @import("../../core/agent/presentation/unicode_classes.zig");
+const unicode_classes = @import("../../core/shared/unicode_classes.zig");
 
 const Allocator = std.mem.Allocator;
 

@@ -7,7 +7,8 @@
 // turn waits on the model, the input's own clocks must keep running: the
 // "esc again" hint ends after its window, and a stalled paste lands. Two lone
 // Escs must also cancel a turn whose reply is still streaming and give the
-// composer back.
+// composer back. `abort()` while a workspace `shell.run` waits must end the
+// turn with no model request after it.
 import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -19,6 +20,7 @@ const scriptPath = fileURLToPath(import.meta.url);
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const defaultWasm = resolve(scriptDir, "../../zig-out/bin/fx-term.wasm");
 const abortChild = process.argv.includes("--abort-child");
+const abortShellRunChild = process.argv.includes("--abort-shell-run-child");
 const wasmPath = resolve(process.argv.slice(2).find((arg) => !arg.startsWith("--")) || defaultWasm);
 
 if (!supportsJspi()) {
@@ -35,6 +37,8 @@ const clearProbe = "\x1b[1G\x1b[6n\x1b[2G\x1b[6n";
 const clearProbeReply = "\x1b[9;1R\x1b[9;2R";
 const escHint = "esc again to interrupt";
 const exitDeadlineMs = 5000;
+// The program status clear that ends fx's exit restore.
+const exitRestoreEnd = "\x1b]7501;state=clear\x1b\\";
 
 function sseResponse(label) {
   return new Response(new ReadableStream({
@@ -76,6 +80,57 @@ function createHeldGateway() {
     });
   };
   return { fetch, modelBodies };
+}
+
+// The fake model server answers the first request with a workspace
+// `shell.run` call and every later one with text. It logs each request and
+// whether it came after `abort()`.
+function createShellRunGateway() {
+  const requests = [];
+  let aborted = false;
+  const fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname !== "/v4/ai/language-model") return new Response("not found", { status: 404 });
+    requests.push({ index: requests.length + 1, afterAbort: aborted });
+    console.log(`MODEL_REQUEST index=${requests.length} after_abort=${aborted}`);
+    if (requests.length > 1) return sseResponse(`SHELL_RUN_REPLY_${requests.length}`);
+    const events = [
+      { type: "tool-call", toolCallId: "held-run", toolName: "shell", input: { action: "run", command: "hold-command" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ];
+    return new Response(
+      `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`,
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+  };
+  return {
+    fetch,
+    requests,
+    markAborted() { aborted = true; },
+  };
+}
+
+// A browser workspace whose `shell.run` holds until fx aborts it.
+function createHeldWorkspace() {
+  let started = false;
+  let abortSeen = false;
+  return {
+    workspace: {
+      info: { version: 1, root: "/workspace", cwd: "/workspace", home: "/home/visitor", gitAvailable: false, ephemeral: true },
+      permission: "allow-sandboxed",
+      exec({ signal }) {
+        started = true;
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            abortSeen = true;
+            resolve({ stdout: "", stderr: "", exitCode: 124 });
+          }, { once: true });
+        });
+      },
+    },
+    started: () => started,
+    abortSeen: () => abortSeen,
+  };
 }
 
 function countOf(text, needle) {
@@ -152,7 +207,7 @@ async function waitFor(predicate, label, diagnostics = () => "") {
   }
 }
 
-async function start(gateway) {
+async function start(gateway, extraOptions = {}) {
   const capture = createTerminalCapture();
   const runtime = await createFxTerminal({
     backend: "wasm",
@@ -160,6 +215,7 @@ async function start(gateway) {
     terminal: capture.terminal,
     env: { AI_GATEWAY_API_KEY: "term-refused-turn-key", FX_THEME: "dark" },
     fetch: gateway.fetch,
+    ...extraOptions,
   });
   await waitFor(
     () => capture.text().includes("Run /help for commands"),
@@ -224,6 +280,33 @@ async function abortScenario() {
   }
   if (gateway.modelBodies.length !== 1) throw new Error(`abort() sent ${gateway.modelBodies.length - 1} more model requests`);
   console.log("AFTER_ABORT_WORK_RAN");
+}
+
+// abort() while a workspace shell.run waits ends the turn: the run's
+// cancelled result must not lead to another model request.
+async function shellRunAbortScenario() {
+  const gateway = createShellRunGateway();
+  const held = createHeldWorkspace();
+  const terminal = await start(gateway, { workspace: held.workspace });
+  const diagnostics = () => `requests=${gateway.requests.length}, output=${JSON.stringify(terminal.capture.text().slice(-1500))}`;
+  terminal.runtime.write("RUN_HELD_SHELL\r");
+  await waitFor(held.started, "the workspace shell.run to start", diagnostics);
+  gateway.markAborted();
+  const beforeAbort = terminal.capture.text().length;
+  terminal.runtime.abort();
+  const code = await terminal.runtime.exited;
+  if (code !== 130) throw new Error(`the aborted terminal exited with ${code}`);
+  await waitFor(held.abortSeen, "the abort to reach the held shell.run", diagnostics);
+  // fx writes its exit restore only once the turn's stack returned, so any
+  // request the turn sends comes before it.
+  await waitFor(
+    () => terminal.capture.text().slice(beforeAbort).includes(exitRestoreEnd),
+    "fx's exit restore after abort()",
+    diagnostics,
+  );
+  const late = gateway.requests.filter((request) => request.afterAbort);
+  if (late.length) throw new Error(`abort() during a workspace shell.run sent ${late.length} more model requests: ${late.map((request) => `index=${request.index} after_abort=true`).join(", ")}`);
+  console.log("SHELL_RUN_ABORT_SENT_NONE");
 }
 
 // Esc ends the wait for the person, and the next prompt reaches the model.
@@ -357,21 +440,33 @@ async function heldStreamEscScenario() {
 // abort() in the refused state settles `exited`, and the process's own work
 // after it still runs. spawnSync waits without the event loop, so its
 // deadline holds even when the child starves its own.
-function abortScenarioInChild() {
+function runChildScenario(flag, marker, label) {
   const flags = process.execArgv.length ? process.execArgv : ["--experimental-wasm-jspi"];
-  const child = spawnSync(process.execPath, [...flags, scriptPath, "--abort-child", wasmPath], {
+  const child = spawnSync(process.execPath, [...flags, scriptPath, flag, wasmPath], {
     encoding: "utf8",
     timeout: 30000,
     killSignal: "SIGKILL",
   });
-  if (child.error) throw new Error(`the abort scenario did not finish: ${child.error.message}\nstdout=${child.stdout}\nstderr=${child.stderr}`);
-  if (child.status !== 0 || !child.stdout.includes("AFTER_ABORT_WORK_RAN")) {
-    throw new Error(`after abort() the process's later work did not run: status=${child.status} signal=${child.signal}\nstdout=${child.stdout}\nstderr=${child.stderr}`);
+  if (child.error) throw new Error(`the ${label} scenario did not finish: ${child.error.message}\nstdout=${child.stdout}\nstderr=${child.stderr}`);
+  if (child.status !== 0 || !child.stdout.includes(marker)) {
+    throw new Error(`the ${label} scenario failed: status=${child.status} signal=${child.signal}\nstdout=${child.stdout}\nstderr=${child.stderr}`);
   }
+}
+
+function abortScenarioInChild() {
+  runChildScenario("--abort-child", "AFTER_ABORT_WORK_RAN", "abort");
+}
+
+// In a child process too, so a turn that outlives `abort()` cannot starve
+// this process's event loop.
+function shellRunAbortScenarioInChild() {
+  runChildScenario("--abort-shell-run-child", "SHELL_RUN_ABORT_SENT_NONE", "shell.run abort");
 }
 
 if (abortChild) {
   await abortScenario();
+} else if (abortShellRunChild) {
+  await shellRunAbortScenario();
 } else {
   // Each scenario runs even when the other fails, so a run names every
   // broken behavior. A failed Esc scenario leaves its terminal running, so
@@ -383,9 +478,10 @@ if (abortChild) {
   try { await escHintExpiryScenario(); } catch (error) { failures.push(`esc hint: ${error.message}`); }
   try { await stalledPasteScenario(); } catch (error) { failures.push(`stalled paste: ${error.message}`); }
   try { abortScenarioInChild(); } catch (error) { failures.push(`abort: ${error.message}`); }
+  try { shellRunAbortScenarioInChild(); } catch (error) { failures.push(`shell.run abort: ${error.message}`); }
   if (failures.length) {
     console.error(`term refused turn failed:\n${failures.join("\n")}`);
     process.exit(1);
   }
-  console.log("term refused turn passed: esc_returns_to_composer=true, stream_esc_returns_to_composer=true, held_exit_ends_fx=true, esc_hint_expires=true, stalled_paste_lands=true, abort_keeps_event_loop=true");
+  console.log("term refused turn passed: esc_returns_to_composer=true, stream_esc_returns_to_composer=true, held_exit_ends_fx=true, esc_hint_expires=true, stalled_paste_lands=true, abort_keeps_event_loop=true, shell_run_abort_sends_none=true");
 }
