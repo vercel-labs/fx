@@ -175,6 +175,10 @@ pub const ToolActivityState = struct {
     batch_finalized_turn_watermark: ?u64 = null,
     finalized_turn_watermark: u64 = 0,
     turn_cancellation: ?TurnCancellationState = null,
+    /// The last turn whose cancel the transcript shows, on a cancelled row or
+    /// on the turn's own line. It outlives the turn's records, which the
+    /// turn's committed end removes.
+    cancel_shown_turn_id: u64 = 0,
     next_focus_seq: u64 = 0,
 
     pub fn deinit(self: *ToolActivityState, alloc: std.mem.Allocator) void {
@@ -291,6 +295,15 @@ pub const ToolActivityState = struct {
         if (self.turn_cancellation) |*cancellation| {
             if (cancellation.turn_id == turn_id) cancellation.notice_presented = true;
         }
+        self.noteCancelShown(turn_id);
+    }
+
+    pub fn noteCancelShown(self: *ToolActivityState, turn_id: u64) void {
+        self.cancel_shown_turn_id = turn_id;
+    }
+
+    pub fn cancelShown(self: *const ToolActivityState, turn_id: u64) bool {
+        return turn_id != 0 and self.cancel_shown_turn_id == turn_id;
     }
 
     pub fn focusedRecord(

@@ -6922,6 +6922,7 @@ pub const TranscriptRuntime = struct {
             null,
         );
         self.notebook.lifecycle_state.markTurnCancellationPresented(focused.id.turn_id);
+        self.notebook.lifecycle_state.noteCancelShown(focused.id.turn_id);
         for (active, detail_starts.items) |entry, *detail_start| {
             entry.record.cancellation_presentation = .tool_status;
             self.commitToolDetailStart(
@@ -7535,6 +7536,7 @@ pub const TranscriptRuntime = struct {
             .replaced
         else
             .none;
+        if (shown_kind == .cancelled) self.notebook.lifecycle_state.noteCancelShown(id.turn_id);
         if (append_turn_cancellation) {
             self.notebook.lifecycle_state.markTurnCancellationNoticePresented(id.turn_id);
         }
@@ -7720,6 +7722,9 @@ pub const TranscriptRuntime = struct {
                 finished.outcome,
                 fallback.was_provisional,
             );
+        }
+        if (fallback_outcome == .cancelled and fallbacks.len > 0) {
+            self.notebook.lifecycle_state.noteCancelShown(finished.turn_id);
         }
         if (finished.outcome == .interrupted) {
             self.notebook.lifecycle_state.markTurnInterrupted(finished.turn_id);
@@ -13601,6 +13606,25 @@ pub const TranscriptRuntime = struct {
     }
 
     pub const cancelling_label = "Cancelling\u{2026}";
+
+    /// Says "Cancelled" for a cancel whose turn's running rows said
+    /// "Cancelling…", once the cancel is kept: on each row that still runs,
+    /// or, when each ended on its own first, on the turn's own line after
+    /// its rows, which the turn's end writes when it is still to come. A
+    /// turn that already shows its cancel gets nothing more
+    /// (`tests/tla/cancel_notice/CancelNotice.tla` ShownAfterEnd,
+    /// NoDoubleNotice, LineLast).
+    pub fn finishToolCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, turn_id: u64) !void {
+        if (try self.presentActiveToolCancellation(alloc)) return;
+        const state = &self.notebook.lifecycle_state;
+        if (state.cancelShown(turn_id)) return;
+        if (state.shouldApplyTurnFinished(turn_id)) {
+            state.markTurnCancellationPresented(turn_id);
+            return;
+        }
+        try self.writeTurnCancellation(alloc, metrics, true);
+        state.noteCancelShown(turn_id);
+    }
 
     pub fn writeTurnCancellation(
         self: *TranscriptRuntime,
