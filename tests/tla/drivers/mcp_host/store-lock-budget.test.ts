@@ -133,14 +133,15 @@ const osProbes: CallProbes = {
 /// SIGKILL in cleanup, since it can be reused. That is a call whose SIGSTOP
 /// fails, and also a zombie, which takes a SIGSTOP but stays a zombie. A
 /// call that runs on and is not stopped yet is still ours, so it is held.
-/// Returns whether it is held.
-function holdStopped(s: Scene, pid: number, ms: number): boolean {
+/// `stateAfterStop` reads the call's `ps` state once the stop lands or
+/// misses. Returns whether it is held.
+function holdStopped(s: Scene, pid: number, ms: number, stateAfterStop: (pid: number) => string = waitForStop): boolean {
   try {
     process.kill(pid, "SIGSTOP");
   } catch {
     return false;
   }
-  if (stopLanded(waitForStop(pid)) === "missed") return false;
+  if (stopLanded(stateAfterStop(pid)) === "missed") return false;
   s.paused.add(pid);
   s.timers.push(setTimeout(() => { try { process.kill(pid, "SIGCONT"); } catch {} s.paused.delete(pid); }, ms));
   return true;
@@ -806,11 +807,12 @@ test("a Keychain call that ended before its SIGSTOP is not held for the cleanup"
 
 test("a Keychain call that has ended but is not reaped yet is not held for the cleanup", async () => {
   // The #5181 gate: a zombie takes a SIGSTOP, so it was held, and cleanup
-  // would SIGKILL its pid after its parent reaped it. sh starts a child that
-  // ends at once, prints its pid, and becomes a sleep that never reaps it.
+  // would SIGKILL its pid after its parent reaped it. The parent forks a
+  // child that ends at once, prints its pid, and never reaps it. (An sh that
+  // does `true &` and then `exec sleep` can reap the child before the exec.)
   const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
   openScenes.add(s);
-  const parent = Bun.spawn(["sh", "-c", "true & echo $!; exec sleep 30"], { stdout: "pipe" });
+  const parent = Bun.spawn(["python3", "-c", "import os, time\npid = os.fork()\nif pid == 0:\n    os._exit(0)\nprint(pid, flush=True)\ntime.sleep(30)"], { stdout: "pipe" });
   const call = Bun.spawn(["sleep", "30"]);
   try {
     const reader = parent.stdout.getReader();
@@ -834,6 +836,28 @@ test("a Keychain call that has ended but is not reaped yet is not held for the c
     parent.kill("SIGKILL");
   }
   await Promise.all([parent.exited, call.exited]);
+  expect(call.signalCode).toBe("SIGKILL");
+});
+
+test("a Keychain call that runs on and is not stopped yet is still held", async () => {
+  // The #5181 gate: only a call that ended is let go. A live call whose stop
+  // has not landed, as a traced one shows "t", is still ours, so it is held
+  // and the cleanup ends it.
+  const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
+  openScenes.add(s);
+  const call = Bun.spawn(["sleep", "30"]);
+  try {
+    for (const state of ["S", "R", "t"]) {
+      s.paused.clear();
+      expect(holdStopped(s, call.pid, 60_000, () => state)).toBe(true);
+      expect([...s.paused]).toEqual([call.pid]);
+    }
+  } finally {
+    cleanupOpenScenes();
+    // Our own sleep, also when it was not held because the test failed.
+    call.kill("SIGKILL");
+  }
+  await call.exited;
   expect(call.signalCode).toBe("SIGKILL");
 });
 
