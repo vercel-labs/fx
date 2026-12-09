@@ -763,7 +763,8 @@ pub const ProvisionalToolStatuses = struct {
         return true;
     }
 
-    fn hasTerminal(self: *const ProvisionalToolStatuses, id: []const u8) bool {
+    /// Whether the call with `id` already got its terminal row.
+    pub fn hasTerminal(self: *const ProvisionalToolStatuses, id: []const u8) bool {
         for (self.terminal_ids.items) |existing| {
             if (std.mem.eql(u8, existing, id)) return true;
         }

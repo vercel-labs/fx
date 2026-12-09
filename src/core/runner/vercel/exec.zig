@@ -6,6 +6,7 @@
 const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const io_mod = @import("../../shared/io.zig");
+const secret = @import("../../auth/secret.zig");
 const api = @import("api.zig");
 const credentials = @import("credentials.zig");
 const reply = @import("reply.zig");
@@ -123,12 +124,12 @@ pub fn parseLine(arena: Allocator, bytes: []const u8) reply.ParseError!Line {
     return reply.parseWiped(Line, arena, bytes, lineOf);
 }
 
-fn lineOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!Line {
+fn lineOf(scratch: Allocator, bytes: []const u8) reply.ParseError!Line {
     const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     if (object.get("command")) |command_value| {
         const command = try reply.objectOf(command_value);
         var ignored: reply.Problem = .{};
-        const id = try api.idField(arena, command.get("id"), "command.id", max_id_bytes, &ignored);
+        const id = try api.idField(scratch, command.get("id"), "command.id", max_id_bytes, &ignored);
         return switch (command.get("exitCode") orelse .null) {
             .integer => |code| .{ .exited = .{ .id = id, .code = code } },
             .null => .{ .started = id },
@@ -150,7 +151,7 @@ fn lineOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseEr
         else => return error.BadReply,
     };
     if (data.len > stream.max_log_line_bytes) return error.BadReply;
-    return .{ .output = .{ .stream = stream_name, .data = try arena.dupe(u8, data) } };
+    return .{ .output = .{ .stream = stream_name, .data = data } };
 }
 
 /// The bytes of each stream that this run has written (V8 skips them on reattach).
@@ -571,7 +572,10 @@ fn waitForExit(ctx: *sandbox.Context, shared: *Shared, seen: *Seen, id: []const 
     defer wait.close();
     if (wait.status == 404 or wait.status == 410) return .failed;
     if (wait.status != 200) return .failed;
-    var answer: std.Io.Writer.Allocating = .init(ctx.alloc);
+    // An answer can quote the token the request sent, so it is read and freed wiped.
+    var wiping: secret.Wiping = .init(ctx.alloc);
+    var answer: std.Io.Writer.Allocating = .init(wiping.allocator());
+    defer answer.deinit();
     var chunk: [4096]u8 = undefined;
     while (true) {
         const count = wait.read(&chunk) catch return .failed;
@@ -593,7 +597,7 @@ fn exitCodeOf(arena: Allocator, bytes: []const u8) reply.ParseError!?i64 {
     return reply.parseWiped(?i64, arena, bytes, exitCodeIn);
 }
 
-fn exitCodeIn(_: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!?i64 {
+fn exitCodeIn(scratch: Allocator, bytes: []const u8) reply.ParseError!?i64 {
     const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     const command = try reply.objectOf(object.get("command") orelse return error.BadReply);
     return switch (command.get("exitCode") orelse .null) {
@@ -1394,6 +1398,60 @@ test "exec, logs and wait answers that quote the token leave no decoded copy in 
     try testing.expect(exited_zero);
     try testing.expect(kept_output);
     try scan.expectWiped();
+}
+
+test "a wait answer that quotes the token plain leaves no copy in the arena (V8, R4.8)" {
+    // Only the wait answer quotes the token, and it is read whole, not through the line buffer.
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    const quoted_plain = "invalid token " ++ transport.test_token;
+    const started = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":null}}\n{\"stream\":\"stdout\",\"data\":\"a\"}\n";
+    const logs = "{\"stream\":\"stdout\",\"data\":\"a\"}\n{\"stream\":\"stdout\",\"data\":\"b\"}\n";
+    var server: test_server.Server = .{ .replies = &.{
+        .{ .mode = .lines_then_close, .body = started },
+        .{ .mode = .lines_then_close, .body = logs },
+        .{ .body = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":0,\"note\":\"" ++ quoted_plain ++ "\"}}" },
+    } };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    const arena = arena_state.allocator();
+    var ctx = execContext(arena, &cancel, base, &capture, &state_dir);
+    var out_stdout: std.Io.Writer.Allocating = .init(arena);
+    var out_stderr: std.Io.Writer.Allocating = .init(arena);
+    const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };
+    const outcome = run(&ctx, "sess_1", testRequest(&.{}), sinks, test_limits);
+    const exited_zero = outcome == .exited and outcome.exited == 0;
+    const kept_output = std.mem.eql(u8, "ab", out_stdout.written());
+    arena_state.deinit();
+
+    try testing.expect(exited_zero);
+    try testing.expect(kept_output);
+    try scan.expectWiped();
+}
+
+test "a command line refused for its exit code leaves no copy of its id in the arena (V8, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    inline for (.{ transport.test_token, escaped_token }) |token| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+        var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+        const line = parseLine(arena_state.allocator(), "{\"command\":{\"id\":\"invalid token " ++ token ++ "\",\"exitCode\":\"0\"}}");
+        const refused = if (line) |_| false else |err| err == error.BadReply;
+        arena_state.deinit();
+
+        try scan.expectWiped();
+        try testing.expect(refused);
+    }
 }
 
 test "every field a command line or a wait answer gives stays readable after its parse is wiped (R4.8)" {

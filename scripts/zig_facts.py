@@ -4,7 +4,8 @@ Every repository script that reads Zig source gets its facts here, so it
 reads the source the way Zig does: scripts/zig_facts.zig parses each file
 with std.zig.Ast and reports its imports, top-level tests, container-level
 variables, std.mem.eql calls, the calls that start a process, top-level
-declarations and the references to their names, and, when asked, every
+declarations and the references to their names, each @field call and the
+name it reads, each switch and the name its operand ends in, and, when asked, every
 call, the file with its comments and strings blanked, and the file with all
 but its strings blanked (see that file for the exact facts). The first use builds the tool
 once, in ReleaseSafe for the baseline CPU, into fx-zig-facts/ in Zig's
@@ -101,7 +102,18 @@ class Facts:
     # line and the name; a field's name or a name after a dot is not one.
     uses: tuple[tuple[int, str], ...] = ()
     starts: tuple[StartCall, ...] = ()
+    # Each @field call: its line, whether it is in a top-level test, and each
+    # field name its second argument can give, as Zig decodes it (see
+    # zig_facts.zig's `fields`).
+    fields: tuple[tuple[int, bool, tuple[str, ...]], ...] = ()
+    # Each switch: its line, whether it is in a top-level test, and each
+    # name, a field's or a plain one, that its operand can end in (see
+    # zig_facts.zig's `switches`).
+    switches: tuple[tuple[int, bool, tuple[str, ...]], ...] = ()
     calls: tuple[Call, ...] | None = None
+    # Each named function: its first and last lines and its name. Read with
+    # the calls.
+    functions: tuple[tuple[int, int, str], ...] | None = None
     code: str | None = None
     strings: str | None = None
 
@@ -263,12 +275,15 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
                 StartCall(number, bool(in_test), None if function is None else text(function), bool(testing), tuple(text(part) for part in parts))
                 for number, in_test, function, testing, parts in entry["starts"]
             ),
+            fields=tuple((number, bool(in_test), tuple(text(name) for name in names)) for number, in_test, names in entry["fields"]),
+            switches=tuple((number, bool(in_test), tuple(text(name) for name in names)) for number, in_test, names in entry["switches"]),
             calls=tuple(
                 Call(number, text(function), text(callee), tuple(text(arg) for arg in args))
                 for number, function, callee, args in entry["calls"]
             )
             if "calls" in entry
             else None,
+            functions=tuple((first, last, text(name)) for first, last, name in entry["functions"]) if "functions" in entry else None,
             code=text(entry["code"]) if "code" in entry else None,
             strings=text(entry["strings"]) if "strings" in entry else None,
         )

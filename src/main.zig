@@ -18,7 +18,7 @@ comptime {
     }
 }
 
-pub const version = "0.0.19";
+pub const version = @import("version.zig").version;
 
 /// Panics save a crash record for `/trace`, except in tests, which keep the
 /// default handler. Debug and test builds keep formatted safety-panic messages;
@@ -1013,7 +1013,6 @@ const App = struct {
         }
         if (comptime host_profile.durable_sessions or host_profile.js_host_sessions) {
             if (app.requested_resume != null) {
-                const picks = app.requested_resume.? == .pick;
                 const resumed = if (launch.upgrade_relaunch != null)
                     SessionAppRuntime.resumeRequestedSessionAfterUpgrade(
                         &app,
@@ -1025,14 +1024,17 @@ const App = struct {
                     )
                 else
                     SessionAppRuntime.resumeRequestedSession(&app, &app.main_agent);
-                resumed catch |err| {
+                const group_restore = resumed catch |err| {
                     // Why a v1 session could not be converted, for the exit message (D61).
                     launch.resume_refusal = SessionAppRuntime.conversionRefusal(&app.main_agent, alloc, err);
                     return err;
                 };
                 // Resuming brings the session's whole host back:
                 // with the startup instances, or once the picker has chosen.
-                if (picks) app.instances.restore_on_pick = true else app.instances.restore_pending = true;
+                switch (group_restore) {
+                    .at_startup => app.instances.restore_pending = true,
+                    .on_pick => app.instances.restore_on_pick = true,
+                }
                 SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
             } else if (launch.upgrade_relaunch) |relaunch| {
                 SessionAppRuntime.writeUpgradeNotice(&app, app_version, build_update_channel, relaunch.previous_revision orelse "", build_revision) catch |err|
@@ -1937,7 +1939,7 @@ const App = struct {
         const session_picker = &self.screenAgent().session_persistence.session_picker;
         const session_loading = session_picker.isLoading() or
             (session_picker.active and session_picker.loading_more) or
-            self.screenAgent().session_persistence.session_picker_open.busy();
+            self.screenAgent().session_persistence.session_picker_open.working();
         return self.input_runtime.usage_menu.active or
             file_listing_in_flight or
             model_loading or
@@ -2558,8 +2560,14 @@ const App = struct {
         const work_id_copy: ?[]u8 = if (agent.prompt_work_id) |id| try std.heap.c_allocator.dupe(u8, id) else null;
         errdefer if (work_id_copy) |id| std.heap.c_allocator.free(id);
 
+        // Named here, not when the worker queues it, so the work it opens
+        // knows which turn its stop stops (`last_prompt_turn_id`).
+        const given_turn_id = if (recovery_checkpoint) |checkpoint| checkpoint.turn_id else turn_id;
+        const prompt_turn_id = if (given_turn_id != 0) given_turn_id else debug_trace.nextTurnId();
+        agent.last_prompt_turn_id = prompt_turn_id;
+        if (agent.prompt_turn_note) |note| note.note_fn(note.context, prompt_turn_id);
         return .{
-            .turn_id = if (recovery_checkpoint) |checkpoint| checkpoint.turn_id else turn_id,
+            .turn_id = prompt_turn_id,
             .work_id = work_id_copy,
             .author = author,
             .prompt = prompt_copy,
@@ -3011,6 +3019,27 @@ const App = struct {
         };
     }
 
+    /// Starts the skill refresh that the prompt in the composer waits on
+    /// when it is sent (`skill_runtime.Runtime.draft_refresh_generation`),
+    /// so it scans while the person writes, not after Enter.
+    fn collectDraftSkillRefresh(self: *App) void {
+        const drafting = self.input_runtime.edit_state.input.items.len > 0;
+        if (!self.skills.draftRefreshWanted(drafting, self.anyAgentLoopActive())) return;
+        const generation = self.requestSkillsRefresh() catch |err| {
+            // Safe to skip: the prompt starts a refresh of its own when it is sent.
+            debug_trace.logf("skills", "draft refresh not started err={s}", .{@errorName(err)});
+            return;
+        };
+        self.skills.noteDraftRefresh(generation);
+    }
+
+    /// The draft refresh that a prompt installed now waits on, or null when
+    /// it needs one of its own.
+    pub fn takeDraftSkillRefresh(self: *App) ?u64 {
+        if (comptime host_target.is_wasm) return null;
+        return self.skills.takeDraftRefresh(self.anyAgentLoopActive());
+    }
+
     fn pollSkillsRefresh(self: *App) !skill_runtime.RefreshCompletion {
         const completion = try self.skills.pollRefresh(
             std.heap.c_allocator,
@@ -3427,11 +3456,11 @@ const App = struct {
 
     pub fn isCurrentFileCompletion(
         self: *App,
-        query: []const u8,
+        indexed: bool,
         path: []const u8,
         kind: file_index_mod.CandidateKind,
     ) bool {
-        return WorkspaceAppRuntime.isCurrentFileCompletion(self, query, path, kind);
+        return WorkspaceAppRuntime.isCurrentFileCompletion(self, indexed, path, kind);
     }
 
     pub fn modelCompletions(self: *App, query: []const u8, out: [][]const u8) usize {
@@ -3966,9 +3995,17 @@ const App = struct {
     fn replayNativeClearProbeInput(self: *App) !void {
         const retained = self.terminal_input_runtime.native_clear_probe.settle();
         defer self.terminal_input_runtime.native_clear_probe.clearSettledInput();
-        for (retained) |retained_byte| {
+        for (retained, 0..) |retained_byte, index| {
             try self.handleTerminalInputByte(retained_byte);
-            if (self.should_exit) return;
+            if (self.should_exit) {
+                const dropped = retained.len - index - 1;
+                if (dropped > 0) debug_trace.logf(
+                    "native_clear",
+                    "native_clear_probe held input dropped bytes={d} reason=exit_requested",
+                    .{dropped},
+                );
+                return;
+            }
         }
     }
 
@@ -4017,12 +4054,28 @@ const App = struct {
                     try self.handleTerminalInputByte(remaining);
                     if (self.should_exit) break;
                 }
+                if (self.should_exit) self.dropDeferredNativeClearProbeInput();
                 return false;
             }
             try self.terminal_input_runtime.native_clear_probe.retainBytes(self.alloc, &.{deferred});
             std.debug.assert(self.terminal_input_runtime.terminal_cursor_probe.consumeDeferredInputDispatch());
         }
         return true;
+    }
+
+    /// Once fx exits, the cursor probe's deferred bytes are never handled:
+    /// drops them and traces how many, never the bytes.
+    fn dropDeferredNativeClearProbeInput(self: *App) void {
+        var dropped: usize = 0;
+        while (self.terminal_input_runtime.terminal_cursor_probe.takeDeferredByte()) |_| {
+            std.debug.assert(self.terminal_input_runtime.terminal_cursor_probe.consumeDeferredInputDispatch());
+            dropped += 1;
+        }
+        if (dropped > 0) debug_trace.logf(
+            "input",
+            "cursor probe deferred input dropped bytes={d} reason=quit",
+            .{dropped},
+        );
     }
 
     fn beginNativeClearProbe(self: *App, byte: u8) !bool {
@@ -4084,10 +4137,7 @@ const App = struct {
                 if (try self.retainDeferredNativeClearProbeInput()) {
                     try self.finishNativeClearProbe(false);
                 }
-                for (forwarded.slice()) |forwarded_byte| {
-                    try self.handleTerminalInputByte(forwarded_byte);
-                    if (self.should_exit) return;
-                }
+                try self.handleForwardedProbeInput(forwarded.slice());
             },
         }
     }
@@ -4200,6 +4250,7 @@ const App = struct {
                 .adopted, .failed => self.shell.render_requests.request(.footer),
             }
             try app_commands.Handlers(App).collectSkillsRefreshFacts(self, self.screenAgent());
+            self.collectDraftSkillRefresh();
         }
         if (comptime host_profile.native_auth) {
             // Settle a deferred launch credential before admitting prompts.
@@ -4495,8 +4546,8 @@ const App = struct {
 
     /// Opens the work for the turn `prepareSubagentOnScreen` admitted, once
     /// the user's text is queued.
-    pub fn openSubagentTurnWork(self: *App) void {
-        AgentsAppRuntime.openOwnTurnWork(self);
+    pub fn openSubagentTurnWork(self: *App, prompt_turn_id: ?u64) void {
+        AgentsAppRuntime.openOwnTurnWork(self, prompt_turn_id);
     }
 
     /// `/launch`: another instance on the host, shown.
@@ -4565,8 +4616,14 @@ const App = struct {
     }
 
     /// Instance `agent`'s permission mode: its profile's own, else `parent`.
-    pub fn instanceProfileMode(_: *App, agent: *agents.Agent, parent: PermissionMode) PermissionMode {
-        return ProfileAppRuntime.profileMode(agent, "instance", parent);
+    /// A mode the launch named wins for the launch's own instances, as for
+    /// the first (`applyLaunchMode`), but not for a `/launch <name>`.
+    pub fn instanceProfileMode(self: *App, agent: *agents.Agent, parent: PermissionMode, starter: app_instances_runtime.Starter) PermissionMode {
+        const profile_mode = ProfileAppRuntime.profileMode(agent, "instance", parent);
+        return switch (starter) {
+            .startup => ProfileAppRuntime.launchModeOver(self, profile_mode),
+            .later_launch => profile_mode,
+        };
     }
 
     /// The footer's agent indicator, such as "fx 2/3 ↓".
@@ -4799,13 +4856,30 @@ const App = struct {
                     debug_trace.logf("resize", "cursor_measure_late_response_discarded", .{});
                 }
             },
-            .forward => |forwarded| {
-                for (forwarded.slice()) |forwarded_byte| {
-                    try self.handleTerminalInputByte(forwarded_byte);
-                    if (self.should_exit) return;
-                }
-            },
+            .forward => |forwarded| try self.handleForwardedProbeInput(forwarded.slice()),
         }
+    }
+
+    /// Handles the bytes a cursor probe forwards, and traces the rest once
+    /// one of them ends fx.
+    fn handleForwardedProbeInput(self: *App, batch: []const u8) !void {
+        for (batch, 0..) |byte, index| {
+            try self.handleTerminalInputByte(byte);
+            if (self.should_exit) {
+                traceForwardedDropAfterExit("cursor probe", batch.len - index - 1);
+                return;
+            }
+        }
+    }
+
+    /// Once a forwarded byte ends fx, the rest of its batch is never
+    /// handled: traces how many, never the bytes.
+    fn traceForwardedDropAfterExit(comptime reader: []const u8, dropped: usize) void {
+        if (dropped > 0) debug_trace.logf(
+            "input",
+            reader ++ " forwarded input dropped bytes={d} reason=quit",
+            .{dropped},
+        );
     }
 
     fn handleThemeMonitorByte(self: *App, byte: u8) !void {
@@ -4825,9 +4899,13 @@ const App = struct {
                 self.terminal_input_runtime.terminal_clipboard_reader.noteModeReport(self.alloc, support, now_ms);
             },
             .forward => |forwarded| {
-                for (forwarded.slice()) |forwarded_byte| {
+                const batch = forwarded.slice();
+                for (batch, 0..) |forwarded_byte, index| {
                     try self.handleAfterThemeMonitorByte(forwarded_byte);
-                    if (self.should_exit) return;
+                    if (self.should_exit) {
+                        traceForwardedDropAfterExit("theme monitor", batch.len - index - 1);
+                        return;
+                    }
                 }
             },
         }
@@ -5728,6 +5806,27 @@ test "poll timeout stays active 8 ms while session picker loads" {
     try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
 }
 
+test "poll timeout is idle 250 ms while the picker's folder question waits on the person, and active while an open is queued" {
+    const SessionPickerOpen = @import("core/session/session_persistence.zig").SessionPickerOpen;
+    var app = App{ .alloc = std.testing.allocator };
+    defer app.lifecycle_runtime.deinit();
+    const persistence = &app.screenAgent().session_persistence;
+    persistence.session_picker.active = true;
+    persistence.session_picker.load_state = .ready;
+    const open = &persistence.session_picker_open;
+    defer open.cancel("test_done");
+    // The open owns its request and folder, which it frees with the C allocator.
+    open.question = .{
+        .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+        .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+    };
+    try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
+
+    // An open that waits for an abandoned one is work the loop polls for.
+    open.pending = try SessionPickerOpen.Request.init("1786460757753-queued", "/w");
+    try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+}
+
 test "footer runtime compatibility facade exports composeFooterFrame" {
     _ = footer_runtime.composeFooterFrame;
 }
@@ -6260,6 +6359,213 @@ test "deferred session input stops replay after quit" {
     try std.testing.expect(app.should_exit);
     try std.testing.expect(app.terminal_input_runtime.takeDeferredSessionInput() == null);
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "* status:") == null);
+}
+
+/// Fills the native clear probe with `/exit` and a tail, so the next byte
+/// overflows it while its cursor report is still outstanding.
+fn holdExitInFullNativeClearProbe(app: *App) !void {
+    const probe = &app.terminal_input_runtime.native_clear_probe;
+    try probe.begin(app.alloc, 23, '/');
+    try probe.retainBytes(app.alloc, "exit\r");
+    while (probe.canRetainBytes(1)) try probe.retainBytes(app.alloc, "f");
+    try app.terminal_input_runtime.terminal_cursor_probe.begin(.ansi_tagged, std.math.maxInt(i64));
+}
+
+fn nativeClearProbeExitTestApp(alloc: std.mem.Allocator, sink: std.Io.File) App {
+    return .{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = sink, .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 22,
+        } },
+    };
+}
+
+/// A test's own trace file for one trace scope. `read` stops the trace and
+/// returns what it wrote, owned by the caller.
+const ExitDropTrace = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+
+    fn start(alloc: std.mem.Allocator, scope: []const u8) !ExitDropTrace {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+        errdefer alloc.free(path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, path, scope);
+        return .{ .tmp = tmp, .path = path };
+    }
+
+    fn read(self: *const ExitDropTrace, alloc: std.mem.Allocator) ![]u8 {
+        debug_trace.shutdown();
+        var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.path, .{});
+        defer file.close(io_mod.getIo());
+        return io_mod.readFileToEnd(alloc, &file, 8192);
+    }
+
+    fn deinit(self: *ExitDropTrace, alloc: std.mem.Allocator) void {
+        debug_trace.resetForTest();
+        alloc.free(self.path);
+        self.tmp.cleanup();
+    }
+};
+
+// The "held /exit" tests below pin, from each path that replays held input,
+// that `handleTerminalByteAcrossSessionTransition` in
+// `src/core/app/app_input_runtime.zig` handles no byte once fx exits, and
+// that each byte dropped then is traced by count, never by content.
+
+test "a replayed /exit traces how many held bytes it drops" {
+    const alloc = std.testing.allocator;
+    var trace_log = try ExitDropTrace.start(alloc, "native_clear");
+    defer trace_log.deinit(alloc);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+    const held_after_exit = app.terminal_input_runtime.native_clear_probe.retainedInput().len - "/exit\r".len;
+
+    try app.finishNativeClearProbe(false);
+    try std.testing.expect(app.should_exit);
+
+    const trace = try trace_log.read(alloc);
+    defer alloc.free(trace);
+    var expected_buf: [96]u8 = undefined;
+    var expected: std.Io.Writer = .fixed(&expected_buf);
+    try expected.print("native_clear_probe held input dropped bytes={d} reason=exit_requested", .{held_after_exit});
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, expected.buffered()));
+    try std.testing.expect(std.mem.find(u8, trace, "ffff") == null);
+}
+
+test "a held /exit that a typed byte overflows handles no byte after it" {
+    const alloc = std.testing.allocator;
+    var trace_log = try ExitDropTrace.start(alloc, "input");
+    defer trace_log.deinit(alloc);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+
+    try app.handleNativeClearProbeInput('x');
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    const trace = try trace_log.read(alloc);
+    defer alloc.free(trace);
+    // The typed byte is the one dropped; the trace names a count, never the byte.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "terminal input dropped bytes=1 reason=quit"));
+}
+
+test "a held /exit that overflows handles none of the cursor probe's deferred bytes" {
+    const alloc = std.testing.allocator;
+    var trace_log = try ExitDropTrace.start(alloc, "input");
+    defer trace_log.deinit(alloc);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+    // A cut cursor report: its first bytes go to input, and the Esc that may
+    // start the next report waits in the probe until it expires.
+    for ("\x1b[1") |byte| {
+        try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.feed(byte) == .pending);
+    }
+
+    try app.handleNativeClearProbeInput(0x1b);
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.hasPending());
+    const trace = try trace_log.read(alloc);
+    defer alloc.free(trace);
+    // The first of the three forwarded bytes reaches the exit check; the two
+    // after it are dropped with it.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "cursor probe forwarded input dropped bytes=2 reason=quit"));
+}
+
+test "a held /exit that a deferred byte ends drops and traces the rest of the deferred bytes" {
+    const alloc = std.testing.allocator;
+    var trace_log = try ExitDropTrace.start(alloc, "input");
+    defer trace_log.deinit(alloc);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+    // A cut cursor report that the probe defers when it expires.
+    for ("\x1b[12") |byte| {
+        try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.feed(byte) == .pending);
+    }
+    try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.expire(io_mod.milliTimestamp()));
+
+    try std.testing.expect(!try app.retainDeferredNativeClearProbeInput());
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.takeDeferredByte() == null);
+    const trace = try trace_log.read(alloc);
+    defer alloc.free(trace);
+    // The Esc overflows the probe and the `[` reaches the exit check; the two
+    // digits after them are dropped.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "cursor probe deferred input dropped bytes=2 reason=quit"));
+}
+
+test "a held /exit that a deferred byte overflows handles no byte after it" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+
+    try app.handleCursorDeferredInputByte('x');
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "a held /exit that the theme monitor's forwarded Esc overflows traces the rest of its batch" {
+    const alloc = std.testing.allocator;
+    var trace_log = try ExitDropTrace.start(alloc, "input");
+    defer trace_log.deinit(alloc);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+    // A cut cursor report waits in the probe, so the next Esc forwards it.
+    for ("\x1b[1") |byte| {
+        try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.feed(byte) == .pending);
+    }
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    // `\x1b[x` is no reply the monitor knows, so it forwards all three bytes
+    // at once, and the Esc first.
+    for ("\x1b[") |byte| try app.handleThemeMonitorByte(byte);
+    try std.testing.expect(!app.should_exit);
+
+    try app.handleThemeMonitorByte('x');
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    const trace = try trace_log.read(alloc);
+    defer alloc.free(trace);
+    // The Esc overflows the probe and its held `/exit` ends fx; the `[` and
+    // the `x` after it are dropped.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "theme monitor forwarded input dropped bytes=2 reason=quit"));
 }
 
 test "active native turn cancels before resize-deferred session handoff" {
@@ -7442,6 +7748,10 @@ test "a run whose message reaches its child's worker tells its slot that the tur
     const start = try takeTestRunStart(std.testing.allocator, .no_restart);
     try std.testing.expectEqual(app_agents_runtime.Post.State.taken, start.state);
     try std.testing.expect(start.taken);
+    // The slot learns the turn of the prompt the child's worker was given,
+    // so a stop of the work stops that turn and no other (R2.4).
+    try std.testing.expect(start.named_turn != null);
+    try std.testing.expectEqual(start.queued_turn, start.named_turn);
     try std.testing.expect(!start.fetch_started);
 }
 
@@ -7453,13 +7763,24 @@ test "a run whose message reaches its child's worker tells its slot that the tur
 fn takeTestRunStart(alloc: Allocator, restart: enum { restart_asked, no_restart }) !struct {
     state: app_agents_runtime.Post.State,
     taken: bool,
+    /// The prompt turn the loop named to the slot.
+    named_turn: ?u64,
+    /// The turn of the prompt the child's worker holds.
+    queued_turn: ?u64,
     fetch_started: bool,
 } {
     const Slot = struct {
         taken: bool = false,
+        named_turn: ?u64 = null,
 
         fn begin(_: *anyopaque) bool {
             return true;
+        }
+
+        fn name(raw: *anyopaque, prompt_turn_id: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            // Named before the worker took it.
+            if (!self.taken) self.named_turn = prompt_turn_id;
         }
 
         fn take(raw: *anyopaque) void {
@@ -7492,6 +7813,7 @@ fn takeTestRunStart(alloc: Allocator, restart: enum { restart_asked, no_restart 
     turn.child_purpose = null;
     turn.begin_context = &slot;
     turn.begin_fn = Slot.begin;
+    turn.named_fn = Slot.name;
     turn.taken_fn = Slot.take;
     var run = try testChildRun(alloc, &resolver, false, null);
     run.credential = .{ .token = try alloc.dupe(u8, "test-token"), .source = .ai_gateway_api_key };
@@ -7501,9 +7823,12 @@ fn takeTestRunStart(alloc: Allocator, restart: enum { restart_asked, no_restart 
     defer if (post.run) |*unsent| unsent.deinit(alloc);
     try app.child_handoffs.posts.append(std.heap.c_allocator, &post);
     App.AgentsAppRuntime.takePosts(&app);
+    const queued = child.agent.worker.queued_prompts.items;
     return .{
         .state = post.state.load(.acquire),
         .taken = slot.taken,
+        .named_turn = slot.named_turn,
+        .queued_turn = if (queued.len > 0) queued[0].turn_id else null,
         .fetch_started = app.model_cache.fetch_in_flight,
     };
 }
@@ -9822,6 +10147,7 @@ test "a run handed to a hidden agent waits while a scrollback handoff is pending
     turn.child_name = null;
     turn.begin_context = null;
     turn.begin_fn = null;
+    turn.named_fn = null;
     turn.taken_fn = null;
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
     var post: app_agents_runtime.Post = .{ .turn = &turn, .run = try testChildRun(alloc, &resolver, false, null) };
@@ -10107,6 +10433,7 @@ test "runs handed to hidden agents during a pending handoff stay held in their o
         turn.child_name = null;
         turn.begin_context = null;
         turn.begin_fn = null;
+        turn.named_fn = null;
         turn.taken_fn = null;
     }
     var posts: [2]app_agents_runtime.Post = undefined;
@@ -10200,6 +10527,7 @@ test "slot threads that cancel runs held by a pending handoff get them back" {
             turns[index].child_name = null;
             turns[index].begin_context = null;
             turns[index].begin_fn = null;
+            turns[index].named_fn = null;
             turns[index].taken_fn = null;
             posts[index] = .{ .turn = &turns[index], .run = try testChildRun(alloc, &resolver, false, null) };
             made += 1;
@@ -10260,6 +10588,7 @@ test "a hosted run whose stop came first is refused when the main loop would sta
     turn.child_purpose = null;
     turn.begin_context = &marker;
     turn.begin_fn = Refused.begin;
+    turn.named_fn = null;
     turn.taken_fn = null;
     var post = app_agents_runtime.Post{ .turn = &turn, .run = try testChildRun(alloc, &resolver, false, null) };
     defer if (post.run) |*unsent| unsent.deinit(alloc);
@@ -13981,7 +14310,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
 
     // The user types a turn on the subagent's screen, and that turn messages
     // its parent.
-    const work_id = parent_host.beginUserWork(alloc, child_id, null) orelse return error.TestUnexpectedResult;
+    const work_id = parent_host.beginUserWork(alloc, child_id, null, null) orelse return error.TestUnexpectedResult;
     defer alloc.free(work_id);
     try App.postSubagentReport(&app, &own_host, .{ .message = .{
         .to = .owners_parent,
@@ -14075,7 +14404,7 @@ test "the restart's queued-work check names the subagent on screen while its par
 
     // The user's own turn runs on the subagent's screen, so its parent's
     // message waits in the host for the next turn. Its worker queue is empty.
-    const work_id = parent_host.beginUserWork(alloc, child_id, null) orelse return error.TestUnexpectedResult;
+    const work_id = parent_host.beginUserWork(alloc, child_id, null, null) orelse return error.TestUnexpectedResult;
     defer alloc.free(work_id);
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-2");
     try std.testing.expect(parent_host.hasWaitingMessage(child_id));
@@ -16340,8 +16669,8 @@ test "a wait card's Change model over the /login key entry drops its command lin
     refuser.name = try alloc.dupe(u8, "refuser");
     // `/login vercel api-key` opened its masked key field; its command line
     // stays in the composer while the field is open.
-    try app.input_runtime.textReplacementState().replace(alloc, "/login vercel api-key");
-    try app.input_runtime.picker.beginProviderPickerFlow(alloc, "vercel", "api-key", .api_key);
+    try app.input_runtime.textReplacementState().replace(alloc, "/login vercel api-key ");
+    app.input_runtime.picker.key_field_open = true;
     app.auth.picker_active = true;
     app.auth.picker_stage = .api_key;
 
@@ -16352,7 +16681,7 @@ test "a wait card's Change model over the /login key entry drops its command lin
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     // The pick gives back an empty composer, as Esc on the key field leaves it.
     try std.testing.expectEqualStrings("", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
-    try std.testing.expect(app.input_runtime.picker.provider_picker_stage == .provider);
+    try std.testing.expect(!app.input_runtime.picker.key_field_open);
 }
 
 test "a worker's model picker closes /status, /statusline, and /workspace, and sets the draft aside" {
@@ -17245,6 +17574,11 @@ fn deinitTestAgentParts(alloc: Allocator, agent: *agents.Agent) void {
 /// Adds `id` to the model catalog with low and high effort, and marks the
 /// catalog ready.
 fn addTestCatalogModel(app: *App, id_text: []const u8) !void {
+    return addTestCatalogModelWithLevels(app, id_text, &.{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") });
+}
+
+/// Adds `id` to the model catalog with `levels`, and marks the catalog ready.
+fn addTestCatalogModelWithLevels(app: *App, id_text: []const u8, levels: []const types.ReasoningEffort) !void {
     const cache_alloc = std.heap.c_allocator;
     const id = try cache_alloc.dupe(u8, id_text);
     errdefer cache_alloc.free(id);
@@ -17252,8 +17586,7 @@ fn addTestCatalogModel(app: *App, id_text: []const u8) !void {
     errdefer cache_alloc.free(model_type);
     var efforts: std.ArrayList(types.ReasoningEffort) = .empty;
     errdefer efforts.deinit(cache_alloc);
-    try efforts.append(cache_alloc, types.ReasoningEffort.literal("low"));
-    try efforts.append(cache_alloc, types.ReasoningEffort.literal("high"));
+    try efforts.appendSlice(cache_alloc, levels);
     try app.model_cache.catalog.append(cache_alloc, .{
         .id = id,
         .model_type = model_type,
@@ -17261,6 +17594,56 @@ fn addTestCatalogModel(app: *App, id_text: []const u8) !void {
         .reasoning_efforts = efforts,
     });
     app.model_cache.state = .ready;
+}
+
+const standing_pick_model = "acme/unlisted-model";
+
+/// Main's pick of `standing_pick_model`, which no catalog entry lists, at high
+/// effort with the effort standing: a typed `/model <id> high` when the model
+/// list was not read (`setting_change.PickedModel.effort_stands`).
+fn submitStandingPick(app: *App) !void {
+    try @import("core/session/session_commands.zig").Commands(App).selectPickFrom(app, &app.main_agent, .{
+        .model = standing_pick_model,
+        .fast_mode = false,
+        .ultrafast_mode = false,
+        .effort_stands = true,
+    }, model_capabilities.resolveForApp(App, app, standing_pick_model), types.ReasoningEffort.literal("high"));
+}
+
+test "a pick whose effort stands asks the ConfigChange hook, and a refusal keeps the model and the effort" {
+    var fixture: HookHeldFixture = undefined;
+    try fixture.init(std.testing.allocator, hookHeldConfigChange(.deny));
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const effort_before = app.main_agent.effort;
+
+    try submitStandingPick(app);
+    try std.testing.expect(app.hook_gate.pending != null);
+    try fixture.answer(.deny);
+
+    try std.testing.expect(app.hook_gate.pending == null);
+    try std.testing.expectEqualStrings(fixture.main_model_before, provider_runtime.modelOf(app, &app.main_agent));
+    try std.testing.expectEqualStrings(effort_before.label(), app.main_agent.effort.label());
+}
+
+test "a pick whose effort stands keeps its level, and requests fit it once the catalog lists the model" {
+    var fixture: HookHeldFixture = undefined;
+    try fixture.init(std.testing.allocator, hookHeldConfigChange(.allow));
+    defer fixture.deinit();
+    const app = &fixture.app;
+
+    try submitStandingPick(app);
+    try std.testing.expect(app.hook_gate.pending != null);
+    try fixture.answer(.allow);
+    try std.testing.expectEqualStrings(standing_pick_model, provider_runtime.modelOf(app, &app.main_agent));
+    try std.testing.expectEqualStrings("high", app.main_agent.effort.label());
+
+    // The catalog lists the model later, without high: the saved level stays,
+    // and a request sends the level it fits to, as for a saved effort.
+    try addTestCatalogModelWithLevels(app, standing_pick_model, &.{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("medium") });
+    const capabilities = app.resolvedModelCapabilitiesOf(&app.main_agent, standing_pick_model);
+    try std.testing.expectEqualStrings("high", app.main_agent.effort.label());
+    try std.testing.expectEqualStrings("medium", model_capabilities.effectiveEffort(capabilities, app.main_agent.effort).label());
 }
 
 const HookHeldMeanwhile = enum { sign_in_opens, newer_card_picker, newer_ctrl_p, subagent_closes };

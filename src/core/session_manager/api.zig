@@ -17,6 +17,7 @@
 //! the diagnostics callback (`index_stale`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const schema = @import("schema.zig");
 const storage = @import("storage.zig");
 const lock_wait = @import("lock_wait.zig");
@@ -43,6 +44,7 @@ const Diagnostics = diag.Sink;
 pub const Page = session_mod.Page;
 pub const Entry = session_mod.Entry;
 pub const Cursor = session_mod.Cursor;
+pub const ReportsStart = session_mod.ReportsStart;
 pub const From = session_mod.From;
 pub const Direction = session_mod.Direction;
 pub const ForkPoint = session_mod.ForkPoint;
@@ -654,6 +656,19 @@ pub const Session = struct {
         return s.inner.stateCopy(gpa);
     }
 
+    /// Whether the session names any child, and where a read of its report
+    /// lines may start (D115).
+    pub fn reportsStart(s: Session) ReportsStart {
+        return s.inner.reportsStart();
+    }
+
+    /// Keeps `from`, a line of this log before which no work the host
+    /// started is open and no report is owed, as where a read of the report
+    /// lines may start, in a snapshot (D115).
+    pub fn keepReportsFrom(s: Session, from: Cursor) AppendError!void {
+        return s.inner.keepReportsFrom(from);
+    }
+
     /// The workspace line 1 names: where the session was made (D113). It
     /// never changes, and the handle owns it.
     pub fn createdIn(s: Session) []const u8 {
@@ -726,6 +741,15 @@ pub const Session = struct {
         };
     }
 };
+
+/// Test builds: how many loads read the lines before a snapshot again for
+/// what it lacked (D114).
+pub fn testRecounts() u64 {
+    return if (builtin.is_test) session_mod.test_recounts.load(.monotonic) else 0;
+}
+
+/// Test builds: a log whose snapshots read as an older fx wrote them.
+pub const testLogWithOlderSnapshots = session_mod.testLogWithOlderSnapshots;
 
 /// Test and driver builds only (`-Dhooks=true`): fault injection, the trace
 /// writer and the internals a tracer reads. Empty in the build fx uses. Kept

@@ -1,5 +1,6 @@
 const std = @import("std");
 const display_width = @import("../shared/display_width.zig");
+const unicode_classes = @import("../shared/unicode_classes.zig");
 
 pub fn nextCharacterEnd(text: []const u8, start: usize) usize {
     var end = @min(start, text.len);
@@ -57,23 +58,41 @@ pub fn nextWordEnd(text: []const u8, cursor: usize) usize {
     return pos;
 }
 
-pub fn nextWordDeleteEnd(text: []const u8, cursor: usize) usize {
-    var pos = @min(cursor, text.len);
-    while (pos < text.len and isWordCharacterAt(text, pos)) {
-        pos = nextCharacterEnd(text, pos);
+/// Word motion and word deletion stop where this changes, as macOS text
+/// editing does: a word is letters, marks, digits, and `_`, and an apostrophe
+/// between two of them, as in `don't`, stays inside the word. `start` is the
+/// start of a whole terminal character, and only its base codepoint counts.
+pub fn isWordCharacterAt(text: []const u8, start: usize) bool {
+    const codepoint = display_width.decodeNextRune(text, start).codepoint;
+    if (codepoint == '\'' or codepoint == right_single_quote) {
+        return isBetweenWordCharacters(text, start);
     }
-    while (pos < text.len and !isWordCharacterAt(text, pos)) {
-        pos = nextCharacterEnd(text, pos);
-    }
-    return pos;
+    return isWordCharacter(codepoint);
 }
 
-pub fn isWordCharacter(codepoint: u21) bool {
-    if (codepoint == '_') return true;
-    if (codepoint >= 'a' and codepoint <= 'z') return true;
-    if (codepoint >= 'A' and codepoint <= 'Z') return true;
-    if (codepoint >= '0' and codepoint <= '9') return true;
-    return codepoint >= 0xC0;
+const right_single_quote: u21 = 0x2019;
+const line_separator: u21 = 0x2028;
+const paragraph_separator: u21 = 0x2029;
+
+/// Punctuation, symbols, spaces, and controls end a word, by their Unicode
+/// general category. Every other codepoint is a letter, mark, or digit.
+fn isWordCharacter(codepoint: u21) bool {
+    if (codepoint < 0x80) {
+        return codepoint == '_' or std.ascii.isAlphanumeric(@intCast(codepoint));
+    }
+    if (codepoint < 0xA0) return false;
+    if (codepoint == line_separator or codepoint == paragraph_separator) return false;
+    return !unicode_classes.isPunctuationOrSymbol(codepoint) and
+        !unicode_classes.isWhitespace(codepoint);
+}
+
+fn isBetweenWordCharacters(text: []const u8, start: usize) bool {
+    if (start == 0) return false;
+    const next = nextCharacterEnd(text, start);
+    if (next >= text.len) return false;
+    const previous = previousCharacterStart(text, start);
+    return isWordCharacter(display_width.decodeNextRune(text, previous).codepoint) and
+        isWordCharacter(display_width.decodeNextRune(text, next).codepoint);
 }
 
 pub fn logicalLineStart(text: []const u8, cursor: usize) usize {
@@ -176,11 +195,6 @@ fn isWhitespaceCharacter(text: []const u8, start: usize) bool {
     return codepoint <= 0x7F and std.ascii.isWhitespace(@intCast(codepoint));
 }
 
-fn isWordCharacterAt(text: []const u8, start: usize) bool {
-    const codepoint = display_width.decodeNextRune(text, start).codepoint;
-    return isWordCharacter(codepoint);
-}
-
 test "character boundaries group terminal character continuations" {
     const decomposed = "Ae\u{301}B";
     try std.testing.expectEqual(@as(usize, 4), nextCharacterEnd(decomposed, 1));
@@ -230,20 +244,106 @@ test "word boundaries use whole terminal characters" {
 
     const unicode = "one e\u{301}lan 🇺🇸 flag";
     const flag_start = std.mem.find(u8, unicode, "🇺🇸").?;
-    try std.testing.expectEqual(flag_start + "🇺🇸".len, nextWordEnd(unicode, "one e\u{301}lan".len));
+    try std.testing.expectEqual(unicode.len, nextWordEnd(unicode, "one e\u{301}lan".len));
     try std.testing.expectEqual(@as(usize, 4), previousWordStart(unicode, flag_start));
 }
 
-test "word deletion boundary consumes the current word and following separators" {
-    const text = "alpha  beta gamma";
-    try std.testing.expectEqual(@as(usize, 7), nextWordDeleteEnd(text, 0));
-    try std.testing.expectEqual(@as(usize, 7), nextWordDeleteEnd(text, 5));
-    try std.testing.expectEqual(@as(usize, 12), nextWordDeleteEnd(text, 7));
-    try std.testing.expectEqual(text.len, nextWordDeleteEnd(text, 12));
-    try std.testing.expectEqual(@as(usize, 7), nextWordDeleteEnd("alpha, beta", 0));
+test "word characters are letters marks and digits, as on macOS" {
+    const words = [_][]const u8{ "a", "Z", "7", "_", "é", "e\u{301}", "ж", "日", "ｱ", "Ａ" };
+    for (words) |text| try std.testing.expect(isWordCharacterAt(text, 0));
 
-    const unicode = "élan 🙂 next";
-    try std.testing.expectEqual(@as(usize, "élan ".len), nextWordDeleteEnd(unicode, 0));
+    const edges = [_][]const u8{
+        " ",        "-", "'", ".", "\u{a0}",
+        "×",
+        "÷",
+        "–",
+        "—",
+        "‘",
+        "’",
+        "“",
+        "”",
+        "…",
+        "•",
+        "€",
+        "→",
+        "≠",
+        "│",
+        "★",
+        "✅",
+        "、",
+        "。",
+        "「",
+        "！",
+        "（",
+        "\u{3000}",
+        "🙂",
+        "🇺🇸",
+        "👍🏽",
+    };
+    for (edges) |text| try std.testing.expect(!isWordCharacterAt(text, 0));
+}
+
+test "an apostrophe between two word characters stays inside the word" {
+    for ([_][]const u8{ "don't stop", "don’t stop" }) |text| {
+        const word_end = std.mem.findScalar(u8, text, ' ').?;
+        try std.testing.expectEqual(word_end, nextWordEnd(text, 0));
+        try std.testing.expectEqual(@as(usize, 0), previousWordStart(text, word_end));
+    }
+
+    const quoted = "say 'hi' 'x";
+    try std.testing.expectEqual(@as(usize, "say 'hi".len), nextWordEnd(quoted, "say".len));
+    try std.testing.expectEqual(@as(usize, "say '".len), previousWordStart(quoted, "say 'hi'".len));
+    try std.testing.expectEqual(@as(usize, "say 'hi' '".len), previousWordStart(quoted, quoted.len));
+    try std.testing.expectEqual(@as(usize, "rock".len), nextWordEnd("rock''n", 0));
+    try std.testing.expectEqual(@as(usize, "dogs".len), nextWordEnd("dogs'", 0));
+}
+
+test "an apostrophe after an emoji or a marked symbol opens a quote" {
+    const cases = [_][]const u8{ "❤️'hi'", "⚠️'warn'", "✔️'ok'", "#️⃣'a", "!\u{301}'a", "a ✅'ok'" };
+    for (cases) |text| {
+        const quote = std.mem.findScalar(u8, text, '\'').?;
+        try std.testing.expect(!isWordCharacterAt(text, quote));
+        try std.testing.expectEqual(quote + 1, previousWordStart(text, quote + 3));
+    }
+    try std.testing.expect(isWordCharacterAt("e\u{301}'s", "e\u{301}".len));
+    try std.testing.expect(!isWordCharacterAt("a'\u{301}", 1));
+}
+
+test "word characters follow the Unicode general categories" {
+    const words = [_][]const u8{ "µ", "ª", "²", "½", "\u{2460}", "ー", "々", "\u{e000}" };
+    for (words) |text| try std.testing.expect(isWordCharacterAt(text, 0));
+
+    const edges = [_][]const u8{ "™", "・", "℃", "\u{85}", "\u{2028}", "\u{2029}", "\u{fffd}", "🫠" };
+    for (edges) |text| try std.testing.expect(!isWordCharacterAt(text, 0));
+
+    try std.testing.expectEqual(@as(usize, "foo".len), nextWordEnd("foo™bar", 0));
+    try std.testing.expectEqual(@as(usize, "foo".len), nextWordEnd("foo・bar", 0));
+}
+
+test "dashes quotes and emoji end a word" {
+    const text = "foo—bar “baz” 🙂qux";
+    try std.testing.expectEqual(@as(usize, "foo".len), nextWordEnd(text, 0));
+    try std.testing.expectEqual(@as(usize, "foo—bar".len), nextWordEnd(text, "foo".len));
+    try std.testing.expectEqual(@as(usize, "foo—bar “baz".len), nextWordEnd(text, "foo—bar".len));
+    try std.testing.expectEqual(@as(usize, "foo—bar “baz” 🙂".len), previousWordStart(text, text.len));
+    try std.testing.expectEqual(@as(usize, "foo—bar “".len), previousWordStart(text, "foo—bar “baz” 🙂".len));
+    try std.testing.expectEqual(@as(usize, "foo—".len), previousWordStart(text, "foo—bar".len));
+}
+
+test "word boundaries stay in bounds and move one way on broken utf8" {
+    const cases = [_][]const u8{
+        "",                 "'",                                 "a'",            "'a",         "\x80'a",
+        "a'\x80",           "\xe2\x80",                          "a\xe2\x80\x99", "\xff\xfe'x", "x'\xbf\xbf\xbf\xbfy",
+        "don\xe2\x80\x99t", "\xf0\x9f\x99\x82'\xf0\x9f\x99\x82",
+    };
+    for (cases) |text| {
+        for (0..text.len + 2) |cursor| {
+            const end = nextWordEnd(text, cursor);
+            try std.testing.expect(end >= @min(cursor, text.len) and end <= text.len);
+            try std.testing.expect(previousWordStart(text, cursor) <= @min(cursor, text.len));
+            if (cursor < text.len) _ = isWordCharacterAt(text, cursor);
+        }
+    }
 }
 
 test "logical line boundaries clamp to the current line" {

@@ -28,6 +28,8 @@ pub const ToolStartCallback = *const fn (
     label_value: ?[]const u8,
     arguments_json: ?[]const u8,
 ) void;
+/// A provider-run call with its final result, borrowed for the call only.
+pub const ProviderToolResultCallback = *const fn (ctx: *anyopaque, call: types.ToolCall) void;
 
 pub const Event = union(enum) {
     content_delta: []const u8,
@@ -47,6 +49,10 @@ pub const Event = union(enum) {
         id: []const u8,
         arguments: []const u8,
     },
+    /// A call the provider ran whose final result streamed in, while the
+    /// reply may still stream text after it. Borrowed only for synchronous
+    /// event delivery.
+    provider_tool_result: types.ToolCall,
 };
 
 pub const EventSink = struct {
@@ -84,6 +90,10 @@ pub const EventSink = struct {
         arguments_json: ?[]const u8,
     ) void {
         fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json } });
+    }
+
+    pub fn onProviderToolResult(context: *anyopaque, call: types.ToolCall) void {
+        fromContext(context).emit(.{ .provider_tool_result = call });
     }
 
     fn fromContext(context: *anyopaque) *EventSink {
@@ -736,7 +746,7 @@ pub const Result = union(enum) {
             },
             .failed => |failure| if (failure.ownership == .owned) {
                 if (failure.detail) |detail| secret.zeroAndFree(alloc, detail);
-                if (failure.interactive_detail) |detail| alloc.free(detail);
+                if (failure.interactive_detail) |detail| secret.zeroAndFree(alloc, detail);
                 // A schema copies names from the provider's error body.
                 if (failure.diagnostics.schema) |schema| secret.zeroAndFree(alloc, schema);
                 if (failure.diagnostics.request_shape) |shape| alloc.free(shape);
@@ -823,6 +833,19 @@ test "an owned failure wipes its schema diagnostic before it frees it" {
         .ownership = .owned,
     } };
     result.deinit(alloc);
+    try scan.expectWiped();
+}
+
+test "an owned failure wipes its interactive detail before it frees it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var result: Result = .{ .failed = .{
+        .kind = .unauthorized,
+        .interactive_detail = try alloc.dupe(u8, "refused SECRET_MARK"),
+        .ownership = .owned,
+    } };
+    result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), scan.released);
     try scan.expectWiped();
 }
 

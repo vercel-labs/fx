@@ -21,6 +21,8 @@ import {
   DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
   fxChildEnv,
+  plainEnv,
+  isFxChildEnv,
   needsProcessSnapshot,
   REPO_ROOT,
   runFx,
@@ -60,6 +62,9 @@ import {
   tmuxStatus,
   turnSettled,
   answeredToolRun,
+  ProcessToolDidNotAnswer,
+  ProcessToolFailed,
+  rethrowUnlessNothingFound,
 } from "./tmux-helpers";
 import { directTmuxCalls } from "./tmux-call-scan";
 
@@ -224,6 +229,103 @@ tmuxTest("waitForCursor's timeout names an ended session, and a live session's r
     await live.kill();
     await ended.kill();
   }
+});
+
+// The deep review of #5042, FOLLOW-UP 3: a process tool that its deadline's
+// SIGTERM makes exit 1 read as "nothing found", and the errors kept no
+// cause. Each fake tool is a real program; a deadline of 300 ms ends the
+// ones that do not answer.
+function withFakeProcessTools(check: (tool: (name: string) => string) => void): void {
+  const dir = mkdtempSync(join(tmpdir(), "fx-process-tool-"));
+  const bodies: Record<string, string> = {
+    found: "echo 4242",
+    nothing: "exit 1",
+    "exit-2": "echo 'pgrep: bad option' >&2; exit 2",
+    killed: "kill -9 $$",
+    sleeps: "exec sleep 5",
+    // Ends its own sleep and exits 1 when the deadline's SIGTERM comes.
+    "exits-1-on-term": "sleep 5 & trap 'kill $!; exit 1' TERM; wait $!",
+  };
+  try {
+    for (const [name, body] of Object.entries(bodies)) writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    check((name) => join(dir, name));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+type ToolOutcome = { returned: true } | { thrown: string; message: string; cause: unknown };
+
+function outcome(run: () => void): ToolOutcome {
+  try {
+    run();
+    return { returned: true };
+  } catch (error) {
+    const kind = error instanceof ProcessToolDidNotAnswer ? "did not answer" : error instanceof ProcessToolFailed ? "failed" : "other";
+    return { thrown: kind, message: (error as Error).message, cause: (error as Error).cause };
+  }
+}
+
+test("answeredToolRun keeps exit 0 and 1 and throws, with the cause, for each run that says nothing", () => {
+  withFakeProcessTools((tool) => {
+    for (const [name, wanted] of [
+      ["found", "returned"],
+      ["nothing", "returned"],
+      ["exit-2", "failed: exit status 2"],
+      ["killed", "did not answer: ended by SIGKILL"],
+      ["sleeps", "did not answer: ETIMEDOUT"],
+      ["exits-1-on-term", "did not answer: ETIMEDOUT"],
+    ] as const) {
+      const bunRun = Bun.spawnSync([tool(name)], { timeout: 300 });
+      const nodeRun = spawnSync(tool(name), [], { timeout: 300 });
+      for (const [kind, run] of [["Bun.spawnSync", bunRun], ["spawnSync", nodeRun]] as const) {
+        const got = outcome(() => answeredToolRun(run, name));
+        if (wanted === "returned") {
+          expect({ kind, name, got }).toEqual({ kind, name, got: { returned: true } });
+          continue;
+        }
+        expect({ kind, name, message: "message" in got ? got.message : "" }).toEqual({ kind, name, message: `${name} ${wanted}` });
+        expect({ kind, name, thrown: "thrown" in got ? got.thrown : "" }).toEqual({ kind, name, thrown: wanted.startsWith("failed") ? "failed" : "did not answer" });
+        // node's spawnSync puts an error on a run that timed out; that error is the cause.
+        if (kind === "spawnSync" && wanted.endsWith("ETIMEDOUT")) expect("cause" in got && got.cause).toBe(nodeRun.error);
+      }
+    }
+    const missing = spawnSync(tool("missing"), [], { timeout: 300 });
+    const got = outcome(() => answeredToolRun(missing, "missing"));
+    expect("message" in got && got.message).toBe("missing failed: ENOENT");
+    expect("thrown" in got && got.thrown).toBe("failed");
+    expect("cause" in got && got.cause).toBe(missing.error);
+  });
+});
+
+test("rethrowUnlessNothingFound returns only for the tool's own exit 1 and keeps the error as the cause", () => {
+  withFakeProcessTools((tool) => {
+    expect(execFileSync(tool("found"), [], { encoding: "utf8", timeout: 300 }).trim()).toBe("4242");
+    for (const [name, wanted] of [
+      ["nothing", "returned"],
+      ["exit-2", "failed: exit status 2"],
+      ["killed", "did not answer: ended by SIGKILL"],
+      ["sleeps", "did not answer: ETIMEDOUT"],
+      ["exits-1-on-term", "did not answer: ETIMEDOUT"],
+      ["missing", "failed: ENOENT"],
+    ] as const) {
+      let raised: unknown;
+      try {
+        execFileSync(tool(name), [], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 300 });
+      } catch (error) {
+        raised = error;
+      }
+      expect({ name, raised: raised !== undefined }).toEqual({ name, raised: true });
+      const got = outcome(() => rethrowUnlessNothingFound(raised, name));
+      if (wanted === "returned") {
+        expect({ name, got }).toEqual({ name, got: { returned: true } });
+        continue;
+      }
+      expect({ name, message: "message" in got ? got.message : "" }).toEqual({ name, message: `${name} ${wanted}` });
+      expect({ name, thrown: "thrown" in got ? got.thrown : "" }).toEqual({ name, thrown: wanted.startsWith("failed") ? "failed" : "did not answer" });
+      expect({ name, cause: "cause" in got && got.cause === raised }).toEqual({ name, cause: true });
+    }
+  });
 });
 
 test("launched process PID parsing requires one direct child", () => {
@@ -976,17 +1078,19 @@ tmuxTest("tmux launch drops an inherited FX_HOME unless the test passes one", as
 test("fxChildEnv drops every name on the unset list and keeps the caller's own", () => {
   const inherited: Record<string, string> = { PATH: "/usr/bin" };
   for (const key of DEFAULT_UNSET_ENV_KEYS) inherited[key] = `stale-${key.toLowerCase()}`;
+  // The names alone: toEqual also compares the symbol key that marks fxChildEnv's output.
+  const names = (env: Record<string, string | undefined>) => Object.fromEntries(Object.entries(env));
 
   // Every child is muted, unless the test sets FX_SOUND itself.
-  expect(fxChildEnv({}, { inherited })).toEqual({ PATH: "/usr/bin", FX_SOUND: "0" });
-  expect(fxChildEnv({ HOME: "/Users/example", FX_HOME: "/Users/example/profile", NO_COLOR: undefined }, { inherited })).toEqual({
+  expect(names(fxChildEnv({}, { inherited }))).toEqual({ PATH: "/usr/bin", FX_SOUND: "0" });
+  expect(names(fxChildEnv({ HOME: "/Users/example", FX_HOME: "/Users/example/profile", NO_COLOR: undefined }, { inherited }))).toEqual({
     PATH: "/usr/bin",
     FX_SOUND: "0",
     HOME: "/Users/example",
     FX_HOME: "/Users/example/profile",
     NO_COLOR: undefined,
   });
-  expect(fxChildEnv({}, { inherited, keepCredentials: true })).toEqual({
+  expect(names(fxChildEnv({}, { inherited, keepCredentials: true }))).toEqual({
     PATH: "/usr/bin",
     FX_SOUND: "0",
     AI_GATEWAY_API_KEY: "stale-ai_gateway_api_key",
@@ -1848,15 +1952,13 @@ test("buildTmuxLaunchCommand keeps tmux new-session under 16 KiB for a large wor
   const built = buildTmuxLaunchCommand({
     cmd: shellQuote(FX_BIN),
     cwd: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-refused-taYC9i/workspace",
-    env: fxChildEnv(
-      {
-        HOME: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/home",
-        AI_GATEWAY_API_KEY: secret,
-        GEMINI_API_KEY: "AIza-fake-gemini-key",
-        FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:51167",
-      },
-      { inherited: bigEnv },
-    ),
+    env: {
+      ...bigEnv,
+      HOME: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/home",
+      AI_GATEWAY_API_KEY: secret,
+      GEMINI_API_KEY: "AIza-fake-gemini-key",
+      FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:51167",
+    },
     stderrPath: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/plain-stderr.log",
     exitStatusPath: "/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-test-2324-335.exit-status",
     launchScriptPath: "/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-test-2324-335.launch.sh",
@@ -1936,9 +2038,12 @@ test("buildTmuxLaunchCommand takes a test's own values even when the runner's sh
   }
 });
 
-test("buildTmuxLaunchCommand takes fxChildEnv's environment and unsets the runner's names", () => {
+test("buildTmuxLaunchCommand refuses fxChildEnv's environment, and unsets the runner's names for a test's own", () => {
   const inherited = { PATH: "/usr/bin", FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
-  const built = launchWith(fxChildEnv({ FOO: "1" }, { inherited }), inherited);
+  expect(() => launchWith(fxChildEnv({ FOO: "1" }, { inherited }), inherited)).toThrow(
+    "TmuxSession env is fxChildEnv(...) output, a copy of the whole shell environment.",
+  );
+  const built = launchWith({ FOO: "1" }, inherited);
   expect(built.launchScript).toContain(`-u ${shellQuote("FX_DEBUG_RECORD")}`);
   expect(built.launchScript).toContain(`-u ${shellQuote("FX_TEST_RUNNER_CANARY")}`);
   expect(built.launchScript).toContain(shellQuote("FOO=1"));
@@ -1974,12 +2079,120 @@ test("TmuxSession.create refuses a copy of process.env before it starts tmux", a
   }
 });
 
+test("runFx and TmuxSession refuse fxChildEnv's output, also after a spread, and say what to pass", async () => {
+  const inherited = { PATH: "/usr/bin", FX_TEST_RUNNER_CANARY: "1" };
+  const built = () => fxChildEnv({ HOME: "/tmp/fx-home" }, { inherited });
+  const forms: Record<string, Record<string, string | undefined>> = {
+    output: built(),
+    spread: { ...built(), FX_PERMISSION_MODE: "auto" },
+    assign: Object.assign({}, built(), { NO_COLOR: "1" }),
+  };
+  const refusal = async (start: () => unknown) => {
+    try {
+      await start();
+    } catch (err) {
+      return String(err);
+    }
+    throw new Error("expected a refusal");
+  };
+  for (const [form, env] of Object.entries(forms)) {
+    const tmux = await refusal(() => launchWith(env, inherited));
+    expect(tmux, form).toContain("TmuxSession env is fxChildEnv(...) output, a copy of the whole shell environment.");
+    expect(tmux, form).toContain("Set only the names the test needs");
+    const run = await refusal(() => runFx(["--version"], { env }));
+    expect(run, form).toContain("runFx env is fxChildEnv(...) output, a copy of the whole shell environment.");
+    expect(run, form).toContain("Pass only the names the test sets; runFx builds the rest.");
+  }
+  // The same object with only the test's names passes both.
+  expect(launchWith({ HOME: "/tmp/fx-home", FX_PERMISSION_MODE: "auto" }, inherited).launchScript).toContain(
+    "FX_PERMISSION_MODE=auto",
+  );
+});
+
+test("TmuxSession.create refuses fxChildEnv's output before it starts tmux", async () => {
+  const socketName = `fx-env-built-${process.pid}-${Date.now()}`;
+  try {
+    await expect(
+      TmuxSession.create({ cmd: "true", socketName, startupWaitMs: 0, env: { ...fxChildEnv(), FX_MODEL: "m" } }),
+    ).rejects.toThrow("TmuxSession env is fxChildEnv(...) output");
+    expect(tmuxStatus(["list-sessions"], { server: socketName })).not.toBe(0);
+  } finally {
+    tmuxStatus(["kill-server"], { server: socketName });
+  }
+});
+
+test("each fx-spawn door gives its child every name of the env it builds, and no fxChildEnv mark", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-door-built-"));
+  // A stand-in fx for each door and form: it writes the environment it got,
+  // one name per line, next to itself.
+  const recorder = (door: string, form: string) => {
+    const bin = join(dir, `${door}-${form}`);
+    writeFileSync(bin, `#!/bin/sh\nenv > ${shellQuote(`${bin}.env`)}\n`, { mode: 0o755 });
+    return bin;
+  };
+  const forms: Record<string, () => Record<string, string | undefined> | undefined> = {
+    none: () => undefined,
+    output: () => fxChildEnv({ FX_DOOR_OWN: "own" }),
+    spread: () => ({ ...fxChildEnv({ FX_DOOR_OWN: "own" }), FX_DOOR_EXTRA: "extra" }),
+  };
+  type Env = Record<string, string | undefined> | undefined;
+  const doors: Record<string, (bin: string, env: Env) => Promise<unknown>> = {
+    spawnFx: (bin, env) => new Promise((done) => spawnFx([], { bin, env, stdio: "ignore" }).on("close", done)),
+    spawnFxSync: async (bin, env) => expect(spawnFxSync([], { bin, env }).status).toBe(0),
+    execFxSync: async (bin, env) => execFxSync([], { bin, env }),
+    bunSpawnFx: async (bin, env) => expect(await bunSpawnFx([], { bin, env }).exited).toBe(0),
+    bunSpawnFxSync: async (bin, env) => expect(bunSpawnFxSync([], { bin, env }).exitCode).toBe(0),
+  };
+  try {
+    for (const [door, start] of Object.entries(doors)) {
+      for (const [form, env] of Object.entries(forms)) {
+        const bin = recorder(door, form);
+        await start(bin, env());
+        const lines = readFileSync(`${bin}.env`, "utf8").split("\n").filter((line) => line !== "");
+        const marks = lines.filter((line) => line.startsWith("fxChildEnv=") || line.startsWith("="));
+        expect({ door, form, marks }).toEqual({ door, form, marks: [] });
+        expect({ door, form, own: lines.includes("FX_DOOR_OWN=own") }).toEqual({ door, form, own: form !== "none" });
+        expect({ door, form, path: lines.some((line) => line.startsWith("PATH=")) }).toEqual({ door, form, path: true });
+        expect({ door, form, sound: lines.includes("FX_SOUND=0") }).toEqual({ door, form, sound: true });
+        expect({ door, form, extra: lines.includes("FX_DOOR_EXTRA=extra") }).toEqual({ door, form, extra: form === "spread" });
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+tmuxTest("a TmuxSession pane's environment has no fxChildEnv mark as a variable", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-pane-env-"));
+  const out = join(root, "pane.env");
+  let session: TmuxSession | undefined;
+  try {
+    // An isolated server starts from this create's tmux client, whose
+    // environment is fxChildEnv's output.
+    session = await TmuxSession.create({
+      cmd: `/bin/sh -c ${shellQuote(`env > ${shellQuote(out)}`)}`,
+      cwd: root,
+      isolated: true,
+      startupWaitMs: 0,
+      env: { HOME: root, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    expect(await session.waitForSessionEnd(10_000)).toBe(true);
+    const lines = readFileSync(out, "utf8").split("\n").filter((line) => line !== "");
+    expect(lines.filter((line) => line.startsWith("fxChildEnv=") || line.startsWith("="))).toEqual([]);
+    expect(lines).toContain(`HOME=${root}`);
+    expect(lines).toContain("FX_SOUND=0");
+  } finally {
+    await session?.kill();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
 test("a process that loads tmux-helpers holds FX_TEST_RUNNER_CANARY, and fxChildEnv drops it", () => {
   const helpers = join(import.meta.dirname, "tmux-helpers.ts");
   const child = spawnSync(
     process.execPath,
     ["--eval", `await import(${JSON.stringify(helpers)}); console.log(process.env.FX_TEST_RUNNER_CANARY ?? "unset");`],
-    { env: fxChildEnv(), encoding: "utf8" },
+    { env: plainEnv(fxChildEnv()), encoding: "utf8" },
   );
   expect(child.stdout.trim(), child.stderr).toBe("1");
   expect(process.env.FX_TEST_RUNNER_CANARY).toBe("1");
@@ -2018,15 +2231,18 @@ test("fxProcessEnv gives fx fxChildEnv() without an env, and a test's env as it 
     FX_TEST_RUNNER_CANARY: "1",
   };
   const built = fxChildEnv({ HOME: "/tmp/fx-home" }, { inherited });
-  expect(fxProcessEnv("spawnFx", { env: built }, inherited)).toBe(built);
+  const given = fxProcessEnv("spawnFx", { env: built }, inherited);
+  expect(given).toEqual(Object.fromEntries(Object.entries(built)));
+  expect(isFxChildEnv(given)).toBe(false);
   const own = { PATH: "/usr/bin", FX_MODEL: "runner/model" };
-  expect(fxProcessEnv("spawnFx", { env: own }, inherited)).toBe(own);
+  expect(fxProcessEnv("spawnFx", { env: own }, inherited)).toEqual(own);
   expect(() => fxProcessEnv("spawnFx", { env: { ...inherited, HOME: "/tmp/fx-home" } }, inherited)).toThrow(
     "spawnFx env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.",
   );
 
   const plain = fxProcessEnv("spawnFx", {}, inherited);
-  expect(plain).toEqual(fxChildEnv({}, { inherited }));
+  expect(plain).toEqual(Object.fromEntries(Object.entries(fxChildEnv({}, { inherited }))));
+  expect(isFxChildEnv(plain)).toBe(false);
   expect(plain).not.toHaveProperty("FX_TEST_RUNNER_CANARY");
   expect(plain).not.toHaveProperty("AI_GATEWAY_API_KEY");
   expect(plain.FX_SOUND).toBe("0");
@@ -2066,7 +2282,6 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
   bigEnv.GITHUB_WORKFLOW_REF =
     "vercel-labs/fx/.github/workflows/macos.yml@refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
   bigEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
-  bigEnv.FX_TEST_GREP_RELEASE = "stale-hold-value";
 
   const secret = "large-env-credential-sentinel";
   writeFileSync(
@@ -2084,21 +2299,29 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
   let launchScriptPath = "";
   let exitStatusPath = "";
   try {
-    session = await TmuxSession.create({
-      cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)}`,
-      cwd: root,
-      stderrPath,
-      isolated: true,
-      startupWaitMs: 100,
-      env: fxChildEnv(
-        {
+    // A stale hold value in the runner's environment, which the pane must
+    // not get: the launch unsets every listed name that the test does not set.
+    const previousGrepRelease = process.env.FX_TEST_GREP_RELEASE;
+    process.env.FX_TEST_GREP_RELEASE = "stale-hold-value";
+    try {
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)}`,
+        cwd: root,
+        stderrPath,
+        isolated: true,
+        startupWaitMs: 100,
+        // The test's own names: TmuxSession refuses fxChildEnv's output.
+        env: {
+          ...bigEnv,
           HOME: root,
           AI_GATEWAY_API_KEY: secret,
           PATH: process.env.PATH ?? "/usr/bin:/bin",
         },
-        { inherited: bigEnv },
-      ),
-    });
+      });
+    } finally {
+      if (previousGrepRelease === undefined) delete process.env.FX_TEST_GREP_RELEASE;
+      else process.env.FX_TEST_GREP_RELEASE = previousGrepRelease;
+    }
     launchScriptPath = join(tmpdir(), `${session.name}.launch.sh`);
     exitStatusPath = join(tmpdir(), `${session.name}.exit-status`);
     expect(existsSync(launchScriptPath)).toBe(true);

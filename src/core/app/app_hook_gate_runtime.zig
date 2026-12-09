@@ -31,6 +31,9 @@ pub const PickerChoice = struct {
     effort: types.ReasoningEffort,
     fast_mode: bool,
     ultrafast_mode: bool,
+    /// The effort applies though the model lists no levels: the model list
+    /// was not read (`setting_change.PickedModel.effort_stands`).
+    effort_stands: bool = false,
 };
 
 /// A model change from `from` to `to`. `announce` is whether a typed `/model` prints its announcement when the change
@@ -107,6 +110,7 @@ fn dupeSetting(alloc: std.mem.Allocator, setting: setting_change.SettingChange) 
             .model = try alloc.dupe(u8, picked.model),
             .fast_mode = picked.fast_mode,
             .ultrafast_mode = picked.ultrafast_mode,
+            .effort_stands = picked.effort_stands,
         };
     }
     return copy;
