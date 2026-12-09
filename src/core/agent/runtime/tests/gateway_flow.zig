@@ -9868,6 +9868,50 @@ test "processQueuedPrompt breaks an open line once before the Ultrafast notice a
     }
 }
 
+test "processQueuedPrompt shows the unconfirmed Ultrafast notice after a reply with no text" {
+    const alloc = std.testing.allocator;
+    const starts = [_]ToolCall{toolCall("provider_publish_1", "provider_publish", "{}")};
+    const repeated = [_]ToolCall{toolCall("provider_publish_repeat", "provider_publish", "{}")};
+    const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};
+    const malformed: FakeCompletion = .{ .tool_calls = &failed, .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL" };
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, provider_tools: bool };
+    const cases = [_]Case{
+        .{ .name = "a reconciliation reply that stops for review", .provider_tools = true, .replies = &.{
+            .{ .streamed_tool_starts = &starts, .stream_error_after_tool_starts = error.ReadFailed },
+            .{ .tool_calls = &repeated, .finish_reason = .provider_error },
+        } },
+        .{ .name = "three unreadable tool calls", .provider_tools = false, .replies = &.{ malformed, malformed, malformed } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var gateway = FakeGateway.init(alloc, case.replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        if (case.provider_tools) {
+            hooks.tool_registry = provider_publish_registry;
+            hooks.enable_recovery_checkpoint = true;
+        }
+        const ultrafast_capabilities = [_]ModelCapabilityOverride{.{
+            .model = "openai/gpt-6-astra",
+            .capabilities = model_capabilities.resolveCapabilities("openai/gpt-6-astra", .{ .supports_ultrafast_mode = true }),
+        }};
+        hooks.capability_overrides = &ultrafast_capabilities;
+        var fixture = PromptFixture{};
+        // A fake reply names no service tier, so Gateway never confirms
+        // Ultrafast. An English prompt makes the language check wait for
+        // text that never comes.
+        fixture.settings.ultrafast_mode = true;
+        var job = fixture.job();
+        job.model = @constCast("openai/gpt-6-astra");
+        job.prompt = @constCast("The lockfile is broken again.");
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try expectShownText(&hooks, "Ultrafast was requested");
+    }
+}
+
 test "processQueuedPrompt shows the unconfirmed Ultrafast notice when a reconciliation reply with text stops for review" {
     const alloc = std.testing.allocator;
     const starts = [_]ToolCall{toolCall("provider_publish_1", "provider_publish", "{}")};
@@ -14168,7 +14212,7 @@ test "processQueuedPrompt handles Google daily limit on plan and api-key routes 
         try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
         try std.testing.expectEqual(@as(usize, 1), hooks.daily_limit_count);
         try std.testing.expectEqual(@as(?bool, true), hooks.daily_limit_last_offer_api_key);
-        try std.testing.expectEqualStrings("Daily limit reached · resets in 5 h 18 min", needUserText(&hooks).?);
+        try std.testing.expectEqualStrings("Usage limit reached · resets in 5 h 18 min", needUserText(&hooks).?);
         var restored_buf: [256]u8 = undefined;
         const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
         const restore_index = logIndex(&hooks, restored).?;
@@ -15974,9 +16018,9 @@ test "processQueuedPrompt tells the host a cut reply's next answer is new, but n
     };
     const Case = struct { name: []const u8, replies: []const FakeCompletion, answer_break: bool };
     const cases = [_]Case{
-        .{ .name = "dropped tool call", .answer_break = true, .replies = &.{ dropped_call, .{ .content = "Wrote it in smaller steps." } } },
-        .{ .name = "cut text", .answer_break = false, .replies = &.{ cut_text, .{ .content = ", and the second half." } } },
-        .{ .name = "cut text, then an empty cut", .answer_break = false, .replies = &.{ cut_text, cut_empty, .{ .content = ", and the second half." } } },
+        .{ .name = "dropped tool call", .answer_break = true, .replies = &.{ dropped_call, .{ .chunks = &.{"Wrote it in smaller steps."}, .content = "Wrote it in smaller steps." } } },
+        .{ .name = "cut text", .answer_break = false, .replies = &.{ cut_text, .{ .chunks = &.{", and the second half."}, .content = ", and the second half." } } },
+        .{ .name = "cut text, then an empty cut", .answer_break = false, .replies = &.{ cut_text, cut_empty, .{ .chunks = &.{", and the second half."}, .content = ", and the second half." } } },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
@@ -15989,7 +16033,7 @@ test "processQueuedPrompt tells the host a cut reply's next answer is new, but n
         try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
         try std.testing.expectEqual(case.replies.len, gateway.request_bodies.items.len);
-        try std.testing.expectEqual(case.answer_break, logIndex(&hooks, "text:answer_break") != null);
+        try std.testing.expectEqual(case.answer_break, test_support.answerBreakBetweenTexts(&hooks));
     }
 }
 

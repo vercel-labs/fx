@@ -1036,17 +1036,6 @@ fn isTurnCancellation(entry: TranscriptEntry) bool {
     return entry == .raw_bytes and entry.raw_bytes.class == .turn_cancellation;
 }
 
-/// Appends a semantic notice the producer intends to replace in place later.
-/// The entry carries a pending-replacement pin; replaceSemanticNoticeAtomic
-/// requires that pin, and the finished replacement clears it.
-pub fn appendReplaceableSemanticNoticeAtomic(
-    self: anytype,
-    alloc: Allocator,
-    notice: types.SemanticNotice,
-) !u32 {
-    return appendSemanticNoticeAtomicPinned(self, alloc, notice, true);
-}
-
 fn appendSemanticNoticeAtomicPinned(
     self: anytype,
     alloc: Allocator,
@@ -1082,69 +1071,6 @@ fn appendSemanticNoticeAtomicPinned(
         .preserve_same_epoch,
     );
     return entry_id;
-}
-
-fn semanticNoticeIndex(self: anytype, entry_id: u32) ?usize {
-    for (self.notebook.entries.items, 0..) |entry, index| {
-        if (entry == .semantic_notice and entry.semantic_notice.id == entry_id) return index;
-    }
-    return null;
-}
-
-pub fn replaceSemanticNoticeAtomic(
-    self: anytype,
-    alloc: Allocator,
-    entry_id: u32,
-    notice: types.SemanticNotice,
-) !bool {
-    std.debug.assert(notice.body.len > 0);
-    if (semanticNoticeIndex(self, entry_id) == null) return false;
-    try self.assertCanMutateTranscript();
-
-    var shadow = try cloneMutationState(self, alloc);
-    defer shadow.deinit(alloc);
-    const entry_index = semanticNoticeIndex(&shadow, entry_id) orelse return false;
-    // In-place replacement requires the producer-owned pin, mirroring the
-    // raw-bytes lifecycle pin: an unpinned notice is immutable history and
-    // may already be released into terminal scrollback.
-    if (!shadow.notebook.entries.items[entry_index].semantic_notice.pending_replacement) {
-        return error.MissingNoticeReplacementPin;
-    }
-    const created_at_ms = shadow.notebook.entries.items[entry_index].semantic_notice.created_at_ms;
-    const owned = try types.dupeSemanticNotice(alloc, notice);
-    var handed_off = false;
-    errdefer if (!handed_off) types.freeSemanticNotice(alloc, owned);
-    var previous = shadow.notebook.entries.items[entry_index];
-    shadow.notebook.entries.items[entry_index] = .{ .semantic_notice = .{
-        .id = entry_id,
-        .created_at_ms = created_at_ms,
-        .inline_hidden = previous.semantic_notice.inline_hidden,
-        .topic = owned.topic,
-        .tone = owned.tone,
-        .body = owned.body,
-        .visibility = owned.visibility,
-        .detail = owned.detail,
-        .detail_visibility = owned.detail_visibility,
-    } };
-    handed_off = true;
-    previous.deinit(alloc);
-
-    try pruneOrphanedCommandState(&shadow, alloc);
-    try rebuildTranscriptCacheFromEntries(
-        &shadow,
-        alloc,
-        "semantic notice replacement",
-    );
-    shadow.recomputeCursorFromTranscript();
-    requestTranscriptPaint(&shadow);
-    try commitAuthoritativeRecordedMutationState(
-        self,
-        &shadow,
-        alloc,
-        "atomic_semantic_notice_replacement",
-        .preserve_same_epoch,
-    );
-    return true;
 }
 
 pub fn writeRecordedTranscriptClassifiedAtomic(
