@@ -652,11 +652,7 @@ fn writeCalls(gpa: Allocator, out: *Writer, source: *const Source) !void {
         if (tree.fullCall(&buffer, node) == null) continue;
         try calls.append(gpa, .{ source.line(tree.firstToken(node)), node });
     }
-    std.mem.sort(struct { u32, Ast.Node.Index }, calls.items, {}, struct {
-        fn lessThan(_: void, a: struct { u32, Ast.Node.Index }, b: struct { u32, Ast.Node.Index }) bool {
-            return a[0] < b[0] or (a[0] == b[0] and @backingInt(a[1]) < @backingInt(b[1]));
-        }
-    }.lessThan);
+    sortByLine(calls.items);
     try out.writeAll(",\"calls\":[");
     for (calls.items, 0..) |entry, n| {
         if (n > 0) try out.writeByte(',');
