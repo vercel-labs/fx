@@ -499,7 +499,7 @@ pub fn Runtime(comptime App: type) type {
                             .gateway => credentials.missing_interactive_credential_message,
                             .codex => credentials.missing_chatgpt_interactive_credential_message,
                             .grok => credentials.missing_grok_interactive_credential_message,
-                            .google => "Google authentication is unavailable.",
+                            .google => credentials.missingGoogleInteractiveMessage(app.alloc),
                             .configured => blk: {
                                 configured_body = try configuredMissingText(app, provider);
                                 break :blk configured_body.?;
@@ -537,7 +537,7 @@ pub fn Runtime(comptime App: type) type {
                     .body = if (configured_body) |body|
                         body
                     else if (provider == .google)
-                        "Google authentication is unavailable."
+                        credentials.missingGoogleInteractiveMessage(app.alloc)
                     else if (provider == .grok)
                         credentials.missing_grok_interactive_credential_message
                     else
@@ -2388,7 +2388,7 @@ pub fn Runtime(comptime App: type) type {
                         else if (target == .grok)
                             "Run fx login grok, then try switching again."
                         else if (target == .google)
-                            "Google authentication is unavailable."
+                            credentials.missingGoogleInteractiveMessage(app.alloc)
                         else
                             credentials.missing_interactive_credential_message,
                     }, true);

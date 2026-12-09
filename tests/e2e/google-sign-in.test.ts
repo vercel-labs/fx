@@ -708,6 +708,72 @@ test("fx logout google revokes the Google sign-outs that an earlier disconnect k
   expect(existsSync(revocationsPath)).toBe(false);
 }, TIMEOUT);
 
+test("fx logout google of the active account of two leaves no account active, and fx status and fx ask say so and use neither account", async () => {
+  const home = createIsolatedTestHome("fx-google-sign-out-two-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "first@example.com", sub: "sub-first" });
+  cleanups.push(() => google.stop());
+  const geminiBearers: string[] = [];
+  const gemini = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(request) {
+      geminiBearers.push(request.headers.get("authorization") ?? "");
+      return Response.json({ error: { message: "unexpected" } }, { status: 500 });
+    },
+  });
+  cleanups.push(() => gemini.stop(true));
+  const env = { HOME: home, FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${gemini.port}`, ...google.env };
+  const signIn = async () => {
+    const login = spawnFxLoginGoogle(env);
+    expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+    expect((await login.closePromise).code).toBe(0);
+  };
+  const saved = () => JSON.parse(readFileSync(join(home, ".fx", "google-auth.json"), "utf8")) as {
+    active_account_sub: string | null;
+    accounts: Record<string, unknown>;
+  };
+
+  // Sign in A, then B, which becomes active.
+  await signIn();
+  google.setAccount("second@example.com", "sub-second");
+  await signIn();
+  expect(saved().active_account_sub).toBe("sub-second");
+
+  const logout = await runFx(["logout", "google"], { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT });
+  expect(logout.code).toBe(0);
+  expect(logout.stdout).toBe(
+    "Signed out of Google AI Ultra plan on this device.\n" +
+      "No Google account is active. Your other Google accounts stay saved on this device; run fx login google to choose one.\n",
+  );
+  expect(saved().active_account_sub).toBeNull();
+  expect(Object.keys(saved().accounts)).toEqual(["sub-first"]);
+
+  const status = await runFx(["status"], { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT });
+  expect(status.code).toBe(0);
+  expect(status.stdout).toContain("[status] auth=missing\n");
+  expect(status.stdout).toContain("[status] auth_help=No Google account is active. Run fx login google to choose the Google account to use.\n");
+
+  const tokenRequestsBefore = google.tokenChecks.length;
+  const ask = await runFx(["ask", "--provider", "google", "--no-save", "hello"], { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT });
+  expect(ask.code).toBe(1);
+  expect(ask.stderr).toContain("fx ask: No Google account is active. Run fx login google to choose the Google account to use.");
+  expect(geminiBearers).toEqual([]);
+  expect(google.tokenChecks.length).toBe(tokenRequestsBefore);
+  expect(Object.keys(saved().accounts)).toEqual(["sub-first"]);
+
+  // A second sign-out has nothing to sign out of and keeps A.
+  const again = await runFx(["logout", "google"], { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT });
+  expect(again.code).toBe(0);
+  expect(again.stdout).toBe("No Google account is active. Your other Google accounts stay saved on this device; run fx login google to choose one.\n");
+  expect(Object.keys(saved().accounts)).toEqual(["sub-first"]);
+
+  // Signing in picks the account to use.
+  google.setAccount("first@example.com", "sub-first");
+  await signIn();
+  expect(saved().active_account_sub).toBe("sub-first");
+}, TIMEOUT * 2);
+
 test("fx logout google --disconnect with no saved session revokes the Google sign-outs that an earlier disconnect kept", async () => {
   const home = createIsolatedTestHome("fx-google-disconnect-kept-");
   cleanups.push(() => cleanupIsolatedTestHome(home));

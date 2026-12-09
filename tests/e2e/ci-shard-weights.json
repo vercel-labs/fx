@@ -20,7 +20,7 @@
   { "file": "file-tool-permissions.test.ts", "weight": 1 },
   { "file": "gateway-stream-lifecycle.test.ts", "weight": 383 },
   { "file": "google-provider.test.ts", "weight": 1 },
-  { "file": "google-sign-in.test.ts", "weight": 28 },
+  { "file": "google-sign-in.test.ts", "weight": 30 },
   { "file": "host-managed-auth.test.ts", "weight": 1 },
   { "file": "mcp-auth.test.ts", "weight": 287 },
   { "file": "mcp-http.test.ts", "weight": 11 },

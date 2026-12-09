@@ -316,6 +316,15 @@ pub fn missingGoogleCredentialMessage(alloc: std.mem.Allocator) []const u8 {
     return missing_google_credential_message;
 }
 
+pub const missing_google_interactive_message = "Google authentication is unavailable.";
+
+/// The TUI's text for a Google model with no usable credential, as
+/// `missingGoogleCredentialMessage` decides it.
+pub fn missingGoogleInteractiveMessage(alloc: std.mem.Allocator) []const u8 {
+    if (experiments.on(.google) and google_oauth.savedWithoutActive(alloc)) return no_active_google_account_interactive_message;
+    return missing_google_interactive_message;
+}
+
 pub const unreadable_store_message = "fx could not read the stored API key from " ++ stored_key_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.";
 pub const host_managed_auth_message = "Authentication is managed by the host.";
 
@@ -2842,6 +2851,7 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
     // active: the plan login resolves to none, never to the other account, and
     // the missing-credential text says so.
     try std.testing.expectEqualStrings(missing_google_credential_message, missingGoogleCredentialMessage(alloc));
+    try std.testing.expectEqualStrings(missing_google_interactive_message, missingGoogleInteractiveMessage(alloc));
     {
         var mutation = try google_session.beginMutation(alloc);
         defer mutation.deinit(alloc);
@@ -2872,4 +2882,5 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
         try std.testing.expectEqual(Source.gemini_api_key, res.credential.?.source);
     }
     try std.testing.expectEqualStrings(no_active_google_account_message, missingGoogleCredentialMessage(alloc));
+    try std.testing.expectEqualStrings(no_active_google_account_interactive_message, missingGoogleInteractiveMessage(alloc));
 }
