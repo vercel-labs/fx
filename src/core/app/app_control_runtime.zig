@@ -1717,6 +1717,10 @@ fn fuzzDecodeCommand(_: void, smith: *std.testing.Smith) anyerror!void {
     // Fuzzed bytes are almost never a valid envelope; this checks only that
     // reading one never panics or leaks, so its refusal is the expected result.
     _ = openEnvelope(arena_state.allocator(), &testKey(0x5a), .command, "sess-1", input) catch {};
+    // A key fd's input is parsed or refused; a parsed handoff holds whole digests.
+    if (parseKeyInput(input)) |parsed| {
+        if (parsed.inherited) |inherited| try std.testing.expect(inherited.seen.len % seen_digest_bytes == 0);
+    } else |_| {}
     const cmd = decodeCommand(arena_state.allocator(), input) catch return;
     try std.testing.expect(isSafeId(cmd.id));
     const ack = try encodeAckJson(arena_state.allocator(), cmd.id, cmd.op_name, .applied, null);
