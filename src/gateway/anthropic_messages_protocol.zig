@@ -2013,18 +2013,19 @@ test "anthropic messages ignores unknown events blocks and deltas but not mispla
     defer result.deinit(alloc);
     try std.testing.expectEqualStrings("hello", result.completed.completion.content.?);
     try std.testing.expectEqual(@as(usize, 0), result.completed.completion.tool_calls.len);
-    for ([_]struct { events: []const []const u8, failure: Error }{
-        .{ .events = &.{"not json"}, .failure = error.MalformedMessagesEvent },
-        .{ .events = &.{"{\"type\":\"ping\",\"type\":\"ping\"}"}, .failure = error.InvalidEvent },
-        .{ .events = &.{"[]"}, .failure = error.InvalidEvent },
-        .{ .events = &.{test_text_start}, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_start, test_start }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_start, test_text_delta }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_start, test_text_start, test_stop_0, test_text_delta }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_start, test_tool_start, test_text_delta }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_start, "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}" }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_start, test_end_turn, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}" }, .failure = error.InconsistentFinishReason },
+    for ([_]struct { name: []const u8, events: []const []const u8, failure: Error }{
+        .{ .name = "not JSON", .events = &.{"not json"}, .failure = error.MalformedMessagesEvent },
+        .{ .name = "a key given twice", .events = &.{"{\"type\":\"ping\",\"type\":\"ping\"}"}, .failure = error.InvalidEvent },
+        .{ .name = "a JSON array", .events = &.{"[]"}, .failure = error.InvalidEvent },
+        .{ .name = "a block before the message", .events = &.{test_text_start}, .failure = error.InvalidEvent },
+        .{ .name = "the message started twice", .events = &.{ test_start, test_start }, .failure = error.InvalidEvent },
+        .{ .name = "a delta before any block", .events = &.{ test_start, test_text_delta }, .failure = error.InvalidEvent },
+        .{ .name = "a delta after its block stopped", .events = &.{ test_start, test_text_start, test_stop_0, test_text_delta }, .failure = error.InvalidEvent },
+        .{ .name = "a text delta in a tool block", .events = &.{ test_start, test_tool_start, test_text_delta }, .failure = error.InvalidEvent },
+        .{ .name = "a block that skips an index", .events = &.{ test_start, "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}" }, .failure = error.InvalidEvent },
+        .{ .name = "a second stop reason", .events = &.{ test_start, test_end_turn, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}" }, .failure = error.InconsistentFinishReason },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const bad = try test_wire(alloc, case.events);
         defer alloc.free(bad);
         try std.testing.expectError(case.failure, test_consume(alloc, bad, test_tool_request(), null));

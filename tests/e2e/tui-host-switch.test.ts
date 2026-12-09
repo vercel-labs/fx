@@ -12,6 +12,7 @@ import {
   startDynamicFakeGateway,
   fakeGatewayFinalText,
   composerContains,
+  isComposerLine,
   isEmptyComposerLine,
   lastComposerLine,
   TmuxSession,
@@ -1112,9 +1113,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("Enter");
 
         // It does not run there: the subagent's conversation stays, and its image stays in the composer.
+        // The composer still holds the image, so the notice names Ctrl+X, not ↓.
         const refused = await session.waitForText("/clear works on main's screen", 15_000);
         expect(refused).toContain("SWITCH_CHILD_ANSWER");
         expect(refused).toContain("Image 1");
+        expect(refused).toContain("Press ctrl+x and pick main to go back.");
       });
     },
     TIMEOUT,
@@ -1155,9 +1158,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("Enter");
 
         // The command and the placeholder after it leave the composer, and
-        // the image goes with them, so the composer is empty and idle again.
+        // the image goes with them, so the composer is empty and idle again,
+        // and the notice names ↓, the key the footer shows.
         const refused = await session.waitForText("/clear works on main's screen", 15_000);
         expect(refused).toContain("SWITCH_CHILD_ANSWER");
+        expect(refused).toContain("Press \u2193 and pick main to go back.");
         const idle = await session.waitForPane((pane) => pane.includes("reviewer \u00b7 done \u2193"), 10_000);
         expect(idle).not.toContain("Image 1");
         expect(hasEmptyComposer(idle)).toBe(true);
@@ -4144,6 +4149,115 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         reviewer.release();
         await session.waitForPane((pane) => !pane.includes("subagent working") && !pane.includes("waiting on 1 subagent"), 30_000);
       }, () => {}, false, {}, subagentTitles);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a prompt sent while main waits on its subagent keeps the activity row's bullet in every frame, whatever the animation phase",
+    async () => {
+      // The "waiting on 1 subagent" row animates. The first frame of a prompt
+      // sent then is the wait's grace, which paints with the phase that row
+      // left. Sent in the bullet's off half, the grace once painted a blank
+      // row for a frame (`render_input.frameActivityBlink`).
+      const reviewer = held();
+      const folder = mkdtempSync(join(tmpdir(), "fx-grace-bullet-"));
+      const tracePath = join(folder, "trace.log");
+      const traceText = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      // The bullet shows in the first half of each 20-phase blink, as
+      // `render_request.markerBlinkVisible`.
+      const bulletOff = (phase: number) => (((phase + 8) % 20) + 20) % 20 >= 10;
+      const phases = (trace: string, step: string) =>
+        [...trace.matchAll(new RegExp(`\\[frame_schedule\\] ${step} .*?animation_phase=(-?\\d+)(?: animation_generation=(\\d+))?`, "g"))];
+      // The phase the newest prompt's first frame paints with: the committed
+      // one, or the next when the frame is an animation step.
+      const firstFramePhase = (trace: string) => {
+        const lines = trace.split("\n");
+        const installed = lines.findLastIndex((line) => line.includes("pending_prompt_installed"));
+        if (installed < 0) return null;
+        const begin = phases(lines.slice(installed).join("\n"), "attempt_begin")[0];
+        if (!begin) return null;
+        const committed = Number(begin[1]);
+        return Number(begin[2] ?? 0) === 0 ? committed : committed + 1 > 31 ? -8 : committed + 1;
+      };
+      const waitRow = /\u2022 waiting on 1 subagent \(\d+s\) \u00b7 \u2193 to view/;
+      let childCalls = 0;
+      // Each round's reply waits until its turn's row shows, so the frames
+      // between the send and the reply are painted.
+      let roundReply = held();
+      try {
+        await withFx(async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            await reviewer.promise;
+            return text("child_answer", "GRACE_CHILD_DONE");
+          }
+          if (!body.includes('"main_sub"')) {
+            return toolCall("main_sub", "subagent", { request: { action: "message", agent: "reviewer", message: "Review src/parser.zig for bugs" } });
+          }
+          const round = /GRACE_PROMPT_(\d)/.exec(latestUserText(body))?.[1];
+          if (!round) return text("main_wait", "GRACE_MAIN_WAITING");
+          await roundReply.promise;
+          return text("main_reply", `GRACE_REPLY_${round}`);
+        }, async (session, { tape }) => {
+          await session.sendText("SWITCH_USER plan it");
+          await session.waitForReplyAndTurnEnd("GRACE_MAIN_WAITING", 30_000);
+          await until("the reviewer's turn", () => childCalls >= 1);
+
+          // Each round sends a prompt while the wait row animates in the
+          // bullet's off half, until one's first frame paints in it.
+          let offRounds = 0;
+          const sent: number[] = [];
+          for (let round = 1; round <= 4 && offRounds === 0; round += 1) {
+            await session.waitForPane((pane) => waitRow.test(pane) && hasEmptyComposer(pane), 15_000);
+            await until("a wait row frame in the bullet's off half", () => {
+              const last = phases(traceText(), "attempt_end outcome=committed").at(-1);
+              const phase = last ? Number(last[1]) : NaN;
+              return Number.isFinite(phase) && bulletOff(phase) && bulletOff(phase + 5);
+            }, 10_000);
+            roundReply = held();
+            await session.sendText(`GRACE_PROMPT_${round} hello`);
+            await session.waitForPane((pane) => /^\s*\u2022? ?Thinking\b/m.test(pane), 15_000);
+            roundReply.release();
+            await session.waitForReplyAndTurnEnd(`GRACE_REPLY_${round}`, 30_000);
+            sent.push(round);
+            const phase = firstFramePhase(traceText());
+            if (phase !== null && bulletOff(phase)) offRounds += 1;
+          }
+          expect(offRounds).toBeGreaterThan(0);
+          reviewer.release();
+          await session.waitForPane((pane) => !pane.includes("subagent working") && !waitRow.test(pane), 30_000);
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(30_000)).toBe(true);
+
+          // Every frame from each prompt's send to its reply shows the
+          // activity row: the lit bullet of the grace, then the turn's row.
+          const framesDir = join(folder, "frames");
+          const replay = bunSpawnFxSync(["replay", tape, "--frames-dir", framesDir], { stdout: "pipe", stderr: "pipe" });
+          expect(replay.exitCode).toBe(0);
+          const grids = readdirSync(join(framesDir, "frames"))
+            .filter((name) => name.endsWith(".grid.txt"))
+            .sort()
+            .map((name) => readFileSync(join(framesDir, "frames", name), "utf8")
+              .split("\n").map((line) => line.replace(/^\|(.*)\|$/, "$1").trimEnd()).join("\n"));
+          // A bullet in its off half leaves a space, never an empty row.
+          const activityRow = /^\s*\u2022$|^\s*\u2022? ?(?:Thinking|Starting|Generating)\b/m;
+          let checked = 0;
+          for (const round of sent) {
+            for (const grid of grids) {
+              const sentThen = grid.includes(`GRACE_PROMPT_${round}`) && !(lastComposerLine(grid) ?? "").includes(`GRACE_PROMPT_${round}`);
+              if (!sentThen || grid.includes(`GRACE_REPLY_${round}`)) continue;
+              checked += 1;
+              if (!activityRow.test(grid)) throw new Error(`a frame after GRACE_PROMPT_${round} has no activity row:\n${grid}`);
+            }
+          }
+          expect(checked).toBeGreaterThan(0);
+        }, () => {}, true, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input,frame_schedule" });
+      } finally {
+        reviewer.release();
+        roundReply.release();
+        rmSync(folder, { recursive: true, force: true });
+      }
     },
     TIMEOUT,
   );
@@ -7187,6 +7301,72 @@ describe("a subagent's wait shows in the view the person is on", () => {
         },
       );
       expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S1b: a slash list Esc hid on main stays hidden only on main, and the subagent the card opens shows its own list at every edit",
+    async () => {
+      const childWaits = held();
+      // A list row is any line under the composer that names the command.
+      const listRow = (pane: string, command: string) =>
+        pane.split("\n").some((line) => !isComposerLine(line) && line.trimStart().startsWith(command));
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s1b"')) {
+            return toolCall("main_s1b", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S1B_CHILD" } });
+          }
+          return text("main_s1b_done", "WAIT_S1B_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER W");
+          await session.waitForText("WAIT_S1B_MAIN_DONE", 30_000);
+          for (const byte of "/mo") await session.sendLiteral(byte);
+          await session.waitForPane((pane) => composerContains(pane, "/mo") && listRow(pane, "/model"), 10_000);
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => composerContains(pane, "/mo") && !listRow(pane, "/model"), 10_000);
+
+          childWaits.release();
+          const card = await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
+          await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
+          // The subagent's footer names it: "reviewer ↓", or with a state.
+          await session.waitForPane(
+            (pane) => (pane.includes("reviewer \u2193") || pane.includes("reviewer \u00b7 ")) && !composerContains(pane, "/mo"),
+            15_000,
+          );
+
+          // Each agent counts its own edits, so the subagent's text reaches
+          // the count main's Esc saw within these steps. Its list shows at
+          // every one of them.
+          for (const byte of "/h") await session.sendLiteral(byte);
+          await session.waitForPane((pane) => composerContains(pane, "/h") && listRow(pane, "/help"), 10_000);
+          for (let step = 0; step < 20; step += 1) {
+            await session.sendLiteral("e");
+            await session.waitForPane((pane) => composerContains(pane, "/he") && listRow(pane, "/help"), 10_000);
+            await session.sendKeys("BSpace");
+            await session.waitForPane((pane) => !composerContains(pane, "/he") && listRow(pane, "/help"), 10_000);
+          }
+          await session.sendKeys("C-u");
+
+          // Back on main, the subagent's wait shows its card again; Esc on
+          // the card ends that wait and leaves main's draft (S1). Main's own
+          // list is still hidden until main's next edit.
+          await showAgent(session, "main");
+          await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 10_000);
+          await session.sendKeys("Escape");
+          await session.waitForPane(
+            (pane) => !pane.includes("Open reviewer's screen") && composerContains(pane, "/mo") && !listRow(pane, "/model"),
+            15_000,
+          );
+          await session.sendLiteral("d");
+          await session.waitForPane((pane) => composerContains(pane, "/mod") && listRow(pane, "/model"), 10_000);
+        },
+      );
     },
     TIMEOUT,
   );

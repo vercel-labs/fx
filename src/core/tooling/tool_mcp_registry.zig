@@ -4,6 +4,8 @@ const tool_dispatch = @import("tool_dispatch.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
 const result_store = @import("../session/result_store.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
+const mcp_tool_words = @import("../mcp/tool_words.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -110,28 +112,42 @@ fn resultBytes(ctx: tool_dispatch.DispatchContext) usize {
 }
 
 /// What a call of an MCP tool fx can't run says. A toolbox run (`carried_by`
-/// is set) was admitted, so its tool went away since, and its result says so
-/// in toolbox's words. A direct call gets the generic text. Either way the
-/// name is the model's, so the result writes it as visible text.
+/// is set) was admitted, so its tool went away since, and its result tells
+/// the model so in toolbox's words, while the person reads the tool in
+/// words, from `mcp_tool` when a host named it, never its alias or the
+/// toolbox. A direct call gets the generic text. Either way the name is the
+/// model's, so the result writes it as visible text.
 pub fn unsupportedOutputTexts(
     alloc: Allocator,
     name: []const u8,
     carried_by: ?[]const u8,
+    mcp_tool: ?core_types.McpToolName,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
-    if (carried_by != null) {
-        return model_context_encoding.formatModelAndDisplay(
-            alloc,
-            "{f} is no longer available. Use toolbox search to find current tools.",
-            .{model_context_encoding.scalar(name)},
-        );
-    }
-    return tool_dispatch.unsupportedToolOutputTexts(alloc, .{}, name);
+    if (carried_by == null) return tool_dispatch.unsupportedToolOutputTexts(alloc, .{}, name);
+    const texts = try model_context_encoding.formatModelAndDisplay(
+        alloc,
+        "{f} is no longer available. Use toolbox search to find current tools.",
+        .{model_context_encoding.scalar(name)},
+    );
+    errdefer texts.deinit(alloc);
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const shown = if (core_types.isMcpToolName(name) or mcp_tool != null)
+        try mcp_tool_words.words(scratch.allocator(), name, mcp_tool, "")
+    else
+        try scratch.allocator().print("{f}", .{text_utils.terminalSafe(name)});
+    const display = try alloc.print("{s} is no longer available.", .{shown});
+    display[0] = std.ascii.toUpper(display[0]);
+    if (texts.display) |old| alloc.free(old);
+    return .{ .model = texts.model, .display = display };
 }
 
 fn unsupported(
     ctx: tool_dispatch.DispatchContext,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    const texts = try unsupportedOutputTexts(ctx.allocator, ctx.tool_call_name, ctx.tool_call_carried_by);
+    // The catalog no longer has a tool that went away, so only the names the
+    // call carries name it.
+    const texts = try unsupportedOutputTexts(ctx.allocator, ctx.tool_call_name, ctx.tool_call_carried_by, ctx.tool_call_mcp_tool);
     tool_dispatch.recordFailureDisplayOutput(ctx, texts.display);
     return .{ .failure = texts.model };
 }
@@ -169,7 +185,7 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
         .{ .name = "a\xffb", .shown = "Unsupported tool: a\xffb", .visible = false },
     };
     for (cases) |case| {
-        const shown = (try unsupportedOutputTexts(arena, case.name, null)).model;
+        const shown = (try unsupportedOutputTexts(arena, case.name, null, null)).model;
         // Some cases hold control bytes, which `expectEqualStrings` would print raw (R4.6).
         @import("fuzz_seed").expectEqualEscaped(case.shown, shown) catch |failure| {
             std.debug.print("name: \"{f}\"\n", .{@import("fuzz_seed").preview(case.name)});
@@ -182,14 +198,62 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     const prefix = "Unsupported tool: ";
     const long = try arena.alloc(u8, 100_000);
     @memset(long, 'a');
-    const long_shown = (try unsupportedOutputTexts(arena, long, null)).model;
+    const long_shown = (try unsupportedOutputTexts(arena, long, null, null)).model;
     try std.testing.expectEqual(prefix.len + long.len, long_shown.len);
     try std.testing.expect(std.mem.eql(u8, long, long_shown[prefix.len..]));
     @memset(long, 0x1b);
-    const escaped_shown = (try unsupportedOutputTexts(arena, long, null)).model;
+    const escaped_shown = (try unsupportedOutputTexts(arena, long, null, null)).model;
     try std.testing.expectEqual(prefix.len + long.len * "&#x1b;".len, escaped_shown.len);
     try std.testing.expect(std.mem.startsWith(u8, escaped_shown[prefix.len..], "&#x1b;&#x1b;"));
     for (escaped_shown) |byte| try std.testing.expect(byte >= 0x20);
+}
+
+test "a call of an MCP tool that went away while it ran names it by the names the call carries" {
+    const alloc = std.testing.allocator;
+    // The catalog no longer has the tool, so its call answers nothing; only
+    // the names the host gave the call say that my_srv's echo went away.
+    const Gone = struct {
+        fn callTool(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: usize, _: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
+            return null;
+        }
+    };
+    var host: u8 = 0;
+    var display: ?[]u8 = null;
+    defer if (display) |text| alloc.free(text);
+    const input = try alloc.create(DynamicInput);
+    input.* = .{ .arguments_json = try alloc.dupe(u8, "{}") };
+    const erased: tool_dispatch.ToolInput = .{ .ptr = input, .deinit_fn = deinitInput };
+    defer erased.deinit(alloc);
+    const result = try call(.{
+        .allocator = alloc,
+        .mcp_ctx = &host,
+        .mcp_call_tool = Gone.callTool,
+        .tool_call_name = "mcp_my_srv_echo",
+        .tool_call_carried_by = "toolbox",
+        .tool_call_mcp_tool = .{ .server = "my_srv", .tool = "echo" },
+        .display_output_sink = &display,
+    }, erased);
+    defer result.deinit(alloc);
+    try std.testing.expectEqualStrings("mcp_my_srv_echo is no longer available. Use toolbox search to find current tools.", result.failure);
+    try std.testing.expectEqualStrings("My_srv to echo is no longer available.", display.?);
+}
+
+test "a toolbox run of an MCP tool that went away tells the person in words and the model in toolbox's" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { name: []const u8, mcp_tool: ?core_types.McpToolName = null, display: []const u8 }{
+        .{ .name = "mcp_fixture_echo", .display = "Fixture to echo is no longer available." },
+        .{ .name = "mcp_my_srv_echo", .mcp_tool = .{ .server = "my_srv", .tool = "echo" }, .display = "My_srv to echo is no longer available." },
+        .{ .name = "mcp___n___echo", .display = "An MCP tool is no longer available." },
+        .{ .name = "lookup\x1b[2J", .display = "Lookup\\x1b[2J is no longer available." },
+    };
+    for (cases) |case| {
+        const texts = try unsupportedOutputTexts(arena, case.name, "toolbox", case.mcp_tool);
+        // The model keeps its message, which names the alias it called.
+        try std.testing.expect(std.mem.endsWith(u8, texts.model, " is no longer available. Use toolbox search to find current tools."));
+        try std.testing.expectEqualStrings(case.display, texts.display.?);
+    }
 }
 
 test "an unsupported tool's name stays one run of visible text whatever bytes the model sends" {
@@ -224,7 +288,7 @@ fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
     const arena = arena_state.allocator();
 
     const prefix = "Unsupported tool: ";
-    const shown = (try unsupportedOutputTexts(arena, name, null)).model;
+    const shown = (try unsupportedOutputTexts(arena, name, null, null)).model;
     try std.testing.expect(std.mem.startsWith(u8, shown, prefix));
     const encoded = shown[prefix.len..];
     for (encoded) |byte| {

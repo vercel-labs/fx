@@ -14,6 +14,7 @@ const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const host = @import("../hosts/host.zig");
+const native_keychain = @import("../hosts/native_keychain.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_provider = @import("model_provider.zig");
 const model_capabilities = @import("model_capabilities.zig");
@@ -519,6 +520,7 @@ pub fn loadLibfxStartupState(
         .configured_model = configured_model,
         .seed_provider = .gateway,
         .seed_model = seed_model,
+        .default_model = default_model,
         .permission_mode = .auto,
         .agent_step_limit = default_agent_step_limit,
         .context_enabled = false,
@@ -673,13 +675,13 @@ const KeychainRead = enum { blocking, deferred };
 /// frame. An environment credential wins precedence without touching the
 /// Keychain, and other providers read profile files.
 fn keychainReadDeferrable(
-    is_macos: bool,
-    keychain_disabled: bool,
+    os_tag: std.Target.Os.Tag,
+    disable_switch: ?[]const u8,
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
     env_credential_present: bool,
 ) bool {
-    if (!is_macos or keychain_disabled or provider != .gateway) return false;
+    if (!native_keychain.mayUseKeychainFor(os_tag, disable_switch) or provider != .gateway) return false;
     // A preference the Gateway reads as none walks the automatic precedence.
     const source = credentials.effectivePreferred(provider, preferred) orelse return !env_credential_present;
     return switch (source) {
@@ -822,8 +824,8 @@ fn loadStartupStateWithKeychainRead(
     if (auth_mode == .local and !state.model_requests_blocked) {
         if (credential_mode) |mode| defer_or_resolve: {
             if (keychain_read == .deferred and mode == .stored and keychainReadDeferrable(
-                builtin.target.os.tag == .macos,
-                secret_store.isDisabled(),
+                builtin.target.os.tag,
+                io_mod.getenv("FX_DISABLE_KEYCHAIN"),
                 state.provider,
                 settings.credential_source,
                 envCredentialPresent(secret_store),
@@ -997,6 +999,14 @@ pub fn loadSavedPermissionMode(alloc: Allocator, home_dir: ?[]const u8, workspac
     var settings = try config_runtime.loadStartupStatusSettingsFromPaths(alloc, paths);
     defer settings.deinit(alloc);
     return loadPermissionMode(settings.permission_mode);
+}
+
+test "a libfx startup gives a session that saved no model fx's own AI Gateway model" {
+    const alloc = std.testing.allocator;
+    var state = try loadLibfxStartupState(alloc, "/", "env/model", "fx/default", 10);
+    defer state.deinit(alloc);
+    try std.testing.expectEqualStrings("fx/default", try state.settingsModelFor(.gateway));
+    try std.testing.expectError(error.CodexModelNotSelected, state.settingsModelFor(.codex));
 }
 
 test "loadSavedPermissionMode reads the mode saved after startup" {
@@ -1638,23 +1648,24 @@ test "credential onboarding can be skipped independently from Keychain" {
 }
 
 test "only a Keychain-backed Gateway credential is deferred past the first frame" {
-    try std.testing.expect(keychainReadDeferrable(true, false, .gateway, .fx_login, false));
-    try std.testing.expect(keychainReadDeferrable(true, false, .gateway, .stored_key, true));
-    try std.testing.expect(keychainReadDeferrable(true, false, .gateway, null, false));
+    try std.testing.expect(keychainReadDeferrable(.macos, null, .gateway, .fx_login, false));
+    try std.testing.expect(keychainReadDeferrable(.macos, "0", .gateway, .stored_key, true));
+    try std.testing.expect(keychainReadDeferrable(.macos, null, .gateway, null, false));
     // An environment credential wins automatic precedence without the Keychain.
-    try std.testing.expect(!keychainReadDeferrable(true, false, .gateway, null, true));
-    try std.testing.expect(!keychainReadDeferrable(true, false, .gateway, .ai_gateway_api_key, false));
-    try std.testing.expect(!keychainReadDeferrable(true, false, .gateway, .vercel_oidc_token, false));
-    try std.testing.expect(!keychainReadDeferrable(true, false, .codex, .fx_login, false));
-    try std.testing.expect(!keychainReadDeferrable(true, true, .gateway, .fx_login, false));
-    try std.testing.expect(!keychainReadDeferrable(false, false, .gateway, .fx_login, false));
+    try std.testing.expect(!keychainReadDeferrable(.macos, null, .gateway, null, true));
+    try std.testing.expect(!keychainReadDeferrable(.macos, null, .gateway, .ai_gateway_api_key, false));
+    try std.testing.expect(!keychainReadDeferrable(.macos, null, .gateway, .vercel_oidc_token, false));
+    try std.testing.expect(!keychainReadDeferrable(.macos, null, .codex, .fx_login, false));
+    try std.testing.expect(!keychainReadDeferrable(.macos, "1", .gateway, .fx_login, false));
+    try std.testing.expect(!keychainReadDeferrable(.macos, "true", .gateway, .fx_login, false));
+    try std.testing.expect(!keychainReadDeferrable(.linux, null, .gateway, .fx_login, false));
 }
 
 test "a preference the Gateway reads as none defers the Keychain read as no preference does" {
     for ([_]credentials.Source{ .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription }) |source| {
-        try std.testing.expect(keychainReadDeferrable(true, false, .gateway, source, false));
+        try std.testing.expect(keychainReadDeferrable(.macos, null, .gateway, source, false));
         // An environment credential still wins automatic precedence.
-        try std.testing.expect(!keychainReadDeferrable(true, false, .gateway, source, true));
+        try std.testing.expect(!keychainReadDeferrable(.macos, null, .gateway, source, true));
     }
 }
 
@@ -1679,10 +1690,6 @@ test "a preference the Gateway reads as none leaves the model catalog's access a
     try std.testing.expect(state.modelCatalogAccess().publicFallbackAfterRejection() == null);
 }
 
-fn keychainEnabledForTest(_: ?*anyopaque) bool {
-    return false;
-}
-
 test "interactive launch leaves a Keychain credential unresolved for the caller" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1694,18 +1701,17 @@ test "interactive launch leaves a Keychain credential unresolved for the caller"
     defer alloc.free(home_root);
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace_root);
-    // The real Keychain stays off; the fake store below reports it enabled.
+    // Test builds keep oauth_session on the profile file and use unavailable_secret_store,
+    // so clearing FX_DISABLE_KEYCHAIN exercises the deferral gate without reaching Keychain.
     var env = try TestEnv.install(alloc, &.{
         .{ .key = "HOME", .value = home_root },
         .{ .key = "FX_PROVIDER", .value = "" },
-        .{ .key = "FX_DISABLE_KEYCHAIN", .value = "1" },
+        .{ .key = "FX_DISABLE_KEYCHAIN", .value = "" },
     });
     defer env.deinit();
 
-    var keychain_store = host.unavailable_secret_store;
-    keychain_store.is_disabled_fn = keychainEnabledForTest;
     for ([_]KeychainRead{ .blocking, .deferred }) |keychain_read| {
-        var state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, keychain_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, .stored, null, null, keychain_read, &.{});
+        var state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, .stored, null, null, keychain_read, &.{});
         defer state.deinit(alloc);
         try std.testing.expect(state.credential == null);
         if (keychain_read == .deferred and builtin.target.os.tag == .macos) {
@@ -1719,6 +1725,17 @@ test "interactive launch leaves a Keychain credential unresolved for the caller"
             try std.testing.expectEqual(credentials.FxLoginReadStatus.absent, state.fx_login_status);
         }
     }
+
+    var disabled_env = try TestEnv.install(alloc, &.{
+        .{ .key = "HOME", .value = home_root },
+        .{ .key = "FX_PROVIDER", .value = "" },
+        .{ .key = "FX_DISABLE_KEYCHAIN", .value = "1" },
+    });
+    defer disabled_env.deinit();
+    var state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, .stored, null, null, .deferred, &.{});
+    defer state.deinit(alloc);
+    try std.testing.expect(state.deferred_credential == null);
+    try std.testing.expectEqual(credentials.FxLoginReadStatus.absent, state.fx_login_status);
 }
 
 fn writeFixtureFile(dir: std.Io.Dir, sub_path: []const u8, text: []const u8) !void {

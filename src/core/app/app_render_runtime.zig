@@ -538,8 +538,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyThemeUpdate(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !void {
+            const needs_update = ui_render.themeNeedsUpdate(light, rgb);
             ui_render.noteTerminalMode(light);
-            if (!ui_render.themeNeedsUpdate(light, rgb)) return;
+            if (!needs_update) return;
             _ = try redrawInTheme(app, light, rgb);
         }
 
@@ -1043,7 +1044,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     false,
                 .skills_menu = if (comptime @hasField(App, "skills"))
-                    render_input.skillsMenuProjection(&app.skills)
+                    render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items)
                 else
                     .{},
                 .mcp_host_menu = if (comptime @hasField(App, "mcp")) .{
@@ -1060,19 +1061,21 @@ pub fn Runtime(comptime App: type) type {
                     app.slashRegistry(),
                     app.input_runtime.edit_state.input.items,
                 ),
-                .settings_menu = blk: {
-                    var projection = render_input.settingsMenuProjection(
+                .settings_menu = if (comptime @hasField(App, "model_cache"))
+                    render_input.settingsMenuWithModels(
+                        &app.input_runtime.settings_menu,
+                        settings_snapshot,
+                        &app.model_cache,
+                        app.input_runtime.edit_state.input.items,
+                    )
+                else
+                    render_input.settingsMenuProjection(
                         &app.input_runtime.settings_menu,
                         settings_snapshot,
                         app.input_runtime.edit_state.input.items,
-                    );
-                    if (comptime @hasField(App, "model_cache")) {
-                        projection.models = render_input.modelMenuProjection(&app.model_cache);
-                    }
-                    break :blk projection;
-                },
+                    ),
                 .model_menu = if (comptime @hasField(App, "model_cache"))
-                    render_input.modelMenuProjection(&app.model_cache)
+                    render_input.modelMenuProjection(&app.model_cache, app.input_runtime.edit_state.input.items)
                 else
                     .{},
                 .session_menu = if (comptime agents.hasAgentField(App, "session_persistence")) .{
@@ -1084,10 +1087,15 @@ pub fn Runtime(comptime App: type) type {
                     .scope = agent.session_persistence.session_picker.scope,
                     .selected_index = agent.session_persistence.session_picker.selected,
                     .window_start = agent.session_persistence.session_picker.window_start,
-                    .query = agent.session_persistence.session_picker.query(),
+                    .query = app.input_runtime.edit_state.input.items,
                     .now_ms = now_ms,
                     .selection_failure = agent.session_persistence.session_picker.selection_failure,
                     .opening_id = agent.session_persistence.session_picker_open.openingId(),
+                    .folder_question = if (agent.session_persistence.session_picker_open.question) |question| .{
+                        .folder = question.folder,
+                        .session_id = question.request.session_id,
+                        .refused = question.refused,
+                    } else null,
                     .rest_loading = agent.session_persistence.pickerListingRest(),
                     .marker_phase = shimmer_pos,
                 } else .{},
@@ -1200,7 +1208,13 @@ pub fn Runtime(comptime App: type) type {
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
             // Owed bytes go out as soon as the terminal takes bytes, before
             // and without any frame (`transcript_io.drainOwedBytes`).
-            if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) app.shell.drainOwedBytes(&app.metrics);
+            if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) try app.shell.drainOwedBytes(&app.metrics);
+            // At most one frame is in flight: while an in-flight frame tail is
+            // still owed, plan no new frame; changes coalesce into the next
+            // frame once the tail lands.
+            if (comptime @hasDecl(@TypeOf(app.shell), "hasOwedFrameBytes")) {
+                if (app.shell.hasOwedFrameBytes()) return;
+            }
             if (comptime @hasDecl(@TypeOf(app.shell), "sessionScrollbackHandoffPending")) {
                 if (app.shell.sessionScrollbackHandoffPending()) return;
             }
@@ -2397,7 +2411,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn skillsMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "skills")) return app.skills.menuVisible();
+            if (comptime @hasField(App, "skills")) return app.skills.menuVisible(app.input_runtime.edit_state.input.items);
             return false;
         }
 
@@ -2846,7 +2860,7 @@ fn promptTurnReservation(
         shell.fullTranscriptActive()) return .{};
     if (comptime @hasField(@TypeOf(app.*), "skills")) {
         if (comptime @hasDecl(@TypeOf(app.skills), "menuVisible")) {
-            if (app.skills.menuVisible()) return .{};
+            if (app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return .{};
         }
     }
 
@@ -7677,7 +7691,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
     try app.input_runtime.edit_state.input.appendSlice(alloc, "$pure");
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     app.skills.items = @constCast(&skills);
-    app.skills.openMenuWithQuery(.dollar, .{ .start = 0, .end = app.input_runtime.edit_state.input.items.len }, "pure");
+    app.skills.openMenuAt(.dollar, .{ .start = 0, .end = app.input_runtime.edit_state.input.items.len }, app.input_runtime.edit_state.input.items);
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
     try app.shell.writeTranscript(alloc, &app.metrics, "transcript stays visible behind the picker\n", true);
@@ -7758,7 +7772,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "transcript stays visible"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "background transcript update"));
 
-    app.skills.openMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
     app.shell.render_requests.request(.footer);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
@@ -8067,7 +8081,7 @@ test "core.app_render_runtime inline menus survive the VT size and resize matrix
         try app.input_runtime.textReplacementState().replace(alloc, "");
         switch (menu_case.kind) {
             .slash => try app.input_runtime.textReplacementState().replace(alloc, "/"),
-            .skills => app.skills.openMenu(),
+            .skills => app.skills.openMenu(app.input_runtime.edit_state.input.items),
             .settings => app.input_runtime.settings_menu.open(),
             .help => app.input_runtime.help_menu.open(),
             .sessions => app.agent().session_persistence.session_picker.active = true,
@@ -8293,7 +8307,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
     try app.input_runtime.edit_state.input.appendSlice(alloc, "$pure");
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     app.skills.items = @constCast(&skills);
-    app.skills.openMenuWithQuery(.dollar, .{ .start = 0, .end = app.input_runtime.edit_state.input.items.len }, "pure");
+    app.skills.openMenuAt(.dollar, .{ .start = 0, .end = app.input_runtime.edit_state.input.items.len }, app.input_runtime.edit_state.input.items);
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
     try app.shell.writeTranscript(alloc, &app.metrics, "transcript behind inline skills\n", true);
@@ -8310,7 +8324,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
 
     try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.file_approval, app.terminal.alternate_screen_owner);
     try std.testing.expectEqualStrings("$pure", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("pure", app.skills.menu.query());
+    try std.testing.expectEqualStrings("pure", app.skills.menu.query(app.input_runtime.edit_state.input.items));
 
     app.agent().approval_prompt.clear(alloc);
     app.shell.render_requests.request(.modal);
@@ -8319,7 +8333,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
 
     try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.none, app.terminal.alternate_screen_owner);
     try std.testing.expectEqualStrings("$pure", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("pure", app.skills.menu.query());
+    try std.testing.expectEqualStrings("pure", app.skills.menu.query(app.input_runtime.edit_state.input.items));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "skills   < All >"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "transcript behind inline skills"));
 
@@ -9329,7 +9343,7 @@ test "an approval screen larger than any one write a busy terminal takes still r
     try std.testing.expect(app.agent().worker.submitted_permission == null);
 
     tty.budget = std.math.maxInt(usize);
-    app.shell.drainOwedBytes(&app.metrics);
+    try app.shell.drainOwedBytes(&app.metrics);
     try std.testing.expectEqual(@as(usize, 0), app.shell.terminal_owed.len);
     const want = try readApprovalTestWire(alloc, whole_file);
     defer alloc.free(want);
@@ -9448,7 +9462,7 @@ fn busyTerminalRows(alloc: std.mem.Allocator, lead: usize, rows: usize, kind: Bu
     }
     app.shell.render_requests.request(.transcript);
     var frames: usize = 0;
-    while (app.shell.render_requests.hasPending() or app.shell.terminal_owed.len > 0) : (frames += 1) {
+    while (app.shell.render_requests.hasPending() or app.shell.hasOwedBytes()) : (frames += 1) {
         // The frames never finish when each one sends the whole band again.
         if (frames >= max_frames) return error.TestBusyRowsNeverFinished;
         tty.budget = budget;

@@ -361,23 +361,23 @@ fn fuzzFormatHttpErrorNotice(_: void, smith: *std.testing.Smith) anyerror!void {
 }
 
 test "an HTTP error notice stays bounded and terminal-safe on fuzzed error bodies" {
-    try std.testing.fuzz({}, fuzzFormatHttpErrorNotice, .{
-        .corpus = &(httpErrorSeeds(.{
-            \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
-            ,
-            \\{"error":{"message":"","param":{"message":"Restricted.","name":"AccessError"},"provider":"bedrock"}}
-            ,
-            \\{"error":{"code":"insufficient_quota","message":"\u001b]52;c;aGk=\u0007 sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"}}
-            ,
-            \\{"error":{"message":"No provider available. Provider: openai"}}
-            ,
-            \\{"error":[1,2,3]}
-            ,
-            "plain text \x1b[2J from a proxy",
-            "",
-            "\xff\x00{",
-        }, &http_error_seed_statuses) ++ @import("fuzz_corpus").http_error_notice.*),
-    });
+    const seeds = httpErrorSeeds(.{
+        \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
+        ,
+        \\{"error":{"message":"","param":{"message":"Restricted.","name":"AccessError"},"provider":"bedrock"}}
+        ,
+        \\{"error":{"code":"insufficient_quota","message":"\u001b]52;c;aGk=\u0007 sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"}}
+        ,
+        \\{"error":{"message":"No provider available. Provider: openai"}}
+        ,
+        \\{"error":[1,2,3]}
+        ,
+        "plain text \x1b[2J from a proxy",
+        "",
+        "\xff\x00{",
+    }, &http_error_seed_statuses);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzFormatHttpErrorNotice, &seeds);
+    try std.testing.fuzz({}, fuzzFormatHttpErrorNotice, .{ .corpus = &(seeds ++ @import("fuzz_corpus").http_error_notice.*) });
 }
 
 test "every saved input of the http_error_notice fuzz target starts with the length of the bytes it holds, within its buffer" {
@@ -453,23 +453,23 @@ fn fuzzFormatHttpDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
 }
 
 test "an HTTP diagnostic stays bounded and terminal-safe on fuzzed error bodies" {
-    try std.testing.fuzz({}, fuzzFormatHttpDiagnostic, .{
-        .corpus = &(httpErrorSeeds(.{
-            \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
-            ,
-            \\{"error":{"code":"invalid_request_error","message":"invalid_request_error","provider":"anthropic"}}
-            ,
-            \\{"error":{"param":{"name":"AI_APICallError","message":"\u009b31m upstream failed"}}}
-            ,
-            \\{"error":{"message":"api key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789 rejected"}}
-            ,
-            \\{"error":null}
-            ,
-            "<html>\x1b[2J 502 Bad Gateway</html>",
-            "",
-            "\xff\x00{",
-        }, &http_error_seed_statuses) ++ @import("fuzz_corpus").http_diagnostic.*),
-    });
+    const seeds = httpErrorSeeds(.{
+        \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
+        ,
+        \\{"error":{"code":"invalid_request_error","message":"invalid_request_error","provider":"anthropic"}}
+        ,
+        \\{"error":{"param":{"name":"AI_APICallError","message":"\u009b31m upstream failed"}}}
+        ,
+        \\{"error":{"message":"api key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789 rejected"}}
+        ,
+        \\{"error":null}
+        ,
+        "<html>\x1b[2J 502 Bad Gateway</html>",
+        "",
+        "\xff\x00{",
+    }, &http_error_seed_statuses);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzFormatHttpDiagnostic, &seeds);
+    try std.testing.fuzz({}, fuzzFormatHttpDiagnostic, .{ .corpus = &(seeds ++ @import("fuzz_corpus").http_diagnostic.*) });
 }
 
 test "every saved input of the http_diagnostic fuzz target starts with the length of the bytes it holds, within its buffer" {

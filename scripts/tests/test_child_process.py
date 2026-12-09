@@ -27,6 +27,7 @@ from unittest import mock
 
 from scripts import check_boundaries, check_unused_imports, child_process, fuzz_nightly, zig_facts
 from scripts.pgso import distributed
+from scripts.tests import process_state
 from scripts.zig_imports import display
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -113,13 +114,8 @@ def to_main(signum: int) -> None:
 
 def alive(pid: int) -> bool:
     """Whether `pid` runs. A zombie counts as gone, since some sandboxes have
-    no first process that reaps orphans."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.strip()
-    return state != "" and not state.startswith("Z")
+    no first process that reaps orphans (scripts/tests/process_state.py)."""
+    return process_state.running(pid)
 
 
 def gone(pid: int) -> bool:
