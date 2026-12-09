@@ -15,8 +15,8 @@
 //! the keys typed after it too; nothing lands inside a reply. The theme
 //! monitor holds a reply start through a stall of up to
 //! `packet_idle_timeout_ms`, then drops it with its rest (`holdsReplyStart`):
-//! a start that can only be a clipboard reply, and, while a request is open,
-//! any start of two bytes or more. A stall right after a reply's ESC, or after
+//! a start that no key shares, and, while a request is open, any start of two
+//! bytes or more. A stall right after a reply's ESC, or after
 //! `ESC [`, which start the Escape and arrow keys, is handled like any other
 //! partial terminal reply: after the monitor's short timeout those bytes reach
 //! fx as keys.
@@ -98,24 +98,31 @@ pub fn classifyReplyStart(candidate: []const u8) ReplyStart {
 }
 
 /// Whether a candidate that `classifyReplyStart` holds as pending can only be
-/// a clipboard reply: `ESC ] 55` or `ESC [ ? 55` and on. A shorter start may
-/// still be a key, such as Escape or Alt+], or another reply, such as OSC 52
-/// or the primary device attributes, so the theme monitor treats it like any
-/// other partial reply.
+/// a clipboard reply, so the theme monitor drops it when it stops matching:
+/// `ESC ] 55` and on, or a mode report through its `$`. A shorter start may
+/// still be a key, such as Escape or Alt+], or another reply, which the theme
+/// monitor reads like any other partial reply: OSC 52, the primary device
+/// attributes, or a cursor position report (`CSI ? row ; column ; page R`),
+/// which on row 55 starts `ESC [ ? 55 ;` and on row 5522 shares every byte
+/// of a mode report before the `$`.
 pub fn replyStartIsCertain(candidate: []const u8) bool {
     if (candidate.len >= 4 and std.mem.startsWith(u8, packet_prefix, candidate[0..4])) return true;
-    return candidate.len >= 5 and std.mem.startsWith(u8, mode_report_prefix, candidate[0..5]);
+    return candidate.len == mode_report_prefix.len + 2 and
+        std.mem.startsWith(u8, candidate, mode_report_prefix) and
+        candidate[candidate.len - 1] == '$';
 }
 
 /// Whether the theme monitor holds a partial clipboard reply through a stall
 /// of up to `packet_idle_timeout_ms`, then drops it, instead of typing it
-/// after its short timeout. A certain start is always held. While a request
-/// is open, `ESC ]`, `ESC [ ?`, and longer starts are held too, so Alt+]
-/// pressed then is lost. A lone ESC and `ESC [`, which start the Escape and
-/// arrow keys, are never held.
+/// after its short timeout. A certain start is always held, and so is
+/// `ESC [ ? 55` and on, which starts a mode report or a cursor position
+/// report and no key. While a request is open, `ESC ]`, `ESC [ ?`, and
+/// longer starts are held too, so Alt+] pressed then is lost. A lone ESC and
+/// `ESC [`, which start the Escape and arrow keys, are never held.
 pub fn holdsReplyStart(candidate: []const u8, request_open: bool) bool {
     if (classifyReplyStart(candidate) != .pending) return false;
     if (replyStartIsCertain(candidate)) return true;
+    if (candidate.len >= 5 and std.mem.startsWith(u8, mode_report_prefix, candidate[0..5])) return true;
     return request_open and candidate.len >= 2 and !std.mem.eql(u8, candidate, "\x1b[");
 }
 
@@ -504,7 +511,7 @@ pub const Reader = struct {
     }
 
     /// The theme monitor dropped the start of a reply that stalled for
-    /// `packet_idle_timeout_ms` (`replyStartIsCertain`). Its rest may still
+    /// `packet_idle_timeout_ms` (`holdsReplyStart`). Its rest may still
     /// come, so it is dropped like the rest of a stalled packet, and the open
     /// request ends (`tests/tla/clipboard_protocol/ClipboardRead.tla`
     /// StartTimeout).
@@ -1354,12 +1361,24 @@ test "classifyReplyStart leaves other terminal input alone" {
 }
 
 test "only a reply start that no key or other reply shares is certain" {
-    for ([_][]const u8{ "\x1b]55", "\x1b]5522", "\x1b[?55", "\x1b[?5522;2$" }) |start| {
+    for ([_][]const u8{ "\x1b]55", "\x1b]5522", "\x1b[?5522;2$" }) |start| {
         try testing.expect(replyStartIsCertain(start));
     }
     for ([_][]const u8{ "\x1b", "\x1b]", "\x1b]5", "\x1b[", "\x1b[?", "\x1b[?5" }) |start| {
         try testing.expect(!replyStartIsCertain(start));
     }
+    // A cursor position report for row 55, 552, or 5522 starts with these.
+    for ([_][]const u8{ "\x1b[?55", "\x1b[?552", "\x1b[?5522", "\x1b[?5522;", "\x1b[?5522;2" }) |start| {
+        try testing.expect(!replyStartIsCertain(start));
+    }
+}
+
+test "a reply start that a cursor position report shares is still held through a stall" {
+    for ([_][]const u8{ "\x1b[?55", "\x1b[?552", "\x1b[?5522", "\x1b[?5522;", "\x1b[?5522;2" }) |start| {
+        try testing.expect(holdsReplyStart(start, false));
+        try testing.expect(holdsReplyStart(start, true));
+    }
+    try testing.expect(!holdsReplyStart("\x1b[?5", false));
 }
 
 test "a clipboard reply start is held while a request is open, unless a key starts it" {
