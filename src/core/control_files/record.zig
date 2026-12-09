@@ -49,7 +49,22 @@ pub fn readAccepted(arena: std.mem.Allocator, record_folder: []const u8) std.mem
     var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow) catch return null;
     defer file.close(io_mod.getIo());
     const bytes = io_mod.readFileToEnd(arena, &file, max_record_bytes) catch return null;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return null;
+    const parsed = (try parseAccepted(arena, bytes)) orelse return null;
+    return parsed.accepted;
+}
+
+/// A record's text read back: the entries, and the profile a live run's answer names (`live_answer.zig`).
+pub const Parsed = struct {
+    accepted: Accepted,
+    profile: ?[]const u8 = null,
+};
+
+/// Reads a record's text, or null when it is not one. All memory belongs to `arena`.
+pub fn parseAccepted(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!?Parsed {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     if (parsed != .object) return null;
     const version = parsed.object.get("version") orelse return null;
     if (version != .integer or version.integer != record_version) return null;
@@ -60,7 +75,11 @@ pub fn readAccepted(arena: std.mem.Allocator, record_folder: []const u8) std.mem
         const list = by_item.object.get(@tagName(item)) orelse continue;
         accepted[index] = (try readEntries(arena, list)) orelse return null;
     }
-    return accepted;
+    const profile: ?[]const u8 = if (parsed.object.get("profile")) |value| switch (value) {
+        .string => |text| text,
+        else => return null,
+    } else null;
+    return .{ .accepted = accepted, .profile = profile };
 }
 
 fn readEntries(arena: std.mem.Allocator, list: std.json.Value) std.mem.Allocator.Error!?[]const observe.Entry {
@@ -89,10 +108,26 @@ fn readEntries(arena: std.mem.Allocator, list: std.json.Value) std.mem.Allocator
 
 /// Saves the accepted entries of every item.
 pub fn writeAccepted(alloc: std.mem.Allocator, record_folder: []const u8, accepted: []const ?[]const observe.Entry) !void {
+    const text = try encodeAccepted(alloc, accepted, null);
+    defer alloc.free(text);
+    try ensurePrivateDir(record_folder);
+    const path = try std.Io.Dir.path.join(alloc, &.{ record_folder, accepted_name });
+    defer alloc.free(path);
+    try writePrivateFile(alloc, path, text);
+}
+
+/// The record's text for `accepted`, naming `profile` when it is set, as a live run's answer does. The caller owns it.
+pub fn encodeAccepted(alloc: std.mem.Allocator, accepted: []const ?[]const observe.Entry, profile: ?[]const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const w = &out.writer;
-    try w.print("{{\"version\":{d},\"items\":{{", .{record_version});
+    try w.print("{{\"version\":{d},", .{record_version});
+    if (profile) |root| {
+        try w.writeAll("\"profile\":");
+        try std.json.Stringify.value(root, .{}, w);
+        try w.writeByte(',');
+    }
+    try w.writeAll("\"items\":{");
     var first_item = true;
     for (items.all, accepted) |item, maybe_entries| {
         const entries = maybe_entries orelse continue;
@@ -110,10 +145,7 @@ pub fn writeAccepted(alloc: std.mem.Allocator, record_folder: []const u8, accept
         try w.writeByte(']');
     }
     try w.writeAll("}}\n");
-    try ensurePrivateDir(record_folder);
-    const path = try std.Io.Dir.path.join(alloc, &.{ record_folder, accepted_name });
-    defer alloc.free(path);
-    try writePrivateFile(alloc, path, out.written());
+    return out.toOwnedSlice();
 }
 
 /// The marker of run `id`. The caller owns the result.

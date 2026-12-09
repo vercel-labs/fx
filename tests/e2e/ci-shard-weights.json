@@ -103,5 +103,6 @@
   { "file": "agent-profile-escalation.test.ts", "weight": 1 },
   { "file": "control-files.test.ts", "weight": 65 },
   { "file": "tui-control-files.test.ts", "weight": 60 },
-  { "file": "control-files-startup.test.ts", "weight": 12 }
+  { "file": "control-files-startup.test.ts", "weight": 12 },
+  { "file": "control-files-peers.test.ts", "weight": 15 }
 ]

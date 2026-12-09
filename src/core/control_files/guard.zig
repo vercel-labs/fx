@@ -18,6 +18,8 @@ const put_back = @import("put_back.zig");
 const meet = @import("meet.zig");
 const record = @import("record.zig");
 const run_id = @import("run_id.zig");
+const live_runs = @import("live_runs.zig");
+const live_answer = @import("live_answer.zig");
 
 const Allocator = std.mem.Allocator;
 const Item = items.Item;
@@ -111,6 +113,8 @@ const Slot = struct {
     /// `path` with its folder resolved, as a loader that resolved its own folder names it.
     real_path: []u8,
     accepted: ?observe.Observation = null,
+    /// Bumped each time `accepted` is set, so a run publishes its answer again only when one changed.
+    accepted_changes: u64 = 0,
     state: State = .accepted,
     /// What fx found while the item is held or asked about, so the same change is reported once.
     pending: ?observe.Observation = null,
@@ -160,6 +164,7 @@ const Slot = struct {
     fn replaceAccepted(self: *Slot, value: observe.Observation) void {
         if (self.accepted) |*old| old.deinit();
         self.accepted = value;
+        self.accepted_changes +%= 1;
     }
 
     fn clearUncertain(self: *Slot) void {
@@ -183,6 +188,14 @@ pub const Config = struct {
     profile_root: []const u8,
     home: []const u8,
     fx_home_set: bool = false,
+    /// Tests only: the start does not look for other live runs, as one unit test process holds many guards.
+    alone: bool = false,
+};
+
+/// Why a start that found an older live run of its profile did not take its answer, and which run it asked.
+pub const UnsurePeer = struct {
+    pid: std.posix.pid_t,
+    why: live_answer.Unsure,
 };
 
 /// Agent tool steps begun in this process. A step bumps it before it runs.
@@ -267,6 +280,16 @@ pub const Guard = struct {
     kept: std.ArrayList(Notice) = .empty,
     /// The items those checks changed, for the next `check` to report.
     kept_reapply: items.AppliedSet = .empty,
+    /// The profile root as a real path, which a live run's answer names. Owned.
+    profile_real: []u8,
+    /// What this run answers a run that starts beside it: the accepted state after the last look.
+    published: live_answer.Published = .{},
+    /// The slots' `accepted_changes` when the answer was last published; null before the first.
+    published_changes: ?u64 = null,
+    server: ?*live_answer.Server = null,
+    /// The start found an older live run of this profile and could not take its answer: every item was compared with
+    /// nothing accepted (`tests/tla/control_files/AskLiveRun.tla` ask-mutant-unsure-uses-disk).
+    unsure_peer: ?UnsurePeer = null,
 
     pub fn init(gpa: Allocator, config: Config) !*Guard {
         const self = try gpa.create(Guard);
@@ -277,6 +300,8 @@ pub const Guard = struct {
         errdefer gpa.free(home);
         const record_folder = try record.folder(gpa, profile_root);
         errdefer gpa.free(record_folder);
+        const profile_real = io_mod.realpathAlloc(gpa, profile_root) catch try gpa.dupe(u8, profile_root);
+        errdefer gpa.free(profile_real);
         var slots: [item_count]Slot = undefined;
         var made: usize = 0;
         errdefer for (slots[0..made]) |*slot| slot.deinit(gpa);
@@ -295,6 +320,7 @@ pub const Guard = struct {
             .slots = slots,
             .run = run_id.current(),
             .kept_notices = .init(gpa),
+            .profile_real = profile_real,
         };
         self.config.profile_root = profile_root;
         self.config.home = home;
@@ -304,6 +330,9 @@ pub const Guard = struct {
     /// Ends the guard. A run with no agent-owned process alive is a clean exit: its marker goes.
     pub fn deinit(self: *Guard) void {
         const gpa = self.gpa;
+        // First, so no run that starts now takes this run's answer while it ends.
+        if (self.server) |server| server.stop();
+        self.server = null;
         if (self.started) {
             // The exit is clean only when no agent process lives and every file is as accepted: a change fx did not
             // see yet makes the next start ask (`tests/tla/control_files/ControlGuard.tla` mutant-stop-no-compare).
@@ -319,6 +348,8 @@ pub const Guard = struct {
         self.forgetUnverifiedMods();
         self.unverified_mods.deinit(gpa);
         self.kept_notices.deinit();
+        self.published.deinit(gpa);
+        gpa.free(self.profile_real);
         gpa.free(self.record_folder);
         gpa.free(self.home);
         gpa.free(self.profile_root);
@@ -409,6 +440,7 @@ pub const Guard = struct {
         if (result.change == .none or (result.change == .narrows and action == .accept)) {
             slot.replaceAccepted(now);
             self.record_dirty = true;
+            self.publish();
             if (result.change == .narrows) {
                 noteNarrowingTaken(item, result.changed_keys);
                 var out: Collector = .{ .arena = arena };
@@ -451,11 +483,14 @@ pub const Guard = struct {
         for (&self.slots) |*slot| {
             if (slot.accepted != null) continue;
             slot.accepted = .{ .arena = .init(self.gpa), .complete = false };
+            slot.accepted_changes +%= 1;
             slot.state = .held;
         }
+        self.publish();
     }
 
     fn checkLocked(self: *Guard, arena: Allocator, out: *Collector) !void {
+        defer self.publish();
         defer self.markIfHeld();
         defer self.noteBlockedActions();
         if (!self.started) {
@@ -519,15 +554,24 @@ pub const Guard = struct {
         self.started = true;
         self.seen_steps = agent_steps.load(.seq_cst);
         self.seen_child_starts = process_group.agentChildStarts();
-        // The start only reads the other runs' markers; its own waits for its first agent step. A run that lives and
-        // has acted has its marker by then, so a nested fx in its agent's terminal sees it here.
+        // Another live run of this profile is found in the OS's process list, never by a file, and asked what the
+        // person accepted; a run with no older live run reads the record (`tests/tla/control_files/AskLiveRun.tla`).
+        const peer = try self.askOlderRun(arena);
+        // The markers only say whether a run ended uncleanly; this run's own waits for its first agent step.
         const past = if (!folderExists(self.record_folder)) record.PastRuns{} else record.pastRuns(self.gpa, self.record_folder, null, false) catch record.PastRuns{ .unclean = true };
         self.unclean_past = past.unclean;
-        self.secondary = past.peers;
-        const saved = try record.readAccepted(arena, self.record_folder);
+        const peer_lives = peer != .none;
+        self.secondary = past.peers or peer_lives;
+        // A run that has an older live run never takes the record as the person's: any process can write it
+        // (ask-mutant-b-reads-record). With no answer, nothing counts as accepted, so every grant waits for the person.
+        const saved: ?record.Accepted = switch (peer) {
+            .none => try record.readAccepted(arena, self.record_folder),
+            .answer => |accepted| accepted,
+            .unsure => @as(record.Accepted, @splat(&.{})),
+        };
         // A change found while another run lives may be its agent's, not yet put back: it is not a clean window
         // (`tests/tla/control_files/RecordWriter.tla` writer-mutant-no-peer-asks).
-        const window: plan.Window = if (past.unclean or past.peers) .after_unclean_exit else .after_clean_exit;
+        const window: plan.Window = if (past.unclean or past.peers or peer_lives) .after_unclean_exit else .after_clean_exit;
         self.start_window = window;
         self.start_steps = self.seen_steps;
         self.start_child_starts = self.seen_child_starts;
@@ -577,6 +621,79 @@ pub const Guard = struct {
         self.forgetPastIfAnswered();
         // Saved with the marker, at the first agent step.
         if (differs) self.record_dirty = true;
+    }
+
+    const PeerFound = union(enum) {
+        /// No older run of this profile lives.
+        none,
+        /// The oldest live run's accepted state, every item present.
+        answer: record.Accepted,
+        unsure,
+    };
+
+    /// Asks the oldest live run of this profile that started before this one. Runs that end before fx reaches them
+    /// are passed over; one that lives and gives no answer fx can take makes the start unsure, and a younger run is
+    /// never asked in its place, since the agent can start one (ask-mutant-asks-youngest). At most
+    /// `live_answer.ask_deadline_ms` in all (`RULES.md` R2.3).
+    fn askOlderRun(self: *Guard, arena: Allocator) !PeerFound {
+        if (self.config.alone) return .none;
+        const older = live_runs.olderRuns(arena, self.profile_root, self.run) catch |err| {
+            // fx cannot read the process list, so it cannot know that no run lives.
+            debug_trace.logf("control_files", "process list not read err={s}: the start is unsure", .{@errorName(err)});
+            self.unsure_peer = .{ .pid = 0, .why = .no_answer };
+            return .unsure;
+        };
+        const deadline = std.Io.Clock.awake.now(io_mod.getIo()).toMilliseconds() + live_answer.ask_deadline_ms;
+        for (older) |run| {
+            switch (try live_answer.ask(arena, run, self.profile_real, deadline)) {
+                .gone => continue,
+                .answer => |found| {
+                    var accepted = found;
+                    // An item the answer leaves out has nothing accepted, so the disk's version of it is asked.
+                    for (&accepted) |*entries| if (entries.* == null) {
+                        entries.* = &.{};
+                    };
+                    debug_trace.logf("control_files", "start took the accepted state of live run pid={d}", .{run.pid});
+                    return .{ .answer = accepted };
+                },
+                .unsure => |why| {
+                    debug_trace.logf("control_files", "live run pid={d} gave no answer fx takes why={s}: the start is unsure", .{ run.pid, @tagName(why) });
+                    self.unsure_peer = .{ .pid = run.pid, .why = why };
+                    return .unsure;
+                },
+            }
+        }
+        return .none;
+    }
+
+    /// Publishes the accepted state that this run answers with: what its loaders use, every item. Called with the
+    /// guard's lock held, after each look and answer.
+    fn publish(self: *Guard) void {
+        // A check that changed nothing publishes nothing, so it stays as cheap as before (`RULES.md` R2.2).
+        var changes: u64 = 0;
+        for (self.slots) |slot| changes +%= slot.accepted_changes;
+        if (self.published_changes) |last| if (last == changes) return;
+        var lists: [item_count]?[]const observe.Entry = @splat(null);
+        for (self.slots, 0..) |slot, index| {
+            lists[index] = if (slot.accepted) |accepted| accepted.entries else &.{};
+        }
+        const bytes = record.encodeAccepted(self.gpa, &lists, self.profile_real) catch |err| {
+            // The last answer stays; a run that asks it compares the disk with that older state and asks.
+            debug_trace.logf("control_files", "live run answer not updated err={s}", .{@errorName(err)});
+            return;
+        };
+        self.published.set(self.gpa, bytes);
+        self.published_changes = changes;
+    }
+
+    /// Starts answering runs that start beside this one. Called once, after the first look.
+    pub fn serve(self: *Guard) void {
+        if (self.config.alone or self.server != null) return;
+        self.server = live_answer.Server.start(self.gpa, self.run, &self.published) catch |err| blk: {
+            // A run that starts beside this one then gets no answer and asks the person.
+            debug_trace.logf("control_files", "live run socket not served err={s}", .{@errorName(err)});
+            break :blk null;
+        };
     }
 
     /// The mod links as they are, each with the tree digest the record has for it while it points to the same tree:
@@ -887,6 +1004,7 @@ pub const Guard = struct {
     pub fn answer(self: *Guard, arena: Allocator, id: u32, keep: bool) !Outcome {
         self.lock();
         defer self.unlock();
+        defer self.publish();
         var out: Collector = .{ .arena = arena };
         for (items.all, 0..) |item, index| {
             const slot = &self.slots[index];
@@ -1456,9 +1574,20 @@ const Collector = struct {
         return self.arena.print("{f} in {s}", .{ text_utils.terminalSafe(try std.mem.join(self.arena, ", ", changed_keys)), file });
     }
 
+    /// Why the start could not take the accepted state from the other live run, in words, or null when it took it.
+    fn unsureCause(self: *Collector, guard: *Guard) !?[]const u8 {
+        const unsure = guard.unsure_peer orelse return null;
+        if (unsure.pid == 0) return "fx could not read the list of running programs, so it cannot tell whether another fx run on this profile holds what you accepted";
+        return try self.arena.print("fx could not ask the other fx run on this profile (pid {d}) what you accepted", .{unsure.pid});
+    }
+
     /// Where no one can answer, at a start that could not tell who changed `item`.
     fn addUncertain(self: *Collector, guard: *Guard, item: Item, changed_keys: []const []const u8) !void {
-        const text = try self.arena.print("{s} changed while fx could not tell who changed it, so fx uses only what both versions allow until you choose. The file stays as it is. Run fx in a terminal to choose.", .{try self.subject(guard, item, changed_keys)});
+        const subject_text = try self.subject(guard, item, changed_keys);
+        const text = if (try self.unsureCause(guard)) |cause|
+            try self.arena.print("{s}: {s}, so fx uses none of what it grants until you choose. The file stays as it is. Run fx in a terminal to choose.", .{ subject_text, cause })
+        else
+            try self.arena.print("{s} changed while fx could not tell who changed it, so fx uses only what both versions allow until you choose. The file stays as it is. Run fx in a terminal to choose.", .{subject_text});
         try self.append(guard, .ignored, item, changed_keys, null, text);
     }
 
@@ -1518,12 +1647,14 @@ const Collector = struct {
     /// and every action waits for the person.
     fn addBlocked(self: *Collector, guard: *Guard, item: Item) !void {
         const file = try guard.shown(self.arena, guard.slots[@backingInt(item)].path);
+        const cause = if (try self.unsureCause(guard)) |text| try self.arena.print(": {s}", .{text}) else " changed while fx could not tell who changed it";
         try self.notices.append(self.arena, .{
             .action = .held,
             .item = item,
             .file = guard.slots[@backingInt(item)].path,
-            .text = try self.arena.print("{f} changed while fx could not tell who changed it. Until you decide, fx {s} and asks you before every action; where no one can answer, actions do not run. {s}", .{
+            .text = try self.arena.print("{f}{s}. Until you decide, fx {s} and asks you before every action; where no one can answer, actions do not run. {s}", .{
                 text_utils.terminalSafe(file),
+                cause,
                 // No sandbox config runs commands on this machine, so the sandbox's hold refuses every command.
                 if (item == .sandbox) "runs no shell command" else "runs none of its hooks",
                 if (guard.config.surface.personAnswers()) "Answer its question to decide." else "Run fx in a terminal to decide.",
@@ -1551,6 +1682,11 @@ const Collector = struct {
         const file = try guard.shown(self.arena, guard.slots[@backingInt(item)].path);
         if (guard.slots[@backingInt(item)].uncertain != null) {
             const what = if (changed_keys.len == 0) "" else try self.arena.print(": {f}", .{text_utils.terminalSafe(try std.mem.join(self.arena, ", ", changed_keys))});
+            if (try self.unsureCause(guard)) |cause| {
+                const label = try self.arena.print("{s}{s}. {s}, so until you choose, fx uses none of what it grants. Keep the file as it is now? If not, fx goes on that way for this run and asks again at the next start; the file stays as it is.", .{ file, what, cause });
+                try self.questions.append(self.arena, .{ .id = id, .item = item, .label = label, .uncertain = true });
+                return;
+            }
             const label = try self.arena.print("{s} changed while fx could not tell who changed it{s}. Until you choose, fx uses only what both versions allow. Keep the new version? If not, fx goes on that way for this run and asks again at the next start; the file stays as it is.", .{ file, what });
             try self.questions.append(self.arena, .{ .id = id, .item = item, .label = label, .uncertain = true });
             return;

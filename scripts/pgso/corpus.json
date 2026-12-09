@@ -166,6 +166,7 @@
     {"name": "verify-agent-profile-escalation", "argv": ["bun", "test", "--max-concurrency", "1", "./agent-profile-escalation.test.ts"], "test_file": "agent-profile-escalation.test.ts", "requires_tmux": false},
     {"name": "verify-control-files", "argv": ["bun", "test", "--max-concurrency", "1", "./control-files.test.ts"], "test_file": "control-files.test.ts", "requires_tmux": false},
     {"name": "verify-tui-control-files", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-control-files.test.ts"], "test_file": "tui-control-files.test.ts", "requires_tmux": true},
-    {"name": "verify-control-files-startup", "argv": ["bun", "test", "--max-concurrency", "1", "./control-files-startup.test.ts"], "test_file": "control-files-startup.test.ts", "requires_tmux": true}
+    {"name": "verify-control-files-startup", "argv": ["bun", "test", "--max-concurrency", "1", "./control-files-startup.test.ts"], "test_file": "control-files-startup.test.ts", "requires_tmux": true},
+    {"name": "verify-control-files-peers", "argv": ["bun", "test", "--max-concurrency", "1", "./control-files-peers.test.ts"], "test_file": "control-files-peers.test.ts", "requires_tmux": false}
   ]
 }

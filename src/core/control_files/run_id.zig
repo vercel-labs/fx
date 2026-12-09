@@ -72,7 +72,8 @@ fn linuxStart(pid: std.posix.pid_t) ?u64 {
     return parseLinuxStat(text);
 }
 
-fn parseLinuxStat(text: []const u8) ?u64 {
+/// The start time in a `/proc/<pid>/stat` text.
+pub fn parseLinuxStat(text: []const u8) ?u64 {
     const close = std.mem.findScalarLast(u8, text, ')') orelse return null;
     var fields = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
     var number: usize = 3;

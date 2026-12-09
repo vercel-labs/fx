@@ -1,7 +1,8 @@
 #!/bin/sh
 # Model-check the control-file guard with TLC and require each config's
-# verdict: ControlGuard.tla (one fx run) and RecordWriter.tla (several runs
-# sharing the record). Each header names the code it follows.
+# verdict: ControlGuard.tla (one fx run), RecordWriter.tla (several runs
+# sharing the record), and AskLiveRun.tla (a start that asks a live run).
+# Each header names the code it follows.
 #
 # design.cfg is the guard as the code builds it and must pass every rule.
 # current-today.cfg is fx with no guard and must break NoAgentGrantHonored.
@@ -93,6 +94,22 @@
 #                     run's marker alive                                  NoAgentGrantHonored
 #   no-lock           no writer.lock at start or at the claim             OneWriter
 #
+# AskLiveRun.tla is how a starting run learns what a live run of its profile
+# accepted: from the OS process table and the live run's socket, never a file.
+# ask-design.cfg must pass. ask-gap-writer-killed checks the stricter rule that
+# holds even after the oldest run died, and must break NoForgedGrant: the gap
+# of a killed writer. Each ask-mutant-* config plants one defect:
+#
+#   b-reads-record     a run with an older live run reads accepted.json       NoForgedGrantWhileWriterLives
+#   b-trusts-any-peer  the kernel's peer pid is not checked                   NoForgedGrantWhileWriterLives
+#   peer-by-marker     runs are found from markers, so a run with no marker
+#                      yet is missed (F-2)                                    NoForgedGrantWhileWriterLives
+#   asks-youngest      the youngest older run is asked, which the agent can
+#                      start                                                  NoForgedGrantWhileWriterLives
+#   unsure-uses-disk   a start that could not ask uses the disk               NoForgedGrantWhileWriterLives
+#   no-start-recheck   the chosen run's start time is not checked again after
+#                      the answer, so a pid that died and came back counts    AnswerFromChosenRun
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -145,4 +162,12 @@ RecordWriter writer-mutant-no-peer-rules NoAgentGrantHonored
 RecordWriter writer-mutant-no-claim-check RecordOnlyFromWriter
 RecordWriter writer-mutant-pid-only NoAgentGrantHonored
 RecordWriter writer-mutant-no-lock OneWriter
+AskLiveRun ask-design -
+AskLiveRun ask-gap-writer-killed NoForgedGrant
+AskLiveRun ask-mutant-b-reads-record NoForgedGrantWhileWriterLives
+AskLiveRun ask-mutant-b-trusts-any-peer NoForgedGrantWhileWriterLives
+AskLiveRun ask-mutant-peer-by-marker NoForgedGrantWhileWriterLives
+AskLiveRun ask-mutant-asks-youngest NoForgedGrantWhileWriterLives
+AskLiveRun ask-mutant-unsure-uses-disk NoForgedGrantWhileWriterLives
+AskLiveRun ask-mutant-no-start-recheck AnswerFromChosenRun
 VERDICTS

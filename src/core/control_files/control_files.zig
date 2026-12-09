@@ -142,6 +142,8 @@ pub fn start(gpa: std.mem.Allocator, surface: Surface, writers: Writers, home_ov
         debug_trace.logf("control_files", "first look failed err={s}: unread items held", .{@errorName(err)});
         guard.failClosed();
     };
+    // From now on a run that starts beside this one asks it what the person accepted, never the record.
+    guard.serve();
     current.store(guard, .release);
     process_group.setAgentChildrenGone(checkAtReap);
 }
@@ -423,6 +425,8 @@ test {
     _ = @import("run_id.zig");
     _ = @import("put_back.zig");
     _ = @import("guard.zig");
+    _ = @import("live_runs.zig");
+    _ = @import("live_answer.zig");
 }
 
 test "control files are classified under the profile and home folders, and other paths are free" {
