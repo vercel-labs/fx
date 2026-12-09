@@ -982,18 +982,25 @@ fn sgrParameterValue(group: []const u8) u16 {
 }
 
 /// Appends the SGR sequences in `trailing`, the sequences a cut takes off a
-/// row's end, that only end styles (`sgrEndsStyles`). They end what the text
-/// before them drew, so they stay, and the indent or the omission marker
-/// after them draws outside that style; the others open for text the cut
-/// leaves out (FXC-3392). The zero-width marks among them go too, and the
-/// ends after a mark still stay; the first character that draws ends the
-/// scan.
-pub fn appendStyleEnds(alloc: Allocator, out: *std.ArrayList(u8), trailing: []const u8) !void {
+/// row's end, that only end styles (`sgrEndsStyles`). They end what `kept`,
+/// the text the cut keeps on the row, drew, so they stay, and the indent or
+/// the omission marker after them draws outside that style; the others open
+/// for text the cut leaves out (FXC-3392). When `kept` draws no column, an
+/// end would end the caller's own style instead, so none stays. The
+/// zero-width marks among them go too, and the ends after a mark still stay;
+/// the first character that draws ends the scan, and so does a line break or
+/// a tab, which moves the cursor as a character does, so the ends after it
+/// are for the text after it. `kept` can be the end of `out`'s own items:
+/// it is read before anything is appended.
+pub fn appendStyleEnds(alloc: Allocator, out: *std.ArrayList(u8), kept: []const u8, trailing: []const u8) !void {
+    if (display_width.visibleWidthIgnoringAnsi(kept) == 0) return;
     var index: usize = 0;
     while (index < trailing.len) {
         if (trailing[index] != 0x1b) {
+            // The marks end at the next sequence, so a line break or a tab
+            // among them is outside every sequence.
             const marks_end = display_width.zeroWidthMarksEnd(trailing, index);
-            if (marks_end == index) return;
+            if (marks_end == index or std.mem.findAny(u8, trailing[index..marks_end], "\r\n\t") != null) return;
             index = marks_end;
             continue;
         }
@@ -1293,16 +1300,10 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
         return out.toOwnedSlice(alloc);
     }
 
-    // The style ends come from the rest of the line after the row's text,
-    // not only from the row: the scan ends a row before an opener at the
-    // cut, so a style end right after that opener is past the row. The scan
-    // stops at a line break or a tab, whose style ends belong to the text
-    // after them.
-    if (has_text) {
-        const tail_start = first.next + second_text.len;
-        const tail_end = std.mem.findAnyPos(u8, text, tail_start, "\r\n\t") orelse text.len;
-        try appendStyleEnds(alloc, &out, text[tail_start..tail_end]);
-    }
+    // The style ends come from the text after the row's text, not only from
+    // the row: the scan ends a row before an opener at the cut, so a style
+    // end right after that opener is past the row.
+    try appendStyleEnds(alloc, &out, second_text, text[first.next + second_text.len ..]);
     // A link that the cut leaves open would take in the marker and whatever
     // the terminal draws after it, so it closes first.
     if (has_text) updateNoticeHyperlinkState(second_text, &link);
@@ -1347,7 +1348,7 @@ pub fn formatCompactCommandStatus(
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, prefix);
-    try appendStyleEnds(alloc, &out, line[prefix.len..]);
+    try appendStyleEnds(alloc, &out, prefix, line[prefix.len..]);
     // A link that the cut leaves open would take in the marker and whatever
     // the terminal draws after it, so it closes first.
     var link: ?[]const u8 = null;
@@ -6099,7 +6100,7 @@ test "compact tool status closes a link that its cut leaves open before the mark
 
 /// Feeds `bytes`, rows that end with a line feed, into a grid of `cols` and
 /// `rows`, and checks whether every cell of the omission marker, the dots or
-/// the ellipsis, is plain: not bold, not italic, in the default foreground.
+/// the ellipsis, is plain: in no style, no color, and no link.
 fn expectToolStatusMarkerPlain(bytes: []const u8, cols: u16, rows: u16, plain: bool) !void {
     const alloc = std.testing.allocator;
     const fed = try std.mem.replaceOwned(u8, alloc, bytes, "\n", "\r\n");
@@ -6112,10 +6113,26 @@ fn expectToolStatusMarkerPlain(bytes: []const u8, cols: u16, rows: u16, plain: b
         const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
         if (cell.codepoint != '.' and cell.codepoint != 0x2026) continue;
         marker_cells += 1;
-        const style = cell.style;
-        try std.testing.expectEqual(plain, !style.flags.bold and !style.flags.italic and style.fg.eql(.default));
+        try std.testing.expectEqual(plain, cell.style.eql(.{}));
     };
     try std.testing.expect(marker_cells > 0);
+}
+
+/// Texts whose style, of each kind a cell can draw, ends right after `kept`,
+/// where the cut falls, so the marker after them draws plain. `between`
+/// comes before the end: the space where the row breaks, or an opener for
+/// the text the cut leaves out.
+fn styleEndsBeforeCut(comptime kept: []const u8, comptime between: []const u8) [7][]const u8 {
+    const rest = "bbbbbbbb";
+    return .{
+        "\x1b[2m" ++ kept ++ between ++ "\x1b[22m" ++ rest,
+        "\x1b[4m" ++ kept ++ between ++ "\x1b[24m" ++ rest,
+        "\x1b[7m" ++ kept ++ between ++ "\x1b[27m" ++ rest,
+        "\x1b[9m" ++ kept ++ between ++ "\x1b[29m" ++ rest,
+        "\x1b[48;5;75m" ++ kept ++ between ++ "\x1b[49m" ++ rest,
+        "\x1b[38;2;1;2;3m\x1b[48;5;1m" ++ kept ++ between ++ "\x1b[0m" ++ rest,
+        "\x1b]8;;https://fx.sh\x1b\\" ++ kept ++ between ++ "\x1b]8;;\x1b\\" ++ rest,
+    };
 }
 
 test "tool status cuts keep the style ends right before their marker" {
@@ -6138,16 +6155,64 @@ test "tool status cuts keep the style ends right before their marker" {
         defer alloc.free(out);
         try expectToolStatusMarkerPlain(out, 11, 2, case.plain);
     }
+    // From #5168's deep review (FXC-3631): each style a cell draws, and a
+    // link, ends before the marker too.
+    for (styleEndsBeforeCut("aaaaaa", "") ++ styleEndsBeforeCut("aaaa", " ")) |second| {
+        const text = try std.mem.concat(alloc, u8, &.{ "first\n", second });
+        defer alloc.free(text);
+        errdefer std.debug.print("preview of {any}\n", .{text});
+        const out = try formatToolStatusPreview(alloc, text, 11);
+        defer alloc.free(out);
+        try expectToolStatusMarkerPlain(out, 11, 2, true);
+    }
     for ([_]Case{
         .{ .text = "\x1b[1mabcde\x1b[22mfghij", .plain = true },
         .{ .text = "\x1b[38;5;75mab\x1b[39m\ncd", .plain = true },
         .{ .text = "\x1b[3mabcde\x1b[4m\u{0301}\x1b[23;24mfghij", .plain = true },
         .{ .text = "\x1b[1mabcdefghij", .plain = false },
+        // From #5168's deep review (FXC-3631): an opener for the text the
+        // cut leaves out, right before the end, stays out with that text.
+        .{ .text = "\x1b[1mabcde\x1b[38;5;75m\x1b[22mfghij", .plain = true },
+        .{ .text = "\x1b[1mabcde\x1b]8;;https://fx.sh\x1b\\\x1b[22mfghij\x1b]8;;\x1b\\", .plain = true },
+        // From #5258's deep review (FXC-3631): a tab draws, so the end after
+        // it is for the text after it, and the marker keeps the style.
+        .{ .text = "\x1b[1mabcde\x1b[4m\t\x1b[22mfghij", .plain = false },
     }) |case| {
         errdefer std.debug.print("compact row of {any}\n", .{case.text});
         const out = try formatCompactCommandStatus(alloc, case.text, 6);
         defer alloc.free(out);
         try expectToolStatusMarkerPlain(out, 6, 1, case.plain);
+    }
+    for (styleEndsBeforeCut("aaaaa", "") ++ styleEndsBeforeCut("aaaaa", "\x1b[1m")) |text| {
+        errdefer std.debug.print("compact row of {any}\n", .{text});
+        const out = try formatCompactCommandStatus(alloc, text, 6);
+        defer alloc.free(out);
+        try expectToolStatusMarkerPlain(out, 6, 1, true);
+    }
+}
+
+test "a tool row cut that draws nothing keeps no style end of its text" {
+    // From #5168's deep review (FXC-3631): with no column drawn, the text
+    // opened no style for an end to end, so the end ended the row's own
+    // style, and the marker drew outside it.
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16 };
+    for ([_]Case{
+        .{ .text = "\x1b[39mhello", .cols = 1 },
+        .{ .text = "\x1b[0m\u{6f22}ab", .cols = 2 },
+    }) |case| {
+        const out = try formatCompactCommandStatus(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("\u{2026}", out);
+        // The marker draws in the row's own color.
+        const fed = try std.mem.concat(alloc, u8, &.{ "\x1b[38;5;3m", out });
+        defer alloc.free(fed);
+        var grid = try vt_emulator.Grid.init(alloc, case.cols, 1);
+        defer grid.deinit();
+        try grid.feed(fed);
+        const marker = grid.cellAt(1, 1).?;
+        try std.testing.expectEqual(@as(u21, 0x2026), marker.codepoint);
+        try std.testing.expect(marker.style.eql(.{ .fg = .{ .indexed = 3 } }));
     }
 }
 
@@ -6166,6 +6231,16 @@ test "a tool status preview keeps the style ends after an opener right before it
         .{ .text = "first\n\x1b[1maaaa\x1b[38;5;75m\x1b[0m bbbb cccc", .plain = true },
         // A style end on the next line ends nothing on this row.
         .{ .text = "first\n\x1b[1maaaaaa\x1b[38;5;75m\n\x1b[22mthird", .plain = false },
+        // From #5258's ship gate and deep review (FXC-3631): nor does one
+        // after a carriage return, and a tab draws, so the end after it is
+        // for the text after it, and the marker keeps the style.
+        .{ .text = "first\n\x1b[1maaaaaa\x1b[38;5;75m\r\x1b[22mthird", .plain = false },
+        .{ .text = "first\n\x1b[1maaaaaa\x1b[38;5;75m\r\n\x1b[22mthird", .plain = false },
+        .{ .text = "first\n\x1b[1maaaaaa\x1b[38;5;75m\t\x1b[22mbbbbbbbb", .plain = false },
+        .{ .text = "first\n\x1b[2;4;7;9;48;5;1maaaaaa\x1b[38;5;75m\t\x1b[0mbbbbbbbb", .plain = false },
+        // A tab inside a sequence is no tab of the text: the end after the
+        // link's opener still stays.
+        .{ .text = "first\n\x1b[1maaaaaa\x1b]8;;https://fx.sh/a\tb\x1b\\\x1b[22mbbbbbbbb" ++ close, .plain = true },
     }) |case| {
         errdefer std.debug.print("preview of {any}\n", .{case.text});
         const out = try formatToolStatusPreview(alloc, case.text, 11);
