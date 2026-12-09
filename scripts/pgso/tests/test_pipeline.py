@@ -685,6 +685,69 @@ else:
                     emit_bitcode(toolchain, self.spec, self.paths)
                 self.assertEqual([], staged())
 
+    def test_emitted_bitcode_reports_a_left_kept_copy_once(self) -> None:
+        # The deep review of #5043, FOLLOW-UP 4: copy_file already ends its
+        # error with "; the partial copy ... could not be removed", and
+        # remove_left_file added a second note for the same file.
+        from scripts.pgso import pipeline
+        from scripts.pgso.tests.test_unreadable_paths import full_disk
+
+        actions = self.root / "emit-once"
+        toolchain = dataclasses.replace(
+            self.toolchain,
+            zig=self.write_bitcode_zig(actions),
+            ir_size=self.write_ir_size(actions),
+        )
+        self.spec.repo_root.mkdir(parents=True)
+        cache = self.paths.ir_cache / "pgso-unoptimized"
+
+        def is_staged(path: pathlib.Path) -> bool:
+            return path.parent == cache and path.name.endswith(".staged")
+
+        real_unlink = pathlib.Path.unlink
+
+        def refused_unlink(path, *args, **kwargs):
+            if is_staged(path):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_unlink(path, *args, **kwargs)
+
+        def staged() -> list[pathlib.Path]:
+            return sorted(path for path in cache.iterdir() if is_staged(path)) if cache.is_dir() else []
+
+        def clear() -> None:
+            for path in staged():
+                real_unlink(path)
+
+        refusing = mock.patch.object(pathlib.Path, "unlink", refused_unlink)
+        with self.subTest(case="a partial copy that cannot be removed"):
+            with full_disk(is_staged), refusing, self.assertRaises(PgsoError) as raised:
+                emit_bitcode(toolchain, self.spec, self.paths)
+            [left] = staged()
+            self.assertEqual(
+                f"could not write kept unoptimized bitcode: {left}: No space left on device; the partial copy {left} could not be removed",
+                str(raised.exception),
+            )
+            self.assertEqual([], getattr(raised.exception, "__notes__", []))
+            clear()
+        with self.subTest(case="a partial copy that is removed"):
+            with full_disk(is_staged), self.assertRaises(PgsoError) as raised:
+                emit_bitcode(toolchain, self.spec, self.paths)
+            self.assertEqual([], getattr(raised.exception, "__notes__", []))
+            self.assertEqual([], staged())
+        failed_move = mock.patch.object(pipeline, "move_file", side_effect=PgsoError("could not write kept unoptimized bitcode: moved"))
+        with self.subTest(case="a whole copy whose move failed and that cannot be removed"):
+            with failed_move, refusing, self.assertRaises(PgsoError) as raised:
+                emit_bitcode(toolchain, self.spec, self.paths)
+            [left] = staged()
+            self.assertEqual([f"the temporary staged unoptimized bitcode {left} could not be removed"], raised.exception.__notes__)
+            clear()
+        with self.subTest(case="a whole copy whose move failed"):
+            failed_again = mock.patch.object(pipeline, "move_file", side_effect=PgsoError("could not write kept unoptimized bitcode: moved"))
+            with failed_again, self.assertRaises(PgsoError) as raised:
+                emit_bitcode(toolchain, self.spec, self.paths)
+            self.assertEqual([], getattr(raised.exception, "__notes__", []))
+            self.assertEqual([], staged())
+
     def test_apply_profile_leaves_no_no_outline_bitcode_after_an_interrupt(self) -> None:
         toolchain = self.profile_use_toolchain(self.root / "no-outline-interrupt.log")
         self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
@@ -2051,6 +2114,96 @@ print('{{}}')""",
             self.assertEqual("profile use failed", str(raised.exception))
             self.assertFalse(hasattr(raised.exception, "__notes__"))
             self.assertFalse(staged.exists())
+
+    def test_apply_profile_leaves_no_staged_opt_size_module_after_its_own_run_fails(self) -> None:
+        # The deep review of #5043, FOLLOW-UP 1: the opt-size run and its
+        # header check were before the cleanup, so a failed run, a bad header
+        # or Ctrl+C there left the staged module.
+        import os
+
+        from scripts.pgso import pipeline
+        from scripts.pgso.tests.test_unreadable_paths import denied, mode_holds
+
+        toolchain = self.profile_use_toolchain(self.root / "optsize-own-actions.log")
+        how = self.root / "optsize-how"
+        # The stand-in ir_size reads what its opt-size run does from `how`;
+        # every other pass writes good bitcode, as write_ir_size does.
+        toolchain = dataclasses.replace(toolchain, ir_size=self.write_executable(
+            "optsize-ir-size",
+            f"""import os,pathlib,sys
+out = pathlib.Path(sys.argv[-1])
+if 'opt-size' in sys.argv:
+    how = pathlib.Path({str(how)!r}).read_text()
+    if how == 'none':
+        sys.exit(1)
+    out.write_bytes(b'not bitcode' if how == 'bad' else b'BC\\xc0\\xdestaged')
+    if how == 'lock':
+        os.chmod(out.parent, 0)
+    sys.exit(1 if how == 'fail' else 0)
+if 'dropped-outputs' in sys.argv:
+    print('{{"callers": [], "instances": [], "outlined_functions": 0}}')
+    sys.exit(0)
+if 'check-outlined' not in sys.argv:
+    out.write_bytes(b'BC\\xc0\\xdestaged')
+print('{{}}')""",
+        ))
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        self.paths.startup_exempt.write_text("startup.cold\n")
+        staged = self.paths.candidate / f"{self.paths.binary_name}.opt-size.bc"
+        note = f"the staged opt-size bitcode {staged} could not be removed"
+        real_run = pipeline.run_checked
+
+        def interrupted(argv, **kwargs):
+            result = real_run(argv, **kwargs)
+            if kwargs.get("log_path") is not None and kwargs["log_path"].name == "opt-size.json":
+                raise KeyboardInterrupt
+            return result
+
+        def apply() -> None:
+            apply_profile(toolchain, self.paths, sha256_file(self.paths.bitcode), opt_size_functions=self.paths.startup_exempt)
+
+        for case, run_does, raised_kind, refused, notes in (
+            ("a failed run", "fail", PgsoError, False, []),
+            ("a bad header", "bad", PgsoError, False, []),
+            ("Ctrl+C right after the run", "good", KeyboardInterrupt, False, []),
+            ("a bad header and a refused removal", "bad", PgsoError, True, [note]),
+            ("a failed run and a refused removal", "fail", PgsoError, True, [note]),
+            ("a run that made nothing and a refused removal", "none", PgsoError, True, []),
+        ):
+            staged.unlink(missing_ok=True)
+            with self.subTest(case=case):
+                how.write_text(run_does)
+                stops = mock.patch.object(pipeline, "run_checked", interrupted) if run_does == "good" else contextlib.nullcontext()
+                refuses = denied("unlink", staged) if refused else contextlib.nullcontext()
+                with stops, refuses, self.assertRaises(raised_kind) as raised:
+                    apply()
+                self.assertEqual(notes, getattr(raised.exception, "__notes__", []))
+                self.assertEqual(refused and run_does != "none", staged.exists())
+        staged.unlink(missing_ok=True)
+        with self.subTest(case="a module made just before its folder lost search"):
+            # ir_size ended well, so the module is there, though neither the
+            # removal nor lexists can reach it.
+            probe = self.root / "optsize-probe"
+            probe.mkdir()
+            (probe / "file").write_bytes(b"")
+            probe.chmod(0)
+            try:
+                locks = mode_holds(lambda: os.stat(probe / "file"))
+            finally:
+                probe.chmod(0o755)
+            if not locks:
+                self.skipTest("this user can search a folder at mode 000")
+            how.write_text("lock")
+            try:
+                with self.assertRaises(PgsoError) as raised:
+                    apply()
+            finally:
+                os.chmod(staged.parent, 0o755)
+            self.assertEqual(f"could not read LLVM bitcode: {staged}: Permission denied", str(raised.exception))
+            self.assertEqual([note], raised.exception.__notes__)
+            self.assertTrue(staged.exists())
+            staged.unlink()
 
     def test_apply_profile_refuses_an_opt_size_list_that_is_not_utf_8(self) -> None:
         # The deep review of #4691: the list was read as UTF-8 with no
