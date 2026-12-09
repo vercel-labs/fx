@@ -177,6 +177,11 @@ pub const SgrState = struct {
     fg: Foreground = .none,
     fg_buf: [shared_theme.max_restorable_open_bytes]u8 = undefined,
     fg_len: u8 = 0,
+    /// Whether the text opened the tracked slot with the slot's whole
+    /// escape, so the slot's own attributes are the text's too and restore
+    /// with it (`writeSlotOpens`). A text that opened only the slot's color
+    /// restores only the color.
+    slot_whole: bool = false,
     /// The attributes the text turned off after its foreground opened, so
     /// a theme slot's restore leaves them off (`writeSlotOpens`).
     ended_since_foreground: struct {
@@ -221,7 +226,6 @@ pub const SgrState = struct {
         // 22 of `ESC[22;39m`. A color's parameters are not attributes, and
         // the foreground keeps only its own, so restoring it never turns on
         // an attribute the same SGR set and a later one ended.
-        const parameter_count = std.mem.count(u8, body, ";") + 1;
         var change: ForegroundChange = .kept;
         var params = std.mem.splitScalar(u8, body, ';');
         var index: usize = 0;
@@ -286,12 +290,8 @@ pub const SgrState = struct {
                     // (`vt_emulator.Grid.extendedColorAt`).
                     var color = param;
                     if (std.mem.findScalar(u8, param, ':') == null) {
-                        const operands: usize = if (params.peek()) |mode| switch (sgrParameterValue(mode)) {
-                            5 => 2,
-                            2 => 4,
-                            else => 0,
-                        } else 0;
-                        if (operands == 0 or parameter_count - index - 1 < operands) continue;
+                        const operands = semicolonColorOperands(params.rest());
+                        if (operands == 0) continue;
                         for (0..operands) |_| {
                             const operand = params.next().?;
                             color = body[@intFromPtr(param.ptr) - @intFromPtr(body.ptr) .. @intFromPtr(operand.ptr) - @intFromPtr(body.ptr) + operand.len];
@@ -319,6 +319,7 @@ pub const SgrState = struct {
     /// did not set.
     fn setForeground(self: *SgrState, parameters: []const u8, sequence: []const u8) void {
         const theme = shared_theme.current();
+        self.slot_whole = true;
         if (std.mem.eql(u8, sequence, theme.inline_code_open)) {
             self.fg = .inline_code;
             return;
@@ -327,6 +328,7 @@ pub const SgrState = struct {
             self.fg = .link;
             return;
         }
+        self.slot_whole = false;
         var open: [shared_theme.max_restorable_open_bytes]u8 = undefined;
         const bytes = std.mem.print(&open, "\x1b[{s}m", .{parameters}) catch {
             self.fg = .none;
@@ -364,14 +366,21 @@ pub const SgrState = struct {
         return n;
     }
 
-    /// Writes the active theme's `style` for the tracked slot: the attributes
-    /// it sets that are not open already and that the text did not turn off
-    /// after the slot opened, then its color. So an attribute-only slot still
-    /// restores, and an attribute that the slot sets and the text ended
-    /// stays off.
+    /// Writes the active theme's `style` for the tracked slot: when the text
+    /// opened the slot's whole escape, the attributes it sets that are not
+    /// open already and that the text did not turn off after the slot
+    /// opened, then its color; when the text opened only the slot's color,
+    /// the color alone. So an attribute-only slot still restores, an
+    /// attribute that the slot sets and the text ended stays off, and one
+    /// that the text never set stays off too.
     fn writeSlotOpens(self: SgrState, style: []const u8, buf: []u8) usize {
         var color: [shared_theme.max_restorable_open_bytes]u8 = undefined;
         const slot = readSlot(style, &color);
+        if (!self.slot_whole) {
+            var n: usize = 0;
+            appendOpen(buf, &n, slot.color);
+            return n;
+        }
         var missing: SgrState = .{};
         inline for (attribute_opens) |attribute| {
             const name = attribute[0];
@@ -412,6 +421,29 @@ pub const SgrState = struct {
         }
     }
 };
+
+/// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
+/// no colon, belong to its color: 2 for `5;N` and 4 for `2;R;G;B` when that
+/// many are there and none of them holds a colon, and none otherwise, as
+/// `transcript_blocks.sgrEndsStyles` reads them. A group with a colon is no
+/// semicolon operand, so the 0 of `38;5:1;0` resets, as tmux reads it. It
+/// reads at most 4 parameters, however long `rest` is.
+fn semicolonColorOperands(rest: []const u8) usize {
+    var groups = std.mem.splitScalar(u8, rest, ';');
+    const mode = groups.next() orelse return 0;
+    if (std.mem.findScalar(u8, mode, ':') != null) return 0;
+    const operands: usize = switch (sgrParameterValue(mode)) {
+        5 => 2,
+        2 => 4,
+        else => return 0,
+    };
+    var present: usize = 1;
+    while (present < operands) : (present += 1) {
+        const operand = groups.next() orelse return 0;
+        if (std.mem.findScalar(u8, operand, ':') != null) return 0;
+    }
+    return operands;
+}
 
 /// The parameters of `seq` when it is a complete SGR, as the terminal engine
 /// and `sgrEndsStyles` read one: only digits and separators, so a private
@@ -2071,6 +2103,54 @@ test "reverse, blink, and conceal restore with the color they came with" {
         try std.testing.expect(std.mem.find(u8, emitted, attribute) != null);
         try std.testing.expect(std.mem.find(u8, emitted, "\x1b[38;5;142mB") != null);
     }
+}
+
+test "a reset after a color mode or an operand with a colon resets the tracker" {
+    // From #4895's review: the tracker took the `5:1` of `38;5:1;0` as the
+    // 5 of `38;5;N`, so the 0 after it was the color's index and no reset,
+    // and a wrapped row reopened the bold. tmux and `sgrEndsStyles` read
+    // the 0 as a reset, and so does a colon inside an operand.
+    for ([_][]const u8{ "\x1b[38;5:1;0m", "\x1b[38;2:1;0;0;0m", "\x1b[38;2;1:2;0;0m", "\x1b[38;5;1:0;0m" }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        var sgr: SgrState = .{};
+        sgr.apply("\x1b[1m");
+        sgr.apply(sequence);
+        try std.testing.expect(!sgr.isActive());
+    }
+    // A plain semicolon color still takes its operands, 0 or not.
+    var sgr: SgrState = .{};
+    sgr.apply("\x1b[1m");
+    sgr.apply("\x1b[38;5;0m");
+    try std.testing.expect(sgr.bold);
+    try std.testing.expect(sgr.fg == .other);
+}
+
+test "a text that opens only a slot's color restores no attribute of the slot" {
+    // From #4835's ship gate: with a bold link slot, a text that opened only
+    // the link's color matched the slot, and a wrapped row's restore wrote
+    // the slot's bold, which the text never set.
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    var bold_link = shared_theme.fx_dark;
+    bold_link.link_style = "\x1b[1;38;5;141m";
+    shared_theme.activate(bold_link);
+    var opens: [64]u8 = undefined;
+
+    var color_only: SgrState = .{};
+    color_only.apply("\x1b[38;5;141m");
+    try std.testing.expect(color_only.fg == .link);
+    try std.testing.expectEqualStrings("\x1b[38;5;141m", opens[0..color_only.writeOpens(&opens)]);
+    var whole: SgrState = .{};
+    whole.apply("\x1b[1;38;5;141m");
+    whole.apply("\x1b[22m");
+    try std.testing.expectEqualStrings("\x1b[38;5;141m", opens[0..whole.writeOpens(&opens)]);
+
+    // After a theme change the color-only span takes the new color, and
+    // still no bold.
+    var next = bold_link;
+    next.link_style = "\x1b[1;38;5;142m";
+    shared_theme.activate(next);
+    try std.testing.expectEqualStrings("\x1b[38;5;142m", opens[0..color_only.writeOpens(&opens)]);
 }
 
 test "two theme slots with one color each keep their own retint" {
