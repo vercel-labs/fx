@@ -3108,9 +3108,8 @@ pub fn runCommandContext(
         .workspace_clean => .workspace_clean,
         .native => try nativeCommandEnvironment(arena, args, execution_mode),
     };
-    const is_monitor = std.mem.eql(u8, call.name, "monitor");
     const placed = try placeShellCommand(
-        if (is_monitor) null else input.sandbox_policy,
+        input.sandbox_policy,
         arena,
         input.workspace_root,
         command,
@@ -3296,8 +3295,6 @@ pub fn traceRefusal(site: []const u8, text: []const u8) void {
 /// config is invalid or its provider cannot run.
 fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_context_encoding.ModelAndDisplay {
     if (comptime host_target.is_wasm) return null;
-    // Monitors always run locally and never trigger sandbox placement or copy consent.
-    if (std.mem.eql(u8, call.name, "monitor")) return null;
     const active = input.sandbox_policy orelse return null;
     const tool = registeredTool(input, call.name) orelse return null;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
@@ -11267,28 +11264,32 @@ test "changing linked Vercel team or project changes remote grant identity and r
     const target_team1 = try permissionTargetForCall(input, arena, call);
     try std.testing.expect(std.mem.find(u8, target_team1, "team_1%2fprj_1") != null);
 
-    // Grant "always" for team_1/prj_1.
-    const grants = [_]PermissionGrant{.{
-        .tool_name = "shell",
-        .target = target_team1,
-    }};
+    // Grant "always" for team_1/prj_1 through the real session-grant seam.
+    const grants = try permissions.suggestedSessionGrants(
+        arena,
+        input.workspace_root,
+        "run_command",
+        target_team1,
+        .command_cwd,
+        shell_snapshot.processOwner().approvalEpoch(),
+    );
 
     // Same team+project matches grant -> admitted without prompting.
-    const same = try requestPermissionOutcome(input, arena, call, .ask, &grants);
+    const same = try requestPermissionOutcome(input, arena, call, .ask, grants);
     try std.testing.expectEqual(@as(?[]const u8, null), same.tool_failure);
-    try std.testing.expect(same.decision == .allow);
+    try std.testing.expect(!same.decision.isDenied());
 
     // Switching team resets the grant -> requires permission again.
     try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_2\",\"projectId\":\"prj_1\",\"projectName\":\"fx-sandbox\"}");
-    const changed = try requestPermissionOutcome(input, arena, call, .ask, &grants);
+    const changed = try requestPermissionOutcome(input, arena, call, .ask, grants);
     try std.testing.expectEqual(@as(?[]const u8, null), changed.tool_failure);
-    try std.testing.expect(changed.decision == .permission_required);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, changed.decision);
 
     // Switching project also resets the grant.
     try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_1\",\"projectId\":\"prj_2\",\"projectName\":\"fx-sandbox\"}");
-    const changed_proj = try requestPermissionOutcome(input, arena, call, .ask, &grants);
+    const changed_proj = try requestPermissionOutcome(input, arena, call, .ask, grants);
     try std.testing.expectEqual(@as(?[]const u8, null), changed_proj.tool_failure);
-    try std.testing.expect(changed_proj.decision == .permission_required);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, changed_proj.decision);
 }
 
 test "copy_consent_admission subagent refuses E10 and parent_checks prompter is never called" {
@@ -11396,11 +11397,12 @@ test "copy_consent_admission monitor always stays local and never triggers copy 
         .name = "monitor",
         .arguments_json = "{\"action\":\"start\",\"command\":\"gh pr checks 1 --watch\"}",
     };
+    // Monitors follow the same placement and copy-consent rules as shell runs.
     const refusal = try commandCallRefusal(input, arena, monitor_call);
-    try std.testing.expect(refusal == null);
-    try std.testing.expectEqual(@as(usize, 0), fake_asker.calls);
+    try std.testing.expect(refusal != null);
+    try std.testing.expectEqual(@as(usize, 1), fake_asker.calls);
     const cmd_ctx = try runCommandContext(input, arena, monitor_call);
-    try std.testing.expectEqual(command_environment.Placement.local, cmd_ctx.placement);
+    try std.testing.expectEqual(command_environment.Placement.remote, cmd_ctx.placement);
 }
 
 test "without a sandbox policy every shell run stays local, as before" {

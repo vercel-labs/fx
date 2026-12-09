@@ -7,7 +7,6 @@
 //!   shell tool runs through `fx sandbox run` (single code path, R1.4)
 //! - Process owner identity (`processOwnerId`) for `FX_SANDBOX_OWNER`
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const link_mod = @import("link.zig");
 const markers_mod = @import("markers.zig");
@@ -78,6 +77,7 @@ pub fn runCli(
     link_mod.deleteEnvLocal(fx_home);
 
     if (rest.len == 0) {
+        // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
         cb.write_stderr(
             cb.ctx,
             "fx sandbox: missing subcommand (available in this build: run)\n" ++
@@ -98,6 +98,7 @@ pub fn runCli(
             "usage: fx sandbox run [--force] [--no-copy] -- <command>\n",
         .{sub},
     ) catch "fx sandbox: unknown subcommand\n";
+    // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
     cb.write_stderr(cb.ctx, msg) catch {};
     return 2;
 }

@@ -131,7 +131,9 @@ fn openFxHomeDir(fx_home: []const u8) !std.Io.Dir {
     };
 }
 
-/// Reads or creates `<fx_home>/sandbox/host-id` (16 lowercase hex chars).
+/// Reads or creates `<fx_home>/sandbox/host-id` (16 lowercase hex chars) under
+/// an exclusive advisory lock so concurrent first runs agree on one host-id and
+/// one sandbox name.
 pub fn ensureHostId(alloc: Allocator, fx_home: []const u8) ![host_id_len]u8 {
     const zio = io_mod.getIo();
     var home_dir = try openFxHomeDir(fx_home);
@@ -139,20 +141,20 @@ pub fn ensureHostId(alloc: Allocator, fx_home: []const u8) ![host_id_len]u8 {
     var sandbox_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(home_dir, "sandbox");
     defer sandbox_dir.close();
 
-    if (io_mod.openExistingReadOnlyRegularFile(sandbox_dir.dir, "host-id", .no_follow)) |existing| {
-        var file = existing;
-        defer file.close(zio);
-        const bytes = io_mod.readFileToEnd(alloc, &file, max_host_id_bytes) catch null;
-        if (bytes) |raw| {
-            defer alloc.free(raw);
-            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-            if (trimmed.len == host_id_len and isLowerHex(trimmed)) {
-                var out: [host_id_len]u8 = undefined;
-                @memcpy(&out, trimmed);
-                return out;
-            }
-        }
-    } else |_| {}
+    // Fast path: existing valid host-id needs no lock.
+    if (readHostIdFromDir(alloc, zio, sandbox_dir.dir)) |id| return id;
+
+    // Slow path: serialize initial creation across concurrent processes.
+    const lock_file = try sandbox_dir.dir.createFile(zio, "host-id.lock", .{
+        .read = true,
+        .truncate = false,
+        .permissions = .fromMode(0o600),
+    });
+    defer lock_file.close(zio);
+    try lock_file.lock(zio, .exclusive);
+    defer lock_file.unlock(zio);
+
+    if (readHostIdFromDir(alloc, zio, sandbox_dir.dir)) |id| return id;
 
     var raw: [8]u8 = undefined;
     zio.random(&raw);
@@ -162,6 +164,20 @@ pub fn ensureHostId(alloc: Allocator, fx_home: []const u8) ![host_id_len]u8 {
     line[host_id_len] = '\n';
     try io_mod.durableReplaceVerified(alloc, &sandbox_dir, "host-id", &line);
     return id;
+}
+
+fn readHostIdFromDir(alloc: Allocator, zio: std.Io, dir: std.Io.Dir) ?[host_id_len]u8 {
+    var file = io_mod.openExistingReadOnlyRegularFile(dir, "host-id", .no_follow) catch return null;
+    defer file.close(zio);
+    const raw = io_mod.readFileToEnd(alloc, &file, max_host_id_bytes) catch return null;
+    defer alloc.free(raw);
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == host_id_len and isLowerHex(trimmed)) {
+        var out: [host_id_len]u8 = undefined;
+        @memcpy(&out, trimmed);
+        return out;
+    }
+    return null;
 }
 
 /// Opens or creates `<fx_home>/sandbox/state/<key>` as a private verified directory.

@@ -8,7 +8,6 @@ const builtin = @import("builtin");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("../cli/cli_flags.zig");
 const cold_blob = @import("../shared/cold_blob.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -217,6 +216,7 @@ const ForwardSink = struct {
 };
 
 fn writeErr(cb: IoCallbacks, text: []const u8) void {
+    // Diagnostic stderr writes are best-effort; the process exit code still reports failure.
     cb.write_stderr(cb.ctx, text) catch {};
 }
 
@@ -445,6 +445,7 @@ pub fn execute(
             var updated = existing_box.?;
             updated.helper_sha = helper_sha;
             updated.used_ms = io_mod.milliTimestamp();
+            // Refreshing box.json metadata is best-effort; helper is already uploaded on the sandbox.
             state.writeBoxRecord(alloc, &state_dir, updated) catch {};
             existing_box = updated;
         }
@@ -491,6 +492,7 @@ pub fn execute(
                     if (done_ms - b.used_ms >= used_ms_refresh_interval_ms) {
                         var updated = b;
                         updated.used_ms = done_ms;
+                        // Refreshing used_ms is best-effort; a missed write only triggers an extra extend later.
                         state.writeBoxRecord(alloc, &state_dir, updated) catch {};
                     }
                 }
@@ -698,6 +700,7 @@ fn uploadHelper(
             return false;
         };
     }
+    // Best-effort removal of the staged local helper temp file after upload.
     defer std.Io.Dir.deleteFileAbsolute(zio, tmp_path) catch {};
 
     const copy_argv = try vercel.copyArgv(arena, vercel_dir, tmp_path, box_name, remote_helper_path);
@@ -812,6 +815,7 @@ fn runSingleExec(
     const slot = spawned.slot;
     var reaped = false;
     defer if (!reaped) {
+        // Best-effort cleanup of the child's process group before reaping; ESRCH is expected if already gone.
         if (pid > 0) std.posix.kill(-pid, .KILL) catch {};
         process_group.release(slot);
         child.kill(zio);
@@ -879,6 +883,11 @@ fn runSingleExec(
                 const n = std.c.read(stdout_fd, &read_buf, read_buf.len);
                 if (n > 0) {
                     try stdout_sink.writeAll(read_buf[0..@intCast(n)]);
+                } else if (n < 0) {
+                    switch (std.posix.errno(n)) {
+                        .INTR, .AGAIN => {},
+                        else => stdout_open = false,
+                    }
                 } else {
                     stdout_open = false;
                 }
@@ -891,6 +900,11 @@ fn runSingleExec(
                 const n = std.c.read(stderr_fd, &read_buf, read_buf.len);
                 if (n > 0) {
                     try filter.feed(alloc, read_buf[0..@intCast(n)], &stderr_sink);
+                } else if (n < 0) {
+                    switch (std.posix.errno(n)) {
+                        .INTR, .AGAIN => {},
+                        else => stderr_open = false,
+                    }
                 } else {
                     stderr_open = false;
                 }
@@ -907,12 +921,15 @@ fn runSingleExec(
         // Always send the remote kill exec (writes .cancel first, then kills -<pgid>)
         // so even a late exec that has not printed fxstart yet is prevented from starting.
         kill_succeeded = runRemoteKill(alloc, arena, vercel_dir, box_name, remote_helper_path, nonce, grace_ms);
+        // Best-effort local CLI group cleanup after remote kill; ESRCH is expected if CLI already exited.
         if (pid > 0) std.posix.kill(-pid, .KILL) catch {};
         process_group.release(slot);
         child.kill(zio);
         reaped = true;
     } else {
+        // Exit truth comes exclusively from nonce markers, not the CLI's own wait status.
         _ = child.wait(zio) catch {};
+        // Best-effort cleanup of any leftover child in the CLI's process group; ESRCH is expected when empty.
         if (pid > 0) std.posix.kill(-pid, .KILL) catch {};
         process_group.release(slot);
         reaped = true;

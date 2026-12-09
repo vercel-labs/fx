@@ -15,7 +15,7 @@
 set -eu
 
 CDPATH='' cd -- "$(dirname -- "$0")/."
-# shellcheck source=../lib/tlc.sh
+# shellcheck source=tests/tla/lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'VERDICTS'

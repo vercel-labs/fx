@@ -19,6 +19,7 @@ import {
   readFileSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
@@ -355,7 +356,7 @@ if (sub === "exec") {
   }
 
   // Real Vercel CLI echoes `$ <argv>` to stderr before starting the command.
-  process.stderr.write(`$ ${cmdArgs.join(" ")}\n`);
+  writeSync(2, `$ ${cmdArgs.join(" ")}\n`);
 
   // Translate `setsid sh <helper> ...` -> `sh <mapped_helper> ...` with detached: true
   // so process-group kills (`kill -TERM -$pgid`) work on both macOS and Linux.
@@ -384,10 +385,11 @@ if (sub === "exec") {
     if (val !== undefined) childEnv[name] = val;
   }
 
+  const dropAfterStart = !isKillExec && Boolean(faults.drop_stream_after_start);
   const child = spawn(execCmd[0]!, execCmd.slice(1), {
     cwd: join(dir, "home"),
     env: childEnv,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: dropAfterStart ? ["ignore", "pipe", "pipe"] : ["ignore", "inherit", "inherit"],
     detached: true,
   });
 
@@ -395,24 +397,25 @@ if (sub === "exec") {
   process.on("SIGTERM", () => process.exit(143));
   process.on("SIGINT", () => process.exit(130));
 
-  const dropAfterStart = !isKillExec && Boolean(faults.drop_stream_after_start);
-  let stderrBuf = "";
-
-  child.stdout.on("data", (chunk: Buffer) => {
-    process.stdout.write(chunk);
-  });
-
-  child.stderr.on("data", (chunk: Buffer) => {
-    process.stderr.write(chunk);
-    if (dropAfterStart) {
-      stderrBuf += chunk.toString("utf8");
-      if (stderrBuf.includes("fxstart:")) {
-        // Simulate connection drop right after start marker: detach child and exit 1.
-        child.unref();
-        process.exit(1);
-      }
+  if (dropAfterStart) {
+    if (child.stdout) {
+      child.stdout.on("data", (chunk: Buffer) => {
+        writeSync(1, chunk);
+      });
     }
-  });
+    if (child.stderr) {
+      let stderrBuf = "";
+      child.stderr.on("data", (chunk: Buffer) => {
+        writeSync(2, chunk);
+        stderrBuf += chunk.toString("utf8");
+        if (stderrBuf.includes("fxstart:")) {
+          // Simulate connection drop right after start marker: detach child and exit 1.
+          child.unref();
+          process.exit(1);
+        }
+      });
+    }
+  }
 
   const exitCode: number = await new Promise((resolveExit) => {
     child.on("close", (code, signal) => {

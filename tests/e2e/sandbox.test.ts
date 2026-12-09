@@ -612,4 +612,70 @@ describe("fx sandbox run (PR 3)", () => {
     expect(secondReq).toContain(".env.local");
     expect(readCalls(env)).toEqual([]);
   }, TIMEOUT);
+
+  test("regression: 10 MiB stdout and 1 MiB stderr stream byte-exact without truncation", () => {
+    const env = createSandboxEnv();
+    const outRes = spawnFxSync(
+      [
+        "sandbox",
+        "run",
+        "--",
+        "python3 -c 'import sys; u=bytes(range(256))*4096; [sys.stdout.buffer.write(u) for _ in range(10)]'",
+      ],
+      {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        maxBuffer: 20 * 1024 * 1024,
+        timeout: TIMEOUT,
+      },
+    );
+    expect(outRes.status).toBe(0);
+    expect(outRes.stdout.length).toBe(10 * 1024 * 1024);
+
+    const errRes = spawnFxSync(
+      [
+        "sandbox",
+        "run",
+        "--",
+        "python3 -c 'import sys; u=b\"A\"*1023+b\"\\n\"; [sys.stderr.buffer.write(u) for _ in range(1024)]'",
+      ],
+      {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        maxBuffer: 4 * 1024 * 1024,
+        timeout: TIMEOUT,
+      },
+    );
+    expect(errRes.status).toBe(0);
+    expect(errRes.stderr.length).toBe(1024 * 1024);
+  });
+
+  test("regression: 8 concurrent first runs from empty state create exactly 1 sandbox", async () => {
+    const env = createSandboxEnv();
+    const runs = Array.from({ length: 8 }, (_, idx) =>
+      new Promise<{ code: number; stdout: string; stderr: string }>((resolveRun) => {
+        const child = spawnFx(["sandbox", "run", "--", `echo run-${idx}`], {
+          cwd: env.workspace,
+          env: buildEnv(env),
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout?.on("data", (d: Buffer) => {
+          stdout += d.toString("utf8");
+        });
+        child.stderr?.on("data", (d: Buffer) => {
+          stderr += d.toString("utf8");
+        });
+        child.on("close", (code) => resolveRun({ code: code ?? -1, stdout, stderr }));
+      }),
+    );
+    const results = await Promise.all(runs);
+    for (let i = 0; i < results.length; i++) {
+      expect(results[i]!.code).toBe(0);
+      expect(results[i]!.stdout).toContain(`run-${i}`);
+    }
+    const creates = readCalls(env).filter((c) => c.subcommand === "sandbox:create");
+    expect(creates.length).toBe(1);
+  }, TIMEOUT);
 });
