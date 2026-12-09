@@ -7125,10 +7125,7 @@ fn sentConfigOptionUpdate(replies: []const u8) bool {
 fn loopUntilConfigOptionUpdate(fixture: *HeldKeychainFixture) !void {
     var rounds: usize = 0;
     while (rounds < 8) : (rounds += 1) {
-        if (!catalog_update.waitForInputOrLoad(&fixture.state, &fixture.reader)) {
-            std.debug.print("the loop would wait for the client's next line; replies: {s}\n", .{fixture.replies.items});
-            return error.TestLoopWouldBlockOnInput;
-        }
+        if (!catalog_update.waitForInputOrLoad(&fixture.state, &fixture.reader)) return error.TestLoopWouldBlockOnInput;
         takeEndedStartupRead(&fixture.state);
         catalog_update.sendLanded(&fixture.state, std.testing.allocator);
         if (sentConfigOptionUpdate(fixture.replies.items)) return;
