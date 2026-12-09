@@ -110,7 +110,9 @@ function parts(body: string): any[] {
 /** What fx did, read from the tool result body. */
 export function interpret(body: string, sid: string | null): Pick<ObservedCall, "executed" | "decoded" | "outcome"> {
   let value: any;
-  try { value = JSON.parse(body); } catch { return { executed: null, decoded: "unknown", outcome: "unknown" }; }
+  // Repeated failures append model guidance after the JSON tool result.
+  const result = body.split(/\n\nThis exact call has already failed \d+ times this turn with the same arguments\. Do not retry it unchanged\.$/)[0]!;
+  try { value = JSON.parse(result); } catch { return { executed: null, decoded: "unknown", outcome: "unknown" }; }
   const error = value?.error;
   if (error?.code === "invalid_shell_request" && error.executed === false) {
     return { executed: false, decoded: "none", outcome: "rejected" };
@@ -154,8 +156,6 @@ function sessionResults(home: string, killed: boolean): Map<string, string> {
   }
   return results;
 }
-
-const LOOP_STOP = "Repeated shell validation failures stopped the tool loop";
 
 export async function runTurn(ctx: RunContext, spec: TurnSpec): Promise<ObservedTurn> {
   const { helpers } = ctx;
@@ -225,16 +225,8 @@ export async function runTurn(ctx: RunContext, spec: TurnSpec): Promise<Observed
     } as ObservedCall;
   });
   // final: fx asked again after the last served call and got the final text.
-  // guard: fx stopped after the last served call and reported its loop guard.
-  const askedAfterLast = requests.length > offset + sent.length;
-  // fx ask --json reports the stop as a stderr notice.
-  const guardReported = stderr.includes(LOOP_STOP) || stdout.includes(LOOP_STOP) ||
-    existsSync(join(home, ".fx", "sessions")) && readdirSync(join(home, ".fx", "sessions")).some((id) => {
-      const events = join(home, ".fx", "sessions", id, "events.jsonl");
-      return existsSync(events) && readFileSync(events, "utf8").includes(LOOP_STOP);
-    });
   const ended: ObservedTurn["ended"] = expired || child.signalCode !== null ? "unknown"
-    : askedAfterLast ? "final" : guardReported ? "guard" : "unknown";
+    : requests.length > offset + sent.length ? "final" : "unknown";
   const turn: ObservedTurn = { name: spec.name, calls, ended };
   writeFileSync(join(root, "observation.json"), JSON.stringify({
     spec, sid, exitCode, expired, requests: requests.length, ended, calls,
@@ -246,7 +238,7 @@ export async function runTurn(ctx: RunContext, spec: TurnSpec): Promise<Observed
   return turn;
 }
 
-/** One turn per modeled emission, plus multi-call turns for the loop guard. */
+/** One turn per modeled emission, plus multi-call turns for repeated rejections. */
 export function turnSpecs(emits: string[]): TurnSpec[] {
   const single = emits.map((key) => {
     const [intent, shape] = key.split("/") as [string, string];
@@ -254,10 +246,10 @@ export function turnSpecs(emits: string[]): TurnSpec[] {
   });
   return [
     ...single,
-    // These shapes are rejected in both designs, so the guard is exercised either way.
-    { name: "guard same rejected call repeated", calls: Array(3).fill({ intent: "run", shape: "wrapped_broken" }) },
-    { name: "no guard after accepted repeats", calls: Array(2).fill({ intent: "run", shape: "flat_action" }) },
-    { name: "no guard for different rejected calls",
+    // These shapes are rejected in both designs. Repeats go back to the model.
+    { name: "repeated rejected call continues", calls: Array(3).fill({ intent: "run", shape: "wrapped_broken" }) },
+    { name: "continues after accepted repeats", calls: Array(2).fill({ intent: "run", shape: "flat_action" }) },
+    { name: "continues after different rejected calls",
       calls: [{ intent: "run", shape: "wrapped_broken" }, { intent: "observe", shape: "both_bare" }] },
   ];
 }

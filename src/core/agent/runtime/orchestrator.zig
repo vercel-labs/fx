@@ -555,8 +555,6 @@ const assistant_prefill_recovery_prompt =
     "Continue from the preceding tool result.";
 pub const assistant_tail_continuation_prompt =
     "Continue from the conversation above.";
-const repeated_terminal_validation_notice =
-    "Repeated shell validation failures stopped the tool loop. The invalid shell calls were not executed and produced no shell effect.";
 const repeated_shell_execution_failure_notice =
     "Repeated identical shell failures stopped the tool loop. The failed action was not retried again; inspect the environment or change the action before continuing.";
 const repeated_malformed_arguments_notice =
@@ -9989,7 +9987,6 @@ const LoopExitScope = struct {
     local_grants_out: *std.ArrayList(PermissionGrant),
     turn_file_mutation_denials: *runtime_tool_admission.TurnFileMutationDenials,
     turn_review_cache: *runtime_tool_admission.TurnReviewCache,
-    terminal_validation_retry: *runtime_tool_admission.TerminalValidationRetryState,
     shell_execution_failure_retry: *runtime_tool_admission.ShellExecutionFailureRetryState,
     identical_failure_escalation: *runtime_tool_admission.IdenticalFailureEscalationState,
     completed_tool_names: *std.ArrayList([]u8),
@@ -10002,7 +9999,6 @@ const LoopExitScope = struct {
         self.completed_tool_names_out.* = self.completed_tool_names.*;
         self.identical_failure_escalation.deinit(self.arena);
         self.shell_execution_failure_retry.deinit(self.arena);
-        self.terminal_validation_retry.deinit(self.arena);
         self.turn_review_cache.deinit(self.arena);
         self.turn_file_mutation_denials.deinit(self.arena);
         self.local_grants_out.* = self.local_grants.*;
@@ -10281,7 +10277,6 @@ fn processQueuedPromptLoop(
     var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, config.cancel_flag);
     // A replacement tool output is cut to the same limit as the tool's own output.
     user_hooks.max_tool_result_bytes = job.agent_settings.max_tool_result_bytes;
-    var terminal_validation_retry: runtime_tool_admission.TerminalValidationRetryState = .{};
     var shell_execution_failure_retry: runtime_tool_admission.ShellExecutionFailureRetryState = .{};
     var identical_failure_escalation: runtime_tool_admission.IdenticalFailureEscalationState = .{};
     var malformed_arguments_retry: runtime_tool_admission.MalformedArgumentsRetryState = .{};
@@ -10312,7 +10307,6 @@ fn processQueuedPromptLoop(
         .local_grants_out = local_grants_ptr,
         .turn_file_mutation_denials = &turn_file_mutation_denials,
         .turn_review_cache = &turn_review_cache,
-        .terminal_validation_retry = &terminal_validation_retry,
         .shell_execution_failure_retry = &shell_execution_failure_retry,
         .identical_failure_escalation = &identical_failure_escalation,
         .completed_tool_names = &completed_tool_names,
@@ -13999,7 +13993,6 @@ fn processQueuedPromptLoop(
         step_batch.stop_reason = hook_stop_reason;
         for (user_hooks.pending_notes.items) |note| try runtime_tool_batch.appendToolNotice(arena, &step_batch, note);
         user_hooks.pending_notes.clearRetainingCapacity();
-        terminal_validation_retry.beginBatch();
         shell_execution_failure_retry.beginBatch();
         malformed_arguments_retry.beginBatch();
         for (effective_tool_calls) |tool_call| {
@@ -14726,13 +14719,6 @@ fn processQueuedPromptLoop(
                                 );
                             },
                             .validation_failure, .availability_failure => {
-                                if (terminal.kind == .validation_failure) {
-                                    try terminal_validation_retry.observe(
-                                        arena,
-                                        tool_call,
-                                        model_output,
-                                    );
-                                }
                                 const execution: ToolExecutionResult = .{
                                     .status = .failure,
                                     .model_output = safe_output,
@@ -14905,11 +14891,6 @@ fn processQueuedPromptLoop(
                     },
                 };
                 if (validation_failure) |execution| {
-                    try terminal_validation_retry.observe(
-                        arena,
-                        tool_call,
-                        execution.model_output,
-                    );
                     const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, job.agent_settings.max_tool_result_bytes, tool_call, execution, null);
                     const safe_tool_output = prepared.model_output;
                     _ = try stream_ctx.provisional_statuses.finishExecutedCall(
@@ -16285,31 +16266,6 @@ fn processQueuedPromptLoop(
                 &finish_trace,
                 repeated_malformed_arguments_notice,
                 "repeated_malformed_tool_arguments",
-                null,
-            );
-            return;
-        }
-        if (terminal_validation_retry.finishBatch()) {
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
-                const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, turn_id, .finalizing);
-                switch (terminal_action) {
-                    .handoff, .none => {},
-                    .continued => continue :agent_steps_loop,
-                }
-            }
-            // The turn fails with the notice as its text, as the other
-            // loop stops do, so a parent agent's report says why it ended.
-            try finishFailedTurnWithNotice(
-                deps,
-                finalization,
-                arena,
-                job,
-                within_turn_suffix.items,
-                &summary_accumulator,
-                stop_state,
-                &finish_trace,
-                repeated_terminal_validation_notice,
-                "terminal_validation_retry",
                 null,
             );
             return;

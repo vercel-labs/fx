@@ -36,7 +36,7 @@ export interface ObservedCall {
 export interface ObservedTurn {
   name: string;
   calls: ObservedCall[];
-  ended: "final" | "guard" | "unknown";
+  ended: "final" | "unknown";
 }
 
 export interface Prediction { accepted: boolean; decoded: string; history: string; outcome: string }
@@ -59,7 +59,7 @@ export interface RuntimeResult {
 
 /** Design properties that the runtime trace can decide. AdmissionConsistency needs
  * what permission admission saw, which the runtime does not expose. */
-export const RUNTIME_PROPERTIES = ["Exactness", "Completeness", "HistoryFidelity", "ZshForgiving", "GuardBound"] as const;
+export const RUNTIME_PROPERTIES = ["Exactness", "Completeness", "HistoryFidelity", "ZshForgiving"] as const;
 
 const tlaDir = join(TLA_ROOT, "shell_command");
 const MODULES = ["ShellContract.tla", "ShellTrace.tla", "ShellOracle.tla"];
@@ -145,7 +145,7 @@ function config(design: Design, body: string): string {
     `  Design = "${design}"`,
     '  AdmissionReads = "normalized"',
     "  GuessAmbiguous = FALSE",
-    "  MaxCalls = 3",
+    "  MaxCalls = 4",
     "",
   ].join("\n");
 }

@@ -31,7 +31,7 @@ const TraceContext = debug_trace.TraceContext;
 const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 
-const TerminalValidationDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+const ShellFailureDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const PermissionActionId = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const max_turn_review_holds: usize = 64;
 const max_turn_unavailable_reviews: usize = 64;
@@ -178,80 +178,6 @@ fn permissionActionId(call: ToolCall) PermissionActionId {
     return hash.finalResult();
 }
 
-const TerminalValidationDigestDecision = struct {
-    append_current: bool,
-    repeated: bool,
-};
-
-fn containsTerminalValidationDigest(
-    digests: []const TerminalValidationDigest,
-    wanted: TerminalValidationDigest,
-) bool {
-    for (digests) |digest| {
-        if (std.mem.eql(u8, digest[0..], wanted[0..])) return true;
-    }
-    return false;
-}
-
-fn terminalValidationDigestDecision(
-    previous: []const TerminalValidationDigest,
-    current: []const TerminalValidationDigest,
-    digest: TerminalValidationDigest,
-) TerminalValidationDigestDecision {
-    return .{
-        .append_current = !containsTerminalValidationDigest(current, digest),
-        .repeated = containsTerminalValidationDigest(previous, digest),
-    };
-}
-
-pub const TerminalValidationRetryState = struct {
-    previous: std.ArrayList(TerminalValidationDigest) = .empty,
-    current: std.ArrayList(TerminalValidationDigest) = .empty,
-    stop_after_batch: bool = false,
-
-    pub fn deinit(self: *TerminalValidationRetryState, alloc: Allocator) void {
-        self.previous.deinit(alloc);
-        self.current.deinit(alloc);
-        self.* = .{};
-    }
-
-    pub fn beginBatch(self: *TerminalValidationRetryState) void {
-        self.current.clearRetainingCapacity();
-        self.stop_after_batch = false;
-    }
-
-    pub fn observe(
-        self: *TerminalValidationRetryState,
-        alloc: Allocator,
-        call: ToolCall,
-        model_output: []const u8,
-    ) Allocator.Error!void {
-        if (!std.mem.eql(u8, call.name, "shell")) return;
-        if (try tool_result_errors.inspectTerminalActionFieldCorrection(
-            model_output,
-        ) == null) return;
-
-        var digest: TerminalValidationDigest = undefined;
-        std.crypto.hash.sha2.Sha256.hash(model_output, &digest, .{});
-        const decision = terminalValidationDigestDecision(
-            self.previous.items,
-            self.current.items,
-            digest,
-        );
-        if (decision.append_current) try self.current.append(alloc, digest);
-        self.stop_after_batch = self.stop_after_batch or decision.repeated;
-    }
-
-    pub fn finishBatch(self: *TerminalValidationRetryState) bool {
-        if (self.stop_after_batch) return true;
-        const previous = self.previous;
-        self.previous = self.current;
-        self.current = previous;
-        self.current.clearRetainingCapacity();
-        return false;
-    }
-};
-
 /// Model steps in a row in which the same shell call fails, with no file
 /// changed in between, before the turn ends. From the second identical
 /// failure on, the model is told not to retry unchanged
@@ -267,7 +193,7 @@ const max_unchanged_shell_failure_steps: u32 = 3;
 /// BlindLoopBounded).
 pub const ShellExecutionFailureRetryState = struct {
     const Streak = struct {
-        digest: TerminalValidationDigest,
+        digest: ShellFailureDigest,
         steps: u32,
     };
 
@@ -322,7 +248,7 @@ pub const ShellExecutionFailureRetryState = struct {
         return stop;
     }
 
-    fn findStreak(streaks: []const Streak, digest: TerminalValidationDigest) ?Streak {
+    fn findStreak(streaks: []const Streak, digest: ShellFailureDigest) ?Streak {
         for (streaks) |streak| {
             if (std.mem.eql(u8, &streak.digest, &digest)) return streak;
         }
@@ -487,75 +413,6 @@ test "malformed arguments retry state stops consecutive all-malformed batches" {
     state.beginBatch();
     state.observe(malformed_read);
     try std.testing.expect(state.finishBatch());
-}
-
-test "terminal validation retry state retains independent batch corrections" {
-    const alloc = std.testing.allocator;
-    const correction_s = try tool_result_errors.terminalActionFieldCorrectionJson(alloc, .{
-        .action = "start",
-        .invalid_fields = &.{"session_id"},
-        .missing_fields = &.{},
-        .allowed_fields = &.{ "action", "command" },
-        .conflicts = &.{},
-    });
-    defer alloc.free(correction_s);
-    const correction_t = try tool_result_errors.terminalActionFieldCorrectionJson(alloc, .{
-        .action = "read",
-        .invalid_fields = &.{"command"},
-        .missing_fields = &.{},
-        .allowed_fields = &.{ "action", "session_id", "cursor_segment" },
-        .conflicts = &.{},
-    });
-    defer alloc.free(correction_t);
-    const call: ToolCall = .{
-        .id = "terminal-call",
-        .name = "shell",
-        .arguments_json = "{}",
-    };
-
-    var state: TerminalValidationRetryState = .{};
-    defer state.deinit(alloc);
-    state.beginBatch();
-    try state.observe(alloc, call, correction_s);
-    try state.observe(alloc, call, correction_t);
-    try state.observe(alloc, call, correction_s);
-    try std.testing.expectEqual(@as(usize, 2), state.current.items.len);
-    try std.testing.expect(!state.finishBatch());
-
-    state.beginBatch();
-    try state.observe(alloc, call, correction_t);
-    try state.observe(alloc, call, "ordinary valid result");
-    try state.observe(alloc, call, correction_s);
-    try std.testing.expectEqual(@as(usize, 2), state.current.items.len);
-    try std.testing.expect(state.finishBatch());
-}
-
-test "shell request corrections stop after the complete repeated batch" {
-    const alloc = std.testing.allocator;
-    const shell = @import("../../../tools/shell/shell.zig");
-    var state: TerminalValidationRetryState = .{};
-    defer state.deinit(alloc);
-    const inputs = [_][]const u8{
-        "{\"command\":\"true\",\"yield_time_ms\":\"1000\"}",
-        "{\"yield_time_ms\":\"1000\",\"command\":\"true\"}",
-    };
-    for (inputs, 0..) |args, index| {
-        const call: ToolCall = .{ .id = "invalid", .name = "shell", .arguments_json = args };
-        state.beginBatch();
-        const decoded = try shell.decode(.{ .allocator = alloc }, args);
-        switch (decoded) {
-            .failure => |failure| {
-                defer alloc.free(failure);
-                try state.observe(alloc, call, failure);
-            },
-            .input => |input| {
-                input.deinit(alloc);
-                return error.TestUnexpectedResult;
-            },
-        }
-        try state.observe(alloc, call, "ordinary successful neighboring result");
-        try std.testing.expectEqual(index == 1, state.finishBatch());
-    }
 }
 
 test "shell execution failures end the turn on the third unchanged step" {

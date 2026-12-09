@@ -7300,7 +7300,43 @@ test "processQueuedPrompt returns ordinary results for repeated calls" {
     try expectBodyNotContains(&gateway, 3, "Repeated identical tool call blocked");
 }
 
-test "processQueuedPrompt stops repeated distinct terminal corrections after the complete second batch" {
+test "processQueuedPrompt lets the model recover after repeated invalid shell requests" {
+    const alloc = std.testing.allocator;
+    const invalid_output = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"command is required for run.\"]}}";
+    const first_calls = [_]ToolCall{toolCall("invalid_1", "shell", "{\"command\":\"\"}")};
+    const second_calls = [_]ToolCall{toolCall("invalid_2", "shell", "{\"command\":\"\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &first_calls },
+        .{ .tool_calls = &second_calls },
+        .{ .content = "Recovered after invalid shell requests." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    deps.validation_results = &.{ invalid_output, invalid_output };
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &deps, fixture.config(), fixture.job());
+
+    // The second identical rejection reaches the model instead of ending the
+    // turn, so the model gets a chance to correct it.
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 2), deps.rejected_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), deps.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items.len);
+    const execution = deps.history_turns.items[0].assistant.execution;
+    try std.testing.expectEqual(@as(usize, 2), execution.tool_steps.len);
+    for (execution.tool_steps) |step| {
+        try std.testing.expectEqual(@as(usize, 1), step.tool_calls.len);
+        try std.testing.expectEqual(@as(usize, 1), step.tool_results.len);
+    }
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, deps.finalized_outcome.?);
+    try expectBodyContains(&gateway, 2, "invalid_shell_request");
+    try expectBodyContains(&gateway, 2, "executed");
+}
+
+test "processQueuedPrompt lets the model recover after repeated terminal corrections" {
     const alloc = std.testing.allocator;
     const correction_s = try tool_result_errors.terminalActionFieldCorrectionJson(alloc, .{
         .action = "run",
@@ -7330,7 +7366,7 @@ test "processQueuedPrompt stops repeated distinct terminal corrections after the
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &first_calls },
         .{ .tool_calls = &second_calls },
-        .{ .content = "A third request must not be sent." },
+        .{ .content = "Recovered after invalid calls." },
     };
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
@@ -7345,7 +7381,7 @@ test "processQueuedPrompt stops repeated distinct terminal corrections after the
 
     try runFakePrompt(&gateway, &deps, config, fixture.job());
 
-    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 4), deps.rejected_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), deps.permission_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), deps.executed_names.items.len);
@@ -7356,14 +7392,10 @@ test "processQueuedPrompt stops repeated distinct terminal corrections after the
         try std.testing.expectEqual(@as(usize, 2), step.tool_calls.len);
         try std.testing.expectEqual(@as(usize, 2), step.tool_results.len);
     }
-    // The turn fails with the notice as its text, as the other loop stops
-    // do, so a parent agent's report says why it ended.
-    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, deps.finalized_outcome.?);
-    // fx saved the failed turn, so the host hears that it kept it.
-    try std.testing.expectEqual(@as(?types.ProviderCompletionDisposition, .kept_failure), deps.finalized_disposition);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, deps.finalized_outcome.?);
+    try std.testing.expect(deps.finalized_disposition == null);
     try std.testing.expectEqual(@as(usize, 1), deps.finish_event_count);
-    try std.testing.expect(textContains(&deps, "no shell effect"));
-    try std.testing.expect(std.mem.find(u8, deps.history_assistant_text.?, "no shell effect") != null);
+    try expectBodyContains(&gateway, 2, "invalid_action_fields");
     try std.testing.expectEqual(@as(usize, 0), deps.system_notices.items.len);
 }
 
@@ -7389,7 +7421,7 @@ test "processQueuedPrompt retains a terminal correction across valid neighboring
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &first_calls },
         .{ .tool_calls = &second_calls },
-        .{ .content = "A third request must not be sent." },
+        .{ .content = "Recovered after invalid calls." },
     };
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
@@ -7403,7 +7435,7 @@ test "processQueuedPrompt retains a terminal correction across valid neighboring
 
     try runFakePrompt(&gateway, &deps, config, fixture.job());
 
-    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 2), deps.rejected_names.items.len);
     try std.testing.expectEqual(@as(usize, 2), deps.permission_names.items.len);
     try std.testing.expectEqual(@as(usize, 2), deps.executed_names.items.len);
@@ -7414,6 +7446,7 @@ test "processQueuedPrompt retains a terminal correction across valid neighboring
     for (execution.tool_steps) |step| {
         try std.testing.expectEqual(@as(usize, 2), step.tool_results.len);
     }
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, deps.finalized_outcome.?);
 }
 
 test "processQueuedPrompt command output completion fires on command success and error" {
