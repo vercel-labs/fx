@@ -8966,3 +8966,182 @@ test "a theme's marker colors never change where wrapped list and quote rows sta
         }
     };
 }
+
+/// The most bytes the `sgr_ends_styles` fuzz target reads.
+const max_sgr_ends_fuzz_bytes = 256;
+
+/// The parameters the fuzz target builds an SGR of digits and semicolons
+/// from, one for each fuzzed byte: the values `sgrEndsStyles` names, values
+/// next to them, leading zeros, values past a `u16`, and separators, so
+/// empty parameters come too.
+const sgr_ends_fuzz_semicolon_tokens = [_][]const u8{
+    ";",  ";",  ";",  ";",   "0",     "00",    "1",  "2",  "02", "5",  "05", "9",  "21", "22",
+    "23", "24", "25", "26",  "27",    "28",    "29", "30", "38", "39", "48", "49", "54", "55",
+    "58", "59", "60", "255", "65535", "65536",
+};
+
+/// `sgr_ends_fuzz_semicolon_tokens` with colons, for colon forms.
+const sgr_ends_fuzz_colon_tokens = sgr_ends_fuzz_semicolon_tokens ++ [_][]const u8{ ":", ":", "38:5:1", "38:2::1:2:3", "4:3" };
+
+/// The longest SGR the fuzz target builds.
+const sgr_ends_fuzz_sequence_bytes = longest: {
+    var token_bytes: usize = 0;
+    for (sgr_ends_fuzz_colon_tokens) |token| token_bytes = @max(token_bytes, token.len);
+    break :longest "\x1b[m".len + max_sgr_ends_fuzz_bytes * token_bytes;
+};
+
+test "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule it states" {
+    try std.testing.fuzz({}, fuzzSgrEndsStyles, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x1b[m",
+            "\x1b[0m",
+            "\x1b[;m",
+            "\x1b[;1m",
+            "\x1b[1;;m",
+            "\x1b[22;23;24;25;27;28;29;39;49;59m",
+            "\x1b[26m",
+            "\x1b[38m",
+            "\x1b[38;5;0m",
+            "\x1b[38;5;1;0m",
+            "\x1b[38;2;0;0m",
+            "\x1b[38;2;255;0;0;0m",
+            "\x1b[48;05;0m",
+            "\x1b[58;5m",
+            "\x1b[65536m",
+            "\x1b[38;5:1;0m",
+            "\x1b[38:2::1:2:3m",
+            "\x1b[>4;0m",
+            "\x1b[1;0",
+            "\x1b]8;;\x1b\\",
+            "\x00\x16\x04\x09\x04\x05",
+        }) ++ @import("fuzz_corpus").sgr_ends_styles.*),
+    });
+}
+
+test "every saved input of the sgr_ends_styles fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").sgr_ends_styles, max_sgr_ends_fuzz_bytes);
+}
+
+/// Reads fuzzed bytes as an SGR, as they come and as the parameters they
+/// pick, one token for each byte, and checks `sgrEndsStyles` on each: it
+/// never fails, and its answer depends only on the bytes and, for an SGR of
+/// digits and semicolons, follows `sgrEndsStylesBySemicolonRule`. A colon
+/// form is only read, since what a colon means is not settled (FXC-3602).
+fn fuzzSgrEndsStyles(_: void, smith: *std.testing.Smith) !void {
+    var input: [max_sgr_ends_fuzz_bytes]u8 = undefined;
+    const bytes = input[0..smith.slice(&input)];
+    errdefer std.debug.print("bytes: \"{f}\"\n", .{@import("fuzz_seed").preview(bytes)});
+    try expectSgrEndsStylesOf(bytes);
+
+    var semicolon_buf: [sgr_ends_fuzz_sequence_bytes]u8 = undefined;
+    const semicolon = sgrOfFuzzTokens(&semicolon_buf, bytes, &sgr_ends_fuzz_semicolon_tokens);
+    errdefer std.debug.print("semicolon SGR: \"{f}\"\n", .{@import("fuzz_seed").preview(semicolon)});
+    try expectSgrEndsStylesOf(semicolon);
+
+    var colon_buf: [sgr_ends_fuzz_sequence_bytes]u8 = undefined;
+    _ = sgrEndsStyles(sgrOfFuzzTokens(&colon_buf, bytes, &sgr_ends_fuzz_colon_tokens));
+}
+
+/// An SGR in `buf` whose parameters are the tokens that `bytes` pick, one for each byte.
+fn sgrOfFuzzTokens(buf: *[sgr_ends_fuzz_sequence_bytes]u8, bytes: []const u8, tokens: []const []const u8) []const u8 {
+    @memcpy(buf[0..2], "\x1b[");
+    var len: usize = 2;
+    for (bytes) |byte| {
+        const token = tokens[byte % tokens.len];
+        @memcpy(buf[len..][0..token.len], token);
+        len += token.len;
+    }
+    buf[len] = 'm';
+    return buf[0 .. len + 1];
+}
+
+/// Fails unless `sgrEndsStyles` gives a copy of `sequence` with other bytes
+/// around it the same answer and, when it is an SGR of digits and
+/// semicolons, the answer of `sgrEndsStylesBySemicolonRule`.
+fn expectSgrEndsStylesOf(sequence: []const u8) !void {
+    const answer = sgrEndsStyles(sequence);
+    var copy: [sgr_ends_fuzz_sequence_bytes + 2]u8 = undefined;
+    copy[0] = 'm';
+    @memcpy(copy[1..][0..sequence.len], sequence);
+    copy[1 + sequence.len] = ';';
+    try std.testing.expectEqual(answer, sgrEndsStyles(copy[1..][0..sequence.len]));
+    if (semicolonSgrParameters(sequence)) |parameters| {
+        try std.testing.expectEqual(sgrEndsStylesBySemicolonRule(parameters), answer);
+    }
+}
+
+/// The parameters of `sequence` when it is an SGR of only digits and semicolons.
+fn semicolonSgrParameters(sequence: []const u8) ?[]const u8 {
+    if (sequence.len < 3 or sequence[0] != 0x1b or sequence[1] != '[' or sequence[sequence.len - 1] != 'm') return null;
+    const parameters = sequence[2 .. sequence.len - 1];
+    for (parameters) |byte| if (byte != ';' and !std.ascii.isDigit(byte)) return null;
+    return parameters;
+}
+
+/// The rule `sgrEndsStyles` states, for an SGR of digits and semicolons,
+/// written apart from it for its tests. Each parameter is read by value, an
+/// empty one as 0. A 0 ends styles; 22 to 25, 27 to 29, 39, 49, and 59 leave
+/// the answer as it was; a 38, 48, or 58 with `5;N` or `2;R;G;B` after it
+/// starts a color and takes those parameters, and one with fewer after it
+/// leaves the answer as it was; any other value starts something.
+/// `parameters` holds at most `max_sgr_ends_fuzz_bytes + 1` parameters.
+fn sgrEndsStylesBySemicolonRule(parameters: []const u8) bool {
+    var values: [max_sgr_ends_fuzz_bytes + 1]u32 = undefined;
+    var count: usize = 0;
+    var groups = std.mem.splitScalar(u8, parameters, ';');
+    while (groups.next()) |group| : (count += 1) {
+        var value: u32 = 0;
+        for (group) |digit| value = @min(value * 10 + (digit - '0'), 1_000_000);
+        values[count] = value;
+    }
+    var ends = true;
+    var index: usize = 0;
+    while (index < count) : (index += 1) switch (values[index]) {
+        0 => ends = true,
+        22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
+        38, 48, 58 => {
+            const after = count - index - 1;
+            const operands: usize = if (after >= 2 and values[index + 1] == 5) 2 else if (after >= 4 and values[index + 1] == 2) 4 else 0;
+            if (operands > 0) {
+                ends = false;
+                index += operands;
+            }
+        },
+        else => ends = false,
+    };
+    return ends;
+}
+
+test "sgrEndsStyles reads every short SGR of digits and semicolons by the rule it states" {
+    const values = [_][]const u8{ "", "0", "00", "1", "2", "5", "22", "26", "29", "38", "39", "48", "58", "59", "65536" };
+    var buf: [64]u8 = undefined;
+    var count: usize = 1;
+    while (count <= 4) : (count += 1) {
+        var picks: [4]usize = @splat(0);
+        while (true) {
+            @memcpy(buf[0..2], "\x1b[");
+            var len: usize = 2;
+            for (picks[0..count], 0..) |pick, n| {
+                if (n > 0) {
+                    buf[len] = ';';
+                    len += 1;
+                }
+                @memcpy(buf[len..][0..values[pick].len], values[pick]);
+                len += values[pick].len;
+            }
+            buf[len] = 'm';
+            const sequence = buf[0 .. len + 1];
+            errdefer std.debug.print("sequence: \"{f}\"\n", .{@import("fuzz_seed").preview(sequence)});
+            try std.testing.expectEqual(sgrEndsStylesBySemicolonRule(sequence[2 .. sequence.len - 1]), sgrEndsStyles(sequence));
+
+            var place: usize = 0;
+            while (place < count) : (place += 1) {
+                picks[place] += 1;
+                if (picks[place] < values.len) break;
+                picks[place] = 0;
+            }
+            if (place == count) break;
+        }
+    }
+}

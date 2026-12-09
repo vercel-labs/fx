@@ -90,6 +90,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/mcp_host/owner_client.zig", "(?:expectStormWaitEnded|expectEndedBy)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/indexer/wildmatch.zig", "expectCases", /debug_print/, "tests", "test diagnostics"),
   rule("src/ui/render_engine/transcript_blocks.zig", "expectToolStatusRowCells", /debug_print/, "tests", "test diagnostics"),
+  rule("src/ui/render_engine/transcript_blocks.zig", "fuzzSgrEndsStyles", /debug_print/, "tests", "test diagnostics: names the fuzzed bytes and the SGR built from them, called only from a fuzz test"),
   rule("src/core/shell_command/safe_git.zig", "(?:plainOutput|ready|expectOk|expectFacts)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/workspace/capture_store.zig", "(?:gitEnv|expectRestores|printOutcome|expectExcluded)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/session/session_adapter.zig", "expectLines", /debug_print/, "tests", "test diagnostics"),
