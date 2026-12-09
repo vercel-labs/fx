@@ -26442,6 +26442,11 @@ test(
       { id: "call_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
       { id: "call_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
       { id: "call_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: unreadable },
+      // A host that holds a byte no host name holds, and a path that starts with `//` after an empty port, never show
+      // their secret (FXC-3553).
+      { id: "call_byp_brace", url: "https://a.com}https://user:tok_test_ACP1@b.com/y", shown: unreadable },
+      { id: "call_byp_scheme", url: "http://https://user:tok_test_ACP2@b.com/y", shown: "http://https:/[redacted]" },
+      { id: "call_byp_dash", url: "https://example.com/p?a=https://a.com-https://user:tok_test_ACP3@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
       // Normal URLs show as written.
       { id: "call_g1", url: "https://example.com/docs", shown: "https://example.com/docs" },
       { id: "call_g2", url: "https://example.com:8443/p", shown: "https://example.com:8443/p" },
