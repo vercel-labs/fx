@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
 import unittest
 
+from scripts.tests.workflow_text import has_line, workflow_job, workflow_jobs, workflow_step
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check-provider-versions.sh"
@@ -17,6 +19,17 @@ REQUIRED_CURL_ARGS = ("-fsS", "--max-time", "20")
 CODEX_URL = "https://registry.npmjs.org/@openai/codex/latest"
 GROK_URL = "https://x.ai/cli/stable"
 URLS = (CODEX_URL, GROK_URL)
+PINS_FILE = "src/core/gateway/provider_versions.zig"
+RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
+STRICT_CHECK = "run: scripts/check-provider-versions.sh"
+PUBLISH_CHECK = "run: scripts/check-provider-versions.sh --at-publish"
+# The current Codex and Grok releases for pins 0.172.0 and 1.0.92, by the
+# first part that differs.
+GAPS = {
+    "patch": ("0.172.2", "1.0.94"),
+    "minor": ("0.175.0", "1.1.0"),
+    "major": ("1.0.0", "2.0.0"),
+}
 
 # curl keeps the last of a repeated option and has --no-<name> and short
 # forms, so only the exact call counts. Each URL's answer comes from
@@ -65,7 +78,7 @@ class CheckProviderVersionsTests(unittest.TestCase):
             f'pub const grok_client_version = "{grok}";\n'
         )
 
-    def run_check(self, codex: str, grok: str) -> subprocess.CompletedProcess[str]:
+    def run_check(self, codex: str, grok: str, *args: str) -> subprocess.CompletedProcess[str]:
         env = dict(
             os.environ,
             PATH=f"{self.bin}:{os.environ['PATH']}",
@@ -73,9 +86,56 @@ class CheckProviderVersionsTests(unittest.TestCase):
             FAKE_CURL_REQUIRED=json.dumps(REQUIRED_CURL_ARGS),
         )
         return subprocess.run(
-            ["bash", str(self.root / "scripts" / SCRIPT_PATH.name)],
+            ["bash", str(self.root / "scripts" / SCRIPT_PATH.name), *args],
             env=env, capture_output=True, text=True,
         )
+
+    def test_each_gap_fails_at_the_start_of_a_run(self) -> None:
+        for gap, (codex, grok) in GAPS.items():
+            with self.subTest(gap=gap):
+                result = self.run_check(json.dumps({"version": codex}), grok)
+                self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                self.assertIn(f'::error file={PINS_FILE}::Codex client version 0.172.0 is behind', result.stdout)
+                self.assertIn(f'Set codex_client_version to "{codex}"', result.stdout)
+                self.assertIn(f'::error file={PINS_FILE}::Grok client version 1.0.92 is behind', result.stdout)
+
+    def test_each_gap_only_warns_at_publish(self) -> None:
+        for gap, (codex, grok) in GAPS.items():
+            with self.subTest(gap=gap):
+                result = self.run_check(json.dumps({"version": codex}), grok, "--at-publish")
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertNotIn("::error", result.stdout)
+                self.assertIn(f'::warning file={PINS_FILE}::Codex client version 0.172.0 is behind', result.stdout)
+                self.assertIn(f'Set codex_client_version to "{codex}"', result.stdout)
+                self.assertIn(f'::warning file={PINS_FILE}::Grok client version 1.0.92 is behind', result.stdout)
+
+    def test_current_pins_pass_at_publish_without_a_warning(self) -> None:
+        result = self.run_check('{"version":"0.172.0"}', "1.0.92", "--at-publish")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertNotIn("::", result.stdout)
+        self.assertIn("Codex client version 0.172.0 is current.", result.stdout)
+
+    def test_a_failed_fetch_only_warns_at_publish(self) -> None:
+        result = self.run_check("fail", '1.0.92\x1b[31m', "--at-publish")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertNotIn("::error", result.stdout)
+        self.assertIn("::warning::Could not read the current Codex release", result.stdout)
+        self.assertIn("::warning::Could not read the current Grok release", result.stdout)
+        self.assertNotIn("\x1b", result.stdout)
+
+    def test_an_unreadable_pin_fails_at_publish(self) -> None:
+        self.write_pins("0.172.0", "1.0")
+        result = self.run_check('{"version":"0.172.0"}', "1.0.92", "--at-publish")
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"::error file={PINS_FILE}::Could not read grok_client_version", result.stdout)
+
+    def test_any_other_argument_is_a_usage_error(self) -> None:
+        for args in (("--at-publish", "--at-publish"), ("--strict",), ("at-publish",), ("",)):
+            with self.subTest(args=args):
+                result = self.run_check('{"version":"0.180.0"}', "1.0.92", *args)
+                self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+                self.assertIn("usage: scripts/check-provider-versions.sh [--at-publish]", result.stderr)
+                self.assertEqual("", result.stdout)
 
     def test_current_pins_pass(self) -> None:
         result = self.run_check('{"version":"0.172.0"}', "1.0.92\n")
@@ -174,6 +234,37 @@ class CheckProviderVersionsTests(unittest.TestCase):
         self.assertNotIn("\x1b", line)
         self.assertNotIn("\x07", line)
         self.assertLessEqual(len(shown), 40)
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    """A stale pin fails a release in minutes, before any build, and a pin that
+    fell behind while the run built and waited never fails it at the end."""
+
+    STEP_NAME = "      - name: Check pinned provider client versions\n"
+
+    def setUp(self) -> None:
+        self.workflow = RELEASE_PATH.read_text()
+
+    def test_a_release_checks_the_pins_strictly_before_it_builds(self) -> None:
+        check_version = workflow_job(self.workflow, "check-version")
+        self.assertIn(self.STEP_NAME, check_version)
+        step = workflow_step(check_version, self.STEP_NAME)
+        self.assertTrue(has_line(step, STRICT_CHECK, "        "), step)
+        self.assertTrue(has_line(step, "if: steps.check.outputs.publish == 'true'", "        "), step)
+        self.assertLess(check_version.index("        id: check\n"), check_version.index(self.STEP_NAME))
+        for name, job in workflow_jobs(self.workflow).items():
+            if name == "check-version":
+                continue
+            with self.subTest(job=name):
+                needs = re.search(r"^    needs: (.*)$", job, re.MULTILINE)
+                self.assertIsNotNone(needs, f"{name} must wait for check-version")
+                self.assertIn("check-version", re.findall(r"[A-Za-z0-9_-]+", needs.group(1)))
+
+    def test_the_publish_step_only_warns_on_a_gap(self) -> None:
+        release = workflow_job(self.workflow, "release")
+        step = workflow_step(release, self.STEP_NAME)
+        self.assertTrue(has_line(step, PUBLISH_CHECK, "        "), step)
+        self.assertFalse(has_line(release, STRICT_CHECK), release)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
-import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { answeredToolRun, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 
 const MODEL = "fake/doctor-model";
@@ -123,7 +123,8 @@ async function doctor(r: Root, environment: Record<string, string>, args: string
 
 /** Processes whose command line contains `marker`. */
 function running(marker: string): string {
-  return spawnSync("/usr/bin/pgrep", ["-f", marker]).stdout.toString().trim();
+  const run = spawnSync("/usr/bin/pgrep", ["-f", marker], { timeout: 10_000 });
+  return answeredToolRun(run, `pgrep -f ${marker}`).stdout.toString().trim();
 }
 
 /** An fx login with no team, which loads only the public model list. */

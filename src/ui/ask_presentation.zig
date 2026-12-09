@@ -62,6 +62,11 @@ const giveback = struct {
     fn installSuspend() void {
         if (comptime !handles_suspend) return;
         if (suspend_installed) return;
+        // A parent that starts fx with SIGTSTP ignored, as `trap '' TSTP`
+        // does, expects fx not to stop.
+        var inherited: std.posix.Sigaction = undefined;
+        std.posix.sigaction(std.posix.SIG.TSTP, null, &inherited);
+        if (inherited.handler.handler == std.posix.SIG.IGN) return;
         const action = actionOf(suspendHandler);
         std.posix.sigaction(std.posix.SIG.TSTP, &action, &old_suspend_action);
         suspend_installed = true;
@@ -108,6 +113,12 @@ pub const CommandRows = struct {
     workspace_root: []const u8,
     /// The run's terminal sessions, for the row of a call that acts on one.
     sessions: tooling_presentation.LiveSessions,
+};
+
+/// The theme colors a terminal holds, as OSC 10 and 11 gave them.
+const HeldColors = struct {
+    foreground: ?u24 = null,
+    background: ?u24 = null,
 };
 
 pub const Runtime = struct {
@@ -186,7 +197,7 @@ pub const Runtime = struct {
         cursor: shell_runtime.CursorPosition,
         sync_updates_enabled: bool,
     ) !Runtime {
-        var self = try initBare(alloc, no_color, stdout_file, layout, cursor, sync_updates_enabled);
+        var self = try initBare(alloc, no_color, stdout_file, layout, cursor, sync_updates_enabled, .{});
         errdefer self.deinit();
         self.thinking = true;
 
@@ -203,7 +214,8 @@ pub const Runtime = struct {
         return self;
     }
 
-    /// A presentation whose live area starts at `cursor`, with no transcript yet.
+    /// A presentation whose live area starts at `cursor`, with no transcript
+    /// yet, on a terminal that holds `held`.
     fn initBare(
         alloc: Allocator,
         no_color: bool,
@@ -211,6 +223,7 @@ pub const Runtime = struct {
         layout: types.Layout,
         cursor: shell_runtime.CursorPosition,
         sync_updates_enabled: bool,
+        held: HeldColors,
     ) !Runtime {
         var self = Runtime{
             .alloc = alloc,
@@ -228,6 +241,10 @@ pub const Runtime = struct {
 
         try self.shell.initBacking(alloc);
         try self.shell.enableShadowVt(alloc);
+        // Before the first write, which publishes the shadow's colors to the
+        // signal paths (`tests/tla/theme/TerminalColors.tla` GivesBack).
+        self.shell.shadow_vt.?.default_foreground = held.foreground;
+        self.shell.shadow_vt.?.default_background = held.background;
         self.shell.setCommandOutputRenderPolicy(.{
             .code_highlight_theme = if (ui_render.is_light) .light else .dark,
         });
@@ -419,12 +436,14 @@ pub const Runtime = struct {
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
         debug_trace.logf("ask", "presentation restarts below the shell after a suspend cursor={d},{d}", .{ cursor.row, cursor.col });
-        self.restartBelow(layout, cursor) catch |err| return self.rememberFailure(err);
-        if (self.shell.shadow_vt) |shadow| {
-            shadow.default_foreground = null;
-            shadow.default_background = null;
-        }
-        self.publishColors(false);
+        self.restartBelow(layout, cursor, .{}) catch |err| self.rememberFailure(err);
+    }
+
+    /// The default text color and background the shadow says the terminal
+    /// holds.
+    fn heldColors(self: *const Runtime) HeldColors {
+        const shadow = self.shell.shadow_vt orelse return .{};
+        return .{ .foreground = shadow.default_foreground, .background = shadow.default_background };
     }
 
     /// Records for the signal paths what the terminal may hold: what the
@@ -645,24 +664,18 @@ pub const Runtime = struct {
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
         debug_trace.logf("ask", "presentation restarts below an outside prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
-        self.restartBelow(layout, cursor) catch |err| self.rememberFailure(err);
+        // The terminal keeps the text color and background the old area gave
+        // it, so the new area gives them back at fx ask's end and on a signal.
+        self.restartBelow(layout, cursor, self.heldColors()) catch |err| self.rememberFailure(err);
     }
 
-    /// Replaces the finished live area with an empty one at `cursor`. The old
-    /// transcript is dropped, not repainted: its rows are already on screen above.
-    /// Only the live area changes. The lock, the pending error and the shared
-    /// flags stay as they are, so the caller's lock still covers the new area.
-    fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition) !void {
-        const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled);
-        // The terminal keeps the text color and background the old area gave
-        // it, so the new shadow starts with them and the end of fx ask still
-        // gives them back.
-        if (self.shell.shadow_vt) |old| {
-            if (next.shell.shadow_vt) |new| {
-                new.default_foreground = old.default_foreground;
-                new.default_background = old.default_background;
-            }
-        }
+    /// Replaces the finished live area with an empty one at `cursor`, on a
+    /// terminal that holds `held`. The old transcript is dropped, not
+    /// repainted: its rows are already on screen above. Only the live area
+    /// changes. The lock, the pending error and the shared flags stay as they
+    /// are, so the caller's lock still covers the new area.
+    fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, held: HeldColors) !void {
+        const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled, held);
         self.shell.deinit(self.alloc);
         self.shell = next.shell;
         self.metrics = next.metrics;
@@ -797,7 +810,7 @@ fn probeTerminal(
     defer terminal.disableRawMode();
 
     if (sets_theme and !no_color and !theme_locked) {
-        const theme = ui_render.detectTheme(std.heap.c_allocator, terminal);
+        const theme = ui_render.detectTheme(std.heap.c_allocator, terminal, null);
         if (shared_theme.sourceName()) |name| {
             // Custom themes resolve after detection picks the variant, same
             // rule as the interactive shell.
@@ -980,6 +993,20 @@ test "a close signal or a suspend gives back what the presentation's normal end 
     }
 }
 
+test "a SIGTSTP that fx ask's parent ignored stays ignored" {
+    if (comptime !giveback.handles_suspend) return error.SkipZigTest;
+    const ignore = giveback.actionOf(std.posix.SIG.IGN);
+    var inherited: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, &ignore, &inherited);
+    defer std.posix.sigaction(std.posix.SIG.TSTP, &inherited, null);
+
+    giveback.installSuspend();
+    var current: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, null, &current);
+    giveback.uninstallSuspend();
+    try std.testing.expect(current.handler.handler == std.posix.SIG.IGN);
+}
+
 test "fx ask sets a theme's background and gives the terminal its own back at the end, after an outside prompt too" {
     const alloc = std.testing.allocator;
     const saved = shared_theme.current();
@@ -1006,7 +1033,7 @@ test "fx ask sets a theme's background and gives the terminal its own back at th
         try runtime.pushText("answer\n");
         if (outside_prompt) {
             try runtime.beginOutsidePrompt();
-            try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 });
+            try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors());
             runtime.unlock();
             try runtime.restoreTerminal();
         } else {
@@ -1048,7 +1075,7 @@ test "fx ask gives the terminal its own text color back after an outside prompt"
     try std.testing.expectEqual(@as(?u24, 0xc80df5), runtime.shell.shadow_vt.?.default_foreground);
     // The prompt's rows stay, and a new live area starts below them. fx ask
     // can end before it draws there.
-    try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 });
+    try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors());
     runtime.unlock();
     try runtime.restoreTerminal();
 
@@ -1370,7 +1397,7 @@ test "ask presentation restarts below an outside prompt without repainting earli
     try runtime.beginOutsidePrompt();
     try runtime.writeTerminalBytes("\nEnter a value: local-value\r\n");
     const after_prompt: usize = @intCast(try output.length(io_mod.getIo()));
-    try runtime.restartBelow(layout, .{ .row = runtime.shell.shadow_vt.?.cursor_row, .col = 1 });
+    try runtime.restartBelow(layout, .{ .row = runtime.shell.shadow_vt.?.cursor_row, .col = 1 }, runtime.heldColors());
     runtime.unlock();
     try runtime.pushText("gamma line\n");
     try runtime.finish();
