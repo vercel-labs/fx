@@ -1352,10 +1352,11 @@ test "google provider and method columns show approved labels and active state" 
         .provider = .google,
     };
     const plan_details = Runtime(ColumnTestApp).selectedDetailLines(&app, method_query, &methods_active, 0);
-    try std.testing.expectEqual(@as(usize, 3), plan_details.len);
+    try std.testing.expectEqual(@as(usize, 4), plan_details.len);
     try std.testing.expectEqualStrings("Sign out on this device: /logout google", plan_details[0]);
     try std.testing.expectEqualStrings("Disconnect Google Account: /logout google --disconnect", plan_details[1]);
     try std.testing.expectEqualStrings("Manage access: https://myaccount.google.com/connections", plan_details[2]);
+    try std.testing.expectEqualStrings("Help: https://ai.dev/connect", plan_details[3]);
     try std.testing.expectEqual(@as(usize, 0), Runtime(ColumnTestApp).selectedDetailLines(&app, method_query, &methods_active, 1).len);
 }
 

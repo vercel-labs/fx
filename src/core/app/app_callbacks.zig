@@ -1643,44 +1643,45 @@ pub fn Bindings(comptime App: type) type {
             agent.worker.markBeganWork();
         }
 
-        /// Asks what to do when a provider's daily limit is reached. Esc on
-        /// the picker cancels.
+        /// Asks what to do when a provider's daily limit is reached. On the
+        /// Google AI Ultra plan every Gemini model shares one monthly
+        /// allowance, so it offers a Gemini API key instead of another model.
+        /// Esc on the picker cancels.
         fn agentAskDailyLimit(
             ctx: *anyopaque,
             model: []const u8,
-            offer_api_key: bool,
+            on_google_plan: bool,
         ) !agent_runtime.DailyLimitChoice {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const switch_label = "Switch to another model";
             const api_key_label = "Use a Gemini API key";
             const cancel_label = "Cancel this turn";
-            var options_buf: [3]types.QuestionOption = undefined;
-            var option_count: usize = 0;
-            options_buf[option_count] = .{
+            const switch_option: types.QuestionOption = .{
                 .label = switch_label,
                 .description = "Open the model picker with your message back in the composer.",
             };
-            option_count += 1;
-            if (offer_api_key) {
-                options_buf[option_count] = .{
-                    .label = api_key_label,
-                    .description = "Enter a Gemini API key in /provider google api-key with your message kept in the composer.",
-                };
-                option_count += 1;
-            }
-            options_buf[option_count] = .{
+            const api_key_option: types.QuestionOption = .{
+                .label = api_key_label,
+                .description = "Enter a Gemini API key in /provider google api-key with your message kept in the composer.",
+            };
+            const cancel_option: types.QuestionOption = .{
                 .label = cancel_label,
                 .description = "Stop this request.",
             };
-            option_count += 1;
-            const question = if (model.len > 0)
+            const options: []const types.QuestionOption = if (on_google_plan)
+                &.{ api_key_option, cancel_option }
+            else
+                &.{ switch_option, cancel_option };
+            const question = if (on_google_plan)
+                try std.heap.c_allocator.dupe(u8, "Monthly Google AI Ultra plan allowance used up. What should fx do?")
+            else if (model.len > 0)
                 try std.heap.c_allocator.print("Daily limit reached for {s}. What should fx do?", .{model})
             else
                 try std.heap.c_allocator.dupe(u8, "Daily limit reached. What should fx do?");
             defer std.heap.c_allocator.free(question);
             const entry = types.QuestionBatchEntry{
                 .question = question,
-                .options = options_buf[0..option_count],
+                .options = options,
             };
             const answers = try agent.worker.requestRouteRecoveryAnswerBlocking(std.heap.c_allocator, &.{entry});
             defer if (answers) |owned| {
@@ -1688,8 +1689,8 @@ pub fn Bindings(comptime App: type) type {
                 std.heap.c_allocator.free(owned);
             };
             const label = if (answers) |owned| (if (owned.len > 0) owned[0] else "") else "";
-            if (std.mem.eql(u8, label, switch_label)) return .switch_model;
-            if (offer_api_key and std.mem.eql(u8, label, api_key_label)) return .use_api_key;
+            if (!on_google_plan and std.mem.eql(u8, label, switch_label)) return .switch_model;
+            if (on_google_plan and std.mem.eql(u8, label, api_key_label)) return .use_api_key;
             return .cancel;
         }
 
@@ -3604,23 +3605,28 @@ test "agentAskDailyLimit formats question and options per route with no retry" {
     const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
     const ask = deps.ask_daily_limit.?;
 
-    // Plan route: Switch to another model, Use a Gemini API key, Cancel this turn.
+    // Plan route: one monthly allowance for every Gemini model, so no other model.
     app.agent().worker.recovery_reply = "Use a Gemini API key";
     const plan_choice = try ask(deps.ctx, "gemini-4-hydrogen", true);
     try std.testing.expectEqual(agent_runtime.DailyLimitChoice.use_api_key, plan_choice);
     try std.testing.expectEqualStrings(
-        "Daily limit reached for gemini-4-hydrogen. What should fx do?",
+        "Monthly Google AI Ultra plan allowance used up. What should fx do?",
         app.agent().worker.recovery_question.items,
     );
-    try std.testing.expectEqual(@as(usize, 3), app.agent().worker.recovery_options.items.len);
-    try std.testing.expectEqualStrings("Switch to another model", app.agent().worker.recovery_options.items[0]);
-    try std.testing.expectEqualStrings("Use a Gemini API key", app.agent().worker.recovery_options.items[1]);
-    try std.testing.expectEqualStrings("Cancel this turn", app.agent().worker.recovery_options.items[2]);
+    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.recovery_options.items.len);
+    try std.testing.expectEqualStrings("Use a Gemini API key", app.agent().worker.recovery_options.items[0]);
+    try std.testing.expectEqualStrings("Cancel this turn", app.agent().worker.recovery_options.items[1]);
+    app.agent().worker.recovery_reply = "Switch to another model";
+    try std.testing.expectEqual(agent_runtime.DailyLimitChoice.cancel, try ask(deps.ctx, "gemini-4-hydrogen", true));
 
-    // API key route: omits Use a Gemini API key.
+    // API key route: a daily quota per model, so another model, and no key.
     app.agent().worker.recovery_reply = "Switch to another model";
     const key_choice = try ask(deps.ctx, "gemini-4-hydrogen", false);
     try std.testing.expectEqual(agent_runtime.DailyLimitChoice.switch_model, key_choice);
+    try std.testing.expectEqualStrings(
+        "Daily limit reached for gemini-4-hydrogen. What should fx do?",
+        app.agent().worker.recovery_question.items,
+    );
     try std.testing.expectEqual(@as(usize, 2), app.agent().worker.recovery_options.items.len);
     try std.testing.expectEqualStrings("Switch to another model", app.agent().worker.recovery_options.items[0]);
     try std.testing.expectEqualStrings("Cancel this turn", app.agent().worker.recovery_options.items[1]);
