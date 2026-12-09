@@ -208,10 +208,17 @@ pub const Server = struct {
     /// macOS: the socket's file, removed at the stop. Owned.
     path: ?[]u8,
     published: *Published,
+    /// The only uid the server answers: the person's own. A Linux abstract name has no file permissions, so another
+    /// user can connect; the answer holds the person's control files, which only the person may read.
+    uid: std.c.uid_t,
     stop_flag: std.atomic.Value(bool) = .init(false),
 
     /// Binds run `id`'s socket and starts answering with what `published` holds. The caller stops it with `stop`.
     pub fn start(gpa: std.mem.Allocator, id: run_id.RunId, published: *Published) !*Server {
+        return startFor(gpa, id, published, std.c.getuid());
+    }
+
+    fn startFor(gpa: std.mem.Allocator, id: run_id.RunId, published: *Published, uid: std.c.uid_t) !*Server {
         const io = io_mod.getIo();
         var name_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const name = try socketName(&name_buffer, id);
@@ -228,7 +235,7 @@ pub const Server = struct {
         errdefer closeWake(wake);
         const self = try gpa.create(Server);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .listener = listener, .wake = wake, .task = undefined, .path = path, .published = published };
+        self.* = .{ .gpa = gpa, .listener = listener, .wake = wake, .task = undefined, .path = path, .published = published, .uid = uid };
         self.task = try std.Io.concurrent(io, acceptLoop, .{self});
         return self;
     }
@@ -279,6 +286,12 @@ fn acceptLoop(server: *Server) void {
 
 /// Writes the published answer and closes. One asking run at a time; each gets at most `serve_deadline_ms`.
 fn answer(server: *Server, fd: posix.socket_t) void {
+    // The kernel names the asking process's uid; any other user's process gets nothing.
+    const who = peerOf(fd) orelse return;
+    if (who.uid != server.uid) {
+        debug_trace.logf("control_files", "live run answer refused: asked by uid={d}, not the person's", .{who.uid});
+        return;
+    }
     const bytes = (server.published.copy(server.gpa) catch null) orelse return;
     defer server.gpa.free(bytes);
     noSigpipe(fd);
@@ -365,6 +378,21 @@ test "a socket that another process answers is never taken, and a gone run is no
     defer server.stop();
     try std.testing.expectEqual(Unsure.other_process, (try ask(arena, parent, "/Users/example/.fx", nowMs() + ask_deadline_ms)).unsure);
     try std.testing.expect((try ask(arena, .{ .pid = 999_999_999, .start = 1 }, "/Users/example/.fx", nowMs() + ask_deadline_ms)) == .gone);
+}
+
+test "a run answers no process of another user, so the person's control files stay theirs" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const self = run_id.current();
+    var published: Published = .{};
+    defer published.deinit(alloc);
+    published.set(alloc, try alloc.dupe(u8, try testAccepted(arena, "/Users/example/.fx", "{\"permission_mode\":\"auto\"}")));
+    // The server answers only uid + 1, so this process is another user to it.
+    const server = try Server.startFor(alloc, self, &published, std.c.getuid() +% 1);
+    defer server.stop();
+    try std.testing.expectEqual(Unsure.no_answer, (try ask(arena, self, "/Users/example/.fx", nowMs() + 100)).unsure);
 }
 
 test "a run that has published nothing yet makes the asking run wait, then be unsure at the deadline" {
