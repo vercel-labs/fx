@@ -193,13 +193,12 @@ pub fn InterruptRuntime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// The cancel stops a request fx was retrying, or one that waited
-        /// for the user, when the status line shows the recovery module's
-        /// status; the resume reads the same from the turn's last model call
+        /// The cancel stops a request that failed when the status line shows
+        /// one; the resume reads the same from the turn's last model call
         /// (`app_session_runtime.zig` `interruptedTurnCancelQuestion`).
         fn cancelQuestion(app: *App) shell_runtime.CancelQuestion {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return .ask;
-            return if (app.shell.worker_status_state().showsRequestRecovery()) .none else .ask;
+            return if (app.shell.worker_status_state().showsFailedRequest()) .none else .ask;
         }
 
         /// Whether the turn's session writes the cancel's durable mark, so

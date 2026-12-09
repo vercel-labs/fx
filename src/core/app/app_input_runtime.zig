@@ -17398,16 +17398,18 @@ test "app_input_runtime active Ctrl-C cancels stream and arms exit window" {
 
 test "a cancel that stops a request fx is retrying does not ask what fx can do differently" {
     const alloc = std.testing.allocator;
-    const statuses = [_]types.RouteRecoveryStatus{
-        .{ .kind = .waiting, .attempt = 2, .failure = .rate_limited, .text = types.testRecoveryText("Rate limited · retrying in 4s (try 3)") },
-        .{ .kind = .retrying, .attempt = 3, .failure = .rate_limited, .text = types.testRecoveryText("Rate limited · retrying (try 3)") },
-        .{ .kind = .need_user, .attempt = 1, .need = .quota, .failure = .quota, .text = types.testRecoveryText("Out of credits") },
+    const cases = [_]struct { status: types.RouteRecoveryStatus, asks: bool }{
+        .{ .status = .{ .kind = .waiting, .attempt = 2, .failure = .rate_limited, .text = types.testRecoveryText("Rate limited · retrying in 4s (try 3)") }, .asks = false },
+        .{ .status = .{ .kind = .retrying, .attempt = 3, .failure = .rate_limited, .own_resend = true, .text = types.testRecoveryText("Rate limited · retrying (try 3)") }, .asks = false },
+        .{ .status = .{ .kind = .need_user, .attempt = 1, .need = .quota, .failure = .quota, .text = types.testRecoveryText("Out of credits") }, .asks = false },
+        // A relaunch sends the request a closed window stopped: fx's own work.
+        .{ .status = .{ .kind = .retrying, .attempt = 2, .text = types.testRecoveryText("Resuming the interrupted request (try 2)") }, .asks = true },
     };
-    for (statuses) |status| {
+    for (cases) |case| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.agent().stream.active = true;
-        app.shell.worker_status_state().set_route_recovery(status);
+        app.shell.worker_status_state().set_route_recovery(case.status);
 
         try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 100);
         try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 101);
@@ -17416,7 +17418,7 @@ test "a cancel that stops a request fx is retrying does not ask what fx can do d
         var rendered = try app.shell.prepareTranscriptSource(alloc, null);
         defer rendered.deinit(alloc);
         try std.testing.expect(std.mem.find(u8, rendered.bytes, "Cancelled") != null);
-        try std.testing.expect(std.mem.find(u8, rendered.bytes, "What can fx do differently?") == null);
+        try std.testing.expectEqual(case.asks, std.mem.find(u8, rendered.bytes, "What can fx do differently?") != null);
     }
 }
 

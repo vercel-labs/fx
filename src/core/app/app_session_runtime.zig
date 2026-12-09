@@ -439,9 +439,9 @@ fn interruptedTurnEnd(entry: types.InterruptedHistoryTurn, wrote_cancelled_call:
 /// Whether a replayed cancel asks what fx can do differently, as it did
 /// live (`input_interrupt_runtime.zig` `cancelQuestion`). Live, a cancel asks
 /// nothing while the status line shows a request that failed: fx waits to
-/// send it again or for the user, or sends it again and no answer came yet.
-/// The turn's last model call says the same: it failed, or it was such a
-/// resend and was cancelled before it showed text.
+/// send it again or for the user, or sends it again on its own and no answer
+/// came yet. The turn's last model call says the same: it failed, or it was
+/// such a resend and was cancelled before it showed text.
 fn interruptedTurnCancelQuestion(model_calls: []const types.ModelCallRecord) transcript_runtime.CancelQuestion {
     var index = model_calls.len;
     while (index > 0) {
