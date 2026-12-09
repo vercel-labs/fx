@@ -3593,7 +3593,7 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
     const has_implicit_caching = optionalTagListContains(tags_value, "implicit-caching");
 
     const context_window = optionalUnsignedU32(entry.object.get("context_window"));
-    const max_tokens = catalogOutputTokens(id_value.string, context_window, optionalUnsignedU32(entry.object.get("max_tokens")));
+    const max_tokens = optionalUnsignedU32(entry.object.get("max_tokens"));
     const web_search_price = try parseWebSearchPrice(alloc, entry.object.get("pricing"));
     errdefer if (web_search_price) |value| alloc.free(value);
 
@@ -3628,22 +3628,6 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
         // a team with an active pass.
         .token_pass = if (entry.object.get("token_pass")) |value| value == .bool and value.bool else false,
     };
-}
-
-// TEMPORARY FIX until AI Gateway fixes its model list; remove with FXC-3195.
-// The list gives gemini-4-neon an output limit equal to its context window
-// (1,000,000), which fx reads as unknown and bounds at 32,768 tokens. Neon's
-// real limit is 65,536 in its real 1,000,000-token window; any other listing
-// keeps the catalog's value.
-const temporary_neon_model_id = "google/gemini-4-neon";
-const temporary_neon_output_tokens: u32 = 65_536;
-const temporary_neon_context_tokens: u32 = 1_000_000;
-
-fn catalogOutputTokens(id: []const u8, context_window: u32, max_tokens: u32) u32 {
-    const fills_window = context_window > 0 and max_tokens >= context_window;
-    const real_window = context_window >= temporary_neon_context_tokens;
-    if (fills_window and real_window and std.mem.eql(u8, id, temporary_neon_model_id)) return temporary_neon_output_tokens;
-    return max_tokens;
 }
 
 /// The model whose Fast mode runs the model `id`; null when the catalog names
@@ -4045,7 +4029,7 @@ test "gateway catalog retains broad capability metadata" {
     try std.testing.expectEqualStrings("0.01", catalog.items[0].web_search_price.?);
 }
 
-test "temporary: gemini-4-neon asks for its real output limit while the gateway catalog lists its context window" {
+test "gateway catalog preserves full-window max_tokens and requestOutputTokens bounds them to 65536" {
     const json_text =
         \\{"object":"list","data":[
         \\  {"id":"google/gemini-4-neon","type":"language","context_window":1000000,"max_tokens":1000000},
@@ -4059,8 +4043,8 @@ test "temporary: gemini-4-neon asks for its real output limit while the gateway 
 
     const Case = struct { id: []const u8, max_tokens: u32, request: ?u32 };
     const cases = [_]Case{
-        .{ .id = "google/gemini-4-neon", .max_tokens = 65_536, .request = 65_536 },
-        .{ .id = "google/gemini-4-hydrogen", .max_tokens = 1_000_000, .request = 32_768 },
+        .{ .id = "google/gemini-4-neon", .max_tokens = 1_000_000, .request = 65_536 },
+        .{ .id = "google/gemini-4-hydrogen", .max_tokens = 1_000_000, .request = 65_536 },
         .{ .id = "provider/listed-limit", .max_tokens = 64_000, .request = 64_000 },
     };
     for (cases) |case| {
@@ -4075,34 +4059,32 @@ test "temporary: gemini-4-neon asks for its real output limit while the gateway 
     }
 }
 
-test "temporary: gemini-4-neon keeps the gateway catalog's limit once it is below the context window" {
+test "gateway catalog bounds full-window max_tokens inside smaller windows" {
     const json_text =
         \\{"object":"list","data":[
-        \\  {"id":"google/gemini-4-neon","type":"language","context_window":1000000,"max_tokens":60000}
+        \\  {"id":"google/gemini-4-neon","type":"language","context_window":100000,"max_tokens":100000},
+        \\  {"id":"google/gemini-4-hydrogen","type":"language","context_window":1000000,"max_tokens":60000}
         \\]}
     ;
 
     var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
     defer freeModelCatalog(std.testing.allocator, &catalog);
 
-    try std.testing.expectEqual(@as(u32, 60_000), catalog.items[0].max_tokens);
-}
-
-test "temporary: gemini-4-neon in a smaller listed window keeps the gateway catalog's limit" {
-    const json_text =
-        \\{"object":"list","data":[
-        \\  {"id":"google/gemini-4-neon","type":"language","context_window":100000,"max_tokens":100000}
-        \\]}
-    ;
-
-    var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
-    defer freeModelCatalog(std.testing.allocator, &catalog);
-
-    try std.testing.expectEqual(@as(u32, 100_000), catalog.items[0].max_tokens);
-    try std.testing.expectEqual(@as(?u32, 12_500), model_capabilities.requestOutputTokens(.{
-        .context_window = catalog.items[0].context_window,
-        .max_output_tokens = catalog.items[0].max_tokens,
-    }));
+    const Case = struct { id: []const u8, max_tokens: u32, request: ?u32 };
+    const cases = [_]Case{
+        .{ .id = "google/gemini-4-neon", .max_tokens = 100_000, .request = 12_500 },
+        .{ .id = "google/gemini-4-hydrogen", .max_tokens = 60_000, .request = 60_000 },
+    };
+    for (cases) |case| {
+        const entry = for (catalog.items) |item| {
+            if (std.mem.eql(u8, item.id, case.id)) break item;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expectEqual(case.max_tokens, entry.max_tokens);
+        try std.testing.expectEqual(case.request, model_capabilities.requestOutputTokens(.{
+            .context_window = entry.context_window,
+            .max_output_tokens = entry.max_tokens,
+        }));
+    }
 }
 
 test "gateway catalog recognizes structured reasoning without a reasoning tag" {

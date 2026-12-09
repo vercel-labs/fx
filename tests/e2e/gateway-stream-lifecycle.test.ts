@@ -13727,11 +13727,11 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     // one, and the note follows the request alone, without the reasoning.
     expect(bodies).toHaveLength(2);
     expect(bodies[0]!.maxOutputTokens).toBeUndefined();
-    expect(bodies[1]!.maxOutputTokens).toBe(32_768);
+    expect(bodies[1]!.maxOutputTokens).toBe(65_536);
     expect(lastPromptOf(bodies[1]!)).toContain(EMPTY_CUT_NOTE);
     expect(JSON.stringify(bodies[1]!.prompt)).not.toContain("thinking until the provider stops");
     expect(`${result.stdout}\n${result.stderr}`).toContain(
-      "The reply reached its output limit before any text or tool call. Asking the model to take a smaller step. The next requests allow 32768 output tokens.",
+      "The reply reached its output limit before any text or tool call. Asking the model to take a smaller step. The next requests allow 65536 output tokens.",
     );
     expect(trace).toContain("event=output_limit_cut");
     expect(trace).toContain("action=act_now");
@@ -13829,7 +13829,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     // The cut text goes back to the model, then the note to go on from it.
     expect(JSON.stringify(bodies[1]!.prompt.at(-2))).toContain("The first half of the answer");
     expect(lastPromptOf(bodies[1]!)).toContain("Continue exactly where it stopped, without repeating it.");
-    expect(bodies[1]!.maxOutputTokens).toBe(32_768);
+    expect(bodies[1]!.maxOutputTokens).toBe(65_536);
     expect(result.stderr).toContain("Asking the model to continue from where it stopped.");
     expect(trace).toContain("action=continue_text");
   }, 40_000);
@@ -13858,9 +13858,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(result.code).toBe(0);
     expect(json.final_output).toBe("wrote it in parts");
     expect(bodies).toHaveLength(2);
-    expect(lastPromptOf(bodies[1]!)).toContain("Your last reply reached the output limit of 32768 tokens before its tool call was complete, so fx did not run it.");
+    expect(lastPromptOf(bodies[1]!)).toContain("Your last reply reached the output limit of 65536 tokens before its tool call was complete, so fx did not run it.");
     expect(lastPromptOf(bodies[1]!)).not.toContain("Continue exactly where it stopped");
-    expect(result.stderr).toContain("The reply reached the output limit of 32768 tokens before its tool call was complete. Asking the model to do it in smaller steps.");
+    expect(result.stderr).toContain("The reply reached the output limit of 65536 tokens before its tool call was complete. Asking the model to do it in smaller steps.");
     expect(trace).toContain("action=ask_smaller_steps");
     expect(trace).toContain("cut reply dropped a tool call");
   }, 40_000);

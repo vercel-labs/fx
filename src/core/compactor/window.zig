@@ -425,7 +425,8 @@ const selection: model_provider.ProviderSelection = .{ .provider = .gateway, .mo
 
 test "compactor input budget follows normal model capacity" {
     try testing.expectEqual(@as(?usize, 296_816), usableInputTokens(.{ .context_window = 500_000, .max_output_tokens = 203_184 }));
-    try testing.expectEqual(@as(?usize, 500_000 - 32_768), usableInputTokens(.{ .context_window = 500_000, .max_output_tokens = 500_000 }));
+    try testing.expectEqual(@as(?usize, 500_000 - 62_500), usableInputTokens(.{ .context_window = 500_000, .max_output_tokens = 500_000 }));
+    try testing.expectEqual(@as(?usize, 1_000_000 - 65_536), usableInputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }));
     try testing.expectEqual(@as(?usize, null), usableInputTokens(.{}));
 }
 

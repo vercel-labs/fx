@@ -18802,7 +18802,7 @@ describe("acp: model-independent", () => {
         expect(JSON.parse(gateway.requests[2]!.body).maxOutputTokens).toBeUndefined();
         const retryLimit = JSON.parse(gateway.requests[3]!.body).maxOutputTokens;
         expect(retryLimit).toBeGreaterThan(0);
-        expect(retryLimit).toBeLessThanOrEqual(32_768);
+        expect(retryLimit).toBeLessThanOrEqual(65_536);
         expect(gateway.requests[3]!.body).toContain("before any text or tool call, likely while thinking.");
         expect(gateway.requests[4]!.body).toContain("again before any text or tool call");
         expect(JSON.stringify(result.messages)).toContain("so fx stopped the turn");
