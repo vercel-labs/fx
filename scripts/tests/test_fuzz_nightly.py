@@ -417,6 +417,41 @@ class FuzzTargetTests(unittest.TestCase):
 
             self.assertEqual([corpus], list(inputs.iterdir()))
 
+    def test_clears_and_recovers_inputs_in_the_zig_local_cache_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other:
+            root = pathlib.Path(tmp)
+            for folder, cache in ((other, pathlib.Path(other)), ("cache", root / "cache")):
+                with self.subTest(folder=folder), mock.patch.dict(os.environ, {"ZIG_LOCAL_CACHE_DIR": folder}):
+                    inputs = cache / "f"
+                    inputs.mkdir(parents=True, exist_ok=True)
+                    write_input_file(inputs / "in0", b"stale")
+                    (inputs / "crash").write_bytes(b"stale")
+                    # The default folder, which this build does not use, keeps its files.
+                    decoy = root / ".zig-cache" / "f"
+                    decoy.mkdir(parents=True, exist_ok=True)
+                    write_input_file(decoy / "in0", b"decoy")
+                    bad = b"\x4d\x00\x00\x00bad"
+                    replay = FakeRunner([], bad_input=bad)
+                    seen: list[bytes] = []
+
+                    def runner(command, cwd, timeout, cache=cache, inputs=inputs, replay=replay, seen=seen):
+                        if "--fuzz=1" in command:
+                            seen.extend(sorted(path.name.encode() for path in inputs.iterdir()))
+                            add_runs(cache, 1)
+                            return Outcome(CLEAN_ROUND, 0)
+                        if any(arg.startswith("--fuzz=") for arg in command):
+                            write_input_file(inputs / "in0", bad)
+                            return Outcome(FAILED_ROUND, 0)
+                        return replay(command, cwd, timeout)
+
+                    result = fuzz_target(TARGET, root, root / "out" / str(len(folder)), runner=runner, clock=lambda: 0)
+
+                    # The stale inputs were gone before the build ran.
+                    self.assertEqual([], seen)
+                    self.assertEqual("failure", result["status"])
+                    self.assertEqual(bad, (root / "out" / str(len(folder)) / result["reproducer"]).read_bytes())
+                    self.assertEqual(["in0"], [path.name for path in decoy.iterdir()])
+
 
 class ReportTests(unittest.TestCase):
     RESULT = {
