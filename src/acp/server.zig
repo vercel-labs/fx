@@ -7287,9 +7287,10 @@ test "a catalog update that waits for working subagents goes out when they go qu
             .completes, .fails => held.release(),
             .stopped => try held.stop("waiter"),
         };
+        // A timeout here is the bug under test, not an error: the reader
+        // missed the wake and waits for input. A byte lets it go, so the
+        // test fails on its outcome instead of hanging.
         reader.progressed.waitTimeout(io, limit) catch {};
-        // A reader that missed the wake waits for input: a byte lets it go,
-        // so the test fails instead of hanging.
         if (!reader.finished.load(.acquire)) try fixture.sendInput("\n");
         task.await(io);
         std.testing.expectEqual(@TypeOf(reader.outcome).sent, reader.outcome) catch |err| {
