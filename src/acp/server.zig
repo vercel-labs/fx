@@ -4546,8 +4546,9 @@ fn writeUnknownProvider(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mes
 /// workspace comes from its request's `cwd` before the server adopts it
 /// (`workspace_binding.commit`), so the caller names it. Caller owns them.
 fn loadMergedSettings(state: *const ServerState, alloc: Allocator, workspace_root: []const u8) !config_runtime.Settings {
-    if (state.cfg.home_override) |home| return config_runtime.loadMergedSettingsFromHome(alloc, home, workspace_root);
-    return config_runtime.loadMergedSettings(alloc, workspace_root);
+    // The server picks the provider (`state.provider`); these loads read
+    // only `models`, so a stale default provider fails none of them.
+    return config_runtime.loadMergedSettingsFor(alloc, state.cfg.home_override orelse io_mod.homeDir(), workspace_root, .chosen_by_caller);
 }
 
 /// The model a session in `workspace_root` on `provider` takes when no flag
@@ -4562,29 +4563,53 @@ pub fn settingsModelFor(state: *const ServerState, alloc: Allocator, workspace_r
     return alloc.dupe(u8, try config_runtime.settingsModelFor(state.cfg.default_model, &settings.models, provider, null));
 }
 
+/// A session's provider and model (`sessionRunPair`). Caller owns `model`.
+pub const SessionPair = struct {
+    provider: model_provider.ProviderId,
+    model: []u8,
+    /// Whether the model is the one `initialize` picked (`selected_model`),
+    /// which Token Pass may still set before a new session starts.
+    from_initialize: bool,
+};
+
 /// The provider and model a session in `workspace_root` runs, for
-/// `session/new`, `session/load` and `session/resume` alike, so the model
-/// the client sees, the requests, and the pair the session saves agree.
-/// `saved` is a loaded session's own pair, null for a new session.
-/// `--provider` or FX_PROVIDER picks the provider, else the saved one, else
-/// the one `initialize` picked. `--model` or FX_MODEL picks the model; else a
-/// loaded session keeps the model it saved; else the provider takes its model
-/// from the settings of the session's workspace (`settingsModelFor`). In the
-/// workspace fx acp started in, that is the model `initialize` picked
-/// (`selected_model`, which Token Pass may set). A session that saved no
-/// model (`session_codec.no_model`) reads the settings now, and a provider
-/// they name no model for gets the not-selected error. Caller owns the model.
-pub fn sessionRunPair(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, saved: ?session_codec.ProviderModel) !session_codec.ProviderModel {
+/// `session/new`, `session/load` and `session/resume` alike, from the
+/// session's own sources only, so the model the client sees, the requests,
+/// and the pair the session saves agree. `saved` is a loaded session's own
+/// pair, null for a new session. `--provider` or FX_PROVIDER picks the
+/// provider, else the saved one, else the one `initialize` picked.
+/// `--model` or FX_MODEL picks the model; else a loaded session keeps the
+/// model it saved; else the provider takes its model from the settings of
+/// the session's workspace (`settingsModelFor`), which in the workspace fx
+/// acp started in is the model `initialize` picked from them. A session that
+/// saved no model (`session_codec.no_model`) reads the settings now, and a
+/// provider they name no model for gets the not-selected error.
+pub fn sessionRunPair(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, saved: ?session_codec.ProviderModel) !SessionPair {
     const process_provider = state.process_provider_override;
     const provider = if (process_provider) state.provider else if (saved) |pair| pair.provider else state.provider;
-    if (state.process_model_override) return .{ .provider = provider, .model = try alloc.dupe(u8, state.selected_model) };
+    if (state.process_model_override) return initializePair(alloc, state, provider);
     if (!process_provider) if (saved) |pair| {
-        if (!session_codec.isNoModel(pair.model)) return .{ .provider = provider, .model = try alloc.dupe(u8, pair.model) };
-        return .{ .provider = provider, .model = try settingsModelFor(state, alloc, workspace_root, provider) };
+        if (!session_codec.isNoModel(pair.model)) return .{ .provider = provider, .model = try alloc.dupe(u8, pair.model), .from_initialize = false };
+        return .{ .provider = provider, .model = try settingsModelFor(state, alloc, workspace_root, provider), .from_initialize = false };
     };
-    const picked_by_initialize = !process_provider or std.mem.eql(u8, workspace_root, state.launch_workspace_root);
-    if (picked_by_initialize) return .{ .provider = provider, .model = try alloc.dupe(u8, state.selected_model) };
-    return .{ .provider = provider, .model = try settingsModelFor(state, alloc, workspace_root, provider) };
+    if (std.mem.eql(u8, workspace_root, state.launch_workspace_root)) return initializePair(alloc, state, provider);
+    return .{ .provider = provider, .model = try settingsModelFor(state, alloc, workspace_root, provider), .from_initialize = false };
+}
+
+fn initializePair(alloc: Allocator, state: *const ServerState, provider: model_provider.ProviderId) Allocator.Error!SessionPair {
+    return .{ .provider = provider, .model = try alloc.dupe(u8, state.selected_model), .from_initialize = true };
+}
+
+/// The model a new session in `workspace_root` saves before the run's
+/// flags: the settings' model there for the settings' provider
+/// (`seed_provider`), or no model when they name none. In the workspace fx
+/// acp started in, `initialize` read it already (`seed_model`). Caller owns it.
+pub fn seedModelFor(state: *const ServerState, alloc: Allocator, workspace_root: []const u8) ![]u8 {
+    if (std.mem.eql(u8, workspace_root, state.launch_workspace_root)) return alloc.dupe(u8, state.seed_model);
+    return settingsModelFor(state, alloc, workspace_root, state.seed_provider) catch |err| {
+        if (config_runtime.modelNotSelectedMessage(err) == null) return err;
+        return alloc.dupe(u8, model_provider.no_model);
+    };
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check

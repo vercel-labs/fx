@@ -505,16 +505,12 @@ fn startV2Session(
     var session_host_owned = true;
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const workspace_root = if (start.workspace) |binding| binding.root else state.workspace_root;
-    // The new session replaces the active one, so its prompt ends first and
-    // the wait below holds no prompt's `session/cancel` or EOF.
-    server.cancelAndReapActivePrompt(state);
-    try server.awaitTokenPassForNewSession(state);
-    // The session runs with the run's pair, which may be the environment's;
-    // its log keeps the settings' pair with `fx acp`'s flags over it
-    // (`nativeRunSources`).
-    const run_sources = nativeRunSources(state);
-    const run_pair = (try runPairOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
+    // Every check that can refuse the new session runs before the active
+    // prompt stops, so a refused request leaves it running (R2.4, R3.8).
+    var run_pair = (try runPairOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
     defer alloc.free(run_pair.model);
+    const seed_model = try server.seedModelFor(state, alloc, workspace_root);
+    defer alloc.free(seed_model);
     // A `--provider` session keeps the settings' model it runs. Under
     // FX_MODEL it keeps the settings' model for that provider, as no run
     // keeps the environment's, or nothing when they name none
@@ -525,10 +521,24 @@ fn startV2Session(
     else
         null;
     defer if (settings_model) |model| alloc.free(model);
+    // The new session replaces the active one, so its prompt ends first and
+    // the wait below holds no prompt's `session/cancel` or EOF.
+    server.cancelAndReapActivePrompt(state);
+    try server.awaitTokenPassForNewSession(state);
+    if (run_pair.from_initialize) {
+        // Token Pass may have put new sessions on the team's start model.
+        const start_model = try alloc.dupe(u8, state.selected_model);
+        alloc.free(run_pair.model);
+        run_pair.model = start_model;
+    }
+    // The session runs with the run's pair, which may be the environment's;
+    // its log keeps the settings' pair with `fx acp`'s flags over it
+    // (`nativeRunSources`).
+    const run_sources = nativeRunSources(state);
     const durable_provider_model: ?[]const u8 = if (state.cfg.provider_override == null) null else if (state.process_model_override) settings_model else run_pair.model;
     const seed_preferences = (session_codec.DurableSessionPreferences{
         .provider = state.seed_provider,
-        .model = state.seed_model,
+        .model = seed_model,
         .effort = state.turn_settings.effort,
         .fast_mode = state.turn_settings.fast_mode,
         .ultrafast_mode = state.configured_ultrafast_mode,
@@ -599,7 +609,7 @@ fn runPairOrRefuse(
     msg: *jsonrpc.Message,
     workspace_root: []const u8,
     saved: ?session_codec.ProviderModel,
-) !?session_codec.ProviderModel {
+) !?server.SessionPair {
     return server.sessionRunPair(state, alloc, workspace_root, saved) catch |err| {
         const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
         try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
@@ -910,6 +920,12 @@ fn handleRestoreSession(
         // Loading the active session into another workspace releases it and
         // reopens it through the ordinary rebinding path below.
         if (sameSessionId(active.session_id, session_id) and workspace != null) {
+            // Its pair in the new workspace is checked while it still runs,
+            // so a refusal leaves its prompt running (R2.4, R3.8).
+            var saved = try active.sink.currentPreferences(alloc);
+            defer saved.deinit(alloc);
+            const checked = (try runPairOrRefuse(state, alloc, msg, workspace_root, .{ .provider = saved.provider, .model = saved.model })) orelse return;
+            alloc.free(checked.model);
             server.cancelAndReapActivePrompt(state);
             server.stopSubagentsForReopen(state);
             try server.releaseActiveSession(state);

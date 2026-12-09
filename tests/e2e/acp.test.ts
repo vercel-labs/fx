@@ -1682,12 +1682,13 @@ describe("configured provider ACP session pairs from their own sources", () => {
     const fresh = sessionIds(fixture).find((id) => !before.has(id))!;
     return { shown, requests: chats(fixture, sent), saved: lastPrefs(fixture, fresh) };
   }
-  // A fixture whose reply to "hold this" streams one part and waits for
-  // `release` to finish.
+  // A fixture whose reply to a last message of "hold this" streams one part
+  // and waits for `release` to finish.
   function holdingFixture() {
     let release = () => {};
     const fixture = createConfiguredProviderFixture((body) => {
-      if (!body.messages.some((message: any) => message.role === "user" && JSON.stringify(message.content).includes("hold this"))) return configuredCompletion(body.model);
+      const lastUser = body.messages.filter((message: any) => message.role === "user").at(-1);
+      if (!JSON.stringify(lastUser?.content ?? "").includes("hold this")) return configuredCompletion(body.model);
       return new Response(new ReadableStream({ start(controller) {
         const send = (value: unknown) => controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(value)}\n\n`));
         send({ id: "held", model: body.model, choices: [{ index: 0, delta: { content: "held part" }, finish_reason: null }] });
