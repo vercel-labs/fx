@@ -164,10 +164,10 @@ fn writeDisplayAt(writer: *std.Io.Writer, text: []const u8, depth: usize) std.Io
     // `https://a.com:443//user:pw@b.com/y`, leaves. It shows as written, as
     // `//docs?page=2` does, only when it would show as written as a nested
     // URL with no user info: its authority reads as a host and a port with
-    // no known token, and no credential parameter in it hides. Otherwise, and
-    // when an `@` follows anywhere after the authority, since user info ends
-    // at an `@` and can run past a `?` or a `#`, all of it hides, query and
-    // fragment too. A part of it that hid alone could take the `/` that ends
+    // no known token and no URL nested inside it, and no credential parameter
+    // in it hides. Otherwise, and when an `@` follows anywhere after the
+    // authority, since user info ends at an `@` and can run past a `?` or a
+    // `#`, all of it hides, query and fragment too. A part of it that hid alone could take the `/` that ends
     // that authority, which `segmentEnd` reads when the URL shows again.
     const network_path = std.mem.startsWith(u8, url.path, "//");
     const nested_start = nestedUrlStart(url.path);
@@ -175,7 +175,7 @@ fn writeDisplayAt(writer: *std.Io.Writer, text: []const u8, depth: usize) std.Io
     const hidden_start = if (depth == 0 and !network_path) null else credentialParameterValueStart(shown_path);
     if (network_path) {
         const user_info_after = std.mem.findScalar(u8, text[url.authority_end..], '@') != null;
-        if (user_info_after or hidden_start != null or !networkPathAuthorityShows(url.path)) {
+        if (user_info_after or hidden_start != null or !networkPathAuthorityShows(url.path, nested_start)) {
             return writer.writeAll("/" ++ redacted_text);
         }
     }
@@ -205,9 +205,16 @@ fn writeDisplayAt(writer: *std.Io.Writer, text: []const u8, depth: usize) std.Io
 /// Whether the authority after the `//` that starts `path` reads as a host
 /// and a port, as `read` reads one, and holds no known token, so it shows
 /// as written as the authority of a nested URL does (`writeNestedUrl`).
-fn networkPathAuthorityShows(path: []const u8) bool {
+/// A URL nested in `path` at `nested_start` must start after that
+/// authority: one that starts inside it, as in `//https://user:pw`, shows
+/// by its own rule, which can hide part of the authority, and the shown
+/// text would then read another way.
+fn networkPathAuthorityShows(path: []const u8, nested_start: ?usize) bool {
     const rest = path["//".len..];
     const authority = rest[0 .. std.mem.findScalar(u8, rest, '/') orelse rest.len];
+    if (nested_start) |start| {
+        if (start < "//".len + authority.len) return false;
+    }
     const host_end = switch (hostEnd(authority)) {
         .end => |end| end,
         .unreadable => return false,
@@ -911,6 +918,7 @@ const corpus_cases = [_]CorpusCase{
     .{ .input = "http://a.com-hTtP://other.com;token=tok_test_RP6", .hidden = &.{"tok_test_RP6"} },
     .{ .input = "http://https://host:tok_test_RP7/x", .hidden = &.{"tok_test_RP7"} },
     .{ .input = "http://https://other.com/x;token=tok_test_RP8", .hidden = &.{"tok_test_RP8"} },
+    .{ .input = "https://ttps://https://user:tok_test_RP9", .hidden = &.{"tok_test_RP9"} },
 };
 
 test "url_reader display shows no hidden part of any corpus URL" {
@@ -1198,6 +1206,15 @@ test "url_reader hides a path that starts with `//` when an `@` follows, where a
     try expectDisplay("http://https:/[redacted]", "http://https://other.com/x;token=tok_test_RP8");
     try expectDisplay("https://example.com/[redacted]", "https://example.com//sk-" ++ fake_api_key_body ++ "/x");
     try expectStableDisplay("https://example.com//sk-" ++ fake_api_key_body ++ "/x");
+    // A URL nested inside the authority shows by its own rule, which can hide
+    // part of that authority, so all of the path hides.
+    for ([_][2][]const u8{
+        .{ "https://ttps:/[redacted]", "https://ttps://https://user:pas" },
+        .{ "https://example.com/[redacted]", "https://example.com//a.https://user:pas" },
+    }) |case| {
+        try expectDisplay(case[0], case[1]);
+        try expectStableDisplay(case[1]);
+    }
     // An empty port before anything but `//`, a `//` later in the path, and a
     // leading `//` with no `@` after it, which holds no user info, show as written.
     for ([_][]const u8{
@@ -1208,6 +1225,7 @@ test "url_reader hides a path that starts with `//` when an `@` follows, where a
         "https://example.com//docs?page=2",
         "https://example.com//docs#top",
         "https://example.com:8443//docs/v1/x;v=1?q=zig",
+        "https://example.com//docs/https://other.com/x",
     }) |url| try expectDisplay(url, url);
 }
 
