@@ -455,8 +455,9 @@ pub const Server = struct {
     pub fn deinit(r: *Server) void {
         if (r.instructions) |text| r.gpa.free(text);
         if (r.stdio) r.proc.deinit() else {
-            r.client.deinit();
+            // Its arenas free through the client's allocator.
             r.auth.deinit();
+            r.client.deinit();
         }
         for (r.outbox.items) |*k| k.arena.deinit();
         r.outbox.deinit(r.gpa);

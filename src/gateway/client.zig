@@ -6185,7 +6185,9 @@ fn consumeSseStreamTraced(
             if (acc.provider_result) |old_result| alloc.free(old_result);
             acc.provider_result = owned_result;
             acc.provider_result_state = if (preliminary) .preliminary else .final;
-            if (!preliminary) {
+            // A reply whose call identities broke is refused whole, so none
+            // of its calls may show as done before the reply ends.
+            if (!preliminary and provider_result_identity_failure == null) {
                 if (on_provider_tool_result) |callback| callback(callback_ctx, acc.borrowedCall());
             }
         } else if (std.mem.eql(u8, event_type, "finish")) {
@@ -9850,6 +9852,33 @@ test "consumeSseStream hands over a provider-run call once its final result stre
     try std.testing.expect(recorder.result_ok);
 }
 
+test "consumeSseStream hands over no provider result after the stream broke a call's identity" {
+    const payload =
+        "data: {\"type\":\"tool-input-start\",\"id\":\"c1\",\"toolName\":\"exa_search\"}\n\n" ++
+        "data: {\"type\":\"tool-input-end\",\"id\":\"c1\"}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"other_tool\",\"input\":{\"query\":\"q\"},\"providerExecuted\":true}\n\n" ++
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"c1\",\"result\":{\"final\":true}}\n\n" ++
+        "data: [DONE]\n\n";
+    const Recorder = struct {
+        results: usize = 0,
+
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+
+        fn providerResult(raw: *anyopaque, _: types.ToolCall) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.results += 1;
+        }
+    };
+    var recorder = Recorder{};
+    var reader = std.Io.Reader.fixed(payload);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var completion = try consumeSseStreamTraced(std.testing.allocator, &reader, &recorder, Recorder.chunk, null, null, null, null, Recorder.providerResult, &cancel_flag, null, null, null, null, .{});
+    defer deinitGatewayCompletion(std.testing.allocator, &completion);
+
+    try std.testing.expectEqual(types.ProviderResultIdentityFailure.conflicting_tool_name, completion.provider_result_identity_failure.?);
+    try std.testing.expectEqual(@as(usize, 0), recorder.results);
+}
+
 fn checkConsumeSseAllocationFailures(alloc: std.mem.Allocator) !void {
     const payload =
         "data: {\"type\":\"text-delta\",\"id\":\"text\",\"delta\":\"hello\"}\n\n" ++
@@ -12384,6 +12413,7 @@ test "API key validator GET wipes its client's blocks and an error body that quo
         .{ .answer = echoing_unauthorized_answer, .status = .unauthorized },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(case.status)});
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var head: raw_answer_testing.AnswerServer.RequestHead = .{};
         var server = try raw_answer_testing.AnswerServer.startCapturing(std.testing.allocator, case.answer, &head);
@@ -13300,6 +13330,7 @@ test "gateway completion POST wipes its client's blocks and an error body that q
         .{ .answer = echoing_unauthorized_answer, .status = .unauthorized },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(case.status)});
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var head: raw_answer_testing.AnswerServer.RequestHead = .{};
         var server = try raw_answer_testing.AnswerServer.startCapturing(std.testing.allocator, case.answer, &head);

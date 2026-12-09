@@ -53,19 +53,25 @@ Intents == {"run", "run_eq", "run_bash", "run_bash_tty", "type", "observe", "sto
 (*   with_irrelevant flat plus a default-valued field that does not apply    *)
 (*   both_input      command + session_id + input: means "type"              *)
 (*   both_bare       command + session_id only: ambiguous                    *)
+(*   action_command  a command line written as the action (DeepSeek V4.1)    *)
+(*   action_word     one bare word as the action: a command such as ls, or a *)
+(*                   misspelled action, so ambiguous                          *)
 Shapes == {"flat_new", "flat_action", "wrapped", "wrapped_string", "wrapped_broken",
-           "invalid_json", "legacy_names", "with_irrelevant", "both_input", "both_bare"}
+           "invalid_json", "legacy_names", "with_irrelevant", "both_input", "both_bare",
+           "action_command", "action_word"}
 
 Encodable(i, s) ==
   CASE s = "both_input" -> i = "type"
     [] s = "both_bare"  -> i = "observe"
+    [] s = "action_command" -> i \in {"run", "run_eq"}
+    [] s = "action_word" -> i \in {"run", "stop"}
     [] OTHER            -> TRUE
 
 Emits == {e \in [intent : Intents, shape : Shapes] : Encodable(e.intent, e.shape)}
 NoCall == [intent |-> "none", shape |-> "none"]
 
 Unreadable == {"wrapped_broken", "invalid_json"}
-Ambiguous  == {"both_bare"}
+Ambiguous  == {"both_bare", "action_word"}
 
 (* The intent can be read from the bytes exactly, without guessing.         *)
 ExactlyReadable(e) == e.shape \notin (Unreadable \cup Ambiguous)
@@ -82,7 +88,15 @@ Inferred(e) ==
   /\ \/ e.shape = "legacy_names"
      \/ e.shape \in {"flat_new", "with_irrelevant"} /\ e.intent \in {"run", "run_eq", "run_bash"}
 
-CurrentReadable(e) == e.shape \in {"flat_action", "wrapped"} \/ Inferred(e)
+(* current: validate-then-repair at intake moves a command line written as  *)
+(*   the action into command (shell's repairCommandInAction). GuessAmbiguous *)
+(*   plants the bug of moving a bare word too.                               *)
+Repaired(e) ==
+  /\ Design = "current"
+  /\ \/ e.shape = "action_command"
+     \/ GuessAmbiguous /\ e.shape = "action_word"
+
+CurrentReadable(e) == e.shape \in {"flat_action", "wrapped"} \/ Inferred(e) \/ Repaired(e)
 
 (* Shell decode.                                                             *)
 (* current: fx accepts the exact wrapper, flat-with-action, and an inferred *)
