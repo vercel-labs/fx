@@ -60,6 +60,7 @@ const oauth = @import("../auth/oauth.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const provider_picker_catalog = @import("../auth/provider_picker_catalog.zig");
+const store_file = @import("../auth/store.zig");
 const gemini_api_key = @import("../auth/gemini_api_key.zig");
 const google_gemini_models = @import("../../gateway/google_gemini_models.zig");
 const secret = @import("../auth/secret.zig");
@@ -3534,7 +3535,8 @@ fn runPasteSetup(
         try writeStderr(deps, "\n");
         secret_store.store(alloc, key) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
-            try writePasteFailure(alloc, deps, command, "API key was not saved");
+            var buffer: [store_file.fix_text_bytes]u8 = undefined;
+            try writeKeyNotSaved(alloc, deps, command, credentials.storedKeyRefusalText(&buffer));
             return false;
         };
     }
@@ -3546,6 +3548,15 @@ fn runPasteSetup(
     defer alloc.free(message);
     try writeStdout(deps, message);
     return true;
+}
+
+/// A pasted key that was not saved, with why when the profile store refused
+/// the file in its place, which fx never replaces.
+fn writeKeyNotSaved(alloc: Allocator, deps: RunDeps, command: []const u8, refusal: ?[]const u8) !void {
+    const why = refusal orelse return writePasteFailure(alloc, deps, command, "API key was not saved");
+    const detail = try alloc.print("API key was not saved. {s}", .{why});
+    defer alloc.free(detail);
+    try writePasteFailure(alloc, deps, command, detail);
 }
 
 fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, problem: []const u8) !void {
@@ -3716,7 +3727,8 @@ fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bo
         try writeStderr(deps, "\n");
         gemini_api_key.save(alloc, key) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
-            try writePasteFailure(alloc, deps, command, "API key was not saved");
+            var buffer: [store_file.fix_text_bytes]u8 = undefined;
+            try writeKeyNotSaved(alloc, deps, command, gemini_api_key.refusalText(&buffer));
             return false;
         };
     }
@@ -3730,6 +3742,19 @@ fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bo
 
 /// `fx logout google`. `revocation_transport` carries `hangup_watch`'s cancel,
 /// so a hang-up stops the disconnect's revocation, which stays kept.
+/// Why `fx logout google` left the saved Gemini API key: the file and the
+/// fix when the profile store refuses it, as fx never deletes such a file.
+fn writeGeminiKeyDeleteFailure(alloc: Allocator, deps: RunDeps) !void {
+    var buffer: [store_file.fix_text_bytes]u8 = undefined;
+    const why = gemini_api_key.refusalText(&buffer) orelse {
+        try writeStderr(deps, "fx logout: failed to durably remove saved Gemini API key\n");
+        return;
+    };
+    const line = try alloc.print("fx logout: kept the saved Gemini API key. {s}\n", .{why});
+    defer alloc.free(line);
+    try writeStderr(deps, line);
+}
+
 fn runGoogleLogout(
     alloc: Allocator,
     cfg: Config,
@@ -3746,7 +3771,7 @@ fn runGoogleLogout(
             return .handled_failure;
         };
         const key_deleted = gemini_api_key.delete(alloc) catch {
-            try writeStderr(deps, "fx logout: failed to durably remove saved Gemini API key\n");
+            try writeGeminiKeyDeleteFailure(alloc, deps);
             return .handled_failure;
         };
         if (hangup_watch.hungUp()) return error.TerminalHungUp;
@@ -3776,7 +3801,7 @@ fn runGoogleLogout(
         return .handled_failure;
     };
     const key_deleted = gemini_api_key.delete(alloc) catch {
-        try writeStderr(deps, "fx logout: failed to durably remove saved Gemini API key\n");
+        try writeGeminiKeyDeleteFailure(alloc, deps);
         return .handled_failure;
     };
     // Sign-outs that an earlier disconnect or a stopped sign-in kept are

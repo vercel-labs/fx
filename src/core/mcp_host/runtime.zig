@@ -2526,7 +2526,7 @@ pub const Runtime = struct {
                 debug_trace.logf("mcp", "MCP credential not saved server={s} err={s}", .{ s.name, @errorName(err) });
                 if (r.flags[i].not_saved) return;
                 r.flags[i].not_saved = true;
-                var buf: [320]u8 = undefined;
+                var buf: [credentials.refusal_text_bytes]u8 = undefined;
                 r.signInEnded(.{ .not_saved = .{ .server = s.name, .reason = r.ensureCredentialStore().writeFailure(&buf, err) } }, .{ .host = .store_write_failed });
             }
         } else {
@@ -3234,7 +3234,7 @@ pub const Runtime = struct {
             .store => |s| s,
             .detect => return null,
         };
-        var buffer: [256]u8 = undefined;
+        var buffer: [credentials.refusal_text_bytes]u8 = undefined;
         return try alloc.dupe(u8, store.readFailure(&buffer, err));
     }
 

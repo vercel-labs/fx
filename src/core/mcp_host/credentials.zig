@@ -33,6 +33,9 @@ const native_keychain = @import("../hosts/native_keychain.zig");
 const leased_lock = @import("../shared/leased_lock.zig");
 const secret = @import("../auth/secret.zig");
 const store_file = @import("../auth/store.zig");
+
+/// Room for `Store.refusalText` and `Store.readFailure`.
+pub const refusal_text_bytes = store_file.fix_text_bytes;
 const json_decode = @import("../shared/json_decode.zig");
 const dropped_logins = @import("dropped_logins.zig");
 const login_words = @import("login_words.zig");
@@ -97,10 +100,12 @@ pub const Store = struct {
         return .{ .home = home, .backend = selectBackend(builtin.target.os.tag, disable_switch, available) };
     }
 
-    /// Where the store is, for a message about one that can't be read.
-    pub fn place(s: Store) []const u8 {
+    /// Where the store is, for a message about one that can't be read: its
+    /// file as fx names it, with `~` only under the home folder, held in
+    /// `buffer`, or the Keychain item.
+    pub fn place(s: Store, buffer: []u8) []const u8 {
         return switch (s.backend) {
-            .file => "~/" ++ profile_paths.root_dir_name ++ "/" ++ profile_paths.mcp_credentials_dir_name ++ "/" ++ file_name,
+            .file => store_file.placeOf(buffer, s.home, &.{ profile_paths.mcp_credentials_dir_name, file_name }),
             .keychain => "the Keychain item " ++ native_keychain.mcp_host_credentials_service_name,
         };
     }
@@ -108,14 +113,16 @@ pub const Store = struct {
     /// Why the store couldn't be written, for a notice: "<place> couldn't be
     /// written: <why>", held in `buffer`.
     pub fn writeFailure(s: Store, buffer: []u8, err: anyerror) []const u8 {
-        return std.mem.print(buffer, "{s} couldn't be written: {s}", .{ s.place(), cause(err, "write") }) catch "the saved MCP sign-ins couldn't be written";
+        var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        return std.mem.print(buffer, "{s} couldn't be written: {s}", .{ s.place(&place_buffer), cause(err, "write") }) catch "the saved MCP sign-ins couldn't be written";
     }
 
     /// Why the store couldn't be read, for a server's status: "<place>
     /// couldn't be read: <why>", held in `buffer`.
     pub fn readFailure(s: Store, buffer: []u8, err: anyerror) []const u8 {
         if (err == error.CredentialStoreUnreadable) if (s.refusalText(buffer)) |text| return text;
-        return std.mem.print(buffer, "{s} couldn't be read: {s}", .{ s.place(), cause(err, "read") }) catch "the saved MCP sign-ins couldn't be read";
+        var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        return std.mem.print(buffer, "{s} couldn't be read: {s}", .{ s.place(&place_buffer), cause(err, "read") }) catch "the saved MCP sign-ins couldn't be read";
     }
 
     /// Why fx does not read the store's file and what to do, held in
@@ -129,7 +136,8 @@ pub const Store = struct {
         var dir = fx_dir.openDir(io_mod.getIo(), profile_paths.mcp_credentials_dir_name, .{ .follow_symlinks = false }) catch return null;
         defer dir.close(io_mod.getIo());
         const why = store_file.refusalNow(dir, file_name, .secret) orelse return null;
-        return store_file.fixText(buffer, s.place(), why);
+        var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        return store_file.fixText(buffer, s.place(&place_buffer), why);
     }
 
     /// A store error in words, for an attempt to `verb` the store.
@@ -367,7 +375,7 @@ pub const Store = struct {
                 error.KeychainItemNotFound => null,
                 else => return err,
             },
-            .file => try readFile(alloc, &locked.dir),
+            .file => try readFile(alloc, &locked.dir, s),
         }) orelse return .{};
         defer secret.zeroAndFree(alloc, bytes);
         return Doc.parse(alloc, bytes) catch |err| switch (err) {
@@ -528,8 +536,9 @@ fn writeDropped(alloc: Allocator, dir: *io_mod.VerifiedDir, doc: *const dropped_
 /// The store file's bytes, or null when there is none. A path that isn't a
 /// regular file, such as a fifo, fails with `error.CredentialStoreUnreadable`
 /// instead of waiting for a writer.
-fn readFile(alloc: Allocator, dir: *io_mod.VerifiedDir) !?[]u8 {
-    return store_file.read(alloc, dir.dir, file_name, .secret, max_store_bytes) catch |err| switch (err) {
+fn readFile(alloc: Allocator, dir: *io_mod.VerifiedDir, s: Store) !?[]u8 {
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    return store_file.read(alloc, dir.dir, file_name, s.place(&place_buffer), .secret, max_store_bytes) catch |err| switch (err) {
         error.DurablePathUnsafe, error.CredentialFileRefused => {
             debug_trace.logf("mcp", "MCP credential store refused, left as it is err={s}", .{@errorName(err)});
             return error.CredentialStoreUnreadable;
@@ -819,8 +828,13 @@ test "the store is the one no older fx opens" {
     try testing.expectEqualStrings("credentials-v3.json", file_name);
     try testing.expectEqualStrings("credentials-v3.lock", lock_file_name);
     try testing.expectEqualStrings("FX_MCP_OAUTH_CREDENTIALS_V3", native_keychain.mcp_host_credentials_service_name);
-    try testing.expectEqualStrings("the Keychain item FX_MCP_OAUTH_CREDENTIALS_V3", (Store{ .home = "/Users/example", .backend = .keychain }).place());
-    try testing.expectEqualStrings("~/.fx/mcp-credentials/credentials-v3.json", (Store{ .home = "/Users/example", .backend = .file }).place());
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try testing.expectEqualStrings("the Keychain item FX_MCP_OAUTH_CREDENTIALS_V3", (Store{ .home = "/Users/example", .backend = .keychain }).place(&buffer));
+    try testing.expectEqualStrings("~/.fx/mcp-credentials/credentials-v3.json", (Store{ .home = "/Users/example", .backend = .file }).place(&buffer));
+    // With FX_HOME outside the home folder, the store names its real place.
+    try profile_paths.useFxHome("/srv/fx-profile", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    try testing.expectEqualStrings("/srv/fx-profile/mcp-credentials/credentials-v3.json", (Store{ .home = "/Users/example", .backend = .file }).place(&buffer));
 }
 
 test "MCP credential backend selection uses file when FX_DISABLE_KEYCHAIN is on" {

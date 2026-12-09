@@ -4,7 +4,10 @@
 //! fx checks the answer again as each session starts and saves it when it
 //! changes. A missing or unreadable file, or one the profile store refuses,
 //! means fx knows nothing yet. Each change reads and rewrites the file under
-//! its lock, so two fx that save at once keep both answers.
+//! its lock, so two fx that save at once keep both answers. A change that
+//! finds a file the store refuses or cannot read leaves it as it is and saves
+//! nothing, as the file is only a cache: root and the user then keep each
+//! other's answers (`store_file.mayChange`).
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -30,7 +33,8 @@ const max_teams: usize = 16;
 pub fn load(alloc: Allocator, home: []const u8, id: []const u8) ?token_pass.Answer {
     var fx_dir = openExistingProfile(home) orelse return null;
     defer fx_dir.close(io_mod.getIo());
-    const bytes = readSaved(alloc, fx_dir) orelse return null;
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bytes = readSaved(alloc, fx_dir, store_file.placeOf(&place_buffer, home, &.{file_name})) orelse return null;
     defer alloc.free(bytes);
     return answerIn(alloc, bytes, id);
 }
@@ -40,9 +44,12 @@ pub fn load(alloc: Allocator, home: []const u8, id: []const u8) ?token_pass.Answ
 pub fn save(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer) !void {
     var fx_dir = try openOrCreateProfile(home);
     defer fx_dir.close();
-    var held = try store_file.lock(&fx_dir, file_name, lock_name, lock_wait_ms);
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const place = store_file.placeOf(&place_buffer, home, &.{file_name});
+    var held = try store_file.lock(&fx_dir, file_name, place, .record, lock_name, lock_wait_ms);
     defer held.release();
-    const existing = readSaved(alloc, fx_dir.dir);
+    if (!mayChange(&held)) return;
+    const existing = readSaved(alloc, fx_dir.dir, place);
     defer if (existing) |bytes| alloc.free(bytes);
     if (existing) |bytes| {
         if (answerIn(alloc, bytes, id) == answer) return;
@@ -60,13 +67,25 @@ pub fn forget(alloc: Allocator, home: []const u8, id: []const u8) !void {
     root.close(io_mod.getIo());
     var fx_dir = try openOrCreateProfile(home);
     defer fx_dir.close();
-    var held = try store_file.lock(&fx_dir, file_name, lock_name, lock_wait_ms);
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const place = store_file.placeOf(&place_buffer, home, &.{file_name});
+    var held = try store_file.lock(&fx_dir, file_name, place, .record, lock_name, lock_wait_ms);
     defer held.release();
-    const existing = readSaved(alloc, fx_dir.dir) orelse return;
+    if (!mayChange(&held)) return;
+    const existing = readSaved(alloc, fx_dir.dir, place) orelse return;
     defer alloc.free(existing);
     const text = (try encodeWithout(alloc, existing, id)) orelse return;
     defer alloc.free(text);
     try held.save(alloc, text);
+}
+
+/// Whether the change under `held` may rewrite the file. One the store refuses
+/// or cannot read, such as another user's, stays, and the change saves
+/// nothing.
+fn mayChange(held: *store_file.Locked) bool {
+    if (store_file.mayChange(held.current())) return true;
+    debug_trace.logf("token_pass", "saved answer not written reason=file_left_as_it_is", .{});
+    return false;
 }
 
 /// fx's folder when it exists, without making it: a read never writes.
@@ -85,10 +104,10 @@ fn openOrCreateProfile(home: []const u8) !io_mod.VerifiedDir {
 /// The saved file's bytes, or null when there is none or the store refuses
 /// it. The file holds no secret, so one an older fx left readable by others
 /// is read (`store_file.Rule.record`). Caller owns the bytes.
-fn readSaved(alloc: Allocator, fx_dir: std.Io.Dir) ?[]u8 {
+fn readSaved(alloc: Allocator, fx_dir: std.Io.Dir, place: []const u8) ?[]u8 {
     // A FIFO or device in its place must not stall startup: the store opens
     // only an existing regular file.
-    return store_file.read(alloc, fx_dir, file_name, .record, max_file_bytes) catch |err| {
+    return store_file.read(alloc, fx_dir, file_name, place, .record, max_file_bytes) catch |err| {
         debug_trace.logf("token_pass", "saved answers unreadable err={s}", .{@errorName(err)});
         return null;
     };
@@ -239,7 +258,7 @@ test "token pass memory: the file holds no secret and keeps the newest teams" {
 
     var fx_dir = openExistingProfile(home).?;
     defer fx_dir.close(io_mod.getIo());
-    const bytes = readSaved(alloc, fx_dir).?;
+    const bytes = readSaved(alloc, fx_dir, file_name).?;
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "vck_example_key") == null);
 }
@@ -376,7 +395,7 @@ test "token pass memory: a file an older fx left readable by others still loads 
     try std.testing.expectEqual(@as(u32, 0o600), try permissionBits(path));
 }
 
-test "token pass memory: a file with another hard link reads as no answer and is not written through" {
+test "token pass memory: a file with another hard link reads as no answer, and a save or forget leaves it as it is" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -393,10 +412,15 @@ test "token pass memory: a file with another hard link reads as no answer and is
     defer alloc.free(linked);
 
     try std.testing.expect(load(alloc, home, first) == null);
-    try std.testing.expectError(error.DurablePathUnsafe, save(alloc, home, second, .no_pass));
+    // A cache: the save skips the file, as does a sign-out's forget.
+    try save(alloc, home, second, .no_pass);
+    try forget(alloc, home, first);
     const after = try tmp.dir.readFileAlloc(io_mod.getIo(), "elsewhere", alloc, .limited(max_file_bytes));
     defer alloc.free(after);
     try std.testing.expectEqualStrings(linked, after);
+    const in_place = try tmp.dir.readFileAlloc(io_mod.getIo(), ".fx/" ++ file_name, alloc, .limited(max_file_bytes));
+    defer alloc.free(in_place);
+    try std.testing.expectEqualStrings(linked, in_place);
 }
 
 /// Writes `count` answers, each for its own team, starting at team `first`.

@@ -1269,7 +1269,7 @@ fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.Fil
     // The server is gone from the config, but every fx that adds it back
     // would sign in with the login still saved.
     if (kept) |k| {
-        var buffer: [320]u8 = undefined;
+        var buffer: [credentials.refusal_text_bytes]u8 = undefined;
         const shown = try safe(arena, name);
         try fmt_rt.print(c.err, "Removed {s} from {s}, but couldn't delete its saved login: {s}. Once that's fixed, add it back and run {s} logout {s} to delete it.\n", .{
             shown, fileLabel(file), k.store.writeFailure(&buffer, k.err), c.surface.prog(), shown,
@@ -1332,20 +1332,20 @@ fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) 
 /// A sign-in or sign-out that changed nothing, since the saved sign-ins can't
 /// be read.
 fn unreadableLogins(c: Context, arena: Allocator, doing: []const u8, name: []const u8) !u8 {
-    var buffer: [320]u8 = undefined;
+    var buffer: [credentials.refusal_text_bytes]u8 = undefined;
     if (credentials.Store.detect(arena, c.home).refusalText(&buffer)) |why| {
         try fmt_rt.print(c.err, "Can't {s} {s}: {s}\n", .{ doing, try safe(arena, name), why });
         return 1;
     }
     try fmt_rt.print(c.err, "Can't {s} {s}: fx can't read the saved MCP sign-ins in {s}. A newer fx saved them, or they're damaged; fix or delete them, then try again.\n", .{
-        doing, try safe(arena, name), credentials.Store.detect(arena, c.home).place(),
+        doing, try safe(arena, name), credentials.Store.detect(arena, c.home).place(&buffer),
     });
     return 1;
 }
 
 /// A sign-out that changed nothing, since the saved sign-ins couldn't be changed.
 fn notSignedOut(c: Context, arena: Allocator, name: []const u8, store: credentials.Store, err: anyerror) !u8 {
-    var buffer: [320]u8 = undefined;
+    var buffer: [credentials.refusal_text_bytes]u8 = undefined;
     try fmt_rt.print(c.err, "Couldn't sign out of {s}: {s}. Try again once that's fixed.\n", .{ try safe(arena, name), store.writeFailure(&buffer, err) });
     return 1;
 }
@@ -1388,7 +1388,7 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
     };
     if (done.kept) |err| {
         if (saved == null and !was.signed_in) return notSignedOut(c, arena, name, store, err);
-        var buffer: [320]u8 = undefined;
+        var buffer: [credentials.refusal_text_bytes]u8 = undefined;
         try fmt_rt.print(c.err, "Signed out of {s} here, but couldn't remove its saved login: {s}. Sign out again once that's fixed.\n", .{
             try safe(arena, name), store.writeFailure(&buffer, err),
         });

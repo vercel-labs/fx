@@ -97,7 +97,8 @@ fn presenceInProfile() host.SecretStorePresence {
         .follow_symlinks = false,
     }) catch |err| return if (err == error.FileNotFound) .missing else .unavailable;
     defer fx_dir.close(io_mod.getIo());
-    var current = (store_file.open(fx_dir, profile_paths.gemini_api_key_file_name, .secret) catch
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var current = (store_file.open(fx_dir, profile_paths.gemini_api_key_file_name, keyPlace(&place_buffer), .secret) catch
         return .unavailable) orelse return .missing;
     defer current.file.close(io_mod.getIo());
 
@@ -118,6 +119,23 @@ fn presenceInProfile() host.SecretStorePresence {
         if (n < chunk.len) break;
     }
     return if (has_non_whitespace) .present else .missing;
+}
+
+/// Where the profile file store keeps the key, as fx names it.
+fn keyPlace(buffer: []u8) []const u8 {
+    const home = io_mod.homeDir() orelse return profile_paths.gemini_api_key_file_name;
+    return store_file.placeOf(buffer, home, &.{profile_paths.gemini_api_key_file_name});
+}
+
+/// Why fx does not read the Gemini key file in the profile, with its place
+/// and the fix, or null when it reads it, there is none, or the key is not
+/// kept in the profile. Written into `buffer`, at least
+/// `store_file.fix_text_bytes`.
+pub fn refusalText(buffer: []u8) ?[]const u8 {
+    if (comptime host_target.is_wasm) return null;
+    if (usesKeychain()) return null;
+    const home = io_mod.homeDir() orelse return null;
+    return store_file.refusalTextIn(buffer, home, profile_paths.gemini_api_key_file_name, .secret);
 }
 
 fn loadFromProfile(alloc: Allocator) host.SecretStoreLoadError!?[]u8 {
@@ -147,7 +165,8 @@ fn loadFromProfile(alloc: Allocator) host.SecretStoreLoadError!?[]u8 {
 }
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) host.SecretStoreLoadError!?[]u8 {
-    const bytes = (store_file.read(alloc, fx_dir.*, profile_paths.gemini_api_key_file_name, .secret, max_key_file_bytes + 1) catch |err| switch (err) {
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bytes = (store_file.read(alloc, fx_dir.*, profile_paths.gemini_api_key_file_name, keyPlace(&place_buffer), .secret, max_key_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.CredentialFileRefused => {
             debug_trace.logf("gemini_api_key", "load failed step=permissions err=StoredKeyInsecure", .{});
@@ -188,7 +207,8 @@ fn storeInProfile(alloc: Allocator, value: []const u8) host.SecretStoreWriteErro
 }
 
 fn storeInDir(alloc: Allocator, fx_dir: *io_mod.VerifiedDir, value: []const u8) host.SecretStoreWriteError!void {
-    var held = store_file.lock(fx_dir, profile_paths.gemini_api_key_file_name, key_lock_name, store_file.lock_wait_ms) catch |err| return writeFailed("lock", err);
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var held = store_file.lock(fx_dir, profile_paths.gemini_api_key_file_name, keyPlace(&place_buffer), .secret, key_lock_name, store_file.lock_wait_ms) catch |err| return writeFailed("lock", err);
     defer held.release();
     held.save(alloc, value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -217,7 +237,8 @@ fn deleteFromProfile() host.SecretStoreWriteError!bool {
     };
     defer fx_dir.close();
 
-    var held = store_file.lock(&fx_dir, profile_paths.gemini_api_key_file_name, key_lock_name, store_file.lock_wait_ms) catch |err| return writeFailed("lock", err);
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var held = store_file.lock(&fx_dir, profile_paths.gemini_api_key_file_name, keyPlace(&place_buffer), .secret, key_lock_name, store_file.lock_wait_ms) catch |err| return writeFailed("lock", err);
     defer held.release();
     return held.delete() catch |err| writeFailed("delete", err);
 }
@@ -304,6 +325,11 @@ test "gemini key file refusal stays distinguishable from absence" {
         try std.testing.expectError(error.StoredKeyInsecure, load(alloc));
     }
 
+    // fx never deletes a file it refused: the person's fix decides.
+    try std.testing.expectError(error.StoredKeyWriteFailed, delete(alloc));
+    var file = try tmp.dir.openFile(std.testing.io, ".fx/" ++ profile_paths.gemini_api_key_file_name, .{ .mode = .read_write });
+    try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o600));
+    file.close(std.testing.io);
     try std.testing.expect(try delete(alloc));
     try std.testing.expect((try load(alloc)) == null);
 }
@@ -416,7 +442,8 @@ test "gemini key presence and load refuse a fifo without blocking" {
     if (mkfifo(fifo, 0o600) != 0) return error.SkipZigTest;
 
     try std.testing.expectEqual(host.SecretStorePresence.unavailable, presence());
-    try std.testing.expectError(error.StoredKeyUnreadable, load(alloc));
+    // A FIFO is no plain file: refused, and named with its fix.
+    try std.testing.expectError(error.StoredKeyInsecure, load(alloc));
 }
 
 test "gemini key accepts and loads an exact max_key_file_bytes 0600 key file" {
@@ -473,7 +500,7 @@ test "a gemini key file with another hard link is refused, and so is its presenc
     try std.testing.expectEqualStrings("fxsentinel-d4-4-linked-gemini", loaded);
 }
 
-test "a gemini key an older fx saved, with no lock file yet, is deleted, even with another hard link" {
+test "a gemini key an older fx saved, with no lock file yet, is deleted, and one with another hard link stays" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -487,10 +514,14 @@ test "a gemini key an older fx saved, with no lock file yet, is deleted, even wi
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = key_path, .data = "fxsentinel-d4-older-gemini\n", .flags = .{ .permissions = .fromMode(0o600) } });
     try std.Io.Dir.hardLink(tmp.dir, key_path, tmp.dir, "elsewhere", std.testing.io, .{});
 
+    // fx never deletes a file it refused, and says why.
+    try std.testing.expectError(error.StoredKeyWriteFailed, delete(alloc));
+    var buffer: [store_file.fix_text_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("~/.fx/gemini-api-key has another hard link, so fx does not read it. Remove the other link, then try again.", refusalText(&buffer).?);
+    _ = try tmp.dir.statFile(std.testing.io, key_path, .{});
+
+    try tmp.dir.deleteFile(std.testing.io, "elsewhere");
     try std.testing.expect(try delete(alloc));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, key_path, .{}));
-    const kept = try tmp.dir.readFileAlloc(std.testing.io, "elsewhere", alloc, .limited(64));
-    defer alloc.free(kept);
-    try std.testing.expectEqualStrings("fxsentinel-d4-older-gemini\n", kept);
     try std.testing.expect(!(try delete(alloc)));
 }

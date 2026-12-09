@@ -20,6 +20,8 @@ const oauth_session = @import("oauth_session.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const secret = @import("secret.zig");
+const store_file = @import("store.zig");
+const host_target = @import("../hosts/target.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
 const types = @import("../shared/types.zig");
 
@@ -293,15 +295,19 @@ pub fn unreadableStoreMessage() []const u8 {
     return if (native_keychain.mayUseKeychain())
         "fx could not read the stored API key from " ++ keychain_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY."
     else
-        "fx could not read the stored API key from " ++ profile_file_backend_label ++ " " ++ stored_key_file_place ++ ". " ++ stored_key_file_fix ++ " Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.";
+        "fx could not read the stored API key from " ++ profile_file_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.";
 }
 
-/// Where the profile file store keeps the AI Gateway key, as fx names it.
-pub const stored_key_file_place = "~/" ++ profile_paths.root_dir_name ++ "/" ++ profile_paths.api_key_file_name;
-
-/// What to do about a stored key file fx does not read (`store.zig` `refusal`).
-pub const stored_key_file_fix = "fx reads it only as a plain file with one link, owned by you and closed to other users: run `chmod 600 " ++
-    stored_key_file_place ++ "`, or remove it and save the key again with `fx login vercel --api-key`.";
+/// Why fx does not read the stored API key's profile file, with the file's
+/// place and the fix for its cause, held in `buffer`, at least
+/// `store_file.fix_text_bytes`. Null when fx reads it, there is none, or the
+/// key is kept in the Keychain.
+pub fn storedKeyRefusalText(buffer: []u8) ?[]const u8 {
+    if (comptime host_target.is_wasm) return null;
+    if (native_keychain.mayUseKeychain()) return null;
+    const home = io_mod.homeDir() orelse return null;
+    return store_file.refusalTextIn(buffer, home, profile_paths.api_key_file_name, .secret);
+}
 
 /// Both modes resolve the same source set; the mode selects only whether an expired
 /// fx login session is refreshed first.

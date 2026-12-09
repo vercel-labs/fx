@@ -109,8 +109,15 @@ fn presenceInProfile() host.SecretStorePresence {
 }
 
 fn presenceInDir(fx_dir: std.Io.Dir) host.SecretStorePresence {
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     // The same limit `loadFromDir` reads to, so a key it refuses is not present.
-    return store_file.presence(fx_dir, profile_paths.api_key_file_name, max_key_file_bytes);
+    return store_file.presence(fx_dir, profile_paths.api_key_file_name, keyPlace(&place_buffer), max_key_file_bytes);
+}
+
+/// Where the profile file store keeps the key, as fx names it.
+fn keyPlace(buffer: []u8) []const u8 {
+    const home = io_mod.homeDir() orelse return profile_paths.api_key_file_name;
+    return store_file.placeOf(buffer, home, &.{profile_paths.api_key_file_name});
 }
 
 fn loadCallback(_: ?*anyopaque, alloc: Allocator) LoadError!?[]u8 {
@@ -166,7 +173,8 @@ fn loadFromProfile(alloc: Allocator) LoadError!?[]u8 {
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
     // `readFileToEnd` refuses a file of exactly its limit, so the limit is one
     // past the longest key.
-    const bytes = (store_file.read(alloc, fx_dir.*, profile_paths.api_key_file_name, .secret, max_key_file_bytes + 1) catch |err| switch (err) {
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bytes = (store_file.read(alloc, fx_dir.*, profile_paths.api_key_file_name, keyPlace(&place_buffer), .secret, max_key_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.CredentialFileRefused => {
             debug_trace.logf("stored_key", "load failed step=permissions err=StoredKeyInsecure", .{});
@@ -207,7 +215,8 @@ fn storeInProfile(alloc: Allocator, value: []const u8) StoreError!void {
 }
 
 fn storeInDir(alloc: Allocator, fx_dir: *io_mod.VerifiedDir, value: []const u8) StoreError!void {
-    var held = store_file.lock(fx_dir, profile_paths.api_key_file_name, api_key_lock_name, store_file.lock_wait_ms) catch |err| return writeFailed("lock", err);
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var held = store_file.lock(fx_dir, profile_paths.api_key_file_name, keyPlace(&place_buffer), .secret, api_key_lock_name, store_file.lock_wait_ms) catch |err| return writeFailed("lock", err);
     defer held.release();
     held.save(alloc, value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -266,7 +275,8 @@ test "stored key file refuses a fifo at once instead of blocking on it" {
     if (mkfifo(fifo, 0o600) != 0) return error.SkipZigTest;
 
     try std.testing.expectEqual(host.SecretStorePresence.unavailable, presenceInDir(fx_dir.dir));
-    try std.testing.expectError(error.StoredKeyUnreadable, loadFromDir(alloc, &fx_dir.dir));
+    // A FIFO is no plain file: refused, and named with its fix.
+    try std.testing.expectError(error.StoredKeyInsecure, loadFromDir(alloc, &fx_dir.dir));
 }
 
 test "stored key file of exactly max_key_file_bytes is present and loads, and one byte more is refused" {
