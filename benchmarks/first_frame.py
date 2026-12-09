@@ -38,11 +38,17 @@ import time
 DEFAULT_MARKER = "Run /help"
 EOF_EXIT_TIMEOUT_S = 10.0
 
-# (pattern, reply). A None reply answers DECRQM for the captured mode.
+def cursor_position_reply(match):
+    """The cursor report for a `CSI 6 n` at the column fx moved to first."""
+    return b"\x1b[1;" + (match.group(1) or b"1") + b"R"
+
+
+# (pattern, reply). A None reply answers DECRQM for the captured mode, and a
+# callable reply builds the answer from the match.
 QUERY_REPLIES = [
     (re.compile(rb"\x1b\]11;\?(?:\x1b\\|\x07)"), b"\x1b]11;rgb:1d1d/1f1f/2121\x1b\\"),
     (re.compile(rb"\x1b\]10;\?(?:\x1b\\|\x07)"), b"\x1b]10;rgb:e5e5/e5e5/e5e5\x1b\\"),
-    (re.compile(rb"\x1b\[6n"), b"\x1b[1;1R"),
+    (re.compile(rb"(?:\x1b\[(\d+)G)?\x1b\[6n"), cursor_position_reply),
     (re.compile(rb"\x1b\[\?996n"), b"\x1b[?997;1n"),
     (re.compile(rb"\x1b\[\?u"), b"\x1b[?0u"),
     (re.compile(rb"\x1b\[>q"), b"\x1bP>|first-frame\x1b\\"),
@@ -61,7 +67,12 @@ def query_replies(chunk, background_reply=True):
     out = b""
     for pattern, reply in QUERY_REPLIES if background_reply else QUERY_REPLIES[1:]:
         for match in pattern.finditer(chunk):
-            out += b"\x1b[?" + match.group(1) + b";2$y" if reply is None else reply
+            if reply is None:
+                out += b"\x1b[?" + match.group(1) + b";2$y"
+            elif callable(reply):
+                out += reply(match)
+            else:
+                out += reply
     return out
 
 
