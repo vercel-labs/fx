@@ -16556,9 +16556,12 @@ fn processQueuedPromptLoop(
 /// Ends the line the stream's last shown byte left open, so the notice that
 /// follows starts a line of its own: cut text, or text before a call the
 /// provider dropped or could not read. A tool row or a newline at the
-/// text's end already ended the line, so no blank line follows them.
-fn breakOpenStreamLine(deps: *const AgentRuntimeDeps, stream_ctx: *const runtime_assistant_stream.StreamChunkContext) !void {
-    if (stream_ctx.saw_visible_text and !stream_ctx.last_byte_was_newline) try deps.push_text(deps.ctx, .{ .operational = "\n" });
+/// text's end already ended the line, so no blank line follows them. The
+/// break is recorded, so a second notice in the same reply adds none.
+fn breakOpenStreamLine(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assistant_stream.StreamChunkContext) !void {
+    if (!stream_ctx.saw_visible_text or stream_ctx.last_byte_was_newline) return;
+    try deps.push_text(deps.ctx, .{ .operational = "\n" });
+    stream_ctx.last_byte_was_newline = true;
 }
 
 const ultrafast_unconfirmed_notice = "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n";
@@ -16566,11 +16569,13 @@ const ultrafast_unconfirmed_notice = "Ultrafast was requested, but Gateway did n
 /// Shows the notice that Gateway did not confirm Ultrafast once the reply it
 /// is about has shown: after the stream's flush, and not while the reply's
 /// text is still held for the language check.
-fn showPendingUltrafastNotice(deps: *const AgentRuntimeDeps, stream_ctx: *const runtime_assistant_stream.StreamChunkContext, pending: *bool) !void {
+fn showPendingUltrafastNotice(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assistant_stream.StreamChunkContext, pending: *bool) !void {
     if (!pending.* or stream_ctx.response_language_staging()) return;
     pending.* = false;
     try breakOpenStreamLine(deps, stream_ctx);
     try deps.push_text(deps.ctx, .{ .operational = ultrafast_unconfirmed_notice });
+    // The notice ends its own line.
+    if (stream_ctx.saw_visible_text) stream_ctx.last_byte_was_newline = true;
 }
 
 fn finishFailedTurnWithNotice(

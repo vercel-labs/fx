@@ -9649,6 +9649,49 @@ test "processQueuedPrompt starts the notice of an unreadable tool call on a line
     }
 }
 
+test "processQueuedPrompt breaks an open line once before the Ultrafast notice and the notice after it" {
+    const alloc = std.testing.allocator;
+    const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};
+    const malformed: FakeCompletion = .{
+        .chunks = &.{"Let me read it."},
+        .content = "Let me read it.",
+        .tool_calls = &failed,
+        .finish_reason = .provider_error,
+        .finish_reason_raw = "MALFORMED_FUNCTION_CALL",
+    };
+    const cut_text: FakeCompletion = .{ .chunks = &.{"The first half"}, .content = "The first half", .finish_reason = .length };
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, notice: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "an unreadable tool call", .notice = "Asking it to try again.", .replies = &.{ malformed, .{ .content = "Read it." } } },
+        .{ .name = "cut text", .notice = "The reply reached", .replies = &.{ cut_text, .{ .content = ", and the second half." } } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var gateway = FakeGateway.init(alloc, case.replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        // A fake reply names no service tier, so Gateway never confirms Ultrafast.
+        fixture.settings.ultrafast_mode = true;
+        hooks.default_model_capabilities.supports_ultrafast_mode = true;
+        hooks.default_model_capabilities.supports_fast_mode = true;
+        var job = fixture.job();
+        job.model = @constCast("openai/gpt-6-astra");
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        const texts = hooks.texts.items;
+        const ultrafast_at = for (texts, 0..) |text, index| {
+            if (std.mem.startsWith(u8, text, "Ultrafast was requested")) break index;
+        } else return error.TestExpectedShownText;
+        try std.testing.expect(ultrafast_at > 0);
+        try std.testing.expectEqualStrings("\n", texts[ultrafast_at - 1]);
+        try std.testing.expect(ultrafast_at + 1 < texts.len);
+        try std.testing.expect(std.mem.find(u8, texts[ultrafast_at + 1], case.notice) != null);
+    }
+}
+
 test "processQueuedPrompt answers a malformed tool call at once with feedback and tools, then runs the next call" {
     const alloc = std.testing.allocator;
     const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};
