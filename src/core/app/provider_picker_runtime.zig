@@ -466,29 +466,19 @@ pub fn Runtime(comptime App: type) type {
             // No matching option: let Enter fall through so the router reports
             // the unknown text instead of silently eating the key.
             const picked = selectedIndex(app, query, &column) orelse return false;
+            if (try openNextColumn(app, query, &column, picked)) return true;
             const selected = column.labels[picked];
 
             switch (query.stage) {
                 .provider => switch (column.provider_rows[picked]) {
                     .builtin => |provider| {
-                        if (provider_picker_catalog.providerMethods(provider).len == 0) {
-                            try commit(app, .{ .provider = provider });
-                            return true;
-                        }
-                        // Nothing is applied yet: the provider is only a heading
-                        // until the method, and then the team, are chosen too.
-                        const slug = provider_catalog.find(provider).slug;
-                        try setComposerText(app, "{s}{s} ", .{ query.prefix, slug });
-                        app.shell.render_requests.request(.footer);
+                        try commit(app, .{ .provider = provider });
                         return true;
                     },
                     .configured => |definition_index| return try submitConfiguredProvider(app, definition_index),
                 },
                 .method => {
                     const method = provider_picker_catalog.parseMethod(selected) orelse return false;
-                    // The inventory is what says whether this method already
-                    // has a credential to switch to; it goes stale the moment
-                    // a key lands in the environment or the keychain.
                     try app.auth.refreshSourceInventory(app.alloc);
                     const provider = query.provider;
                     if (method == .plan) {
@@ -499,24 +489,6 @@ pub fn Runtime(comptime App: type) type {
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
                         try app_auth_runtime.Runtime(App).beginGoogleSignInForProviderPicker(app, agents.screenAgentOf(app));
                         app.shell.render_requests.request(.footer);
-                        return true;
-                    }
-                    if (method == .api_key) {
-                        if (provider == .google) {
-                            try openKeyStageForProvider(app, query.prefix, provider, .api_key, .google);
-                            return true;
-                        }
-                        // With detected keys the next column asks which to use
-                        // (or `new` to paste one); with none there is nothing
-                        // to ask, so the paste field opens directly.
-                        const view = app.auth.pickerView();
-                        if (view.available_sources.contains(.ai_gateway_api_key) or
-                            view.available_sources.contains(.stored_key))
-                        {
-                            try openKeyStage(app, query.prefix, .key_source);
-                            return true;
-                        }
-                        try openKeyStage(app, query.prefix, .api_key);
                         return true;
                     }
                     // A team list from an earlier visit would show as the team
@@ -535,11 +507,8 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .key_source => {
                     const key_source = provider_picker_catalog.parseKeySource(selected) orelse return false;
-                    if (provider_picker_catalog.keySourceCredential(key_source)) |credential| {
-                        try commitSource(app, agents.screenAgentOf(app), credential, query.provider);
-                    } else {
-                        try openKeyStage(app, query.prefix, .api_key);
-                    }
+                    const credential = provider_picker_catalog.keySourceCredential(key_source) orelse return false;
+                    try commitSource(app, agents.screenAgentOf(app), credential, query.provider);
                     return true;
                 },
                 // Enter is consumed by the key field itself, which the auth
@@ -550,6 +519,56 @@ pub fn Runtime(comptime App: type) type {
                     try commitTeam(app, agents.screenAgentOf(app), index, query.provider);
                     return true;
                 },
+            }
+        }
+
+        /// Enter on a row whose next column the picker opens by itself: a
+        /// provider with methods, `api-key`, or `new`. Nothing is applied
+        /// yet. Returns false for a row the auth runtime must act on.
+        fn openNextColumn(app: *App, query: Query, column: *const ColumnBuffer, picked: usize) !bool {
+            switch (query.stage) {
+                .provider => {
+                    const provider = switch (column.provider_rows[picked]) {
+                        .builtin => |id| id,
+                        .configured => return false,
+                    };
+                    // The provider is only a heading until the method, and
+                    // then the team, are chosen too.
+                    if (provider_picker_catalog.providerMethods(provider).len == 0) return false;
+                    try setComposerText(app, "{s}{s} ", .{ query.prefix, provider_catalog.find(provider).slug });
+                    app.shell.render_requests.request(.footer);
+                    return true;
+                },
+                .method => {
+                    if (provider_picker_catalog.parseMethod(column.labels[picked]) != .api_key) return false;
+                    // The inventory is what says whether this method already
+                    // has a credential to switch to; it goes stale the moment
+                    // a key lands in the environment or the keychain.
+                    try app.auth.refreshSourceInventory(app.alloc);
+                    if (query.provider == .google) {
+                        try openKeyStageForProvider(app, query.prefix, .google, .api_key, .google);
+                        return true;
+                    }
+                    // With detected keys the next column asks which to use
+                    // (or `new` to paste one); with none there is nothing
+                    // to ask, so the paste field opens directly.
+                    const view = app.auth.pickerView();
+                    if (view.available_sources.contains(.ai_gateway_api_key) or
+                        view.available_sources.contains(.stored_key))
+                    {
+                        try openKeyStage(app, query.prefix, .key_source);
+                        return true;
+                    }
+                    try openKeyStage(app, query.prefix, .api_key);
+                    return true;
+                },
+                .key_source => {
+                    const key_source = provider_picker_catalog.parseKeySource(column.labels[picked]) orelse return false;
+                    if (provider_picker_catalog.keySourceCredential(key_source) != null) return false;
+                    try openKeyStage(app, query.prefix, .api_key);
+                    return true;
+                },
+                .team, .api_key => return false,
             }
         }
 
@@ -711,7 +730,6 @@ pub fn Runtime(comptime App: type) type {
             // Rewriting the composer replaces the text these borrow.
             const prefix = try app.alloc.dupe(u8, query_prefix);
             defer app.alloc.free(prefix);
-            const provider_slug = provider_catalog.find(provider).slug;
 
             switch (teams) {
                 .ready => {},
@@ -737,6 +755,13 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 },
             }
+            try openTeamColumn(app, prefix, provider);
+        }
+
+        /// Writes the oauth choice and shows the loaded team list as the
+        /// last column, on the saved team.
+        fn openTeamColumn(app: *App, prefix: []const u8, provider: model_provider.ProviderId) !void {
+            const provider_slug = provider_catalog.find(provider).slug;
             const method_slug = provider_picker_catalog.methodSlug(.oauth);
             try setComposerText(app, "{s}{s} {s} ", .{ prefix, provider_slug, method_slug });
             selectCurrentTeam(app);
@@ -1083,6 +1108,24 @@ const ColumnTestApp = struct {
         fn loadedTeamSelection(self: *TestAuth) ?*login_flow.TeamSelection {
             if (self.teams == null) return null;
             return &self.teams.?;
+        }
+
+        fn releaseLoadedTeamSelection(self: *TestAuth, _: std.mem.Allocator) void {
+            self.teams = null;
+        }
+
+        fn refreshSourceInventory(_: *TestAuth, _: std.mem.Allocator) !void {}
+
+        fn openApiKeyPickerInline(self: *TestAuth, _: std.mem.Allocator) void {
+            self.key_entry_active = true;
+        }
+
+        fn openGoogleApiKeyPickerInline(self: *TestAuth, _: std.mem.Allocator) void {
+            self.key_entry_active = true;
+        }
+
+        fn cancelInlineApiKeyEntry(self: *TestAuth, _: std.mem.Allocator) void {
+            self.key_entry_active = false;
         }
     };
 
@@ -1762,28 +1805,135 @@ fn expectSameProviderColumnForTest(expected: ?Query, actual: ?Query) !void {
     if (want.stage != .provider) try std.testing.expect(want.provider.eql(got.provider));
 }
 
-test "a /provider column follows its text whatever edits made it" {
+/// Enter in the picker, as `Runtime.submit` acts on the row it shows. The
+/// picker opens the next column itself where it can (`openNextColumn`). For
+/// a row only the auth runtime acts on, this gives that runtime's answer: the
+/// oauth team list loads, as `continueOauthChoice` goes on with `.ready`, and
+/// every other row commits, which clears the composer first.
+fn pressEnterForTest(app: *ColumnTestApp) !bool {
+    const rt = Runtime(ColumnTestApp);
+    const query = rt.columnQuery(app) orelse return false;
+    var column: ColumnBuffer = .{};
+    _ = rt.columnOptions(app, query, &column);
+    const picked = rt.selectedIndex(app, query, &column) orelse return false;
+    if (try rt.openNextColumn(app, query, &column, picked)) return true;
+    switch (query.stage) {
+        .api_key => return false,
+        .method => if (provider_picker_catalog.parseMethod(column.labels[picked]) == .oauth) {
+            app.auth.releaseLoadedTeamSelection(app.alloc);
+            app.auth.teams = .{};
+            try rt.openTeamColumn(app, query.prefix, query.provider);
+            return true;
+        },
+        .provider, .key_source, .team => {},
+    }
+    app.input_runtime.inputResetState().clearCurrent(app.alloc);
+    return true;
+}
+
+/// Applies one key the person can press in the `/provider` picker, through
+/// the runtime functions that key reaches in `app_input_runtime.zig`.
+fn applyRandomPickerKeyForTest(app: *ColumnTestApp, random: std.Random) !void {
+    const rt = Runtime(ColumnTestApp);
+    const editor = &app.input_runtime.edit_state;
+    // While the masked key field is open, keys go to the field, and Esc or
+    // a save ends it, which retires the key column.
+    if (app.input_runtime.picker.key_field_open and app.auth.key_entry_active) {
+        app.auth.key_entry_active = false;
+        rt.closeKeyColumn(app);
+        return;
+    }
+    const Key = enum { enter, right, left, tab, space, up, down, escape };
+    switch (random.enumValue(Key)) {
+        .enter => if (rt.hasQuery(app)) {
+            _ = try pressEnterForTest(app);
+        },
+        .right => {
+            if (editor.cursor == editor.input.items.len and rt.hasQuery(app) and try pressEnterForTest(app)) return;
+            _ = editor.setCursor(@min(editor.cursor + 1, editor.input.items.len));
+        },
+        .left => {
+            if (try rt.stepBack(app)) return;
+            _ = editor.setCursor(editor.cursor -| 1);
+        },
+        .tab => if (rt.hasQuery(app)) try rt.autocomplete(app),
+        .space => {
+            if (editor.cursor == editor.input.items.len and rt.hasQuery(app)) {
+                switch (rt.spaceAction(app)) {
+                    .consumed => return,
+                    .submits => if (try pressEnterForTest(app)) return,
+                    .types => {},
+                }
+            }
+            try app.input_runtime.insertionState().insertSlice(app.alloc, " ");
+        },
+        .up => rt.navigate(app, -1, list_window.default_max_picker_rows),
+        .down => rt.navigate(app, 1, list_window.default_max_picker_rows),
+        .escape => if (rt.hasQuery(app)) {
+            rt.abandon(app);
+            app.input_runtime.picker.dismissInlinePicker(editor, .provider);
+        },
+    }
+}
+
+fn initPropertyAppForTest(alloc: std.mem.Allocator) ColumnTestApp {
+    var app = ColumnTestApp.init(alloc);
+    app.auth.available = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
+    app.auth.key_entry_active = false;
+    return app;
+}
+
+/// A fresh app that holds only what the column may depend on: the text,
+/// the cursor, the facts the column lists (loaded teams, detected keys),
+/// and what the person did to the picker itself (Esc, the key field).
+fn freshAppForTest(alloc: std.mem.Allocator, edited: *const ColumnTestApp) !ColumnTestApp {
+    var fresh = initPropertyAppForTest(alloc);
+    errdefer fresh.deinit();
+    const editor = &edited.input_runtime.edit_state;
+    try fresh.input_runtime.edit_state.setText(alloc, editor.input.items);
+    _ = fresh.input_runtime.edit_state.setCursor(editor.cursor);
+    if (editor.hiddenListReason()) |reason| fresh.input_runtime.edit_state.hideListUntilEdit(reason);
+    fresh.auth.teams = if (edited.auth.teams != null) .{} else null;
+    fresh.auth.key_entry_active = edited.auth.key_entry_active;
+    fresh.input_runtime.picker.key_field_open = edited.input_runtime.picker.key_field_open;
+    return fresh;
+}
+
+test "a /provider column follows its text whatever edits and picker keys made it" {
     const alloc = std.testing.allocator;
     const rt = Runtime(ColumnTestApp);
     const pieces = [_][]const u8{ "/provider ", "/login ", "/prov", "vercel", "verc", "VERCEL", "google", "codex", "oauth", "oaut", "api-key", "plan", "new", " ", "  ", "x" };
     var prng = std.Random.DefaultPrng.init(0x7072_6f76_6964_6572);
     const random = prng.random();
     const sequence_count = 2000;
-    const max_edits = 14;
+    const max_steps = 24;
+    // How often an edit followed a picker key into each column, so the walk
+    // is known to reach every column and edit it.
+    var edited_in: [@typeInfo(ProviderPickerStage).@"enum".field_names.len]usize = @splat(0);
     for (0..sequence_count) |_| {
-        var edited = ColumnTestApp.init(alloc);
+        var edited = initPropertyAppForTest(alloc);
         defer edited.deinit();
-        edited.auth.teams = .{};
-        edited.auth.available = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
-        for (0..random.intRangeAtMost(usize, 1, max_edits)) |_| {
-            try input_completion_runtime.applyRandomComposerEditForTest(&edited, random, &pieces);
+        try edited.input_runtime.edit_state.setText(alloc, "/provider ");
+        var after_picker_key = false;
+        for (0..random.intRangeAtMost(usize, 1, max_steps)) |_| {
+            if (random.boolean()) {
+                try applyRandomPickerKeyForTest(&edited, random);
+                after_picker_key = true;
+            } else {
+                if (after_picker_key) {
+                    if (rt.columnQuery(&edited)) |query| edited_in[@backingInt(query.stage)] += 1;
+                }
+                try input_completion_runtime.applyRandomComposerEditForTest(&edited, random, &pieces);
+            }
+            var fresh = try freshAppForTest(alloc, &edited);
+            defer fresh.deinit();
+            try expectSameProviderColumnForTest(rt.columnQuery(&fresh), rt.columnQuery(&edited));
         }
-
-        var fresh = ColumnTestApp.init(alloc);
-        defer fresh.deinit();
-        fresh.auth.teams = .{};
-        fresh.auth.available = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
-        try fresh.input_runtime.edit_state.setText(alloc, edited.input_runtime.edit_state.input.items);
-        try expectSameProviderColumnForTest(rt.columnQuery(&fresh), rt.columnQuery(&edited));
+    }
+    for (edited_in, 0..) |count, stage| {
+        // The key field takes every key, so no edit reaches its column.
+        if (stage == @backingInt(ProviderPickerStage.api_key)) continue;
+        if (count == 0) std.debug.print("no edit reached the {t} column\n", .{@as(ProviderPickerStage, @fromBackingInt(@intCast(stage)))});
+        try std.testing.expect(count > 0);
     }
 }
