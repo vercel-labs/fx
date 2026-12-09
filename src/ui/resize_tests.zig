@@ -4404,6 +4404,18 @@ test "a raw row with a wide character survives a resize to one column" {
     try expectNarrowResizeRoundTrip(&h, 1, "  ab 日本");
 }
 
+test "a notice with a wide character survives a resize to one column" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    _ = try h.shell.appendSemanticNotice(h.alloc, .{ .topic = "system", .tone = .warning, .body = "Saved 日本.txt" });
+    try h.renderTranscriptFrame();
+    try h.flush();
+
+    try expectNarrowResizeRoundTrip(&h, 1, "Saved 日本.txt");
+}
+
 test "a diff with a wide character in Ctrl+O survives a resize to one column" {
     const app_lifecycle = @import("../core/app/app_lifecycle.zig");
     const alloc = std.testing.allocator;

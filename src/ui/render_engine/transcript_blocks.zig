@@ -1189,7 +1189,10 @@ pub fn markUnfitCharacters(alloc: Allocator, text: []const u8, cols: u16) Alloca
         if (unit.cell_width > cols) {
             try out.appendSlice(alloc, text[copied..index]);
             try out.append(alloc, '?');
-            copied = display_width.zeroWidthMarksEnd(text, index + unit.byte_len);
+            // A mark is never ASCII, so a line break or a tab after it stays.
+            const marks_end = display_width.zeroWidthMarksEnd(text, index + unit.byte_len);
+            copied = index + unit.byte_len;
+            while (copied < marks_end and text[copied] >= 0x80) copied += 1;
             index = copied;
             continue;
         }
@@ -2738,6 +2741,12 @@ pub fn renderSemanticNoticeForPresentation(
         updateNoticeHyperlinkState(logical.items[line.end..line.next], &active_hyperlink);
         std.debug.assert(line.next > cursor);
         cursor = line.next;
+    }
+    // A row takes one character when none fits, so at one column a wide
+    // one gets a row of its own.
+    if (try markUnfitCharacters(alloc, out.items, cols)) |marked| {
+        out.deinit(alloc);
+        return marked;
     }
     return out.toOwnedSlice(alloc);
 }
@@ -6043,6 +6052,11 @@ test "semantic notice wraps words paths UTF-8 and explicit newlines without trun
     defer logical.deinit(alloc);
     try appendWithoutAsciiWhitespace(&logical, alloc, "i system: ");
     try appendWithoutAsciiWhitespace(&logical, alloc, body);
+    // At one column no row holds a wide character, so each draws as `?`: a
+    // row two columns wide there is the one the painter refuses (FXC-3620).
+    var one_column: std.ArrayList(u8) = .empty;
+    defer one_column.deinit(alloc);
+    try appendWithoutAsciiWhitespace(&one_column, alloc, "i system: alpha beta/gamma/delta\n??? final-token");
 
     for ([_]u16{ 0, 1, 2, 3, 6, 12, 18 }) |cols| {
         const rendered = try renderSemanticNotice(alloc, .{
@@ -6056,11 +6070,11 @@ test "semantic notice wraps words paths UTF-8 and explicit newlines without trun
         var normalized: std.ArrayList(u8) = .empty;
         defer normalized.deinit(alloc);
         try appendWithoutAsciiWhitespace(&normalized, alloc, rendered);
-        try std.testing.expectEqualStrings(logical.items, normalized.items);
+        try std.testing.expectEqualStrings(if (cols == 1) one_column.items else logical.items, normalized.items);
 
         var lines = std.mem.splitScalar(u8, rendered, '\n');
         while (lines.next()) |line| {
-            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= @max(cols, 2));
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= (if (cols == 1) 1 else @max(cols, 2)));
         }
     }
 
@@ -8912,11 +8926,12 @@ test "rows with a character that no row holds draw on as many rows as they measu
         var entries: std.ArrayList(TranscriptEntry) = .empty;
         defer deinitTestEntries(&entries, alloc);
         try appendRawTestEntry(&entries, alloc, 1, text, .unknown_raw);
-        for ([_]TranscriptPresentation{ .compact, .full }) |presentation| {
-            const block = try renderEntryToBlockForPresentation(alloc, entries.items[0], 1, .{}, presentation);
+        try appendSemanticNoticeTestEntry(&entries, alloc, 2, .{ .topic = "", .tone = .warning, .body = text });
+        for (entries.items) |entry| for ([_]TranscriptPresentation{ .compact, .full }) |presentation| {
+            const block = try renderEntryToBlockForPresentation(alloc, entry, 1, .{}, presentation);
             defer block.deinit(alloc);
             try expectRowsDrawAsMeasured(block.bytes, 1);
-        }
+        };
 
         const answers = [_]types.QuestionAnswer{.{ .question = text, .answer = text }};
         const answered = try question_resolution.compose(alloc, &answers, 1);
@@ -8953,6 +8968,10 @@ test "only a character that no row holds draws as ?" {
     const marked = (try markUnfitCharacters(alloc, text, 1)).?;
     defer alloc.free(marked);
     try std.testing.expectEqualStrings("\x1b[1m?\x1b[0m e\u{0301} ? ? \x1b]8;;https://x.example\x1b\\??\x1b]8;;\x1b\\", marked);
+    // A line break, a carriage return, or a tab after it is not a mark.
+    const rows = (try markUnfitCharacters(alloc, "日\n本\u{0301}\r\nx\t漢\t", 1)).?;
+    defer alloc.free(rows);
+    try std.testing.expectEqualStrings("?\n?\r\nx\t?\t", rows);
 
     // Rows that draw their own `?` have nothing left for the mark to change.
     var own: std.ArrayList(TranscriptEntry) = .empty;
