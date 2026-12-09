@@ -743,6 +743,7 @@ class Platform:
     LIBLLVM_NAME: ClassVar[str] = LIBLLVM_NAME
     CONTROL_BUILD_FLAGS: ClassVar[tuple[str, ...]] = CONTROL_BUILD_FLAGS
     STARTUP_SCENARIOS: ClassVar[tuple[str, ...]] = STARTUP_SCENARIOS
+    STARTUP_EXCLUDE_SCENARIOS: ClassVar[tuple[str, ...]] = STARTUP_SCENARIOS
     ZIG_CC_LINK_FLAGS: ClassVar[tuple[str, ...]] = ZIG_CC_LINK_FLAGS
 
     os_versions = staticmethod(os_versions)

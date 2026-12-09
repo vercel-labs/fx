@@ -8,6 +8,7 @@ import re
 import shlex
 import stat
 import sys
+import tempfile
 import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -832,6 +833,7 @@ def rewrite_sparse_constants(
     paths: PipelinePaths,
     *,
     no_merge_functions: pathlib.Path | None = None,
+    cold_rodata_exclude_functions: pathlib.Path | None = None,
     exclude_cold_scheduling_functions: pathlib.Path | None = None,
 ) -> None:
     """Replace copies of mostly undefined constants with their defined stores,
@@ -971,6 +973,57 @@ def rewrite_sparse_constants(
         _require_nonempty_file(merged_similar, "merge-similar-cold bitcode")
         remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = merged_similar
+        compressed_rodata = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".cold-rodata"
+        )
+        cold_exclude_path: pathlib.Path | None = exclude_path
+        if cold_rodata_exclude_functions is not None:
+            try:
+                if not cold_rodata_exclude_functions.is_file():
+                    raise PgsoError(
+                        f"cold-rodata exclude list is missing: {display(str(cold_rodata_exclude_functions))}"
+                    )
+                cold_listed = cold_rodata_exclude_functions.read_text(
+                    encoding="utf-8", errors="surrogateescape"
+                )
+            except OSError as error:
+                raise PgsoError(
+                    f"could not read cold-rodata exclude list: "
+                    f"{display(str(cold_rodata_exclude_functions))}: {error.strerror or error}"
+                ) from error
+            if not cold_listed.strip():
+                raise PgsoError(
+                    f"cold-rodata exclude list is empty: {display(str(cold_rodata_exclude_functions))}"
+                )
+            cold_exclude_path = cold_rodata_exclude_functions
+        cold_rodata_options = (
+            ("--exclude-functions", str(cold_exclude_path))
+            if cold_exclude_path is not None
+            else ()
+        )
+        cold_rodata_result = run_checked(
+            ir_size_argv(
+                toolchain,
+                "compress-cold-rodata",
+                cleanup_input,
+                compressed_rodata,
+                options=cold_rodata_options,
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "compress-cold-rodata.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(compressed_rodata, "compress-cold-rodata bitcode")
+        _check_size_pass_not_skipped(
+            "compress-cold-rodata",
+            cold_rodata_result.stdout,
+            selector=paths.selector,
+            allowed_reasons=(),
+        )
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = compressed_rodata
     if toolchain.target == "aarch64-linux" and paths.selector in ("fx", "unit_tests"):
         cold_sched = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".cold-sched"
@@ -1525,6 +1578,195 @@ def collect_no_merge_functions(
     return paths.no_merge_functions
 
 
+_COLD_RODATA_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("completion-zsh", ("completion", "zsh")),
+    ("mcp-help", ("mcp", "--help")),
+    ("config-help", ("config", "--help")),
+)
+
+
+def collect_cold_rodata_exclude_functions(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    no_merge_functions: pathlib.Path | None = None,
+    instrumented_binary: pathlib.Path | None = None,
+    repo_root: pathlib.Path | None = None,
+) -> pathlib.Path | None:
+    """Build the function exclusion list for `compress-cold-rodata`: every
+    function in `no_merge_functions` (benchmarks + 4 direct startup scenarios)
+    plus the functions executed by one bare TUI first-frame launch and the
+    three short cold CLI commands (`completion zsh`, `mcp --help`,
+    `config --help`) on THIS build's instrumented binary."""
+    excluded: set[str] = set()
+    if no_merge_functions is not None:
+        try:
+            if not no_merge_functions.is_file():
+                raise PgsoError(
+                    f"no-merge function list is missing: {display(str(no_merge_functions))}"
+                )
+            excluded |= {
+                line.strip()
+                for line in no_merge_functions.read_text(
+                    encoding="utf-8", errors="surrogateescape"
+                ).splitlines()
+                if line.strip()
+            }
+        except OSError as error:
+            raise PgsoError(
+                f"could not read no-merge function list: "
+                f"{display(str(no_merge_functions))}: {error.strerror or error}"
+            ) from error
+    if paths.selector != "fx":
+        return no_merge_functions
+    if instrumented_binary is None or not instrumented_binary.is_file():
+        raise PgsoError(
+            "cold-rodata exclusion probes require an instrumented binary for fx"
+        )
+    root_dir = repo_root or pathlib.Path(__file__).resolve().parents[2]
+    first_frame_script = root_dir / "benchmarks" / "first_frame.py"
+    if not first_frame_script.is_file():
+        raise PgsoError(
+            f"cold-rodata TUI probe script is missing: {display(str(first_frame_script))}"
+        )
+    probe_dir = paths.profiles / "cold-rodata-probes"
+    make_folder(probe_dir, "cold-rodata probe profile folder")
+    raw_files: list[pathlib.Path] = []
+    with tempfile.TemporaryDirectory(prefix="fx-pgso-rodata-probe-") as tmp_home:
+        base_env = hermetic_environment(pathlib.Path(tmp_home))
+        base_env.update(
+            {
+                "FX_SOUND": "0",
+                "FX_AUTO_UPGRADE": "0",
+                "FX_TEST_SKIP_ONBOARDING": "1",
+                "NO_COLOR": "1",
+            }
+        )
+        for tag, argv in _COLD_RODATA_CLI_PROBES:
+            for stale in probe_dir.glob(f"{tag}-*.profraw"):
+                remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
+            pattern = probe_dir / f"{tag}-%m-%p-%c.profraw"
+            run_checked(
+                (str(instrumented_binary), *argv),
+                cwd=paths.root,
+                env={**base_env, "LLVM_PROFILE_FILE": str(pattern)},
+                timeout_s=30,
+                log_path=paths.logs / f"cold-rodata-probe-{tag}.json",
+            )
+            produced = sorted(
+                p
+                for p in probe_dir.glob(f"{tag}-*.profraw")
+                if p.is_file() and read_size(p, "cold-rodata probe profile") > 0
+            )
+            if not produced:
+                raise PgsoError(
+                    f"cold-rodata probe '{tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+                )
+            raw_files.extend(produced)
+        tui_tag = "tui-first-frame"
+        for stale in probe_dir.glob(f"{tui_tag}-*.profraw"):
+            remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
+        tui_pattern = probe_dir / f"{tui_tag}-%m-%p-%c.profraw"
+        run_checked(
+            (
+                sys.executable,
+                str(first_frame_script),
+                "--isolated-home",
+                "--runs",
+                "1",
+                "--warmup",
+                "0",
+                "--window",
+                "0.5",
+                "--binary",
+                str(instrumented_binary),
+                "--env",
+                f"LLVM_PROFILE_FILE={tui_pattern}",
+                "--env",
+                "FX_SOUND=0",
+                "--env",
+                "FX_TEST_SKIP_ONBOARDING=1",
+            ),
+            cwd=root_dir,
+            env=base_env,
+            timeout_s=60,
+            log_path=paths.logs / "cold-rodata-probe-tui-first-frame.json",
+        )
+        tui_produced = sorted(
+            p
+            for p in probe_dir.glob(f"{tui_tag}-*.profraw")
+            if p.is_file() and read_size(p, "cold-rodata probe profile") > 0
+        )
+        if not tui_produced:
+            raise PgsoError(
+                f"cold-rodata probe '{tui_tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+            )
+        raw_files.extend(tui_produced)
+    merged_probe = probe_dir / "probes.profdata"
+    run_checked(
+        (
+            str(toolchain.llvm_profdata),
+            "merge",
+            "-output",
+            str(merged_probe),
+            *(str(p) for p in raw_files),
+        ),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=120,
+        log_path=paths.logs / "cold-rodata-probes-merge.json",
+        require_empty_stderr=True,
+    )
+    listing = paths.logs / "cold-rodata-probes.txt"
+    run_checked(
+        (
+            str(toolchain.llvm_profdata),
+            "show",
+            "--all-functions",
+            "--counts",
+            str(merged_probe),
+            "-o",
+            str(listing),
+        ),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=120,
+        log_path=paths.logs / "cold-rodata-probes-show.json",
+        require_empty_stderr=True,
+    )
+    probe_functions = executed_functions(
+        read_text(listing, "cold-rodata probe function listing", errors="surrogateescape")
+    )
+    added = probe_functions - excluded
+    if not added:
+        raise PgsoError(
+            "cold-rodata probes added no new functions beyond no-merge-functions.txt "
+            f"(probe executed {len(probe_functions)}, base had {len(excluded)})"
+        )
+    base_count = len(excluded)
+    excluded |= added
+    summary = {
+        "base_functions": base_count,
+        "probe_functions": len(probe_functions),
+        "added_functions": len(added),
+        "total_excluded": len(excluded),
+        "raw_profiles": len(raw_files),
+    }
+    write_text(
+        paths.logs / "cold-rodata-probes-summary.json",
+        json.dumps(summary, sort_keys=True) + "\n",
+        "cold-rodata probe summary",
+    )
+    output = paths.logs / "cold-rodata-exclude.txt"
+    write_text(
+        output,
+        "".join(f"{name}\n" for name in sorted(excluded)),
+        "cold-rodata exclude list",
+        errors="surrogateescape",
+    )
+    return output
+
+
 def _defined_external_symbols(
     toolchain: Toolchain,
     bitcode: pathlib.Path,
@@ -1572,6 +1814,7 @@ def apply_profile(
     opt_size_functions: pathlib.Path | None = None,
     no_outline_functions: pathlib.Path | None = None,
     no_merge_functions: pathlib.Path | None = None,
+    cold_rodata_exclude_functions: pathlib.Path | None = None,
     production_flags: bool = False,
 ) -> pathlib.Path:
     """Apply the profile, then outline and clean up the result.
@@ -1717,6 +1960,7 @@ def apply_profile(
         toolchain,
         paths,
         no_merge_functions=no_merge_functions,
+        cold_rodata_exclude_functions=cold_rodata_exclude_functions,
         exclude_cold_scheduling_functions=no_outline_functions,
     )
     outlined_symbols = _defined_external_symbols(

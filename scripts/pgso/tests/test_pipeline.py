@@ -1159,7 +1159,7 @@ print('{{}}')""",
             OUTLINE_CLEANUP_FLAGS,
         )
         self.assertEqual(
-            ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",),
+            ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro",),
             macos.public_api_flags(self.toolchain, self.paths),
         )
         self.assertEqual(
@@ -1255,7 +1255,7 @@ print('{{}}')""",
             (
                 str(self.toolchain.opt),
                 "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
-                "-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",
+                "-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro",
                 str(self.paths.outlined_bitcode),
                 "-o",
                 str(self.paths.profile_use_bitcode),
@@ -2210,7 +2210,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(19, len(lines))
+        self.assertEqual(20, len(lines))
         self.assertTrue(lines[0].startswith("opt "))
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
@@ -2239,7 +2239,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(18, len(lines))
+        self.assertEqual(19, len(lines))
         self.assertIn("-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc", lines[0])
         self.assertNotIn("iroutliner", lines[0])
         self.assertEqual("nm", lines[1])
@@ -2272,10 +2272,11 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertIn("tail-merge-strings ", lines[13])
         self.assertIn("cold-memops ", lines[14])
         self.assertTrue(lines[15].startswith("merge-similar-cold --libllvm "))
-        self.assertIn("-passes=globaldce,verify", lines[16])
-        self.assertTrue(lines[16].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[17])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar"):
+        self.assertIn("compress-cold-rodata ", lines[16])
+        self.assertIn("-passes=globaldce,verify", lines[17])
+        self.assertTrue(lines[17].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[18])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
@@ -2471,6 +2472,219 @@ print('{{"pass": "merge-similar-cold"}}')""",
         ]
         self.assertEqual(1, len(merge_lines))
         self.assertIn(f"--exclude-functions {no_merge_path}", merge_lines[0])
+        cold_lines = [
+            line
+            for line in actions.read_text(encoding="utf-8").splitlines()
+            if line.startswith("ir_size ") and "compress-cold-rodata" in line
+        ]
+        self.assertEqual(1, len(cold_lines))
+        self.assertIn(f"--exclude-functions {no_merge_path}", cold_lines[0])
+
+    def test_cold_rodata_exclude_collects_cli_and_tui_probes_and_macos_startup_exclude(self) -> None:
+        from scripts.pgso import macos as macos_platform
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        # macOS keeps STARTUP_SCENARIOS empty (no exempt_cold_startup_functions)
+        # while excluding the 4 direct startup shards via STARTUP_EXCLUDE_SCENARIOS.
+        self.assertEqual((), macos_platform.STARTUP_SCENARIOS)
+        self.assertEqual(
+            ("direct-help", "direct-version", "direct-status", "direct-sessions"),
+            macos_platform.STARTUP_EXCLUDE_SCENARIOS,
+        )
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        fake_bin = self.root / "fake-instrumented-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+
+        fake_repo = self.root / "fake-repo"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "first_frame.py").write_text(
+            "import os, pathlib, sys\n"
+            "for i, a in enumerate(sys.argv):\n"
+            "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
+            "        pat = sys.argv[i+1].split('=', 1)[1]\n"
+            "        if '%m-%p-%c.profraw' in pat:\n"
+            "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "            out.write_bytes(b'tui-raw')\n",
+            encoding="utf-8",
+        )
+
+        merged_inputs_log = self.root / "merged-inputs.txt"
+        llvm_profdata = self.root / "fake-profdata"
+        llvm_profdata.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "if sys.argv[1] == 'merge':\n"
+            "    out_idx = sys.argv.index('-output')\n"
+            "    out = pathlib.Path(sys.argv[out_idx + 1])\n"
+            f"    pathlib.Path({str(merged_inputs_log)!r}).write_text('\\n'.join(sys.argv[out_idx + 2:]) + '\\n')\n"
+            "    out.write_bytes(b'merged')\n"
+            "elif sys.argv[1] == 'show':\n"
+            "    out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+            "    out.write_text(\n"
+            "        'Counters:\\n'\n"
+            "        '  fx;tui.first_frame:\\n'\n"
+            "        '    Hash: 0x1\\n'\n"
+            "        '    Counters: 1\\n'\n"
+            "        '    Block counts: [1]\\n'\n"
+            "        '  fx;cli.completion_zsh:\\n'\n"
+            "        '    Hash: 0x2\\n'\n"
+            "        '    Counters: 1\\n'\n"
+            "        '    Block counts: [1]\\n'\n"
+            "        '  fx;cold.never_ran:\\n'\n"
+            "        '    Hash: 0x3\\n'\n"
+            "        '    Counters: 1\\n'\n"
+            "        '    Block counts: [0]\\n'\n"
+            "    )\n",
+            encoding="utf-8",
+        )
+        llvm_profdata.chmod(0o755)
+        toolchain = self.make_toolchain(llvm_profdata=llvm_profdata)
+
+        out_path = collect_cold_rodata_exclude_functions(
+            toolchain,
+            self.paths,
+            no_merge_functions=self.paths.no_merge_functions,
+            instrumented_binary=fake_bin,
+            repo_root=fake_repo,
+        )
+        self.assertEqual(self.paths.logs / "cold-rodata-exclude.txt", out_path)
+        self.assertEqual(
+            "bench.executed\ncli.completion_zsh\ntui.first_frame\n",
+            out_path.read_text(encoding="utf-8"),
+        )
+        merged_inputs = merged_inputs_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(4, len(merged_inputs))
+        for tag in ("completion-zsh-", "mcp-help-", "config-help-", "tui-first-frame-"):
+            self.assertTrue(any(tag in item for item in merged_inputs), merged_inputs)
+
+    def test_cold_rodata_exclude_fails_closed_when_probe_writes_no_profile(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        fake_bin = self.root / "fake-silent-probe-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "if sys.argv[1:] == ['mcp', '--help']:\n"
+            "    sys.exit(0)\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-silent"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "first_frame.py").write_text("pass\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(PgsoError, "mcp-help.*raw profile"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=fake_repo,
+            )
+
+    def test_cold_rodata_exclude_fails_closed_when_probes_add_no_new_function(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        fake_bin = self.root / "fake-redundant-probe-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-redundant"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "first_frame.py").write_text(
+            "import os, pathlib, sys\n"
+            "for i, a in enumerate(sys.argv):\n"
+            "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
+            "        pat = sys.argv[i+1].split('=', 1)[1]\n"
+            "        if '%m-%p-%c.profraw' in pat:\n"
+            "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "            out.write_bytes(b'tui-raw')\n",
+            encoding="utf-8",
+        )
+        llvm_profdata = self.root / "fake-profdata-redundant"
+        llvm_profdata.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "if sys.argv[1] == 'merge':\n"
+            "    pathlib.Path(sys.argv[sys.argv.index('-output') + 1]).write_bytes(b'merged')\n"
+            "elif sys.argv[1] == 'show':\n"
+            "    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text(\n"
+            "        'Counters:\\n'\n"
+            "        '  fx;bench.executed:\\n'\n"
+            "        '    Hash: 0x1\\n'\n"
+            "        '    Counters: 1\\n'\n"
+            "        '    Block counts: [1]\\n'\n"
+            "    )\n",
+            encoding="utf-8",
+        )
+        llvm_profdata.chmod(0o755)
+        toolchain = self.make_toolchain(llvm_profdata=llvm_profdata)
+
+        with self.assertRaisesRegex(PgsoError, "added no new functions"):
+            collect_cold_rodata_exclude_functions(
+                toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=fake_repo,
+            )
+
+    def test_cold_rodata_exclude_fails_closed_without_instrumented_binary_or_first_frame_script(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(PgsoError, "instrumented binary"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=None,
+            )
+
+        fake_bin = self.root / "fake-fx-no-script"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        empty_repo = self.root / "empty-repo"
+        empty_repo.mkdir(parents=True, exist_ok=True)
+        with self.assertRaisesRegex(PgsoError, "first_frame\\.py"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=empty_repo,
+            )
 
     def test_rewrite_sparse_constants_reports_a_no_merge_list_it_cannot_read(self) -> None:
         # The deep review of #4749: the no-merge list read caught no OSError,

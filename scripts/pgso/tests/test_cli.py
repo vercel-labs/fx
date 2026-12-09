@@ -275,11 +275,13 @@ class PgsoCliTests(unittest.TestCase):
             opt_size_functions,
             no_outline_functions,
             no_merge_functions=None,
+            cold_rodata_exclude_functions=None,
         ):
             # macOS has no startup exemption, so nothing gets optsize or is kept out of outlining.
             self.assertIsNone(opt_size_functions)
             self.assertIsNone(no_outline_functions)
             self.assertIsNone(no_merge_functions)
+            self.assertIsNone(cold_rodata_exclude_functions)
             paths.profile_use_ir.write_text("ir\n", encoding="utf-8")
 
         def link_candidate(_toolchain, paths):
@@ -291,6 +293,13 @@ class PgsoCliTests(unittest.TestCase):
         def capture_heavy(**kwargs):
             heavy_kwargs.append(kwargs)
             return ()
+
+        def fake_run_corpus(*_args, **kwargs):
+            startup_dir = kwargs.get("startup_profile_dir")
+            for scenario in kwargs.get("startup_scenarios", ()):
+                startup_dir.mkdir(parents=True, exist_ok=True)
+                (startup_dir / f"{scenario}.profdata").write_bytes(b"prof")
+            return CorpusResult()
 
         toolchain = ToolchainInfo()
         corpus = CorpusInfo(self.root / "corpus.json", "c" * 64)
@@ -310,7 +319,9 @@ class PgsoCliTests(unittest.TestCase):
             build_instrumented=mock.Mock(return_value=()),
             merge_profile_batch=mock.Mock(side_effect=merge_profile),
             profile_evidence=mock.Mock(return_value={}),
-            run_corpus=mock.Mock(return_value=CorpusResult()),
+            run_corpus=mock.Mock(side_effect=fake_run_corpus),
+            collect_no_merge_functions=mock.Mock(return_value=None),
+            collect_cold_rodata_exclude_functions=mock.Mock(return_value=None),
             _profile_summary=mock.Mock(return_value={}),
             build_profile_linked_benchmarks=mock.Mock(return_value=linked),
             apply_profile=mock.Mock(side_effect=write_profile_use_ir),
