@@ -433,7 +433,7 @@ async function realRun(helpers: any, saved: any, how: How, phase: Phase): Promis
       await waitForFile(heldPath);
     }
     const wrapperPid = session.processPid();
-    const children = execFileSync("pgrep", ["-P", String(wrapperPid)], { encoding: "utf8" }).trim().split("\n");
+    const children = execFileSync("pgrep", ["-P", String(wrapperPid)], { encoding: "utf8", timeout: 10_000 }).trim().split("\n");
     if (children.length !== 1) throw new Error(`expected one child of wrapper ${wrapperPid}, saw ${children.length}`);
     const sentAt = Date.now();
     if ((SIGNALS as readonly string[]).includes(how)) process.kill(Number(children[0]), `SIG${how}` as NodeJS.Signals);

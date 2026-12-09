@@ -516,7 +516,7 @@ fn startV2Session(
     // A `--provider` the settings name no model for is not kept in the log
     // (`session_codec.runChoices`).
     const durable_provider_model: ?[]u8 = if (state.cfg.provider_override) |provider|
-        server.settingsModelFor(state, alloc, provider) catch |err|
+        server.settingsModelFor(state, alloc, workspace_root, provider) catch |err|
             if (config_runtime.modelNotSelectedMessage(err) != null) null else return err
     else
         null;
@@ -675,7 +675,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
             .message = "Subscription models are unavailable in this WASM runtime",
         });
     }
-    const resume_model = server.resumeModel(state, alloc, saved.preferences) catch |err| {
+    const resume_model = server.resumeModel(state, alloc, state.workspace_root, saved.preferences) catch |err| {
         const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
     };
@@ -949,7 +949,7 @@ fn handleRestoreSession(
     // A session saved with no model keeps its provider and takes the model a
     // new session takes for it, else the not-selected refusal, before the
     // session loads.
-    const resume_model = server.resumeModel(state, alloc, durable.preferences) catch |err| {
+    const resume_model = server.resumeModel(state, alloc, workspace_root, durable.preferences) catch |err| {
         const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
     };
