@@ -171,18 +171,20 @@ pub const SgrState = struct {
     /// terminator). Unrecognized sequences are ignored, so non-SGR escapes
     /// (cursor moves, erasures, etc.) do not confuse the tracker.
     pub fn apply(self: *SgrState, seq: []const u8) void {
-        if (seq.len < 3) return;
-        if (seq[0] != 0x1b or seq[1] != '[') return;
-        if (seq[seq.len - 1] != 'm') return;
-        const body = seq[2 .. seq.len - 1];
-        // Only digits and separators make an SGR, as the terminal engine and
-        // `sgrEndsStyles` read it: a private marker, such as `ESC[>4;0m`, or
-        // any other byte makes it none.
-        for (body) |byte| switch (byte) {
-            '0'...'9', ';', ':' => {},
-            else => return,
-        };
+        const body = sgrBody(seq) orelse return;
+        switch (self.applyParameters(body)) {
+            .kept, .ended => {},
+            .set => |parameters| self.setForeground(parameters),
+        }
+    }
 
+    /// What an SGR did to the foreground: left it, ended it, or set it to
+    /// its own color parameters.
+    const ForegroundChange = union(enum) { kept, ended, set: []const u8 };
+
+    /// Applies `body`, an SGR's parameters, to the attributes, and returns
+    /// what it did to the foreground, which the caller tracks.
+    fn applyParameters(self: *SgrState, body: []const u8) ForegroundChange {
         // Each parameter in order, by its value, as a terminal reads it: 0
         // or an empty one resets, so `ESC[00m` and `ESC[;m` do, and an off
         // code turns its style off in a multi-parameter SGR too, such as the
@@ -190,7 +192,7 @@ pub const SgrState = struct {
         // the foreground keeps only its own, so restoring it never turns on
         // an attribute the same SGR set and a later one ended.
         const parameter_count = std.mem.count(u8, body, ";") + 1;
-        var foreground: ?[]const u8 = null;
+        var change: ForegroundChange = .kept;
         var params = std.mem.splitScalar(u8, body, ';');
         var index: usize = 0;
         while (params.next()) |param| : (index += 1) {
@@ -198,7 +200,7 @@ pub const SgrState = struct {
             switch (value) {
                 0 => {
                     self.* = .{};
-                    foreground = null;
+                    change = .ended;
                 },
                 1 => self.bold = true,
                 2 => self.dim = true,
@@ -212,10 +214,10 @@ pub const SgrState = struct {
                 23 => self.italic = false,
                 24 => self.underline = false,
                 29 => self.strike = false,
-                30...37, 90...97 => foreground = param,
+                30...37, 90...97 => change = .{ .set = param },
                 39 => {
                     self.fg = .none;
-                    foreground = null;
+                    change = .ended;
                 },
                 38, 48, 58 => {
                     // The colon form holds its own operands. `38;5;N` and
@@ -237,27 +239,30 @@ pub const SgrState = struct {
                             index += 1;
                         }
                     }
-                    if (value == 38) foreground = color;
+                    if (value == 38) change = .{ .set = color };
                 },
                 else => {},
             }
         }
-        if (foreground) |parameters| self.setForeground(parameters);
+        return change;
     }
 
     /// Tracks the foreground that `parameters`, an SGR's color parameters
-    /// alone, open: a theme slot when they open it, or else their own bytes.
-    /// One too long to keep leaves no foreground, so a row never opens a
-    /// color its text did not set.
+    /// alone, open: a theme slot when they open its color, or else their own
+    /// bytes. A slot matches on its color alone, so a user style that also
+    /// sets bold, such as `ESC[1;38;5;141m`, is still that slot and retints
+    /// when the theme changes. One too long to keep leaves no foreground, so
+    /// a row never opens a color its text did not set.
     fn setForeground(self: *SgrState, parameters: []const u8) void {
         var open: [shared_theme.max_restorable_open_bytes]u8 = undefined;
         const bytes = std.mem.print(&open, "\x1b[{s}m", .{parameters}) catch {
             self.fg = .none;
             return;
         };
-        if (std.mem.eql(u8, bytes, shared_theme.current().inline_code_open)) {
+        var slot: [shared_theme.max_restorable_open_bytes]u8 = undefined;
+        if (std.mem.eql(u8, bytes, slotForeground(shared_theme.current().inline_code_open, &slot))) {
             self.fg = .inline_code;
-        } else if (std.mem.eql(u8, bytes, shared_theme.current().link_style)) {
+        } else if (std.mem.eql(u8, bytes, slotForeground(shared_theme.current().link_style, &slot))) {
             self.fg = .link;
         } else {
             @memcpy(self.fg_buf[0..bytes.len], bytes);
@@ -286,15 +291,53 @@ pub const SgrState = struct {
         if (self.italic) append(buf, &n, "\x1b[3m");
         if (self.underline) append(buf, &n, "\x1b[4m");
         if (self.strike) append(buf, &n, "\x1b[9m");
+        // A slot restores its color alone, from the active theme, so an
+        // attribute the slot sets and the text ended stays off.
+        var slot: [shared_theme.max_restorable_open_bytes]u8 = undefined;
         switch (self.fg) {
             .none => {},
-            .inline_code => append(buf, &n, shared_theme.current().inline_code_open),
-            .link => append(buf, &n, shared_theme.current().link_style),
+            .inline_code => append(buf, &n, slotForeground(shared_theme.current().inline_code_open, &slot)),
+            .link => append(buf, &n, slotForeground(shared_theme.current().link_style, &slot)),
             .other => append(buf, &n, self.fg_buf[0..self.fg_len]),
         }
         return n;
     }
+
+    /// The foreground open that `style`, a theme slot's escapes, leaves,
+    /// built from its own color parameters as `setForeground` builds one:
+    /// `ESC[38;5;141m` for `ESC[1;38;5;141m`. Empty when the slot sets no
+    /// foreground, or when one of its escapes is no SGR.
+    fn slotForeground(style: []const u8, buf: *[shared_theme.max_restorable_open_bytes]u8) []const u8 {
+        var scratch: SgrState = .{};
+        var foreground: ?[]const u8 = null;
+        var index: usize = 0;
+        while (index < style.len) {
+            const end = (std.mem.findScalarPos(u8, style, index, 'm') orelse return "") + 1;
+            const body = sgrBody(style[index..end]) orelse return "";
+            switch (scratch.applyParameters(body)) {
+                .kept => {},
+                .ended => foreground = null,
+                .set => |parameters| foreground = parameters,
+            }
+            index = end;
+        }
+        const parameters = foreground orelse return "";
+        return std.mem.print(buf, "\x1b[{s}m", .{parameters}) catch "";
+    }
 };
+
+/// The parameters of `seq` when it is a complete SGR, as the terminal engine
+/// and `sgrEndsStyles` read one: only digits and separators, so a private
+/// marker, such as `ESC[>4;0m`, or any other byte makes it none.
+fn sgrBody(seq: []const u8) ?[]const u8 {
+    if (seq.len < 3 or seq[0] != 0x1b or seq[1] != '[' or seq[seq.len - 1] != 'm') return null;
+    const body = seq[2 .. seq.len - 1];
+    for (body) |byte| switch (byte) {
+        '0'...'9', ';', ':' => {},
+        else => return null,
+    };
+    return body;
+}
 
 pub const AssistantPacer = struct {
     pending: std.ArrayList(u8) = .empty,
@@ -1836,6 +1879,76 @@ test "theme change retints a queued inline code opener before it is emitted" {
 
     try std.testing.expect(std.mem.find(u8, cap.emitted.items, "\x1b[38;5;255m") != null);
     try std.testing.expect(std.mem.find(u8, cap.emitted.items, "\x1b[38;5;235m") == null);
+}
+
+/// Shows `first` under `before`, flips the theme to `after` as a live theme
+/// change does, and returns what the pacer writes for the next text, "B".
+/// Caller owns the returned bytes.
+fn emittedAfterLiveFlip(alloc: Allocator, before: shared_theme.Theme, after: shared_theme.Theme, first: []const u8) ![]u8 {
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    shared_theme.activate(before);
+    try pacer.enqueue(alloc, first);
+    try pacer.tick(alloc, 0, cap.callbacks());
+    const shown = cap.emitted.items.len;
+    shared_theme.activate(after);
+    try pacer.retintForTheme(alloc, before, after);
+    try pacer.enqueue(alloc, "B");
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+    return alloc.dupe(u8, cap.emitted.items[shown..]);
+}
+
+test "a user link or inline code style with an attribute retints on a live theme flip" {
+    // From #4835's ship gate: the foreground kept only its own parameters,
+    // so it no longer matched a theme style that also sets bold or italic,
+    // and a live theme change kept the old color on the rest of the span.
+    const alloc = std.testing.allocator;
+    const Case = struct { slot: enum { link, inline_code }, before: []const u8, after: []const u8, old: []const u8, new: []const u8 };
+    for ([_]Case{
+        .{ .slot = .link, .before = "\x1b[1;38;5;141m", .after = "\x1b[1;38;5;142m", .old = "38;5;141", .new = "38;5;142" },
+        .{ .slot = .link, .before = "\x1b[3;38;5;141m", .after = "\x1b[3;38;5;142m", .old = "38;5;141", .new = "38;5;142" },
+        .{ .slot = .inline_code, .before = "\x1b[1;38;5;200m", .after = "\x1b[1;38;5;100m", .old = "38;5;200", .new = "38;5;100" },
+    }) |case| {
+        errdefer std.debug.print("slot {t} {s} -> {s}\n", .{ case.slot, case.before[1..], case.after[1..] });
+        var before = shared_theme.fx_dark;
+        var after = shared_theme.fx_light;
+        switch (case.slot) {
+            .link => {
+                before.link_style = case.before;
+                after.link_style = case.after;
+            },
+            .inline_code => {
+                before.inline_code_open = case.before;
+                after.inline_code_open = case.after;
+            },
+        }
+        const first = try std.mem.concat(alloc, u8, &.{ case.before, "A" });
+        defer alloc.free(first);
+        const emitted = try emittedAfterLiveFlip(alloc, before, after, first);
+        defer alloc.free(emitted);
+        try std.testing.expect(std.mem.find(u8, emitted, case.new) != null);
+        try std.testing.expect(std.mem.find(u8, emitted, case.old) == null);
+    }
+}
+
+test "a theme slot's color restores without an attribute the text ended" {
+    // From #4802's review: a restore must not turn on again what the text
+    // turned off. The slot sets bold too, but after the text's 22 only its
+    // color comes back, under the new theme.
+    const alloc = std.testing.allocator;
+    var before = shared_theme.fx_dark;
+    var after = shared_theme.fx_light;
+    before.link_style = "\x1b[1;38;5;141m";
+    after.link_style = "\x1b[1;38;5;142m";
+    const emitted = try emittedAfterLiveFlip(alloc, before, after, "\x1b[1;38;5;141mA\x1b[22m");
+    defer alloc.free(emitted);
+    try std.testing.expect(std.mem.find(u8, emitted, "\x1b[38;5;142mB") != null);
+    try std.testing.expect(std.mem.find(u8, emitted, "\x1b[1m") == null);
+    try std.testing.expect(std.mem.find(u8, emitted, "\x1b[1;") == null);
 }
 
 test "theme change retints queued custom inline code and links to their own colors" {
