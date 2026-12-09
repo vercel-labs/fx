@@ -285,6 +285,16 @@ pub const StreamChunkContext = struct {
         self.interrupted_source.clearRetainingCapacity();
     }
 
+    /// The text the request's attempts wrote joined the turn, as steering
+    /// that joins a request waiting to be sent again does
+    /// (`orchestrator.zig` `StepCancel.waitForResend`), so the stream holds
+    /// none of it: the next attempt neither restarts that text nor saves it
+    /// again.
+    pub fn forgetAttemptText(self: *StreamChunkContext) void {
+        self.raw_text.clearRetainingCapacity();
+        self.interrupted_source.clearRetainingCapacity();
+    }
+
     pub fn beginRecoveryAttempt(self: *StreamChunkContext) !void {
         if (self.response_language_staging()) {
             self.drop_staged_response_language_candidate();

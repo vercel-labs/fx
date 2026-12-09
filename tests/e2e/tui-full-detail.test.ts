@@ -387,6 +387,37 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
+  test.skipIf(!tmuxAvailable())("a message sent while a rate-limited request waits goes with that request's next try, after its wait", async () => {
+    const limited = new Response(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "slow down" } }), {
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "3" },
+    });
+    const env = setup([limited, textReply("Answered with the message.", 90, 4, genId(12))]);
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
+      await session.sendText("Try the limited route");
+      await session.waitForText("Rate limited · retrying in", TIMEOUT);
+      await session.sendText("STEER_DURING_WAIT");
+      await session.waitForPane((pane) => pane.includes("Answered with the message.") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
+      // One wait, one resend: the message went with fx's own try 2, after
+      // the gateway's wait, not as a new request at once.
+      expect(env.gateway.requests).toHaveLength(2);
+      expect(env.gateway.requests[0]!.body).not.toContain("STEER_DURING_WAIT");
+      expect(env.gateway.requests[1]!.body.split("STEER_DURING_WAIT")).toHaveLength(2);
+      const rows = await fullDetail(session);
+      expectInOrder(rows, [
+        ["┃ Try the limited route"],
+        ["Rate limited · retrying (try 2)"],
+        ["Answered with the message."],
+        [MODEL, "recovered on try 2", genId(12)],
+      ]);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
   test.skipIf(!tmuxAvailable())("Esc in a retry's wait shows the failed call as an error above the turn's end, live and after a resume", async () => {
     const unavailable = new Response(JSON.stringify({ error: { message: "upstream busy" } }), {
       status: 503,
