@@ -129,7 +129,7 @@ const ObservedEvents = struct {
         return switch (event) {
             .content_delta, .reasoning_delta => |chunk| chunk.len > 0,
             .tool_started => true,
-            .tool_input_delta, .tool_input_progress => false,
+            .tool_input_delta, .tool_input_progress, .provider_tool_result => false,
         };
     }
 };

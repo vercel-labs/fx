@@ -209,6 +209,11 @@ pub const FakeCompletion = struct {
     provider_state_json: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
     streamed_tool_starts: []const ToolCall = &.{},
+    /// Calls the provider ran, each sent with its final result after the
+    /// tool starts, as a provider streams them before the rest of its reply.
+    streamed_provider_results: []const ToolCall = &.{},
+    /// Text the reply sends after its streamed provider results.
+    chunks_after_provider_results: []const []const u8 = &.{},
     provider_result_identity_failure: ?types.ProviderResultIdentityFailure = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
     provider_failure_detail: ?[]const u8 = null,
@@ -403,6 +408,18 @@ pub const FakeGateway = struct {
         }
         for (completion.streamed_tool_starts) |call| {
             request.events.emit(.{ .tool_started = .{ .id = call.id, .name = call.name } });
+        }
+        for (completion.streamed_provider_results) |call| {
+            request.events.emit(.{ .provider_tool_result = .{
+                .id = call.id,
+                .provisional_id = call.provisional_id,
+                .name = call.name,
+                .arguments_json = call.arguments_json,
+                .result_json = call.provider_result.?,
+            } });
+        }
+        for (completion.chunks_after_provider_results) |chunk| {
+            request.events.emit(.{ .content_delta = chunk });
         }
         if (completion.stream_error_after_tool_starts) |err| {
             recordNetworkFailureEvidence(request, err);

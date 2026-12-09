@@ -4339,6 +4339,44 @@ fn hasToolResult(messages: []const ChatMessage, call_id: []const u8) bool {
     return false;
 }
 
+const ProviderCallRow = struct {
+    call: ToolCall,
+    status_started: bool,
+};
+
+/// The row a provider-run call's result ends at the step's end: its streamed
+/// start's row, or a new row for a search that streamed no start. Null when
+/// no row shows the call, or when its row ended while the reply streamed
+/// (`endStreamedProviderCallRow`).
+fn providerCallRowAtStepEnd(
+    deps: *const AgentRuntimeDeps,
+    stream_ctx: *runtime_assistant_stream.StreamChunkContext,
+    arena: Allocator,
+    turn_id: u64,
+    call: ToolCall,
+    advertised_dynamic_tool_names: []const []const u8,
+) !?ProviderCallRow {
+    if (stream_ctx.provisional_statuses.ended(call)) return null;
+    if (stream_ctx.provisional_statuses.visibleId(call)) |id| {
+        var visible_call = call;
+        visible_call.id = id;
+        return .{ .call = visible_call, .status_started = true };
+    }
+    if (!runtime_tool_presentation.isProviderSearchAlias(call.name)) return null;
+    return .{
+        .call = call,
+        .status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
+            deps,
+            arena,
+            turn_id,
+            stream_ctx.provisional_statuses.presentation_group_id,
+            call,
+            null,
+            advertised_dynamic_tool_names,
+        ),
+    };
+}
+
 fn appendProviderExecutedToolResult(
     deps: *const AgentRuntimeDeps,
     stream_ctx: *runtime_assistant_stream.StreamChunkContext,
@@ -4361,33 +4399,14 @@ fn appendProviderExecutedToolResult(
     );
     const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, max_tool_result_bytes, call, execution, null);
     const safe_tool_output = prepared.model_output;
-    const visible_id = stream_ctx.provisional_statuses.visibleId(call);
-    const ProviderVisibleLifecycle = struct {
-        call: ToolCall,
-        status_started: bool,
-    };
-    var provider_visible_lifecycle: ?ProviderVisibleLifecycle = null;
-    if (visible_id) |id| {
-        var visible_call = call;
-        visible_call.id = id;
-        provider_visible_lifecycle = .{
-            .call = visible_call,
-            .status_started = true,
-        };
-    } else if (runtime_tool_presentation.isProviderSearchAlias(call.name)) {
-        provider_visible_lifecycle = .{
-            .call = call,
-            .status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
-                deps,
-                arena,
-                turn_id,
-                stream_ctx.provisional_statuses.presentation_group_id,
-                call,
-                null,
-                advertised_dynamic_tool_names,
-            ),
-        };
-    }
+    const provider_visible_lifecycle = try providerCallRowAtStepEnd(
+        deps,
+        stream_ctx,
+        arena,
+        turn_id,
+        call,
+        advertised_dynamic_tool_names,
+    );
     debug_trace.eventf(
         "tool",
         "execution_result",
@@ -4678,6 +4697,37 @@ fn finishPreparedCallsOnCancellation(
     );
 }
 
+/// Ends the row of a call the provider ran with the call's result. A row that
+/// already shows its end keeps it.
+fn finishProviderExecutedRow(
+    deps: *const AgentRuntimeDeps,
+    provisional_statuses: *runtime_tool_presentation.ProvisionalToolStatuses,
+    provisional_alloc: Allocator,
+    arena: Allocator,
+    config: Config,
+    max_tool_result_bytes: usize,
+    turn_id: u64,
+    call: ToolCall,
+    advertised_dynamic_tool_names: []const []const u8,
+) !void {
+    const execution = providerExecutedResult(call) orelse return;
+    const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, max_tool_result_bytes, call, execution, null);
+    _ = try provisional_statuses.finishExecutedCall(
+        deps,
+        provisional_alloc,
+        arena,
+        turn_id,
+        call,
+        false,
+        null,
+        execution,
+        prepared.model_output,
+        prepared.memory,
+        null,
+        advertised_dynamic_tool_names,
+    );
+}
+
 fn finishPendingCancelledCalls(
     deps: *const AgentRuntimeDeps,
     provisional_statuses: *runtime_tool_presentation.ProvisionalToolStatuses,
@@ -4690,22 +4740,8 @@ fn finishPendingCancelledCalls(
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
     for (calls) |call| {
-        if (providerExecutedResult(call)) |execution| {
-            const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, max_tool_result_bytes, call, execution, null);
-            _ = try provisional_statuses.finishExecutedCall(
-                deps,
-                provisional_alloc,
-                arena,
-                turn_id,
-                call,
-                false,
-                null,
-                execution,
-                prepared.model_output,
-                prepared.memory,
-                null,
-                advertised_dynamic_tool_names,
-            );
+        if (providerExecutedResult(call) != null) {
+            try finishProviderExecutedRow(deps, provisional_statuses, provisional_alloc, arena, config, max_tool_result_bytes, turn_id, call, advertised_dynamic_tool_names);
             continue;
         }
         _ = try provisional_statuses.finishDeniedCall(
@@ -7222,7 +7258,49 @@ const ProviderEventContext = struct {
     stream: *runtime_assistant_stream.StreamChunkContext,
     recovery: *runtime_request_recovery.RequestRecovery,
     required_vision: bool,
+    provider_call_rows: ?ProviderCallRows = null,
 };
+
+/// What ends a provider-run call's row while the reply still streams.
+const ProviderCallRows = struct {
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    config: Config,
+    max_tool_result_bytes: usize,
+    turn_id: u64,
+    advertised_dynamic_tool_names: []const []const u8,
+};
+
+/// Ends the row of a provider-run call as soon as its final result streams
+/// in. Until a group's rows end, the transcript keeps every row below them,
+/// such as the answer after a search, out of the terminal's scrollback
+/// (`src/ui/transcript/source_preparation.zig` collectFinalityNominations).
+fn endStreamedProviderCallRow(ctx: *ProviderEventContext, finished: agent_stream_provider.ProviderToolResult) void {
+    const rows = ctx.provider_call_rows orelse return;
+    const call: ToolCall = .{
+        .id = finished.id,
+        .provisional_id = finished.provisional_id,
+        .name = finished.name,
+        .arguments_json = finished.arguments_json,
+        .provider_result = finished.result_json,
+        .provenance = .provider_executed,
+    };
+    if (ctx.stream.provisional_statuses.visibleId(call) == null) return;
+    finishProviderExecutedRow(
+        rows.deps,
+        &ctx.stream.provisional_statuses,
+        ctx.stream.alloc,
+        rows.arena,
+        rows.config,
+        rows.max_tool_result_bytes,
+        rows.turn_id,
+        call,
+        rows.advertised_dynamic_tool_names,
+    ) catch |err| {
+        // The row stays open, and the step's end ends it as before.
+        debug_trace.logf("agent", "provider_call_row_end_deferred err={s}", .{@errorName(err)});
+    };
+}
 
 fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
     const ctx: *ProviderEventContext = @ptrCast(@alignCast(raw));
@@ -7238,6 +7316,7 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
             onRequiredVisionStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json)
         else
             runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json),
+        .provider_tool_result => |finished| endStreamedProviderCallRow(ctx, finished),
     }
 }
 
@@ -11578,6 +11657,14 @@ fn processQueuedPromptLoop(
                 .stream = &stream_ctx,
                 .recovery = &request_recovery,
                 .required_vision = vision_mode == .required,
+                .provider_call_rows = .{
+                    .deps = deps,
+                    .arena = arena,
+                    .config = config,
+                    .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes,
+                    .turn_id = turn_id,
+                    .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
+                },
             };
             var provider_admission = ProviderAdmission{
                 .stream = &stream_ctx,

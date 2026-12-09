@@ -89,6 +89,7 @@
   { "file": "tui-slow-terminal.test.ts", "weight": 5 },
   { "file": "tui-status-session.test.ts", "weight": 75 },
   { "file": "tui-terminal-tool.test.ts", "weight": 59 },
+  { "file": "tui-streamed-scrollback.test.ts", "weight": 15 },
   { "file": "tui-tool-story.test.ts", "weight": 96 },
   { "file": "tui-transcript-window.test.ts", "weight": 79 },
   { "file": "ultrafast-fake-gateway.test.ts", "weight": 35 },

@@ -3203,6 +3203,52 @@ test "provider search finalizes when stop includes provider result and final ans
     try std.testing.expect(std.mem.find(u8, turn.provider_replay.?.parts_json, "private") == null);
 }
 
+test "provider search row ends when its result streams in, before the answer after it" {
+    const alloc = std.testing.allocator;
+    const provider_result = "{\"results\":[{\"url\":\"https://example.test/source\"}]}";
+    const search: ToolCall = .{
+        .id = "provider_search",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"zig\"}",
+        .provider_result = provider_result,
+        .provenance = .provider_executed,
+    };
+    const calls = [_]ToolCall{search};
+    const completions = [_]FakeCompletion{.{
+        .content = "Answer line\n",
+        .streamed_tool_starts = &calls,
+        .streamed_provider_results = &calls,
+        .chunks_after_provider_results = &.{"Answer line\n"},
+        .tool_calls = &calls,
+        .finish_reason = .stop,
+    }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try expectLifecycleCallIds(
+        hooks.lifecycle_events.items,
+        &.{ "provider_search", "provider_search", "provider_search" },
+    );
+    const terminal = hooks.lifecycle_events.items[2].terminal;
+    try std.testing.expectEqual(types.ToolOutcomeKind.completed, terminal.outcome.kind);
+    try std.testing.expect(std.mem.find(u8, terminal.result.?, "https://example.test/source") != null);
+    var finished_at: ?usize = null;
+    var answer_at: ?usize = null;
+    for (hooks.log.items, 0..) |line, index| {
+        if (finished_at == null and std.mem.startsWith(u8, line, "status:finished:")) finished_at = index;
+        if (answer_at == null and std.mem.find(u8, line, "Answer line") != null) answer_at = index;
+    }
+    try std.testing.expect(finished_at.? < answer_at.?);
+    const step = hooks.history_turns.items[0].assistant.execution.tool_steps[0];
+    try std.testing.expectEqualStrings(provider_result, step.tool_results[0].output);
+    try std.testing.expectEqual(@as(usize, 1), hooks.inner_usages.items.len);
+}
+
 test "interactive authoritative identity reconciles changed provisional id" {
     const alloc = std.testing.allocator;
     const streamed = [_]ToolCall{toolCall(

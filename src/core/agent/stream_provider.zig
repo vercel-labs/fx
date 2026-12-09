@@ -29,6 +29,18 @@ pub const ToolStartCallback = *const fn (
     arguments_json: ?[]const u8,
 ) void;
 
+/// A call the provider ran, once its final result is in, while the rest of
+/// the reply still streams. Every field is borrowed for the call only.
+pub const ProviderToolResult = struct {
+    id: []const u8,
+    /// The id the call's start named, when it differs from `id`.
+    provisional_id: ?[]const u8 = null,
+    name: []const u8,
+    arguments_json: []const u8,
+    result_json: []const u8,
+};
+pub const ProviderToolResultCallback = *const fn (ctx: *anyopaque, result: ProviderToolResult) void;
+
 pub const Event = union(enum) {
     content_delta: []const u8,
     reasoning_delta: []const u8,
@@ -47,6 +59,7 @@ pub const Event = union(enum) {
         id: []const u8,
         arguments: []const u8,
     },
+    provider_tool_result: ProviderToolResult,
 };
 
 pub const EventSink = struct {
@@ -84,6 +97,10 @@ pub const EventSink = struct {
         arguments_json: ?[]const u8,
     ) void {
         fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json } });
+    }
+
+    pub fn onProviderToolResult(context: *anyopaque, result: ProviderToolResult) void {
+        fromContext(context).emit(.{ .provider_tool_result = result });
     }
 
     fn fromContext(context: *anyopaque) *EventSink {
