@@ -39,6 +39,7 @@ import {
   TITLE_GENERATION_MARKER,
   TmuxSession,
   tmuxAvailable,
+  rethrowUnlessNothingFound,
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -522,6 +523,8 @@ function terminalProcessRows(ttyPath: string): TerminalProcessRow[] {
       { encoding: "utf8", timeout: 10_000 },
     );
   } catch (error: any) {
+    // ps exits 1 when no process uses the terminal; any other failure throws.
+    rethrowUnlessNothingFound(error, `ps -t ${tty}`);
     output = error?.stdout?.toString?.() ?? "";
   }
   return output.split("\n").flatMap((line) => {
@@ -6364,7 +6367,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         .split("\n")
         .filter(Boolean)
         .map(Number);
-    } catch {
+    } catch (error) {
+      // pgrep exits 1 for no match; any other failure throws.
+      rethrowUnlessNothingFound(error, `pgrep -P ${parent} -f ${pattern}`);
       return [];
     }
   }

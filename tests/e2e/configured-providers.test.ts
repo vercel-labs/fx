@@ -10,7 +10,7 @@ import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { makePrivateCa } from "./fixtures/private-ca";
 import { endedLogLines, holdChildAnswer, rootSessionIds, savedText } from "./saved-sessions";
-import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote, answeredToolRun } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
 import { bunSpawnFx } from "./fx-spawn";
@@ -2632,7 +2632,7 @@ function killHelperPids(pids: HelperPids) {
 
 /** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
 function processRuns(pid: number): boolean {
-  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 });
+  const ps = answeredToolRun(spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pid}`);
   const stat = (ps.stdout ?? "").trim();
   return stat.length > 0 && !stat.startsWith("Z");
 }

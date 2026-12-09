@@ -92,7 +92,14 @@ function alive(pid: number): boolean {
   }
   try {
     return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim().startsWith("Z");
-  } catch {
+  } catch (error) {
+    // ps exits 1 for a process that is gone; any other failure, such as a ps
+    // that timed out, says nothing about the process, so it throws.
+    const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
+    if (status !== 1) {
+      const reason = code === "ETIMEDOUT" ? "did not answer: ETIMEDOUT" : signal ? `did not answer: ended by ${signal}` : `failed: ${code ?? `exit status ${status}`}`;
+      throw new Error(`ps -o stat= -p ${pid} ${reason}`, { cause: error });
+    }
     return false;
   }
 }

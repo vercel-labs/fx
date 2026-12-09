@@ -18,7 +18,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createConfiguredProviderFixture as fixture } from "../../../e2e/fixtures/chat-completions";
-import { TmuxSession, tmuxAvailable } from "../../../e2e/tmux-helpers";
+import { TmuxSession, tmuxAvailable, answeredToolRun } from "../../../e2e/tmux-helpers";
 import { fxChildEnv } from "../../../evals/eval-helpers";
 import { fxBin, outDir, runTlc, TLA_ROOT } from "../lib/tlc";
 
@@ -55,13 +55,14 @@ const cases: Case[] = [
 
 /** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {
-  const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: 10_000 }).stdout ?? "";
+  // pgrep exits 1 for no child; any other failure throws.
+  const out = answeredToolRun(spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: 10_000 }), `pgrep -P ${pid}`).stdout ?? "";
   return out.split("\n").map(line => Number(line.trim())).filter(value => Number.isInteger(value) && value > 0);
 }
 
 /** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
 function processRuns(pid: number): boolean {
-  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 });
+  const ps = answeredToolRun(spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pid}`);
   const stat = (ps.stdout ?? "").trim();
   return stat.length > 0 && !stat.startsWith("Z");
 }

@@ -9,7 +9,8 @@ tests/. It checks a call to execFileSync, execSync or spawnSync whose first
 argument is the tool's name in quotes or a shell command that starts with it,
 and Bun.spawnSync whose command array
 starts with it. It reads the call up to its closing parenthesis, also over
-several lines, without // comments, and it wants a `timeout:` that is not 0.
+several lines, without // comments and the text of quoted strings, and it
+wants a `timeout:` that is not 0.
 It does not see a command in a variable or a template string, a path such
 as /bin/ps, or an options object in a variable."""
 
@@ -30,16 +31,35 @@ DEADLINE = re.compile(r"\btimeout\s*:\s*(?!0\b|0[_.]?0*\s*[,}\n])\S")
 
 
 def call_text(text: str, start: int) -> str:
-    """The call that opens at `text[start]`, up to its closing parenthesis."""
+    """The code of the call that opens at `text[start]`, up to its closing
+    parenthesis. A parenthesis in a quoted string (', " or `) or in a //
+    comment does not count, and the result keeps neither a comment nor the
+    text inside quotes, so a `timeout:` there is not a deadline."""
+    code = []
     depth = 0
-    for index in range(start, len(text)):
-        if text[index] == "(":
+    index = start
+    while index < len(text):
+        char = text[index]
+        if char in "'\"`":
+            end = index + 1
+            while end < len(text) and text[end] != char and not (char != "`" and text[end] == "\n"):
+                end += 2 if text[end] == "\\" else 1
+            code.append(char + char)
+            index = end + 1
+            continue
+        if text.startswith("//", index):
+            end = text.find("\n", index)
+            index = len(text) if end < 0 else end
+            continue
+        code.append(char)
+        if char == "(":
             depth += 1
-        elif text[index] == ")":
+        elif char == ")":
             depth -= 1
             if depth == 0:
-                return text[start : index + 1]
-    return text[start:]
+                break
+        index += 1
+    return "".join(code)
 
 
 def ps_calls_without_a_deadline(text: str) -> list[str]:
@@ -47,8 +67,7 @@ def ps_calls_without_a_deadline(text: str) -> list[str]:
     `timeout` option."""
     missing = []
     for match in CALL_START.finditer(text):
-        call = call_text(text, match.start() + match.group(0).index("("))
-        code = "\n".join(re.sub(r"\s//.*$", "", line) for line in call.splitlines())
+        code = call_text(text, match.start() + match.group(0).index("("))
         if not DEADLINE.search(code):
             missing.append(text[match.start() :].splitlines()[0].strip())
     return missing
@@ -90,6 +109,11 @@ class PsDeadlineTests(unittest.TestCase):
             'execFileSync("ps", ["-p", pid], { encoding: "utf8", timeout: 0_000 });',
             'execFileSync("ps", ["-p", pid], { encoding: "utf8" }); // timeout: none',
             'execFileSync("ps", ["-p", pid], {\n  encoding: "utf8", // timeout: later\n});',
+            # The deep review of #5039: a comment line of its own, also at
+            # the start of the line, and a timeout only inside a string.
+            'execFileSync("ps", ["-p", pid], {\n  encoding: "utf8",\n// timeout: 10_000\n});',
+            'execFileSync("ps", ["-p", pid], {\n  // timeout: 10_000 (later)\n  encoding: "utf8",\n});',
+            'execFileSync("ps", ["-o", "timeout: 5", "-p", pid], { encoding: "utf8" });',
         ]
         for text in found:
             with self.subTest(text=text):
@@ -100,6 +124,13 @@ class PsDeadlineTests(unittest.TestCase):
             'spawnSync("ps", ["-p", "1"], { timeout: PS_TIMEOUT_MS });',
             'execFileSync("ps", ["-p", "1"], { timeout: 100 });',
             'Bun.spawnSync(["git", "status"]);',
+            # The deep review of #5039: a parenthesis inside a string, of
+            # each kind of quote, does not end the call early.
+            'execFileSync("pgrep", ["-f", "a)"], { timeout: 1000 });',
+            "execFileSync('pgrep', ['-f', 'a)'], { timeout: 1000 });",
+            'execFileSync("pgrep", ["-f", `${name})`], { timeout: 1000 });',
+            'execFileSync("pgrep", ["-f", "a\\")"], { timeout: 1000 });',
+            'execFileSync("pgrep", ["-f", "http://x)"], { timeout: 1000 });',
         ]
         for text in clean:
             with self.subTest(text=text):

@@ -55,6 +55,7 @@ import {
   tmuxAvailable,
   turnSettled,
   shellQuote,
+  rethrowUnlessNothingFound,
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
@@ -1544,7 +1545,10 @@ async function waitForOnlyChildPid(
         encoding: "utf8",
         timeout: 10_000,
       }).trim();
-    } catch {}
+    } catch (error) {
+      // pgrep exits 1 for no child; any other failure throws.
+      rethrowUnlessNothingFound(error, `pgrep -P ${parentPid}`);
+    }
     const pids = output
       .split(/\s+/)
       .filter(Boolean)

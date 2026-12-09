@@ -121,7 +121,7 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
           if (only) {
             // Stopped before it reads its stdin, then told apart by its argv.
             try { process.kill(pid, "SIGSTOP"); } catch { continue; }
-            const argv = spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).stdout;
+            const argv = answered(spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -ww -o args= -p ${pid}`).stdout;
             if (!argv.includes(` ${only} `)) {
               try { process.kill(pid, "SIGCONT"); } catch {}
               continue;
@@ -146,9 +146,22 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
 /** How long a stop the harness sends may take to land. */
 const STOP_LANDS_MS = 2_000;
 
+/**
+ * `run` when ps answered with 0 or 1 (1 is a process that is gone). A ps
+ * that timed out, that a signal ended, or that failed any other way throws,
+ * so "" never stands for a ps that did not answer.
+ */
+function answered<T extends { status: number | null; signal: string | null; error?: Error }>(run: T, label: string): T {
+  if (run.error || run.signal || (run.status !== 0 && run.status !== 1)) {
+    const code = (run.error as NodeJS.ErrnoException | undefined)?.code;
+    throw new Error(`${label} ${code === "ETIMEDOUT" || run.signal ? "did not answer" : "failed"}: ${code ?? (run.signal ? `ended by ${run.signal}` : `exit status ${run.status}`)}`);
+  }
+  return run;
+}
+
 /** The process's state letters from `ps`, "" once it is gone. */
 function processState(pid: number): string {
-  return spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).stdout.trim();
+  return answered(spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pid}`).stdout.trim();
 }
 
 /**

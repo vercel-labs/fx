@@ -29,6 +29,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   shellQuote,
+  rethrowUnlessNothingFound,
 } from "./tmux-helpers";
 
 const HAS_TMUX = tmuxAvailable();
@@ -2570,13 +2571,19 @@ async function fxProcessGroup(pane: number): Promise<number> {
       let children = "";
       try {
         name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).trim();
-      } catch {}
+      } catch (error) {
+        // ps exits 1 for a process that is gone; any other failure throws.
+        rethrowUnlessNothingFound(error, `ps -o comm= -p ${pid}`);
+      }
       if (name.split("/").pop() === "fx") {
         return Number(execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim());
       }
       try {
         children = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 });
-      } catch {}
+      } catch (error) {
+        // pgrep exits 1 for no child; any other failure throws.
+        rethrowUnlessNothingFound(error, `pgrep -P ${pid}`);
+      }
       queue.push(...children.split("\n").map(Number).filter((child) => Number.isSafeInteger(child) && child > 0));
     }
     await Bun.sleep(5);
@@ -2592,7 +2599,10 @@ async function crashPane(pane: number): Promise<void> {
   while (Date.now() - started < TIMEOUT) {
     try {
       execFileSync("pgrep", ["-g", String(pane)], { stdio: "pipe", timeout: 10_000 });
-    } catch {
+    } catch (error) {
+      // pgrep exits 1 once the group is empty; a pgrep that did not answer
+      // throws, so the crash is never taken as done.
+      rethrowUnlessNothingFound(error, `pgrep -g ${pane}`);
       return;
     }
     await Bun.sleep(5);

@@ -59,6 +59,7 @@ import {
   shellWord,
   tmuxStatus,
   turnSettled,
+  answeredToolRun,
 } from "./tmux-helpers";
 import { directTmuxCalls } from "./tmux-call-scan";
 
@@ -325,7 +326,7 @@ tmuxTest("a test that times out does not leave its tmux server or pane process a
     });
     const { name, pane } = JSON.parse(readFileSync(report, "utf8")) as { name: string; pane: number };
     expect(tmuxStatus(["has-session", "-t", name], { stdio: "pipe", server: socketName })).not.toBe(0);
-    const paneState = spawnSync("ps", ["-o", "stat=", "-p", String(pane)], { encoding: "utf8", timeout: 10_000 }).stdout.trim();
+    const paneState = answeredToolRun(spawnSync("ps", ["-o", "stat=", "-p", String(pane)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pane}`).stdout.trim();
     expect(paneState === "" || paneState.startsWith("Z")).toBe(true);
   } finally {
     try {
