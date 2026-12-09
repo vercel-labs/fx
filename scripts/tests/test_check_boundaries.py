@@ -73,6 +73,8 @@ NAMED_FILES = (
     *dict.fromkeys(path for path, _function in check_boundaries.THREAD_STARTS_BEFORE),
     # A file of src/acp, the folder the session-store rule scans.
     "src/acp/server.zig",
+    # The std-only regex front door that src/hooks/match.zig imports.
+    "src/core/regex/regex.zig",
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -558,6 +560,38 @@ class OwnImportsTests(unittest.TestCase):
         result = repo.check("mods-store")
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b'src/core/mods/store.zig:1:@import("std:1:@import("pins.zig")', result.stderr)
+
+    def test_hooks_may_import_only_the_std_only_regex_front_door(self) -> None:
+        repo = Repo(self)
+        repo.write({
+            "src/core/regex/regex.zig": 'const std = @import("std");\n',
+            "src/core/regex/regex_fuzz.zig": "",
+            "src/hooks/match.zig": 'const regex = @import("../core/regex/regex.zig");\n',
+        })
+        self.assertEqual(0, repo.check("hooks").returncode)
+
+        # An inner file beside regex.zig is rejected.
+        repo.write({"src/hooks/match.zig": 'const fuzz = @import("../core/regex/regex_fuzz.zig");\n'})
+        result = repo.check("hooks")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/hooks/match.zig:1:@import("../core/regex/regex_fuzz.zig")', result.stderr)
+
+        # regex.zig itself may not pull in non-std imports or perform I/O.
+        repo.write({
+            "src/hooks/match.zig": 'const regex = @import("../core/regex/regex.zig");\n',
+            "src/core/regex/regex.zig": 'const std = @import("std");\nconst other = @import("../shared/io.zig");\n',
+            "src/core/shared/io.zig": "",
+        })
+        result = repo.check("hooks")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/core/regex/regex.zig:2:@import("../shared/io.zig")', result.stderr)
+
+        repo.write({
+            "src/core/regex/regex.zig": 'const std = @import("std");\nfn f() void {\n    std.debug.print("x", .{});\n}\n',
+        })
+        result = repo.check("hooks")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/core/regex/regex.zig:3:     std.debug.print("x", .{});', result.stderr)
 
 
 class NoReachTests(unittest.TestCase):

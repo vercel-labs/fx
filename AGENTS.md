@@ -102,7 +102,9 @@ Key rules:
 
 * `src/core/tool_bridge/` owns the bridge that lets a command run by fx's shell tools call back into its session, now for `fx mcp call`: the core that `tests/tla/mcp_call/spec/McpCall.tla` models (`core.zig`), the wire format (`wire.zig`), the per-session Unix socket server (`bridge.zig`), and the handler interface a session hands in (`capability.zig`). The `fx mcp call` client stays in `src/core/mcp_host/mcp_call_client.zig`. Outside code imports only its front door, `tool_bridge.zig`, and the module imports only the standard library, its own files, shared basics, the JSON depth limits, `command_runner.zig`, the `child_env` front door, whose names its variables use, and the client that `bridge.zig`'s tests drive. `scripts/check-tool-bridge-boundary.sh` enforces this in CI.
 
-* `src/hooks/` is the hooks engine. It parses hook files, matches hooks to fx events, runs them through its host, and merges their answers into one outcome. Its files import only `std` and each other, the host passes in every service through `src/hooks/host.zig`, and outside code imports only its front door, `hooks.zig`. `scripts/check-hooks-boundary.sh` enforces this in CI.
+* `src/core/regex/` owns fx's linear-time regular expression compiler and matcher (`regex.zig`). Its front door imports only `std`, allocates nothing per match, performs no I/O, and keeps no global state.
+
+* `src/hooks/` is the hooks engine. It parses hook files, matches hooks to fx events, runs them through its host, and merges their answers into one outcome. Its files import only `std`, each other, and the `std`-only regex front door (`src/core/regex/regex.zig`), the host passes in every service through `src/hooks/host.zig`, and outside code imports only its front door, `hooks.zig`. `scripts/check-hooks-boundary.sh` enforces this in CI.
 
 * `src/tools/` owns built-in tool implementations. Generic tool contracts and dispatch live in `src/core/tooling/`. Default tool specs are centralized in `src/core/tooling/tool_specs.zig` or `src/builtins/tools.zig`, not in individual tool files.
 
