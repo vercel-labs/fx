@@ -1058,7 +1058,7 @@ test "only a command that runs on this machine reaches the fx mcp call bridge" {
 fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Registration {
     if (comptime !mcp_call_bridge.supported) return null;
     const agent = ctx.mcp_call_agent orelse return null;
-    return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context) catch |err| {
+    return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context, ctx.program_identity.session_id) catch |err| {
         debug_trace.logf("mcp-call", "shell call not registered with the bridge err={s}", .{@errorName(err)});
         return null;
     };

@@ -533,6 +533,13 @@
       "find": "    state.owners[index] = null;\n    abandonWhere(state, &out, owner);",
       "replace": "    _ = index;\n    abandonWhere(state, &out, owner);",
       "expect": "CommandEndRevokes"
+    },
+    {
+      "id": "C32",
+      "breaks": "A command forgets the session it was added in, so every command seems to run in the first chat.",
+      "find": "            slot.* = .{ .id = owner, .token = token, .agent = agent, .session = session };",
+      "replace": "            _ = session;\n            slot.* = .{ .id = owner, .token = token, .agent = agent, .session = main_session };",
+      "expect": "ConformsToSpec"
     }
   ]
 }
