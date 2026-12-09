@@ -8784,15 +8784,16 @@ fn endsTurnUnfinished(events: []const sm.Event) bool {
 
 /// The request of a log's newest turn when a crash, a closed window, or an
 /// upgrade's restart stopped it, read back from its end: what
-/// `Session.interruptedRequest` resumes in an open session, and what
+/// `Session.interruptedRequest` resumes in an open session, what
 /// `Store.childTurnStoppedByFx` reads of a child's log before anything opens
-/// it. A newest turn still open reads as the open's repair ends it (D1):
+/// it, and what plain fx's hint points at (`hasInterruptedTurn`). A newest turn still open reads as the open's repair ends it (D1):
 /// cancelled when it carries the cancel's mark, which nothing resumes, and
 /// crashed otherwise (`session_manager` `endReason`). Turns closed as
 /// superseded after it, such as a continuation that failed
 /// (`endFailedContinuation`), are passed over, since readers drop them
 /// whole. Null when the newest turn did not stop that way, completed, or has
-/// no prompt. Each page goes back to `alloc` before the next.
+/// no prompt, and `error.InvalidSessionFormat` when a damaged line hides
+/// part of the turn. Each page goes back to `alloc` before the next.
 fn readStoppedTurn(src: Source, alloc: Allocator) !?Session.InterruptedRequest {
     var scan: StoppedTurnScan = .{};
     var from: sm.From = .end;
@@ -8806,6 +8807,12 @@ fn readStoppedTurn(src: Source, alloc: Allocator) !?Session.InterruptedRequest {
                 .read => return scan.result(src.id),
                 .none => return null,
             }
+        }
+        // A damaged line hides the rest of the turn, such as its cancel's
+        // mark: the session is damaged, which a resume refuses (D39).
+        if (page.damaged) {
+            debug_trace.logf("session", "event=sessions_v2_stopped_turn_unreadable session={s} reason=damaged_line", .{src.id});
+            return error.InvalidSessionFormat;
         }
         from = .{ .at = page.next orelse break };
     }
@@ -8863,8 +8870,13 @@ const StoppedTurnScan = struct {
             .turn_committed, .turn_started, .turn_cancelling => return .none,
             // The newest turn is still open, and the open's repair ends it
             // as a crash; its cancel's mark, read later, would end it
-            // cancelled.
+            // cancelled. A failed continuation's mark passes it over, as
+            // once the repair ended it (`beforeEnd`).
             .item => |piece| {
+                if (std.mem.eql(u8, piece.type, superseded_type)) {
+                    scan.passing = piece.turn;
+                    return .more;
+                }
                 scan.stopped = .{ .turn = piece.turn, .reason = .crash };
                 return null;
             },
@@ -11661,6 +11673,56 @@ test "an unfinished newest turn is interrupted unless another fx has the session
     try testing.expect(!hasInterruptedTurn(&t.store, testing.allocator, "/w"));
 }
 
+/// Flips one byte inside the first log line of session `id` that holds
+/// `marker`, so the line no longer matches its checksum.
+fn damageLineWith(t: *TestHome, id: []const u8, marker: []const u8) !void {
+    const io = io_mod.getIo();
+    const path = try testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{id});
+    defer testing.allocator.free(path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, path, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(bytes);
+    const at = std.mem.find(u8, bytes, marker) orelse return error.TestUnexpectedResult;
+    bytes[at] ^= 0x01;
+    try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+}
+
+test "a line damaged inside the newest turn points plain fx at nothing and continues no subagent" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/damaged", .app, testSeed(&model));
+    // The cancel's mark sits behind the damaged line, so the lines after it
+    // alone would read as a turn that a close stopped.
+    const hidden: sm.Event = .{ .item = .{ .type = model_recovery_type, .data = "{\"x\":\"DAMAGE_ME\"}" } };
+    const closing: sm.Event = .{ .item = .{ .type = closing_type, .data = "{}" } };
+    _ = try s.handle.append(&.{ .turn_started, .turn_cancelling, hidden, try userItem(arena.allocator()), closing });
+    const id = try crashForId(s);
+    defer testing.allocator.free(id);
+    try damageLineWith(&t, id, "DAMAGE_ME");
+    try testing.expect(!hasInterruptedTurn(&t.store, testing.allocator, "/damaged"));
+    try testing.expectError(error.InvalidSessionFormat, t.store.childTurnStoppedByFx(testing.allocator, id));
+}
+
+test "a turn longer than a page of the log reads as stopped by fx as a short one does" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var events: std.ArrayList(sm.Event) = .empty;
+    try events.appendSlice(a, &.{ .turn_started, try userItem(a), .{ .item = .{ .type = closing_type, .data = "{}" } } });
+    // Statuses the scan reads past, more than one page of them.
+    for (0..replay_page_lines + 10) |_| try events.append(a, .{ .item = .{ .type = model_recovery_type, .data = "{}" } });
+    const id = "1786460757753-long-closed-turn";
+    try importOpenTurn(&t, id, events.items);
+    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(try resumeFindsFxStop(&t, id));
+}
+
 test "plain fx points at an interrupted turn exactly when a resume finds its request" {
     var t: TestHome = undefined;
     try t.init();
@@ -12012,6 +12074,9 @@ test "a child's turn reads as stopped by fx exactly when its resume finds the re
         .{ .id = "1786460757753-ended-closed", .events = &.{ .turn_started, user, try recordItem(a, false), .{ .turn_interrupted = .closed } }, .stopped = true },
         // A failed continuation's turn is passed over, as readers drop it.
         .{ .id = "1786460757753-superseded-after-close", .events = &.{ .turn_started, user, closing, .{ .turn_interrupted = .crash }, .turn_started, superseded, .{ .turn_interrupted = .failed } }, .stopped = true },
+        // The same, with fx dead before the failed continuation's end
+        // landed: the repair ends it, and it is still passed over.
+        .{ .id = "1786460757753-open-superseded-after-close", .events = &.{ .turn_started, user, closing, .{ .turn_interrupted = .crash }, .turn_started, superseded }, .stopped = true },
     };
     for (cases) |case| {
         errdefer std.debug.print("case {s}\n", .{case.id});
