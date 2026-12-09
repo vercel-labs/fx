@@ -9616,6 +9616,39 @@ fn expectShownText(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) !void
     return error.TestExpectedShownText;
 }
 
+test "processQueuedPrompt starts the notice of an unreadable tool call on a line of its own after open text" {
+    const alloc = std.testing.allocator;
+    const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};
+    const malformed: FakeCompletion = .{
+        .chunks = &.{"Let me read it."},
+        .content = "Let me read it.",
+        .tool_calls = &failed,
+        .finish_reason = .provider_error,
+        .finish_reason_raw = "MALFORMED_FUNCTION_CALL",
+    };
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, notice: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "the notice that asks again", .notice = "Asking it to try again.", .replies = &.{ malformed, .{ .content = "Read it." } } },
+        .{ .name = "the notice that ends the turn", .notice = "could not be read 3 times in a row", .replies = &.{ malformed, malformed, malformed } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var gateway = FakeGateway.init(alloc, case.replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        const notice_at = for (hooks.texts.items, 0..) |text, index| {
+            if (std.mem.find(u8, text, case.notice) != null) break index;
+        } else return error.TestExpectedShownText;
+        try std.testing.expect(notice_at > 0);
+        try std.testing.expectEqualStrings("\n", hooks.texts.items[notice_at - 1]);
+    }
+}
+
 test "processQueuedPrompt answers a malformed tool call at once with feedback and tools, then runs the next call" {
     const alloc = std.testing.allocator;
     const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};
