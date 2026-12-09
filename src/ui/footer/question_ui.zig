@@ -6,7 +6,7 @@ const types = @import("../../core/shared/types.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
 const question_freeform_layout = @import("question_freeform_layout.zig");
-const unicode_classes = @import("../../core/agent/presentation/unicode_classes.zig");
+const unicode_classes = @import("../../core/shared/unicode_classes.zig");
 
 const markdown_document = render_engine.markdown_document;
 const question_resolution = render_engine.question_resolution;
