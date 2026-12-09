@@ -23,11 +23,13 @@ var marking: std.atomic.Value(bool) = .init(false);
 /// The close began to stop every process fx started, after its save.
 var processes_stopped: std.atomic.Value(bool) = .init(false);
 
-/// The awake-clock time, in milliseconds, by which fx must end, or 0 while
-/// no exit or close set one. Every wait of the close takes at most what is
-/// left of it, so the whole exit keeps one budget
-/// (`tests/tla/tui_close/TuiClose.tla` ExitWithinBudget).
-var end_deadline_ms: std.atomic.Value(i64) = .init(0);
+/// The low 32 bits of the awake-clock time, in milliseconds, by which fx
+/// must end, or 0 while no exit or close set one. Every wait of the close
+/// takes at most what is left of it, so the whole exit keeps one budget
+/// (`tests/tla/tui_close/TuiClose.tla` ExitWithinBudget). It keeps 32 bits
+/// because wasm32 has no 64-bit atomics; a deadline is seconds away, so the
+/// awake clock gives back the high bits (`deadlineFromLow`).
+var end_deadline_low: std.atomic.Value(u32) = .init(0);
 
 /// Set on the thread that runs the close: the closer thread, or the thread
 /// that closes on a hang-up or the end of input.
@@ -105,13 +107,31 @@ pub fn holdWhileClosing(what: []const u8) void {
 /// stands: a close signal during an exit keeps the exit's. Returns the
 /// deadline that stands.
 pub fn setEndDeadline(deadline_ms: i64) i64 {
-    return end_deadline_ms.cmpxchgStrong(0, deadline_ms, .seq_cst, .seq_cst) orelse deadline_ms;
+    const low = deadlineLow(deadline_ms);
+    const stands = end_deadline_low.cmpxchgStrong(0, low, .seq_cst, .seq_cst) orelse return deadline_ms;
+    return deadlineFromLow(stands, io_mod.awakeMilliTimestamp());
 }
 
 /// The deadline that `setEndDeadline` set, or null before one was set.
 pub fn endDeadline() ?i64 {
-    const deadline = end_deadline_ms.load(.seq_cst);
-    return if (deadline == 0) null else deadline;
+    const low = end_deadline_low.load(.seq_cst);
+    if (low == 0) return null;
+    return deadlineFromLow(low, io_mod.awakeMilliTimestamp());
+}
+
+/// The low 32 bits of `deadline_ms`, never 0, which means no deadline: a
+/// deadline whose low bits are 0 is kept 1 ms early.
+fn deadlineLow(deadline_ms: i64) u32 {
+    const low: u32 = @truncate(@as(u64, @bitCast(deadline_ms)));
+    return if (low == 0) std.math.maxInt(u32) else low;
+}
+
+/// The whole deadline whose low 32 bits are `low`: the time nearest `now_ms`
+/// with those bits. It is right while the deadline is within 24 days of now.
+fn deadlineFromLow(low: u32, now_ms: i64) i64 {
+    const now_low: u32 = @truncate(@as(u64, @bitCast(now_ms)));
+    const ahead: i32 = @bitCast(low -% now_low);
+    return now_ms + ahead;
 }
 
 /// How long a wait of the close may last: its own `bound_ms`, or what is
@@ -127,7 +147,7 @@ pub fn waitWithin(bound_ms: u64) u64 {
 pub fn resetForTest() void {
     if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     runs_close = false;
-    end_deadline_ms.store(0, .seq_cst);
+    end_deadline_low.store(0, .seq_cst);
     closing.store(false, .seq_cst);
     marking.store(false, .seq_cst);
     processes_stopped.store(false, .seq_cst);
@@ -187,4 +207,21 @@ test "a close's wait takes its own bound until the end's deadline leaves less" {
     resetForTest();
     _ = setEndDeadline(now - 1);
     try std.testing.expectEqual(@as(u64, 0), waitWithin(1_000));
+}
+
+test "a deadline kept in 32 bits reads back whole, also across a wrap of the low bits" {
+    const wrap: i64 = 1 << 32;
+    const cases = [_]struct { deadline: i64, now: i64 }{
+        .{ .deadline = 5_000, .now = 3_000 },
+        .{ .deadline = 3_000, .now = 5_000 },
+        .{ .deadline = wrap + 400, .now = wrap - 1_600 },
+        .{ .deadline = wrap - 400, .now = wrap + 1_600 },
+        .{ .deadline = 7 * wrap + 123, .now = 7 * wrap + 123 },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.deadline, deadlineFromLow(deadlineLow(case.deadline), case.now));
+    }
+    // Low bits of 0 mean no deadline, so such a deadline is kept 1 ms early.
+    try std.testing.expect(deadlineLow(3 * wrap) != 0);
+    try std.testing.expectEqual(3 * wrap - 1, deadlineFromLow(deadlineLow(3 * wrap), 3 * wrap - 2_000));
 }
