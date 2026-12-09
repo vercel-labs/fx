@@ -31,6 +31,7 @@ import dataclasses
 import hashlib
 import json
 import math
+import os
 import pathlib
 import re
 import struct
@@ -182,9 +183,7 @@ def classify(outcome: Outcome, test: str, *, ran: bool) -> str:
     comes from Zig 0.17's build runner (`lib/compiler/Maker/Step/Run.zig`,
     `FuzzTestRunner.listen`), which stops reading the test process once its
     stderr ends, so the message that names the test can be left unread when
-    the process exits right after it sends it, as a one-iteration run can. A
-    test that returns before it fuzzes leaves the same empty report, but runs
-    nothing."""
+    the process exits right after it sends it, as a one-iteration run can."""
     if outcome.returncode is None:
         return STATUS_HANG
     lines = outcome.output.splitlines()
@@ -200,6 +199,14 @@ def classify(outcome: Outcome, test: str, *, ran: bool) -> str:
     if not entries and REPORT_HEADER in lines:
         return STATUS_OK
     return STATUS_MISSING_TEST
+
+
+def _local_cache(root: pathlib.Path) -> pathlib.Path:
+    """The local cache of `zig build` run in `root`: ZIG_LOCAL_CACHE_DIR,
+    read from `root` when it is relative, as the build reads it, or else
+    `root/.zig-cache`."""
+    folder = os.environ.get("ZIG_LOCAL_CACHE_DIR")
+    return root / folder if folder else root / ".zig-cache"
 
 
 def run_counts(cache: pathlib.Path) -> dict[str, int]:
@@ -230,7 +237,7 @@ def fuzz_run(
     """Runs `zig build fuzz` on `target` and classifies how it ended. The
     test ran when a coverage file's run count grew while it ran: the test
     process writes that count, and the build runner can lose its report."""
-    cache = root / ".zig-cache"
+    cache = _local_cache(root)
     before = run_counts(cache)
     outcome = runner(fuzz_command(target.name, iterations, optimize=optimize), root, timeout)
     ran = any(count > before.get(name, 0) for name, count in run_counts(cache).items())
@@ -352,7 +359,7 @@ def fuzz_target(
     does not end cleanly, then writes `fuzz.log`, `result.json`, and any
     confirmed reproducer to `out_dir`. Returns the result."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    cache = root / ".zig-cache"
+    cache = _local_cache(root)
     clear_fuzzer_inputs(cache)
     deadline = clock() + budget
     log: list[str] = []

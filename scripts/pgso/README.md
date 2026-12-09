@@ -149,7 +149,7 @@ After each outliner run, `ir_size.py dropped-outputs` lists the outlined
 functions with a block nothing branches to and the functions that call them.
 Those callers are marked `nooutline`, as startup functions are, which also
 keeps the machine outliner out of them, and the outliner runs again on the
-same input. After four rounds, `check-outlined` fails the run on any that
+same input. After eight rounds, `check-outlined` fails the run on any that
 remain. `outline-rounds-*.json` in the logs directory records each round's
 outlined functions, the functions it found, and the callers it excluded.
 This is [llvm/llvm-project#239126](https://github.com/llvm/llvm-project/issues/239126).

@@ -50,7 +50,8 @@ ACP_SESSIONS = "src/acp/sessions.zig"
 ACP_SERVER = "src/acp/server.zig"
 LIBFX_TYPES = "sdk/types/libfx.d.cts"
 DOCTOR_AREAS = "src/core/cli/doctor_areas.zig"
-DOCTOR_AREA_ENUM = re.compile(r"pub const Area = enum \{(?P<body>[^}]*)\}")
+DOCTOR_AREA_ENUM = re.compile(r"^pub const Area = enum \{$", re.MULTILINE)
+DOCTOR_AREA_FIELD = re.compile(r"(?P<name>[a-z_][a-z0-9_]*),")
 DOCTOR_MENTION = re.compile(r"fx doctor(?P<after>.?)(?P<word>[a-z]*)")
 
 JOBS = {
@@ -169,6 +170,27 @@ def non_test_lines(path: str, text: str) -> list[Line]:
     return lines
 
 
+def doctor_area_names(text: str) -> list[str]:
+    """The fields of `pub const Area = enum {` in src/core/cli/doctor_areas.zig:
+    one `name,` per line, each with an optional comment, up to the first line
+    that is not a field, such as its first method."""
+    found = DOCTOR_AREA_ENUM.search(text)
+    if found is None:
+        raise ShapeSourceError(f"{DOCTOR_AREAS} no longer declares pub const Area = enum {{...}}")
+    names: list[str] = []
+    for raw in text[found.end():].splitlines():
+        code = code_part(raw).strip()
+        if not code:
+            continue
+        field = DOCTOR_AREA_FIELD.fullmatch(code)
+        if field is None:
+            break
+        names.append(field.group("name"))
+    if not names:
+        raise ShapeSourceError(f"{DOCTOR_AREAS} declares no field in pub const Area = enum {{...}}")
+    return names
+
+
 def compared_flags(text: str, constants: dict[str, str]) -> list[str]:
     """The flag literals a line compares with an argument, in either order or
     through a named constant."""
@@ -271,10 +293,7 @@ class Checker:
         finds the problem, because a bare fx doctor checks nothing. Only the
         report's title, "fx doctor", and its error prefix, "fx doctor:", stand
         alone."""
-        found = DOCTOR_AREA_ENUM.search(zig_text.read(self.root / DOCTOR_AREAS))
-        if found is None:
-            raise ShapeSourceError(f"{DOCTOR_AREAS} no longer declares pub const Area = enum {{...}}")
-        areas = {name.strip() for name in found.group("body").split(",") if name.strip()}
+        areas = set(doctor_area_names(zig_text.read(self.root / DOCTOR_AREAS)))
         for source in sorted((self.root / "src").rglob("*.zig")):
             path = source.relative_to(self.root).as_posix()
             if path == DOCTOR_AREAS:

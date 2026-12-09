@@ -1,10 +1,71 @@
 from __future__ import annotations
 
 import pathlib
+import re
 import tempfile
 import unittest
 
 from scripts.tests.workflow_text import comment_out, has_line, workflow_files, workflow_jobs
+
+
+def named_script_tests(workflow: str) -> set[str]:
+    """The scripts.tests modules that `workflow` names outside a comment. A
+    comment starts at a "#" at the line's start or after whitespace, in YAML
+    and in the shell of a run step alike."""
+    named: set[str] = set()
+    for line in workflow.splitlines():
+        code = re.split(r"(?:^|\s)#", line, maxsplit=1)[0]
+        named.update(re.findall(r"\bscripts\.tests\.(test_\w+)", code))
+    return named
+
+
+def named_benchmark_tests(workflow: str) -> set[str]:
+    """The benchmarks.*_test modules that `workflow` names outside a comment,
+    with the same comment rule as named_script_tests."""
+    named: set[str] = set()
+    for line in workflow.splitlines():
+        code = re.split(r"(?:^|\s)#", line, maxsplit=1)[0]
+        named.update(re.findall(r"\bbenchmarks\.(\w+_test)\b", code))
+    return named
+
+
+class ScriptTestsInCiTests(unittest.TestCase):
+    def test_every_benchmark_test_module_runs_in_a_workflow(self) -> None:
+        # The deep review of #5025: benchmarks/check_budgets_test.py was in
+        # no workflow, the same gap as scripts.tests.test_process_state.
+        named = set()
+        for workflow in workflow_files():
+            named |= named_benchmark_tests(workflow.read_text(encoding="utf-8"))
+        benchmarks = pathlib.Path(__file__).resolve().parents[2] / "benchmarks"
+        modules = {path.stem for path in benchmarks.glob("*_test.py")}
+        self.assertEqual([], sorted(modules - named))
+        self.assertEqual({"test_a_test"}, named_benchmark_tests("run: python3 -m unittest benchmarks.test_a_test # benchmarks.b_test\n"))
+
+    def test_every_scripts_test_module_runs_in_a_workflow(self) -> None:
+        # The deep review of #5017: the workflows name each module, so a new
+        # scripts/tests/test_*.py that no workflow names never runs in CI.
+        named = set()
+        for workflow in workflow_files():
+            named |= named_script_tests(workflow.read_text(encoding="utf-8"))
+        modules = {path.stem for path in (pathlib.Path(__file__).parent).glob("test_*.py")}
+        self.assertEqual([], sorted(modules - named))
+
+    def test_a_module_named_only_in_a_comment_does_not_count(self) -> None:
+        # The ship gate of #5025: a trailing comment on a run line named a
+        # module that CI does not run.
+        workflow = (
+            "    steps:\n"
+            "      # - run: python3 -m unittest scripts.tests.test_whole_line\n"
+            "      - run: python3 -m unittest scripts.tests.test_a # scripts.tests.test_trailing\n"
+            "      - run: python3 -m unittest scripts.tests.test_b\t# scripts.tests.test_tab\n"
+            "      - name: A block\n"
+            "        run: |\n"
+            "          python3 -m unittest scripts.tests.test_merge_group_base \\\n"
+            "            scripts.tests.test_c\n"
+            "          # python3 -m unittest scripts.tests.test_shell_comment\n"
+            "      - run: python3 -m unittest scripts.tests.test_d#not_a_comment\n"
+        )
+        self.assertEqual({"test_a", "test_b", "test_merge_group_base", "test_c", "test_d"}, named_script_tests(workflow))
 
 
 class HasLineTests(unittest.TestCase):

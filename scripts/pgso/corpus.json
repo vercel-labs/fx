@@ -131,6 +131,7 @@
     {"name": "verify-tui-effort-menu", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-effort-menu.test.ts"], "test_file": "tui-effort-menu.test.ts"},
     {"name": "verify-tui-usage", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-usage.test.ts"], "test_file": "tui-usage.test.ts"},
     {"name": "verify-tui-decision-prompts", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-decision-prompts.test.ts"], "test_file": "tui-decision-prompts.test.ts"},
+    {"name": "verify-tui-control-dir", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-control-dir.test.ts"], "test_file": "tui-control-dir.test.ts"},
     {"name": "verify-poisoned-repository", "argv": ["bun", "test", "--max-concurrency", "1", "./poisoned-repository.test.ts"], "test_file": "poisoned-repository.test.ts"},
     {"name": "verify-tui-file-picker", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-file-picker.test.ts"], "test_file": "tui-file-picker.test.ts"},
     {"name": "verify-tui-host-instances", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-host-instances.test.ts"], "test_file": "tui-host-instances.test.ts"},
@@ -163,6 +164,7 @@
     {"name": "verify-mcp-shared", "argv": ["bun", "test", "--max-concurrency", "1", "./mcp-shared.test.ts"], "test_file": "mcp-shared.test.ts", "requires_tmux": false},
     {"name": "verify-google-provider", "argv": ["bun", "test", "--max-concurrency", "1", "./google-provider.test.ts"], "test_file": "google-provider.test.ts", "requires_tmux": false},
     {"name": "verify-google-sign-in", "argv": ["bun", "test", "--max-concurrency", "1", "./google-sign-in.test.ts"], "test_file": "google-sign-in.test.ts"},
-    {"name": "verify-agent-profile-escalation", "argv": ["bun", "test", "--max-concurrency", "1", "./agent-profile-escalation.test.ts"], "test_file": "agent-profile-escalation.test.ts", "requires_tmux": false}
+    {"name": "verify-agent-profile-escalation", "argv": ["bun", "test", "--max-concurrency", "1", "./agent-profile-escalation.test.ts"], "test_file": "agent-profile-escalation.test.ts", "requires_tmux": false},
+    {"name": "verify-tui-slow-terminal", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-slow-terminal.test.ts"], "test_file": "tui-slow-terminal.test.ts"}
   ]
 }

@@ -134,8 +134,11 @@ function loadInputs(): Inputs {
     const signature = spawnSync("/usr/bin/codesign", ["--verify", "--strict", source], { encoding: "utf8", timeout: 60_000 });
     requireValue(signature.status === 0 && !signature.error, `invalid ${label} signature: ${signature.stderr}`);
   }
+  const head = process.env.GITHUB_SHA ? null : spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8", timeout: 30_000 });
+  // A git that timed out or failed gives no commit, never an empty one.
+  requireValue(head === null || (head.status === 0 && !head.error), `git rev-parse HEAD failed: ${head?.error?.message ?? head?.stderr}`);
   writeFileSync(join(output, "manifest.json"), JSON.stringify({
-    driver_sha: process.env.GITHUB_SHA ?? spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim(),
+    driver_sha: process.env.GITHUB_SHA ?? head!.stdout.trim(),
     driver_digest: digest(readFileSync(import.meta.path)), bun: Bun.version,
     platform: process.platform, arch: process.arch, control, candidate,
     model: FAKE_GATEWAY_MODEL, planned_memory_pairs: 100, planned_timing_pairs: 50, timing_warmup_pairs: 5,

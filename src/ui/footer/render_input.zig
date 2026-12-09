@@ -35,6 +35,7 @@ const transcript_runtime = @import("../transcript/runtime.zig");
 
 const activity_overlay = render_engine.activity_overlay;
 const StreamState = types.StreamState;
+const ActivityBlink = render_request.ActivityBlink;
 const ActivityProjection = activity_runtime.ActivityProjection;
 const InputRuntime = core_input_runtime.Runtime;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
@@ -125,8 +126,24 @@ pub const SessionMenuProjection = struct {
     rest_loading: bool = false,
     /// The session the picker opens, whose row shows it opening.
     opening_id: ?[]const u8 = null,
+    /// The picker asks where the session it opens works (D112).
+    folder_question: ?FolderQuestion = null,
     /// Animation phase of the opening row's loading marker.
     marker_phase: i16 = 0,
+
+    pub const FolderQuestion = struct {
+        /// The folder the session works in, which still exists.
+        folder: []const u8,
+        session_id: []const u8,
+        /// The restart would stop other work here, so the row says what to do.
+        refused: bool = false,
+    };
+
+    /// Whether a row under the list speaks for the selected session: why
+    /// its open failed, or the folder question.
+    pub fn hasFeedback(self: SessionMenuProjection) bool {
+        return self.selection_failure != null or self.folder_question != null;
+    }
 
     pub fn filteredItemCount(self: SessionMenuProjection) usize {
         return session_catalog.filteredCount(self.summaries, self.query);
@@ -402,6 +419,20 @@ pub fn settingsMenuProjection(
     };
 }
 
+/// `/settings` and the model list under its Model row, for the composer
+/// text `text`. While the list is open it owns the search, so the setting
+/// rows list as for an empty one.
+pub fn settingsMenuWithModels(
+    menu: *const settings_catalog.Menu,
+    snapshot: settings_catalog.Snapshot,
+    cache: *const model_cache_runtime.Runtime,
+    text: []const u8,
+) SettingsMenuProjection {
+    var projection = settingsMenuProjection(menu, snapshot, if (cache.menu.active) "" else text);
+    projection.models = modelMenuProjection(cache, text);
+    return projection;
+}
+
 pub fn helpMenuProjection(
     menu: *const command_specs.HelpMenu,
     registry: command_specs.SlashRegistry,
@@ -417,20 +448,22 @@ pub fn helpMenuProjection(
     };
 }
 
-pub fn skillsMenuProjection(skills: *const skill_runtime.Runtime) SkillsMenuProjection {
+/// `text` is the composer text, which holds the menu's search.
+pub fn skillsMenuProjection(skills: *const skill_runtime.Runtime, text: []const u8) SkillsMenuProjection {
     return .{
-        .active = skills.menuVisible(),
+        .active = skills.menuVisible(text),
         .items = skills.items,
         .actual_indices = skills.menu_index.actual_indices.items,
         .index_ready = skills.menu_index_ready,
         .source_filter = skills.menu.source_filter,
         .selected_index = skills.menu.selected_index,
         .window_start = skills.menu.window_start,
-        .query = skills.menu.query(),
+        .query = skills.menu.query(text),
     };
 }
 
-pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime) ModelMenuProjection {
+/// `query` is the menu's search, the composer text.
+pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime, query: []const u8) ModelMenuProjection {
     return .{
         .active = cache.menu.active,
         .load_state = cache.menu.load_state,
@@ -440,7 +473,7 @@ pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime) ModelMenuP
         .provider_index = cache.menu.provider_index,
         .selected_index = cache.menu.selected_index,
         .window_start = cache.menu.window_start,
-        .query = cache.menu.query(),
+        .query = query,
         .token_pass = cache.tokenPassStatus() == .active,
     };
 }
@@ -456,6 +489,10 @@ pub const RenderContext = struct {
     shown_wait: ?wait.Wait = null,
     /// A wait exists that has not lasted its grace yet (`wait.wait_grace_ms`).
     wait_pending: bool = false,
+    /// A wait of fx's own that no agent holds, once it has lasted its grace,
+    /// such as MCP servers connecting at launch. It takes the activity row
+    /// only when nothing else does (`backgroundWaitRow`).
+    background_wait: ?wait.Wait = null,
     completed_assistant_presentation_tail: bool = false,
     // Pacer emitting visible text, including the post-finish tail drain.
     writing_response: bool = false,
@@ -534,6 +571,8 @@ pub const RenderContext = struct {
     mcp_status: []const u8 = "",
     /// The `/hook` command that runs, such as "Running /hook test… Esc twice stops it", shown with the other statuses.
     hook_status: []const u8 = "",
+    /// "Preparing trace…" while a `/trace` job runs, shown with the other statuses.
+    trace_status: []const u8 = "",
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
     /// Hidden subagents working, such as "1 subagent working", shown on the
@@ -1028,6 +1067,9 @@ pub fn frameOwnedActivityProjection(
         const short = if (std.mem.find(u8, ctx.subagent_wait, " · ")) |end| ctx.subagent_wait[0..end] else null;
         return fitStatusLabel(.{ .label = ctx.subagent_wait, .short_label = short, .tone = .live }, shell.layout.cols);
     }
+    if (turn == .none) {
+        if (backgroundWaitRow(ctx)) |shown| return activity_status.waitProjection(buf, shown, ctx.now_ms);
+    }
     return turn;
 }
 
@@ -1059,23 +1101,44 @@ test "a status shows its short form only when the row is narrower than its text"
     try std.testing.expectEqualStrings(thinking.label, fitStatusLabel(no_short, 20).turn_thinking.label);
 }
 
-pub fn frameActivityBlink(ctx: RenderContext) ?bool {
+/// How the activity row's bullet shows in this frame: on the clock of what
+/// holds the row, or with the animation for a row with no clock.
+pub fn frameActivityBlink(ctx: RenderContext) ActivityBlink {
     if (ctx.compaction.operation) |op| {
         if (op.active() and op.visible(ctx.now_ms)) {
-            return activity_status.activityBlinkVisible(activity_status.compactionClock(op), ctx.now_ms);
+            return clockBlink(activity_status.compactionClock(op), ctx.now_ms);
         }
     }
+    // The frame that paints a wait is no animation (`waitHoldsRow`), so the
+    // phase it has is the one the last animated row left: a wait's bullet
+    // stays lit through the grace, then blinks on the wait's own clock.
     switch (waitRow(ctx)) {
-        .named => |shown| return activity_status.activityBlinkVisible(.{ .turn_started_ms = shown.started_ms }, ctx.now_ms),
-        .grace => return null,
         .none => {},
+        .grace => return .lit,
+        .named => |shown| return .of(waitBulletLit(shown, ctx.now_ms)),
     }
     if (subagentWaitShown(ctx)) {
         // No turn clock while idle: blink on the wait's own clock, so each
         // displayed second is one on/off period.
-        return activity_status.activityBlinkVisible(.{ .turn_started_ms = ctx.subagent_wait_since_ms }, ctx.now_ms);
+        return clockBlink(.{ .turn_started_ms = ctx.subagent_wait_since_ms }, ctx.now_ms);
     }
-    return activity_status.activityBlinkVisible(ctx.stream, ctx.now_ms);
+    if (backgroundWaitRow(ctx)) |shown| return .of(waitBulletLit(shown, ctx.now_ms));
+    return clockBlink(ctx.stream, ctx.now_ms);
+}
+
+/// The bullet on `clock`'s turn clock, or with the animation when it times
+/// nothing, such as "waiting on N subagents" after a turn that saved no end
+/// time.
+fn clockBlink(clock: StreamState, now_ms: i64) ActivityBlink {
+    const lit = activity_status.activityBlinkVisible(clock, now_ms) orelse return .animation;
+    return .of(lit);
+}
+
+/// A named wait's bullet: on for the first half of each of its seconds. A
+/// clock that has not started at `now_ms`, such as one read across a step
+/// back of the wall clock, keeps it lit.
+fn waitBulletLit(shown: wait.Wait, now_ms: i64) bool {
+    return activity_status.activityBlinkVisible(.{ .turn_started_ms = shown.started_ms }, now_ms) orelse true;
 }
 
 /// How the waits take the activity row: by name, with only the bullet while
@@ -1110,7 +1173,23 @@ fn waitRow(ctx: RenderContext) WaitRow {
 /// Whether a wait holds the activity row. Such a row changes only on its
 /// beat (`wait.nextChangeMs`), so the frame that paints it is no animation.
 pub fn waitHoldsRow(ctx: RenderContext) bool {
-    return waitRow(ctx) != .none;
+    return waitRow(ctx) != .none or backgroundWaitRow(ctx) != null;
+}
+
+/// fx's own wait (`RenderContext.background_wait`), when the activity row has
+/// nothing else to show: no wait of the agent's, no turn or its last words
+/// still being written, no status a turn left, no compaction, and no
+/// subagent wait. The agent's own work always says more.
+fn backgroundWaitRow(ctx: RenderContext) ?wait.Wait {
+    const shown = ctx.background_wait orelse return null;
+    if (waitRow(ctx) != .none) return null;
+    if (ctx.stream.active or ctx.completed_assistant_presentation_tail or ctx.writing_response) return null;
+    if (ctx.activity != .none) return null;
+    if (ctx.compaction.operation) |op| {
+        if (op.visible(ctx.now_ms)) return null;
+    }
+    if (ctx.subagent_wait.len > 0) return null;
+    return shown;
 }
 
 /// Whether the activity row is the "waiting on N subagents" one: nothing of
@@ -1238,9 +1317,8 @@ test "skillsMenuProjection mirrors runtime menu state" {
     runtime.menu.source_filter = .workspace;
     runtime.menu.selected_index = 1;
     runtime.menu.window_start = 1;
-    runtime.menu.setQuery("work");
 
-    const projection = skillsMenuProjection(&runtime);
+    const projection = skillsMenuProjection(&runtime, "work");
 
     try std.testing.expect(projection.active);
     try std.testing.expectEqual(@as(usize, skills.len), projection.items.len);
@@ -1256,14 +1334,12 @@ test "skillsMenuProjection hides zero-result mentions and preserves command menu
     };
     var runtime: skill_runtime.Runtime = .{ .items = &skills };
 
-    runtime.openMenuWithQuery(.dollar, .{ .start = 0, .end = "$missing".len }, "missing");
-    try std.testing.expect(!skillsMenuProjection(&runtime).active);
+    runtime.openMenuAt(.dollar, .{ .start = 0, .end = "$missing".len }, "$missing");
+    try std.testing.expect(!skillsMenuProjection(&runtime, "$missing").active);
+    try std.testing.expect(skillsMenuProjection(&runtime, "$man").active);
 
-    runtime.menu.setQuery("man");
-    try std.testing.expect(skillsMenuProjection(&runtime).active);
-
-    runtime.openMenuWithQuery(.command, null, "missing");
-    try std.testing.expect(skillsMenuProjection(&runtime).active);
+    runtime.openMenuAt(.command, null, "missing");
+    try std.testing.expect(skillsMenuProjection(&runtime, "missing").active);
 }
 
 test "modelMenuProjection mirrors cache-owned catalog state" {
@@ -1277,7 +1353,7 @@ test "modelMenuProjection mirrors cache-owned catalog state" {
         .failure = .{ .category = .transport, .retryable = true },
     };
 
-    const projection = modelMenuProjection(&cache);
+    const projection = modelMenuProjection(&cache, "");
 
     try std.testing.expectEqual(cache.menu.load_state, projection.load_state);
     try std.testing.expectEqual(cache.menu.catalog_state, projection.catalog_state);
@@ -1368,7 +1444,7 @@ test "frame compaction overrides idle and tool activity but not blocking feedbac
     };
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("• Compacting 0% (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
-    try std.testing.expectEqual(@as(?bool, false), frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.dark, frameActivityBlink(ctx));
     try std.testing.expect(!ctx.stream.active);
     ctx.activity = .{ .tool_slot = .{ .entry_id = 1, .fallback_label = "reading", .active = true, .kind = .read } };
     try std.testing.expectEqualStrings("• Compacting 0% (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
@@ -1410,15 +1486,15 @@ test "an idle agent waiting on its subagents shows a live row that a turn or que
     shell.layout.cols = 0;
     // Without a clock, the frame phase drives the blink.
     ctx.now_ms = 10_000;
-    try std.testing.expectEqual(@as(?bool, null), frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.animation, frameActivityBlink(ctx));
     // With a clock, each of its seconds starts with the bullet on.
     ctx.subagent_wait_since_ms = 10_300;
     ctx.now_ms = 10_500;
-    try std.testing.expectEqual(@as(?bool, true), frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
     ctx.now_ms = 10_900;
-    try std.testing.expectEqual(@as(?bool, false), frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.dark, frameActivityBlink(ctx));
     ctx.now_ms = 11_300;
-    try std.testing.expectEqual(@as(?bool, true), frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
     ctx.subagent_wait_since_ms = 0;
 
     ctx.pending_prompt_activity = true;
@@ -1481,6 +1557,7 @@ test "a waiting prompt's activity row says what it waits for, with seconds, and 
         .{ .name = .reading_keychain, .label = "• Reading saved sign-in (2s)" },
         .{ .name = .refreshing_sign_in, .label = "• Refreshing sign-in (2s)" },
         .{ .name = .switching_provider, .label = "• Switching provider (2s)" },
+        .{ .name = .switching_team, .label = "• Switching team (2s)" },
         .{ .name = .checking_token_pass, .label = "• Checking Token Pass (2s)" },
         .{ .name = .loading_skills, .label = "• Loading skills (2s)" },
         .{ .name = .loading_models, .label = "• Loading models (2s)" },
@@ -1497,9 +1574,9 @@ test "a waiting prompt's activity row says what it waits for, with seconds, and 
     // The wait's bullet blinks on its own clock, so each of its seconds starts with the bullet on.
     ctx.shown_wait = .{ .name = .loading_skills, .started_ms = 10_000 };
     ctx.now_ms = 12_100;
-    try std.testing.expectEqual(@as(?bool, true), frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
     ctx.now_ms = 12_600;
-    try std.testing.expectEqual(@as(?bool, false), frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.dark, frameActivityBlink(ctx));
 
     // The turn's own wait for the model list shows in Thinking's place while the stream runs.
     ctx.pending_prompt_activity = false;
@@ -1530,6 +1607,7 @@ test "a turn that has not sent its first request never says Thinking: its bullet
     const grace = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking;
     try std.testing.expectEqualStrings("•", grace.label);
     try std.testing.expectEqual(ActivityProjection.Tone.live, grace.tone);
+    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
     try std.testing.expect(waitHoldsRow(ctx));
 
     ctx.wait_pending = false;
@@ -1542,6 +1620,36 @@ test "a turn that has not sent its first request never says Thinking: its bullet
     ctx.shown_wait = null;
     try std.testing.expectEqualStrings("• Thinking (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     try std.testing.expect(!waitHoldsRow(ctx));
+}
+
+test "a row a wait holds never leaves its bullet to the animation phase" {
+    // The frame that paints a wait is no animation (`waitHoldsRow`), so the
+    // phase it was given is whatever the last animated row left.
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    const base: RenderContext = .{ .stream = .{}, .has_api_key = true, .model = "gpt-5.1", .input = &input };
+    const now_ms: i64 = 20_000;
+    var rows: [6]RenderContext = @splat(base);
+    // The grace of a prompt that waits to start, after an idle subagent wait.
+    rows[0].pending_prompt_activity = true;
+    rows[0].subagent_wait = "• waiting on 1 subagent · ↓ to view";
+    rows[0].subagent_wait_since_ms = now_ms - 2_300;
+    // The grace of a turn that has sent no request yet.
+    rows[1].stream = .{ .active = true, .turn_started_ms = now_ms - 100 };
+    rows[1].wait_pending = true;
+    // A named wait in the first and the second half of one of its seconds,
+    // one whose clock starts after the frame's, and one with no start.
+    for (rows[2..], [_]i64{ now_ms - 2_100, now_ms - 2_600, now_ms + 500, 0 }) |*row, started_ms| {
+        row.pending_prompt_activity = true;
+        row.shown_wait = .{ .name = .loading_skills, .started_ms = started_ms };
+    }
+    const expected = [_]ActivityBlink{ .lit, .lit, .lit, .dark, .lit, .lit };
+    for (rows, expected) |row, blink| {
+        var ctx = row;
+        ctx.now_ms = now_ms;
+        try std.testing.expect(waitHoldsRow(ctx));
+        try std.testing.expectEqual(blink, frameActivityBlink(ctx));
+    }
 }
 
 test "a running turn's own status keeps the row while it waits for the model list, and a waiting prompt's wait replaces a leftover status" {
@@ -1562,7 +1670,7 @@ test "a running turn's own status keeps the row while it waits for the model lis
     };
     // The retry's own row says more than the wait, so it stays, and its bullet keeps the turn's clock.
     try std.testing.expectEqualStrings(retrying.label, frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
-    try std.testing.expectEqual(activity_status.activityBlinkVisible(ctx.stream, ctx.now_ms), frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.of(activity_status.activityBlinkVisible(ctx.stream, ctx.now_ms).?), frameActivityBlink(ctx));
     try std.testing.expect(!waitHoldsRow(ctx));
 
     // No turn runs: the waiting prompt's wait takes the row from a status the last turn left.
@@ -1571,6 +1679,67 @@ test "a running turn's own status keeps the row while it waits for the model lis
     ctx.activity = .{ .turn_thinking = .{ .label = "⚠ Blocked by the content filter", .tone = .danger } };
     ctx.shown_wait = .{ .name = .loading_skills, .started_ms = 18_000 };
     try std.testing.expectEqualStrings("• Loading skills (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+}
+
+test "MCP servers that connect show on an otherwise empty activity row, and the agent's own work takes it first" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    var buf: [128]u8 = undefined;
+    const connecting: wait.Wait = .{ .name = .connecting_mcp, .started_ms = 18_000, .count = 1 };
+    var ctx: RenderContext = .{
+        .stream = .{},
+        .background_wait = connecting,
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+        .now_ms = 20_000,
+    };
+    // Nothing else holds the row: the wait's words, with its seconds and its own blink.
+    const row = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking;
+    try std.testing.expectEqualStrings("• Connecting 1 MCP server (2s)", row.label);
+    try std.testing.expectEqual(ActivityProjection.Tone.live, row.tone);
+    try std.testing.expect(waitHoldsRow(ctx));
+    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
+    ctx.now_ms = 20_600;
+    try std.testing.expectEqual(ActivityBlink.dark, frameActivityBlink(ctx));
+    ctx.now_ms = 20_000;
+    ctx.background_wait = .{ .name = .connecting_mcp, .started_ms = 18_000, .count = 3 };
+    try std.testing.expectEqualStrings("• Connecting 3 MCP servers (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    ctx.background_wait = connecting;
+
+    // A turn that runs says Thinking: the model works, whatever connects.
+    var turn = ctx;
+    turn.stream = .{ .active = true, .turn_started_ms = 19_000 };
+    try std.testing.expectEqualStrings("• Thinking (1s)", frameOwnedActivityProjection(&buf, &shell, turn, null).turn_thinking.label);
+    try std.testing.expect(!waitHoldsRow(turn));
+    // A prompt that waits names its own wait, and only its bullet in its grace.
+    var prompt = ctx;
+    prompt.pending_prompt_activity = true;
+    prompt.shown_wait = .{ .name = .loading_skills, .started_ms = 19_000 };
+    try std.testing.expectEqualStrings("• Loading skills (1s)", frameOwnedActivityProjection(&buf, &shell, prompt, null).turn_thinking.label);
+    prompt.shown_wait = null;
+    prompt.wait_pending = true;
+    try std.testing.expectEqualStrings("•", frameOwnedActivityProjection(&buf, &shell, prompt, null).turn_thinking.label);
+    // A status the last turn left, the last words still being written, and a subagent wait keep the row.
+    var status = ctx;
+    status.activity = .{ .turn_thinking = .{ .label = "⚠ Blocked by the content filter", .tone = .danger } };
+    try std.testing.expectEqualStrings("⚠ Blocked by the content filter", frameOwnedActivityProjection(&buf, &shell, status, null).turn_thinking.label);
+    var writing = ctx;
+    writing.writing_response = true;
+    try std.testing.expect(backgroundWaitRow(writing) == null);
+    var subagents = ctx;
+    subagents.subagent_wait = "• waiting on 1 subagent · ↓ to view";
+    try std.testing.expectEqualStrings("• waiting on 1 subagent · ↓ to view", frameOwnedActivityProjection(&buf, &shell, subagents, null).turn_thinking.label);
+    // A question takes the footer.
+    var question = ctx;
+    question.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
+    try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, question, null) == .none);
+    // With no server connecting, the row is empty.
+    ctx.background_wait = null;
+    try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, ctx, null) == .none);
+    try std.testing.expect(!waitHoldsRow(ctx));
 }
 
 test "frame-owned activity renders the thinking elapsed counter from the frame clock" {

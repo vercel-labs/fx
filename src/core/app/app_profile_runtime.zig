@@ -383,12 +383,23 @@ pub fn Runtime(comptime App: type) type {
 
         /// After startup has read the user's permission mode, applies the
         /// profile's own for this session. A profile without one keeps the
-        /// user's. Reports the launch profile here, because startup is what
-        /// turns tracing on.
+        /// user's, and a mode the launch named (`--ask`, `--permission-mode`)
+        /// wins over the profile's, so a profile, also one a resumed session
+        /// restores, never widens what the person chose. Reports the launch
+        /// profile here, because startup is what turns tracing on.
         pub fn applyLaunchMode(app: *App) !void {
             try reportProfile(app, &app.main_agent, "main");
             const permission = app_permission_runtime.Runtime(App);
-            permission.initMode(app, &app.main_agent, profileMode(&app.main_agent, "main", permission.modeOf(app, &app.main_agent)));
+            const profile_mode = profileMode(&app.main_agent, "main", permission.modeOf(app, &app.main_agent));
+            permission.initMode(app, &app.main_agent, launchModeOver(app, profile_mode));
+        }
+
+        /// The launch's own permission mode when it named one, else `profile_mode`.
+        fn launchModeOver(app: *App, profile_mode: types.PermissionMode) types.PermissionMode {
+            if (comptime !@hasField(App, "launch_permission_override")) return profile_mode;
+            const explicit = app.launch_permission_override orelse return profile_mode;
+            if (explicit != profile_mode) debug_trace.eventf("profile", "profile_mode_launch_wins", .{}, "profile={s} launch={s}", .{ @tagName(profile_mode), @tagName(explicit) });
+            return explicit;
         }
 
         /// The permission mode `agent`'s profile gives it over `parent`, the

@@ -27,6 +27,7 @@ import {
 import {
   assertPaneContains,
   assertSingleFooter,
+  catalogMenuShown,
 } from "./tui-render-assertions";
 
 const HAS_TMUX = tmuxAvailable();
@@ -1439,6 +1440,82 @@ tmuxTest(
     const composer = lastComposerLine((await active.capturePaneGrid()).join("\n"));
     expect(composer).toContain("[Image 1]");
     expect(composer).not.toContain("/status");
+    expectCleanStderr();
+    expect(active.isAlive()).toBe(true);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "a menu typed after a pending image searches with an empty query, and its close gives the image back",
+  async () => {
+    testHome = mkdtempSync(join(tmpdir(), "fx-tui-input-"));
+    stderrPath = join(testHome, "stderr.log");
+    writeFileSync(stderrPath, "");
+    mkdirSync(join(testHome, ".fx", "skills", "draft-review"), { recursive: true });
+    writeFileSync(join(testHome, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+    writeFileSync(
+      join(testHome, ".fx", "skills", "draft-review", "SKILL.md"),
+      "---\nname: draft-review\ndescription: Reviews a draft.\n---\nReview the draft.\n",
+    );
+    const localGateway = startFakeGateway(
+      [fakeGatewayFinalText("The image arrived.")],
+      { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] }] },
+    );
+    gateway = localGateway;
+    const active = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        HOME: testHome,
+        AI_GATEWAY_API_KEY: "fake-menu-draft-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: localGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: localGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${localGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+      },
+      width: 100,
+      height: 24,
+      stderrPath,
+    });
+    session = active;
+    await active.waitForComposer(READY_TIMEOUT);
+
+    await typeLiteral(active, `/image ${realpathSync(imageFixture)}`);
+    await active.sendKeys("Enter");
+    await active.waitForPane((pane) => lastComposerLine(pane) === "┃ [Image 1]", READY_TIMEOUT);
+
+    // Each menu searches with the composer. Typed after the image, it opens
+    // with an empty query, so it lists its entries, and the image waits
+    // outside it until the menu closes.
+    const menus: { command: string; open: (pane: string) => boolean }[] = [
+      { command: "/settings", open: (pane) => /Settings [1-9]\d*/.test(pane) },
+      { command: "/mcp", open: (pane) => catalogMenuShown(pane, "MCP servers") },
+      { command: "/skills", open: (pane) => /^skills\s/m.test(pane) && pane.includes("draft-review") },
+      { command: "/resume", open: (pane) => /Sessions \d+/.test(pane) },
+    ];
+    for (const menu of menus) {
+      await typeLiteral(active, menu.command);
+      await active.sendKeys("Enter");
+      const open = await active.waitForPane((pane) => menu.open(pane) && lastComposerLine(pane) === "┃", READY_TIMEOUT);
+      expect(open).not.toContain("No settings found.");
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => !menu.open(pane) && lastComposerLine(pane) === "┃ [Image 1]", READY_TIMEOUT);
+    }
+
+    // The image is still staged, and it goes with the next prompt.
+    await typeLiteral(active, "/images");
+    await active.sendKeys("Enter");
+    await active.waitForPane((pane) => pane.includes("* images: 1 pending"), READY_TIMEOUT);
+    expect(localGateway.requests).toHaveLength(0);
+    await typeLiteral(active, " describe it");
+    await active.sendKeys("Enter");
+    await active.waitForPane((pane) => pane.includes("The image arrived."), READY_TIMEOUT);
+    expect(localGateway.requests).toHaveLength(1);
+    const body = localGateway.requests[0]!.body;
+    expect(body.match(/"type":"file"/g) ?? []).toHaveLength(1);
+    expect(body).toContain("describe it");
     expectCleanStderr();
     expect(active.isAlive()).toBe(true);
   },

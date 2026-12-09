@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -730,6 +731,7 @@ fn commitPreparedPartiallyForTest(
         .committed_cursor_row = transition.materialized.cursor_row,
         .committed_cursor_col = transition.materialized.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(transition.materialized.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 }
@@ -1019,6 +1021,7 @@ fn enterRendererDerivedSemanticRecovery(
         .committed_cursor_row = attempt_prepared.cursor.cursor_row,
         .committed_cursor_col = attempt_prepared.cursor.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(attempt_prepared.cursor.cursor_row, accepted_semantic_rows),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -1586,6 +1589,7 @@ fn consumeUnacceptedSemanticRecoveryRetry(
         .committed_cursor_row = runtime.layout.content_bottom,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(runtime.layout.content_bottom, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     const recovery = runtime.transcriptCommitDiagnostic();
@@ -1595,6 +1599,21 @@ fn consumeUnacceptedSemanticRecoveryRetry(
     );
     try std.testing.expectEqual(@as(u32, 3), recovery.visual_offset);
     try std.testing.expectEqual(@as(u16, 1), recovery.remaining_inline_rows);
+}
+
+/// The cut fx names for a frame the terminal took up to the scroll after
+/// its document append (`terminal_diff.FrameCut`): `scrolled_rows` rows
+/// moved up whole, and no row was written in part. Every partial write
+/// fx commits names a cut; only a shadow that failed to feed names none.
+fn scrollCutForTest(cursor_row: u16, scrolled_rows: u16) render_engine.terminal_diff.FrameCut {
+    return .{
+        .cursor_row = cursor_row,
+        .phase = .after_document_append,
+        .first_row_off_frame = 1,
+        .band_kept_by_paint = true,
+        .scrolled_rows = scrolled_rows,
+        .top_kept_by_frame = true,
+    };
 }
 
 fn enterResizeReflowRecovery(
@@ -1679,6 +1698,7 @@ fn enterResizeReflowRecoveryWithAcceptedRows(
         .committed_cursor_row = 2,
         .committed_cursor_col = 1,
         .shadow_state = shadow_state,
+        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(2, accepted_rows) else null,
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -1768,6 +1788,7 @@ fn consumeRendererRecoveryAttempt(
         .committed_cursor_row = transition.cursor_row,
         .committed_cursor_col = transition.cursor_col,
         .shadow_state = shadow_state,
+        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(transition.cursor_row, committed_inline_rows) else null,
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     return .{
@@ -3492,6 +3513,7 @@ test "uncommitted stable-origin append retries from the materialized source endp
         .committed_cursor_row = stable_prepared.cursor.cursor_row,
         .committed_cursor_col = stable_prepared.cursor.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(stable_prepared.cursor.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -3696,6 +3718,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(first_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -3746,6 +3769,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -3892,6 +3916,7 @@ test "stable origin projection rebase wide to narrow retains debt until exhauste
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -4058,6 +4083,7 @@ test "stable origin projection rebase measured history is not semantic debt" {
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(first_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -5562,6 +5588,7 @@ test "partial transcript transition records exact recovery debt" {
         .committed_cursor_row = 3,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(3, 2),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -5827,6 +5854,7 @@ test "recovery consumes resize reflow before semantic debt across partial result
         .committed_cursor_row = 2,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(2, 2),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -6036,6 +6064,7 @@ test "incompatible recovery source stays on rebase path after partial repaint" {
         .committed_cursor_row = 6,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(6, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -6134,6 +6163,7 @@ test "structured replacement preserves reflow debt and drops old semantic debt" 
         .committed_cursor_row = old_transition.cursor_row,
         .committed_cursor_col = old_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(old_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -6203,6 +6233,7 @@ test "structured replacement preserves reflow debt and drops old semantic debt" 
         .committed_cursor_row = replacement_transition.cursor_row,
         .committed_cursor_col = replacement_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(replacement_transition.cursor_row, 1),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -6254,6 +6285,7 @@ test "structured replacement preserves reflow debt and drops old semantic debt" 
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -6425,6 +6457,7 @@ test "invalid origin partial recovery rebases until complete repaint then append
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(first_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -6479,6 +6512,7 @@ test "invalid origin partial recovery rebases until complete repaint then append
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -6647,6 +6681,76 @@ test "recovery projection paints wrapped partial blank tail from acknowledged en
         &transition,
         "klmno",
     );
+}
+
+/// A recovery that owes one semantic row and whose screen top is on its
+/// progress, as "recovery projection paints wrapped partial blank tail
+/// from acknowledged endpoint" sets it up, then its next frame's source.
+fn enterOneRowRecoveryForTest(runtime: *TranscriptRuntime, alloc: Allocator) !TranscriptPreparationSource {
+    const flow = "abcdefghijklmno\nalpha\n\n";
+    _ = try enterRendererDerivedSemanticRecovery(runtime, alloc, flow, 3, 1, null);
+    runtime.layout = transcriptTestLayout(5, 10, 6);
+    const receipt = &runtime.transcript_commit_state.recovering;
+    try std.testing.expect(receipt.accepted_visual_offset > 0);
+    try std.testing.expectEqual(@as(?u32, receipt.accepted_visual_offset), runtime.transcriptCommitDiagnostic().screen_top);
+    return testSource(alloc, flow, runtime.layout.cols);
+}
+
+test "a recovery whose screen top is on its progress scrolls no row while rows are owed behind it" {
+    // A scroll writes the screen's rows to scrollback after its history, so
+    // with rows owed between the history and the progress, the top row on
+    // the progress is not the row scrollback is owed next.
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(5, 10, 6),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    var source = try enterOneRowRecoveryForTest(&runtime, alloc);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const receipt = &runtime.transcript_commit_state.recovering;
+    receipt.accepted_history_visual_offset = receipt.accepted_visual_offset - 1;
+
+    // A gap that owes nothing, as footer displacement leaves, still lets
+    // the row scroll from the progress.
+    receipt.history_catchup_pending = false;
+    const gap = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expectEqual(@as(u32, 1), gap.semantic_rows);
+    try std.testing.expectEqual(receipt.accepted_visual_offset, gap.source_visual_offset);
+
+    // Rows owed behind the progress: none scrolls, and the frame owes them
+    // behind the live view.
+    receipt.history_catchup_pending = true;
+    const owed = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expectEqual(@as(u32, 0), owed.semantic_rows);
+    try std.testing.expect(owed.history_behind_live_view);
+}
+
+test "a recovery from rows owed behind the live view keeps its view at the frame's target" {
+    // No scroll writes rows owed behind the live view, so the progress need
+    // not fit the area: the view stays at the frame's target, which does.
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(5, 10, 6),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    var source = try enterOneRowRecoveryForTest(&runtime, alloc);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const receipt = &runtime.transcript_commit_state.recovering;
+
+    const progress = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expectEqual(receipt.accepted_visual_offset, progress.source_visual_offset);
+    try std.testing.expect(progress.source_visual_offset != progress.target_visual_offset);
+
+    receipt.history_behind_live_view = true;
+    const behind = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expectEqual(@as(u32, 0), behind.semantic_rows);
+    try std.testing.expectEqual(behind.target_visual_offset, behind.source_visual_offset);
 }
 
 test "recovery projection moves cursor for zero-row trailing newline growth" {
@@ -7033,6 +7137,7 @@ test "committed deferred shrink installs target geometry before recovery stabili
         .committed_cursor_row = 8,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(8, 5),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqualDeep(stable_layout, runtime.committed_frame_layout);
@@ -7187,6 +7292,7 @@ test "recovery forward area movement stabilizes at acknowledged semantic endpoin
         .committed_cursor_row = 6,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(6, 1),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -7236,6 +7342,7 @@ test "recovery forward area movement stabilizes at acknowledged semantic endpoin
         .committed_cursor_row = 6,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(6, 1),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -14418,6 +14525,48 @@ test "an interrupted turn's end names a running call with its own cancelled word
     const named_row = rawEntryBytesForTest(&runtime, runtime.toolActivityRecord(named).?.entry_id);
     try std.testing.expect(std.mem.find(u8, named_row, "Cancelled ./hold.sh") != null);
     try std.testing.expect(std.mem.find(u8, rawEntryBytesForTest(&runtime, unnamed_entry_id), "Tool cancelled") != null);
+}
+
+test "a nameless late streamed start on a cancelled row is traced as ignored" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "ui-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "ui_activity");
+
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+    const id = lifecycleId(1, "streamed");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .cancelled_summary = "Cancelled notes.md",
+    } });
+    try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+    const entry_id = runtime.toolActivityRecord(id).?.entry_id;
+    const shown = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+    defer alloc.free(shown);
+
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .tool_name = null,
+        .activity_kind = .read,
+    } });
+    try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+    debug_trace.shutdown();
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    errdefer std.debug.print("trace:\n{s}\n", .{trace});
+    try std.testing.expect(std.mem.find(u8, trace, "late lifecycle event ignored turn_id=1 kind=provisional") != null);
 }
 
 test "late starts and progress leave a row the cancel key showed cancelled as it is" {

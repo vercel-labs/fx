@@ -115,7 +115,7 @@ A flag or env var for a setting takes the setting's name: `session_titles` gets 
 - **Flag syntax.** `--x value` and `--x=value` both work, a boolean pairs `--x` with `--no-x`, and when flags repeat or conflict the last one wins.
 - **Env vars carry context, not preferences.** To change a setting for one `fx ask` run, use `--config key=value`.
 - **Output.** Results go to stdout and diagnostics to stderr. A command that prints data takes `--json`, and its fields are only added. Exit 0 means success, 1 means the work failed, and 2 means the command line is wrong.
-- **Renames never break users.** The old name keeps working for at least 2 releases and 30 days, with a warning that names its replacement.
+- **Renames never break users.** The old name keeps working for at least 2 releases and 30 days, with a warning that names its replacement. A renamed key in a saved settings file keeps working forever.
 
 [references/rules.md](references/rules.md) has these rules in full, and the rest: experiments, slash commands, precedence, scopes, and error text.
 

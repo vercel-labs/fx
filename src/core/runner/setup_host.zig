@@ -216,6 +216,9 @@ const Parsed = union(enum) {
 pub fn ensureReady(host: *Host, call: Call) std.mem.Allocator.Error!Result {
     while (true) {
         var login = try localLogin(host, call);
+        // The token is a copy on the call's arena, which gives its blocks back
+        // unwiped, and no result holds it (R4.8).
+        defer login.token.wipe(call.arena);
         const first = switch (try arriveResolved(host, call, &login)) {
             .transition => |found| found,
             .done => |result| return result,
@@ -246,6 +249,7 @@ fn needsFlight(decision: setup.Decision) bool {
     };
 }
 
+/// The login's token is a copy on the call's arena; the caller frees it with `Token.wipe`.
 fn localLogin(host: *Host, call: Call) std.mem.Allocator.Error!HostLogin {
     const auth = try vercel.load(call.arena, host.env, host.os, host.files, host.trace, host.clock.unixS());
     return switch (auth) {
@@ -1102,6 +1106,13 @@ const TestEnv = struct {
         self.host.env = .{ .home = self.home_path };
     }
 
+    /// Makes `data` the Vercel CLI's auth.json and the only login source.
+    fn writeAuthJson(self: *TestEnv, data: []const u8) !void {
+        try self.tmp.dir.createDirPath(testing.io, ".local/share/com.vercel.cli");
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = ".local/share/com.vercel.cli/auth.json", .data = data });
+        self.host.env = .{ .home = self.home_path };
+    }
+
     fn call(self: *TestEnv, arena: std.mem.Allocator, repo: []const u8, intent: SetupIntent, key: ?[]const u8, turn: u64, allowed: bool, form: bool) Call {
         return callFor(arena, repo, intent, allowed, key, turn, if (form) self.responder else null, &self.cancel);
     }
@@ -1544,6 +1555,67 @@ test "E5, E6, E14, E15, and terminal-safe outside text hold" {
     try testing.expect(env_evil.scripted.saw_evil);
     try testing.expect(!env_evil.scripted.saw_token);
     try testing.expect(std.mem.find(u8, env_evil.capture.captured(), leak_token) == null);
+}
+
+const wipe_probe = "vca_fake_wipe_probe_3485";
+// The same token with its first letter JSON-escaped: the file's bytes never hold it, only
+// the parse that decodes it and the copy that the setup keeps.
+const wipe_probe_escaped = "\\u0076" ++ wipe_probe[1..];
+
+fn readyAt(result: Result, team_id: []const u8, project_id: []const u8) bool {
+    return switch (result) {
+        .ready => |destination| std.mem.eql(u8, team_id, destination.team_id) and std.mem.eql(u8, project_id, destination.project_id),
+        else => false,
+    };
+}
+
+fn refusedWith(result: Result, text: []const u8) bool {
+    return switch (result) {
+        .refused => |texts| std.mem.eql(u8, text, texts.model),
+        else => false,
+    };
+}
+
+// These run in ReleaseFast too, where a free does not overwrite a block, so a copy of the
+// token that the call's arena gives back unwiped stays in the scanned block (R4.8).
+test "a login read from auth.json leaves no copy of its token in the call's freed arena, plain or escaped" {
+    inline for (.{ wipe_probe, wipe_probe_escaped }) |written| {
+        const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+        const env = try TestEnv.create(testing.allocator, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
+        defer env.destroy();
+        try env.writeAuthJson("{\"token\":\"" ++ written ++ "\",\"expiresAt\":1900000000}");
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_probe };
+        var arena = std.heap.ArenaAllocator.init(scan.allocator());
+        const ready = readyAt(try env.run(arena.allocator(), env.repo_a, "session-a", 5), "team_def", "prj_sandbox");
+        arena.deinit();
+
+        try testing.expect(ready);
+        try scan.expectWiped();
+    }
+}
+
+test "an auth.json that fails its check leaves no copy of its token in the call's freed arena" {
+    const cases = .{
+        .{ "{\"token\":\"" ++ wipe_probe ++ "\",\"expiresAt\":1}", e6_text },
+        .{ "{\"token\":\"" ++ wipe_probe_escaped ++ "\",\"expiresAt\":1}", e6_text },
+        .{ "{\"token\":\"" ++ wipe_probe_escaped ++ "\",\"expiresAt\":\"soon\"}", e5_text },
+        .{ "{\"token\":\"" ++ wipe_probe_escaped ++ "\"", e5_text },
+    };
+    inline for (cases) |case| {
+        const env = try TestEnv.create(testing.allocator, &.{}, &.{});
+        defer env.destroy();
+        try env.writeAuthJson(case[0]);
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_probe };
+        var arena = std.heap.ArenaAllocator.init(scan.allocator());
+        const refused = refusedWith(try env.run(arena.allocator(), env.repo_a, "session-a", 5), case[1]);
+        arena.deinit();
+
+        try testing.expect(refused);
+        try testing.expectEqual(@as(usize, 0), env.server.servedCount());
+        try scan.expectWiped();
+    }
 }
 
 test "unset project goes back to fx-sandbox and asks again, and same effective values make no REST call" {
