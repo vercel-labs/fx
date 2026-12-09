@@ -358,3 +358,27 @@ test "the key byte rule holds on fuzzed pastes" {
 test "the saved key byte inputs fit the fuzz buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").key_bytes, key_bytes_buffer_bytes);
 }
+
+test "leaving the key mode never waits for output a stalled terminal has not read" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const found = try io_mod.tcgetattr(pty.slave);
+    const mode = try Mode.enter(pty.slave, pty.slave);
+    // Nothing reads the master: write until the terminal takes no more, as a
+    // stalled window does.
+    const nonblocking = @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }));
+    const flags = std.c.fcntl(pty.slave, std.c.F.GETFL, @as(c_int, 0));
+    try std.testing.expect(flags >= 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fcntl(pty.slave, std.c.F.SETFL, flags | nonblocking));
+    const chunk: [512]u8 = @splat('x');
+    var queued: usize = 0;
+    while (std.c.write(pty.slave, &chunk, chunk.len) > 0) queued += chunk.len;
+    try std.testing.expect(queued > 0);
+
+    // TCSAFLUSH waited here until something read all of it.
+    mode.leave();
+    const after = try io_mod.tcgetattr(pty.slave);
+    try std.testing.expect(std.mem.eql(u8, std.mem.asBytes(&found), std.mem.asBytes(&after)));
+}

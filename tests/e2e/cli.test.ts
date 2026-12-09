@@ -7971,6 +7971,8 @@ describe("cli: setup", () => {
   // after 8 s. It reports fx's status (128 + the signal when a signal ended
   // it), the mode before the prompt, and whether the mode after fx ended is
   // the one fx found. Cases that type after the prompt wait for its text.
+  // `sigterm_stalled` never starts the output again: the terminal reads
+  // nothing, as a stalled window does.
   const KEY_PROMPT_HELPER = [
     "import fcntl, json, os, select, signal, subprocess, sys, termios, time",
     "fx_bin, cwd, case, key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].encode()",
@@ -7992,9 +7994,10 @@ describe("cli: setup", () => {
     "    time.sleep(0.01)",
     "if case == 'paste': os.write(master, key + b'\\r')",
     "elif case == 'ctrl_c': os.write(master, b'\\x03')",
-    "elif case == 'sigterm': proc.send_signal(signal.SIGTERM)",
+    "elif case in ('sigterm', 'sigterm_stalled'): proc.send_signal(signal.SIGTERM)",
     "elif case == 'sighup': proc.send_signal(signal.SIGHUP)",
-    "termios.tcflow(slave, termios.TCOON)",
+    "acted = time.monotonic()",
+    "if case != 'sigterm_stalled': termios.tcflow(slave, termios.TCOON)",
     "screen = bytearray()",
     "deadline = time.monotonic() + 8.0",
     "after_prompt = {'esc': b'\\x1b', 'arrows': b'\\x1b[A' + key + b'\\x1bOB\\x1b[1;5C\\r', 'control_byte': key[:8] + b'\\x1a' + key[8:] + b'\\r'}.get(case)",
@@ -8008,17 +8011,20 @@ describe("cli: setup", () => {
     "            after_prompt = None",
     "    elif proc.poll() is not None: break",
     "status = proc.poll()",
+    "ended_after_ms = round((time.monotonic() - acted) * 1000) if status is not None else None",
     "if status is None:",
     "    proc.kill()",
     "    proc.wait()",
     "elif status < 0: status = 128 - status",
     "restored = termios.tcgetattr(slave) == found",
-    "print(json.dumps({'mode_before_prompt': mode, 'status': status, 'mode_restored': restored, 'screen': screen.decode('utf-8', 'replace')}))",
+    "termios.tcflow(slave, termios.TCOON)",
+    "print(json.dumps({'mode_before_prompt': mode, 'status': status, 'ended_after_ms': ended_after_ms, 'mode_restored': restored, 'screen': screen.decode('utf-8', 'replace')}))",
   ].join("\n");
 
   type KeyPromptRun = {
     mode_before_prompt: { echo: boolean; line_input: boolean; signal_keys: boolean } | null;
     status: number | null;
+    ended_after_ms: number | null;
     mode_restored: boolean;
     screen: string;
     saved: string | null;
@@ -8100,6 +8106,23 @@ describe("cli: setup", () => {
         TIMEOUT,
       );
     }
+  }
+
+  for (const { provider, key } of KEY_PROMPT_CASES) {
+    test(
+      `fx login ${provider} --api-key puts the terminal back and ends at once when SIGTERM comes while the terminal reads nothing`,
+      async () => {
+        const run = await driveKeyPrompt(provider, "sigterm_stalled", key);
+        expect(run.status).toBe(143);
+        // A restore that waited for the stalled output would hold fx until the
+        // helper's 8 s deadline.
+        expect(run.ended_after_ms).not.toBeNull();
+        expect(run.ended_after_ms!).toBeLessThan(2_000);
+        expect(run.saved).toBeNull();
+        expect(run.mode_restored).toBe(true);
+      },
+      TIMEOUT,
+    );
   }
 
   test(
