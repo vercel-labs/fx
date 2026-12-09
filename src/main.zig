@@ -4824,21 +4824,26 @@ const App = struct {
         }
     }
 
-    /// Handles the bytes a cursor probe forwards. Once one of them ends fx,
-    /// the rest are never handled: traces how many, never the bytes.
+    /// Handles the bytes a cursor probe forwards, and traces the rest once
+    /// one of them ends fx.
     fn handleForwardedProbeInput(self: *App, batch: []const u8) !void {
         for (batch, 0..) |byte, index| {
             try self.handleTerminalInputByte(byte);
             if (self.should_exit) {
-                const dropped = batch.len - index - 1;
-                if (dropped > 0) debug_trace.logf(
-                    "input",
-                    "cursor probe forwarded input dropped bytes={d} reason=quit",
-                    .{dropped},
-                );
+                traceForwardedDropAfterExit("cursor probe", batch.len - index - 1);
                 return;
             }
         }
+    }
+
+    /// Once a forwarded byte ends fx, the rest of its batch is never
+    /// handled: traces how many, never the bytes.
+    fn traceForwardedDropAfterExit(comptime reader: []const u8, dropped: usize) void {
+        if (dropped > 0) debug_trace.logf(
+            "input",
+            reader ++ " forwarded input dropped bytes={d} reason=quit",
+            .{dropped},
+        );
     }
 
     fn handleThemeMonitorByte(self: *App, byte: u8) !void {
@@ -4858,9 +4863,13 @@ const App = struct {
                 self.terminal_input_runtime.terminal_clipboard_reader.noteModeReport(self.alloc, support, now_ms);
             },
             .forward => |forwarded| {
-                for (forwarded.slice()) |forwarded_byte| {
+                const batch = forwarded.slice();
+                for (batch, 0..) |forwarded_byte, index| {
                     try self.handleAfterThemeMonitorByte(forwarded_byte);
-                    if (self.should_exit) return;
+                    if (self.should_exit) {
+                        traceForwardedDropAfterExit("theme monitor", batch.len - index - 1);
+                        return;
+                    }
                 }
             },
         }
@@ -6468,6 +6477,38 @@ test "a held /exit that a deferred byte overflows handles no byte after it" {
 
     try std.testing.expect(app.should_exit);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "a held /exit that the theme monitor's forwarded Esc overflows traces the rest of its batch" {
+    const alloc = std.testing.allocator;
+    var trace_log = try ExitDropTrace.start(alloc, "input");
+    defer trace_log.deinit(alloc);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+    // A cut cursor report waits in the probe, so the next Esc forwards it.
+    for ("\x1b[1") |byte| {
+        try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.feed(byte) == .pending);
+    }
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    // `\x1b[x` is no reply the monitor knows, so it forwards all three bytes
+    // at once, and the Esc first.
+    for ("\x1b[") |byte| try app.handleThemeMonitorByte(byte);
+    try std.testing.expect(!app.should_exit);
+
+    try app.handleThemeMonitorByte('x');
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    const trace = try trace_log.read(alloc);
+    defer alloc.free(trace);
+    // The Esc overflows the probe and its held `/exit` ends fx; the `[` and
+    // the `x` after it are dropped.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "theme monitor forwarded input dropped bytes=2 reason=quit"));
 }
 
 test "active native turn cancels before resize-deferred session handoff" {
