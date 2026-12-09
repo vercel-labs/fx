@@ -6981,7 +6981,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         return fakeGatewayFinalText("BRIDGE_LIVE_DONE");
       },
     ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-    const fx = Bun.spawn([FX_BIN, "ask", "--json", "--full-access", "--no-save", "Run the command."], {
+    const fx = bunSpawnFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
       cwd: root.workspace,
       env: fxChildEnv(fixtureEnv(root, gateway)),
       stdout: "ignore",
@@ -7004,7 +7004,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       // No process of the command holds the file open, so its lock went with fx.
       expect(sharedLockFree(livePath)).toBe(true);
       const startedAt = Date.now();
-      const late = Bun.spawn([FX_BIN, "mcp", "call", TOOL_NAME, '{"text":"late"}'], {
+      const late = bunSpawnFx(["mcp", "call", TOOL_NAME, '{"text":"late"}'], {
         env: fxChildEnv({ FX_MCP_CALL_SOCKET: socketPath, FX_MCP_CALL_TOKEN: token }),
         stdout: "pipe",
         stderr: "pipe",
