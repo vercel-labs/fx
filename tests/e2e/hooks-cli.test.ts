@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
 import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
 import { spawnFx } from "./fx-spawn";
@@ -77,7 +77,7 @@ function startFx(root: Root, args: string[], options: { ignoreInt?: boolean } = 
   if (options.ignoreInt) {
     return nodeSpawn("/bin/sh", ["-c", 'trap "" INT; exec "$0" "$@"', FX_BIN, ...args], {
       cwd: root.workspace,
-      env,
+      env: plainEnv(env),
       stdio: ["ignore", "pipe", "pipe"],
     });
   }

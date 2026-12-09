@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { FX_BIN, fxChildEnv } from '../evals/eval-helpers';
+import { FX_BIN, fxChildEnv, plainEnv } from '../evals/eval-helpers';
 import { runUntilTerminalHangsUp } from './fixtures/pty-hangup';
 import { bunSpawnFx } from "./fx-spawn";
 
@@ -348,7 +348,7 @@ test('FXC-2615: fx slack install exits 141 with empty stdout when its stderr is 
     'print(128 - p.returncode if p.returncode < 0 else p.returncode)',
   ].join('\n');
   const env = slackHangupEnv(home, slackConfigOrigin());
-  const proc = Bun.spawn(['python3', '-c', runner, stdoutPath, FX_BIN, 'slack', 'install'], { cwd: home, env, stdin: 'ignore', stdout: 'pipe', stderr: 'inherit' });
+  const proc = Bun.spawn(['python3', '-c', runner, stdoutPath, FX_BIN, 'slack', 'install'], { cwd: home, env: plainEnv(env), stdin: 'ignore', stdout: 'pipe', stderr: 'inherit' });
   const status = (await new Response(proc.stdout).text()).trim();
   expect(await proc.exited).toBe(0);
   expect(Number(status)).toBe(141);

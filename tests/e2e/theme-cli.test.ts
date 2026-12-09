@@ -4,7 +4,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, plainEnv } from "../evals/eval-helpers";
 import { spawnFxSync } from "./fx-spawn";
 
 const cleanups: Array<() => void> = [];
@@ -137,7 +137,7 @@ describe("fx theme show", () => {
     const r = makeRoot();
     // Node passes only UTF-8 to a child's environment, so sh sets the bytes.
     const env = fxChildEnv({ HOME: r.home, FX_DISABLE_KEYCHAIN: "1", COLORFGBG: undefined, FX_THEME: undefined, FX: FX_BIN });
-    const bad = spawnSync("/bin/sh", ["-c", `FX_THEME="$(printf 'bad\\377\\376')" exec "$FX" theme show --json`], { env, cwd: r.workspace, encoding: "utf8", timeout: 20_000 });
+    const bad = spawnSync("/bin/sh", ["-c", `FX_THEME="$(printf 'bad\\377\\376')" exec "$FX" theme show --json`], { env: plainEnv(env), cwd: r.workspace, encoding: "utf8", timeout: 20_000 });
     expect(bad.status).toBe(0);
     expect(JSON.parse(bad.stdout).value).toBe("bad\\xff\\xfe");
     const long = fx(r, ["theme", "show", "--json"], { FX_THEME: "a".repeat(100_000) });

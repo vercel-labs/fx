@@ -21,6 +21,7 @@ import {
   DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
   fxChildEnv,
+  plainEnv,
   isFxChildEnv,
   needsProcessSnapshot,
   REPO_ROOT,
@@ -2060,12 +2061,37 @@ test("each fx-spawn door gives its child every name of the env it builds, and no
   }
 });
 
+tmuxTest("a TmuxSession pane's environment has no fxChildEnv mark as a variable", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-pane-env-"));
+  const out = join(root, "pane.env");
+  let session: TmuxSession | undefined;
+  try {
+    // An isolated server starts from this create's tmux client, whose
+    // environment is fxChildEnv's output.
+    session = await TmuxSession.create({
+      cmd: `/bin/sh -c ${shellQuote(`env > ${shellQuote(out)}`)}`,
+      cwd: root,
+      isolated: true,
+      startupWaitMs: 0,
+      env: { HOME: root, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    expect(await session.waitForSessionEnd(10_000)).toBe(true);
+    const lines = readFileSync(out, "utf8").split("\n").filter((line) => line !== "");
+    expect(lines.filter((line) => line.startsWith("fxChildEnv=") || line.startsWith("="))).toEqual([]);
+    expect(lines).toContain(`HOME=${root}`);
+    expect(lines).toContain("FX_SOUND=0");
+  } finally {
+    await session?.kill();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
 test("a process that loads tmux-helpers holds FX_TEST_RUNNER_CANARY, and fxChildEnv drops it", () => {
   const helpers = join(import.meta.dirname, "tmux-helpers.ts");
   const child = spawnSync(
     process.execPath,
     ["--eval", `await import(${JSON.stringify(helpers)}); console.log(process.env.FX_TEST_RUNNER_CANARY ?? "unset");`],
-    { env: fxChildEnv(), encoding: "utf8" },
+    { env: plainEnv(fxChildEnv()), encoding: "utf8" },
   );
   expect(child.stdout.trim(), child.stderr).toBe("1");
   expect(process.env.FX_TEST_RUNNER_CANARY).toBe("1");

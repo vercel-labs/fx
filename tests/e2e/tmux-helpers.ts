@@ -16,6 +16,7 @@ import {
   DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
   fxChildEnv,
+  plainEnv,
   fxEnvChanges,
   PANE_OWN_ENV_KEYS,
   REPO_ROOT,
@@ -27,7 +28,7 @@ import { endPending, untilStopped } from "./fixtures/held-replies";
 // A pane inherits the tmux server's environment, which a developer's shell
 // may have filled, so a test's tmux launch drops the same names as every
 // other launcher of fx.
-export { DEFAULT_UNSET_ENV_KEYS, fxChildEnv } from "../evals/eval-helpers";
+export { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, plainEnv } from "../evals/eval-helpers";
 
 let sessionCounter = 0;
 
@@ -133,14 +134,14 @@ export function tmux(args: readonly string[], options: TmuxRunOptions & { encodi
 export function tmux(args: readonly string[], options?: TmuxRunOptions): Buffer;
 export function tmux(args: readonly string[], options: TmuxRunOptions = {}): string | Buffer {
   const { server = TEST_TMUX_SERVER, ...rest } = options;
-  return execFileSync("tmux", tmuxServerArgs(args, server), rest);
+  return execFileSync("tmux", tmuxServerArgs(args, server), rest.env ? { ...rest, env: plainEnv(rest.env) } : rest);
 }
 
 /// The exit status of tmux with `args` on `server`, or null when it did not
 /// exit, such as when tmux is missing.
 export function tmuxStatus(args: readonly string[], options: SpawnSyncOptions & { server?: string } = {}): number | null {
   const { server = TEST_TMUX_SERVER, ...rest } = options;
-  return spawnSync("tmux", tmuxServerArgs(args, server), rest).status;
+  return spawnSync("tmux", tmuxServerArgs(args, server), rest.env ? { ...rest, env: plainEnv(rest.env) } : rest).status;
 }
 
 /// `tmux -L server args...` as an argv, for a spawn such as a client that
@@ -1192,7 +1193,9 @@ export class TmuxSession {
     });
     // The tmux client's environment is the environment of a server it
     // starts, which later panes start from, so it is muted as fx is.
-    const processEnv = fxChildEnv({ FX_DISABLE_KEYCHAIN: "1" });
+    // Only the string keys: on Bun 1.3, execFileSync would give the server,
+    // and so every pane, fxChildEnv's mark as `fxChildEnv=true`.
+    const processEnv = plainEnv(fxChildEnv({ FX_DISABLE_KEYCHAIN: "1" }));
 
     const tmuxPrefix = tmuxServerArgs(TMUX_NO_CONFIG, resolvedSocketName);
     const setupSessionName = `${name}-setup`;

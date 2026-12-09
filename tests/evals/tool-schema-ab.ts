@@ -19,7 +19,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, runTeardown, tapTextStream } from "./eval-helpers";
+import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, plainEnv, runTeardown, tapTextStream } from "./eval-helpers";
 
 const UPSTREAM = "https://ai-gateway.vercel.sh";
 
@@ -1337,7 +1337,7 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
     const askArgs = ["ask", "--full-access", "--json", ...(noSave ? ["--no-save"] : []), "--timeout", String(timeoutSec), "--", prompt];
     child = spawn(arm.bin, askArgs, {
       cwd: repo,
-      env,
+      env: plainEnv(env),
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";

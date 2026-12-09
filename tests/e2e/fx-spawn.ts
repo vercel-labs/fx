@@ -18,7 +18,7 @@ import {
   type SpawnSyncReturns,
 } from "node:child_process";
 import type { SpawnOptions, Subprocess, SyncSubprocess } from "bun";
-import { FX_BIN, fxChildEnv, refuseCopiedEnv } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, plainEnv, refuseCopiedEnv } from "../evals/eval-helpers";
 
 /// What each door function takes besides its process API's own options.
 export type FxStart = {
@@ -44,7 +44,7 @@ export function fxProcessEnv(
 ): Record<string, string | undefined> {
   if (start.env !== undefined) refuseCopiedEnv(door, start.env, inherited);
   const env = start.env ?? fxChildEnv({}, { keepCredentials: start.keepCredentials, inherited });
-  return Object.fromEntries(Object.entries(env));
+  return plainEnv(env);
 }
 
 /// `spawn(FX_BIN, args, options)` from node:child_process.

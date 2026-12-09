@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -251,7 +251,7 @@ function askWithSizeLimit(fixture: Fixture, gateway: any, blocks: number, args: 
     const child = spawn(
       "/bin/sh",
       ["-c", `trap '' XFSZ; ulimit -f ${blocks}; exec "$0" "$@"`, FX_BIN, "ask", "--json", "--auto", ...args],
-      { cwd: fixture.workspace, env: fxChildEnv({ ...env(fixture, gateway), ...extraEnv }) as Record<string, string> },
+      { cwd: fixture.workspace, env: plainEnv(fxChildEnv({ ...env(fixture, gateway), ...extraEnv })) as Record<string, string> },
     );
     let stdout = "";
     let stderr = "";
@@ -4152,7 +4152,7 @@ class AcpRpc {
     // With `limitBlocks`, under a file-size limit as `askWithSizeLimit` sets.
     const options = {
       cwd: fixture.workspace,
-      env: fxChildEnv({ ...env(fixture, gateway), ...extraEnv }) as Record<string, string>,
+      env: plainEnv(fxChildEnv({ ...env(fixture, gateway), ...extraEnv })) as Record<string, string>,
       stdio: ["pipe", "pipe", "pipe"],
     } satisfies SpawnOptions;
     this.proc = limitBlocks === undefined

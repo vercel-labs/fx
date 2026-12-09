@@ -30,7 +30,7 @@ import { join, resolve } from "node:path";
 import { startManyMcpHttpServers } from "../e2e/fixtures/mcp-many";
 import { TmuxSession } from "../e2e/tmux-helpers";
 import { requireAbsoluteExecutableBinary } from "./agent-quality-ab";
-import { CREDENTIAL_ENV_KEYS, fxChildEnv, runTeardown } from "./eval-helpers";
+import { CREDENTIAL_ENV_KEYS, fxChildEnv, plainEnv, runTeardown } from "./eval-helpers";
 import { DEFAULT_UPSTREAM, startRecordingProxy, type RecordedRequest } from "./prompt-cache-ab";
 
 const MCP_FIXTURE = resolve(import.meta.dirname, "../e2e/fixtures/mcp-modern-stdio.mjs");
@@ -213,7 +213,7 @@ function runAsk(
   opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs: number },
 ): Promise<{ code: number | null; stdout: string }> {
   return new Promise((done) => {
-    const child = spawn(binary, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(binary, args, { cwd: opts.cwd, env: plainEnv(opts.env), stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
     child.stderr.resume();

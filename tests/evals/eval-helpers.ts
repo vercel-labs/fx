@@ -277,7 +277,7 @@ export async function runEval(
     }>((resolvePromise) => {
       const env = buildEvalProcessEnv(home, model);
       const child = nodeSpawn(FX_BIN, args, {
-        env,
+        env: plainEnv(env),
         cwd: workDir,
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -772,9 +772,16 @@ export function refuseCopiedEnv(
 /// JSON ignore it. Object.fromEntries and structuredClone drop it. A child
 /// process does not ignore it: Bun.spawn and Bun.spawnSync, and on some Bun
 /// versions node:child_process's spawnSync and execFileSync, give the child a
-/// variable named by the symbol's description, `fxChildEnv=true`. So the
-/// fx-spawn.ts doors give fx only the string keys.
+/// variable named by the symbol's description, `fxChildEnv=true`. So each
+/// process start that gets fxChildEnv's output passes `plainEnv(env)`: the
+/// fx-spawn.ts doors, TmuxSession's tmux client, and the tests' other spawns.
 const FX_CHILD_ENV_MARK = Symbol("fxChildEnv");
+
+/// `env` with only its string keys, for a process start: no fxChildEnv mark
+/// reaches the child as a variable.
+export function plainEnv<Env extends Record<string, string | undefined>>(env: Env): Env {
+  return Object.fromEntries(Object.entries(env)) as Env;
+}
 
 /// Whether `env` is fxChildEnv's output, or a spread of it.
 export function isFxChildEnv(env: Record<string, string | undefined>): boolean {
@@ -903,7 +910,7 @@ export async function runFx(
       }
     }
     const child = nodeSpawn(FX_BIN, args, {
-      env,
+      env: plainEnv(env),
       cwd: cwd ?? REPO_ROOT,
       stdio: ["pipe", "pipe", "pipe"],
     });
