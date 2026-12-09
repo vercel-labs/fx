@@ -1411,6 +1411,27 @@ describe("MCP tool names", () => {
     }
   }, 120_000);
 
+  test("a deny rule for opening a tool, written with its plain name, stops a toolbox open of its hashed name", async () => {
+    // The open is decided as mcp_select_tool with the opened tool's permission name.
+    const listed = listedRoot(["files"], { permission: { mcp_select_tool: { mcp_files_read_page: "deny" } } });
+    serve(listed, "files", ["read.page", "write"]);
+    let names: Record<string, string> = {};
+    const run = await askIn(listed, [
+      fakeGatewayToolCall("list_files", "toolbox", { search: "", server: "files" }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list_files");
+        return fakeGatewayToolCall("open_page", "toolbox", { open: names["read.page"] });
+      },
+      () => fakeGatewayToolCall("open_write", "toolbox", { open: names.write }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Open both tools."]);
+    expect(run.result.code).toBe(0);
+    expect(names["read.page"]).toMatch(/^mcp_files_read_page_[0-9a-f]+$/);
+    const last = run.requests.at(-1)!;
+    expect(resultValue(last, "open_page")).not.toContain(`"name":"${names["read.page"]}"`);
+    expect(resultValue(last, "open_write")).toContain(`"name":"${names.write}"`);
+  }, 60_000);
+
   test("when a's b_c and a_b's c share the permission name mcp_a_b_c, an exact allow for it asks, a wildcard allow covers both, and a deny stops both", async () => {
     const steps = (tag: string) => {
       const got: Record<string, Record<string, string>> = {};
