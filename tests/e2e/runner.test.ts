@@ -1014,6 +1014,17 @@ async function acpRun(
     stopReasons.push(String(result.stopReason));
   }
   proc.stdin!.end();
+  // The run ends before the caller goes on: a run that starts on this profile while this one exits is never sure
+  // what the person allowed (`src/core/control_files/live_answer.zig`), so it would ask about every file.
+  if (proc.exitCode === null && proc.signalCode === null) {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("fx acp did not exit after its stdin closed")), TIMEOUT);
+      proc.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
   return { elicitations, stopReasons, permissions, updates, sessionId: created.sessionId };
 }
 
