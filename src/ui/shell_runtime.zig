@@ -195,7 +195,7 @@ pub const TerminalState = struct {
     pub fn disableRawMode(self: *TerminalState) void {
         if (!self.raw_enabled) return;
         if (comptime builtin.target.os.tag != .wasi) {
-            io_mod.tcsetattr(self.stdin_fd, .FLUSH, self.original_termios) catch {};
+            io_mod.setTerminalMode(self.stdin_fd, self.original_termios) catch {};
         }
         self.raw_enabled = false;
     }
