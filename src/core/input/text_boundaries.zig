@@ -216,11 +216,11 @@ pub fn previousWhitespaceDelimitedTokenStart(
     return pos;
 }
 
-/// A control byte, a zero width space, or a byte order mark is a character
-/// of its own: nothing joins it, and it joins nothing before it.
+/// A C0 or C1 control, DEL, a zero width space, or a byte order mark is a
+/// character of its own: nothing joins it, and it joins nothing before it.
 fn isStandaloneCharacter(text: []const u8, start: usize) bool {
     const codepoint = display_width.decodeNextRune(text, start).codepoint;
-    return codepoint < 0x20 or codepoint == 0x7F or
+    return codepoint < 0x20 or (codepoint >= 0x7F and codepoint < 0xA0) or
         codepoint == zero_width_space or codepoint == byte_order_mark;
 }
 
@@ -430,7 +430,8 @@ test "a character scan from the nearest whole character agrees with a full scan 
         "ア",
         "\u{3099}",
         "ᄀ",
-        "\u{1161}",  "\x80",      "\xe2\x80", "\xf0\x9f", "\xff",
+        "\u{1161}",  "\u{85}",    "\u{9f}",   "\x80",     "\xe2\x80",
+        "\xf0\x9f",  "\xff",
     };
     var prng = std.Random.DefaultPrng.init(0x5216);
     const random = prng.random();
@@ -448,6 +449,16 @@ test "a character scan from the nearest whole character agrees with a full scan 
         for (0..text.len + 1) |end| {
             try std.testing.expectEqual(previousCharacterStartFromTextStart(text, end), previousCharacterStart(text, end));
         }
+    }
+}
+
+test "a C1 control inside a word ends it" {
+    for ([_][]const u8{ "\u{80}", "\u{85}", "\u{9f}" }) |control| {
+        const split = try std.mem.concat(std.testing.allocator, u8, &.{ "foo", control, "bar" });
+        defer std.testing.allocator.free(split);
+        try std.testing.expectEqual(@as(usize, "foo".len), nextCharacterEnd(split, "fo".len));
+        try std.testing.expectEqual(@as(usize, "foo".len + control.len), previousWordStart(split, split.len));
+        try std.testing.expectEqual(@as(usize, "foo".len), nextWordEnd(split, 0));
     }
 }
 
