@@ -204,7 +204,7 @@ def _parse_scenario(
     values.update(_mapping(raw, "scenario"))
 
     name = values.get("name")
-    if not isinstance(name, str) or re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) is None:
+    if not is_scenario_name(name):
         raise PgsoError(f"invalid scenario name: {name!r}")
     argv = _string_sequence(values.get("argv"), f"scenario {name} argv")
 
@@ -877,13 +877,27 @@ def _execute_scenario(
                 copy_notes(cleanup_error, primary_error)
 
 
+def is_scenario_name(name: object) -> bool:
+    """Whether `name` is a scenario name: lower-case letters, digits and
+    hyphens, not starting with a hyphen. Such a name is one plain folder
+    name, so it cannot be `..`, a path, or hold a NUL."""
+    return isinstance(name, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) is not None
+
+
 def _reset_failed_tmux_e2e_attempt(
     runtime_home: pathlib.Path,
     scenario: Scenario,
     environment: Mapping[str, str],
     state: object,
 ) -> None:
+    # A name that is not a scenario name, such as `..`, a path or one with a
+    # NUL, is refused before anything is read: `..` is a child of
+    # runtime_home by its parts, but it names the folder above it.
+    if not is_scenario_name(scenario.name):
+        raise PgsoError(f"refusing to reset an unsafe scenario name: {scenario.name!r}")
     scenario_home = runtime_home / scenario.name
+    if scenario_home.parent != runtime_home:
+        raise PgsoError(f"refusing to reset unsafe scenario home: {scenario_home}")
     # One lstat: is_symlink() raises a raw PermissionError on 3.12 and 3.13
     # in a folder that cannot be searched.
     try:
@@ -892,7 +906,7 @@ def _reset_failed_tmux_e2e_attempt(
         linked = False
     except OSError as error:
         raise PgsoError(f"could not read scenario home: {path_error(scenario_home, error)}") from error
-    if scenario_home.parent != runtime_home or linked:
+    if linked:
         raise PgsoError(f"refusing to reset unsafe scenario home: {scenario_home}")
     try:
         shutil.rmtree(scenario_home, ignore_errors=False)
