@@ -12973,7 +12973,7 @@ const InStopCount = struct {
     }
 
     /// Notes how a hook's wait for `what` ended.
-    fn note(self: *InStopCount, waited: anyerror!void, what: []const u8) void {
+    fn countHookWait(self: *InStopCount, waited: anyerror!void, what: []const u8) void {
         waited catch {
             _ = self.timed_out.fetchAdd(1, .seq_cst);
             std.debug.print("a stop's hook waited 10 s and {s}\n", .{what});
@@ -13005,7 +13005,7 @@ const EndInStop = struct {
 
     fn inStop(_: []const u8) void {
         before.release();
-        count.note(after.waitHeld(), "the slot's end was not recorded");
+        count.countHookWait(after.waitHeld(), "the slot's end was not recorded");
     }
 
     fn arm() void {
@@ -13035,7 +13035,7 @@ const AttachInStop = struct {
 
     fn inStop(_: []const u8) void {
         HeldStart.release();
-        count.note(AttachedHold.first.waitHeld(), "the work's worker did not attach");
+        count.countHookWait(AttachedHold.first.waitHeld(), "the work's worker did not attach");
     }
 
     fn arm() void {
@@ -13064,7 +13064,7 @@ const EndedInStop = struct {
 
     fn inStop(_: []const u8) void {
         PublishHeldTwice.first.release();
-        count.note(HeldRecorded.waitHeld(), "the work's end was not recorded");
+        count.countHookWait(HeldRecorded.waitHeld(), "the work's end was not recorded");
     }
 
     fn arm() void {
