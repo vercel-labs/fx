@@ -809,10 +809,12 @@ test("a Keychain call that has ended but is not reaped yet is not held for the c
   // The #5181 gate: a zombie takes a SIGSTOP, so it was held, and cleanup
   // would SIGKILL its pid after its parent reaped it. The parent forks a
   // child that ends at once, prints its pid, and never reaps it. (An sh that
-  // does `true &` and then `exec sleep` can reap the child before the exec.)
+  // does `true &` and then `exec sleep` can reap the child before the exec,
+  // and a macOS runner's python3 can be a stub that prints nothing; perl is
+  // on every runner.)
   const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
   openScenes.add(s);
-  const parent = Bun.spawn(["python3", "-c", "import os, signal\npid = os.fork()\nif pid == 0:\n    os._exit(0)\nprint(pid, flush=True)\nsignal.pause()"], { stdout: "pipe" });
+  const parent = Bun.spawn(["perl", "-MPOSIX", "-e", "$| = 1; my $pid = fork() // die; POSIX::_exit(0) if $pid == 0; print \"$pid\\n\"; POSIX::pause();"], { stdout: "pipe" });
   const call = Bun.spawn(["sleep", "30"]);
   try {
     const reader = parent.stdout.getReader();
@@ -824,6 +826,7 @@ test("a Keychain call that has ended but is not reaped yet is not held for the c
     }
     reader.releaseLock();
     const zombie = Number(printed.trim());
+    expect(Number.isInteger(zombie) && zombie > 0, `the zombie's parent printed ${JSON.stringify(printed)}`).toBe(true);
     // waitForStop polls until the state is a stop or a miss: here, Z.
     expect(waitForStop(zombie)).toStartWith("Z");
     expect(holdStopped(s, zombie, 60_000)).toBe(false);
