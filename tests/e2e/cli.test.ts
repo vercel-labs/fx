@@ -8198,7 +8198,6 @@ describe("cli: setup", () => {
   async function driveKeyPrompt(provider: "vercel" | "google", act: string, key: string): Promise<KeyPromptRun> {
     const home = createIsolatedTestHome();
     try {
-      if (provider === "google") turnOnGoogle(home);
       const env: Record<string, string> = {};
       for (const [name, value] of Object.entries(
         fxChildEnv({ ...NO_GATEWAY_AUTH, HOME: home, FX_HOME: join(home, ".fx"), FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0" }),
