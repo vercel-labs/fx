@@ -81,9 +81,9 @@ jobs:
             fi
           fi
 
-          BASE_VERSION=$(grep 'pub const version' src/main.zig | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          BASE_VERSION=$(grep 'pub const version' src/version.zig | head -1 | sed 's/.*"\(.*\)".*/\1/')
           if ! [[ "$BASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::src/main.zig version is not strict SemVer"
+            echo "::error::src/version.zig version is not strict SemVer"
             exit 1
           fi
           if [ -n "${REQUESTED_TAG:-}" ]; then
@@ -92,7 +92,7 @@ jobs:
               exit 1
             fi
             if [ "$REQUESTED_TAG" != "v${BASE_VERSION}" ]; then
-              echo "::error::Tag ${REQUESTED_TAG} does not match src/main.zig version ${BASE_VERSION}"
+              echo "::error::Tag ${REQUESTED_TAG} does not match src/version.zig version ${BASE_VERSION}"
               exit 1
             fi
           fi

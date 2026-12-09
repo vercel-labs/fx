@@ -583,7 +583,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory(prefix="fx-release-check-") as tmp:
                     root = pathlib.Path(tmp)
                     (root / "src").mkdir()
-                    (root / "src/main.zig").write_text(
+                    (root / "src/version.zig").write_text(
                         'pub const version = "0.0.8";\n'
                     )
                     shown = (

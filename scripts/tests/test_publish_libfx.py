@@ -434,7 +434,7 @@ class StableTagDispatchTests(unittest.TestCase):
         git = lambda *args: subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
         git("init", "-q")
         (self.repo / "src").mkdir()
-        (self.repo / "src" / "main.zig").write_text(f'pub const version = "{VERSION}";\n')
+        (self.repo / "src" / "version.zig").write_text(f'pub const version = "{VERSION}";\n')
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "release")
         git("add", ".")
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "version")
