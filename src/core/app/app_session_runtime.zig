@@ -7283,7 +7283,7 @@ pub fn Runtime(comptime App: type) type {
                     // the fold skips the works they replace. Their slots start
                     // from the main loop (`takePosts`): this can run inside
                     // `App.init`, before the app moves.
-                    host.continueYieldedWorks();
+                    host.continueStoppedWorks();
                 }
                 // What a restart left owed reaches this agent now.
                 host.resumeReports(v2);
