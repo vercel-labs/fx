@@ -1612,6 +1612,8 @@ test "a user Stop hook makes the turn continue once" {
     try std.testing.expectEqualStrings("second reply", deps.history_turns.items[0].assistant.assistant);
     // The first reply is saved once, in the turn's tool steps, not again as the final reply.
     try std.testing.expectEqual(@as(usize, 1), countInSavedAssistant(deps.history_turns.items[0].assistant, "first reply"));
+    // The reply the hook asked for starts a new answer, as piped fx ask shows it.
+    try std.testing.expect(test_support.logIndex(&deps, "text:answer_break") != null);
 }
 
 test "a user Stop hook continues at most three times per turn" {

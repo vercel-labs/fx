@@ -3571,14 +3571,21 @@ fn promptCliPermissionApproval(
     const outside = ctx.presenter != null and (std.Io.File.stdin().isTty(io_mod.getIo()) catch false);
     if (outside) try ctx.presenter.?.beginOutsidePrompt();
     defer if (outside) ctx.presenter.?.endOutsidePrompt();
+    // The prompt writes through writeStderr, so it starts a line of its own
+    // after an answer line left open on stdout, as every stderr line does.
     return try ctx.deps.permission_approval_prompt(
         ctx.deps.permission_approval_prompt_ctx,
-        ctx.deps.stderr_ctx,
-        ctx.deps.write_stderr,
+        ctx,
+        writeAskStderr,
         label,
         ctx,
         notifyAskPermissionAttention,
     );
+}
+
+fn writeAskStderr(raw_ctx: ?*anyopaque, text: []const u8) anyerror!void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx.?));
+    try ctx.writeStderr(text);
 }
 
 fn notifyAskPermissionAttention(raw: ?*anyopaque) void {
@@ -8623,6 +8630,29 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_caution, blocked.denial_reason.?);
     try std.testing.expectEqual(@as(usize, 3), fake.calls);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+}
+
+test "piped fx ask starts a permission prompt on its own line after an unended answer line" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var prompt = TestPermissionPrompt{ .result = .deny };
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
+    deps.permission_approval_prompt = TestPermissionPrompt.prompt;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    const runtime_deps = agentRuntimeDeps(&ctx);
+    try runtime_deps.push_text(runtime_deps.ctx, .{ .assistant_source = "I'll write hello.txt now." });
+    try std.testing.expectEqual(PermissionApprovalPromptResult.deny, try promptCliPermissionApproval(&ctx, "file_mutation"));
+
+    try std.testing.expectEqual(@as(usize, 1), prompt.calls);
+    try std.testing.expectEqualStrings("I'll write hello.txt now.", stdout_capture.bytes.items);
+    try std.testing.expectEqualStrings("\nfx wants to run:\n  file_mutation\n\nApprove? [y/N] ", stderr_capture.bytes.items);
 }
 
 test "fx ask terminal permission prompt approves and denies run_command" {

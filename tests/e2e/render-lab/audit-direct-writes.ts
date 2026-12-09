@@ -30,11 +30,33 @@ function listZigFiles(root: string, directory = "src"): string[] {
   return files;
 }
 
+function quotedTextEnd(line: string, start: number): number {
+  const quote = line[start];
+  let index = start + 1;
+  while (index < line.length) {
+    if (line[index] === "\\") index += 2;
+    else if (line[index] === quote) return index + 1;
+    else index += 1;
+  }
+  return index;
+}
+
+// Braces in a string, a character literal, a multiline string line, or a
+// comment are text, not blocks.
 function braceDelta(line: string): number {
   let delta = 0;
-  for (const character of line) {
+  let index = 0;
+  while (index < line.length) {
+    const character = line[index]!;
+    const next = line[index + 1];
+    if ((character === "/" && next === "/") || (character === "\\" && next === "\\")) break;
+    if (character === '"' || character === "'") {
+      index = quotedTextEnd(line, index);
+      continue;
+    }
     if (character === "{") delta += 1;
     else if (character === "}") delta -= 1;
+    index += 1;
   }
   return delta;
 }

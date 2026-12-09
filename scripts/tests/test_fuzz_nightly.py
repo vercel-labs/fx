@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import pathlib
 import posixpath
 import subprocess
@@ -32,6 +33,21 @@ from scripts.fuzz_nightly import (
     run_counts,
 )
 from scripts import unit_test_shards, zig_facts, zig_text
+
+# CI sets ZIG_LOCAL_CACHE_DIR to the checkout's .zig-cache (mlugg/setup-zig),
+# and fuzz_nightly reads its cache from there, so each test runs without it
+# and sets the folder it needs.
+_environment = mock.patch.dict(os.environ)
+
+
+def setUpModule() -> None:
+    _environment.start()
+    os.environ.pop("ZIG_LOCAL_CACHE_DIR", None)
+
+
+def tearDownModule() -> None:
+    _environment.stop()
+
 
 TARGET = Target(
     name="sse_framing",
@@ -401,6 +417,41 @@ class FuzzTargetTests(unittest.TestCase):
 
             self.assertEqual([corpus], list(inputs.iterdir()))
 
+    def test_clears_and_recovers_inputs_in_the_zig_local_cache_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other:
+            root = pathlib.Path(tmp)
+            for folder, cache in ((other, pathlib.Path(other)), ("cache", root / "cache")):
+                with self.subTest(folder=folder), mock.patch.dict(os.environ, {"ZIG_LOCAL_CACHE_DIR": folder}):
+                    inputs = cache / "f"
+                    inputs.mkdir(parents=True, exist_ok=True)
+                    write_input_file(inputs / "in0", b"stale")
+                    (inputs / "crash").write_bytes(b"stale")
+                    # The default folder, which this build does not use, keeps its files.
+                    decoy = root / ".zig-cache" / "f"
+                    decoy.mkdir(parents=True, exist_ok=True)
+                    write_input_file(decoy / "in0", b"decoy")
+                    bad = b"\x4d\x00\x00\x00bad"
+                    replay = FakeRunner([], bad_input=bad)
+                    seen: list[bytes] = []
+
+                    def runner(command, cwd, timeout, cache=cache, inputs=inputs, replay=replay, seen=seen):
+                        if "--fuzz=1" in command:
+                            seen.extend(sorted(path.name.encode() for path in inputs.iterdir()))
+                            add_runs(cache, 1)
+                            return Outcome(CLEAN_ROUND, 0)
+                        if any(arg.startswith("--fuzz=") for arg in command):
+                            write_input_file(inputs / "in0", bad)
+                            return Outcome(FAILED_ROUND, 0)
+                        return replay(command, cwd, timeout)
+
+                    result = fuzz_target(TARGET, root, root / "out" / str(len(folder)), runner=runner, clock=lambda: 0)
+
+                    # The stale inputs were gone before the build ran.
+                    self.assertEqual([], seen)
+                    self.assertEqual("failure", result["status"])
+                    self.assertEqual(bad, (root / "out" / str(len(folder)) / result["reproducer"]).read_bytes())
+                    self.assertEqual(["in0"], [path.name for path in decoy.iterdir()])
+
 
 class ReportTests(unittest.TestCase):
     RESULT = {
@@ -477,6 +528,20 @@ class DebugFuzzCheckTests(unittest.TestCase):
             [["zig", "build", "fuzz", f"-Dfuzz-target={TARGET.name}", "--fuzz=1000"]],
             calls,
         )
+
+    def test_reads_the_run_counts_from_the_zig_local_cache_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other:
+            root = pathlib.Path(tmp)
+            # Set but empty, it names the root itself, as zig build reads it.
+            for folder, cache in ((other, pathlib.Path(other)), ("cache", root / "cache"), ("", root)):
+                with self.subTest(folder=folder), mock.patch.dict(os.environ, {"ZIG_LOCAL_CACHE_DIR": folder}):
+
+                    def runner(command, cwd, timeout, cache=cache):
+                        add_runs(cache, 1000)
+                        return Outcome(self.GOOD_DEBUG_ROUND, 0)
+
+                    status, _ = check_debug_fuzz(TARGET, root, iterations=1000, runner=runner)
+                    self.assertEqual("ok", status)
 
     def test_rejects_failing_input_even_when_zig_exits_zero(self) -> None:
         outcome = Outcome(FAILED_ROUND + "Coverage: 0/25057 -> 904/25057 (3.61%)\n", 0)

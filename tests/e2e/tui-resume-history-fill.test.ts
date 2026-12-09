@@ -239,6 +239,19 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     expect(result.kept_owed_rewrites).toBeGreaterThan(0);
   }, TIMEOUT * 6);
 
+  test("Esc during the fill at 21 columns: the shorter \"Cancelled\" never leaves a blank row under the footer", async () => {
+    // From #4818's review: at 100 columns "Cancelling…" and "Cancelled" both
+    // take one row, so the case above never meets the row a shorter line
+    // frees. At 21 columns "Cancelling…" takes 3 rows and "Cancelled" 2, and
+    // with no prompt after it the footer stayed raised over a blank row
+    // until the fill ended.
+    const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", prompt: "Read the files.", cols: 21, escOnly: true, sliceBytes: 4096 });
+    expectFacts(result, 3000);
+    expect(result.kept_owed_rewrites).toBeGreaterThan(0);
+    expect({ blank_bottom: result.frames.blank_bottom, first_blank_bottom: result.frames.first_blank_bottom })
+      .toEqual({ blank_bottom: 0, first_blank_bottom: "" });
+  }, TIMEOUT * 6);
+
   test("a busy terminal stopped at fx's start: the unsent tail of the partial frame is owed, drains in order, and the fill finishes once", async () => {
     // fx's writes do not wait (O_NONBLOCK). Nothing reads the terminal, so a
     // partial frame keeps its exact unsent tail and drains via POLLOUT once

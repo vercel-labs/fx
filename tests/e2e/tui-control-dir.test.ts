@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -31,6 +32,7 @@ import {
 } from "./tmux-helpers";
 
 const SKIP = !tmuxAvailable();
+const MCP_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 const TIMEOUT = 30_000;
 
 interface ControlWait {
@@ -47,6 +49,11 @@ interface ControlWait {
   approval?: {
     tool_name: string;
     summary: string;
+    label?: string;
+    explanation?: string | null;
+    subagent?: string | null;
+    mcp?: { server: string; tool: string } | null;
+    arguments_preview?: string | null;
     choices: string[];
   };
 }
@@ -439,7 +446,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       await waitForRejected(dir, "cmd-renamed");
       expect(existsSync(join(dir, "wait.json"))).toBe(true);
 
-      dropCommand(ctrl, sessionId, dir, "cmd-deny", { op: "answer_approval", request_id: waitState.request_id, decision: "deny" });
+      dropCommand(ctrl, sessionId, dir, "cmd-deny", { op: "answer_approval", wait_id: waitState.wait_id, request_id: waitState.request_id, decision: "deny" });
       expect((await waitForAck(ctrl, sessionId, dir, "cmd-deny")).status).toBe("applied");
       await active.waitForReplyAndTurnEnd("CONTROL_APPROVAL_DENIED_OK", TIMEOUT);
       expect(deniedSeen).toBe(true);
@@ -451,6 +458,115 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
+  );
+
+  test(
+    "an MCP approval's wait.json names its server, tool, and arguments, and only an allow that names that prompt's wait_id and request_id runs it",
+    async () => {
+      // Under /tmp, so the MCP owner's socket path fits macOS's limit.
+      root = realpathSync(mkdtempSync(join("/tmp", "fx-control-dir-m-")));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      const stderrPath = join(root, "stderr.log");
+      const wireLogPath = join(root, "mcp-wire.jsonl");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            fixture: {
+              type: "local",
+              command: [process.execPath, MCP_FIXTURE],
+              enabled: true,
+              environment: {
+                FX_MCP_WIRE_LOG: wireLogPath,
+                FX_MCP_PID_PATH: join(root, "mcp.pid"),
+                FX_MCP_MODE: "normal",
+                // The terminal can ask, so fx says so in every request.
+                FX_MCP_EXPECT_ELICITATION: "both",
+              },
+            },
+          },
+        }),
+      );
+      const ctrl = new Controller(root, "mcp");
+      const marker = "CONTROL_MCP_ARGS_7731";
+      let step = 0;
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("MODERN_MCP_TOOL_RESULT")) return fakeGatewayFinalText("CONTROL_MCP_ALLOWED_OK");
+        if (!body.includes("Run the control steps now")) return fakeGatewayFinalText("UNEXPECTED");
+        step += 1;
+        if (step === 1) return fakeGatewayToolCall("ctrl_shell_first", "shell", { action: "run", command: "echo CONTROL_FIRST_PROMPT" });
+        if (step === 2) return fakeGatewayToolCall("ctrl_mcp_open", "toolbox", { open: "mcp_fixture_echo" });
+        if (step === 3) return fakeGatewayToolCall("ctrl_mcp_run", "toolbox", { run: "mcp_fixture_echo", arguments: { text: marker } });
+        return fakeGatewayFinalText("UNEXPECTED_STEP");
+      });
+      const toolCalls = () =>
+        existsSync(wireLogPath)
+          ? readFileSync(wireLogPath, "utf8").split("\n").filter((line) => line.includes('"tools/call"')).length
+          : 0;
+
+      active = await TmuxSession.create({
+        cmd: ctrl.command(FX_BIN, "--ask", controlRoot),
+        cwd: workspace,
+        env: gatewayEnv(home, gateway),
+        stderrPath,
+        width: 120,
+        height: 36,
+      });
+      await active.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(ctrl, sessionId, dir, "cmd-run", { op: "send_prompt", text: "Run the control steps now" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-run")).status).toBe("applied");
+
+      // The first prompt, a shell command, is denied; its wait_id goes stale.
+      const first = await waitForWaitJson(ctrl, sessionId, dir);
+      expect(first.approval?.summary).toContain("CONTROL_FIRST_PROMPT");
+      dropCommand(ctrl, sessionId, dir, "cmd-deny-first", { op: "answer_approval", wait_id: first.wait_id, request_id: first.request_id, decision: "deny" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-deny-first")).status).toBe("applied");
+
+      const mcpWait = await waitFor("the MCP approval", () => {
+        const path = join(dir, "wait.json");
+        if (!existsSync(path)) return null;
+        const wait = ctrl.open<ControlWait>("wait", sessionId, readFileSync(path, "utf8"));
+        return wait?.approval?.mcp ? wait : null;
+      });
+      expect(mcpWait.wait_id).not.toBe(first.wait_id);
+      expect(mcpWait.approval?.mcp).toEqual({ server: "fixture", tool: "echo" });
+      expect(mcpWait.approval?.arguments_preview).toBe(`{"text":"${marker}"}`);
+      expect(mcpWait.approval?.label).toBeTruthy();
+      expect(mcpWait.approval?.choices).toEqual(["allow_once", "allow_session", "deny"]);
+
+      // An allow without the wait_id, one with the stale wait_id, and one with
+      // another request's id are each refused, and the tool does not run.
+      dropCommand(ctrl, sessionId, dir, "cmd-allow-no-wait", { op: "answer_approval", request_id: mcpWait.request_id, decision: "allow_once" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-allow-no-wait")).reason).toBe("invalid_command");
+      dropCommand(ctrl, sessionId, dir, "cmd-allow-stale", { op: "answer_approval", wait_id: first.wait_id, request_id: mcpWait.request_id, decision: "allow_once" });
+      const staleAck = await waitForAck(ctrl, sessionId, dir, "cmd-allow-stale");
+      expect(staleAck.status).toBe("rejected");
+      expect(staleAck.reason).toBe("wrong_wait_id");
+      dropCommand(ctrl, sessionId, dir, "cmd-allow-other-id", { op: "answer_approval", wait_id: mcpWait.wait_id, request_id: first.request_id, decision: "allow_once" });
+      const otherAck = await waitForAck(ctrl, sessionId, dir, "cmd-allow-other-id");
+      expect(otherAck.status).toBe("rejected");
+      expect(otherAck.reason).toBe("wrong_request_id");
+      expect(toolCalls()).toBe(0);
+      expect(existsSync(join(dir, "wait.json"))).toBe(true);
+
+      dropCommand(ctrl, sessionId, dir, "cmd-allow", { op: "answer_approval", wait_id: mcpWait.wait_id, request_id: mcpWait.request_id, decision: "allow_once" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-allow")).status).toBe("applied");
+      await active.waitForReplyAndTurnEnd("CONTROL_MCP_ALLOWED_OK", TIMEOUT);
+      expect(toolCalls()).toBe(1);
+      expect(readFileSync(wireLogPath, "utf8")).toContain(marker);
+
+      dropCommand(ctrl, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
   );
 
   test(

@@ -22,6 +22,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { endedLogLines, logLines, parseCompleteJsonlLines } from "./saved-sessions";
 import { bunSpawnFxSync } from "./fx-spawn";
@@ -6522,7 +6523,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
-    "closing the window while main and a subagent wait on the model resumes main without a crash notice",
+    "closing the window while main and a subagent wait on the model resumes main and the subagent without a crash notice",
     async () => {
       // Full access runs the subagent's command without a review.
       const env: Record<string, string> = { FX_PERMISSION_MODE: "full-access" };
@@ -6558,18 +6559,19 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(records.child).toEqual({ phase: 1, clean: true });
 
         // The window closes the same way again, while main's resumed request
-        // and a new subagent request wait.
+        // and the subagent's continued turn wait: the close stopped the
+        // subagent's turn too, so it goes on by itself.
         const second = await context.launch(`--resume ${records.rootId}`);
         await until("main's resumed request", () => mainSends === 2, 30_000);
-        await showAgent(second, "solo");
-        await second.sendText("SOLO_AGAIN");
-        await until("the subagent's request after main's", () => subagentSends === 2, 30_000);
+        await until("the subagent's continued request", () => subagentSends === 2, 30_000);
         process.kill(second.processPid(), "SIGHUP");
         expect(await second.waitForSessionEnd(15_000)).toBe(true);
 
-        // fx never crashed, so main's request goes out again without asking.
+        // fx never crashed, so main's request and the subagent's go out
+        // again without asking.
         const third = await context.launch(`--resume ${records.rootId}`);
         await until("main's request to resume again", () => mainSends === 3, 30_000);
+        await until("the subagent's request to continue again", () => subagentSends === 3, 30_000);
         expect(await third.capturePane()).not.toContain("This turn crashed fx three times");
       }, (dir) => {
         home = dir;
@@ -6702,6 +6704,64 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     "a second report more than the limit after the first hold starts its turn while a subagent's approval stays open",
     async () => {
       await reportWhilePromptStaysOpen("approval", 6000, true);
+    },
+    TIMEOUT,
+  );
+
+  // The agent list takes the composer as its search box, so Ctrl+X over the
+  // /model menu closes the menu and drops its search first
+  // (`app_commands.closeFooterMenus`). After the list closes, no menu filters
+  // with a search the composer does not show: neither the model search nor
+  // the one typed into the list comes back.
+  test(
+    "Ctrl+X over the /model menu closes it, and no menu filters with an old search after the agent list closes",
+    async () => {
+      const model = (id: string) => ({ id, type: "language" as const, owned_by: "openai", tags: ["tool-use"] });
+      const models = [model(FAKE_GATEWAY_MODEL), model("openai/gpt-list-one"), model("openai/zz-list-two")];
+      let mainCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) return text("menu_child", "MENU_CHILD_DONE");
+          mainCalls += 1;
+          if (mainCalls === 1) return toolCall("main_menu", "subagent", { request: { action: "message", agent: "helper", message: "MENU_CHILD" } });
+          return text("main_menu_done", "MENU_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER start the helper");
+          await waitForSent(session, "helper");
+          // The helper's report starts main's second turn; the menu opens after it.
+          await session.waitForPane(
+            (pane) => pane.includes("helper finished") && pane.split("MENU_MAIN_DONE").length === 3 && hasEmptyComposer(pane) && turnSettled(pane),
+            30_000,
+          );
+          const rows = (pane: string) => catalogMenuItemCount(pane.split("\n"), "models");
+          await session.sendText("/model");
+          await session.waitForPane((pane) => rows(pane) === 3, 15_000);
+          await session.sendLiteral("gpt");
+          // Only gpt-5 and gpt-list-one match the model search.
+          await session.waitForPane((pane) => composerContains(pane, "gpt") && rows(pane) === 2, 10_000);
+          const list = await openAgentList(session);
+          expect(rows(list)).toBeNull();
+          await session.sendLiteral("zz");
+          await session.waitForPane((pane) => composerContains(pane, "zz") && rows(pane) === null, 10_000);
+          // The first Esc clears the list's search, the second closes the list.
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => pane.includes(LIST_HINT) && !composerContains(pane, "zz"), 10_000);
+          await session.sendKeys("Escape");
+          const back = await session.waitForPane((pane) => !pane.includes(LIST_HINT) && hasEmptyComposer(pane), 10_000);
+          expect(rows(back)).toBeNull();
+          expect(back).not.toContain("zz-list-two");
+          // A new /model search filters with what the composer shows.
+          await session.sendText("/model");
+          await session.waitForPane((pane) => rows(pane) === 3, 15_000);
+          await session.sendLiteral("zz");
+          await session.waitForPane((pane) => composerContains(pane, "zz") && rows(pane) === 1 && pane.includes("zz-list-two"), 10_000);
+        },
+        undefined,
+        false,
+        {},
+        { models },
+      );
     },
     TIMEOUT,
   );

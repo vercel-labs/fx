@@ -5039,7 +5039,12 @@ test.skipIf(!tmuxAvailable())(
       const contenderStdout = Buffer.concat(
         contenderFrames.filter((frame) => frame.kind === 1).map((frame) => frame.payload),
       ).toString("binary");
-      expect(contenderStdout).not.toContain("\x1b[?2026h");
+      // The launch cursor query (`cursor_probe.queryBytes(.ansi_tagged, true)`)
+      // wraps itself in a synchronized update, as frames are on here, and it
+      // is no frame.
+      const launchCursorQuery = "\x1b[?2026h\x1b7\x1b[1G\x1b[6n\x1b[2G\x1b[6n\x1b8\x1b[?2026l";
+      expect(contenderStdout.split(launchCursorQuery).length).toBeLessThanOrEqual(2);
+      expect(contenderStdout.replace(launchCursorQuery, "")).not.toContain("\x1b[?2026h");
       expect(contenderFrames.filter((frame) => frame.kind === 2)).toHaveLength(0);
 
       await owner.sendText("/quit");
@@ -7780,6 +7785,7 @@ function devNullFdCount(pid: number): number {
   const listing = execFileSync("lsof", ["-p", String(pid)], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    timeout: 10_000,
   });
   return listing.split("\n").filter((line) => line.trimEnd().endsWith(" /dev/null")).length;
 }
@@ -9289,6 +9295,84 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// FX_PROVIDER picks the provider and model this run uses, so a later
+// instance keeps running that pair across /new, as the first instance does,
+// whatever model the session it resumed saved.
+for (const saved of ["(no model selected)", "remote-model"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `a later instance under FX_PROVIDER that resumes a session that saved ${saved} keeps the FX_PROVIDER pair on /new`,
+    async () => {
+      const f = createConfiguredProviderFixture();
+      const stderrPath = join(f.home, "stderr.log");
+      let active: TmuxSession | null = null;
+      try {
+        f.settings.provider = "remote";
+        if (saved === "(no model selected)") delete (f.settings.models as Record<string, string>).remote;
+        f.save();
+        const env = saved === "(no model selected)" ? { ...f.env, FX_MODEL: "remote-model" } : f.env;
+        const made = await runFx(["ask", "--auto", "PROVIDER_PAIR_SESSION"], { cwd: f.workspace, env, timeoutMs: 20_000 });
+        expect(made.code).toBe(0);
+        const [target] = rootSessionIds(f.home);
+        const savedPrefs = (id: string) => {
+          try {
+            return endedLogLines(f.home, id).filter((line: any) => line.kind === "set" && line.key === "prefs").map((line: any) => line.value);
+          } catch {
+            return [];
+          }
+        };
+        expect(savedPrefs(target!).at(-1)?.model).toBe(saved);
+        f.settings.provider = "local";
+        f.save();
+        const turn = () => {
+          const request = f.requests.at(-1)!;
+          return { model: request.body.model, authorization: request.authorization };
+        };
+
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "local" }, stderrPath, width: 120, height: 32 });
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("/launch");
+        await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("/resume");
+        await waitForSessionPicker(active);
+        await active.sendLiteralText("PROVIDER_PAIR");
+        await active.waitForPane((pane) => {
+          const plain = stripAnsi(pane);
+          return /Sessions 1\b/.test(plain) && plain.includes("PROVIDER_PAIR_SESSION");
+        }, TIMEOUT);
+        await active.sendKeys("Enter");
+        await waitForSessionPickerClosed(active);
+        await active.sendText("RESUMED_UNDER_FX_PROVIDER");
+        await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+        expect(turn()).toEqual({ model: "local-model", authorization: null });
+
+        const before = new Set(rootSessionIds(f.home));
+        await active.sendText("/new");
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("AFTER_NEW_UNDER_FX_PROVIDER");
+        await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+        expect(turn()).toEqual({ model: "local-model", authorization: null });
+        // The fresh session saves the pair the one before it saved.
+        const fresh = rootSessionIds(f.home).find((id) => !before.has(id))!;
+        const freshSaved = savedPrefs(fresh).at(-1);
+        expect({ provider: freshSaved?.provider?.name ?? freshSaved?.provider, model: freshSaved?.model }).toEqual({ provider: "remote", model: saved });
+        expect(f.requests.filter((request) => request.body?.model === "(no model selected)")).toEqual([]);
+
+        await active.sendText("/quit");
+        expect(await active.waitForSessionEnd()).toBe(true);
+        await active.kill();
+        active = null;
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (active) await active.kill();
+        f.close();
+      }
+    },
+    TIMEOUT * 3,
+  );
+}
+
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g waits while a subagent works, then upgrades once it is done",
   async () => {
@@ -10524,7 +10608,7 @@ test.skipIf(!tmuxAvailable())(
         }
         return fakeGatewayFinalText("SOLO_DONE");
       }
-      if (body.includes("could not continue the turn that the upgrade restart stopped")) {
+      if (body.includes("could not continue the turn that fx stopped when it restarted or closed")) {
         failureAnswer ||= body.includes("fx could not start a thread for it. Send it a message to go on.") ? "cause and next step" : "other";
         return fakeGatewayFinalText("MAIN_SAW_FAILURE");
       }
@@ -15133,6 +15217,82 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// The parent's turn ended before the close, or it waits on the subagent and
+// the close stops both.
+for (const mainWaits of [false, true]) test.skipIf(!tmuxAvailable())(
+  `a subagent's turn that a closed window stopped goes on after -c from its saved work, and the parent gets its one report${mainWaits ? ", also when the parent's turn waited on it" : ""}`,
+  async () => {
+    const fixture = resumeFixture("fx-resume-hangup-child-");
+    const userTask = "Delegate the audit.";
+    const helperTask = "audit the repo for the helper";
+    let helperHeld: () => void = () => {};
+    const helperInFlight = new Promise<void>((resolve) => (helperHeld = resolve));
+    let closed = false;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes(userTask) && body.includes(helperTask)) {
+        if (!body.includes("helper-step-1")) return fakeShellRun("helper-step-1", "printf STEP_ONE_OUT_4D");
+        if (!closed) {
+          helperHeld();
+          return new Promise<Response>(() => {});
+        }
+        return fakeGatewayFinalText("HELPER_DONE_4D");
+      }
+      if (body.includes("HELPER_DONE_4D")) return fakeGatewayFinalText("MAIN_SAW_REPORT_4D");
+      if (body.includes(userTask)) {
+        if (!body.includes("subagent-call-4d")) {
+          return fakeGatewayToolCall("subagent-call-4d", "subagent", {
+            request: { action: "message", agent: "helper", message: helperTask },
+          });
+        }
+        if (mainWaits && !body.includes("wait-call-4d")) {
+          return fakeGatewayToolCall("wait-call-4d", "subagent", { request: { action: "wait" } });
+        }
+        return fakeGatewayFinalText("DELEGATED_4D");
+      }
+      return fakeGatewayFinalText("UNEXPECTED");
+    });
+    let active: TmuxSession | null = null;
+    try {
+      const first = await launchFx(fixture, gateway, "", "first");
+      active = first.session;
+      await active.sendText(userTask);
+      if (!mainWaits) await active.waitForText("DELEGATED_4D", TIMEOUT);
+      // The helper ran its first step, and its next request is in flight.
+      await helperInFlight;
+      await endFx(active, "SIGHUP");
+      active = null;
+      closed = true;
+
+      const before = gateway.requests.length;
+      const second = await launchFx(fixture, gateway, "-c", "second");
+      active = second.session;
+      const pane = await active.waitForText("MAIN_SAW_REPORT_4D", TIMEOUT);
+      expect(pane).not.toContain("helper was interrupted");
+      const helperRequests = gateway.requests
+        .slice(before)
+        .filter((request) => !request.body.includes(userTask) && request.body.includes(helperTask));
+      // The helper's turn goes on from its saved step: one request, which
+      // reads the step's output and fx's resume note, and the step does not
+      // run again.
+      expect(helperRequests.length).toBe(1);
+      expect(helperRequests[0]!.body).toContain("STEP_ONE_OUT_4D");
+      expect(helperRequests[0]!.body).toContain(RESUME_NOTE);
+      // The parent reads the report of the work that went on, and none that
+      // says the helper stopped.
+      const mainReads = gateway.requests.slice(before).filter((request) => request.body.includes(userTask));
+      expect(mainReads.some((request) => request.body.includes("HELPER_DONE_4D"))).toBe(true);
+      expect(mainReads.some((request) => request.body.includes("\\\"outcome\\\":\\\"interrupted\\\""))).toBe(false);
+      await active.waitForComposer(TIMEOUT);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
 test.skipIf(!tmuxAvailable())(
   "a turn a subagent's report opened stays the subagent's after a kill and -c, so auto mode never reviews it as the user's request",
   async () => {
@@ -15964,7 +16124,7 @@ function waitForMarkerFile(path: string, timeoutMs = TIMEOUT): Promise<void> {
 
 function singleWrapperChildPid(session: TmuxSession): number {
   const wrapper = session.processPid();
-  const children = execFileSync("pgrep", ["-P", String(wrapper)], { encoding: "utf8" })
+  const children = execFileSync("pgrep", ["-P", String(wrapper)], { encoding: "utf8", timeout: 10_000 })
     .trim()
     .split("\n");
   if (children.length !== 1) throw new Error(`expected one child of wrapper ${wrapper}, saw ${children.length}`);

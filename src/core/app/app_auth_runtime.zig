@@ -46,6 +46,7 @@ const ProviderSwitchDecision = auth_transition.ProviderSwitchDecision;
 const ProviderSwitchIntent = auth_transition.ProviderSwitchIntent;
 const decideProviderSwitch = auth_transition.decideProviderSwitch;
 const provider_busy_message = "Provider switching is unavailable until active and queued work finishes.";
+const credential_busy_message = "Credential switching is unavailable until active and queued work finishes.";
 
 fn providerFailureMessage(
     intent: ProviderSwitchIntent,
@@ -405,27 +406,55 @@ pub const PendingPromptCredentialReadiness = union(enum) {
     rejected,
 };
 
-/// Whether a waiting prompt's passed credential check still holds while `app.auth` holds a credential from
-/// `source`. The worker gets that credential when the prompt is queued, and another agent's check can have chosen
-/// one for another provider since, so it must still serve the prompt's own `provider` (R4.8). A configured
-/// connection's credential does not say which connection it is for, so that check holds only on screen, and a
-/// tick off screen clears it.
-fn credentialCheckHolds(provider: model_provider.ProviderId, source: ?credentials.Source, view: submission_state.PromptView) bool {
-    if (provider == .configured) return view == .on_screen;
-    return model_provider.authorizesCredential(provider, source);
+/// The credential `app.auth` holds now, as a waiting prompt's check reads it.
+const HeldCredential = struct {
+    source: ?credentials.Source,
+    /// The configured connection it was resolved for (`AuthRuntime.configuredCredentialFor`), or null.
+    configured_for: ?model_provider.ProviderId = null,
+};
+
+/// Whether a waiting prompt's passed credential check still holds while `app.auth` holds `held`. The worker gets
+/// that credential when the prompt is queued, and since the check another agent's check can have chosen one for
+/// another provider, or a source choice or a credential adoption on screen can have replaced it, so it must still
+/// serve the prompt's own `provider` (R4.8). Every configured connection's credential has the source
+/// `.configured`, so a configured check also needs the credential to be the one resolved for this connection, and
+/// it holds only on screen: a tick off screen clears it, and the check runs again when the agent shows.
+fn credentialCheckHolds(provider: model_provider.ProviderId, held: HeldCredential, view: submission_state.PromptView) bool {
+    if (!model_provider.authorizesCredential(provider, held.source)) return false;
+    if (provider != .configured) return true;
+    if (view == .off_screen) return false;
+    if (held.source == .host_managed) return true;
+    const resolved_for = held.configured_for orelse return false;
+    return resolved_for.eql(provider);
+}
+
+test "a configured prompt's credential check on screen holds only while the credential is its own connection's" {
+    const connection: model_provider.ProviderId = .{ .configured = .{ .len = 0 } };
+    var other: model_provider.ProviderId = .{ .configured = .{ .len = 1 } };
+    other.configured.bytes[0] = 'b';
+    // A source choice or `/auth` Automatic on the same screen replaced the credential under the waiting prompt.
+    try std.testing.expect(!credentialCheckHolds(connection, .{ .source = null }, .on_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .{ .source = .ai_gateway_api_key }, .on_screen));
+    // Another configured connection's credential has the same source.
+    try std.testing.expect(!credentialCheckHolds(connection, .{ .source = .configured, .configured_for = other }, .on_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .{ .source = .configured }, .on_screen));
+    try std.testing.expect(credentialCheckHolds(connection, .{ .source = .configured, .configured_for = connection }, .on_screen));
+    try std.testing.expect(credentialCheckHolds(connection, .{ .source = .host_managed }, .on_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .{ .source = .host_managed }, .off_screen));
 }
 
 test "a waiting prompt's credential check holds only while the credential serves its provider" {
-    try std.testing.expect(credentialCheckHolds(.gateway, .fx_login, .on_screen));
-    try std.testing.expect(credentialCheckHolds(.gateway, .ai_gateway_api_key, .off_screen));
-    try std.testing.expect(!credentialCheckHolds(.gateway, .chatgpt_subscription, .off_screen));
-    try std.testing.expect(!credentialCheckHolds(.gateway, null, .on_screen));
-    try std.testing.expect(credentialCheckHolds(.codex, .chatgpt_subscription, .off_screen));
-    try std.testing.expect(!credentialCheckHolds(.codex, .ai_gateway_api_key, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.gateway, .{ .source = .fx_login }, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.gateway, .{ .source = .ai_gateway_api_key }, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.gateway, .{ .source = .chatgpt_subscription }, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.gateway, .{ .source = null }, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.codex, .{ .source = .chatgpt_subscription }, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.codex, .{ .source = .ai_gateway_api_key }, .on_screen));
     const connection: model_provider.ProviderId = .{ .configured = .{ .len = 0 } };
-    try std.testing.expect(credentialCheckHolds(connection, .configured, .on_screen));
-    try std.testing.expect(!credentialCheckHolds(connection, .configured, .off_screen));
-    try std.testing.expect(!credentialCheckHolds(connection, .host_managed, .off_screen));
+    const own: HeldCredential = .{ .source = .configured, .configured_for = connection };
+    try std.testing.expect(credentialCheckHolds(connection, own, .on_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, own, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .{ .source = .host_managed }, .off_screen));
 }
 
 pub fn Runtime(comptime App: type) type {
@@ -437,7 +466,11 @@ pub fn Runtime(comptime App: type) type {
 
         /// `credentialCheckHolds` for `agent`'s waiting prompt and the credential `app.auth` holds now.
         pub fn waitingPromptCredentialHolds(app: *App, agent: *AppAgent, view: submission_state.PromptView) bool {
-            return credentialCheckHolds(provider_runtime.providerOf(app, agent), app.auth.credentialSource(), view);
+            const held: HeldCredential = .{
+                .source = app.auth.credentialSource(),
+                .configured_for = if (comptime @hasDecl(@TypeOf(app.auth), "configuredCredentialFor")) app.auth.configuredCredentialFor() else null,
+            };
+            return credentialCheckHolds(provider_runtime.providerOf(app, agent), held, view);
         }
 
         fn ensurePromptCredential(app: *App, agent: *AppAgent) !bool {
@@ -1731,6 +1764,7 @@ pub fn Runtime(comptime App: type) type {
         /// Clearing the remembered choice must also re-resolve, otherwise the
         /// session would keep running on a source precedence no longer selects.
         fn applyAutomaticCredential(app: *App, agent: *AppAgent) !void {
+            if (try rejectCredentialChangeForWaitingPrompt(app, agent)) return;
             forgetCredentialSource(app);
             app.auth.closePicker(app.alloc);
             applyCredentialChange(app, try app.auth.reselectByPrecedence(app.alloc));
@@ -1762,6 +1796,7 @@ pub fn Runtime(comptime App: type) type {
         /// chain further work (the inline picker's provider switch) can stop
         /// when it did not. Failure is already explained to the user here.
         pub fn applySourceChoice(app: *App, agent: *AppAgent, source: credentials.Source) !bool {
+            if (try rejectCredentialChangeForWaitingPrompt(app, agent)) return false;
             if (try rejectPendingPreparation(app)) return false;
             const body = try app.alloc.print(
                 "Switched credential to {s}.",
@@ -2252,6 +2287,14 @@ pub fn Runtime(comptime App: type) type {
             return alloc.print("{s}: {s}", .{ credentials.sourceLabel(failure.source), message });
         }
 
+        /// A prompt that waits after its credential check keeps the credential the check chose until it is queued,
+        /// as a provider switch does (`switchProvider`), so a source choice or `/auth` Automatic waits too (R4.8).
+        fn rejectCredentialChangeForWaitingPrompt(app: *App, agent: *AppAgent) !bool {
+            if (!pendingPromptBlocksPreparation(app, agent)) return false;
+            try app.writeDomainNotice(.{ .topic = "auth", .tone = .neutral, .body = credential_busy_message }, true);
+            return true;
+        }
+
         fn pendingPromptBlocksPreparation(_: *const App, agent: *const AppAgent) bool {
             if (comptime !agents.hasAgentField(App, "submission")) return false;
             const pending = agent.submission.pending orelse return false;
@@ -2356,6 +2399,7 @@ pub fn Runtime(comptime App: type) type {
             target: model_provider.ProviderId,
             model: []const u8,
         ) !void {
+            if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.personChose(app.alloc, .pair);
             if (comptime provider_runtime.supported(App) and @hasField(App, "screen_owner")) {
                 if (agent.role == .subagent) return provider_runtime.replaceSelectionFor(app, agent, target, model);
             }
@@ -3985,6 +4029,7 @@ const TestAuth = struct {
     team_selection: TestTeamSelection = .{},
     sign_in_url: ?[]const u8 = null,
     picker_pop_count: usize = 0,
+    reselect_count: usize = 0,
     sign_in_entry_active: bool = false,
     sign_in_start_count: usize = 0,
     sign_in_code_entry_active: bool = false,
@@ -4293,6 +4338,11 @@ const TestAuth = struct {
     fn loadedTeamSelection(self: *TestAuth) ?*TestTeamSelection {
         self.team_selection.teams.items = &self.team_selection.rows;
         return &self.team_selection;
+    }
+
+    fn reselectByPrecedence(self: *TestAuth, _: std.mem.Allocator) !bool {
+        self.reselect_count += 1;
+        return true;
     }
 
     fn closePicker(self: *TestAuth, _: std.mem.Allocator) void {
@@ -4871,6 +4921,26 @@ test "VT-4 unavailable picker source preserves active source and reports unavail
         "That credential is no longer available. The current source is unchanged.\n",
         app.transcript.items,
     );
+}
+
+test "a source choice and /auth Automatic wait while a prompt that passed its credential check waits to start" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.select_result = true;
+    app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+    app.agent().submission.pending.?.phase = .adopted;
+    app.agent().submission.pending.?.credential_admitted = true;
+    defer app.agent().submission.pending = null;
+
+    try std.testing.expect(!try Runtime(TestApp).applySourceChoice(&app, (&app).agent(), .stored_key));
+    try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_write_count);
+    try std.testing.expectEqualStrings(credential_busy_message ++ "\n", app.transcript.items);
+
+    try Runtime(TestApp).applyAutomaticCredential(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 0), app.auth.reselect_count);
+    try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+    try std.testing.expectEqualStrings(credential_busy_message ++ "\n" ++ credential_busy_message ++ "\n", app.transcript.items);
 }
 
 test "completed credential switch emits exactly one transcript line" {

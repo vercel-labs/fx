@@ -19,6 +19,8 @@
 //!      "decls": [[FIRST, LAST, TEST, PUB, HEX or null], ...],
 //!      "uses": [[LINE, HEX], ...],
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
+//!      "fields": [[LINE, [NAME, ...]], ...],    each @field call
+//!      "switches": [[LINE, [NAME, ...]], ...],  each switch
 //!      "calls": [[LINE, FN, CALLEE, [ARG, ...]], ...],   only with --calls
 //!      "functions": [[FIRST, LAST, HEX], ...],          only with --calls
 //!      "code": HEX,                        only with --code
@@ -57,6 +59,21 @@
 //! spawn, run, exec, or fork, named through any constants as `eql` reads
 //! them, with the name of the innermost function it is in (null when none),
 //! whether an argument names something in std.testing, and the call's path.
+//!
+//! `fields` holds each @field call, in source order: the line of its first
+//! token, and each field name its second argument can give (`fieldNames`):
+//! a string with its escapes decoded, or a constant bound to one, as `eql`
+//! reads a value, either branch of an `if` or side of an `orelse` or a
+//! `catch`, and the two sides of `++` joined, each as HEX; none for any
+//! other argument. `switches` holds each switch, in source order: the line
+//! of its first token, and each name its operand can end in
+//! (`operandNames`): a field's name, such as `sink` in
+//! `app.session().sink`, or a plain name, through `try`, `comptime`, `.*`,
+//! `.?`, parentheses, either branch of an `if`, and either side of an
+//! `orelse` or a `catch`, each as HEX; none for any other operand, such as
+//! a call. A call or an operand that zig fmt splits over lines, or that
+//! holds a comment, is one. A chain of branches or `++` of any length is
+//! read whole; a `++` keeps at most `max_joined` joined names.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -564,6 +581,8 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     }
     try out.writeByte(']');
     try writeStarts(gpa, out, &source);
+    try writeFields(gpa, out, &source);
+    try writeSwitches(gpa, out, &source);
     if (wanted.calls) try writeCalls(gpa, out, &source);
     if (wanted.code) {
         try out.writeAll(",\"code\":");
@@ -725,6 +744,173 @@ fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
         try out.writeAll("]]");
     }
     try out.writeByte(']');
+}
+
+/// Writes `,"fields":[...]`: each @field call and the field name it reads,
+/// as the file's comment says.
+fn writeFields(gpa: Allocator, out: *Writer, source: *const Source) !void {
+    const tree = &source.tree;
+    var fields: std.ArrayList(struct { u32, Ast.Node.Index }) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node = nodeAt(i);
+        if (!isBuiltinCall(tree.nodeTag(node))) continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@field")) continue;
+        try fields.append(gpa, .{ source.line(tree.firstToken(node)), node });
+    }
+    sortByLine(fields.items);
+    try out.writeAll(",\"fields\":[");
+    for (fields.items, 0..) |entry, n| {
+        if (n > 0) try out.writeByte(',');
+        var buffer: [2]Ast.Node.Index = undefined;
+        const params = tree.builtinCallParams(&buffer, entry[1]).?;
+        var names: std.ArrayList([]const u8) = .empty;
+        if (params.len == 2) try fieldNames(source, params[1], 0, &names);
+        try out.print("[{d},", .{entry[0]});
+        try writeNames(out, names.items);
+        try out.writeByte(']');
+    }
+    try out.writeByte(']');
+}
+
+/// Writes `,"switches":[...]`: each switch and the name its operand ends
+/// in, as the file's comment says.
+fn writeSwitches(gpa: Allocator, out: *Writer, source: *const Source) !void {
+    const tree = &source.tree;
+    var switches: std.ArrayList(struct { u32, Ast.Node.Index }) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node = nodeAt(i);
+        if (tree.fullSwitch(node) == null) continue;
+        try switches.append(gpa, .{ source.line(tree.firstToken(node)), node });
+    }
+    sortByLine(switches.items);
+    try out.writeAll(",\"switches\":[");
+    for (switches.items, 0..) |entry, n| {
+        if (n > 0) try out.writeByte(',');
+        var names: std.ArrayList([]const u8) = .empty;
+        try operandNames(source, tree.fullSwitch(entry[1]).?.ast.condition, &names);
+        try out.print("[{d},", .{entry[0]});
+        try writeNames(out, names.items);
+        try out.writeByte(']');
+    }
+    try out.writeByte(']');
+}
+
+/// The most joined names one `++` keeps: each side can give several names,
+/// so the joined names of nested `++` could grow without end.
+const max_joined = 256;
+
+/// `node` without its parentheses and a `comptime` before it.
+fn withoutComptime(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
+    var inner = ungrouped(tree, node);
+    while (tree.nodeTag(inner) == .@"comptime") inner = ungrouped(tree, tree.nodeData(inner).node);
+    return inner;
+}
+
+/// Appends to `names` each field name `node` can give, as the file's
+/// comment says. A branch or a side is a node of its own in the tree, so
+/// the walk ends; `depth` counts only the `++` sides it reads.
+fn fieldNames(source: *const Source, node: Ast.Node.Index, depth: u8, names: *std.ArrayList([]const u8)) Allocator.Error!void {
+    if (depth > 64) return;
+    const tree = &source.tree;
+    var pending: std.ArrayList(Ast.Node.Index) = .empty;
+    try pending.append(source.gpa, node);
+    while (pending.pop()) |next| {
+        const inner = withoutComptime(tree, next);
+        switch (tree.nodeTag(inner)) {
+            .@"orelse", .@"catch" => {
+                const left, const right = tree.nodeData(inner).node_and_node;
+                try pending.appendSlice(source.gpa, &.{ right, left });
+            },
+            .@"if", .if_simple => {
+                const branches = tree.fullIf(inner).?.ast;
+                if (branches.else_expr.unwrap()) |other| try pending.append(source.gpa, other);
+                try pending.append(source.gpa, branches.then_expr);
+            },
+            .array_cat => try joinedNames(source, inner, depth, names),
+            else => switch (try source.resolve(inner, 0)) {
+                .str => |text| try names.append(source.gpa, text),
+                else => {},
+            },
+        }
+    }
+}
+
+/// Appends to `names` each name the `++` chain `node` can give: every name
+/// of each part joined in order, at most `max_joined`. The chain is read in
+/// a loop, so its length has no limit.
+fn joinedNames(source: *const Source, node: Ast.Node.Index, depth: u8, names: *std.ArrayList([]const u8)) Allocator.Error!void {
+    const tree = &source.tree;
+    // `a ++ b ++ c` is `(a ++ b) ++ c`: its parts, last first.
+    var parts: std.ArrayList(Ast.Node.Index) = .empty;
+    var at = node;
+    while (tree.nodeTag(at) == .array_cat) {
+        const left, const right = tree.nodeData(at).node_and_node;
+        try parts.append(source.gpa, right);
+        at = withoutComptime(tree, left);
+    }
+    try parts.append(source.gpa, at);
+    var joined: std.ArrayList([]const u8) = .empty;
+    try joined.append(source.gpa, "");
+    var index = parts.items.len;
+    while (index > 0) {
+        index -= 1;
+        var values: std.ArrayList([]const u8) = .empty;
+        try fieldNames(source, parts.items[index], depth + 1, &values);
+        var longer: std.ArrayList([]const u8) = .empty;
+        for (joined.items) |first| for (values.items) |last| {
+            if (longer.items.len == max_joined) break;
+            try longer.append(source.gpa, try std.mem.concat(source.gpa, u8, &.{ first, last }));
+        };
+        joined = longer;
+        if (joined.items.len == 0) return;
+    }
+    try names.appendSlice(source.gpa, joined.items);
+}
+
+/// Appends to `names` each name a switch's operand can end in, as the
+/// file's comment says. Each node is read once, so the walk ends.
+fn operandNames(source: *const Source, operand: Ast.Node.Index, names: *std.ArrayList([]const u8)) Allocator.Error!void {
+    const tree = &source.tree;
+    var pending: std.ArrayList(Ast.Node.Index) = .empty;
+    try pending.append(source.gpa, operand);
+    while (pending.pop()) |next| {
+        const node = ungrouped(tree, next);
+        switch (tree.nodeTag(node)) {
+            .@"try", .@"comptime", .deref => try pending.append(source.gpa, tree.nodeData(node).node),
+            .unwrap_optional => try pending.append(source.gpa, tree.nodeData(node).node_and_token[0]),
+            .@"orelse", .@"catch" => {
+                const left, const right = tree.nodeData(node).node_and_node;
+                try pending.appendSlice(source.gpa, &.{ right, left });
+            },
+            .@"if", .if_simple => {
+                const branches = tree.fullIf(node).?.ast;
+                if (branches.else_expr.unwrap()) |other| try pending.append(source.gpa, other);
+                try pending.append(source.gpa, branches.then_expr);
+            },
+            .identifier => try names.append(source.gpa, try source.name(tree.nodeMainToken(node))),
+            .field_access => try names.append(source.gpa, try source.name(tree.nodeData(node).node_and_token[1])),
+            else => {},
+        }
+    }
+}
+
+/// Writes `names` as a JSON list of HEX.
+fn writeNames(out: *Writer, names: []const []const u8) Writer.Error!void {
+    try out.writeByte('[');
+    for (names, 0..) |name, n| {
+        if (n > 0) try out.writeByte(',');
+        try writeHex(out, name);
+    }
+    try out.writeByte(']');
+}
+
+/// Sorts `items` by line, then by node, so the output is in source order.
+fn sortByLine(items: []struct { u32, Ast.Node.Index }) void {
+    std.mem.sort(struct { u32, Ast.Node.Index }, items, {}, struct {
+        fn lessThan(_: void, a: struct { u32, Ast.Node.Index }, b: struct { u32, Ast.Node.Index }) bool {
+            return a[0] < b[0] or (a[0] == b[0] and @backingInt(a[1]) < @backingInt(b[1]));
+        }
+    }.lessThan);
 }
 
 /// The tokens of `node` joined, without the spaces and comments between

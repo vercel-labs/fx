@@ -33,7 +33,8 @@ export const DONE = "RESUME_FILL_DONE_7d1";
 /// One resumed frame's byte budget (128 KiB) plus the screen and footer.
 export const FRAME_BYTES = 160 * 1024;
 const LINE_FILL = "alpha beta gamma delta ".repeat(15).trimEnd();
-const HISTORY_ROW = /^ {2}history line (\d{5}) /;
+/// A narrow row can end right after the number, where the wrap drops the space.
+const HISTORY_ROW = /^ {2}history line (\d{5})(?: |$)/;
 /// A row of the reply `replyWhileStopped` streams (`replyRows`).
 const REPLY_ROW = /^\s*reply row (\d{5})(?: |$)/;
 const SYNC_END = "\x1b[?2026l";
@@ -52,6 +53,10 @@ export type Scenario = {
   /// prompt in its language, or fx's response-language check drops the reply
   /// and asks again (`language_retries`).
   prompt?: string;
+  /// The terminal's columns; by default 100. At a narrow width the status
+  /// lines wrap, so one that replaces another can take fewer rows. The
+  /// prompt's row must still fit on one row.
+  cols?: number;
   /// The turn's first step: read a file, or run a shell command that prints
   /// a line every few milliseconds, so its row replaces itself many times.
   tool?: "read" | "storm";
@@ -60,6 +65,10 @@ export type Scenario = {
   duringFill?: (terminal: TmuxSession, trace: () => string, steps: FillSteps) => Promise<void>;
   /// Sends Esc while the turn's request waits, then a second prompt.
   escThenSecond?: boolean;
+  /// Sends Esc while the turn's request waits, and nothing after it: the
+  /// stopped turn's "Cancelled" stays the last row while the fill goes on,
+  /// and the turn ends there, with no reply.
+  escOnly?: boolean;
   /// Runs once every history row is written, while the turn still waits.
   afterFill?: (terminal: TmuxSession) => Promise<void>;
   /// Lowers the per-frame history budget via `FX_TEST_HISTORY_SLICE_BYTES`
@@ -126,7 +135,7 @@ function cpuSeconds(pid: number): number {
     const fields = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ");
     return (Number(fields[11]) + Number(fields[12])) / 100;
   } catch {
-    const time = execFileSync("ps", ["-o", "time=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    const time = execFileSync("ps", ["-o", "time=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
     return time.split(":").reduce((total, part) => total * 60 + Number(part), 0);
   }
 }
@@ -275,6 +284,8 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
   let ended = false;
   let hidden = 0;
   let firstHidden = "";
+  let blankBottom = 0;
+  let firstBlankBottom = "";
   let largest = 0;
   for (const write of writes) {
     largest = Math.max(largest, write.payload.length);
@@ -293,8 +304,14 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
       hidden++;
       if (!firstHidden) firstHidden = grid.filter((row) => row.trim()).slice(-6).join(" | ");
     }
+    // The history fills the screen, so the footer's last row is the
+    // screen's: a blank row there is the footer raised over nothing.
+    if (shown && !ended && grid.length > 0 && grid[grid.length - 1]!.trim() === "") {
+      blankBottom++;
+      if (!firstBlankBottom) firstBlankBottom = grid.filter((row) => row.trim()).slice(-6).join(" | ");
+    }
   }
-  return { shown, hidden, first_hidden: firstHidden, largest_write: largest };
+  return { shown, hidden, first_hidden: firstHidden, blank_bottom: blankBottom, first_blank_bottom: firstBlankBottom, largest_write: largest };
 }
 
 /// OSC 9;4 progress reports fx wrote between `from` and `to` (ms since the
@@ -391,9 +408,15 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     const launcher = scenario.busyTerminal ? `/usr/bin/perl -e ${shellQuote(NONBLOCKING_TTY)} ` : "";
     const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${launcher}${shellQuote(bin)}${args}`;
     const socketName = `fx-resume-fill-${process.pid}-${++socketCounter}-${Date.now()}`;
+    const cols = scenario.cols ?? 100;
+    // Each history line wraps to at most this many rows, which tmux's history
+    // must keep: the row's indent of 2 and a word that does not fit take
+    // columns from each row. At 100 columns it is 5.
+    const longestWord = Math.max(...history[0]!.split(" ").map((word) => word.length));
+    const rowsPerLine = Math.ceil(history[0]!.length / Math.max(cols - 2 - (longestWord - 1), 1)) + 1;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true, socketName,
-      width: 100, height: 40, startupWaitMs: 0, minimumHistoryLines: scenario.lines * 5 + 5000, stderrPath,
+      width: cols, height: 40, startupWaitMs: 0, minimumHistoryLines: scenario.lines * rowsPerLine + 5000, stderrPath,
     });
     const trace = () => readFileSync(tracePath, "utf8");
     if (scenario.send === "picker") {
@@ -526,20 +549,24 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       };
     }
     await waitFor(() => held, "the turn's request");
-    if (scenario.escThenSecond) {
+    if (scenario.escThenSecond || scenario.escOnly) {
       // The first Esc arms the stop and the second stops the turn. Typing
       // before fx reads the second Esc would join it and the first letter
-      // into Alt+letter, so wait for fx's own record of the stop.
+      // into Alt+letter, so wait for fx's own record of the stop. A narrow
+      // footer may not show the cue, so the first wait is on fx's record too.
       const stops = () => trace().split("[input] cancel active operation").length - 1;
+      const armed = () => trace().split("event=esc_interrupt_armed").length - 1;
       const stopsBefore = stops();
+      const armedBefore = armed();
       await terminal.sendKeys("Escape");
-      await terminal.waitForText("esc again to interrupt", TIMEOUT);
+      await waitFor(() => armed() > armedBefore, "the first Esc to arm the stop", TIMEOUT);
       await terminal.sendKeys("Escape");
       await waitFor(() => stops() > stopsBefore, "Esc to stop the turn", TIMEOUT);
       await terminal.waitForComposer(TIMEOUT);
-      await terminal.sendText(SECOND);
+      if (scenario.escThenSecond) await terminal.sendText(SECOND);
     }
-    const turnEnded = (pane: string) => pane.includes(DONE) && turnSettled(pane);
+    // A turn that Esc stopped with no prompt after it ends on its "Cancelled".
+    const turnEnded = (pane: string) => pane.includes(scenario.escOnly ? "Cancelled" : DONE) && turnSettled(pane);
     if (scenario.replyEndsBeforeFill) {
       hold.release(DONE);
       await readPainted(trace, "the reply's end and the turn's end", () => session.capturePane(), turnEnded);

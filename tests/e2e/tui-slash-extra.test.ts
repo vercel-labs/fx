@@ -16,7 +16,7 @@ import {
   HAS_API_KEY,
   REPO_ROOT,
 } from "../evals/eval-helpers";
-import { catalogMenuItemCount, readTrace } from "./tui-render-assertions";
+import { catalogMenuItemCount, catalogMenuShown, readTrace } from "./tui-render-assertions";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -1588,10 +1588,12 @@ describe.skipIf(!tmuxAvailable())("tui: MCP commands", () => {
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
-      // Nothing listens on port 9, so the background start fails at once.
+      // fx never starts a server that is turned off, so nothing on the screen
+      // changes by itself, such as the activity row that counts the seconds
+      // while fx connects a server.
       writeFileSync(
         join(home, ".fx", "mcp.json"),
-        JSON.stringify({ mcpServers: { docs: { type: "http", url: "http://127.0.0.1:9/mcp" } } }),
+        JSON.stringify({ mcpServers: { docs: { type: "http", url: "http://127.0.0.1:9/mcp", enabled: false } } }),
       );
 
       try {
@@ -1613,7 +1615,7 @@ describe.skipIf(!tmuxAvailable())("tui: MCP commands", () => {
         await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
         await session.sendKeys("Escape");
         const closed = await session.waitForPane(
-          (pane) => !pane.includes("MCP servers"),
+          (pane) => !catalogMenuShown(pane, "MCP servers"),
           5_000,
         );
         expect(hasEmptyComposer(closed)).toBe(true);
