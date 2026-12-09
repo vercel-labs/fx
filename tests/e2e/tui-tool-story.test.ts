@@ -1305,8 +1305,8 @@ test.skipIf(!tmuxAvailable())(
     });
     const expectReason = (lines: string[]) => {
       // Like any failure a turn ends on, its row says why, as core counted
-      // it, but not the error the model got.
-      expect(lines).toContain("└ Couldn't run ls, printf · 2 invalid fields");
+      // it, but not the error the model got. The conflict is one problem.
+      expect(lines).toContain("└ Couldn't run ls, printf · 1 invalid field");
       expect(lines.some((line) => /Choose either|Failed /.test(line))).toBe(false);
     };
     expectReason(paneLines(pane));
