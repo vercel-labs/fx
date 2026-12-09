@@ -476,13 +476,15 @@ test "Responses images remain on their owning users across tools and later promp
 test "Responses preverified image input rejects ambiguous message ownership" {
     const images = [_]image_attachments.VerifiedSnapshot{.{ .bytes = @constCast("verified"), .media_type = "image/png" }};
     const attachment = types.ImageAttachment{ .path = @constCast("must-not-read"), .media_type = @constCast("image/png") };
-    const cases = [_][]const types.ChatMessage{
-        &.{},
-        &.{.{ .role = .assistant, .content = "not a user" }},
-        &.{ .{ .role = .user, .content = "first" }, .{ .role = .user, .content = "second" } },
-        &.{.{ .role = .user, .content = "mixed", .images = &.{attachment} }},
+    const cases = [_]struct { name: []const u8, messages: []const types.ChatMessage }{
+        .{ .name = "no messages", .messages = &.{} },
+        .{ .name = "an assistant message", .messages = &.{.{ .role = .assistant, .content = "not a user" }} },
+        .{ .name = "two user messages", .messages = &.{ .{ .role = .user, .content = "first" }, .{ .role = .user, .content = "second" } } },
+        .{ .name = "a user message with an image of its own", .messages = &.{.{ .role = .user, .content = "mixed", .images = &.{attachment} }} },
     };
-    for (cases) |messages| {
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const messages = case.messages;
         var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer out.deinit();
         try std.testing.expectError(error.InvalidVerifiedImagePlacement, ImageInputTest.write(std.testing.allocator, &out.writer, messages, &images));
@@ -1688,6 +1690,7 @@ test "Responses message replay rejects ambiguous or invalid spans" {
         ,
     };
     for (cases) |parts_json| {
+        errdefer std.debug.print("failed case: {s}\n", .{parts_json});
         var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer out.deinit();
         const messages = [_]types.ChatMessage{.{ .role = .assistant, .content = "a\n\nbc", .provider_replay = .{ .source = .{ .provider = .codex, .model = "fixture-model" }, .parts_json = parts_json } }};
@@ -2541,6 +2544,7 @@ test "Responses rejects malformed supplied output indexes without requiring omit
         "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0.0,\"delta\":\"{}\"}",
     };
     for (cases) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(ToolRecordTest.start);

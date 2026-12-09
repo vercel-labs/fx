@@ -1688,8 +1688,8 @@ test "Google Gemini wipes a refusal's messages when it runs out of memory readin
     // The token is not the marker, so masking keeps the body's text in each
     // message; an allocation that fails partway frees them on error paths.
     for ([_]struct { name: []const u8, body: []const u8, status_line: []const u8 }{
-        .{ .name = "an API key's daily limit", .body = daily_limit_quoting_body, .status_line = "429 Too Many Requests" },
-        .{ .name = "an API key with no quota", .body = zero_quota_quoting_body, .status_line = "429 Too Many Requests" },
+        .{ .name = "a subscription's daily limit", .body = daily_limit_quoting_body, .status_line = "429 Too Many Requests" },
+        .{ .name = "a subscription with no quota", .body = zero_quota_quoting_body, .status_line = "429 Too Many Requests" },
         .{ .name = "a subscription's plan link", .body = plan_link_quoting_body, .status_line = "402 Payment Required" },
     }) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
