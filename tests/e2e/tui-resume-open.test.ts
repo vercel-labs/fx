@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { stdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
@@ -743,7 +744,7 @@ test.skipIf(!tmuxAvailable())(
 /// A session saved by `fx ask` in `first`, and the picker opened in `other`
 /// (D112). A prompt that holds FOLDER_PWD runs `pwd` in the shell, and one
 /// that holds FOLDER_TOUCH writes a file, which ask mode asks about.
-async function setupTwoFolders() {
+async function setupTwoFolders(reply?: (body: string) => Response | Promise<Response> | undefined) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-folder-")));
   const home = join(root, "home");
   const first = join(root, "projA");
@@ -752,6 +753,8 @@ async function setupTwoFolders() {
   const stderrPath = join(root, "stderr.log");
   writeFileSync(stderrPath, "");
   const gateway = startDynamicFakeGateway((body) => {
+    const own = reply?.(body);
+    if (own) return own;
     if (body.includes("FOLDER_TOUCH")) {
       return body.includes("touch_1") ? fakeGatewayFinalText("TOUCH_DONE") : fakeShellRun("touch_1", "touch folder-ask-marker.txt");
     }
@@ -1008,6 +1011,72 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a session the startup picker opens gets its ask profile back before its interrupted request goes on, so a write still asks (end-to-end guard; the order is unit-tested)",
+  async () => {
+    // The first request of CAREFUL_WORK waits forever; once released, the
+    // model asks to write a file.
+    let holding = true;
+    const fixture = await setupTwoFolders((body) => {
+      if (!body.includes("CAREFUL_WORK")) return undefined;
+      if (body.includes("touch_1")) return fakeGatewayFinalText("TOUCH_DONE");
+      if (holding) return new Promise<Response>(() => {});
+      return fakeShellRun("touch_1", "touch folder-ask-marker.txt");
+    });
+    const profileDir = join(fixture.home, ".fx", "agents", "careful");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Asks first", permission_mode: "ask" }));
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --profile careful`,
+        cwd: fixture.first,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+      });
+      await active.waitForPane((pane) => hasEmptyComposer(stripAnsi(pane)) && stripAnsi(pane).includes("ask · "), TIMEOUT);
+      await active.sendText("CAREFUL_WORK");
+      expect(await waitForCondition(() => fixture.gateway.requests.some((request) => request.body.includes("CAREFUL_WORK")), TIMEOUT)).toBe(true);
+      // The window closes mid-turn, so the turn stays open for the next launch.
+      await active.kill();
+      active = null;
+      holding = false;
+
+      // fx -r in the same folder starts in full access (FX_PERMISSION_MODE).
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" -r`,
+        cwd: fixture.first,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+      });
+      // The interrupted session has no title yet; it lists first, as the newest.
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume") && stripAnsi(pane).includes("Untitled session"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);
+      await active.sendKeys("3");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("TOUCH_DONE") && hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
+      expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 4,
 );
 
 test.skipIf(!tmuxAvailable())(

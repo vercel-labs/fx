@@ -2507,10 +2507,21 @@ pub fn Runtime(comptime App: type) type {
             // the one open before (`SessionOpen.tla` OldKeptUntilInstall). A
             // replay into a detached transcript has written it already.
             task.showNotices(.{ .context = app, .emit = conversionNotice });
-            startPendingResume(app, agent);
+            startPickedSessionWork(app, agent, startup_pick);
+        }
+
+        /// Starts the work of a session the picker installed. The startup
+        /// picker's host group comes back first: it puts back the profile the
+        /// session ran in, with its permission mode. Only then does the
+        /// request the session left unfinished go to the running worker, so
+        /// none of its tool calls runs under the mode fx started in, as a
+        /// launch's own resume orders them (`launchStartupInstances`, then
+        /// `startPendingResume`).
+        fn startPickedSessionWork(app: *App, agent: *AppAgent, startup_pick: bool) void {
             if (startup_pick) {
                 if (comptime @hasDecl(App, "restoreStartupPickerGroup")) app.restoreStartupPickerGroup();
             }
+            startPendingResume(app, agent);
         }
 
         /// Opens `/fork`'s menu of the session's prompts, newest selected,
@@ -8267,6 +8278,9 @@ const TestApp = struct {
     continued: ?session_codec.RecoveryCheckpoint = null,
     continued_kind: ?continuation.Stop = null,
     continued_count: usize = 0,
+    /// `continued_count` when the startup picker's group came back, or null
+    /// when it never did.
+    group_restored_at: ?usize = null,
     continue_error: ?anyerror = null,
 
     fn init(alloc: Allocator, workspace_root: []const u8) !TestApp {
@@ -8274,6 +8288,10 @@ const TestApp = struct {
             .alloc = alloc,
             .workspace_root = try alloc.dupe(u8, workspace_root),
         };
+    }
+
+    pub fn restoreStartupPickerGroup(self: *TestApp) void {
+        self.group_restored_at = self.continued_count;
     }
 
     pub fn queueContinuedTurn(
@@ -8935,6 +8953,54 @@ test "a resumed request that cannot be queued says so in a notice" {
     try std.testing.expect(std.mem.find(u8, app.notices.items[0], "AccessDenied") != null);
     try std.testing.expect(agent.session_persistence.pending_request_resume == null);
     try std.testing.expectEqual(@as(usize, 1), agent.session.historyLen());
+}
+
+test "the startup picker brings back the session's host group, and its profile's mode, before the interrupted request goes on" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    const agent = (&app).agent();
+    try seedStoppedTurn(alloc, agent, paths.workspace);
+    agent.session_persistence.pending_request_resume = .{};
+
+    Runtime(TestApp).startPickedSessionWork(&app, agent, true);
+
+    try std.testing.expectEqual(@as(usize, 1), app.continued_count);
+    // The group, which sets the restored profile's permission mode, came
+    // back before the request was queued on the running worker.
+    try std.testing.expectEqual(@as(?usize, 0), app.group_restored_at);
+}
+
+test "a picker that is not the startup one restores no group, and the interrupted request still goes on" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    const agent = (&app).agent();
+    try seedStoppedTurn(alloc, agent, paths.workspace);
+    agent.session_persistence.pending_request_resume = .{};
+
+    Runtime(TestApp).startPickedSessionWork(&app, agent, false);
+
+    try std.testing.expectEqual(@as(usize, 1), app.continued_count);
+    try std.testing.expectEqual(@as(?usize, null), app.group_restored_at);
 }
 
 test "a crash-stopped turn resumes as the same turn with the resume notice" {
