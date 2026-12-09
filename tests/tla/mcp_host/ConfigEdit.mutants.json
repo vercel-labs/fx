@@ -104,16 +104,44 @@
     "config": "ConfigEdit.reload.cfg"
   },
   {
-    "description": "A prompt does not close the gate a pass opened, so a reload that still waited on a pin changes the host under the prompt's turn",
-    "old": "        g == IF mode = \"now\" THEN Opened ELSE Closed",
-    "new": "        g == IF mode = \"now\" THEN Opened ELSE gate",
+    "description": "A prompt past its limit does not close the gate a pass opened, so a reload that still waited on a pin changes the host under the prompt's turn",
+    "old": "            /\\ gate' = Closed",
+    "new": "            /\\ gate' = gate",
     "invariant": "TurnKeepsServers",
     "config": "ConfigEdit.reload.cfg"
   },
   {
-    "description": "A reload a prompt started changes the host at once, under the prompt's turn",
-    "old": "                      /\\ gate' = IF kind = \"now\" THEN \"go\" ELSE \"wait\"",
-    "new": "                      /\\ gate' = \"go\"",
+    "description": "A prompt past its limit goes while the reload is changing the host, so its turn starts on servers that change under it",
+    "old": "       ELSE /\\ late /\\ gate # \"passed\"",
+    "new": "       ELSE /\\ late",
+    "invariant": "TurnKeepsServers",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A prompt goes at once while a reload runs, without the change it could have waited for and without saying so",
+    "old": "       ELSE /\\ late /\\ gate # \"passed\"",
+    "new": "       ELSE /\\ gate # \"passed\"",
+    "invariant": "PromptWaitsForReload",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A prompt past its limit cancels the reload instead of closing its gate, so the edit it read is lost",
+    "old": "            /\\ gate' = Closed",
+    "new": "            /\\ gate' = IF job \\in {\"reading\", \"read\"} THEN \"cancelled\" ELSE gate",
+    "invariant": "HostCurrent",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A prompt past its limit drops the one more reload a change during the running one asked for, so that change never loads",
+    "old": "            /\\ due' = due",
+    "new": "            /\\ due' = \"no\"",
+    "invariant": "NoChangeMissed",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "The one more reload a change asked for changes the host at once, under the turn of a prompt that went past its limit",
+    "old": "            /\\ gate' = IF due = \"now\" THEN \"go\" ELSE \"wait\"",
+    "new": "            /\\ gate' = \"go\"",
     "invariant": "TurnKeepsServers",
     "config": "ConfigEdit.reload.cfg"
   },

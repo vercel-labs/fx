@@ -27,9 +27,10 @@
 \*     `AcpRunsWhatTheTerminalRuns`). A profile that is not JSON stops the terminal app's host, and costs an ACP
 \*     session only the profile's servers. `${VAR}` and names a terminal can't print are not classes here: they are
 \*     steps of the same function, which its unit tests and the ACP e2e tests check.
-\*   - src/core/app/app_mcp_runtime.zig refreshHost, gateReload, takeReload, and
-\*     src/core/app/app_mcp_reload_job.zig: the running terminal app's reload of a changed config,
-\*     off its input loop (the part after `Reload` below).
+\*   - src/core/app/app_mcp_runtime.zig refreshHost, gateReload, takeReload, holdReloadPastTurn,
+\*     src/core/app/app_mcp_reload_job.zig, and src/core/app/input_submit_runtime.zig mcpReloadStillHolds: the
+\*     running terminal app's reload of a changed config, off its input loop, and the prompt that waits for it (the
+\*     part after `Reload` below).
 \*   - src/core/mcp_host/verbs.zig add, remove: print the refusal and exit 1. A remove that
 \*     finds no entry exits 1 with "No MCP server named ..." and leaves the file as it was; when
 \*     the profile's misspelled servers key holds a server by that name, it adds one line that
@@ -347,9 +348,12 @@ FileNext ==
 \* which runs as a task and never on the input loop: it reads the files, which waits on each mod pin another fx
 \* holds, takes the stamp of what it read, and changes the host once its gate lets it. A reload a prompt started
 \* waits at its gate while any turn runs, so a turn keeps the servers it started with; a person's check opens the
-\* gate. Each pass of the loop opens a waiting gate while no turn runs and closes it again while one does, and a
-\* prompt closes it for its turn. The pass takes the outcome. One reload runs at a time: a change a check sees while
-\* one runs makes one more run after it. Exit cancels the reload, which then changes no host, and none starts.
+\* gate. Each pass of the loop opens a waiting gate while no turn runs and closes it again while one does. A prompt
+\* waits for the reload that runs, and the one more after it, so its turn has the change; it never starts one of its
+\* own. Past its limit it closes the gate for its turn and says it goes with the servers fx had, unless the reload is
+\* changing the host right then, which it waits for. The pass takes the outcome. One reload runs at a time: a change
+\* a check sees while one runs makes one more run after it. Exit cancels the reload, which then changes no host, and
+\* none starts.
 \* The configs above leave it off (`Reload == FALSE`), so its variables keep fixed values; ConfigEdit.reload.cfg
 \* turns it on with `Reload <- On`.
 On == TRUE
@@ -366,39 +370,47 @@ Views == {[kind |-> "loaded", runs |-> r] : r \in [Files -> SUBSET Names]} \cup 
 VARIABLES
     host,          \* what the host runs
     stamp,         \* the files as fx last saw them: at a check that started or marked a reload, or as a reload read them
-    job,           \* the reload: "none"; "reading", while it waits on the mod pins; "read", at its gate; "done", its
-                   \* outcome waiting for the input loop
+    job,           \* the reload: "none"; "reading", while it waits on the mod pins; "read", at its gate; "changing",
+                   \* past its gate; "done", its outcome waiting for the input loop
     snap,          \* what the reload read, or NoView
     gate,          \* "wait", "go", "passed" once the reload went on to change the host, or "cancelled"
     now,           \* the running reload changes the host at once: a person asked for MCP
     due,           \* "no", or "now" or "between": a change came while a reload ran, so one more runs after it
-    turn,          \* a turn of some agent runs, is queued, or waits to start
+    turn,          \* a turn of some agent runs or is queued
+    waiting,       \* a prompt waits to start its turn
+    late,          \* the waiting prompt is past its limit
     closing,       \* exit began
     missed,        \* ghost: a check saw a change the running reload had already read past
     changedInTurn, \* ghost: a reload a prompt started changed the host while a turn ran
-    changedAtExit  \* ghost: a reload changed the host after exit began
+    changedAtExit, \* ghost: a reload went on to change the host after exit began
+    early          \* ghost: a prompt's turn started before its limit while a reload still ran or was due
 
-rvars == <<host, stamp, job, snap, gate, now, due, turn, closing, missed, changedInTurn, changedAtExit>>
+rvars == <<host, stamp, job, snap, gate, now, due, turn, waiting, late, closing, missed, changedInTurn, changedAtExit,
+           early>>
 
 RTypeOK ==
     /\ host \in [Files -> SUBSET Names]
     /\ stamp \in Views \cup {NoView}
-    /\ job \in {"none", "reading", "read", "done"}
+    /\ job \in {"none", "reading", "read", "changing", "done"}
     /\ snap \in Views \cup {NoView}
     /\ gate \in {"wait", "go", "passed", "cancelled"}
     /\ now \in BOOLEAN
     /\ due \in {"no", "now", "between"}
-    /\ turn \in BOOLEAN /\ closing \in BOOLEAN /\ missed \in BOOLEAN
-    /\ changedInTurn \in BOOLEAN /\ changedAtExit \in BOOLEAN
+    /\ turn \in BOOLEAN /\ waiting \in BOOLEAN /\ late \in BOOLEAN /\ closing \in BOOLEAN /\ missed \in BOOLEAN
+    /\ changedInTurn \in BOOLEAN /\ changedAtExit \in BOOLEAN /\ early \in BOOLEAN
 
 \* fx starts with what the files give, and loads its host from them on the input loop (`loadHost`).
 RInit ==
     /\ host = IF Reload THEN DiskView.runs ELSE NoServers
     /\ stamp = IF Reload THEN DiskView ELSE NoView
     /\ job = "none" /\ snap = NoView /\ gate = "go" /\ now = TRUE /\ due = "no"
-    /\ turn = FALSE /\ closing = FALSE /\ missed = FALSE /\ changedInTurn = FALSE /\ changedAtExit = FALSE
+    /\ turn = FALSE /\ waiting = FALSE /\ late = FALSE /\ closing = FALSE /\ missed = FALSE
+    /\ changedInTurn = FALSE /\ changedAtExit = FALSE /\ early = FALSE
 
 Running == job # "none"
+
+\* What a waiting prompt waits for (`State.reloadPending`): the reload that runs, or the one more after it.
+Pending == Running \/ due # "no"
 
 \* ConfigEdit.reload.cfg leaves out what only the edits read: the misspelled key, both keys, and size.
 ReloadFiles == held = NoTypo /\ ~both /\ ~big
@@ -409,11 +421,11 @@ Closed == IF job \in {"reading", "read"} /\ gate = "go" /\ ~now THEN "wait" ELSE
 
 \* The input loop's check (`refreshHost`), from a person ("now": `.files`, or `.requested` after a /mcp command's
 \* own change, which is `force`) or from a prompt ("between": `.prompt`). The stamp is read before the reload
-\* reads the files.
+\* reads the files. A prompt's check leaves the gate: the prompt closes it right before its turn.
 CheckSteps(mode, force) ==
     LET changed == force \/ (~Running /\ due # "no") \/ stamp # DiskView
         kind == IF mode = "now" \/ due = "now" THEN "now" ELSE "between"
-        g == IF mode = "now" THEN Opened ELSE Closed
+        g == IF mode = "now" THEN Opened ELSE gate
         n == now \/ (mode = "now" /\ Running)
     IN
     IF ~changed
@@ -439,26 +451,57 @@ CheckSteps(mode, force) ==
 Person(force) ==
     /\ Reload
     /\ CheckSteps("now", force)
-    /\ UNCHANGED <<host, turn, closing, changedInTurn, changedAtExit>>
+    /\ UNCHANGED <<host, turn, waiting, late, closing, changedInTurn, changedAtExit, early>>
 
-\* A prompt while no turn runs (`refreshMcpHostForPrompt`): its turn starts at once, with the servers fx has.
+\* A prompt while no turn runs (`refreshMcpHostForPrompt`): it waits to start its turn.
 Prompt ==
-    /\ Reload /\ ~turn /\ ~closing
+    /\ Reload /\ ~turn /\ ~waiting /\ ~closing
     /\ CheckSteps("between", FALSE)
-    /\ turn' = TRUE
-    /\ UNCHANGED <<host, closing, changedInTurn, changedAtExit>>
+    /\ waiting' = TRUE /\ late' = FALSE
+    /\ UNCHANGED <<host, turn, closing, changedInTurn, changedAtExit, early>>
+
+\* The waiting prompt's limit passes (`submission_state.mcp_reload_wait_ms`).
+Limit ==
+    /\ Reload /\ waiting /\ ~late
+    /\ late' = TRUE
+    /\ UNCHANGED <<host, stamp, job, snap, gate, now, due, turn, waiting, closing, missed, changedInTurn,
+                   changedAtExit, early>>
+
+\* The waiting prompt's turn starts (`collectPendingMcpReload`, then `holdMcpReloadPastTurn`): with the change once
+\* no reload runs or is due, or past its limit with the servers fx had, closing the gate for its turn, unless the
+\* reload is changing the host right then.
+PromptGoes ==
+    /\ Reload /\ waiting /\ ~closing
+    /\ IF ~Pending
+       THEN UNCHANGED <<gate, due, early>>
+       ELSE /\ late /\ gate # "passed"
+            /\ gate' = Closed
+            /\ due' = due
+            /\ early' = (early \/ ~late)
+    /\ waiting' = FALSE /\ late' = FALSE /\ turn' = TRUE
+    /\ UNCHANGED <<host, stamp, job, snap, now, closing, missed, changedInTurn, changedAtExit>>
+
+\* Esc or Ctrl+C withdraws the waiting prompt (`cancelPendingSubmission`); the reload goes on.
+Withdraw ==
+    /\ Reload /\ waiting
+    /\ waiting' = FALSE /\ late' = FALSE
+    /\ UNCHANGED <<host, stamp, job, snap, gate, now, due, turn, closing, missed, changedInTurn, changedAtExit,
+                   early>>
 
 TurnEnds ==
     /\ Reload /\ turn
     /\ turn' = FALSE
-    /\ UNCHANGED <<host, stamp, job, snap, gate, now, due, closing, missed, changedInTurn, changedAtExit>>
+    /\ UNCHANGED <<host, stamp, job, snap, gate, now, due, waiting, late, closing, missed, changedInTurn,
+                   changedAtExit, early>>
 
-\* Each pass of the loop opens the gate while no turn runs and closes it while one does (`gateReload`).
+\* Each pass of the loop opens the gate while no turn runs and closes it while one does (`gateReload`). A waiting
+\* prompt is no turn yet.
 PassGate ==
     /\ Reload
     /\ gate' = IF turn THEN Closed ELSE Opened
     /\ gate' # gate
-    /\ UNCHANGED <<host, stamp, job, snap, now, due, turn, closing, missed, changedInTurn, changedAtExit>>
+    /\ UNCHANGED <<host, stamp, job, snap, now, due, turn, waiting, late, closing, missed, changedInTurn,
+                   changedAtExit, early>>
 
 \* The reload reads the files once the mod pins let it, and takes the stamp of what it read. A config that does
 \* not load ends it at once, and the host keeps its servers.
@@ -467,20 +510,27 @@ Read ==
     /\ snap' = DiskView
     /\ job' = IF DiskView = Failed THEN "done" ELSE "read"
     /\ missed' = FALSE
-    /\ UNCHANGED <<host, stamp, gate, now, due, turn, closing, changedInTurn, changedAtExit>>
+    /\ UNCHANGED <<host, stamp, gate, now, due, turn, waiting, late, closing, changedInTurn, changedAtExit, early>>
 
-\* The reload's hook: it changes the host once its gate lets it, and a cancel ends it with nothing changed.
-Change ==
+\* The reload's hook: it goes on to change the host once its gate lets it, and a cancel ends it with nothing
+\* changed.
+Pass ==
     /\ Reload /\ job = "read"
     /\ gate \in {"go", "cancelled"}
     /\ IF gate = "go"
-       THEN /\ host' = snap.runs
-            /\ gate' = "passed"
-            /\ changedInTurn' = (changedInTurn \/ (turn /\ ~now /\ snap.runs # host))
-            /\ changedAtExit' = (changedAtExit \/ (closing /\ snap.runs # host))
-       ELSE UNCHANGED <<host, gate, changedInTurn, changedAtExit>>
+       THEN /\ gate' = "passed" /\ job' = "changing"
+            /\ changedAtExit' = (changedAtExit \/ closing)
+       ELSE /\ job' = "done"
+            /\ UNCHANGED <<gate, changedAtExit>>
+    /\ UNCHANGED <<host, stamp, snap, now, due, turn, waiting, late, closing, missed, changedInTurn, early>>
+
+\* It changes the host: in place, or with a new one the pass takes.
+Changed ==
+    /\ Reload /\ job = "changing"
+    /\ host' = snap.runs
     /\ job' = "done"
-    /\ UNCHANGED <<stamp, snap, now, due, turn, closing, missed>>
+    /\ changedInTurn' = (changedInTurn \/ (turn /\ ~now /\ snap.runs # host))
+    /\ UNCHANGED <<stamp, snap, gate, now, due, turn, waiting, late, closing, missed, changedAtExit, early>>
 
 \* The pass takes the outcome (`takeReload`). The stamp becomes what the reload read, so a change since, even one
 \* back to the files as the check saw them, loads at the next check.
@@ -488,7 +538,7 @@ Take ==
     /\ Reload /\ job = "done"
     /\ stamp' = IF snap = NoView THEN stamp ELSE snap
     /\ job' = "none" /\ snap' = NoView /\ gate' = "go" /\ now' = TRUE
-    /\ UNCHANGED <<host, due, turn, closing, missed, changedInTurn, changedAtExit>>
+    /\ UNCHANGED <<host, due, turn, waiting, late, closing, missed, changedInTurn, changedAtExit, early>>
 
 \* The pass after starts the one more reload a change during the last one asked for.
 StartDue ==
@@ -500,18 +550,19 @@ StartDue ==
        ELSE /\ job' = "reading" /\ snap' = NoView
             /\ gate' = IF due = "now" THEN "go" ELSE "wait"
             /\ now' = (due = "now")
-    /\ UNCHANGED <<host, turn, closing, missed, changedInTurn, changedAtExit>>
+    /\ UNCHANGED <<host, turn, waiting, late, closing, missed, changedInTurn, changedAtExit, early>>
 
 \* Exit cancels the reload first (`cancelReload`): one that has not gone on changes no host.
 Exit ==
     /\ Reload /\ ~closing
     /\ closing' = TRUE
     /\ gate' = IF job \in {"reading", "read"} /\ gate # "passed" THEN "cancelled" ELSE gate
-    /\ UNCHANGED <<host, stamp, job, snap, now, due, turn, missed, changedInTurn, changedAtExit>>
+    /\ UNCHANGED <<host, stamp, job, snap, now, due, turn, waiting, late, missed, changedInTurn, changedAtExit,
+                   early>>
 
 ReloadNext ==
-    \/ Person(FALSE) \/ Person(TRUE) \/ Prompt \/ TurnEnds \/ PassGate
-    \/ Read \/ Change \/ Take \/ StartDue \/ Exit
+    \/ Person(FALSE) \/ Person(TRUE) \/ Prompt \/ Limit \/ PromptGoes \/ Withdraw \/ TurnEnds \/ PassGate
+    \/ Read \/ Pass \/ Changed \/ Take \/ StartDue \/ Exit
 
 Next ==
     \/ FileNext /\ UNCHANGED rvars
@@ -571,6 +622,9 @@ NoChangeMissed == (~Running /\ due = "no" /\ ~closing) => ~missed
 \* A reload a prompt started never changes the host under a turn.
 TurnKeepsServers == ~changedInTurn
 
-\* No reload changes the host once exit began.
+\* No reload goes on to change the host once exit began.
 ExitChangesNothing == ~changedAtExit
+
+\* A prompt goes without the change a reload loads only past its limit, which is when it says so.
+PromptWaitsForReload == ~early
 ====
