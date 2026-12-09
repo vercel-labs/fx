@@ -2122,6 +2122,45 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    test.skipIf(!tmuxAvailable())(`a ${signal} that cuts the exit before it is done still says the prompt that had not started was not sent`, async () => {
+      // The exit holds while it gives the terminal back, before its waits, and the signal cuts it there. A SIGINT
+      // is what a third Ctrl+C sends once the terminal is back. The cut's last words count the waiting prompt (R3.8).
+      const f = fixture(body => completion(body.model, "locked reply"));
+      const tracePath = join(f.home, "fx-trace.log");
+      const heldPath = join(f.home, "shutdown.held");
+      const releasePath = join(f.home, "shutdown.release");
+      let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+      try {
+        held = await launchWithHeldSkillRefresh(f, tracePath, {
+          remainOnExit: true,
+          env: { FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath, FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath },
+        });
+        const session = held.session;
+        const fxPid = session.processPid();
+        const first = f.requests.length;
+        await sendAndWaitForAdoption(session, tracePath, "first under locked pins");
+        await session.sendText("second under locked pins");
+        await waitForPane(session, p => p.includes("┋ second under locked pins"));
+        await session.sendKeys("C-c");
+        expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=held_prompt_promoted"), TIMEOUT_MS)).toBe(true);
+        await session.sendKeys("C-c");
+        expect(await waitForCondition(() => existsSync(heldPath), TIMEOUT_MS)).toBe(true);
+        process.kill(fxPid, signal);
+        expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT_MS)).toBe(true);
+        expect(session.paneStatus().status).toBe(signal === "SIGTERM" ? 143 : 130);
+        const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(printed.split("1 prompt had not started, so it was not sent.").length - 1).toBe(1);
+        expect(f.requests.length).toBe(first);
+      } finally {
+        writeFileSync(releasePath, "go");
+        held?.locks.release();
+        if (held) await held.session.kill();
+        f.close();
+      }
+    }, 90000);
+  }
+
   // The messages of each chat request sent since `from`, each as one string, so the order of two prompts in it can be read.
   function chatMessagesSince(f: Fixture, from: number): string[] {
     return f.requests.slice(from).filter(request => request.path === "/v1/chat/completions").map(request => JSON.stringify(request.body.messages));

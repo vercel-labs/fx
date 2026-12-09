@@ -1435,6 +1435,12 @@ const App = struct {
         // A cut from here on, also one while the terminal is given back,
         // ends with this line.
         keepCutResumeLine(main_agent);
+        // Counted now, so every end of the exit, a cut too, says how many
+        // prompts had not started (R3.8). No worker takes them from here on:
+        // only the event loop, which the exit ended, sends a waiting prompt.
+        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
+            AgentsAppRuntime.discardChildSubmissions(self);
+        app_lifecycle.noteExitUnsentPrompts(unsent_prompts);
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
         if (comptime !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
@@ -1492,9 +1498,6 @@ const App = struct {
         // The Token Pass check never renews a sign-in, so stopping it
         // returns at once.
         self.token_pass_check.deinit();
-        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
-            AgentsAppRuntime.discardChildSubmissions(self);
-        app_lifecycle.noteExitUnsentPrompts(unsent_prompts);
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         // Process exit skips the model cache's deinit, so a waiting
         // `/model <name>` is dropped and traced here.
