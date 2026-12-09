@@ -280,10 +280,17 @@ pub const TerminalState = struct {
     /// passes. Past the deadline, bytes that already wait are still read: an
     /// answer that came in time was only read late. A resize wake does not
     /// end the wait. When no byte waits, the bytes read so far end a
-    /// delivery (`LaunchCursor.endDelivery`), as in the input loop.
+    /// delivery (`LaunchCursor.endDelivery`), as in the input loop; the
+    /// answer and the last held byte end one too.
     pub fn awaitLaunchCursorAnswer(self: TerminalState, launch: *launch_cursor.LaunchCursor) void {
         while (launch.waiting()) {
-            if (!launch.canTakeByte()) return launch.giveUp(.hold_full);
+            if (!launch.canTakeByte()) {
+                launch.giveUp(.hold_full);
+                // Bytes still ready may be the rest of the last held delivery.
+                const after = self.pollInput(0) catch return;
+                if (after.readable) launch.continuesInTerminal();
+                return;
+            }
             const ready = self.pollInput(0) catch return launch.giveUp(.terminal_closed);
             if (!ready.readable and !ready.closed()) launch.endDelivery();
             const remaining_ms = launch.remainingMs(io_mod.milliTimestamp());
@@ -1068,6 +1075,82 @@ test "the launch cursor wait reads an answer that waited past its deadline, and 
     try std.testing.expectEqual(@as(usize, 1), testBytesLeft(stdin_pipe[0]));
 }
 
+/// Test only: the held bytes after which a delivery ended, as the input loop takes them.
+fn testDeliveryEnds(launch: *launch_cursor.LaunchCursor, out: []u8) []const u8 {
+    var len: usize = 0;
+    while (launch.takeHeldByte()) |byte| {
+        if (launch.takeDeliveryEnd()) {
+            out[len] = byte;
+            len += 1;
+        }
+    }
+    return out[0..len];
+}
+
+test "a launch cursor wait that ends at the answer ends the delivery of the keys before it, also when a key waits after it" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    for ([_][]const u8{ "", "z" }) |after| {
+        const stdin_pipe = try testNonblockingPipe();
+        defer closeTestPipe(stdin_pipe);
+        const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+        // A paste and the answer in one burst, so no read found the terminal idle after the paste.
+        const before = "\x1b[200~hi\x1b[201~\x1b[12;1R\x1b[12;2R";
+        try std.testing.expectEqual(@as(isize, before.len), std.c.write(stdin_pipe[1], before, before.len));
+        if (after.len > 0) try std.testing.expectEqual(@as(isize, @intCast(after.len)), std.c.write(stdin_pipe[1], after.ptr, after.len));
+
+        var launch: launch_cursor.LaunchCursor = .{};
+        launch.noteAsked(io_mod.milliTimestamp());
+        terminal.awaitLaunchCursorAnswer(&launch);
+        try std.testing.expectEqual(@as(u16, 12), launch.position.?.row);
+        var ends: [8]u8 = undefined;
+        try std.testing.expectEqualStrings("~", testDeliveryEnds(&launch, &ends));
+        try std.testing.expectEqual(after.len, testBytesLeft(stdin_pipe[0]));
+    }
+}
+
+test "a launch cursor wait whose hold fills ends the last delivery only when no byte waits after it" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    for ([_][]const u8{ "y", "yz" }) |bytes| {
+        const stdin_pipe = try testNonblockingPipe();
+        defer closeTestPipe(stdin_pipe);
+        const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+        try std.testing.expectEqual(@as(isize, @intCast(bytes.len)), std.c.write(stdin_pipe[1], bytes.ptr, bytes.len));
+
+        var launch: launch_cursor.LaunchCursor = .{};
+        launch.noteAsked(io_mod.milliTimestamp());
+        // Keys read before fill the hold but for one byte.
+        while (true) {
+            var next = launch;
+            next.feed('x');
+            if (!next.canTakeByte()) break;
+            launch.feed('x');
+        }
+        terminal.awaitLaunchCursorAnswer(&launch);
+        try std.testing.expectEqual(launch_cursor.Miss.hold_full, launch.miss.?);
+        var ends: [8]u8 = undefined;
+        // With "z" still waiting, the delivery "y" is in goes on in the terminal.
+        try std.testing.expectEqualStrings(if (bytes.len == 1) "y" else "", testDeliveryEnds(&launch, &ends));
+        try std.testing.expectEqual(bytes.len - 1, testBytesLeft(stdin_pipe[0]));
+    }
+}
+
+test "a launch cursor wait whose terminal closes ends the last delivery" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer _ = std.c.close(stdin_pipe[0]);
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    _ = std.c.close(stdin_pipe[1]);
+
+    var launch: launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(io_mod.milliTimestamp());
+    // The theme probe handed on keys it read in one burst with its replies.
+    launch.feedBytes("ab");
+    terminal.awaitLaunchCursorAnswer(&launch);
+    try std.testing.expectEqual(launch_cursor.Miss.terminal_closed, launch.miss.?);
+    var ends: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("b", testDeliveryEnds(&launch, &ends));
+}
+
 test "the launch cursor wait ends at its deadline when no answer waits, and holds what came" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
@@ -1084,6 +1167,9 @@ test "the launch cursor wait ends at its deadline when no answer waits, and hold
     try std.testing.expect(launch.position == null);
     try std.testing.expectEqual(launch_cursor.Miss.no_answer, launch.miss.?);
     try std.testing.expectEqualStrings(bytes, launch.heldBytes());
+    // Nothing waited after them, so their delivery ended at the last.
+    var ends: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("R", testDeliveryEnds(&launch, &ends));
 }
 
 test "the launch cursor wait keeps waiting across SIGWINCH until the answer arrives" {

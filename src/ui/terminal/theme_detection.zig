@@ -85,6 +85,9 @@ const BackgroundBytes = struct {
     buf: [read_max_bytes]u8 = undefined,
     len: usize = 0,
     delivery_ends: std.bit_set.Static(read_max_bytes) = .empty,
+    /// The read stopped at the end of `buf` while the terminal had bytes
+    /// ready (`LaunchCursor.continuesInTerminal`).
+    continues: bool = false,
 
     fn bytes(self: *const BackgroundBytes) []const u8 {
         return self.buf[0..self.len];
@@ -92,18 +95,21 @@ const BackgroundBytes = struct {
 };
 
 /// Gives the launch cursor, in order, every byte read before the fence that
-/// is not the background reply, with the end of each delivery. A delivery
-/// that ended inside the reply or the fence ends at the byte handed on
-/// before it.
+/// is not the background reply, with the end of each delivery. The terminal
+/// wrote the reply and the fence itself, so the bytes handed on before each
+/// end a delivery there, also one that ended inside it.
 fn handOn(owner: *launch_cursor.LaunchCursor, read: *const BackgroundBytes, reply: Reply) void {
     const bytes = read.bytes();
     const handed_end = reply.fence_start orelse bytes.len;
     std.debug.assert(handed_end <= launch_cursor.max_handed_bytes);
     for (bytes, 0..) |byte, index| {
+        const reply_start = if (reply.osc) |osc| index == osc.start else false;
+        if (reply_start or index == reply.fence_start) owner.endDelivery();
         const in_reply = if (reply.osc) |osc| index >= osc.start and index < osc.end else false;
         if (index < handed_end and !in_reply) owner.feedBytes(&.{byte});
         if (read.delivery_ends.isSet(index)) owner.endDelivery();
     }
+    if (read.continues) owner.continuesInTerminal();
 }
 
 /// What the probe read, up to the fence, the end of its buffer, or the
@@ -126,8 +132,12 @@ fn readBackgroundBytes(terminal_state: *const shell_runtime.TerminalState, deadl
         const n = terminal_state.read(read.buf[read.len .. read.len + 1]) catch break;
         if (n == 0) break;
         read.len += n;
-        if (backgroundReply(read.bytes()).fence_start != null) break;
+        if (backgroundReply(read.bytes()).fence_start != null) return;
     }
+    // The buffer is full: bytes still ready may be the rest of this delivery.
+    if (read.len < read.buf.len) return;
+    const after = terminal_state.pollInput(0) catch return;
+    if (after.readable) read.continues = true else if (!after.closed()) read.delivery_ends.set(read.len - 1);
 }
 
 const Span = struct { start: usize, end: usize };
@@ -278,6 +288,61 @@ test "the bytes the background probe hands on keep where each delivery ended, al
     try std.testing.expect(launch.takeDeliveryEnd());
     try std.testing.expectEqual(@as(?u8, 'j'), launch.takeHeldByte());
     try std.testing.expect(launch.takeDeliveryEnd());
+}
+
+/// Test only: the held bytes after which a delivery ended, as the input loop takes them.
+fn testDeliveryEnds(launch: *launch_cursor.LaunchCursor, out: []u8) []const u8 {
+    var len: usize = 0;
+    while (launch.takeHeldByte()) |byte| {
+        if (launch.takeDeliveryEnd()) {
+            out[len] = byte;
+            len += 1;
+        }
+    }
+    return out[0..len];
+}
+
+test "a background probe that stops at the fence ends the delivery of a paste it read with the replies, also when a key waits after the fence" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    for ([_][]const u8{ "", "z" }) |after| {
+        const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        defer for (stdin_pipe) |fd| {
+            _ = std.c.close(fd);
+        };
+        // A paste, the launch answer, the background reply, and the fence, in one burst.
+        const bytes = "\x1b[200~PASTE_A\x1b[201~\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
+        try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
+        if (after.len > 0) try std.testing.expectEqual(@as(isize, @intCast(after.len)), std.c.write(stdin_pipe[1], after.ptr, after.len));
+        const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+        var launch: launch_cursor.LaunchCursor = .{};
+        launch.noteAsked(io_mod.milliTimestamp());
+
+        try std.testing.expect((readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 200, &launch) orelse return error.TestUnexpectedResult).light);
+        try std.testing.expectEqualStrings("\x1b[200~PASTE_A\x1b[201~", launch.heldBytes());
+        var ends: [8]u8 = undefined;
+        try std.testing.expectEqualStrings("~", testDeliveryEnds(&launch, &ends));
+    }
+}
+
+test "a background probe whose buffer fills ends the last delivery only when no byte waits after it" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    for ([_]usize{ read_max_bytes, read_max_bytes + 1 }) |count| {
+        const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        defer for (stdin_pipe) |fd| {
+            _ = std.c.close(fd);
+        };
+        const noise: [read_max_bytes + 1]u8 = @splat('x');
+        try std.testing.expectEqual(@as(isize, @intCast(count)), std.c.write(stdin_pipe[1], &noise, count));
+        const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+        var launch: launch_cursor.LaunchCursor = .{};
+        launch.noteAsked(io_mod.milliTimestamp());
+
+        try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0, &launch));
+        try std.testing.expectEqual(@as(usize, read_max_bytes), launch.heldBytes().len);
+        var ends: [8]u8 = undefined;
+        // With a byte still waiting, the delivery goes on in the terminal.
+        try std.testing.expectEqualStrings(if (count == read_max_bytes) "x" else "", testDeliveryEnds(&launch, &ends));
+    }
 }
 
 test "the startup background query ends at its deadline when nothing waits" {
