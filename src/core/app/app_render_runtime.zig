@@ -993,6 +993,8 @@ pub fn Runtime(comptime App: type) type {
                 .pending_prompt_activity = pendingPromptActivityVisible(app),
                 .shown_wait = wait.shown(&waits, now_ms),
                 .wait_pending = wait.shown(&waits, now_ms) == null and wait.oldest(&waits) != null,
+                // Only once it lasts the grace: it keeps no row of its own before.
+                .background_wait = wait.shown(&.{backgroundWait(app)}, now_ms),
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
                 // A launch credential still loading must not flash "run /login".
@@ -2537,6 +2539,14 @@ pub fn Runtime(comptime App: type) type {
             reason: render_request.Reason,
         ) void {
             activeRenderRequests(app).request(reason);
+        }
+
+        /// fx's own wait that no agent holds: the MCP servers it connects in
+        /// the background (`app_mcp_runtime.State.connectingWait`). The
+        /// activity row shows it only when nothing else takes the row.
+        pub fn backgroundWait(app: *App) ?wait.Wait {
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@FieldType(App, "mcp"), "connectingWait")) return null;
+            return app.mcp.connectingWait();
         }
 
         pub fn eventLoopCallbacks(app: *App) event_loop.EventLoopCallbacks {
