@@ -1633,8 +1633,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn submitApiKeyEntry(app: *App) !void {
-            if (app.auth.pickerView().api_key_mask_count == 0) return;
-            switch (app.auth.beginApiKeySave(app.alloc)) {
+            const view = app.auth.pickerView();
+            if (view.api_key_mask_count == 0) return;
+            switch (app.auth.beginApiKeySave(app.alloc, keySaveSwitchGeneration(app, view.api_key_target))) {
                 .started => app.shell.render_requests.request(.footer),
                 .empty => {},
                 .busy => try app.writeDomainNotice(.{
@@ -1643,6 +1644,35 @@ pub fn Runtime(comptime App: type) type {
                     .body = "Still saving the previous API key. Nothing was stored for this one; try again in a moment.",
                 }, true),
             }
+        }
+
+        /// The provider choice generation when the person asks a key save to
+        /// switch to its provider once it lands, or null when the save only
+        /// stores the key. A Gemini key always switches to Google. A Gateway
+        /// key switches only from the inline `/provider vercel api-key` field:
+        /// the person named the provider on the way in, and adding a key in
+        /// the staged hub is not a request to switch.
+        fn keySaveSwitchGeneration(app: *App, target: auth_runtime.ApiKeyTarget) ?u64 {
+            if (comptime !@hasField(App, "provider_selection")) return null;
+            switch (target) {
+                .google => {},
+                .gateway => {
+                    if (comptime !provider_picker_runtime.supported(App)) return null;
+                    if (!app.input_runtime.picker.key_field_open) return null;
+                },
+            }
+            return app.provider_selection.choice_generation;
+        }
+
+        /// A save switches only while no provider choice and no change of the
+        /// selection came after the person asked for the switch: a later one,
+        /// such as a pick of a local provider or a resumed session, is the
+        /// newer choice, and the save must not move its history elsewhere.
+        fn keySaveSwitchesTo(app: *App, agent: *AppAgent, saved: auth_runtime.SavedApiKey, target: model_provider.ProviderId) bool {
+            if (comptime !@hasField(App, "provider_selection")) return false;
+            const asked = saved.switch_generation orelse return false;
+            if (asked != app.provider_selection.choice_generation) return false;
+            return !provider_runtime.providerOf(app, agent).eql(target);
         }
 
         /// Polled from the event loop so a save that blocks on a locked key store
@@ -1658,8 +1688,8 @@ pub fn Runtime(comptime App: type) type {
         fn applyApiKeySaveResult(app: *App, agent: *AppAgent, result: auth_runtime.ApiKeySaveResult) !void {
             switch (result) {
                 .empty => return,
-                .saved => |changed| {
-                    applyCredentialChange(app, changed);
+                .saved => |saved| {
+                    applyCredentialChange(app, saved.changed);
                     rememberCredentialSource(app, .stored_key);
                     const body = try app.alloc.print(
                         "Saved the API key to {s} and made it active.",
@@ -1671,16 +1701,8 @@ pub fn Runtime(comptime App: type) type {
                         .tone = .neutral,
                         .body = body,
                     }, true);
-                    // Only the inline `/provider vercel api-key` path implies
-                    // "use the gateway now": the user named the provider on the
-                    // way in. The staged hub also reaches this save, and there
-                    // adding a key is not a request to switch.
-                    if (comptime provider_runtime.supported(App) and provider_picker_runtime.supported(App)) {
-                        if (app.input_runtime.picker.key_field_open and
-                            provider_runtime.providerOf(app, agent) != .gateway)
-                        {
-                            try switchProvider(app, agent, .gateway, false, .manual);
-                        }
+                    if (keySaveSwitchesTo(app, agent, saved, .gateway)) {
+                        try switchProvider(app, agent, .gateway, false, .manual);
                     }
                 },
                 .gateway_refused => try app.writeDomainNotice(.{
@@ -1717,21 +1739,17 @@ pub fn Runtime(comptime App: type) type {
                         .body = body,
                     }, true);
                 },
-                .gemini_saved => |changed| {
+                .gemini_saved => |saved| {
                     try app.writeDomainNotice(.{
                         .topic = "auth",
                         .tone = .neutral,
                         .body = "Gemini API key saved.",
                     }, true);
                     rememberCredentialSource(app, .gemini_api_key);
-                    if (comptime provider_runtime.supported(App)) {
-                        if (provider_runtime.providerOf(app, agent) != .google) {
-                            try switchProviderWithPreferredSource(app, agent, .google, false, .manual, .gemini_api_key);
-                        } else {
-                            applyCredentialChange(app, changed);
-                        }
+                    if (keySaveSwitchesTo(app, agent, saved, .google)) {
+                        try switchProviderWithPreferredSource(app, agent, .google, false, .manual, .gemini_api_key);
                     } else {
-                        applyCredentialChange(app, changed);
+                        applyCredentialChange(app, saved.changed);
                     }
                 },
                 .gemini_store_failed => {
@@ -2045,6 +2063,7 @@ pub fn Runtime(comptime App: type) type {
             fallback: ?model_provider.ProviderId,
             explicit_preferred_source: ?credentials.Source,
         ) !void {
+            if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
             if (comptime !provider_runtime.supported(App) or
                 !@hasDecl(App, "providerCatalog") or
                 !@hasDecl(@TypeOf(app.auth), "beginProviderPreparation") or host_target.is_wasm)
@@ -4215,7 +4234,7 @@ const TestAuth = struct {
         };
     }
 
-    fn beginApiKeySave(self: *TestAuth, _: std.mem.Allocator) auth_runtime.ApiKeySaveStart {
+    fn beginApiKeySave(self: *TestAuth, _: std.mem.Allocator, _: ?u64) auth_runtime.ApiKeySaveStart {
         self.api_key_save_count += 1;
         return .empty;
     }
@@ -5028,7 +5047,7 @@ test "successful API key save persists even when the live credential is unchange
     defer app.deinit();
     app.auth.active_source = .stored_key;
 
-    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .saved = false });
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .saved = .{ .changed = false } });
 
     try std.testing.expectEqual(credentials.Source.stored_key, app.auth.active_source.?);
     try std.testing.expectEqual(@as(usize, 1), app.preference_write_count);
@@ -5040,7 +5059,7 @@ test "successful API key save remembers the newly active stored key" {
     defer app.deinit();
     app.auth.active_source = .stored_key;
 
-    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .saved = true });
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .saved = .{ .changed = true } });
 
     try std.testing.expectEqual(credentials.Source.stored_key, app.auth.active_source.?);
     try std.testing.expectEqual(@as(usize, 1), app.preference_write_count);
@@ -5066,7 +5085,7 @@ test "gemini API key save writes notice, remembers gemini_api_key preference, an
     defer app.deinit();
     app.auth.active_source = .gemini_api_key;
 
-    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .gemini_saved = true });
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .gemini_saved = .{ .changed = true } });
     try std.testing.expectEqual(@as(usize, 1), app.preference_write_count);
     try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), app.last_preference_source);
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.reset_count);
@@ -6093,7 +6112,10 @@ test "gemini API key save switches to Google and persists preference despite dam
     defer app.deinit();
     try app.provider_selection.replaceSelection(.gateway, "grok-4.7");
 
-    try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app, app.agent(), .{ .gemini_saved = true });
+    try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app, app.agent(), .{ .gemini_saved = .{
+        .changed = true,
+        .switch_generation = app.provider_selection.choice_generation,
+    } });
     var waited_ms: usize = 0;
     while (app.auth.provider_preparation) |task| : (waited_ms += 1) {
         if (task.done.load(.acquire)) break;
@@ -6162,7 +6184,10 @@ test "gemini API key save switches to Google and persists preference despite dam
     };
     defer app2.deinit();
     try app2.provider_selection.replaceSelection(.gateway, "grok-4.7");
-    try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app2, app2.agent(), .{ .gemini_saved = true });
+    try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app2, app2.agent(), .{ .gemini_saved = .{
+        .changed = true,
+        .switch_generation = app2.provider_selection.choice_generation,
+    } });
     var waited2_ms: usize = 0;
     while (app2.auth.provider_preparation) |task| : (waited2_ms += 1) {
         if (task.done.load(.acquire)) break;
@@ -6313,6 +6338,51 @@ test "a configured switch with a gateway credential leaves the configured creden
     try std.testing.expect(app.provider_selection.selection().provider.eql(local));
     try std.testing.expectEqualStrings("local-model", app.provider_selection.selection().model);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Switched to local with local-model.") != null);
+}
+
+test "a key save switches to its provider only while no later provider choice came" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "FX_DISABLE_KEYCHAIN", "1" },
+    });
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    const rt = Runtime(ConfiguredSwitchApp);
+    const local = try bindConfiguredTest(&app, "local");
+    // The test app has no Gateway catalog, so a switch to it says so.
+    const switch_attempt = "The target provider catalog is unavailable.";
+
+    // A pick of a local provider after the person asked the save to switch.
+    const asked_before_pick = app.provider_selection.choice_generation;
+    try rt.applyPickerChoice(&app, app.agent(), .{ .provider = local });
+    try std.testing.expect(app.provider_selection.selection().provider.eql(local));
+    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .saved = .{ .changed = true, .switch_generation = asked_before_pick } });
+    try std.testing.expect(app.provider_selection.selection().provider.eql(local));
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, switch_attempt) == null);
+
+    // A pick of the provider already in use is a newer choice too.
+    const asked_before_same_pick = app.provider_selection.choice_generation;
+    try rt.applyPickerChoice(&app, app.agent(), .{ .provider = local });
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Already using local.") != null);
+    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .gemini_saved = .{ .changed = true, .switch_generation = asked_before_same_pick } });
+    try std.testing.expect(app.provider_selection.selection().provider.eql(local));
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, switch_attempt) == null);
+
+    // So is a change of the selection with no pick, as a resumed session makes.
+    const asked_before_resume = app.provider_selection.choice_generation;
+    try app.provider_selection.replaceSelection(local, "local-model");
+    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .saved = .{ .changed = true, .switch_generation = asked_before_resume } });
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, switch_attempt) == null);
+
+    // With no choice since, the save still switches.
+    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .saved = .{ .changed = true, .switch_generation = app.provider_selection.choice_generation } });
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, switch_attempt) != null);
 }
 
 test "a configured switch draws escapes in the model id as text" {
