@@ -70,8 +70,15 @@ class OutcomeTests(unittest.TestCase):
         }
         self.assertEqual(("failed", ["build-linux-x86_64", "build-macos-arm64"]), outcome(needs))
 
-    def test_a_cancelled_run_without_a_failure_is_incomplete(self) -> None:
-        self.assertEqual(("incomplete", []), outcome({**PASSED, "package-linux": {"result": "cancelled"}}))
+    def test_a_cancelled_job_did_not_finish_and_is_reported(self) -> None:
+        # GitHub shows a job that ran past its timeout-minutes as cancelled.
+        self.assertEqual(("failed", ["package-linux"]), outcome({**PASSED, "package-linux": {"result": "cancelled"}}))
+
+    def test_a_job_without_a_known_result_is_an_error(self) -> None:
+        for value in ({}, {"result": None}, {"result": ""}, {"result": "neutral"}, {"result": 1}):
+            with self.subTest(value):
+                with self.assertRaisesRegex(ReleaseDryRunError, "no known result"):
+                    outcome({**PASSED, "package-linux": value})
 
     def test_a_skipped_job_without_a_failure_is_incomplete_not_a_pass(self) -> None:
         self.assertEqual(("incomplete", []), outcome({**PASSED, "package-linux": {"result": "skipped"}}))
@@ -135,13 +142,18 @@ class ReportTests(unittest.TestCase):
 
     def test_an_incomplete_run_never_calls_gh(self) -> None:
         gh, calls = fake_gh([{"number": 9, "title": ISSUE_TITLE}])
-        report({**PASSED, "package-linux": {"result": "cancelled"}}, repo="r", run_url="u", commit="c", gh=gh)
+        report({**PASSED, "package-linux": {"result": "skipped"}}, repo="r", run_url="u", commit="c", gh=gh)
         self.assertEqual([], calls)
 
 
 class GhErrorTests(unittest.TestCase):
     def test_a_list_that_is_not_issues_is_an_error_not_a_traceback(self) -> None:
-        for listed in ("", "not json", "{}", '{"number": 1}', '["text"]', '[{"title": "x"}, {"number": 1}]', "null"):
+        for listed in (
+            json.dumps([{"number": True, "title": ISSUE_TITLE}]),
+            json.dumps([{"number": 3.7, "title": ISSUE_TITLE}]),
+            json.dumps([{"number": "9", "title": ISSUE_TITLE}]),
+            json.dumps([{"number": 0, "title": ISSUE_TITLE}]),
+            "", "not json", "{}", '{"number": 1}', '["text"]', '[{"title": "x"}, {"number": 1}]', "null"):
             with self.subTest(listed):
                 with self.assertRaisesRegex(ReleaseDryRunError, "gh issue list did not return"):
                     report(
@@ -250,6 +262,8 @@ class ReleaseParityTests(unittest.TestCase):
             build_run.search(workflow_step(theirs, "      - name: Build\n")).group(1),
             build_run.search(workflow_step(ours, "      - name: Build\n")).group(1),
         )
+        timeout = re.compile(r"(?m)^    timeout-minutes: (.*)$")
+        self.assertEqual(timeout.search(theirs).group(1), timeout.search(ours).group(1))
         runs_on = re.compile(r"(?m)^    runs-on: (.*)$")
         self.assertEqual(runs_on.search(theirs).group(1), runs_on.search(ours).group(1))
 

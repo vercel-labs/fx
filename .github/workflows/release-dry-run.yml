@@ -17,7 +17,8 @@ name: Release dry run
 # workflow's name, so it never cancels a release's PGSO run.
 #
 # A run on main opens or updates the issue "Nightly release dry run failed"
-# when a job fails, and closes it when a later run passes.
+# when a job fails or does not finish in time, and closes it when a later
+# run passes.
 # scripts/release_dry_run.py does that work. A dispatch on a branch reports
 # nothing.
 

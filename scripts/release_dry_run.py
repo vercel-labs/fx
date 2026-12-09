@@ -3,10 +3,12 @@
 `.github/workflows/release-dry-run.yml` runs `report` as its last job, on main
 only, with the result of every other job in the `NEEDS` environment variable
 (the workflow's `toJSON(needs)`). A run with a failed job opens the issue
-"Nightly release dry run failed", or comments on it when it is open. A run in
-which every job passed closes the open issue with a comment. A run that has no
-failed job but did not pass, such as a cancelled one, changes nothing, since
-it proves nothing about main.
+"Nightly release dry run failed", or comments on it when it is open. A
+cancelled job counts too: GitHub shows a job that ran past its timeout-minutes
+as cancelled, and on main nothing else cancels one but a person, since the
+workflow's concurrency group never cancels a running night. A run in which
+every job passed closes the open issue with a comment. A run whose jobs were
+only skipped, with none failed or cancelled, changes nothing.
 """
 
 from __future__ import annotations
@@ -33,14 +35,22 @@ class ReleaseDryRunError(Exception):
     pass
 
 
+RESULTS = ("success", "failure", "cancelled", "skipped")
+NOT_FINISHED = ("failure", "cancelled")
+
+
 def outcome(needs: Mapping[str, Mapping[str, object]]) -> tuple[str, list[str]]:
-    """Returns ("failed", failed job IDs), ("passed", []), or ("incomplete", []).
-    A job that GitHub skipped because a job it needs failed does not count as
-    failed itself; the failure is reported once, at its source."""
+    """Returns ("failed", IDs of jobs that failed or did not finish),
+    ("passed", []), or ("incomplete", []). A job that GitHub skipped because a
+    job it needs failed does not count itself; the failure is reported once,
+    at its source."""
     if not needs:
         raise ReleaseDryRunError("NEEDS lists no jobs")
-    results = {job: str(value.get("result", "")) for job, value in needs.items()}
-    failed = sorted(job for job, result in results.items() if result == "failure")
+    results = {job: value.get("result") for job, value in needs.items()}
+    for job, result in results.items():
+        if result not in RESULTS:
+            raise ReleaseDryRunError(f"NEEDS gives job {job!r} no known result")
+    failed = sorted(job for job, result in results.items() if result in NOT_FINISHED)
     if failed:
         return "failed", failed
     if all(result == "success" for result in results.values()):
@@ -52,7 +62,7 @@ def failure_body(failed: Sequence[str], run_url: str, commit: str) -> str:
     jobs = "\n".join(f"- `{job}`" for job in failed)
     return (
         f"The nightly release dry run failed on `{commit}`.\n\n"
-        f"Failed jobs:\n{jobs}\n\n"
+        f"Jobs that failed or did not finish in time:\n{jobs}\n\n"
         f"Run: {run_url}\n\n"
         "The next release run on this commit would fail the same way. "
         "Fix it on main; the next passing dry run closes this issue."
@@ -81,6 +91,14 @@ def run_gh(args: Sequence[str], stdin: str | None) -> str:
     return completed.stdout
 
 
+def issue_number(issue: Mapping[str, object]) -> int:
+    number = issue["number"]
+    # bool is an int in Python, and gh never prints a number as text or a float.
+    if type(number) is not int or number <= 0:
+        raise ValueError
+    return number
+
+
 def open_issue_numbers(repo: str, gh: GhRunner) -> list[int]:
     """The open issues titled exactly ISSUE_TITLE, oldest first. The search
     also matches longer titles, so each title is compared whole."""
@@ -97,7 +115,7 @@ def open_issue_numbers(repo: str, gh: GhRunner) -> list[int]:
         issues = json.loads(listed)
         if not isinstance(issues, list):
             raise TypeError
-        numbers = sorted(int(issue["number"]) for issue in issues if issue["title"] == ISSUE_TITLE)
+        numbers = sorted(issue_number(issue) for issue in issues if issue["title"] == ISSUE_TITLE)
     except (json.JSONDecodeError, TypeError, KeyError, ValueError):
         raise ReleaseDryRunError("gh issue list did not return a list of issues") from None
     return numbers
