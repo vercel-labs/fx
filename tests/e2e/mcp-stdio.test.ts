@@ -7234,33 +7234,42 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(seen).not.toContain(outer.FX_MCP_CALL_TOKEN);
   }, 120_000);
 
-  // env_secrets (src/core/config/env_secrets.zig) on, with an outer fx's
-  // access in fx's environment: the bridge names never reach the startup
-  // files, and the commands lose both those names and the secrets.
-  test.skipIf(!existsSync("/bin/bash"))("with env_secrets on, startup files never get the outer fx mcp call access, and commands lose it and the secrets", async () => {
-    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "cd".repeat(32) };
-    const openaiKey = "sk-k13sentinelstartupopenai00017d1f";
-    const root = bridgeRoot("bridge-outer-startup-files-env-secrets", { env_secrets: { remove: true } });
-    const seenPath = join(root.workspace, "startup-seen.txt");
-    const record = `printf 'startup socket=%s token=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" >> '${seenPath}'\n`;
-    for (const file of [".bash_profile", ".bashrc"]) writeFileSync(join(root.home, file), record);
-    const show = `printf 'command socket=%s token=%s openai=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "$OPENAI_API_KEY"`;
-    const results = await runShellCalls(root, [
-      { action: "run", command: show },
-      { action: "run", tty: true, command: show },
-    ], { ...outer, OPENAI_API_KEY: openaiKey, SHELL: "/bin/bash" });
-    const seen = readFileSync(seenPath, "utf8");
-    expect(seen.split("\n").filter((line) => line.startsWith("startup ")).length).toBeGreaterThanOrEqual(2);
-    expect(seen).not.toContain(outer.FX_MCP_CALL_SOCKET);
-    expect(seen).not.toContain(outer.FX_MCP_CALL_TOKEN);
-    expect(results).toHaveLength(2);
-    for (const result of results) {
-      expect(result).toContain("openai= end");
-      expect(result).not.toContain(openaiKey);
-      expect(result).not.toContain(outer.FX_MCP_CALL_SOCKET);
-      expect(result).not.toContain(outer.FX_MCP_CALL_TOKEN);
-    }
-  }, 120_000);
+  // env_secrets (src/core/config/env_secrets.zig), with an outer fx's access
+  // in fx's environment. The bridge names never reach the startup files of
+  // the shell fx reads them with for a `profile: user` command, or of a
+  // terminal's shell. The secrets follow the rule there too: gone with it on,
+  // there with it off. The startup files record only whether the secret is
+  // set, never its value.
+  for (const rule of [{ name: "on", settings: { env_secrets: { remove: true } }, on: true }, { name: "off", settings: {}, on: false }]) {
+    test.skipIf(!existsSync("/bin/bash"))(`with env_secrets ${rule.name}, startup files never get the outer fx mcp call access and see the secrets only with the rule off`, async () => {
+      const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "cd".repeat(32) };
+      const openaiKey = "sk-k13sentinelstartupopenai00017d1f";
+      const root = bridgeRoot(`bridge-outer-startup-files-env-secrets-${rule.name}`, rule.settings);
+      const seenPath = join(root.workspace, "startup-seen.txt");
+      const record = `printf 'startup socket=%s token=%s secret=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "\${OPENAI_API_KEY:+yes}" >> '${seenPath}'\n`;
+      for (const file of [".bash_profile", ".bashrc"]) writeFileSync(join(root.home, file), record);
+      const show = `printf 'command socket=%s token=%s secret=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "\${OPENAI_API_KEY:+yes}"`;
+      const results = await runShellCalls(root, [
+        { action: "run", command: show },
+        { action: "run", tty: true, command: show },
+      ], { ...outer, OPENAI_API_KEY: openaiKey, SHELL: "/bin/bash" });
+      const seen = readFileSync(seenPath, "utf8").split("\n").filter((line) => line.startsWith("startup "));
+      // Both shells ran the startup files: the capture shell and the terminal's.
+      expect(seen.length).toBeGreaterThanOrEqual(2);
+      const secretSeen = rule.on ? "secret= end" : "secret=yes end";
+      for (const line of seen) {
+        expect(line).toStartWith("startup socket= token= ");
+        expect(line).toEndWith(secretSeen);
+      }
+      expect(results).toHaveLength(2);
+      for (const result of results) {
+        expect(result).toContain(secretSeen);
+        expect(result).not.toContain(openaiKey);
+        expect(result).not.toContain(outer.FX_MCP_CALL_SOCKET);
+        expect(result).not.toContain(outer.FX_MCP_CALL_TOKEN);
+      }
+    }, 120_000);
+  }
 
   test("a tty: true command's fx mcp call saves the tool's data, as a captured command's does", async () => {
     const root = bridgeRoot("bridge-tty");

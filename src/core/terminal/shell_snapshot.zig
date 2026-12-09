@@ -22,6 +22,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const child_env = @import("../child_env/child_env.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const packed_words = @import("../shared/packed_words.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -919,6 +920,21 @@ fn captureWithShell(request: CaptureRequest) CaptureOutcome {
     return outcome;
 }
 
+/// The environment the capture shell starts with: `given`, or fx's own when
+/// null. The user's startup files run in that shell, so it never gets the
+/// `fx mcp call` access an outer fx's command gave this fx, and with the
+/// person's env_secrets rule `secrets` on, it gets none of the secrets either.
+/// With the rule off, only the bridge names go. The rule is the process's own
+/// for its whole life (`env_secrets.current`), as the snapshot is, so a
+/// snapshot never outlives the rule it was captured under. Caller owns the map.
+fn captureEnvironment(alloc: Allocator, given: ?*const Environ.Map, secrets: child_env.Secrets) !Environ.Map {
+    var environment = if (given) |map| try map.clone(alloc) else try io_mod.cloneEnvironMap(alloc);
+    errdefer environment.deinit();
+    child_env.removeBridgeNames(&environment);
+    env_secrets.traceRemoved("shell_snapshot", child_env.removeSecrets(&environment, secrets));
+    return environment;
+}
+
 fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     // Targets without detached process sessions, such as WASI, cannot run
     // the capture shell.
@@ -936,10 +952,7 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     const invocation = try shell_resolver.capturedInvocation(scratch, .{ .user = request.shell_path }, script);
     const end_marker = try markerText(scratch, &nonce, "END", "\x00", "\x00");
 
-    // The user's startup files run in this shell, so it never gets the
-    // `fx mcp call` access an outer fx's command gave this fx.
-    var environment = if (request.environ) |given| try given.clone(scratch) else try io_mod.cloneEnvironMap(scratch);
-    child_env.removeBridgeNames(&environment);
+    var environment = try captureEnvironment(scratch, request.environ, env_secrets.current());
 
     // The capture runs an interactive login shell. Without its own session
     // it would share fx's controlling terminal, stop on job control, and its
@@ -1133,6 +1146,37 @@ test "snapshot payload parsing drops the fx mcp call names a startup file set" {
     try testing.expect(generation.environ.get(child_env.bridge_socket_name) == null);
     try testing.expect(generation.environ.get(child_env.bridge_token_name) == null);
     try testing.expectEqualStrings("/opt/fx-marker/bin:/usr/bin", generation.environ.get("PATH").?);
+}
+
+fn captureEnvironmentForTest(secrets: child_env.Secrets) !Environ.Map {
+    var given = Environ.Map.init(testing.allocator);
+    defer given.deinit();
+    try given.put("PATH", "/usr/bin");
+    try given.put(child_env.bridge_socket_name, "/tmp/fx-mcp-outer/s");
+    try given.put("OPENAI_API_KEY", "sk-snapshot-test-sentinel-0001");
+    try given.put("GH_TOKEN", "ghp_snapshottestsentinel00000000000001");
+    try given.put("KEPT_BY_YOU_TOKEN", "kept-snapshot-test-value");
+    try given.put(child_env.bridge_token_name, "outer-token");
+    try given.put("HOME", "/home/user");
+    return captureEnvironment(testing.allocator, &given, secrets);
+}
+
+fn expectNames(environment: *const Environ.Map, names: []const []const u8) !void {
+    try testing.expectEqual(names.len, environment.count());
+    for (environment.keys(), names) |name, want| try testing.expectEqualStrings(want, name);
+}
+
+test "the capture shell loses the fx mcp call names, and the secrets only by the person's rule" {
+    var off = try captureEnvironmentForTest(.off);
+    defer off.deinit();
+    // `removeBridgeNames` moves the last name into each gap, as on main.
+    try expectNames(&off, &.{ "PATH", "HOME", "OPENAI_API_KEY", "GH_TOKEN", "KEPT_BY_YOU_TOKEN" });
+
+    const on: child_env.Secrets = .{ .remove = true, .keep = &.{"KEPT_BY_YOU_TOKEN"}, .looks_secret = text_utils.hasSecretValue };
+    var removed = try captureEnvironmentForTest(on);
+    defer removed.deinit();
+    try expectNames(&removed, &.{ "PATH", "HOME", "GH_TOKEN", "KEPT_BY_YOU_TOKEN" });
+    try testing.expectEqualStrings("kept-snapshot-test-value", removed.get("KEPT_BY_YOU_TOKEN").?);
 }
 
 test "snapshot payload parsing rejects truncated or malformed payloads" {
