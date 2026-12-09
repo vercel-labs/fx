@@ -60,12 +60,15 @@ pub const Kind = enum {
     turn,
     /// An earlier compaction, saved whole when the next one folds it.
     ledger,
+    /// The text one compaction added to a turn still in progress.
+    part,
 
     fn letter(kind: Kind) u8 {
         return switch (kind) {
             .tool => 'T',
             .turn => 'M',
             .ledger => 'L',
+            .part => 'P',
         };
     }
 
@@ -75,6 +78,7 @@ pub const Kind = enum {
             .tool => if (one) "tool call" else "tool calls",
             .turn => if (one) "turn" else "turns",
             .ledger => if (one) "earlier compaction" else "earlier compactions",
+            .part => if (one) "part of a turn" else "parts of a turn",
         };
     }
 };
@@ -121,6 +125,7 @@ pub fn parseId(text: []const u8) ?Id {
         'T', 't' => .tool,
         'M', 'm' => .turn,
         'L', 'l' => .ledger,
+        'P', 'p' => .part,
         else => return null,
     };
     return .{ .kind = kind, .number = parseNumber(text[1..]) orelse return null };
@@ -154,7 +159,7 @@ pub const max_number: usize = 1 << 30;
 
 /// The highest turn, tool call and ledger numbers saved; zero when there are
 /// none.
-pub const Highest = struct { turns: usize = 0, tools: usize = 0, ledgers: usize = 0 };
+pub const Highest = struct { turns: usize = 0, tools: usize = 0, ledgers: usize = 0, parts: usize = 0 };
 
 pub fn highestSaved(arena: Allocator, store: Store) Store.Error!Highest {
     var highest: Highest = .{};
@@ -168,6 +173,7 @@ pub fn highestSaved(arena: Allocator, store: Store) Store.Error!Highest {
             .turn => highest.turns = @max(highest.turns, id.number),
             .tool => highest.tools = @max(highest.tools, id.number),
             .ledger => highest.ledgers = @max(highest.ledgers, id.number),
+            .part => highest.parts = @max(highest.parts, id.number),
         }
     }
     return highest;
@@ -221,7 +227,7 @@ const Doc = struct {
         return switch (id.kind) {
             .turn => 0,
             .tool => 1,
-            .ledger => 2,
+            .ledger, .part => 2,
         };
     }
 };
@@ -258,6 +264,8 @@ pub fn search(alloc: Allocator, store: Store, queries: []const []const u8, limit
     for (try store.list(arena)) |name| {
         const id = parseFileName(name);
         if (id == null and !isEarlierArchive(name)) continue;
+        // A part holds text its turn's M<n> holds again once the turn ends.
+        if (id != null and id.?.kind == .part) continue;
         const content = store.read(arena, name, max_file_bytes) catch |err| switch (err) {
             // Removed between listing and opening.
             error.FileNotFound => continue,

@@ -473,12 +473,19 @@ reused as ideas; no v1 code is shared.
   - A session's lines keep `v` 1 until the host raises it
     (`Session.raiseVersion`), before the first line an older reader would
     get wrong. Version 2 is the first `compacted` line that leaves a turn in
-    progress without its text, whose saved record comes from the log
-    (`compactor.OpenTurnReader`, `tests/tla/compaction/OpenTurnParts.tla`).
+    progress without its text, which the compactor's part records hold
+    (`OpenTurn.last_part`, `tests/tla/compaction/OpenTurnParts.tla`).
   - A raise lasts: a resume writes with the highest `v` of the tail it
-    checked, and a fork with the highest `v` it copied, since an open checks
-    only the last lines. So an older fx refuses to resume a raised session
-    (`UnsupportedVersion`) and never writes it.
+    checked and of the newest `compacted` line, and a fork with the highest
+    `v` it copied, since an open checks only the last lines. So an older fx
+    refuses to resume a raised session (`UnsupportedVersion`).
+  - An older fx can still fork a raised session: it copies the lines and
+    adds its own as `v` 1. When its own lines fill the tail, as with an input
+    waiting at the fork point, it opens the fork writable, and a compaction
+    there saves the turn in progress from the line's text, which a new-form
+    line holds as a fixed marker: the saved record says it is partial and
+    that the session log holds the whole turn. A newer fx that opens the
+    fork writes `v` 2 again, from the newest `compacted` line.
 - **Migration (D8, D16):** on every start with v2 as the default, during the
   one-release window, an fx background task converts every v1 session with
   at least one turn that isn't in v2 yet. It runs after startup and never on

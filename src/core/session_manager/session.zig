@@ -1519,6 +1519,14 @@ const ResumeOptions = struct {
 pub fn openResume(env: *const Env, options: ResumeOptions) OpenError!*Session {
     var parts = try openParts(env, options);
     const upgrade = parts.loaded.upgrade;
+    // A raised session stays raised (`schema.first_version`): from its tail,
+    // and from its newest compacted line, whose checkpoint an older fx's
+    // lines after it, as on that fx's fork, do not change
+    // (`tests/tla/compaction/OpenTurnParts.tla` `RaiseKept`).
+    const compacted_version = if (parts.loaded.state.compaction_offset) |offset| parts.log.versionAt(offset) catch |err| {
+        parts.deinit(env);
+        return storage.ioFault(err);
+    } else schema.first_version;
     const session = env.gpa.create(Session) catch {
         parts.deinit(env);
         return error.OutOfMemory;
@@ -1529,8 +1537,7 @@ pub fn openResume(env: *const Env, options: ResumeOptions) OpenError!*Session {
         .identity = parts.loaded.identity,
         .state = parts.loaded.state,
         .phase = .{ .live = .{ .dir = parts.dir, .log = parts.log, .lock = parts.lock } },
-        // A raised session stays raised (`schema.first_version`).
-        .write_version = parts.log.tail_version,
+        .write_version = @max(parts.log.tail_version, compacted_version),
         .snapshot_base = parts.loaded.snapshot_end,
         .created_ms = parts.loaded.created_ms,
         .updated_ms = parts.loaded.updated_ms,
@@ -3414,6 +3421,35 @@ const session_tests = struct {
         const forked = try lineVersions(&t, fork_id);
         defer gpa.free(forked);
         for (forked[forked.len - 4 ..]) |v| try testing.expectEqual(schema.open_turn_version, v);
+    }
+
+    test "a resume of a log whose raised compacted line an older fx's lines follow writes raised again (R3.5)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item });
+        s.raiseVersion(schema.open_turn_version);
+        _ = try s.append(&.{ .{ .compacted = "{}" }, item });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        // An older fx writes its own lines with the first version, as on its
+        // fork of the session, until none of the last lines is raised.
+        const older = try resumeRoot(&t, id);
+        older.write_version = schema.first_version;
+        _ = try older.append(&.{ .turn_started, item, .turn_committed });
+        try closeAndDestroy(older);
+        const before = try lineVersions(&t, id);
+        defer gpa.free(before);
+        for (before[before.len - 3 ..]) |v| try testing.expectEqual(schema.first_version, v);
+        // A newer fx takes the raise from the newest compacted line.
+        const r = try resumeRoot(&t, id);
+        _ = try r.append(&.{ .turn_started, item, .turn_committed });
+        try closeAndDestroy(r);
+        const versions = try lineVersions(&t, id);
+        defer gpa.free(versions);
+        for (versions[before.len..]) |v| try testing.expectEqual(schema.open_turn_version, v);
     }
 
     test "a session that never raises its format version keeps the first one" {

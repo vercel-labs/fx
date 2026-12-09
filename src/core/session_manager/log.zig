@@ -280,6 +280,10 @@ const Opened = struct {
     cut_bytes: u64,
 };
 
+/// More than the longest header `schema.appendHeader` writes: `v`, two
+/// 20-digit numbers, and a kind name of up to 32 letters.
+const max_header_bytes = 128;
+
 pub const Log = struct {
     s: storage.Storage,
     file: storage.File,
@@ -296,6 +300,15 @@ pub const Log = struct {
     /// The highest `v` of the last lines an open checked, or the first
     /// version for a new log: the version the session writes with.
     tail_version: u32 = schema.first_version,
+
+    /// The `v` of the line at `offset`, from its header alone; the first
+    /// version when no header that this fx reads is there.
+    pub fn versionAt(log: *const Log, offset: u64) storage.Error!u32 {
+        var buffer: [max_header_bytes]u8 = undefined;
+        const read = try log.s.readAt(log.file, &buffer, offset);
+        const header = schema.parseHeader(buffer[0..read]) catch return schema.first_version;
+        return @min(header.v, schema.version);
+    }
 
     /// Creates an empty log. Nothing is synced until the caller syncs.
     pub fn create(s: storage.Storage, dir: storage.Dir, name: []const u8, hook: Hook) storage.Error!Log {

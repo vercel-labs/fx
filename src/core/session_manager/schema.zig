@@ -14,11 +14,10 @@ const testing_corpus = @import("testing_corpus.zig");
 /// line with a newer `v` makes the session read-only.
 ///
 /// 1: the first format.
-/// 2: a `compacted` line may leave a turn in progress without its text; the
-///    turn's saved record is read from the log when it ends
-///    (`compactor.OpenTurnReader`). An fx that knows only 1 would save that
-///    record without the turn's earlier part, so such a session must open
-///    read-only there.
+/// 2: a `compacted` line may leave a turn in progress without its text,
+///    which the compactor's part records hold (`OpenTurn.last_part`). An fx
+///    that knows only 1 would save that turn's record without its earlier
+///    part, so such a session must open read-only there.
 pub const version: u32 = open_turn_version;
 
 /// The version from which a `compacted` line may leave a turn in progress

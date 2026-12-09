@@ -4,33 +4,51 @@
 (* compaction saves on disk (src/core/compactor/summarize.zig compactPart, *)
 (* src/core/compactor/checkpoint.zig OpenTurn, src/core/session/            *)
 (* session_adapter.zig commitCompaction). The turn's items reach the       *)
-(* session log as they come. A compaction covers the items so far and      *)
-(* writes one `compacted` line; when the turn has ended, a later           *)
+(* session log as they come. A compaction covers the items in fx's view    *)
+(* and writes one `compacted` line; when the turn has ended, a later       *)
 (* compaction saves the turn word for word as M<n>, which must be the      *)
-(* whole turn. fx can be killed at any step and resumed. An older fx,      *)
-(* which knows only the inline text, may open the session at any time.     *)
+(* whole turn. fx can be killed at any step and resumed: the resume        *)
+(* continues the stopped turn in a new log turn, which either extends the  *)
+(* stopped one (its number stays) or copies fx's view of it under a new    *)
+(* number (`Session.continuedSkip`), and a compaction can run before that  *)
+(* turn is on disk. An older fx, which knows only the inline text, may     *)
+(* open the session, or fork it, at any time.                              *)
 (*                                                                          *)
 (* Design "current" keeps the turn's text so far inline in every line.     *)
 (* Design "a" saves the text each compaction adds as a part record P<j>,   *)
 (* numbered past every part saved, that names the part before it, and the *)
-(* line names the newest part. Design "b" keeps no text: when the turn     *)
-(* ends, the host reads the covered items back from the session log. In    *)
-(* both, the first line without the inline text raises the session's      *)
-(* format version, which every later line keeps, so an older fx opens the  *)
-(* session read-only (`session_manager/log.zig` newer_version).            *)
+(* line names the newest part. Design "b", dropped, kept no text: when the *)
+(* turn ended, the host read the covered items back from the log, from the *)
+(* start of the log turn the newest line names. In both, the first line    *)
+(* without the inline text raises the session's format version, which      *)
+(* every later line keeps, so an older fx opens the session read-only      *)
+(* (`session_manager/log.zig` newer_version).                              *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Design, Mutant, MaxItems, StepCap, MaxCrashes
+CONSTANTS Design, Mutant, MaxItems, StepCap, MaxCrashes,
+    \* An older fx may fork the session (`fx session fork`): it copies the
+    \* lines byte for byte and appends its own, of the first version.
+    OlderFork,
+    \* What a new-form line keeps as its text: "none", or "marker", one fixed
+    \* marker, so a turn an older fx saves from it says it is partial.
+    Remedy,
+    \* The version a newer fx writes with after it opens the session: "tail",
+    \* the highest of the last lines; "compacted_line", also the newest
+    \* compacted line's (`session_manager/session.zig` openResume).
+    ResumeRule
 
 ASSUME Design \in {"current", "a", "b"}
-ASSUME Mutant \in {"none", "a_reuse_name", "a_line_first", "b_reader_skips", "no_raise",
-                    "not_sticky"}
+ASSUME Mutant \in {"none", "a_reuse_name", "a_line_first", "a_chain_restart",
+                    "copy_trimmed_again", "prewrite_names_none", "no_raise", "not_sticky"}
+ASSUME OlderFork \in BOOLEAN
+ASSUME Remedy \in {"none", "marker"}
+ASSUME ResumeRule \in {"tail", "compacted_line"}
 
 VARIABLES
     items,     \* items of the turn in the log so far
     covered,   \* items the newest committed line covers
-    previous,  \* items the line before it covered
+    view,      \* the first item fx's view of the turn holds
     ended,     \* the turn's end is in the log
     lines,     \* the committed compacted lines, oldest first
     parts,     \* the saved part records (design a)
@@ -38,15 +56,23 @@ VARIABLES
     saved,     \* the turn's M<n>: <<>> until saved
     version,   \* the format version the session writes its lines with
     tailv,     \* the version of the newest line in the log, of any kind
-    crashes
+    crashes,
+    bases,     \* for each log turn of the turn, the items before its own
+    logturn,   \* the log turn that holds the turn now
+    ondisk,    \* that log turn is on disk
+    forked,    \* an older fx forked the session
+    holder,    \* who has the session open: "newer" or "none"
+    saved_by   \* who saved M<n>: "none", "newer", or "older"
 
-vars == <<items, covered, previous, ended, lines, parts, pending, saved, version, tailv, crashes>>
+vars == <<items, covered, view, ended, lines, parts, pending, saved, version, tailv, crashes,
+          bases, logturn, ondisk, forked, holder, saved_by>>
 
 Interval(lo, hi) == [i \in 1..(IF hi >= lo THEN hi - lo + 1 ELSE 0) |-> lo + i - 1]
 Max(S) == IF S = {} THEN 0 ELSE CHOOSE m \in S : \A n \in S : n <= m
+Min2(a, b) == IF a < b THEN a ELSE b
 NoPart == [name |-> 0, lo |-> 1, hi |-> 0, prev |-> 0]
 Names == {p.name : p \in parts}
-Newest == IF lines = <<>> THEN [text |-> <<>>, part |-> 0, v |-> 1] ELSE lines[Len(lines)]
+Newest == IF lines = <<>> THEN [text |-> <<>>, part |-> 0, v |-> 1, turn |-> 1, at |-> 0] ELSE lines[Len(lines)]
 PartNamed(n) == IF \E p \in parts : p.name = n THEN CHOOSE p \in parts : p.name = n ELSE NoPart
 
 \* The text a chain of parts holds, newest last; a name that holds no part
@@ -56,23 +82,34 @@ Chain(n, depth) ==
     IF n = 0 \/ depth = 0 THEN <<>>
     ELSE LET p == PartNamed(n) IN Chain(p.prev, depth - 1) \o Interval(p.lo, p.hi)
 
-\* The turn's text before the newest line's cut, as this fx reads it.
+\* The turn's text before the newest line's cut, as this fx reads it. Design
+\* b replays the log turn the newest line names from its start, and a line
+\* written before the continuation's turn was on disk names none.
 Earlier ==
     CASE Design = "current" -> Newest.text
       [] Design = "a" -> Chain(Newest.part, MaxItems + 1)
-      [] Design = "b" -> IF Mutant = "b_reader_skips" THEN Interval(previous + 1, covered)
-                         ELSE Interval(1, covered)
+      [] Design = "b" -> IF Newest.turn = 0 THEN <<>> ELSE Interval(bases[Newest.turn] + 1, covered)
 
 NewForm == Design # "current"
 RaisedVersion == IF NewForm /\ Mutant # "no_raise" THEN 2 ELSE version
 \* The version of a line that is not a compacted line. Mutant "not_sticky"
 \* writes such lines with the old version.
 OtherLineVersion == IF Mutant = "not_sticky" THEN 1 ELSE version
+\* The text a new-form line keeps: none, or with Remedy "marker" one fixed
+\* marker, item 0, that is not an item of the turn.
+NewFormText == IF Remedy = "marker" THEN <<0>> ELSE <<>>
+Raised == \E k \in 1..Len(lines) : lines[k].v = 2
+Newer == holder = "newer"
+\* The log turn a line names: the turn's own, even while a continuation's
+\* log turn is not on disk, whose chain it is (`Session.commitCompaction`).
+\* Mutant "prewrite_names_none" names none then, as fx did before, so a
+\* restore from that line starts after the stopped log turn.
+LineTurn == IF ondisk \/ Mutant # "prewrite_names_none" THEN logturn ELSE 0
 
 Init ==
     /\ items = 0
     /\ covered = 0
-    /\ previous = 0
+    /\ view = 1
     /\ ended = FALSE
     /\ lines = <<>>
     /\ parts = {}
@@ -81,91 +118,170 @@ Init ==
     /\ version = 1
     /\ tailv = 1
     /\ crashes = 0
+    /\ bases = <<0>>
+    /\ logturn = 1
+    /\ ondisk = TRUE
+    /\ forked = FALSE
+    /\ holder = "newer"
+    /\ saved_by = "none"
 
-\* An item of the turn reaches the log. A compaction comes before the turn
-\* runs past StepCap new items, and the turn waits while one runs.
+\* An item of the turn reaches the log, in its log turn. A compaction comes
+\* before fx's view runs past StepCap new items, and the turn waits while
+\* one runs.
 Item ==
+    /\ Newer
     /\ ~ended /\ pending = 0
     /\ items < MaxItems
-    /\ items - covered < StepCap
+    /\ items + 1 - view < StepCap
     /\ items' = items + 1
+    /\ ondisk' = TRUE
     /\ tailv' = OtherLineVersion
-    /\ UNCHANGED <<covered, previous, ended, lines, parts, pending, saved, version, crashes>>
+    /\ UNCHANGED <<covered, view, ended, lines, parts, pending, saved, version, crashes, bases, logturn, forked, holder, saved_by>>
 
-\* Design a, first step: save the new text as a part, numbered past every
-\* part saved. Mutant "a_reuse_name" numbers it after the part the newest
-\* line names, as a counter kept in the line would.
+\* A continuation's first write puts its log turn on disk before any new item.
+ContinuationOpens ==
+    /\ Newer /\ ~ended /\ ~ondisk /\ pending = 0
+    /\ ondisk' = TRUE
+    /\ tailv' = OtherLineVersion
+    /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, saved, version, crashes, bases, logturn, forked, holder, saved_by>>
+
+\* Design a, first step: save the text fx's view adds as a part, numbered
+\* past every part saved, after the part the newest line names. Mutant
+\* "a_reuse_name" numbers it after the part the newest line names, as a
+\* counter kept in the line would. Mutant "a_chain_restart" links it to the
+\* part before only when the newest line names the turn's log turn, as a
+\* chain kept per log turn would.
 SavePart ==
-    /\ Design = "a" /\ Mutant # "a_line_first"
-    /\ ~ended /\ pending = 0 /\ items > covered
-    /\ LET j == IF Mutant = "a_reuse_name" THEN Newest.part + 1 ELSE Max(Names) + 1
-       IN /\ parts' = parts \cup {[name |-> j, lo |-> covered + 1, hi |-> items, prev |-> Newest.part]}
+    /\ Design = "a" /\ Mutant # "a_line_first" /\ Newer
+    /\ ~ended /\ pending = 0 /\ items >= view
+    /\ \E k \in view..items :
+       LET j == IF Mutant = "a_reuse_name" THEN Newest.part + 1 ELSE Max(Names) + 1
+           prev == IF Mutant = "a_chain_restart" /\ Newest.turn # LineTurn THEN 0 ELSE Newest.part
+       IN /\ parts' = parts \cup {[name |-> j, lo |-> view, hi |-> k, prev |-> prev]}
           /\ pending' = j
-    /\ UNCHANGED <<items, covered, previous, ended, lines, saved, version, tailv, crashes>>
+    /\ UNCHANGED <<items, covered, view, ended, lines, saved, version, tailv, crashes, bases, logturn, ondisk, forked, holder, saved_by>>
 
-\* The compaction's line, the step that commits it.
+\* The compaction's line, the step that commits it. It covers fx's view up
+\* to item k and keeps the items after it; design a's part ends at k too.
 WriteLine ==
-    /\ ~ended /\ items > covered
-    /\ CASE Design = "current" ->
-              lines' = Append(lines, [text |-> Interval(1, items), part |-> 0, v |-> version])
-         [] Design = "a" /\ Mutant = "a_line_first" ->
-              \* The line names a part it saves after it.
-              /\ pending = 0
-              /\ lines' = Append(lines, [text |-> <<>>, part |-> Max(Names) + 1, v |-> RaisedVersion])
-         [] Design = "a" ->
-              /\ pending # 0
-              /\ lines' = Append(lines, [text |-> <<>>, part |-> pending, v |-> RaisedVersion])
-         [] Design = "b" ->
-              lines' = Append(lines, [text |-> <<>>, part |-> 0, v |-> RaisedVersion])
+    /\ Newer
+    /\ ~ended /\ items >= view
+    /\ \E k \in view..items :
+       /\ (Design = "a" /\ Mutant # "a_line_first") => (pending # 0 /\ k = PartNamed(pending).hi)
+       /\ LET line(text, part, v) == [text |-> text, part |-> part, v |-> v, turn |-> LineTurn, at |-> items]
+          IN CASE Design = "current" ->
+                    lines' = Append(lines, line(Interval(1, k), 0, version))
+               [] Design = "a" /\ Mutant = "a_line_first" ->
+                    \* The line names a part it saves after it.
+                    /\ pending = 0
+                    /\ lines' = Append(lines, line(NewFormText, Max(Names) + 1, RaisedVersion))
+               [] Design = "a" ->
+                    lines' = Append(lines, line(NewFormText, pending, RaisedVersion))
+               [] Design = "b" ->
+                    lines' = Append(lines, line(NewFormText, 0, RaisedVersion))
+       /\ covered' = k
+       /\ view' = k + 1
     /\ version' = IF Design = "current" THEN version ELSE RaisedVersion
     /\ tailv' = lines'[Len(lines')].v
-    /\ previous' = covered
-    /\ covered' = items
     /\ pending' = 0
-    /\ UNCHANGED <<items, ended, parts, saved, crashes>>
+    /\ UNCHANGED <<items, ended, parts, saved, crashes, bases, logturn, ondisk, forked, holder, saved_by>>
 
 \* Mutant "a_line_first": the part goes in after the line that names it.
 SavePartLate ==
-    /\ Design = "a" /\ Mutant = "a_line_first"
+    /\ Design = "a" /\ Mutant = "a_line_first" /\ Newer
     /\ lines # <<>> /\ Newest.part \notin Names /\ Newest.part # 0
-    /\ parts' = parts \cup {[name |-> Newest.part, lo |-> previous + 1, hi |-> covered,
+    /\ parts' = parts \cup {[name |-> Newest.part,
+                             lo |-> IF Len(lines) > 1 THEN Max({p.hi : p \in parts}) + 1 ELSE 1,
+                             hi |-> covered,
                              prev |-> IF Len(lines) > 1 THEN lines[Len(lines) - 1].part ELSE 0]}
-    /\ UNCHANGED <<items, covered, previous, ended, lines, pending, saved, version, tailv, crashes>>
+    /\ UNCHANGED <<items, covered, view, ended, lines, pending, saved, version, tailv, crashes, bases, logturn, ondisk, forked, holder, saved_by>>
 
 TurnEnds ==
+    /\ Newer
     /\ ~ended /\ items > 0 /\ pending = 0
     /\ ended' = TRUE
+    /\ ondisk' = TRUE
     /\ tailv' = OtherLineVersion
-    /\ UNCHANGED <<items, covered, previous, lines, parts, pending, saved, version, crashes>>
+    /\ UNCHANGED <<items, covered, view, lines, parts, pending, saved, version, crashes, bases, logturn, forked, holder, saved_by>>
 
-\* A later compaction saves the ended turn as M<n>.
+\* A later compaction saves the ended turn as M<n>: the earlier text, then
+\* what fx's view holds since the newest cut.
 SaveTurn ==
+    /\ Newer
     /\ ended /\ saved = <<>> /\ pending = 0
-    /\ saved' = Earlier \o Interval(covered + 1, items)
-    /\ UNCHANGED <<items, covered, previous, ended, lines, parts, pending, version, tailv, crashes>>
+    /\ saved' = Earlier \o Interval(view, items)
+    /\ saved_by' = "newer"
+    /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, version, tailv, crashes, bases, logturn, ondisk, forked, holder>>
 
-\* fx is killed: what it saved stays, what it had not committed is lost.
-\* The next launch takes the version to write from the log's tail.
+\* fx is killed: what it saved stays, what it had not committed is lost. It
+\* is also how a newer fx opens a session an older fx forked. The launch
+\* takes the version to write from the log (ResumeRule) and rebuilds its
+\* view of the stopped turn from the log: the items after the newest cut
+\* (`restoreFrom`, `trimFirstKept`). A copy holds fx's view from its start,
+\* and the cut it names counts from there; mutant "copy_trimmed_again"
+\* counts it from the turn's start, so the view skips the copy's base. A
+\* line that names no log turn starts the restore after the items before it.
+\* An unfinished turn goes on in a new log turn: one that extends it keeps
+\* its number, a copy of fx's view takes a new one, and neither is on disk
+\* before its first write.
 Crash ==
     /\ crashes < MaxCrashes
     /\ crashes' = crashes + 1
     /\ pending' = 0
-    /\ version' = tailv
-    /\ UNCHANGED <<items, covered, previous, ended, lines, parts, saved, tailv>>
+    /\ version' = IF ResumeRule = "compacted_line" THEN Max({tailv, Newest.v}) ELSE tailv
+    /\ holder' = "newer"
+    /\ LET restored == CASE Mutant = "copy_trimmed_again" /\ bases[logturn] > 0 ->
+                                Min2(items, bases[logturn] + covered) + 1
+                         [] lines # <<>> /\ Newest.turn = 0 -> Newest.at + 1
+                         [] OTHER -> covered + 1
+       IN /\ view' = restored
+          /\ IF ended
+             THEN UNCHANGED <<bases, logturn, ondisk>>
+             ELSE /\ ondisk' = FALSE
+                  /\ \E copy \in BOOLEAN :
+                       IF copy
+                       THEN /\ bases' = Append(bases, restored - 1)
+                            /\ logturn' = Len(bases) + 1
+                       ELSE UNCHANGED <<bases, logturn>>
+    /\ UNCHANGED <<items, covered, ended, lines, parts, saved, tailv, forked, saved_by>>
 
 \* An older fx opens the session. It checks only the log's tail: a line of
 \* a newer version there makes it read-only (`session_manager/log.zig`
 \* `inspectTail`). Otherwise it reads the newest compacted line's inline
-\* text, which a new-form line leaves empty, and saves the turn from it.
+\* text, which a new-form line leaves empty or a marker, and saves the turn
+\* from it.
 OlderSaves ==
+    /\ holder = "none"
     /\ ended /\ saved = <<>>
     /\ tailv = 1
     /\ saved' = Newest.text \o Interval(covered + 1, items)
-    /\ UNCHANGED <<items, covered, previous, ended, lines, parts, pending, version, tailv, crashes>>
+    /\ saved_by' = "older"
+    /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, version, tailv, crashes, bases, logturn, ondisk, forked, holder>>
+
+\* The newer fx closes the session; another fx may open it then (the
+\* writer lock lets one fx at a time hold it).
+NewerCloses ==
+    /\ Newer /\ pending = 0
+    /\ holder' = "none"
+    /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, saved, version, tailv, crashes, bases, logturn, ondisk, forked, saved_by>>
+
+\* An older fx forks the raised session at its tail. It copies every line,
+\* then appends its own of the first version: one `input_withdrawn` for each
+\* input still waiting at the fork point, then `set` and `closed`
+\* (`session_manager/session.zig` `copyFolded`). With one waiting input its
+\* last three lines are all its own, so its tail check sees no raised line;
+\* with none, a copied line stays in the tail. The newer fx's process is not
+\* on the fork until a newer fx opens it.
+OlderForks ==
+    /\ OlderFork /\ ~forked /\ Raised /\ pending = 0
+    /\ forked' = TRUE
+    /\ holder' = "none"
+    /\ \E waiting_input \in BOOLEAN : tailv' = IF waiting_input THEN 1 ELSE 2
+    /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, saved, version, crashes, bases, logturn, ondisk, saved_by>>
 
 Next ==
-    \/ Item \/ SavePart \/ WriteLine \/ SavePartLate \/ TurnEnds \/ SaveTurn
-    \/ Crash \/ OlderSaves
+    \/ Item \/ ContinuationOpens \/ SavePart \/ WriteLine \/ SavePartLate \/ TurnEnds
+    \/ SaveTurn \/ Crash \/ OlderSaves \/ OlderForks \/ NewerCloses
 
 Spec == Init /\ [][Next]_vars
 
@@ -185,6 +301,13 @@ BoundedLine == \A k \in 1..Len(lines) : Len(lines[k].text) <= StepCap
 \* A part holds at most the text of the items one compaction covered.
 BoundedPart == \A p \in parts : p.hi - p.lo + 1 <= StepCap
 
-\* Once a line has the newer version, every later line of any kind has it.
-VersionSticky == (\E k \in 1..Len(lines) : lines[k].v = 2) => tailv = 2
+\* Once a line has the newer version, every later line of any kind that a
+\* newer fx writes has it. An older fx's own lines on its fork are not ours.
+VersionSticky == (~forked /\ Raised) => tailv = 2
+
+\* A saved turn is the whole turn, or says by its marker that it is partial.
+SavedTurnExactOrLabeled == saved # <<>> => (saved = Interval(1, items) \/ saved[1] = 0)
+
+\* A newer fx that opens an older fx's fork of a raised session writes raised.
+RaiseKept == (forked /\ Newer /\ Raised) => version = 2
 =============================================================================

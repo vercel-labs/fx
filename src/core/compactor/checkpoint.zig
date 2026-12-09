@@ -60,6 +60,12 @@ pub const Turn = struct {
     tools: []const Tool = &.{},
 };
 
+/// The text a turn in progress keeps in a new payload, where its part
+/// records hold its text so far. An fx that knows only the text, such as one
+/// that forked the session, saves the turn with this in place of its earlier
+/// part, so the record says what it lacks and where the rest is.
+pub const open_turn_marker = "[This saved turn is partial: its earlier part is in part records that this fx could not read. The session log holds the whole turn, and each of its tool calls is saved as its own T record.]\n\n";
+
 /// The turn that was still running when it was compacted. Its first user
 /// message stays in the conversation right after the checkpoint.
 pub const OpenTurn = struct {
@@ -67,9 +73,14 @@ pub const OpenTurn = struct {
     users: []const []const u8 = &.{},
     /// What the assistant has done so far, summarized.
     work: []const u8 = "",
-    /// Its exact text so far, in payloads fx wrote before the session log
-    /// gave the saved turn its text. Empty in new ones.
+    /// Its exact text so far, in payloads fx wrote before part records held
+    /// it. In new ones, `open_turn_marker` when `last_part` names a part, so
+    /// an fx that reads only this field saves a turn that says it is
+    /// partial, and empty when the session keeps no records.
     text: []const u8 = "",
+    /// The newest part record P<n> that holds its text so far, each part
+    /// naming the one before it; zero when `text` holds it.
+    last_part: usize = 0,
     first_tool: usize = 0,
     last_tool: usize = 0,
     tools: []const Tool = &.{},

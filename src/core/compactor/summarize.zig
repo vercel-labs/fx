@@ -87,11 +87,6 @@ pub const Request = struct {
     earlier: ?Compacted = null,
     /// Raw turns to compact, oldest first.
     turns: []const Turn,
-    /// The turn `earlier` left in progress, whole, as the session's log
-    /// holds it, when `turns[0]` ends it: its saved turn is this text, since
-    /// no checkpoint keeps a copy of it. Null when the turn goes on, or the
-    /// session keeps no log and so no records.
-    continued_whole: ?Turn = null,
     /// The last turn is still running: its first user message stays in the
     /// conversation after the checkpoint.
     last_turn_open: bool = false,
@@ -297,6 +292,7 @@ fn copyCompacted(out: Allocator, compacted: Compacted) Allocator.Error!Compacted
         .users = try dupeAll(out, open.users),
         .work = try out.dupe(u8, open.work),
         .text = try out.dupe(u8, open.text),
+        .last_part = open.last_part,
         .first_tool = open.first_tool,
         .last_tool = open.last_tool,
         .tools = try copyTools(out, open.tools),
@@ -364,7 +360,7 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
         .earlier = .{
             .entries = kept.items,
             .used = previous.used,
-            .open = if (previous.open) |open| .{ .users = open.users, .text = open.text, .first_tool = open.first_tool, .last_tool = open.last_tool } else null,
+            .open = if (previous.open) |open| .{ .users = open.users, .text = open.text, .last_part = open.last_part, .first_tool = open.first_tool, .last_tool = open.last_tool } else null,
             .turn_count = previous.turn_count,
             .tool_count = previous.tool_count,
             .ledger_count = number,
@@ -525,15 +521,25 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
             slot.number = next_turn;
             next_turn += 1;
         }
-        // The saved turn is the whole turn as the log holds it, its tool
-        // calls numbered from the first one the earlier part saved.
-        if (continued) |part| if (!is_open) if (request.continued_whole) |whole| {
-            var whole_next = if (part.first_tool > 0) part.first_tool else earlier.tool_count + 1;
-            const whole_turn = try prepare(scratch, whole, null, false, &whole_next);
-            if (whole_next != next_tool) trace.log(true, "the turn read back from the log has other tool calls than its parts; its saved turn keeps the log's last_tool={d} parts_last_tool={d}", .{ whole_next -| 1, next_tool -| 1 });
-            slot.text = whole_turn.text;
+        // The turn ends here: its saved text is its parts, then this part.
+        if (continued) |part| if (!is_open and part.last_part > 0) if (store) |saved| {
+            slot.text = try std.mem.concat(scratch, u8, &.{ try readParts(scratch, saved, part.last_part), slot.text });
         };
     }
+    // The turn still in progress keeps the text this compaction adds as a
+    // part, numbered past every part saved, so a part a crash left uncited
+    // is never named again.
+    var open_part: usize = 0;
+    if (open_index) |index| if (store) |saved| {
+        const before = if (index == 0) if (earlier.open) |part| part.last_part else 0 else 0;
+        open_part = (compacted_records.highestSaved(scratch, saved) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SessionPersistenceUncertain => return error.SessionPersistenceUncertain,
+            else => return error.StoreFailed,
+        }).parts + 1;
+        const content = try scratch.print("P{d} part of the turn in progress; follows P{d}\n{s}", .{ open_part, before, turns[index].text });
+        try saveRecord(scratch, saved, .{ .kind = .part, .number = open_part }, content);
+    };
 
     if (request.counter) |counter| {
         const first_tool = earlier.tool_count + 1;
@@ -660,9 +666,8 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
         .open = if (open_index) |index| .{
             .users = try kept.dupe([]const u8, turns[index].users),
             .work = try turnWork(kept, turns[index], written.work(0)),
-            // The session's log holds the turn's text; a copy here would
-            // make every line hold the turn so far.
-            .text = "",
+            .text = if (open_part > 0) checkpoint.open_turn_marker else "",
+            .last_part = open_part,
             .first_tool = turns[index].first_tool,
             .last_tool = turns[index].last_tool,
             .tools = try toolLines(kept, scratch, turns[index], written),
@@ -943,7 +948,7 @@ fn prepare(arena: Allocator, turn: Turn, continued: ?checkpoint.OpenTurn, is_ope
     var users: std.ArrayList([]const u8) = .empty;
     if (!is_open) try users.append(arena, turn.user);
     if (continued) |earlier| try users.appendSlice(arena, earlier.users);
-    var has_work = if (continued) |earlier| earlier.work.len > 0 or earlier.text.len > 0 or earlier.first_tool > 0 or earlier.users.len > 0 else false;
+    var has_work = if (continued) |earlier| earlier.work.len > 0 or earlier.text.len > 0 or earlier.last_part > 0 else false;
     for (turn.items, 0..) |item, index| switch (item) {
         .user => |text| try users.append(arena, text),
         .assistant => |text| if (text.len > 0 and index != final_index) {
@@ -953,7 +958,8 @@ fn prepare(arena: Allocator, turn: Turn, continued: ?checkpoint.OpenTurn, is_ope
     };
 
     var text: std.ArrayList(u8) = .empty;
-    if (continued) |earlier| try text.appendSlice(arena, earlier.text);
+    // An older payload holds the text so far; a newer one, its parts.
+    if (continued) |earlier| if (earlier.last_part == 0) try text.appendSlice(arena, earlier.text);
     for (turn.items, numbers, 0..) |item, number, index| switch (item) {
         .user => |message| try text.print(arena, "User, added while the assistant worked:\n{s}\n\n", .{message}),
         .assistant => |message| if (message.len > 0) {
@@ -985,6 +991,51 @@ fn prepare(arena: Allocator, turn: Turn, continued: ?checkpoint.OpenTurn, is_ope
         .continued = continued,
         .text = text.items,
     };
+}
+
+/// The text the chain of part records ending at P<last> holds, oldest
+/// first. A part that cannot be read leaves the turn's earlier text out,
+/// with `checkpoint.open_turn_marker` in its place, so the saved turn says
+/// it is partial instead of the compaction failing.
+fn readParts(arena: Allocator, store: compacted_records.Store, last: usize) Allocator.Error![]const u8 {
+    var bodies: std.ArrayList([]const u8) = .empty;
+    var number = last;
+    while (number > 0) {
+        var buffer: [compacted_records.max_file_name_bytes]u8 = undefined;
+        const name = compacted_records.fileName(&buffer, .{ .kind = .part, .number = number });
+        const content = store.read(arena, name, max_part_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                trace.log(true, "the part P{d} of the turn could not be read err={s}; its saved turn says it is partial", .{ number, @errorName(err) });
+                return checkpoint.open_turn_marker;
+            },
+        };
+        const before = partBefore(content) orelse {
+            trace.log(true, "the part P{d} of the turn is damaged; its saved turn says it is partial", .{number});
+            return checkpoint.open_turn_marker;
+        };
+        // Parts are numbered past every part saved, so each names a lower one.
+        if (before.number >= number) {
+            trace.log(true, "the part P{d} of the turn names P{d}; its saved turn says it is partial", .{ number, before.number });
+            return checkpoint.open_turn_marker;
+        }
+        try bodies.append(arena, before.body);
+        number = before.number;
+    }
+    std.mem.reverse([]const u8, bodies.items);
+    return std.mem.concat(arena, u8, bodies.items);
+}
+
+/// The largest part record read back: a part holds one compaction's view.
+const max_part_bytes = 64 * 1024 * 1024;
+
+/// The part a part record's title line names, and the text after it.
+fn partBefore(content: []const u8) ?struct { number: usize, body: []const u8 } {
+    const newline = std.mem.findScalar(u8, content, '\n') orelse return null;
+    const marker = "; follows P";
+    const at = std.mem.find(u8, content[0..newline], marker) orelse return null;
+    const number = std.fmt.parseUnsigned(usize, content[at + marker.len .. newline], 10) catch return null;
+    return .{ .number = number, .body = content[newline + 1 ..] };
 }
 
 /// The final reply of a complete turn is its last assistant message with no
@@ -2825,9 +2876,7 @@ test "a turn in progress carries over and its saved turn is complete once it end
     } }};
     var second_model = FakeModel{ .reply = "Turn 1\nIn between: Migrated staging.\nT2: migrated staging\n\nStatus:\nS2: the migration is done on staging (T2), replaces S1\n\nEarlier:\nA dry run found 3 tables to change (T1)." };
     defer second_model.deinit();
-    // The session reads the whole turn back from its log.
-    const whole: Turn = .{ .user = "migrate the db", .items = running[0].items ++ finished[0].items };
-    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &finished, .continued_whole = whole }, second_model.model(), store.store());
+    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &finished }, second_model.model(), store.store());
     defer second.deinit();
 
     // The first compaction is summarized, then the rest of the turn follows
@@ -2864,7 +2913,7 @@ test "a turn in progress carries over and its saved turn is complete once it end
     );
 }
 
-test "a turn in progress compacted twice shows only its newest part, the rest saved whole" {
+test "a turn in progress compacted twice shows only its newest part, the rest saved as its parts" {
     var store = MemoryStore{ .alloc = testing.allocator };
     defer store.deinit();
     const part = [_]Turn{.{ .user = "long task", .items = &.{
@@ -2889,14 +2938,19 @@ test "a turn in progress compacted twice shows only its newest part, the rest sa
     try testing.expectEqualStrings("step two worked", open.tools[0].why);
     try testing.expectEqual(@as(usize, 1), open.first_tool);
     try testing.expectEqual(@as(usize, 2), open.last_tool);
-    // The checkpoint keeps no copy of the turn's text: the log holds it.
-    try testing.expectEqualStrings("", open.text);
+    // Its text so far is in its parts, each naming the one before, so the
+    // saved turn will still be complete once the turn ends. The checkpoint
+    // keeps only the marker, for an fx that reads only the text.
+    try testing.expectEqualStrings(checkpoint.open_turn_marker, open.text);
+    try testing.expectEqual(@as(usize, 2), open.last_part);
+    try testing.expectEqualStrings("P1 part of the turn in progress; follows P0\n[T1 shell: step one]\n\n", store.find(.part, 1).?);
+    try testing.expectEqualStrings("P2 part of the turn in progress; follows P1\n[T2 shell: step two]\n\n", store.find(.part, 2).?);
     try testing.expectEqual(@as(usize, 0), second.compacted.turn_count);
     try testing.expect(std.mem.find(u8, store.find(.ledger, 1).?, "T1 shell step one (2 bytes): step one worked") != null);
     try testing.expectEqualStrings("Step one worked (T1).", second.compacted.earlier);
 }
 
-test "a turn in progress compacted 40 times keeps its checkpoint the size of its view" {
+test "a turn compacted 40 times inside it keeps its checkpoint the size of its view and saves its turn word for word from its parts" {
     var store = MemoryStore{ .alloc = testing.allocator };
     defer store.deinit();
     var model = FakeModel{ .reply = "Turn in progress\nIn between: Worked on the step." };
@@ -2906,10 +2960,14 @@ test "a turn in progress compacted 40 times keeps its checkpoint the size of its
     const arena = arena_state.allocator();
     var previous: ?Result = null;
     defer if (previous) |*kept| kept.deinit();
+    var expected: std.ArrayList(u8) = .empty;
+    try expected.appendSlice(arena, "M1 turn: long task\nUser 1:\nlong task\n\n");
     var first_bytes: usize = 0;
     var last_bytes: usize = 0;
     for (0..40) |step| {
-        const part = [_]Turn{.{ .user = "long task", .items = try longTurnStep(arena, step) }};
+        const items = try longTurnStep(arena, step);
+        try expected.print(arena, "Assistant:\n{s}\n\n[T{d} shell: make]\n\n", .{ items[0].assistant, step + 1 });
+        const part = [_]Turn{.{ .user = "long task", .items = items }};
         const earlier = if (previous) |kept| kept.compacted else null;
         var next = try compact(testing.allocator, .{ .model = "m", .earlier = earlier, .turns = &part, .last_turn_open = true }, model.model(), store.store());
         errdefer next.deinit();
@@ -2919,12 +2977,21 @@ test "a turn in progress compacted 40 times keeps its checkpoint the size of its
         if (previous) |*kept| kept.deinit();
         previous = next;
     }
-    // Each step adds 2,000 bytes to the turn's text; the checkpoint grows only
-    // by the numbers it shows.
+    // Each step adds 2,000 bytes to the turn's text, which its part holds; the
+    // checkpoint grows only by the numbers it shows.
     try testing.expect(last_bytes < first_bytes + 40 * 16);
+    try testing.expectEqual(@as(usize, 40), previous.?.compacted.open.?.last_part);
+    try testing.expect(store.find(.turn, 1) == null);
+    // The turn ends; the next compaction saves it from its parts and its rest.
+    const rest = [_]Item{.{ .assistant = "Done." }};
+    try expected.appendSlice(arena, "Assistant, final reply:\nDone.\n\n");
+    const ended_part = [_]Turn{.{ .user = "long task", .items = &rest }};
+    var ended = try compact(testing.allocator, .{ .model = "m", .earlier = previous.?.compacted, .turns = &ended_part }, model.model(), store.store());
+    defer ended.deinit();
+    try testing.expectEqualStrings(expected.items, store.find(.turn, 1).?);
 }
 
-test "a turn compacted 40 times inside it saves its turn word for word from the log" {
+test "a turn whose earlier part cannot be read saves a record that says it is partial" {
     var store = MemoryStore{ .alloc = testing.allocator };
     defer store.deinit();
     var model = FakeModel{ .reply = "Turn in progress\nIn between: Worked on the step." };
@@ -2932,36 +2999,40 @@ test "a turn compacted 40 times inside it saves its turn word for word from the 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var previous: ?Result = null;
-    defer if (previous) |*kept| kept.deinit();
-    var whole: std.ArrayList(Item) = .empty;
-    var expected: std.ArrayList(u8) = .empty;
-    try expected.appendSlice(arena, "M1 turn: long task\nUser 1:\nlong task\n\n");
-    for (0..40) |step| {
-        const items = try longTurnStep(arena, step);
-        try whole.appendSlice(arena, items);
-        try expected.print(arena, "Assistant:\n{s}\n\n[T{d} shell: make]\n\n", .{ items[0].assistant, step + 1 });
-        const part = [_]Turn{.{ .user = "long task", .items = items }};
-        const earlier = if (previous) |kept| kept.compacted else null;
-        const next = try compact(testing.allocator, .{ .model = "m", .earlier = earlier, .turns = &part, .last_turn_open = true }, model.model(), store.store());
-        if (previous) |*kept| kept.deinit();
-        previous = next;
-    }
-    try testing.expect(store.find(.turn, 1) == null);
-    // The turn ends; the next compaction gets its rest, and the session's
-    // whole turn from the log.
+    const part = [_]Turn{.{ .user = "long task", .items = try longTurnStep(arena, 0) }};
+    var first = try compact(testing.allocator, .{ .model = "m", .turns = &part, .last_turn_open = true }, model.model(), store.store());
+    defer first.deinit();
+    // A damaged part: no title line naming the part before it.
+    try store.store().write(arena, "compacted-P1.txt", "damaged");
     const rest = [_]Item{.{ .assistant = "Done." }};
-    try whole.appendSlice(arena, &rest);
-    try expected.appendSlice(arena, "Assistant, final reply:\nDone.\n\n");
     const ended_part = [_]Turn{.{ .user = "long task", .items = &rest }};
-    var ended = try compact(testing.allocator, .{
-        .model = "m",
-        .earlier = previous.?.compacted,
-        .turns = &ended_part,
-        .continued_whole = .{ .user = "long task", .items = whole.items },
-    }, model.model(), store.store());
+    var ended = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &ended_part }, model.model(), store.store());
     defer ended.deinit();
-    try testing.expectEqualStrings(expected.items, store.find(.turn, 1).?);
+    try testing.expectEqualStrings(
+        "M1 turn: long task\nUser 1:\nlong task\n\n" ++ checkpoint.open_turn_marker ++ "Assistant, final reply:\nDone.\n\n",
+        store.find(.turn, 1).?,
+    );
+}
+
+test "a turn an older fx compacted after a newer one saves a record that says it is partial" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var model = FakeModel{ .reply = "Turn 1\nIn between: Done." };
+    defer model.deinit();
+    // An fx that knows only the text, as on its fork of the session, wrote
+    // this payload: the newer fx's marker, its own part after it, and no part.
+    const older: Compacted = .{
+        .open = .{ .text = checkpoint.open_turn_marker ++ "[T2 shell: step two]\n\n", .first_tool = 1, .last_tool = 2 },
+        .tool_count = 2,
+    };
+    const rest = [_]Item{.{ .assistant = "Done." }};
+    const ended_part = [_]Turn{.{ .user = "long task", .items = &rest }};
+    var ended = try compact(testing.allocator, .{ .model = "m", .earlier = older, .turns = &ended_part }, model.model(), store.store());
+    defer ended.deinit();
+    try testing.expectEqualStrings(
+        "M1 turn: long task\nUser 1:\nlong task\n\n" ++ checkpoint.open_turn_marker ++ "[T2 shell: step two]\n\nAssistant, final reply:\nDone.\n\n",
+        store.find(.turn, 1).?,
+    );
 }
 
 /// One step of a long turn for the tests: 2,000 bytes of the assistant's
