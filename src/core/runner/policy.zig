@@ -220,5 +220,5 @@ test "an invalid config refuses every command with its diagnostic" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectError(error.SandboxConfigInvalid, policy.place(arena.allocator(), "/Users/example/repo", "ls", null));
-    try testing.expect(std.mem.indexOf(u8, policy.message(), "provider: unknown key") != null);
+    try testing.expect(std.mem.find(u8, policy.message(), "provider: unknown key") != null);
 }
