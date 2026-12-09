@@ -276,7 +276,7 @@ pub fn requestAuthHeaders(alloc: Allocator, auth: stream_provider.CredentialLeas
     return switch (auth) {
         .host_managed => .{},
         .direct => |direct| blk: {
-            const authorization = try alloc.print("Bearer {s}", .{direct.secret_bytes});
+            const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{direct.secret_bytes});
             errdefer secret.zeroAndFree(alloc, authorization);
             const account_id = if (direct.account_id) |account|
                 try alloc.dupe(u8, account)
@@ -917,6 +917,16 @@ test "OpenAI Codex masks the token that a reply's error event quotes" {
         try std.testing.expect(masked);
         try scan.expectWiped();
     }
+}
+
+test "Codex request auth gives back wiped every block that held its Bearer header" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var headers = try requestAuthHeaders(scan.allocator(), .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } });
+    const sent = std.mem.eql(u8, headers.authorization orelse "", "Bearer SECRET_MARK");
+    headers.deinit(scan.allocator());
+    try std.testing.expect(sent);
+    try scan.expectWiped();
 }
 
 test "host-managed Codex request auth omits bearer and account headers" {
