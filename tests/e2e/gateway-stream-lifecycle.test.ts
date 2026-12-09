@@ -13921,7 +13921,20 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       () => fakeGatewayFinalText(", and the second half."),
     ], { context_window: 1_000_000 });
     expect(continued.stdout).toContain("The first half of the answer, and the second half.");
-  }, 80_000);
+
+    // An empty cut between the parts asks the model to act now; the answer it
+    // was continuing stays open, so it stays joined on stdout and in --json.
+    const emptyBetween = [
+      cutTextReply("The first half of the answer"),
+      emptyLengthLimitedReply,
+      () => fakeGatewayFinalText(", and the second half."),
+    ];
+    const piped = await askPipedWithReplies("piped-cut-empty-continued", emptyBetween, { context_window: 1_000_000 });
+    expect(piped.stdout).toContain("The first half of the answer, and the second half.");
+    const { json } = await askWithReplies("json-cut-empty-continued", emptyBetween, { context_window: 1_000_000 });
+    expect(json.output).toContain("The first half of the answer, and the second half.");
+    expect(json.final_output).toContain("The first half of the answer, and the second half.");
+  }, 120_000);
 
   test("piped fx ask starts the notice of a third cut reply on its own line after the answer's open line", async () => {
     const { merged } = await askPipedWithReplies("piped-third-cut-notice", [
