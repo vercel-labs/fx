@@ -11862,10 +11862,10 @@ test "a damaged line before a given-up continuation's superseded item fails the 
     const src: Source = .{ .store = &t.store, .id = id };
     const line_one: sm.Cursor = .{ .offset = 0, .seq = 1 };
     // Readable, the superseded item names the start.
-    try testing.expectEqual(@as(?u64, 1), (try src.givenUpStart(a, line_one, 1)).?.keep_from_turn);
+    try testing.expectEqual(@as(?u64, 1), (try src.givenUpStart(line_one, 1)).?.keep_from_turn);
     // A damaged line before it hides it: the history start is unknown.
     try damageLineWith(&t, id, "DAMAGE_ME");
-    try testing.expectError(error.InvalidSessionFormat, src.givenUpStart(a, line_one, 1));
+    try testing.expectError(error.InvalidSessionFormat, src.givenUpStart(line_one, 1));
 }
 
 test "a damaged line behind the snapshot fails the read of the report lines, so no report is posted twice or lost unseen" {
