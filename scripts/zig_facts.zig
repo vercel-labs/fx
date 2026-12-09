@@ -70,7 +70,8 @@
 //! `.?`, parentheses, either branch of an `if`, and either side of an
 //! `orelse` or a `catch`, each as HEX; none for any other operand, such as
 //! a call. A call or an operand that zig fmt splits over lines, or that
-//! holds a comment, is one. Each list holds at most `max_names` names.
+//! holds a comment, is one. A chain of branches or `++` of any length is
+//! read whole; a `++` keeps at most `max_joined` joined names.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -777,7 +778,7 @@ fn writeSwitches(gpa: Allocator, out: *Writer, source: *const Source) !void {
     for (switches.items, 0..) |entry, n| {
         if (n > 0) try out.writeByte(',');
         var names: std.ArrayList([]const u8) = .empty;
-        try operandNames(source, tree.fullSwitch(entry[1]).?.ast.condition, 0, &names);
+        try operandNames(source, tree.fullSwitch(entry[1]).?.ast.condition, &names);
         try out.print("[{d},", .{entry[0]});
         try writeNames(out, names.items);
         try out.writeByte(']');
@@ -785,9 +786,9 @@ fn writeSwitches(gpa: Allocator, out: *Writer, source: *const Source) !void {
     try out.writeByte(']');
 }
 
-/// The most names `fieldNames` or `operandNames` gives one expression, so
-/// a chain of `++` or of branches cannot grow without end.
-const max_names = 16;
+/// The most joined names one `++` keeps: each side can give several names,
+/// so the joined names of nested `++` could grow without end.
+const max_joined = 256;
 
 /// `node` without its parentheses and a `comptime` before it.
 fn withoutComptime(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
@@ -797,62 +798,90 @@ fn withoutComptime(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
 }
 
 /// Appends to `names` each field name `node` can give, as the file's
-/// comment says.
+/// comment says. A branch or a side is a node of its own in the tree, so
+/// the walk ends; `depth` counts only the `++` sides it reads.
 fn fieldNames(source: *const Source, node: Ast.Node.Index, depth: u8, names: *std.ArrayList([]const u8)) Allocator.Error!void {
-    if (depth > 64 or names.items.len >= max_names) return;
+    if (depth > 64) return;
     const tree = &source.tree;
-    const inner = withoutComptime(tree, node);
-    switch (tree.nodeTag(inner)) {
-        .@"orelse", .@"catch" => {
-            const left, const right = tree.nodeData(inner).node_and_node;
-            try fieldNames(source, left, depth + 1, names);
-            try fieldNames(source, right, depth + 1, names);
-        },
-        .@"if", .if_simple => {
-            const branches = tree.fullIf(inner).?.ast;
-            try fieldNames(source, branches.then_expr, depth + 1, names);
-            if (branches.else_expr.unwrap()) |other| try fieldNames(source, other, depth + 1, names);
-        },
-        .array_cat => {
-            const left, const right = tree.nodeData(inner).node_and_node;
-            var firsts: std.ArrayList([]const u8) = .empty;
-            var lasts: std.ArrayList([]const u8) = .empty;
-            try fieldNames(source, left, depth + 1, &firsts);
-            try fieldNames(source, right, depth + 1, &lasts);
-            for (firsts.items) |first| for (lasts.items) |last| {
-                if (names.items.len >= max_names) return;
-                try names.append(source.gpa, try std.mem.concat(source.gpa, u8, &.{ first, last }));
-            };
-        },
-        else => switch (try source.resolve(inner, depth)) {
-            .str => |text| try names.append(source.gpa, text),
-            else => {},
-        },
+    var pending: std.ArrayList(Ast.Node.Index) = .empty;
+    try pending.append(source.gpa, node);
+    while (pending.pop()) |next| {
+        const inner = withoutComptime(tree, next);
+        switch (tree.nodeTag(inner)) {
+            .@"orelse", .@"catch" => {
+                const left, const right = tree.nodeData(inner).node_and_node;
+                try pending.appendSlice(source.gpa, &.{ right, left });
+            },
+            .@"if", .if_simple => {
+                const branches = tree.fullIf(inner).?.ast;
+                if (branches.else_expr.unwrap()) |other| try pending.append(source.gpa, other);
+                try pending.append(source.gpa, branches.then_expr);
+            },
+            .array_cat => try joinedNames(source, inner, depth, names),
+            else => switch (try source.resolve(inner, 0)) {
+                .str => |text| try names.append(source.gpa, text),
+                else => {},
+            },
+        }
     }
 }
 
-/// Appends to `names` each name a switch's operand can end in, as the
-/// file's comment says.
-fn operandNames(source: *const Source, operand: Ast.Node.Index, depth: u8, names: *std.ArrayList([]const u8)) Allocator.Error!void {
-    if (depth > 64 or names.items.len >= max_names) return;
+/// Appends to `names` each name the `++` chain `node` can give: every name
+/// of each part joined in order, at most `max_joined`. The chain is read in
+/// a loop, so its length has no limit.
+fn joinedNames(source: *const Source, node: Ast.Node.Index, depth: u8, names: *std.ArrayList([]const u8)) Allocator.Error!void {
     const tree = &source.tree;
-    const node = ungrouped(tree, operand);
-    switch (tree.nodeTag(node)) {
-        .@"try", .@"comptime", .deref => try operandNames(source, tree.nodeData(node).node, depth + 1, names),
-        .unwrap_optional => try operandNames(source, tree.nodeData(node).node_and_token[0], depth + 1, names),
-        .@"orelse", .@"catch" => {
-            const left, const right = tree.nodeData(node).node_and_node;
-            try operandNames(source, left, depth + 1, names);
-            try operandNames(source, right, depth + 1, names);
-        },
-        .@"if", .if_simple => {
-            const branches = tree.fullIf(node).?.ast;
-            try operandNames(source, branches.then_expr, depth + 1, names);
-            if (branches.else_expr.unwrap()) |other| try operandNames(source, other, depth + 1, names);
-        },
-        .identifier => try names.append(source.gpa, try source.name(tree.nodeMainToken(node))),
-        .field_access => try names.append(source.gpa, try source.name(tree.nodeData(node).node_and_token[1])),
-        else => {},
+    // `a ++ b ++ c` is `(a ++ b) ++ c`: its parts, last first.
+    var parts: std.ArrayList(Ast.Node.Index) = .empty;
+    var at = node;
+    while (tree.nodeTag(at) == .array_cat) {
+        const left, const right = tree.nodeData(at).node_and_node;
+        try parts.append(source.gpa, right);
+        at = withoutComptime(tree, left);
+    }
+    try parts.append(source.gpa, at);
+    var joined: std.ArrayList([]const u8) = .empty;
+    try joined.append(source.gpa, "");
+    var index = parts.items.len;
+    while (index > 0) {
+        index -= 1;
+        var values: std.ArrayList([]const u8) = .empty;
+        try fieldNames(source, parts.items[index], depth + 1, &values);
+        var longer: std.ArrayList([]const u8) = .empty;
+        for (joined.items) |first| for (values.items) |last| {
+            if (longer.items.len == max_joined) break;
+            try longer.append(source.gpa, try std.mem.concat(source.gpa, u8, &.{ first, last }));
+        };
+        joined = longer;
+        if (joined.items.len == 0) return;
+    }
+    try names.appendSlice(source.gpa, joined.items);
+}
+
+/// Appends to `names` each name a switch's operand can end in, as the
+/// file's comment says. Each node is read once, so the walk ends.
+fn operandNames(source: *const Source, operand: Ast.Node.Index, names: *std.ArrayList([]const u8)) Allocator.Error!void {
+    const tree = &source.tree;
+    var pending: std.ArrayList(Ast.Node.Index) = .empty;
+    try pending.append(source.gpa, operand);
+    while (pending.pop()) |next| {
+        const node = ungrouped(tree, next);
+        switch (tree.nodeTag(node)) {
+            .@"try", .@"comptime", .deref => try pending.append(source.gpa, tree.nodeData(node).node),
+            .unwrap_optional => try pending.append(source.gpa, tree.nodeData(node).node_and_token[0]),
+            .@"orelse", .@"catch" => {
+                const left, const right = tree.nodeData(node).node_and_node;
+                try pending.appendSlice(source.gpa, &.{ right, left });
+            },
+            .@"if", .if_simple => {
+                const branches = tree.fullIf(node).?.ast;
+                if (branches.else_expr.unwrap()) |other| try pending.append(source.gpa, other);
+                try pending.append(source.gpa, branches.then_expr);
+            },
+            .identifier => try names.append(source.gpa, try source.name(tree.nodeMainToken(node))),
+            .field_access => try names.append(source.gpa, try source.name(tree.nodeData(node).node_and_token[1])),
+            else => {},
+        }
     }
 }
 

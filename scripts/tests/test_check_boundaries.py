@@ -103,6 +103,11 @@ def git(cwd: pathlib.Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
 
+# Chains far past any limit the facts could keep, with the name that counts last.
+LONG_IF_CHAIN = " else ".join(f'if (c{i}) "n{i}"' for i in range(100)) + ' else "agent_turn_settings"'
+LONG_CAT_CHAIN = '"agent_turn_settings"' + ' ++ ""' * 1000
+LONG_ORELSE_CHAIN = " orelse ".join(f"s{i}" for i in range(1000)) + " orelse sink"
+
 class Repo:
     """A repository with the boundary checks and the files a case writes."""
 
@@ -839,6 +844,11 @@ class ScanTests(unittest.TestCase):
                     '    _ = @field(w, "agent_" ++ "turn_settings");\n'
                     '    _ = @field(w, if (c) "x" else "y");\n'
                     "}\n"
+                    # Chains longer than any limit, with the name last.
+                    "fn chains(w: anytype) void {\n"
+                    f"    _ = @field(w, {LONG_IF_CHAIN});\n"
+                    f"    _ = @field(w, {LONG_CAT_CHAIN});\n"
+                    "}\n"
                 ),
             }
         )
@@ -853,7 +863,7 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b'src/core/session/speed.zig:40:         const s = @field(app.agent().worker, "agent_turn_settings");\n', result.stderr)
         self.assertIn(b"src/core/session/speed.zig:49:     return @field(app.agent().worker, name).fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:52:     _ = @field(w, comptime "agent_turn_settings");\n', result.stderr)
-        for line in (55, 56, 57):
+        for line in (55, 56, 57, 61, 62):
             self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
         for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"speed.zig:58:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
@@ -1142,6 +1152,12 @@ class SessionStoreTests(unittest.TestCase):
                     "        else => {},\n"
                     "    }\n"
                     "}\n"
+                    # A chain longer than any limit, with the sink last.
+                    "fn chain() void {\n"
+                    f"    switch ({LONG_ORELSE_CHAIN}) {{\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "}\n"
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1160,7 +1176,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
-        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65, 70, 73, 76, 77):
+        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65, 70, 73, 76, 77, 83):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
         # A comment, an outbound request's kind, a test, the fact a snapshot
