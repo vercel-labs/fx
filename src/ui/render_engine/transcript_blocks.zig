@@ -882,7 +882,7 @@ fn isCompleteSgr(sequence: []const u8) bool {
 /// no color. A mode with a colon is no such `5` or `2`, so `38;5:1;0` ends
 /// styles, as tmux reads it. `ESC[1;0m` ends styles; `ESC[0;1m` starts
 /// bold. A sequence with a private marker, such as `ESC[>4;0m`, is no SGR.
-fn sgrEndsStyles(sequence: []const u8) bool {
+pub fn sgrEndsStyles(sequence: []const u8) bool {
     if (!isCompleteSgr(sequence)) return false;
     const parameters = sequence[2 .. sequence.len - 1];
     for (parameters) |byte| switch (byte) {
