@@ -622,8 +622,9 @@ fn fuzzAlias(_: void, smith: *std.testing.Smith) !void {
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
     const rest = if (input.len < 2) input[input.len..] else input[2..];
-    const server_len = if (input.len < 2) 0 else @min(input[0], rest.len);
-    const other_len = if (input.len < 2) 0 else @min(input[1], rest.len - server_len);
+    // Each length is a byte, so both together can pass 255: add them as usize.
+    const server_len: usize = if (input.len < 2) 0 else @min(input[0], rest.len);
+    const other_len: usize = if (input.len < 2) 0 else @min(input[1], rest.len - server_len);
     const server = rest[0..server_len];
     const other = rest[server_len..][0..other_len];
     const tool = rest[server_len + other_len ..];
