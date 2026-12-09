@@ -1,0 +1,145 @@
+name: Sign macOS arm64 from run
+
+# Signs and notarizes the macOS arm64 PGSO candidate that an earlier Release
+# run built and qualified, when that run's own sign-macos-arm64 job cannot
+# run. It uploads fx-macos-aarch64 the same way Release does, for a release
+# published by hand. It never publishes.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: ID of the Release run that built the candidate
+        required: true
+        type: string
+      artifact_name:
+        description: The run's PGSO candidate artifact, such as pgso-candidate-<sha>-attempt-<n>
+        required: true
+        type: string
+      expected_version:
+        description: The version the candidate must print, such as 0.0.20
+        required: true
+        type: string
+      # Release's signing step reads this input, and the steps below are a
+      # copy of Release's, so this workflow takes it too.
+      validate_only:
+        description: Also sign a 4096-byte page control and compare it, as a validate-only Release does
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sign-macos-arm64-from-run
+  cancel-in-progress: false
+
+jobs:
+  sign-macos-arm64:
+    if: github.ref == 'refs/heads/main'
+    name: Sign macos-arm64
+    runs-on: macos-15
+    environment: apple-signing
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = arm64
+
+      - name: Download eligible candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/fx-pgso-aggregate
+
+      - name: Restore executable mode
+        run: chmod +x "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+
+      # Release's "Confirm release eligibility" step is left out on purpose:
+      # this workflow exists for a run whose qualification failed on a
+      # test-only bug. The SHA-256 and version checks below still tie the
+      # binary to the candidate that run built.
+      - name: Confirm the candidate is the qualified binary
+        run: |
+          python3 - "$RUNNER_TEMP/fx-pgso-aggregate" <<'EOF'
+          import hashlib, json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+          expected = manifest["evidence"]["artifacts"]["candidate"]["sha256"]
+          actual = hashlib.sha256((root / "candidate/fx").read_bytes()).hexdigest()
+          if actual != expected:
+              sys.exit(f"candidate SHA-256 {actual} is not the qualified {expected}")
+          EOF
+
+      - name: Confirm the candidate version
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: |
+          actual=$("$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" --version)
+          if [[ "$actual" != "$EXPECTED_VERSION" ]]; then
+            echo "::error::candidate prints version '$actual', not '$EXPECTED_VERSION'"
+            exit 1
+          fi
+
+      - name: Sign and notarize stable release candidate
+        env:
+          VALIDATE_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.validate_only }}
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          if [[ "$VALIDATE_ONLY" == true ]]; then
+            control_dir="$RUNNER_TEMP/fx-signing-control"
+            mkdir -p "$control_dir"
+            cp "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" "$control_dir/fx"
+            scripts/sign-and-notarize-macos.sh "$control_dir/fx" 4096
+            scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" 16384
+          else
+            scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+          fi
+
+      - name: Verify notarized arm64 binaries
+        if: github.event_name == 'workflow_dispatch' && inputs.validate_only
+        run: |
+          for binary in "$RUNNER_TEMP/fx-signing-control/fx" "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"; do
+            codesign --verify --strict --check-notarization -R=notarized "$binary"
+            "$binary" --version
+            "$binary" help
+            python3 -c 'import pathlib, sys; n = pathlib.Path(sys.argv[1]).stat().st_size; print(f"{sys.argv[1]}: {n:,} bytes ({n / 1048576:.6f} MiB)")' "$binary" >> "$GITHUB_STEP_SUMMARY"
+            shasum -a 256 "$binary" >> "$GITHUB_STEP_SUMMARY"
+          done
+          tar -czf "$RUNNER_TEMP/fx-signing-control.tar.gz" -C "$RUNNER_TEMP/fx-signing-control" fx
+
+      - name: Upload arm64 signing control
+        if: github.event_name == 'workflow_dispatch' && inputs.validate_only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signing-control-macos-arm64
+          path: ${{ runner.temp }}/fx-signing-control.tar.gz
+          if-no-files-found: error
+
+      - name: Package stable release candidate
+        run: |
+          archive="$RUNNER_TEMP/fx-macos-aarch64.tar.gz"
+          package_dir="$RUNNER_TEMP/fx-release-package"
+          mkdir -p "$package_dir"
+          cp "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
+          tar -czf "$archive" -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
+          cd "$RUNNER_TEMP"
+          shasum -a 256 fx-macos-aarch64.tar.gz > fx-macos-aarch64.tar.gz.sha256
+
+      - name: Upload stable release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fx-macos-aarch64
+          path: |
+            ${{ runner.temp }}/fx-macos-aarch64.tar.gz
+            ${{ runner.temp }}/fx-macos-aarch64.tar.gz.sha256
+          if-no-files-found: error

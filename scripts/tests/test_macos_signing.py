@@ -1142,5 +1142,83 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                         self.assertIn("is not the qualified", result.stderr)
 
 
+SIGN_FROM_RUN_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "sign-macos-arm64-from-run.yml"
+RELEASE_ARM64_SIGNING_STEPS = (
+    "      - name: Require native arm64 host\n",
+    "      - name: Restore executable mode\n",
+    "      - name: Sign and notarize stable release candidate\n",
+    "      - name: Verify notarized arm64 binaries\n",
+    "      - name: Upload arm64 signing control\n",
+    "      - name: Package stable release candidate\n",
+    "      - name: Upload stable release artifact\n",
+)
+
+
+def step_code(step: str) -> list[str]:
+    """The step's lines without whole-line comments or blank lines, so a
+    comment before the next step does not count as part of this one."""
+    return [line for line in step.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+class SignFromRunWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.release_job = workflow_job(release, "sign-macos-arm64")
+        self.release_package = workflow_job(release, "package-linux")
+        self.workflow = SIGN_FROM_RUN_WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.job = workflow_job(self.workflow, "sign-macos-arm64")
+
+    def test_signing_steps_are_release_copies(self) -> None:
+        for name_line in RELEASE_ARM64_SIGNING_STEPS:
+            with self.subTest(step=name_line.strip()):
+                self.assertEqual(
+                    step_code(workflow_step(self.release_job, name_line)),
+                    step_code(workflow_step(self.job, name_line)),
+                )
+        for line in (
+            "    runs-on: macos-15\n",
+            "    environment: apple-signing\n",
+            "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n",
+        ):
+            self.assertIn(line, self.release_job)
+            self.assertIn(line, self.job)
+
+    def test_runs_only_on_main_outside_the_release_queue(self) -> None:
+        self.assertTrue(has_line(self.workflow, "  workflow_dispatch:"))
+        self.assertNotIn("\n  push:", self.workflow)
+        self.assertTrue(has_line(self.job, "    if: github.ref == 'refs/heads/main'"))
+        self.assertTrue(has_line(self.workflow, "  group: sign-macos-arm64-from-run"))
+        self.assertNotIn("stable-release", self.workflow)
+        self.assertIn("python3 -m scripts.pgso report", self.release_job)
+        self.assertNotIn("scripts.pgso report", self.job)
+
+    def test_qualified_hash_check_matches_release_linux_packaging(self) -> None:
+        name_line = "      - name: Confirm the candidate is the qualified binary\n"
+        self.assertEqual(
+            step_code(workflow_step(self.release_package, name_line).replace("/fx-pgso\"", "/fx-pgso-aggregate\"")),
+            step_code(workflow_step(self.job, name_line)),
+        )
+
+    def test_version_check_refuses_another_version(self) -> None:
+        step = workflow_step(self.job, "      - name: Confirm the candidate version\n")
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        for printed, expected_exit in (("0.0.20", 0), ("0.0.19", 1)):
+            with self.subTest(printed=printed):
+                with tempfile.TemporaryDirectory(prefix="fx-sign-from-run-") as tmp:
+                    root = pathlib.Path(tmp)
+                    candidate = root / "fx-pgso-aggregate/candidate/fx"
+                    candidate.parent.mkdir(parents=True)
+                    candidate.write_text(f"#!/bin/sh\necho {printed}\n", encoding="utf-8")
+                    candidate.chmod(0o755)
+                    result = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", script],
+                        cwd=root,
+                        env=dict(os.environ, RUNNER_TEMP=str(root), EXPECTED_VERSION="0.0.20"),
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(expected_exit, result.returncode, result.stdout + result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
