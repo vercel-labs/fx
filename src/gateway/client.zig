@@ -5450,6 +5450,22 @@ fn materializeToolCalls(
     return calls;
 }
 
+/// Whether the calls a reply streamed so far pass every admission rule but
+/// the results still to come (`types.admissionBeforeProviderResults`).
+fn replyAdmittedSoFar(
+    alloc: std.mem.Allocator,
+    accumulators: []const SseToolCallAccumulator,
+    identity_failure: ?types.ProviderResultIdentityFailure,
+) !bool {
+    const calls = try alloc.alloc(types.ToolCall, accumulators.len);
+    defer alloc.free(calls);
+    for (accumulators, calls) |*acc, *call| call.* = acc.borrowedCall();
+    return types.admissionBeforeProviderResults(.{
+        .tool_calls = calls,
+        .provider_result_identity_failure = identity_failure,
+    }) == .admitted;
+}
+
 fn extractFirstJsonStringValue(args: []const u8) ?[]const u8 {
     const colon = std.mem.findScalar(u8, args, ':') orelse return null;
     var i = colon + 1;
@@ -6185,11 +6201,14 @@ fn consumeSseStreamTraced(
             if (acc.provider_result) |old_result| alloc.free(old_result);
             acc.provider_result = owned_result;
             acc.provider_result_state = if (preliminary) .preliminary else .final;
-            // A reply whose call identities broke is refused whole, so none
-            // of its calls may show as done before the reply ends.
-            if (!preliminary and provider_result_identity_failure == null) {
-                if (on_provider_tool_result) |callback| callback(callback_ctx, acc.borrowedCall());
-            }
+            // The reply's end refuses it whole when any call read so far
+            // breaks its admission, so none of its calls may show as done
+            // before then.
+            if (!preliminary) if (on_provider_tool_result) |callback| {
+                if (try replyAdmittedSoFar(alloc, scope.tool_accumulators.items, provider_result_identity_failure)) {
+                    callback(callback_ctx, acc.borrowedCall());
+                }
+            };
         } else if (std.mem.eql(u8, event_type, "finish")) {
             finish_timeout = providerFailureCause(root) == .gateway_stream_timeout;
             const finish_event = parseSseFinishEvent(wiping_alloc, root, &scope.provider_failure_detail) catch |err| switch (err) {
@@ -9850,6 +9869,46 @@ test "consumeSseStream hands over a provider-run call once its final result stre
     try std.testing.expectEqualStrings("result", recorder.log[0]);
     try std.testing.expectEqualStrings("text", recorder.log[1]);
     try std.testing.expect(recorder.result_ok);
+}
+
+test "consumeSseStream hands over no provider result after an earlier call of the reply is refused" {
+    const valid_second =
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"c2\",\"toolName\":\"exa_search\",\"input\":{\"query\":\"q\"},\"providerExecuted\":true}\n\n" ++
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"c2\",\"result\":{\"final\":true}}\n\n" ++
+        "data: [DONE]\n\n";
+    const Case = struct { name: []const u8, first: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "duplicate id", .first = "data: {\"type\":\"tool-call\",\"toolCallId\":\"d\",\"toolName\":\"exa_search\",\"input\":{\"query\":\"a\"},\"providerExecuted\":true}\n\n" ++
+            "data: {\"type\":\"tool-call\",\"toolCallId\":\"d\",\"toolName\":\"exa_search\",\"input\":{\"query\":\"b\"},\"providerExecuted\":true}\n\n" },
+        .{ .name = "non-string id", .first = "data: {\"type\":\"tool-call\",\"toolCallId\":123,\"toolName\":\"exa_search\",\"input\":{\"query\":\"a\"},\"providerExecuted\":true}\n\n" },
+        .{ .name = "malformed provider arguments", .first = "data: {\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"exa_search\",\"input\":\"{bad\",\"providerExecuted\":true}\n\n" },
+        .{ .name = "blank id", .first = "data: {\"type\":\"tool-call\",\"toolCallId\":\"  \",\"toolName\":\"exa_search\",\"input\":{\"query\":\"a\"},\"providerExecuted\":true}\n\n" },
+    };
+    const Recorder = struct {
+        results: usize = 0,
+
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+
+        fn providerResult(raw: *anyopaque, _: types.ToolCall) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.results += 1;
+        }
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        const payload = try std.mem.concat(std.testing.allocator, u8, &.{ case.first, valid_second });
+        defer std.testing.allocator.free(payload);
+        var recorder = Recorder{};
+        var reader = std.Io.Reader.fixed(payload);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStreamTraced(std.testing.allocator, &reader, &recorder, Recorder.chunk, null, null, null, null, Recorder.providerResult, &cancel_flag, null, null, null, null, .{});
+        defer deinitGatewayCompletion(std.testing.allocator, &completion);
+
+        // The reply's end refuses the reply whole, so no call of it may end
+        // early.
+        try std.testing.expect(types.authoritativeToolAdmission(completion) != .admitted);
+        try std.testing.expectEqual(@as(usize, 0), recorder.results);
+    }
 }
 
 test "consumeSseStream hands over no provider result after the stream broke a call's identity" {
