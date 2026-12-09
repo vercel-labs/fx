@@ -1052,6 +1052,51 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
+    "/close on an instance of an unsaved session still says its queued prompt was not sent",
+    async () => {
+      const home = createIsolatedTestHome();
+      const fxHome = join(home, "profile");
+      mkdirSync(fxHome, { mode: 0o700 });
+      writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ sandbox: "none" }));
+      // A regular file where the sessions folder goes: fx starts, but keeps no session, so no queued prompt has a
+      // record in a session log.
+      writeFileSync(join(fxHome, "sessions"), "not a folder");
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-close-")));
+      const respond = (body: string) => {
+        const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+        if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+        return answerByLetter(body);
+      };
+      try {
+        await withHost(respond, { env: { FX_HOME: fxHome, FX_PERMISSION_MODE: "full-access" }, reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForText("Sessions are not saved", 30_000);
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B held");
+          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          session.sendLiteralImmediate("HOST_C unsaved queued");
+          session.sendKeysImmediate(["Enter"]);
+          await session.waitForPane(
+            (pane) => pane.split("\n").some((line) => line.includes("HOST_C unsaved queued") && line.trimStart().startsWith("┋")),
+            15_000,
+          );
+
+          await session.sendText("/close");
+          await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 queued prompt was not sent."), 15_000);
+          const scrollback = await session.captureFullScrollback();
+          expect(scrollback.split("1 queued prompt was not sent.").length - 1).toBe(1);
+          expect(scrollback).not.toContain("comes back when you reopen");
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a launched instance takes its own copy of the provider order, so closing it leaves the first one's",
     async () => {
       const order = ["openai", "anthropic"];
