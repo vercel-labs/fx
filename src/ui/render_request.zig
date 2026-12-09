@@ -130,9 +130,10 @@ pub const RenderRequestState = struct {
     frame_admission_block_depth: usize = 0,
     resize_dirty: bool = false,
     resize_apply_after_ms: i64 = 0,
-    /// A light frame drew a resize and its settled reflow is owed, until
-    /// the reset that carries it is requested. Whether that reset is still
-    /// queued is `resize_runtime.settledResetQueued`, not this flag.
+    /// A resize came, and its settled reflow is owed until the reset that
+    /// carries it is requested: a light frame drew a new size, or a signal
+    /// brought fx's own size back (`oweSettledReplay`). Whether that reset is
+    /// still queued is `resize_runtime.settledResetQueued`, not this flag.
     pending_settled_width_reflow: bool = false,
     committed_animation_phase: i16 = -8,
     animation_next_deadline_ms: i64 = 0,
@@ -245,6 +246,10 @@ pub const RenderRequestState = struct {
         if (requires_settled_replay) {
             self.pending_settled_width_reflow = true;
         }
+    }
+
+    pub fn oweSettledReplay(self: *RenderRequestState) void {
+        self.pending_settled_width_reflow = true;
     }
 
     pub fn acknowledgeSettledResizeCommit(self: *RenderRequestState) void {
