@@ -694,7 +694,10 @@ pub const Reducer = struct {
             return .{};
         }
         try check_json_depth(data);
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, data, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
+        // The parse decodes every string, escapes too, before the chunk says
+        // it is an error that can quote the key, so its blocks go back wiped.
+        var wiping: secret_wipe.Wiping = .init(self.alloc);
+        var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), data, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Valid JSON that fx refuses ends the turn. Text that is not JSON
             // at all was damaged on the way, so the request is resent.
@@ -2303,15 +2306,16 @@ test "chat completions accepts matching empty terminal usage choices" {
 
 test "chat completions terminal usage cannot introduce content tools or a different finish" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { delta: []const u8, reason: []const u8 }{
-        .{ .delta = "{\"content\":\"late\"}", .reason = "stop" },
-        .{ .delta = "{\"tool_calls\":[{}]}", .reason = "stop" },
-        .{ .delta = "{\"refusal\":\"blocked\"}", .reason = "stop" },
-        .{ .delta = "{\"reasoning\":\"late\"}", .reason = "stop" },
-        .{ .delta = "{\"role\":\"user\"}", .reason = "stop" },
-        .{ .delta = "{}", .reason = "tool_calls" },
+    const cases = [_]struct { name: []const u8, delta: []const u8, reason: []const u8 }{
+        .{ .name = "late content", .delta = "{\"content\":\"late\"}", .reason = "stop" },
+        .{ .name = "late tool calls", .delta = "{\"tool_calls\":[{}]}", .reason = "stop" },
+        .{ .name = "a late refusal", .delta = "{\"refusal\":\"blocked\"}", .reason = "stop" },
+        .{ .name = "late reasoning", .delta = "{\"reasoning\":\"late\"}", .reason = "stop" },
+        .{ .name = "a role change", .delta = "{\"role\":\"user\"}", .reason = "stop" },
+        .{ .name = "a different finish reason", .delta = "{}", .reason = "tool_calls" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_stop);
@@ -2640,14 +2644,15 @@ test "chat completions stream framing handles chunks trailers truncation and wir
     // A stream that ends after the finished choice completes without [DONE],
     // with the usage of any trailer that arrived whole. A [DONE] cut short
     // is dropped at EOF like any other unterminated event.
-    for ([_]struct { wire: []const u8, input_tokens: ?u64 }{
-        .{ .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\n", .input_tokens = null },
-        .{ .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n", .input_tokens = 5 },
-        .{ .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}", .input_tokens = null },
-        .{ .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]", .input_tokens = null },
-        .{ .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]\n", .input_tokens = null },
+    for ([_]struct { name: []const u8, wire: []const u8, input_tokens: ?u64 }{
+        .{ .name = "no usage trailer", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\n", .input_tokens = null },
+        .{ .name = "a whole usage trailer", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n", .input_tokens = 5 },
+        .{ .name = "a usage trailer cut short", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}", .input_tokens = null },
+        .{ .name = "a [DONE] with no newline", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]", .input_tokens = null },
+        .{ .name = "a [DONE] with one newline", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]\n", .input_tokens = null },
     }) |case| {
         for ([_]usize{ 1, 7, 1024 }) |size| {
+            errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ case.name, size });
             const buffer = try alloc.alloc(u8, size);
             defer alloc.free(buffer);
             var fixed = std.Io.Reader.fixed(case.wire);
@@ -2661,15 +2666,16 @@ test "chat completions stream framing handles chunks trailers truncation and wir
     }
     // A stream that ends before any finish_reason is still cut off, including
     // one whose finish event never got its blank line.
-    for ([_][]const u8{
-        "",
-        "data: [DONE]\n\n",
-        "data: " ++ test_text ++ "\n\n",
-        "data: " ++ test_text ++ "\n\ndata: [DONE]",
-        "data: " ++ test_text ++ "\n\ndata: " ++ test_stop,
-        "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n",
-    }) |truncated| {
-        var source = std.Io.Reader.fixed(truncated);
+    for ([_]struct { name: []const u8, wire: []const u8 }{
+        .{ .name = "no bytes", .wire = "" },
+        .{ .name = "only [DONE]", .wire = "data: [DONE]\n\n" },
+        .{ .name = "text with no finish", .wire = "data: " ++ test_text ++ "\n\n" },
+        .{ .name = "text and a [DONE] with no finish", .wire = "data: " ++ test_text ++ "\n\ndata: [DONE]" },
+        .{ .name = "a finish event with no line end", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop },
+        .{ .name = "a finish event with no blank line", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n" },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var source = std.Io.Reader.fixed(case.wire);
         try std.testing.expectError(error.IncompleteStream, consume_stream(alloc, &source, test_request(), .{}, null, &cancelled, null));
     }
     {
@@ -2706,6 +2712,28 @@ test "chat completions consume_stream wipes the framing of an error event that q
         const cancelled = std.atomic.Value(bool).init(false);
         try std.testing.expectError(error.IncompleteStream, consume_stream(scan.allocator(), &source.interface, test_request(), .{}, null, &cancelled, null));
         try scan.expectWiped();
+    }
+}
+
+test "chat completions consume_stream wipes the parse of an error chunk that quotes the key, plain or as a JSON escape" {
+    // The framing holds an escaped key only as `\u0053ECRET_MARK`, so only
+    // the parse, which decodes it, can give the key back.
+    for ([_][]const u8{
+        "{\"error\":{\"message\":\"refused SECRET_MARK\",\"code\":\"invalid_api_key\"}}",
+        "{\"error\":{\"message\":\"refused \\u0053ECRET_MARK\",\"code\":\"invalid_api_key\"}}",
+    }) |event| {
+        for ([_]usize{ 1, 7, 64 }) |size| {
+            var wire: std.ArrayList(u8) = .empty;
+            defer wire.deinit(std.testing.allocator);
+            try wire.print(std.testing.allocator, "data: {s}\n\ndata: {s}\n\n", .{ test_text, event });
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            var buffer: [64]u8 = undefined;
+            var fixed = std.Io.Reader.fixed(wire.items);
+            var source = fixed.limited(.unlimited, buffer[0..size]);
+            const cancelled = std.atomic.Value(bool).init(false);
+            try std.testing.expectError(error.ProviderError, consume_stream(scan.allocator(), &source.interface, test_request(), .{}, null, &cancelled, null));
+            try scan.expectWiped();
+        }
     }
 }
 
@@ -2828,14 +2856,15 @@ test "chat completions streams that end after the finished choice keep every fin
         defer result.deinit(alloc);
         try std.testing.expectEqual(types.ProviderFinishReason.length, result.completed.completion.finish_reason.?);
     }
-    for ([_]struct { wire: []const u8, failure: Error }{
+    for ([_]struct { name: []const u8, wire: []const u8, failure: Error }{
         // A call delivered without its finish never runs.
-        .{ .wire = "data: " ++ test_call ++ "\n\n", .failure = error.IncompleteStream },
-        .{ .wire = "data: " ++ test_call ++ "\n\ndata: " ++ test_tools_finish, .failure = error.IncompleteStream },
-        .{ .wire = "data: " ++ test_text ++ "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n", .failure = error.ContentFiltered },
-        .{ .wire = "data: " ++ test_call ++ "\n\ndata: " ++ test_stop ++ "\n\n", .failure = error.InconsistentFinishReason },
-        .{ .wire = "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"no\"},\"finish_reason\":\"stop\"}]}\n\n", .failure = error.Refused },
+        .{ .name = "a call with no finish", .wire = "data: " ++ test_call ++ "\n\n", .failure = error.IncompleteStream },
+        .{ .name = "a call whose tools finish has no blank line", .wire = "data: " ++ test_call ++ "\n\ndata: " ++ test_tools_finish, .failure = error.IncompleteStream },
+        .{ .name = "a content filter finish", .wire = "data: " ++ test_text ++ "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n", .failure = error.ContentFiltered },
+        .{ .name = "a call with a stop finish", .wire = "data: " ++ test_call ++ "\n\ndata: " ++ test_stop ++ "\n\n", .failure = error.InconsistentFinishReason },
+        .{ .name = "a refusal", .wire = "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"no\"},\"finish_reason\":\"stop\"}]}\n\n", .failure = error.Refused },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var source = std.Io.Reader.fixed(case.wire);
         try std.testing.expectError(case.failure, consume_stream(alloc, &source, test_tool_request(), .{}, null, &cancelled, null));
     }
@@ -2995,12 +3024,13 @@ test "chat completions reply model reaches the completion as a bounded, safe ser
 
 test "chat completions empty models keep identity validation" {
     const alloc = std.testing.allocator;
-    for ([_]struct { chunk: []const u8, failure: Error }{
-        .{ .chunk = "{\"model\":7,\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"id\":\"\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"model\":\"" ++ text_utils.repeat("m", configured_provider.max_model_bytes + 1) ++ "\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.IdentityTooLarge },
-        .{ .chunk = "{\"model\":\"other\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.ConflictingIdentity },
+    for ([_]struct { name: []const u8, chunk: []const u8, failure: Error }{
+        .{ .name = "a model that is not a string", .chunk = "{\"model\":7,\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.InvalidChunk },
+        .{ .name = "an empty id and model", .chunk = "{\"id\":\"\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.InvalidChunk },
+        .{ .name = "a model past the size limit", .chunk = "{\"model\":\"" ++ text_utils.repeat("m", configured_provider.max_model_bytes + 1) ++ "\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.IdentityTooLarge },
+        .{ .name = "another model", .chunk = "{\"model\":\"other\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.ConflictingIdentity },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
