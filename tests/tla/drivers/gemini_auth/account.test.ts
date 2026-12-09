@@ -2,8 +2,8 @@
 // `fx ask` that holds account A's Google login refreshes it after a 401 while
 // account B becomes active, and TLC checks each run's log through
 // GoogleAccountRefreshTrace.tla (NoForeignRedeem, NoLostAccount,
-// ActiveOnlyBySignIn). The harness holds google-auth.lock so the refresh
-// waits for it, as it would behind another fx.
+// ActiveOnlyBySignIn). The harness holds google-auth.lock so the refresh, or
+// the startup load, waits for it, as it would behind another fx.
 //
 //   bun test ./tests/tla/drivers/gemini_auth/account.test.ts
 //   FX_TLA_BIN picks the binary; FX_TLA_ACCOUNT_ROUNDS the rounds of the race.
@@ -269,6 +269,34 @@ test("an fx ask for account A whose refresh waits while another fx makes account
   expect(readFileSync(ask.trace, "utf8")).toContain("Google refresh refused: the active account is not the one this login holds");
 }, TIMEOUT);
 
+test("an fx ask whose startup load waits while another fx makes account B active uses and refreshes only B", async () => {
+  const home = newHome();
+  cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+  const events: AccountEvent[] = [];
+  const google = startFakeGoogle(events, "sub-b", accessToken("sub-a", 0), async () => {});
+  cleanups.push(() => google.stop());
+  // The other fx holds google-auth.lock before fx ask starts, so the startup
+  // load waits for it and holds no account until it reads the record inside.
+  const otherFx = await holdLock(home);
+  cleanups.push(() => otherFx.release());
+
+  const ask = askRefreshingA(home, google.baseUrl);
+  cleanups.push(() => void ask.child.kill("SIGKILL"));
+  await waitForTrace(ask.trace, "Google login lock waiting");
+  // The other fx signs in B under the lock, and B's access token is due.
+  writeRecord(home, [accountRecord("sub-a", 0, Math.floor(Date.now() / 1000) + 3600), accountRecord("sub-b", 0, Math.floor(Date.now() / 1000) - 10)], "sub-b");
+  events.push({ event: "signed_in", data: { account: "sub-b" } });
+  await otherFx.release();
+  const code = await ask.done;
+  events.push({ event: "final", data: readRecord(home) });
+
+  const verdict = await checkRun("load-while-waiting", events);
+  expect(verdict, JSON.stringify(verdict, null, 2)).toMatchObject({ verdict: "ACCEPTED" });
+  expect(code).toBe(0);
+  expect(events.filter((e) => e.event === "token_req")).toEqual([{ event: "token_req", data: { p: "p1", account: "sub-b" } }]);
+  expect(readRecord(home)).toEqual({ accounts: ["sub-a", "sub-b"], active: "sub-b" });
+}, TIMEOUT);
+
 test("an fx ask refreshing account A and an fx login google for account B at once never redeem or lose the other's account", async () => {
   const outcomes: string[] = [];
   for (let round = 0; round < ROUNDS; round += 1) {
@@ -325,6 +353,8 @@ test("controls: planted faults in an account log are refused by their named rule
     ["foreign-redeem", [start, signedInB, { event: "token_req", data: { p: "p1", account: "sub-b" } }, { event: "final", data: { accounts: ["sub-a", "sub-b"], active: "sub-b" } }], "NoForeignRedeem"],
     ["lost-account", [start, signedInB, { event: "final", data: { accounts: ["sub-a"], active: "sub-b" } }], "NoLostAccount"],
     ["swapped-active", [start, signedInB, { event: "final", data: { accounts: ["sub-a", "sub-b"], active: "sub-a" } }], "ActiveOnlyBySignIn"],
+    ["load-redeems-active", [signedInB, { event: "token_req", data: { p: "p1", account: "sub-b" } }, { event: "final", data: { accounts: ["sub-a", "sub-b"], active: "sub-b" } }], null],
+    ["load-redeems-other", [signedInB, { event: "token_req", data: { p: "p1", account: "sub-a" } }, { event: "final", data: { accounts: ["sub-a", "sub-b"], active: "sub-b" } }], "NoForeignRedeem"],
   ];
   for (const [name, records, broken] of planted) {
     const verdict = await checkRun(`control-${name}`, records);

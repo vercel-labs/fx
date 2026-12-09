@@ -59,4 +59,5 @@ GoogleAccountRefresh account-design -
 GoogleAccountRefresh account-today NoForeignRedeem
 GoogleAccountRefresh account-mutant-refresh-expected ActiveOnlyBySignIn
 GoogleAccountRefresh account-mutant-sign-in-saves-peek NoLostAccount
+GoogleAccountRefresh account-mutant-load-outside-lock NoForeignRedeem
 EOF

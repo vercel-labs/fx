@@ -5,7 +5,10 @@
 \* writes TraceObs.tla from the ordered log of what the harness and the fake
 \* Google server saw:
 \*   start {p, account}      p loaded the login of `account` and holds it
-\*   token_req {p, account}  p sent POST /token with `account`'s refresh token
+\*   token_req {p, account}  p sent POST /token with `account`'s refresh token;
+\*                           from a p that holds no account yet, this is its
+\*                           startup load, which takes the account active
+\*                           under the lock and holds it from then on
 \*   signed_in {account}     a sign-in of `account` completed: saved and active
 \*   final {accounts, active} the saved file at the end of the run
 \* TLC walks the log once; each rule is an invariant of that walk.
@@ -33,8 +36,12 @@ Start ==
 
 TokenReq ==
     /\ Ev.event = "token_req"
-    /\ foreign' = (foreign \/ Ev.data.account # holds[Ev.data.p])
-    /\ UNCHANGED <<holds, lastActive, signedIn, lost, swapped>>
+    /\ IF holds[Ev.data.p] = "none"
+         THEN /\ holds' = [holds EXCEPT ![Ev.data.p] = Ev.data.account]
+              /\ foreign' = (foreign \/ Ev.data.account # lastActive)
+         ELSE /\ foreign' = (foreign \/ Ev.data.account # holds[Ev.data.p])
+              /\ UNCHANGED holds
+    /\ UNCHANGED <<lastActive, signedIn, lost, swapped>>
 
 SignedIn ==
     /\ Ev.event = "signed_in"

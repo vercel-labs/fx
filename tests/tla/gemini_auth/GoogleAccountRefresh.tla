@@ -1,8 +1,12 @@
 ---- MODULE GoogleAccountRefresh ----
 \* Which Google account fx refreshes, saves, and makes active while other fx
 \* processes sign in other accounts, all under google-auth.lock
-\* (src/core/auth/google_session.zig Record). A refresher holds the login of
-\* one account (`expected`, auth_runtime.refreshCredentialForAccount's
+\* (src/core/auth/google_session.zig Record). A refresher starts with a load
+\* that holds no account yet (google_oauth.loadAccess with no expected
+\* account, from fx ask's startup): it takes the lock, holds the account
+\* active under it (cli_ask.zig sets ctx.account_id from that read), and may
+\* redeem that account's refresh token and save it. From then on it holds the
+\* login of that account (`expected`, auth_runtime.refreshCredentialForAccount's
 \* expected_account_id), and after a 401 it refreshes under the lock
 \* (google_oauth.loadAccess, deciding through
 \* google_refresh.decideForAccount); it redeems the refresh token of the
@@ -36,7 +40,9 @@ CONSTANTS
                                \* by the account it signs in
     MutantDecideOutsideLock,   \* decide on the active account read before the lock
     MutantRefreshExpected,     \* refresh the expected account and make it active
-    MutantSignInSavesPeek      \* a sign-in saves the accounts read before the lock
+    MutantSignInSavesPeek,     \* a sign-in saves the accounts read before the lock
+    MutantLoadOutsideLock      \* the startup load holds the account read before the
+                               \* lock and redeems the one active under it
 
 ASSUME InitialAccount \in Accounts
 ASSUME SignIns \subseteq Accounts
@@ -46,7 +52,8 @@ SignInAccount(s) == s
 
 None == "none"
 Actors == Refreshers \cup SignIns
-MaxGen == Cardinality(Refreshers) + Cardinality(SignIns) + 1
+\* Each refresher redeems at most twice: once in its load, once after a 401.
+MaxGen == 2 * Cardinality(Refreshers) + Cardinality(SignIns) + 1
 Gens == 0..MaxGen
 
 VARIABLES
@@ -108,13 +115,37 @@ Release(p) == lock' = IF lock = p THEN None ELSE lock
 
 \* ---- refreshers ----
 
-\* The process loads the active login and holds it from now on.
-RLoad(r) ==
+\* The startup load reads the active account once before it waits for the lock.
+RStart(r) ==
     /\ pc[r] = "start"
-    /\ expected' = [expected EXCEPT ![r] = savedActive]
-    /\ pc' = [pc EXCEPT ![r] = "holding"]
-    /\ UNCHANGED <<savedAccounts, savedActive, savedGen, issuedGen, spent, lock, peek,
+    /\ peek' = [peek EXCEPT ![r] = savedActive]
+    /\ pc' = [pc EXCEPT ![r] = "loadwait"]
+    /\ UNCHANGED <<savedAccounts, savedActive, savedGen, issuedGen, spent, lock, expected,
                    peekAccounts, target, gotGen, lastSignedIn, signedIn, foreignRedeem, reuse>>
+
+RLoadTakeLock(r) ==
+    /\ pc[r] = "loadwait" /\ lock = None
+    /\ lock' = r
+    /\ pc' = [pc EXCEPT ![r] = "loading"]
+    /\ UNCHANGED <<savedAccounts, savedActive, savedGen, issuedGen, spent, expected, peek,
+                   peekAccounts, target, gotGen, lastSignedIn, signedIn, foreignRedeem, reuse>>
+
+\* google_oauth.loadAccess with no expected account: the load holds the account
+\* active under the lock from now on, and either adopts its live token or
+\* redeems its refresh token (the model has no clock, so both can happen).
+RLoad(r) ==
+    /\ pc[r] = "loading"
+    /\ LET held == IF MutantLoadOutsideLock THEN peek[r] ELSE savedActive
+       IN /\ expected' = [expected EXCEPT ![r] = held]
+          /\ \/ /\ pc' = [pc EXCEPT ![r] = "holding"]
+                /\ Release(r)
+                /\ UNCHANGED <<target, foreignRedeem>>
+             \/ /\ target' = [target EXCEPT ![r] = savedActive]
+                /\ foreignRedeem' = (foreignRedeem \/ savedActive # held)
+                /\ pc' = [pc EXCEPT ![r] = "lredeeming"]
+                /\ UNCHANGED lock
+    /\ UNCHANGED <<savedAccounts, savedActive, savedGen, issuedGen, spent, peek, peekAccounts,
+                   gotGen, lastSignedIn, signedIn, reuse>>
 
 \* Gemini answers 401; the refresh reads the store once before it waits for the lock.
 RRefresh(r) ==
@@ -148,8 +179,10 @@ RDecide(r) ==
     /\ UNCHANGED <<savedAccounts, savedActive, savedGen, issuedGen, spent, expected, peek,
                    peekAccounts, gotGen, lastSignedIn, signedIn, reuse>>
 
+\* The redeem and save of the load (lredeeming, lsaving) and of a refresh
+\* after a 401 (redeeming, saving) are the same code: refreshActiveAccount.
 RRedeem(r) ==
-    /\ pc[r] = "redeeming"
+    /\ pc[r] \in {"redeeming", "lredeeming"}
     /\ LET a == target[r]
            token == <<a, savedGen[a]>>
        IN /\ issuedGen[a] < MaxGen
@@ -157,22 +190,22 @@ RRedeem(r) ==
           /\ spent' = spent \cup {token}
           /\ issuedGen' = [issuedGen EXCEPT ![a] = issuedGen[a] + 1]
           /\ gotGen' = [gotGen EXCEPT ![r] = issuedGen[a] + 1]
-    /\ pc' = [pc EXCEPT ![r] = "saving"]
+    /\ pc' = [pc EXCEPT ![r] = IF pc[r] = "redeeming" THEN "saving" ELSE "lsaving"]
     /\ UNCHANGED <<savedAccounts, savedActive, savedGen, lock, expected, peek, peekAccounts,
                    target, lastSignedIn, signedIn, foreignRedeem>>
 
 \* The save upserts the refreshed account as active (refreshActiveAccount).
 RSave(r) ==
-    /\ pc[r] = "saving"
+    /\ pc[r] \in {"saving", "lsaving"}
     /\ savedGen' = [savedGen EXCEPT ![target[r]] = gotGen[r]]
     /\ savedAccounts' = savedAccounts \cup {target[r]}
     /\ savedActive' = target[r]
-    /\ pc' = [pc EXCEPT ![r] = "done"]
+    /\ pc' = [pc EXCEPT ![r] = IF pc[r] = "saving" THEN "done" ELSE "holding"]
     /\ Release(r)
     /\ UNCHANGED <<issuedGen, spent, expected, peek, peekAccounts, target, gotGen,
                    lastSignedIn, signedIn, foreignRedeem, reuse>>
 
-RefresherStep(r) == RLoad(r) \/ RRefresh(r) \/ RTakeLock(r) \/ RDecide(r) \/ RRedeem(r) \/ RSave(r)
+RefresherStep(r) == RStart(r) \/ RLoadTakeLock(r) \/ RLoad(r) \/ RRefresh(r) \/ RTakeLock(r) \/ RDecide(r) \/ RRedeem(r) \/ RSave(r)
 
 \* ---- sign-ins ----
 
@@ -221,7 +254,7 @@ Ended == \A p \in Actors : pc[p] \in {"done", "refused", "dead"}
 Next ==
     \/ (\E r \in Refreshers : RefresherStep(r)) /\ UNCHANGED diedMidRotation
     \/ (\E s \in SignIns : SignInStep(s)) /\ UNCHANGED diedMidRotation
-    \/ \E p \in Actors : Kill(p) /\ diedMidRotation' = (diedMidRotation \/ pc[p] = "saving")
+    \/ \E p \in Actors : Kill(p) /\ diedMidRotation' = (diedMidRotation \/ pc[p] \in {"saving", "lsaving"})
     \/ (Ended /\ UNCHANGED vars)
 
 Spec == Init /\ [][Next]_vars
