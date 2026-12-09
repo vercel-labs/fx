@@ -414,6 +414,26 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 25000);
 
+  // --provider decides the run, so a stale default or an unknown FX_PROVIDER
+  // that it overrides fails nothing; an unknown --provider is named.
+  test("ask --provider runs with a stale settings provider or an unknown FX_PROVIDER, and names only an unknown --provider", async () => {
+    const f = fixture();
+    try {
+      f.settings.provider = "gone";
+      f.save();
+      for (const env of [f.env, { ...f.env, FX_PROVIDER: "missing" }]) {
+        const before = f.requests.length;
+        const ask = await runFx(["ask", "--no-save", "--provider", "remote", "hello"], { cwd: f.workspace, env, timeoutMs: 20000 });
+        if (ask.code !== 0) throw new Error(ask.stdout + ask.stderr);
+        expect(f.requests.slice(before).map((request) => `${request.body.model} ${request.authorization}`)).toEqual(["remote-model Bearer own-provider-token"]);
+      }
+      const unknown = await runFx(["ask", "--no-save", "--provider", "elsewhere", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(unknown.code).not.toBe(0);
+      expect(unknown.stderr).toContain("elsewhere");
+      expect(unknown.stderr).not.toContain("gone");
+    } finally { f.close(); }
+  }, 25000);
+
   test("ask --provider picks a connection for one request, beats FX_PROVIDER, and is never saved", async () => {
     const f = fixture();
     try {
