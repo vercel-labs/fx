@@ -1014,7 +1014,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a session the startup picker opens gets its ask profile back before its interrupted request goes on, so a write still asks (end-to-end guard; the order is unit-tested)",
+  "a session the startup picker opens gets its ask profile back before its interrupted request goes on, so a write still asks",
   async () => {
     // The first request of CAREFUL_WORK waits forever; once released, the
     // model asks to write a file.
@@ -1046,6 +1046,13 @@ test.skipIf(!tmuxAvailable())(
       await active.kill();
       active = null;
       holding = false;
+
+      // Many unreadable host records make the group's restore slow, so a
+      // request queued before it would run its tool call first.
+      const hosts = join(fixture.home, ".fx", "hosts");
+      mkdirSync(hosts, { recursive: true });
+      const junk = "x".repeat(2048);
+      for (let index = 0; index < 20_000; index++) writeFileSync(join(hosts, `junk${index}.json`), junk);
 
       // fx -r in the same folder starts in full access (FX_PERMISSION_MODE).
       active = await TmuxSession.create({
