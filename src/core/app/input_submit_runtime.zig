@@ -289,11 +289,17 @@ pub fn SubmitRuntime(comptime App: type) type {
             const prompt = agent.submission.launch_prompt orelse return;
             if (app.shell.render_requests.hasReason(.first_frame)) return;
             // Typed input waits out a live session switch; so does this.
+            var picker_open = false;
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agent.session_persistence.pending_live_session_policy != null) return;
+                picker_open = agent.session_persistence.session_picker.active;
             }
+            const step = submission_state.launchPromptStep(agent.submission.launch_prompt_waits, picker_open);
+            if (step == .wait) return;
             agent.submission.launch_prompt = null;
+            agent.submission.launch_prompt_waits = false;
             defer app.alloc.free(prompt);
+            if (step == .to_composer) return placeLaunchPromptInComposer(app, prompt);
             if (app.input_runtime.edit_state.input.items.len != 0) {
                 debug_trace.logf(
                     "input",
@@ -307,6 +313,24 @@ pub fn SubmitRuntime(comptime App: type) type {
             try submit(app, max_prompt_history);
         }
 
+        /// The picker the launch opened closed without opening a session
+        /// (D112): the prompt waits in the composer, unsent. A composer that
+        /// holds the person's own text keeps it, and a notice says the
+        /// prompt was not sent (R3.8).
+        fn placeLaunchPromptInComposer(app: *App, prompt: []const u8) !void {
+            if (app.input_runtime.edit_state.input.items.len != 0) {
+                debug_trace.logf("input", "event=launch_prompt_dropped reason=composer_not_empty prompt_bytes={d}", .{prompt.len});
+                return app.writeDomainNotice(.{
+                    .topic = "session",
+                    .tone = .warning,
+                    .body = "the first prompt of the launch was not sent: the composer held text",
+                }, true);
+            }
+            debug_trace.logf("input", "event=launch_prompt_to_composer prompt_bytes={d}", .{prompt.len});
+            try app.input_runtime.edit_state.setText(app.alloc, prompt);
+            app.shell.render_requests.request(.footer);
+        }
+
         /// Frees a launch prompt that was never sent, such as when fx exits
         /// before its first frame.
         pub fn discardLaunchPrompt(app: *App, reason: []const u8) void {
@@ -314,6 +338,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             const agent = &app.main_agent;
             const prompt = agent.submission.launch_prompt orelse return;
             agent.submission.launch_prompt = null;
+            agent.submission.launch_prompt_waits = false;
             debug_trace.logf(
                 "input",
                 "event=launch_prompt_dropped reason={s} prompt_bytes={d}",

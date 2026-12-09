@@ -487,6 +487,8 @@ function startAcpFakeCodex(options: {
   catalogSlugs?: string[];
   /** Answers every model list request with this HTTP status instead of the catalog. */
   modelsStatus?: number;
+  /** Awaited before each model list request is answered, so a test can hold the catalog. */
+  modelsGate?: () => Promise<void> | void;
 } = {}) {
   const accessToken = acpChatGptAccessToken("acct_acp_e2e", "stale");
   const refreshedAccessToken = acpChatGptAccessToken("acct_acp_e2e", "fresh");
@@ -504,6 +506,7 @@ function startAcpFakeCodex(options: {
       const recorded = { path, authorization: request.headers.get("authorization") };
       if (path === "/models") {
         modelRequests.push(recorded);
+        await options.modelsGate?.();
         if (options.modelsStatus !== undefined) {
           return Response.json({ error: { message: "model list unavailable" } }, { status: options.modelsStatus });
         }
@@ -1430,6 +1433,90 @@ test("configured provider ACP loads a session that saved no model on the same se
       client.endStdin();
       expect(await client.waitForExit()).toBe(0);
     } finally { await client.close(); }
+  } finally { fixture.close(); }
+}, 60000);
+
+// A session runs in the workspace its `cwd` names, so the model it takes for
+// its provider comes from that workspace's settings, not the server's.
+test("configured provider ACP takes a session's model from the settings of the workspace its cwd names", async () => {
+  const fixture = createConfiguredProviderFixture();
+  const otherWorkspace = join(fixture.home, "other-workspace");
+  mkdirSync(otherWorkspace);
+  fixture.settings.provider = "remote";
+  delete (fixture.settings.models as Record<string, string>).remote;
+  fixture.save();
+  try {
+    const made = await runFx(["ask", "--auto", "first"], { cwd: otherWorkspace, env: { ...fixture.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+    expect(made.code).toBe(0);
+    const [sessionId] = savedSessionIds(fixture.home);
+    // Only the other workspace names a model for remote.
+    fixture.settings.provider = "local";
+    Object.assign(fixture.settings, { workspaces: { [otherWorkspace]: { models: { remote: "remote-model" } } } });
+    fixture.save();
+    const chats = () => fixture.requests.filter((request) => request.path === "/v1/chat/completions");
+    const remoteTurns = (since: number) => chats().slice(since).map((request) => `${request.body?.model} ${request.authorization}`);
+
+    for (const method of ["session/load", "session/resume"]) {
+      const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+      try {
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        const loaded = await client.request(method, { sessionId, cwd: otherWorkspace, mcpServers: [] }) as any;
+        expect({ method, error: loaded.error ?? null }).toEqual({ method, error: null });
+        const sent = chats().length;
+        const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: method }] }) as any;
+        if (prompted.error) throw new Error(JSON.stringify(prompted));
+        expect(remoteTurns(sent)).toEqual(["remote-model Bearer own-provider-token"]);
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+      } finally { await client.close(); }
+    }
+
+    // A new session under --provider keeps the pair the workspace's settings name.
+    const before = new Set(savedSessionIds(fixture.home));
+    const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: { ...fixture.env, FX_MODEL: "remote-model" } });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const created = await client.request("session/new", { cwd: otherWorkspace, mcpServers: [] }) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      const prompted = await client.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "new" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+    } finally { await client.close(); }
+    const fresh = savedSessionIds(fixture.home).find((id) => !before.has(id))!;
+    const prefs = endedLogLines(fixture.home, fresh).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+    expect({ provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model }).toEqual({ provider: "remote", model: "remote-model" });
+  } finally { fixture.close(); }
+}, 60000);
+
+test("configured provider ACP under --provider starts a session that saves that connection", async () => {
+  const fixture = createConfiguredProviderFixture();
+  try {
+    const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: { ...fixture.env, FX_MODEL: "remote-model" } });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      const sent = fixture.requests.length;
+      const prompted = await client.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "first" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      expect(fixture.requests.slice(sent).filter((request) => request.path === "/v1/chat/completions").map((request) => `${request.body?.model} ${request.authorization}`)).toEqual(["remote-model Bearer own-provider-token"]);
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+    } finally { await client.close(); }
+    const [sessionId] = savedSessionIds(fixture.home);
+    const prefs = endedLogLines(fixture.home, sessionId!).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+    expect({ provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model }).toEqual({ provider: "remote", model: "remote-model" });
+
+    // A --provider no connection or built-in provider answers to is refused at initialize.
+    const unknown = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "missing"], env: { ...fixture.env, FX_MODEL: "remote-model" } });
+    try {
+      const initialized = await unknown.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+      expect(initialized.error?.code).toBe(-32602);
+      expect(initialized.error?.message).toContain("missing");
+      unknown.endStdin();
+      await unknown.waitForExit();
+    } finally { await unknown.close(); }
   } finally { fixture.close(); }
 }, 60000);
 
@@ -4080,6 +4167,155 @@ describe("acp: model-independent", () => {
         TIMEOUT,
       );
     }
+  }
+
+  // A Codex catalog that, while `held` is set, answers only once the test
+  // releases it.
+  function startHeldCodex() {
+    let releases: Array<() => void> = [];
+    const control = {
+      held: false,
+      release() {
+        for (const release of releases) release();
+        releases = [];
+      },
+    };
+    const codex = startAcpFakeCodex({
+      modelsGate: () => control.held ? new Promise<void>((resolve) => { releases.push(resolve); }) : undefined,
+    });
+    return Object.assign(control, { codex });
+  }
+
+  // Starts fx on AI Gateway with a ChatGPT login, opens a session, and sends
+  // a switch to Codex, whose catalog fetch then waits on the held catalog.
+  async function startProviderSwitch(root: ReturnType<typeof createIsolatedRoot>, gateway: ReturnType<typeof startFakeGateway>, held: ReturnType<typeof startHeldCodex>, tracePath: string) {
+    writeSeededAcpChatGptLogin(root.home, held.codex.accessToken);
+    const switching = await AcpClient.create({
+      cwd: root.workspace,
+      env: {
+        ...fakeGatewayEnv(root, gateway),
+        FX_TEST_OPENAI_CODEX_RESPONSES_URL: held.codex.responsesUrl,
+        FX_TEST_OPENAI_CODEX_MODELS_URL: held.codex.modelsUrl,
+        FX_TEST_CHATGPT_TOKEN_URL: held.codex.tokenUrl,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "acp,provider",
+      },
+    });
+    await switching.request("initialize", { protocolVersion: 1 }, 1, 8_000);
+    const created = await switching.request("session/new", { mcpServers: [] }, 2, 8_000) as any;
+    const sessionId = created.result.sessionId as string;
+    const providerBefore = created.result.configOptions.find((option: any) => option.id === "provider").currentValue;
+    const modeOption = created.result.configOptions.find((option: any) => option.id === "mode");
+    const requestsBefore = held.codex.modelRequests.length;
+    switching.send({ jsonrpc: "2.0", id: 4, method: "session/set_config_option", params: { sessionId, configId: "provider", value: "codex" } });
+    await waitForCondition("the switch to fetch the Codex catalog", () => held.codex.modelRequests.length > requestsBefore);
+    return { client: switching, sessionId, providerBefore, mode: modeOption?.currentValue as string | undefined };
+  }
+
+  async function providerNow(switching: AcpClient, sessionId: string, mode: string | undefined, id: number): Promise<string> {
+    const back = await switching.request("session/set_config_option", { sessionId, configId: "mode", value: mode }, id, 8_000) as any;
+    return back.result?.configOptions?.find((option: any) => option.id === "provider")?.currentValue ?? JSON.stringify(back.error);
+  }
+
+  for (const way of ["$/cancel_request", "EOF"] as const) {
+    test(
+      `ACP answers a provider switch whose catalog fetch waits as cancelled on ${way === "EOF" ? "EOF" : "its $/cancel_request"}, and keeps the provider`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-provider-switch-cancel-");
+        const gateway = startFakeGateway([]);
+        const held = startHeldCodex();
+        const tracePath = join(root.root, "trace.log");
+        try {
+          held.held = true;
+          const started = await startProviderSwitch(root, gateway, held, tracePath);
+          client = started.client;
+          const sentAt = Date.now();
+          if (way === "EOF") client.endStdin();
+          else client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 4 } });
+          const exitCode = way === "EOF" ? await client.waitForExit(8_000) : undefined;
+          const answered = way === "EOF"
+            ? client.rawLines.map((line) => JSON.parse(line)).find((message) => message.id === 4)
+            : await readResponse(client, 4, 8_000);
+          // The catalog is still held, so only the watch ended the wait.
+          expect([way, Date.now() - sentAt < catalogWaitReplyMs()]).toEqual([way, true]);
+          expect([way, answered?.error]).toEqual([way, { code: -32800, message: "Request cancelled" }]);
+          if (way === "EOF") {
+            expect([way, exitCode]).toEqual([way, 0]);
+          } else {
+            // The session stays on its provider, and a switch sent again goes through.
+            held.held = false;
+            held.release();
+            expect(await providerNow(client, started.sessionId, started.mode, 5)).toBe(started.providerBefore);
+            const switched = await client.request("session/set_config_option", { sessionId: started.sessionId, configId: "provider", value: "codex" }, 6, 8_000) as any;
+            expect(switched.result?.configOptions?.find((option: any) => option.id === "provider")?.currentValue).toBe("codex");
+          }
+          expect([way, client.stderr]).toEqual([way, ""]);
+        } finally {
+          held.release();
+          await client?.close();
+          client = undefined;
+          held.codex.stop();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test(
+      `ACP answers a provider switch as cancelled when the watch saw ${way === "EOF" ? "EOF" : "its $/cancel_request"}, also when the catalog lands 0 to 20 ms after it`,
+      async () => {
+        let seenRuns = 0;
+        for (const gapMs of [0, 1, 2, 5, 10, 20]) {
+          const root = createIsolatedRoot("fx-acp-provider-switch-cancel-at-release-");
+          const gateway = startFakeGateway([]);
+          const held = startHeldCodex();
+          const tracePath = join(root.root, "trace.log");
+          const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+          const label = `${way}, catalog ${gapMs} ms after`;
+          try {
+            held.held = true;
+            const started = await startProviderSwitch(root, gateway, held, tracePath);
+            client = started.client;
+            if (way === "EOF") client.endStdin();
+            else client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 4 } });
+            if (gapMs > 0) await Bun.sleep(gapMs);
+            held.held = false;
+            held.release();
+            const exitCode = way === "EOF" ? await client.waitForExit(8_000) : undefined;
+            const answered = way === "EOF"
+              ? client.rawLines.map((line) => JSON.parse(line)).find((message) => message.id === 4)
+              : await readResponse(client, 4, 8_000);
+            const seen = trace().includes(way === "EOF" ? "input watch: the input ended" : "input watch: the waiting request was cancelled");
+            if (seen) {
+              seenRuns++;
+              expect([label, answered?.error]).toEqual([label, { code: -32800, message: "Request cancelled" }]);
+            } else {
+              // The fetch ended first, and the switch went on with it.
+              expect([label, answered?.error]).toEqual([label, undefined]);
+            }
+            if (way === "EOF") {
+              expect([label, exitCode]).toEqual([label, 0]);
+            } else {
+              // A cancelled switch keeps the provider; one that went on switched.
+              expect([label, await providerNow(client, started.sessionId, started.mode, 5)]).toEqual([label, seen ? started.providerBefore : "codex"]);
+            }
+            expect([label, client.stderr]).toEqual([label, ""]);
+          } finally {
+            held.release();
+            await client?.close();
+            client = undefined;
+            held.codex.stop();
+            gateway.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        }
+        // The watch reads the input during the fetch, so with up to 20 ms
+        // before the catalog lands it sees the cancel or EOF at least once.
+        expect([way, seenRuns > 0]).toEqual([way, true]);
+      },
+      TIMEOUT * 2,
+    );
   }
 
   test(
@@ -10855,6 +11091,48 @@ describe("acp: model-independent", () => {
           expect(body).toContain("SERVER_FOLDER_RULES_MARKER");
           expect(body).not.toContain("OTHER_PROJECT_RULES_MARKER");
           expect(acpToolResultText(body, "here_read")).toContain("SERVER_FOLDER_NOTE");
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
+
+  // The folder `fx acp` started in is removed after `initialize`, so a
+  // restore whose cwd is gone has no folder to fall back to.
+  for (const before of ["the cwd is the folder fx acp started in", "session/new bound another folder"] as const) {
+    test(
+      `ACP session/load whose cwd is gone is refused for its cwd when the folder fx acp started in is gone too, and ${before} (D112)`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-gone-launch-folder-");
+        const gone = before === "session/new bound another folder" ? join(root.root, "gone-project") : root.workspace;
+        const other = join(root.root, "other-project");
+        if (gone !== root.workspace) mkdirSync(gone);
+        mkdirSync(other);
+        const gateway = startFakeGateway([finalText("SAVED_BEFORE_BOTH_FOLDERS_WENT")]);
+        try {
+          const sessionId = await saveAcpSessionIn(root, gateway, gone);
+          if (gone !== root.workspace) rmSync(gone, { recursive: true, force: true });
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          if (before === "session/new bound another folder") {
+            const bound = await client.request("session/new", { cwd: other, mcpServers: [] }, 2) as any;
+            expect(bound.error).toBeUndefined();
+          }
+          rmSync(root.workspace, { recursive: true, force: true });
+          const saved = logLines(root.home, sessionId);
+
+          const linesBefore = client.rawLines.length;
+          const refused = await client.request("session/load", { sessionId, cwd: gone, mcpServers: [] }, 3) as any;
+          expect(refused.error?.code).toBe(-32602);
+          expect(refused.error?.message).toBe("cwd must name an existing directory");
+          expect(agentTexts(client.rawLines.slice(linesBefore), sessionId)).toEqual([]);
+          // Nothing is saved: the session keeps the folder it had.
+          expect(logLines(root.home, sessionId)).toEqual(saved);
           expect(client.stderr).toBe("");
         } finally {
           await client?.close();
@@ -26164,6 +26442,11 @@ test(
       { id: "call_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
       { id: "call_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
       { id: "call_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: unreadable },
+      // A host that holds a byte no host name holds, and a path that starts with `//` after an empty port, never show
+      // their secret (FXC-3553).
+      { id: "call_byp_brace", url: "https://a.com}https://user:tok_test_ACP1@b.com/y", shown: unreadable },
+      { id: "call_byp_scheme", url: "http://https://user:tok_test_ACP2@b.com/y", shown: "http://https:/[redacted]" },
+      { id: "call_byp_dash", url: "https://example.com/p?a=https://a.com-https://user:tok_test_ACP3@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
       // Normal URLs show as written.
       { id: "call_g1", url: "https://example.com/docs", shown: "https://example.com/docs" },
       { id: "call_g2", url: "https://example.com:8443/p", shown: "https://example.com:8443/p" },

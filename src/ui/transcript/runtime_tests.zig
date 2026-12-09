@@ -11393,7 +11393,7 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
     defer runtime.deinit(alloc);
     var metrics = Metrics{};
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
-    try runtime.writeTurnCancelling(alloc, &metrics);
+    try runtime.writeTurnCancelling(alloc, &metrics, .ask);
     {
         var source = try runtime.prepareTranscriptSource(alloc, null);
         defer source.deinit(alloc);
@@ -11402,7 +11402,7 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
         try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelling") != null);
         try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelled") == null);
     }
-    try runtime.finishTurnCancelling(alloc, &metrics);
+    try runtime.finishTurnCancelling(alloc, &metrics, .ask);
     {
         var source = try runtime.prepareTranscriptSource(alloc, null);
         defer source.deinit(alloc);
@@ -11414,9 +11414,9 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
     var later: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
     defer later.deinit(alloc);
     var later_metrics = Metrics{};
-    try later.writeTurnCancelling(alloc, &later_metrics);
+    try later.writeTurnCancelling(alloc, &later_metrics, .ask);
     try later.writeTranscript(alloc, &later_metrics, "LATER_LINE\n", true);
-    try later.finishTurnCancelling(alloc, &later_metrics);
+    try later.finishTurnCancelling(alloc, &later_metrics, .ask);
     var source = try later.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
     const later_at = std.mem.find(u8, source.bytes, "LATER_LINE").?;
@@ -11443,7 +11443,7 @@ test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above
 
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
     // Esc writes the turn's end at once; the calls it stopped settle after.
-    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    try runtime.writeTurnCancellation(alloc, &metrics, true, .ask);
     try runtime.writeNotice(alloc, &metrics, call_line("FAILED_CALL_LINE"), true);
     try runtime.writeNotice(alloc, &metrics, call_line("STOPPED_CALL_LINE"), true);
 
@@ -11456,7 +11456,7 @@ test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above
     defer appended.deinit(alloc);
     var appended_metrics = Metrics{};
     try appended.writeTranscript(alloc, &appended_metrics, "KEPT_PART\n", true);
-    try appended.writeTurnCancellation(alloc, &appended_metrics, true);
+    try appended.writeTurnCancellation(alloc, &appended_metrics, true, .ask);
     _ = try appended.appendSemanticNotice(alloc, call_line("FAILED_CALL_LINE"));
     _ = try appended.appendSemanticNotice(alloc, call_line("STOPPED_CALL_LINE"));
     var inline_appended = try appended.prepareTranscriptSource(alloc, null);
@@ -11494,7 +11494,7 @@ test "a Ctrl+O line that a later command writes stays below the stopped turn's C
     var metrics = Metrics{};
 
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
-    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    try runtime.writeTurnCancellation(alloc, &metrics, true, .ask);
     // After the turn ended, `/skills` reports a skill it skipped. The
     // warning shows only in Ctrl+O, and it is not the stopped turn's.
     try runtime.writeNotice(alloc, &metrics, .{ .topic = "skills", .tone = .warning, .body = "SKILLS_WARNING", .visibility = .full_only }, true);
@@ -11524,7 +11524,7 @@ test "a stopped turn's call line that settles after a command's notices still go
     defer runtime.deinit(alloc);
     var metrics = Metrics{};
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
-    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    try runtime.writeTurnCancellation(alloc, &metrics, true, .ask);
     // A command runs while the stopped call is still being cut off.
     try runtime.writeNotice(alloc, &metrics, inline_notice, true);
     try runtime.writeNotice(alloc, &metrics, warning, true);
@@ -11534,7 +11534,7 @@ test "a stopped turn's call line that settles after a command's notices still go
     defer appended.deinit(alloc);
     var appended_metrics = Metrics{};
     try appended.writeTranscript(alloc, &appended_metrics, "KEPT_PART\n", true);
-    try appended.writeTurnCancellation(alloc, &appended_metrics, true);
+    try appended.writeTurnCancellation(alloc, &appended_metrics, true, .ask);
     _ = try appended.appendSemanticNotice(alloc, inline_notice);
     _ = try appended.appendSemanticNotice(alloc, warning);
     _ = try appended.appendSemanticNotice(alloc, call_line);

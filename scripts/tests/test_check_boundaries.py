@@ -73,6 +73,8 @@ NAMED_FILES = (
     *dict.fromkeys(path for path, _function in check_boundaries.THREAD_STARTS_BEFORE),
     # A file of src/acp, the folder the session-store rule scans.
     "src/acp/server.zig",
+    # The std-only regex front door that src/hooks/match.zig imports.
+    "src/core/regex/regex.zig",
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -102,6 +104,11 @@ def tearDownModule() -> None:
 def git(cwd: pathlib.Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
+
+# Chains far past any limit the facts could keep, with the name that counts last.
+LONG_IF_CHAIN = " else ".join(f'if (c{i}) "n{i}"' for i in range(100)) + ' else "agent_turn_settings"'
+LONG_CAT_CHAIN = '"agent_turn_settings"' + ' ++ ""' * 1000
+LONG_ORELSE_CHAIN = " orelse ".join(f"s{i}" for i in range(1000)) + " orelse sink"
 
 class Repo:
     """A repository with the boundary checks and the files a case writes."""
@@ -559,6 +566,38 @@ class OwnImportsTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b'src/core/mods/store.zig:1:@import("std:1:@import("pins.zig")', result.stderr)
 
+    def test_hooks_may_import_only_the_std_only_regex_front_door(self) -> None:
+        repo = Repo(self)
+        repo.write({
+            "src/core/regex/regex.zig": 'const std = @import("std");\n',
+            "src/core/regex/regex_fuzz.zig": "",
+            "src/hooks/match.zig": 'const regex = @import("../core/regex/regex.zig");\n',
+        })
+        self.assertEqual(0, repo.check("hooks").returncode)
+
+        # An inner file beside regex.zig is rejected.
+        repo.write({"src/hooks/match.zig": 'const fuzz = @import("../core/regex/regex_fuzz.zig");\n'})
+        result = repo.check("hooks")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/hooks/match.zig:1:@import("../core/regex/regex_fuzz.zig")', result.stderr)
+
+        # regex.zig itself may not pull in non-std imports or perform I/O.
+        repo.write({
+            "src/hooks/match.zig": 'const regex = @import("../core/regex/regex.zig");\n',
+            "src/core/regex/regex.zig": 'const std = @import("std");\nconst other = @import("../shared/io.zig");\n',
+            "src/core/shared/io.zig": "",
+        })
+        result = repo.check("hooks")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/core/regex/regex.zig:2:@import("../shared/io.zig")', result.stderr)
+
+        repo.write({
+            "src/core/regex/regex.zig": 'const std = @import("std");\nfn f() void {\n    std.debug.print("x", .{});\n}\n',
+        })
+        result = repo.check("hooks")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/core/regex/regex.zig:3:     std.debug.print("x", .{});', result.stderr)
+
 
 class NoReachTests(unittest.TestCase):
     """An agent reaches no screen, also through one file it imports."""
@@ -797,6 +836,53 @@ class ScanTests(unittest.TestCase):
                     "fn other(app: *App) void {\n"
                     '    _ = @field(app, "foo"); const s = "agent_turn_settings";\n'
                     "}\n"
+                    # Zig's parser reads each call whole (the deep review of
+                    # #5055): split over lines by zig fmt, with a space before
+                    # its parenthesis, or in a labeled block, and not a name
+                    # beside the call.
+                    "fn wrapped(app: *App) bool {\n"
+                    "    return @field(\n"
+                    "        app.agent().worker,\n"
+                    '        "agent_turn_settings",\n'
+                    "    ).fast_mode;\n"
+                    "}\n"
+                    "fn spaced(app: *App) bool {\n"
+                    '    return @field (app.agent().worker, "agent_turn_settings").fast_mode;\n'
+                    "}\n"
+                    "fn tuple(other: anytype) void {\n"
+                    '    _ = .{ @field(other, "foo"), "agent_turn_settings" };\n'
+                    "}\n"
+                    "fn labeled(app: *App) bool {\n"
+                    "    return blk: {\n"
+                    '        const s = @field(app.agent().worker, "agent_turn_settings");\n'
+                    "        break :blk s.fast_mode;\n"
+                    "    };\n"
+                    "}\n"
+                    'test "u" {\n'
+                    '    _ = @field(worker, "agent_turn_settings");\n'
+                    "}\n"
+                    # The name through a constant, as Zig reads it.
+                    "fn byConstant(app: *App) bool {\n"
+                    '    const name = "agent_turn_settings";\n'
+                    "    return @field(app.agent().worker, name).fast_mode;\n"
+                    "}\n"
+                    # A name given at comptime, as the old pattern found it.
+                    "fn byComptime(w: anytype) void {\n"
+                    '    _ = @field(w, comptime "agent_turn_settings");\n'
+                    "}\n"
+                    # Each name an argument can give: either branch, or the
+                    # joined sides of `++`. A name it cannot give is not one.
+                    "fn joined(w: anytype, c: bool) void {\n"
+                    '    _ = @field(w, "agent_turn_settings" ++ "");\n'
+                    '    _ = @field(w, if (c) "agent_turn_settings" else "x");\n'
+                    '    _ = @field(w, "agent_" ++ "turn_settings");\n'
+                    '    _ = @field(w, if (c) "x" else "y");\n'
+                    "}\n"
+                    # Chains longer than any limit, with the name last.
+                    "fn chains(w: anytype) void {\n"
+                    f"    _ = @field(w, {LONG_IF_CHAIN});\n"
+                    f"    _ = @field(w, {LONG_CAT_CHAIN});\n"
+                    "}\n"
                 ),
             }
         )
@@ -806,7 +892,14 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b"src/core/session/speed.zig:8:     return agent.worker.agent_turn_settings.fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:16:     return @field(agent.worker, "agent_turn_settings").fast_mode;\n', result.stderr)
         self.assertIn(b'src/core/session/speed.zig:21:     return @field(app.agent().worker, "agent_turn_settings").fast_mode;\n', result.stderr)
-        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"worker_runtime.zig"):
+        self.assertIn(b"src/core/session/speed.zig:27:     return @field(\n", result.stderr)
+        self.assertIn(b'src/core/session/speed.zig:33:     return @field (app.agent().worker, "agent_turn_settings").fast_mode;\n', result.stderr)
+        self.assertIn(b'src/core/session/speed.zig:40:         const s = @field(app.agent().worker, "agent_turn_settings");\n', result.stderr)
+        self.assertIn(b"src/core/session/speed.zig:49:     return @field(app.agent().worker, name).fast_mode;\n", result.stderr)
+        self.assertIn(b'src/core/session/speed.zig:52:     _ = @field(w, comptime "agent_turn_settings");\n', result.stderr)
+        for line in (55, 56, 57, 61, 62):
+            self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
+        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"speed.zig:58:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
 
     def test_only_the_capability_resolver_reads_its_catalog_state(self) -> None:
@@ -1033,6 +1126,72 @@ class SessionStoreTests(unittest.TestCase):
                     '    _ = @field(getSink(a, b), "v2");\n'
                     "    switch (kind) { .a => keep(sink) }\n"
                     "}\n"
+                    # Zig's parser reads each call and operand whole (the deep
+                    # review of #5055): split over lines by zig fmt, with a
+                    # comment in it, a struct literal in its operand, a deref,
+                    # or a name escaped in its string. A "v2" beside a call, a
+                    # switch in a string, or a sink past the operand is not.
+                    "fn wrapped(app: anytype, other: anytype, ptr: anytype) void {\n"
+                    "    _ = @field(\n"
+                    "        session.sink,\n"
+                    '        "v2",\n'
+                    "    );\n"
+                    "    _ = @field(\n"
+                    "        getSink(a, b),\n"
+                    '        "v2",\n'
+                    "    );\n"
+                    "    switch (\n"
+                    "        session.sink\n"
+                    "    ) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "    switch (app\n"
+                    "        .session() // the open session\n"
+                    "        .sink) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "    switch (app.session().sink) // the open session\n"
+                    "    {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "    switch (pick(.{ .a = 1 }).sink) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "    switch (ptr.sink.*) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    '    _ = @field (session.sink, "\\x762");\n'
+                    '    _ = keep(@field(other, "id"), "v2");\n'
+                    '    if (ok("switch (a)") or sink) {}\n'
+                    '    _ = .{ @field(other, "foo"), "v2" };\n'
+                    "}\n"
+                    # An operand behind `try`, as the old pattern found it.
+                    "fn tried(app: anytype) !void {\n"
+                    "    switch (try app.session().sink) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "}\n"
+                    # Each value an operand or a name can be: either side of
+                    # `orelse` or `catch`, either branch, or `++` joined.
+                    "fn fallback(app: anytype, other: anytype, c: bool) !void {\n"
+                    "    switch (other orelse app.sink) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "    switch (app.open() catch sink) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    '    _ = @field(app, "v2" ++ "");\n'
+                    '    _ = @field(app, if (c) "v2" else "x");\n'
+                    "    switch (if (c) other else other) {\n"
+                    "        else => {},\n"
+                    "    }\n"
+                    "}\n"
+                    # A chain longer than any limit, with the sink last.
+                    "fn chain() void {\n"
+                    f"    switch ({LONG_ORELSE_CHAIN}) {{\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "}\n"
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1051,14 +1210,14 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
-        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27):
+        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65, 70, 73, 76, 77, 83):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
         # A comment, an outbound request's kind, a test, the fact a snapshot
         # keeps, and the sink itself are not. Nor is a reach into the
         # journal's or the snapshot store's case: those cases are opaque, so
         # the build refuses it.
-        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"new.zig:28:", b"snapshot.zig:3:", b"session_sink.zig:"):
+        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"new.zig:28:", b"new.zig:60:", b"new.zig:61:", b"new.zig:62:", b"new.zig:78:", b"snapshot.zig:3:", b"session_sink.zig:"):
             self.assertNotIn(line, result.stderr)
 
 

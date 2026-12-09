@@ -121,6 +121,7 @@ VERIFICATION_E2E_TESTS = (
     "google-provider.test.ts",
     "google-sign-in.test.ts",
     "agent-profile-escalation.test.ts",
+    "tui-slow-terminal.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
@@ -455,8 +456,14 @@ class PgsoCorpusTests(unittest.TestCase):
             EXCLUDED_E2E_TESTS,
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
-        self.assertEqual(37, len(corpus.scenarios))
-        self.assertEqual(94, len(corpus.candidate_scenarios))
+        self.assertEqual(
+            len(corpus_module.REQUIRED_DIRECT_COMMANDS) + len(TRAINING_E2E_TESTS),
+            len(corpus.scenarios),
+        )
+        self.assertEqual(
+            len(corpus.scenarios) + len(VERIFICATION_E2E_TESTS),
+            len(corpus.candidate_scenarios),
+        )
         self.assertEqual(
             {
                 "direct-help": 100,
@@ -1445,6 +1452,65 @@ class PgsoCorpusTests(unittest.TestCase):
         with self.assertRaises(PgsoError) as raised:
             corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, scenario, environment, set())
         self.assertEqual(f"could not remove scenario home: {runtime_home / scenario.name}: No such file or directory", str(raised.exception))
+
+    def test_a_scenario_home_that_cannot_be_checked_is_named(self) -> None:
+        # The #5081 gate's scan: the is_symlink() check before the reset was a
+        # raw PermissionError on Python 3.12 and 3.13 in a folder that cannot
+        # be searched; on 3.14 it said False and the reset went on.
+        from scripts.pgso.tests.test_unreadable_paths import denied, mode_holds
+
+        runtime_home = self.root / "home"
+        scenario = self.make_scenario("first")
+        home = runtime_home / scenario.name
+        home.mkdir(parents=True)
+        (runtime_home / "probe").write_bytes(b"")
+        message = f"could not read scenario home: {home}: Permission denied"
+
+        def reset() -> None:
+            corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, scenario, {}, set())
+
+        with self.subTest(case="a refused lstat"):
+            home.mkdir(exist_ok=True)
+            with denied("lstat", home), self.assertRaises(PgsoError) as raised:
+                reset()
+            self.assertEqual(message, str(raised.exception))
+            self.assertTrue(home.is_dir())
+        for mode in (0o000, 0o444):
+            home.mkdir(exist_ok=True)
+            runtime_home.chmod(mode)
+            try:
+                if not mode_holds(lambda: (runtime_home / "probe").lstat()):
+                    continue
+                with self.subTest(case=f"a folder at {mode:o}"):
+                    with self.assertRaises(PgsoError) as raised:
+                        reset()
+                    self.assertEqual(message, str(raised.exception))
+            finally:
+                runtime_home.chmod(0o755)
+        with self.subTest(case="a linked home is refused"):
+            linked = self.make_scenario("linked")
+            (runtime_home / "linked").symlink_to(home)
+            with self.assertRaises(PgsoError) as raised:
+                corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, linked, {}, set())
+            self.assertEqual(f"refusing to reset unsafe scenario home: {runtime_home / 'linked'}", str(raised.exception))
+            self.assertTrue(home.is_dir())
+        # The deep review of #5147 and its gate: a name that is not a
+        # scenario name is refused before anything is read, so nothing
+        # outside runtime_home is read or removed. `..` passed the parent
+        # check and removed the folder above runtime_home.
+        neighbour = self.root / "keep.txt"
+        neighbour.write_text("keep")
+        for name in ("..", "../outside/sub", "../../x/y", "/abs", "a\0b", "a/b", ".", "", "-a", "A", "a\nb"):
+            with self.subTest(case="a name that is not a scenario name is refused before it is read", name=name):
+                outside = self.make_scenario(name)
+                with mock.patch.object(pathlib.Path, "lstat", side_effect=AssertionError("lstat of an unsafe home")), mock.patch.object(corpus_module.shutil, "rmtree", side_effect=AssertionError("rmtree of an unsafe home")), self.assertRaises(PgsoError) as raised:
+                    corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, outside, {}, set())
+                self.assertEqual(f"refusing to reset an unsafe scenario name: {name!r}", str(raised.exception))
+        with self.subTest(case="'..' removes nothing beside runtime_home"):
+            with self.assertRaises(PgsoError):
+                corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, self.make_scenario(".."), {}, set())
+            self.assertEqual("keep", neighbour.read_text())
+            self.assertTrue(home.is_dir())
 
     def test_the_raw_profile_listing_finds_what_glob_found(self) -> None:
         from scripts.pgso.model import raw_profiles

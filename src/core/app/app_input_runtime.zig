@@ -167,17 +167,46 @@ fn parseExplicitModelSelection(input: []const u8) ExplicitModelSelectionParse {
     } };
 }
 
-fn validateExplicitModelSelection(selection: ExplicitModelSelection, capabilities: model_capabilities.Capabilities) ExplicitModelSelectionParse {
-    if (!model_capabilities.reasoningEffortSupported(capabilities, selection.effort)) return .invalid;
-    if (!selection.has_fast_mode_token) return .{ .selection = selection };
-    if (selection.ultrafast_mode and !capabilities.supports_ultrafast_mode) return .invalid;
-    if (selection.fast_mode and !capabilities.supports_fast_mode) return .invalid;
+const ExplicitModelCheck = union(enum) {
+    /// Apply it. `effort_stands`: the model list was not read, so the level
+    /// stands as typed though no levels are known.
+    apply: struct { effort_stands: bool },
+    /// The model does not list the level: why, terminal-safe. Owned.
+    unlisted_effort: []u8,
+    /// The speed word names a speed the model does not offer.
+    invalid_speed,
+
+    fn deinit(self: ExplicitModelCheck, alloc: std.mem.Allocator) void {
+        switch (self) {
+            .unlisted_effort => |reason| alloc.free(reason),
+            .apply, .invalid_speed => {},
+        }
+    }
+};
+
+/// Checks a typed `/model <id> <effort> [speed]` against `capabilities`, the
+/// model's. `catalog_read` says whether they came from the model list: with
+/// none read, the level stands as typed (`model_capabilities.effortVerdict`).
+fn checkExplicitModelSelection(
+    alloc: std.mem.Allocator,
+    selection: ExplicitModelSelection,
+    capabilities: model_capabilities.Capabilities,
+    catalog_read: bool,
+) std.mem.Allocator.Error!ExplicitModelCheck {
+    const apply: ExplicitModelCheck = switch (try model_capabilities.effortVerdict(alloc, capabilities, catalog_read, selection.effort, selection.model)) {
+        .unlisted => |reason| return .{ .unlisted_effort = reason },
+        .listed => .{ .apply = .{ .effort_stands = false } },
+        .catalog_unread => .{ .apply = .{ .effort_stands = true } },
+    };
+    if (!selection.has_fast_mode_token) return apply;
+    if (selection.ultrafast_mode and !capabilities.supports_ultrafast_mode) return .invalid_speed;
+    if (selection.fast_mode and !capabilities.supports_fast_mode) return .invalid_speed;
     if (!selection.fast_mode and !selection.ultrafast_mode and
         !capabilities.supports_fast_mode and !capabilities.supports_ultrafast_mode)
     {
-        return .invalid;
+        return .invalid_speed;
     }
-    return .{ .selection = selection };
+    return apply;
 }
 
 fn modelPickerQueryForTest(app_ref: anytype) ?picker_state.ModelPickerQuery {
@@ -402,6 +431,14 @@ pub fn Runtime(comptime App: type) type {
         fn routeComposerShortcutAction(app: *App, agent: *AppAgent, action: input_action.ShortcutAction, max_input_len: usize) !void {
             if (forkMenuAsking(agent) and action != .redraw) {
                 debug_trace.logf("input", "fork question ignored shortcut reason=not_an_answer", .{});
+                return;
+            }
+            // An edit would change the search, and with it the list, behind
+            // the question, as typed text would (`routeFolderQuestionByte`).
+            // An arrow goes back to the list, as Esc and Tab do
+            // (`SessionOpen.tla` AnswerBack), so it passes.
+            if (folderQuestionShows(agent) and action != .redraw and !movesThroughList(action)) {
+                debug_trace.logf("input", "folder question ignored shortcut reason=not_an_answer", .{});
                 return;
             }
             if (waitCardHoldsKeys(app, agent) and action != .redraw) {
@@ -991,7 +1028,10 @@ pub fn Runtime(comptime App: type) type {
                     app.terminal_input_runtime.allowCurrentDeferredSessionInputForReplay();
                 }
                 _ = try flushDeferredSessionInput(app, input_limits, max_prompt_history);
-                if (app.should_exit) return;
+                if (app.should_exit) {
+                    debug_trace.logf("input", "terminal input dropped bytes=1 reason=quit", .{});
+                    return;
+                }
                 if (agents.screenAgentOf(app).session_persistence.pending_live_session_policy == null and
                     !app.terminal_input_runtime.hasDeferredSessionInput()) break;
             }
@@ -1098,13 +1138,17 @@ pub fn Runtime(comptime App: type) type {
             };
 
             if (app.input_runtime.paste.active()) {
+                const revision = app.input_runtime.edit_state.text_revision;
                 const settled = try paste_rt.settlePasteDeliveryEpoch(
                     app,
                     agent,
                     input_limits.forOwner(app.input_runtime.paste.owner),
                 );
                 if (settled and !app.input_runtime.paste.active()) {
-                    syncCatalogMenus(app, agent);
+                    // Only a paste that changed the composer gives a menu new
+                    // text to filter with. A dropped one, such as a paste the
+                    // folder question takes, leaves the list as it is.
+                    if (app.input_runtime.edit_state.text_revision != revision) syncCatalogMenus(app, agent);
                     settleModelPickerDraft(app);
                 }
             }
@@ -1406,6 +1450,9 @@ pub fn Runtime(comptime App: type) type {
                 }
                 if (forkMenuAsking(screen_agent)) {
                     debug_trace.logf("input", "fork question ignored action=paste_start reason=not_an_answer", .{});
+                } else if (folderQuestionShows(screen_agent)) {
+                    // The paste goes to the question, which drops it, as Ctrl+V.
+                    debug_trace.logf("input", "folder question ignored action=paste_start reason=not_an_answer", .{});
                 } else if (waitCardHoldsKeys(app, screen_agent)) {
                     // The paste goes to the card's prompt owner, which drops it.
                     debug_trace.logf("input", "wait card dropped paste reason=card_holds_keys", .{});
@@ -1979,11 +2026,10 @@ pub fn Runtime(comptime App: type) type {
                     const menu_owns_query = paste_rt.catalogMenuOwnsComposer(app);
                     if (app.input_runtime.edit_state.selectionRange() == null and
                         !menu_owns_query and
-                        completion_rt.hasModelQuery(app))
+                        completion_rt.hasModelQuery(app) and
+                        try completion_rt.advanceModelPickerOnSpace(app))
                     {
-                        if (try completion_rt.advanceModelPickerOnSpace(app, agent)) {
-                            app.shell.render_requests.request(.footer);
-                        }
+                        app.shell.render_requests.request(.footer);
                     } else if (app.input_runtime.edit_state.selectionRange() == null and
                         !menu_owns_query and
                         !agent.stream.active and
@@ -2785,6 +2831,25 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             return agent.session_persistence.fork_menu.asking();
+        }
+
+        /// Whether `action` moves through the picker's rows (Up, Down, a page,
+        /// or a paragraph), which leaves the search as it is.
+        fn movesThroughList(action: input_action.ShortcutAction) bool {
+            return switch (action) {
+                .move => |intent| switch (intent.kind) {
+                    .visual_up, .visual_down, .paragraph_up, .paragraph_down, .page_up, .page_down => true,
+                    else => false,
+                },
+                else => false,
+            };
+        }
+
+        /// Whether the session picker asks where the session it opens works (D112).
+        fn folderQuestionShows(agent: *AppAgent) bool {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            return app_session_runtime.Runtime(App).sessionPickerAsks(agent);
         }
 
         fn settingsMenuActive(app: *App) bool {
@@ -3657,30 +3722,41 @@ pub fn Runtime(comptime App: type) type {
                 .invalid => try writeExplicitModelUsage(app),
                 .selection => |selection| {
                     const capabilities = model_capabilities.resolveForApp(App, app, selection.model);
-                    switch (validateExplicitModelSelection(selection, capabilities)) {
-                        .selection => {
+                    const check = try checkExplicitModelSelection(app.alloc, selection, capabilities, modelCatalogRead(app));
+                    defer check.deinit(app.alloc);
+                    switch (check) {
+                        .apply => |apply| {
                             // `selection.model` points into the composer, which is
                             // cleared before the choice applies: the choice gives a
                             // card's stashed draft back in its place.
                             const model = try app.alloc.dupe(u8, selection.model);
                             defer app.alloc.free(model);
                             app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                            try session_commands.Commands(App).selectModelFromPickerFrom(
-                                app,
-                                agent,
-                                model,
-                                capabilities,
-                                selection.effort,
-                                selection.fast_mode,
-                                selection.ultrafast_mode,
-                            );
+                            try session_commands.Commands(App).selectPickFrom(app, agent, .{
+                                .model = model,
+                                .fast_mode = selection.fast_mode,
+                                .ultrafast_mode = selection.ultrafast_mode,
+                                .effort_stands = apply.effort_stands,
+                            }, capabilities, selection.effort);
                         },
-                        .none, .invalid => try writeExplicitModelUsage(app),
+                        .unlisted_effort => |reason| try app.writeDomainNotice(.{
+                            .topic = "",
+                            .tone = .@"error",
+                            .body = reason,
+                        }, true),
+                        .invalid_speed => try writeExplicitModelUsage(app),
                     }
                 },
             }
             app.shell.render_requests.request(.footer);
             return true;
+        }
+
+        /// Whether the model list was read, so the levels it names for a
+        /// model are the model's own (`model_capabilities.effortVerdict`).
+        fn modelCatalogRead(app: *App) bool {
+            if (comptime !@hasField(App, "model_cache")) return false;
+            return app.model_cache.isReady();
         }
 
         fn writeExplicitModelUsage(app: *App) !void {
@@ -5174,7 +5250,7 @@ const RoutingFakeApp = struct {
         self.usage_reload_count += 1;
     }
 
-    pub fn isCurrentFileCompletion(self: *RoutingFakeApp, _: []const u8, _: []const u8, kind: file_index.CandidateKind) bool {
+    pub fn isCurrentFileCompletion(self: *RoutingFakeApp, _: bool, _: []const u8, kind: file_index.CandidateKind) bool {
         self.validated_file_completion_kind = kind;
         return self.file_completion_current and
             (self.expected_file_completion_kind == null or self.expected_file_completion_kind.? == kind);
@@ -5805,31 +5881,18 @@ test "every composer menu answers every key and closes" {
     }
 }
 
-test "every composer menu holds an auto-restart, and all but /usage and /mcp take the frame from the full transcript" {
+test "every composer menu holds an auto-restart and takes the frame from the full transcript, /usage and /mcp too" {
     const alloc = std.testing.allocator;
     const Render = app_render_runtime.Runtime(RoutingFakeApp);
-    // Each row is the answer the frame reconcile gave before the registry.
-    const takes_frame = std.enums.EnumArray(ComposerMenu, bool).init(.{
-        .agents = true,
-        .settings = true,
-        .model = true,
-        .help = true,
-        .effort = true,
-        .usage = false,
-        .mcp = false,
-        .skills = true,
-        .sessions = true,
-    });
     for (std.enums.values(ComposerMenu)) |menu| {
         errdefer std.debug.print("menu={t}\n", .{menu});
-        try std.testing.expectEqual(takes_frame.get(menu), Render.menuTakesFrame(menu));
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try std.testing.expect(!Render.anyMenuOrPickerActive(&app, app.agent()));
         try std.testing.expect(!Render.footerMenuTakesFrame(&app, app.agent()));
         try openRoutingComposerMenu(&app, menu);
         try std.testing.expect(Render.anyMenuOrPickerActive(&app, app.agent()));
-        try std.testing.expectEqual(takes_frame.get(menu), Render.footerMenuTakesFrame(&app, app.agent()));
+        try std.testing.expect(Render.footerMenuTakesFrame(&app, app.agent()));
     }
 }
 
@@ -8408,8 +8471,10 @@ test "app_input_runtime routes focused editor aliases into approval amendment on
     try feedRoutingBytes(&app, "alpha beta");
     try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1bd");
-    try std.testing.expectEqualStrings("beta", app.agent().approval_prompt.decision.selectedDraft());
+    try std.testing.expectEqualStrings(" beta", app.agent().approval_prompt.decision.selectedDraft());
     try Runtime(RoutingFakeApp).handleByte(&app, 5, RoutingFakeApp.input_byte_limit, 100);
+    try feedRoutingBytes(&app, "\x1b\x7f");
+    try std.testing.expectEqualStrings(" ", app.agent().approval_prompt.decision.selectedDraft());
     try feedRoutingBytes(&app, "\x1b\x7f");
     try std.testing.expectEqualStrings("", app.agent().approval_prompt.decision.selectedDraft());
 
@@ -8509,6 +8574,14 @@ test "explicit model selection parser reads only the lowercase command the route
 }
 
 test "explicit model selection semantic validation uses resolved capabilities" {
+    const Tag = std.meta.Tag(ExplicitModelCheck);
+    const checked = struct {
+        fn tag(selection: ExplicitModelSelection, capabilities: model_capabilities.Capabilities) !Tag {
+            const check = try checkExplicitModelSelection(std.testing.allocator, selection, capabilities, true);
+            defer check.deinit(std.testing.allocator);
+            return std.meta.activeTag(check);
+        }
+    };
     const high_efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
     const xhigh_efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("xhigh")};
     const unsupported_fast = switch (parseExplicitModelSelection(
@@ -8517,10 +8590,10 @@ test "explicit model selection semantic validation uses resolved capabilities" {
         .selection => |selection| selection,
         else => return error.TestExpectedEqual,
     };
-    try std.testing.expect(validateExplicitModelSelection(
+    try std.testing.expect(try checked.tag(
         unsupported_fast,
         model_capabilities.capabilitiesForModel(unsupported_fast.model),
-    ) == .invalid);
+    ) == .invalid_speed);
 
     const gateway_reasoning_only = switch (parseExplicitModelSelection(
         "/model provider/new-reasoning-model high",
@@ -8528,10 +8601,10 @@ test "explicit model selection semantic validation uses resolved capabilities" {
         .selection => |selection| selection,
         else => return error.TestExpectedEqual,
     };
-    try std.testing.expect(validateExplicitModelSelection(
+    try std.testing.expect(try checked.tag(
         gateway_reasoning_only,
         model_capabilities.resolveCapabilities(gateway_reasoning_only.model, .{ .reasoning_efforts = .fromSlice(&high_efforts) }),
-    ) != .invalid);
+    ) == .apply);
 
     const unsupported_portable = switch (parseExplicitModelSelection(
         "/model provider/new-reasoning-model max",
@@ -8539,10 +8612,10 @@ test "explicit model selection semantic validation uses resolved capabilities" {
         .selection => |selection| selection,
         else => return error.TestExpectedEqual,
     };
-    try std.testing.expect(validateExplicitModelSelection(
+    try std.testing.expect(try checked.tag(
         unsupported_portable,
         model_capabilities.resolveCapabilities(unsupported_portable.model, .{ .reasoning_efforts = .fromSlice(&high_efforts) }),
-    ) == .invalid);
+    ) == .unlisted_effort);
 
     const verified = switch (parseExplicitModelSelection(
         "/model anthropic/claude-opus-4.8 xhigh fast",
@@ -8550,13 +8623,13 @@ test "explicit model selection semantic validation uses resolved capabilities" {
         .selection => |selection| selection,
         else => return error.TestExpectedEqual,
     };
-    try std.testing.expect(validateExplicitModelSelection(
+    try std.testing.expect(try checked.tag(
         verified,
         model_capabilities.resolveCapabilities(verified.model, .{
             .reasoning_efforts = .fromSlice(&xhigh_efforts),
             .supports_fast_mode = true,
         }),
-    ) != .invalid);
+    ) == .apply);
 
     const ultrafast = switch (parseExplicitModelSelection(
         "/model provider/astra high ultrafast",
@@ -8565,13 +8638,13 @@ test "explicit model selection semantic validation uses resolved capabilities" {
         else => return error.TestExpectedEqual,
     };
     try std.testing.expect(ultrafast.ultrafast_mode);
-    try std.testing.expect(validateExplicitModelSelection(
+    try std.testing.expect(try checked.tag(
         ultrafast,
         model_capabilities.resolveCapabilities(ultrafast.model, .{
             .reasoning_efforts = .fromSlice(&high_efforts),
             .supports_ultrafast_mode = true,
         }),
-    ) != .invalid);
+    ) == .apply);
 }
 
 test "model picker spaces do not commit before enter" {
@@ -8584,12 +8657,94 @@ test "model picker spaces do not commit before enter" {
     );
 
     try std.testing.expect(
-        !try Runtime(RoutingFakeApp).advanceModelPickerOnSpace(&app, (&app).agent()),
+        !try Runtime(RoutingFakeApp).advanceModelPickerOnSpace(&app),
     );
     try std.testing.expectEqualStrings(
         "/model anthropic/claude-sonnet-4.6 auto",
         app.input_runtime.edit_state.input.items,
     );
+}
+
+test "a Space typed in the /model and /effort columns stays in the text when it opens no column" {
+    const known = "acme/known";
+    const thinker = "acme/thinker";
+    const plain = "acme/plain";
+    const cases = [_]struct {
+        catalog: []const []const u8,
+        loading: bool = false,
+        typed: []const u8,
+    }{
+        // No catalog rows, as when the model list cannot load.
+        .{ .catalog = &.{}, .typed = "/model opus high " },
+        .{ .catalog = &.{}, .typed = "/model anthropic/claude-opus-4.8 high x" },
+        // The model list is still loading.
+        .{ .catalog = &.{known}, .loading = true, .typed = "/model acme/known high " },
+        // The catalog does not name the word.
+        .{ .catalog = &.{known}, .typed = "/model opus high " },
+        // A level of a model with no speed column.
+        .{ .catalog = &.{thinker}, .typed = "/model acme/thinker high x" },
+        // A model with no level and no speed: Enter picks it, never Space.
+        .{ .catalog = &.{plain}, .typed = "/model acme/plain x" },
+        .{ .catalog = &.{}, .typed = "/effort hi x" },
+    };
+    const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+
+    for (cases) |case| {
+        const alloc = std.testing.allocator;
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.model_completion_values = case.catalog;
+        app.model_cache_loading = case.loading;
+        app.setGatewayControls(thinker, &levels, false);
+
+        try feedRoutingBytes(&app, case.typed);
+
+        try std.testing.expectEqualStrings(case.typed, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    }
+}
+
+test "Enter on a typed /model id and level applies it when the model list was not read" {
+    for ([_]bool{ false, true }) |loading| {
+        const alloc = std.testing.allocator;
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.model_cache_loading = loading;
+
+        try feedRoutingBytes(&app, "/model acme/thinker high\r");
+
+        try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+        try std.testing.expectEqualStrings("acme/thinker", app.last_preference_model.items);
+        try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.last_preference_effort.?);
+        try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.agent().effort);
+        try std.testing.expectEqualStrings("Switched to acme/thinker (effort: high, speed: normal)", app.notice_body.items);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "Enter on a typed /model id and level says why when the read model list does not list the level" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.model_cache.state = .ready;
+
+    try feedRoutingBytes(&app, "/model acme/unlisted high\r");
+
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    try std.testing.expectEqualStrings("Reasoning effort is unavailable for the active model", app.notice_body.items);
+    try std.testing.expectEqualStrings("/model acme/unlisted high", app.input_runtime.edit_state.input.items);
+}
+
+test "a Space typed inside a /model word stays where it was typed" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try feedRoutingBytes(&app, "/model ab");
+    app.input_runtime.edit_state.cursor -= 1;
+
+    try Runtime(RoutingFakeApp).handleByte(&app, ' ', RoutingFakeApp.input_byte_limit, 100);
+
+    try std.testing.expectEqualStrings("/model a b", app.input_runtime.edit_state.input.items);
 }
 
 test "model picker space from effort reads the picked model's capabilities once" {
@@ -8606,7 +8761,7 @@ test "model picker space from effort reads the picked model's capabilities once"
     app.capability_reads = 0;
 
     // The model has no speed stage, so the space does not open one.
-    try std.testing.expect(!try input_completion_runtime.CompletionRuntime(RoutingFakeApp).advanceModelPickerOnSpace(&app, (&app).agent()));
+    try std.testing.expect(!try input_completion_runtime.CompletionRuntime(RoutingFakeApp).advanceModelPickerOnSpace(&app));
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
 }
 
@@ -10245,8 +10400,10 @@ test "app_input_runtime routes focused editor aliases into question freeform onl
     try feedRoutingBytes(&app, "alpha beta");
     try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1bd");
-    try std.testing.expectEqualStrings("beta", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings(" beta", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
     try Runtime(RoutingFakeApp).handleByte(&app, 5, RoutingFakeApp.input_byte_limit, 100);
+    try feedRoutingBytes(&app, "\x1b\x7f");
+    try std.testing.expectEqualStrings(" ", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
     try feedRoutingBytes(&app, "\x1b\x7f");
     try std.testing.expectEqualStrings("", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
 
@@ -15277,7 +15434,7 @@ test "app_input_runtime alt+d deletes the next composer word" {
 
     try feedRoutingBytes(&app, "\x1bd");
 
-    try std.testing.expectEqualStrings("beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(" beta", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.cursor);
 }
 
@@ -17407,6 +17564,32 @@ test "app_input_runtime active Ctrl-C cancels stream and arms exit window" {
     try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmedAt() != null);
     try std.testing.expect(!app.should_exit);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "a cancel that stops a request fx is retrying does not ask what fx can do differently" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { status: types.RouteRecoveryStatus, asks: bool }{
+        .{ .status = .{ .kind = .waiting, .attempt = 2, .failure = .rate_limited, .text = types.testRecoveryText("Rate limited · retrying in 4s (try 3)") }, .asks = false },
+        .{ .status = .{ .kind = .retrying, .attempt = 3, .failure = .rate_limited, .own_resend = true, .text = types.testRecoveryText("Rate limited · retrying (try 3)") }, .asks = false },
+        .{ .status = .{ .kind = .need_user, .attempt = 1, .need = .quota, .failure = .quota, .text = types.testRecoveryText("Out of credits") }, .asks = false },
+        // A relaunch sends the request a closed window stopped: fx's own work.
+        .{ .status = .{ .kind = .retrying, .attempt = 2, .text = types.testRecoveryText("Resuming the interrupted request (try 2)") }, .asks = true },
+    };
+    for (cases) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        app.shell.worker_status_state().set_route_recovery(case.status);
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 100);
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 101);
+
+        try std.testing.expect(app.agent().worker.cancel_requested);
+        var rendered = try app.shell.prepareTranscriptSource(alloc, null);
+        defer rendered.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, rendered.bytes, "Cancelled") != null);
+        try std.testing.expectEqual(case.asks, std.mem.find(u8, rendered.bytes, "What can fx do differently?") != null);
+    }
 }
 
 test "automatic compaction cancellation is silent only while compaction is active" {

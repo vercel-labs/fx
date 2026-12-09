@@ -1605,7 +1605,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "Alt+D stops before an adjacent registered image",
+  "Alt+D keeps the space and the registered image after the word",
   async () => {
     const active = await startFx(true);
 
@@ -1613,10 +1613,11 @@ tmuxTest(
     await active.waitForText("[Image 1]", TIMEOUT);
     await active.sendKeys("Home");
     await active.sendHexBytes(["1b", "64"]);
+    await active.sendLiteralText("X");
     await active.sendKeys("Enter");
     await waitForGatewayRequest();
 
-    expect(finalUserText()).toBe("[Image #1] TAIL");
+    expect(finalUserText()).toBe("X [Image #1] TAIL");
     expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
     expectCleanRuntime(active);
   },

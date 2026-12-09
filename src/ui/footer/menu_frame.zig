@@ -128,7 +128,7 @@ pub fn prepareMeasured(spec: Spec, widths: ColumnWidths, width: u16, row_count: 
     const budget = contentWidth(width);
     return .{
         .layout = layout(spec, row_count),
-        .fit = fitColumns(spec, widths, budget -| rowIndent(budget)),
+        .fit = fitColumns(spec, widths, budget -| rowIndent(budget, row_indent)),
         .width = width,
     };
 }
@@ -162,7 +162,7 @@ pub fn composePreparedRow(alloc: Allocator, spec: Spec, prepared: Prepared, inde
             1 => spec.empty_hint,
             else => "",
         };
-        if (text.len > 0) try appendDimLine(alloc, &row, text, width);
+        if (text.len > 0) try appendDimLine(alloc, &row, text, width, row_indent);
         return row;
     }
 
@@ -174,7 +174,7 @@ pub fn composePreparedRow(alloc: Allocator, spec: Spec, prepared: Prepared, inde
     if (list_index + 1 == frame.list_rows and frame.hidden_below > 0) {
         var buf: [48]u8 = undefined;
         const more = std.mem.print(&buf, "↓ {d} more", .{frame.hidden_below}) catch "↓ more";
-        try appendDimLine(alloc, &row, more, width);
+        try appendDimLine(alloc, &row, more, width, row_indent);
     }
     return row;
 }
@@ -184,8 +184,9 @@ fn contentWidth(width: u16) usize {
     return @as(usize, width) -| 1;
 }
 
-fn rowIndent(budget: usize) usize {
-    return if (budget > row_indent) row_indent else 0;
+/// `indent`, or none on a row with no more room than that.
+fn rowIndent(budget: usize, indent: usize) usize {
+    return if (budget > indent) indent else 0;
 }
 
 fn appendTitle(alloc: Allocator, row: *std.ArrayList(u8), spec: Spec, width: u16) !void {
@@ -204,9 +205,15 @@ pub fn composeTitleRow(alloc: Allocator, title: []const u8, active_tab: ?[]const
 /// A gray, indented message row, the frame's empty-state style, for menus
 /// that lay out their list themselves. The caller owns the returned list.
 pub fn composeMessageRow(alloc: Allocator, text: []const u8, width: u16) !std.ArrayList(u8) {
+    return composeMessageRowAt(alloc, text, width, row_indent);
+}
+
+/// `composeMessageRow` at `indent` columns, for a menu whose rows below its
+/// title have an indent of their own. The caller owns the returned list.
+pub fn composeMessageRowAt(alloc: Allocator, text: []const u8, width: u16, indent: usize) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
-    if (width > 0) try appendDimLine(alloc, &row, text, width);
+    if (width > 0) try appendDimLine(alloc, &row, text, width, indent);
     return row;
 }
 
@@ -229,12 +236,12 @@ fn appendTitleText(alloc: Allocator, row: *std.ArrayList(u8), title: []const u8,
     try row.appendSlice(alloc, ui_render.reset_style);
 }
 
-fn appendDimLine(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: u16) !void {
+fn appendDimLine(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: u16, indent: usize) !void {
     const budget = contentWidth(width);
-    const indent = rowIndent(budget);
+    const drawn_indent = rowIndent(budget, indent);
     try row.appendSlice(alloc, ui_render.dim_style);
-    try row.appendNTimes(alloc, ' ', indent);
-    try row_text.appendTerminalSafeSingleLine(alloc, row, text, budget - indent);
+    try row.appendNTimes(alloc, ' ', drawn_indent);
+    try row_text.appendTerminalSafeSingleLine(alloc, row, text, budget - drawn_indent);
     try row.appendSlice(alloc, ui_render.reset_style);
 }
 
@@ -298,7 +305,7 @@ fn lastDrawnColumn(fit: ColumnFit) ?usize {
 
 fn appendItem(alloc: Allocator, row: *std.ArrayList(u8), spec: Spec, fit: ColumnFit, item: usize, width: u16) !void {
     const budget = contentWidth(width);
-    const indent = rowIndent(budget);
+    const indent = rowIndent(budget, row_indent);
 
     const style = if (item == @min(spec.selected, spec.item_count - 1))
         ui_render.selected_completion_style

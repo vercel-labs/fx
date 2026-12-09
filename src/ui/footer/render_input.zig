@@ -489,6 +489,10 @@ pub const RenderContext = struct {
     shown_wait: ?wait.Wait = null,
     /// A wait exists that has not lasted its grace yet (`wait.wait_grace_ms`).
     wait_pending: bool = false,
+    /// A wait of fx's own that no agent holds, once it has lasted its grace,
+    /// such as MCP servers connecting at launch. It takes the activity row
+    /// only when nothing else does (`backgroundWaitRow`).
+    background_wait: ?wait.Wait = null,
     completed_assistant_presentation_tail: bool = false,
     // Pacer emitting visible text, including the post-finish tail drain.
     writing_response: bool = false,
@@ -1063,6 +1067,9 @@ pub fn frameOwnedActivityProjection(
         const short = if (std.mem.find(u8, ctx.subagent_wait, " · ")) |end| ctx.subagent_wait[0..end] else null;
         return fitStatusLabel(.{ .label = ctx.subagent_wait, .short_label = short, .tone = .live }, shell.layout.cols);
     }
+    if (turn == .none) {
+        if (backgroundWaitRow(ctx)) |shown| return activity_status.waitProjection(buf, shown, ctx.now_ms);
+    }
     return turn;
 }
 
@@ -1115,6 +1122,7 @@ pub fn frameActivityBlink(ctx: RenderContext) ActivityBlink {
         // displayed second is one on/off period.
         return clockBlink(.{ .turn_started_ms = ctx.subagent_wait_since_ms }, ctx.now_ms);
     }
+    if (backgroundWaitRow(ctx)) |shown| return .of(waitBulletLit(shown, ctx.now_ms));
     return clockBlink(ctx.stream, ctx.now_ms);
 }
 
@@ -1165,7 +1173,23 @@ fn waitRow(ctx: RenderContext) WaitRow {
 /// Whether a wait holds the activity row. Such a row changes only on its
 /// beat (`wait.nextChangeMs`), so the frame that paints it is no animation.
 pub fn waitHoldsRow(ctx: RenderContext) bool {
-    return waitRow(ctx) != .none;
+    return waitRow(ctx) != .none or backgroundWaitRow(ctx) != null;
+}
+
+/// fx's own wait (`RenderContext.background_wait`), when the activity row has
+/// nothing else to show: no wait of the agent's, no turn or its last words
+/// still being written, no status a turn left, no compaction, and no
+/// subagent wait. The agent's own work always says more.
+fn backgroundWaitRow(ctx: RenderContext) ?wait.Wait {
+    const shown = ctx.background_wait orelse return null;
+    if (waitRow(ctx) != .none) return null;
+    if (ctx.stream.active or ctx.completed_assistant_presentation_tail or ctx.writing_response) return null;
+    if (ctx.activity != .none) return null;
+    if (ctx.compaction.operation) |op| {
+        if (op.visible(ctx.now_ms)) return null;
+    }
+    if (ctx.subagent_wait.len > 0) return null;
+    return shown;
 }
 
 /// Whether the activity row is the "waiting on N subagents" one: nothing of
@@ -1656,6 +1680,67 @@ test "a running turn's own status keeps the row while it waits for the model lis
     ctx.activity = .{ .turn_thinking = .{ .label = "⚠ Blocked by the content filter", .tone = .danger } };
     ctx.shown_wait = .{ .name = .loading_skills, .started_ms = 18_000 };
     try std.testing.expectEqualStrings("• Loading skills (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+}
+
+test "MCP servers that connect show on an otherwise empty activity row, and the agent's own work takes it first" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    var buf: [128]u8 = undefined;
+    const connecting: wait.Wait = .{ .name = .connecting_mcp, .started_ms = 18_000, .count = 1 };
+    var ctx: RenderContext = .{
+        .stream = .{},
+        .background_wait = connecting,
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+        .now_ms = 20_000,
+    };
+    // Nothing else holds the row: the wait's words, with its seconds and its own blink.
+    const row = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking;
+    try std.testing.expectEqualStrings("• Connecting 1 MCP server (2s)", row.label);
+    try std.testing.expectEqual(ActivityProjection.Tone.live, row.tone);
+    try std.testing.expect(waitHoldsRow(ctx));
+    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
+    ctx.now_ms = 20_600;
+    try std.testing.expectEqual(ActivityBlink.dark, frameActivityBlink(ctx));
+    ctx.now_ms = 20_000;
+    ctx.background_wait = .{ .name = .connecting_mcp, .started_ms = 18_000, .count = 3 };
+    try std.testing.expectEqualStrings("• Connecting 3 MCP servers (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    ctx.background_wait = connecting;
+
+    // A turn that runs says Thinking: the model works, whatever connects.
+    var turn = ctx;
+    turn.stream = .{ .active = true, .turn_started_ms = 19_000 };
+    try std.testing.expectEqualStrings("• Thinking (1s)", frameOwnedActivityProjection(&buf, &shell, turn, null).turn_thinking.label);
+    try std.testing.expect(!waitHoldsRow(turn));
+    // A prompt that waits names its own wait, and only its bullet in its grace.
+    var prompt = ctx;
+    prompt.pending_prompt_activity = true;
+    prompt.shown_wait = .{ .name = .loading_skills, .started_ms = 19_000 };
+    try std.testing.expectEqualStrings("• Loading skills (1s)", frameOwnedActivityProjection(&buf, &shell, prompt, null).turn_thinking.label);
+    prompt.shown_wait = null;
+    prompt.wait_pending = true;
+    try std.testing.expectEqualStrings("•", frameOwnedActivityProjection(&buf, &shell, prompt, null).turn_thinking.label);
+    // A status the last turn left, the last words still being written, and a subagent wait keep the row.
+    var status = ctx;
+    status.activity = .{ .turn_thinking = .{ .label = "⚠ Blocked by the content filter", .tone = .danger } };
+    try std.testing.expectEqualStrings("⚠ Blocked by the content filter", frameOwnedActivityProjection(&buf, &shell, status, null).turn_thinking.label);
+    var writing = ctx;
+    writing.writing_response = true;
+    try std.testing.expect(backgroundWaitRow(writing) == null);
+    var subagents = ctx;
+    subagents.subagent_wait = "• waiting on 1 subagent · ↓ to view";
+    try std.testing.expectEqualStrings("• waiting on 1 subagent · ↓ to view", frameOwnedActivityProjection(&buf, &shell, subagents, null).turn_thinking.label);
+    // A question takes the footer.
+    var question = ctx;
+    question.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
+    try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, question, null) == .none);
+    // With no server connecting, the row is empty.
+    ctx.background_wait = null;
+    try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, ctx, null) == .none);
+    try std.testing.expect(!waitHoldsRow(ctx));
 }
 
 test "frame-owned activity renders the thinking elapsed counter from the frame clock" {

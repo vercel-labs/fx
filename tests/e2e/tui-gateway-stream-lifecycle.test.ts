@@ -55,6 +55,7 @@ import {
   tmuxAvailable,
   turnSettled,
   shellQuote,
+  rethrowUnlessNothingFound,
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
@@ -1542,8 +1543,12 @@ async function waitForOnlyChildPid(
     try {
       output = execFileSync("pgrep", ["-P", String(parentPid)], {
         encoding: "utf8",
+        timeout: 10_000,
       }).trim();
-    } catch {}
+    } catch (error) {
+      // pgrep exits 1 for no child; any other failure throws.
+      rethrowUnlessNothingFound(error, `pgrep -P ${parentPid}`);
+    }
     const pids = output
       .split(/\s+/)
       .filter(Boolean)
@@ -4863,12 +4868,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         TIMEOUT,
       );
       await session!.sendInterruptEscapePair(TIMEOUT);
-      await session!.waitForText("What can fx do differently?", TIMEOUT);
+      await session!.waitForText("▪ Cancelled", TIMEOUT);
       await session!.waitForComposer(TIMEOUT);
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests).toHaveLength(3);
-      expect(scrollback).toContain("What can fx do differently?");
+      // The cancel stopped a wait for the gateway, not fx's work.
+      expect(scrollback).not.toContain("What can fx do differently?");
       expect(scrollback).not.toContain("⊘ Cancelled");
       expect(scrollback).not.toContain("Cancelling");
       expect(scrollback).not.toContain("Request failed: ModelError");
@@ -11973,4 +11979,68 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
       sample: "",
     });
   }
+}, 60_000);
+
+// AI Gateway runs its own searches, so one reply streams the searches, their
+// results, and then the whole answer. Rows after a live search row stay out
+// of terminal history, so each search row must end when its result streams
+// in: otherwise the answer rows that scroll off the top show nowhere until
+// the reply ends (FXC-3544).
+test.skipIf(!tmuxAvailable())("an answer streamed after provider-run searches reaches scrollback while the reply streams", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-scrollback-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  const answerLines = Array.from({ length: 40 }, (_, i) => `ANSWER_LINE_${String(i).padStart(2, "0")} comparing throughput and latency.`);
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const encoder = new TextEncoder();
+  const frame = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Provider search title");
+    return new Response(new ReadableStream({
+      async start(controller) {
+        controller.enqueue(frame({ type: "text-delta", id: "intro", delta: "SEARCH_INTRO I will search recent benchmarks.\n" }));
+        for (let i = 0; i < 3; i++) {
+          const id = `provider_search_${i}`, input = { query: `PROVIDER_QUERY_${i}` };
+          controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
+          controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
+          controller.enqueue(frame({ type: "tool-input-end", id }));
+          controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
+          controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: `result ${i}`, url: `https://example.com/${i}` }] } }));
+        }
+        for (const line of answerLines) controller.enqueue(frame({ type: "text-delta", id: "answer", delta: `${line}\n` }));
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_ANSWER\n" }));
+        await released;
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "ANSWER_DONE\n" }));
+        controller.enqueue(frame({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } }));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 100, height: 24, isolated: true,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-provider-search", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+    },
+  });
+  try {
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("what are the fastest vector databases?");
+    await session.waitForText("HELD_AFTER_ANSWER", TIMEOUT);
+    const midReply = await session.captureFullScrollback();
+    const expected = ["SEARCH_INTRO", "Searched the web · 3 queries", "PROVIDER_QUERY_0", ...answerLines.map((line) => line.slice(0, 14))];
+    expect(expected.filter((text) => !midReply.includes(text))).toEqual([]);
+    expect(midReply).not.toContain("Searching the web");
+  } finally {
+    release();
+  }
+  await session.waitForReplyAndTurnEnd("ANSWER_DONE", TIMEOUT);
+  const scrollback = await session.captureFullScrollback();
+  expect(scrollback.split("Searched the web · 3 queries").length - 1).toBe(1);
+  expect(scrollback.split("PROVIDER_QUERY_0").length - 1).toBe(1);
 }, 60_000);

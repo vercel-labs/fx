@@ -1011,6 +1011,7 @@ pub const RequestRecovery = struct {
         if (types.RouteRecoveryStatus.fromRecovery(status, recovery.currentTry(&self.state))) |converted| {
             var shown = converted;
             shown.failure = self.last_failure;
+            shown.own_resend = shown.kind == .retrying and self.own_resend != null;
             self.recovery_shown = true;
             self.host_showing = true;
             defer self.saveStatusLocked(shown);

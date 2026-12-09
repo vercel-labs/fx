@@ -28,11 +28,15 @@ pub const Name = enum {
     loading_skills,
     /// The first model-list load before the first request.
     loading_models,
+    /// MCP servers that fx connects in the background, as at launch. Its
+    /// words count them (`Wait.count`).
+    connecting_mcp,
     /// The reload of a changed MCP config a prompt waits for before its
     /// turn starts.
     loading_mcp_config,
 
-    /// The words the activity row shows for this wait.
+    /// The words the activity row shows for this wait. A wait that counts
+    /// what it waits for adds the count (`Wait.writeWords`).
     pub fn words(name: Name) []const u8 {
         return switch (name) {
             .starting_turn => "Starting",
@@ -43,6 +47,7 @@ pub const Name = enum {
             .checking_token_pass => "Checking Token Pass",
             .loading_skills => "Loading skills",
             .loading_models => "Loading models",
+            .connecting_mcp => "Connecting MCP servers",
             .loading_mcp_config => "Loading MCP config",
         };
     }
@@ -51,7 +56,31 @@ pub const Name = enum {
 pub const Wait = struct {
     name: Name,
     started_ms: i64,
+    /// How many things it waits for, for a name whose words count them:
+    /// the servers `connecting_mcp` connects. 0 for every other name.
+    count: u16 = 0,
+
+    /// The words the activity row shows: the name's words, with the count
+    /// where they have one, such as "Connecting 1 MCP server" or
+    /// "Connecting 3 MCP servers".
+    pub fn writeWords(self: Wait, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self.name) {
+            .connecting_mcp => try out.print("Connecting {d} MCP server{s}", .{ self.count, if (self.count == 1) "" else "s" }),
+            else => try out.writeAll(self.name.words()),
+        }
+    }
 };
+
+/// The wait an owner is in while `count` things of `name` wait: none at 0.
+/// The same wait goes on with the new count and keeps its start; a new one
+/// starts at `since_ms`, when the owner began them.
+pub fn counting(current: ?Wait, name: Name, count: u16, since_ms: i64) ?Wait {
+    if (count == 0) return null;
+    if (current) |wait| {
+        if (wait.name == name) return .{ .name = name, .started_ms = wait.started_ms, .count = count };
+    }
+    return .{ .name = name, .started_ms = since_ms, .count = count };
+}
 
 /// The wait an owner is in after it notes `name` at `now_ms`: the same
 /// wait keeps the time it started, and another wait starts now.
@@ -217,6 +246,37 @@ test "every wait has fixed words in sentence case" {
     try std.testing.expectEqualStrings("Starting", Name.starting_turn.words());
     try std.testing.expectEqualStrings("Switching provider", Name.switching_provider.words());
     try std.testing.expectEqualStrings("Switching team", Name.switching_team.words());
+    try std.testing.expectEqualStrings("Connecting MCP servers", Name.connecting_mcp.words());
+}
+
+fn expectWords(expected: []const u8, wait: Wait) !void {
+    var buf: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    try wait.writeWords(&out);
+    try std.testing.expectEqualStrings(expected, out.buffered());
+}
+
+test "the MCP wait counts the servers it connects, one server and several" {
+    try expectWords("Connecting 1 MCP server", .{ .name = .connecting_mcp, .started_ms = 0, .count = 1 });
+    try expectWords("Connecting 2 MCP servers", .{ .name = .connecting_mcp, .started_ms = 0, .count = 2 });
+    try expectWords("Connecting 12 MCP servers", .{ .name = .connecting_mcp, .started_ms = 0, .count = 12 });
+    // Every other wait says its fixed words.
+    for (std.enums.values(Name)) |name| {
+        if (name == .connecting_mcp) continue;
+        try expectWords(name.words(), .{ .name = name, .started_ms = 0 });
+    }
+}
+
+test "a counted wait keeps its start while its count changes, and ends at none" {
+    const three = counting(null, .connecting_mcp, 3, 1_000);
+    try std.testing.expectEqual(@as(?Wait, .{ .name = .connecting_mcp, .started_ms = 1_000, .count = 3 }), three);
+    // One server connected: the same wait, one fewer.
+    const two = counting(three, .connecting_mcp, 2, 5_000);
+    try std.testing.expectEqual(@as(?Wait, .{ .name = .connecting_mcp, .started_ms = 1_000, .count = 2 }), two);
+    // The last one connected, failed, or went idle: no wait.
+    try std.testing.expectEqual(@as(?Wait, null), counting(two, .connecting_mcp, 0, 6_000));
+    // One that connects again later is a new wait, from when it began.
+    try std.testing.expectEqual(@as(?Wait, .{ .name = .connecting_mcp, .started_ms = 9_000, .count = 1 }), counting(null, .connecting_mcp, 1, 9_000));
 }
 
 test "a turn waits to start from its begin until its first request, and not after it ends" {

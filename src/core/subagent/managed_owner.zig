@@ -223,8 +223,8 @@ pub const WorkEnd = struct {
     }
 
     /// How many of the parent's messages a work that never began carried: 0
-    /// for a continuation of a turn the upgrade restart stopped, which
-    /// carries none.
+    /// for a continuation of a turn that fx's restart or close stopped,
+    /// which carries none.
     pub fn startMessages(self: *const WorkEnd) usize {
         return self.end.unrun_messages orelse 1;
     }

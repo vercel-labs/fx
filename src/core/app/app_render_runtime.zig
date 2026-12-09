@@ -6,7 +6,6 @@ const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const composer_menu = @import("composer_menu.zig");
-const ComposerMenu = composer_menu.ComposerMenu;
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -891,10 +890,7 @@ pub fn Runtime(comptime App: type) type {
             const file_anchor = if (file_query) |fq| fq.at_offset else 0;
             const file_selection = if (file_view.receipt) |receipt| receipt.selected else null;
             const file_status: ?[]const u8 = switch (file_view.status) {
-                .unavailable => if (app.input_runtime.picker.file_completion.indexed)
-                    "Files unavailable. tab to retry; esc to dismiss."
-                else
-                    "Directory unavailable. tab to retry; esc to dismiss.",
+                .unavailable => app.input_runtime.picker.file_completion.unavailableNotice(),
                 .stale => "Selection unavailable. navigate to choose; tab to retry.",
                 .loading, .ready, .empty => null,
             };
@@ -993,6 +989,8 @@ pub fn Runtime(comptime App: type) type {
                 .pending_prompt_activity = pendingPromptActivityVisible(app),
                 .shown_wait = wait.shown(&waits, now_ms),
                 .wait_pending = wait.shown(&waits, now_ms) == null and wait.oldest(&waits) != null,
+                // Only once it lasts the grace: it keeps no row of its own before.
+                .background_wait = wait.shown(&.{backgroundWait(app)}, now_ms),
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
                 // A launch credential still loading must not flash "run /login".
@@ -2426,11 +2424,6 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn modelMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "model_cache")) return app.model_cache.menu.active;
-            return false;
-        }
-
         fn agentsMenuActive(app: *const App) bool {
             if (comptime !@hasField(App, "instances")) return false;
             return app.instances.agents_menu.open;
@@ -2463,35 +2456,13 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        fn settingsMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "input_runtime")) return app.input_runtime.settings_menu.active;
-            return false;
-        }
-
-        fn catalogMenuActive(app: *const App) bool {
-            return modelMenuActive(app) and !settingsMenuActive(app);
-        }
-
         /// Whether the footer shows a menu that a frame redraws after an
-        /// approval's screen and that closes the full transcript: a menu
-        /// that holds the composer (`menuTakesFrame`), a `$` skill list on
-        /// screen, or the fork menu.
+        /// approval's screen and that closes the full transcript: any menu
+        /// that holds the composer, a `$` skill list on screen, or the fork
+        /// menu.
         pub fn footerMenuTakesFrame(app: *const App, agent: *const AppAgent) bool {
-            if (composer_menu.Menus(App).active(app, agent)) |menu| {
-                if (menuTakesFrame(menu)) return true;
-            }
+            if (composer_menu.Menus(App).active(app, agent) != null) return true;
             return skillsMenuActive(app) or forkMenuActive(app, agent);
-        }
-
-        /// The menus that hold the composer and take the frame from the full
-        /// transcript. `/usage` and `/mcp` were never in this list, so the
-        /// full transcript stays open over them and the footer is not redrawn
-        /// for them after an approval's screen; they keep that here.
-        pub fn menuTakesFrame(menu: ComposerMenu) bool {
-            return switch (menu) {
-                .agents, .settings, .model, .help, .effort, .skills, .sessions => true,
-                .usage, .mcp => false,
-            };
         }
 
         /// Whether a menu, panel, or picker is open, so an auto-restart waits:
@@ -2540,6 +2511,14 @@ pub fn Runtime(comptime App: type) type {
             activeRenderRequests(app).request(reason);
         }
 
+        /// fx's own wait that no agent holds: the MCP servers it connects in
+        /// the background (`app_mcp_runtime.State.connectingWait`). The
+        /// activity row shows it only when nothing else takes the row.
+        pub fn backgroundWait(app: *App) ?wait.Wait {
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@FieldType(App, "mcp"), "connectingWait")) return null;
+            return app.mcp.connectingWait();
+        }
+
         pub fn eventLoopCallbacks(app: *App) event_loop.EventLoopCallbacks {
             return .{
                 .ctx = @ptrCast(app),
@@ -2550,6 +2529,7 @@ pub fn Runtime(comptime App: type) type {
                 .commit_frame = App.loopCommitFrame,
                 .poll_timeout_ms = if (comptime @hasDecl(App, "loopPollTimeoutMs")) App.loopPollTimeoutMs else null,
                 .owed_output_handle = if (comptime @hasDecl(App, "loopOwedOutputHandle")) App.loopOwedOutputHandle else null,
+                .collected_delivery_ended = if (comptime @hasDecl(App, "loopCollectedDeliveryEnded")) App.loopCollectedDeliveryEnded else null,
             };
         }
     };

@@ -387,6 +387,37 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
+  test.skipIf(!tmuxAvailable())("a message sent while a rate-limited request waits goes with that request's next try, after its wait", async () => {
+    const limited = new Response(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "slow down" } }), {
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "3" },
+    });
+    const env = setup([limited, textReply("Answered with the message.", 90, 4, genId(12))]);
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
+      await session.sendText("Try the limited route");
+      await session.waitForText("Rate limited · retrying in", TIMEOUT);
+      await session.sendText("STEER_DURING_WAIT");
+      await session.waitForPane((pane) => pane.includes("Answered with the message.") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
+      // One wait, one resend: the message went with fx's own try 2, after
+      // the gateway's wait, not as a new request at once.
+      expect(env.gateway.requests).toHaveLength(2);
+      expect(env.gateway.requests[0]!.body).not.toContain("STEER_DURING_WAIT");
+      expect(env.gateway.requests[1]!.body.split("STEER_DURING_WAIT")).toHaveLength(2);
+      const rows = await fullDetail(session);
+      expectInOrder(rows, [
+        ["┃ Try the limited route"],
+        ["Rate limited · retrying (try 2)"],
+        ["Answered with the message."],
+        [MODEL, "recovered on try 2", genId(12)],
+      ]);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
   test.skipIf(!tmuxAvailable())("Esc in a retry's wait shows the failed call as an error above the turn's end, live and after a resume", async () => {
     const unavailable = new Response(JSON.stringify({ error: { message: "upstream busy" } }), {
       status: 503,
@@ -399,13 +430,19 @@ describe("Ctrl+O full detail", () => {
       await session.sendText("Wait, then stop");
       await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
+      // The person stopped a wait for the gateway, not fx's work, so the
+      // turn's end asks nothing.
+      const screen = await session.captureFullScrollback();
+      expect(screen).not.toContain("What can fx do differently?");
       const live = await fullDetail(session);
       expectInOrder(live, [["┃ Wait, then stop"], ["Error ·", "unavailable"], ["▪ Cancelled"]]);
       expect(live.some((row) => row.includes("retrying (try"))).toBe(false);
       await session.kill();
       session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
+      expect(await session.captureFullScrollback()).not.toContain("What can fx do differently?");
       expect(turnEndRows(await fullDetail(session))).toEqual(turnEndRows(live));
     } finally {
       await session?.kill();
@@ -427,7 +464,7 @@ describe("Ctrl+O full detail", () => {
       await session.waitForText("press Esc and rephrase", TIMEOUT);
       // At fx's question, one Esc ends the turn.
       await session.sendKeys("Escape");
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       const live = await fullDetail(session);
       expectInOrder(live, [
@@ -463,7 +500,7 @@ describe("Ctrl+O full detail", () => {
       await session.sendText("Wait, then stop");
       await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");
       await session.waitForText(/^skills\s/m, TIMEOUT);

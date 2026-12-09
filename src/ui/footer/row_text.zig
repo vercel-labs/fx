@@ -285,14 +285,15 @@ test "a single line's measured width matches the drawn text" {
     }
 }
 
-/// A dim label, then its value from `value_col`; both untrusted text.
-pub fn composeFactRow(alloc: Allocator, label: []const u8, value: []const u8, width: u16, value_col: usize, value_style: []const u8) !std.ArrayList(u8) {
+/// A dim label after `indent`, then its value from `value_col`; both
+/// untrusted text.
+pub fn composeFactRow(alloc: Allocator, label: []const u8, value: []const u8, width: u16, value_col: usize, value_style: []const u8, indent: usize) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     try row.appendSlice(alloc, ui_render.dim_style);
-    if (width > 4) try row.appendSlice(alloc, "  ");
+    if (width > 4) try row.appendNTimes(alloc, ' ', indent);
     const col = @min(value_col, width);
-    try appendTerminalSafeSingleLine(alloc, &row, label, col -| 2);
+    try appendTerminalSafeSingleLine(alloc, &row, label, col -| indent);
     try appendSpacesToColumn(alloc, &row, col);
     try row.appendSlice(alloc, ui_render.reset_style);
     try row.appendSlice(alloc, value_style);

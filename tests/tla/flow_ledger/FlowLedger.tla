@@ -110,6 +110,15 @@
 \*                                holds the rows the cut frame planned, and
 \*                                appends the rows after them below it before
 \*                                it repaints the band.
+\*   "mutant_rewrite_trusted"     after a live row was replaced (LiveReplace)
+\*                                while the screen still shows its old
+\*                                version, the frame after a cut trusts the
+\*                                rows on screen by their identity alone, as
+\*                                if the rewrite were on screen
+\*                                (`flow_materialized` and `ScreenTop` in
+\*                                `src/ui/transcript/runtime.zig`): it does
+\*                                not send them again, so the old version
+\*                                scrolls into scrollback.
 \*   "mutant_defer_forever"       after the transcript area gets shorter while
 \*                                fx recovers (AreaShrink), the recovery waits
 \*                                for a view its progress can reach: each frame
@@ -149,6 +158,23 @@
 \* frames, so a key waits for at most one frame, and a frame writes at most
 \* one slice plus a screen (L8). The other configs keep Keys = FALSE, so their
 \* state spaces do not grow.
+\*
+\* Launch: fx asks the terminal where the cursor is, so its first row is the
+\* row below the shell's text (`launch_cursor.zig`, read before the first
+\* frame in `app_lifecycle.finishLaunchViewport`). Without the answer fx
+\* puts its first row at the footer row, so the blank rows between the
+\* shell's text and that row count as the shell's and scroll into
+\* scrollback above fx (`invented`). Only these variants model the launch;
+\* the others start with it settled, so their state spaces do not grow:
+\*   "launch_design"        waits for the answer until cursor_reply_deadline_ms
+\*                          after the query, so a late answer (LateCursorReply)
+\*                          is still read; only a terminal that never answers
+\*                          leaves fx to guess, and fx traces it.
+\*   "launch_main"          the code before it: fx stopped waiting 100 ms
+\*                          after a query it sent late, guessed, and traced
+\*                          nothing.
+\*   "mutant_launch_silent" waits as the design does, but guesses without
+\*                          the trace.
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS H, S, P, K, MaxLive, MaxVer, MaxGen, MaxChanges, MaxResets, Variant, Keys, Take
@@ -194,22 +220,31 @@ VARIABLES
                 \* "lost_as_progress" and "stale_as_progress".
                 \* Every paint sets it (`ScreenTop` in
                 \* `src/ui/transcript/runtime.zig`).
-    grown       \* the area grew back after a deferred paint
+    grown,      \* the area grew back after a deferred paint
+    launch,     \* "asking" until fx reads the cursor answer, then "known" or "guessed"
+    invented,   \* blank rows above fx's first row that fx counts as the shell's
+    answered,   \* the terminal answered within cursor_reply_deadline_ms
+    traced      \* fx traced `launch_cursor_unknown`
 
 vars == <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
           gen, alt, framed, written, prepared, resets, changes, idle, phase, key, keyWork,
-          recovering, liveSincePartial, behind, resetting, cut, base, shrunk, screenTop, grown>>
+          recovering, liveSincePartial, behind, resetting, cut, base, shrunk, screenTop, grown,
+          launch, invented, answered, traced>>
 keyVars == <<key, keyWork>>
 recoveryVars == <<recovering, liveSincePartial, behind, resetting, cut, base, shrunk, screenTop, grown>>
+launchVars == <<launch, invented, answered, traced>>
 
 Blank == <<"blank">>
 \* A row a busy terminal took only part of.
 Damaged == <<"x">>
 Min(a, b) == IF a < b THEN a ELSE b
 Max(a, b) == IF a > b THEN a ELSE b
+LaunchModeled == Variant \in {"launch_main", "launch_design", "mutant_launch_silent"}
 
 PreRow(i) == <<"p", i>>
-PreSeq == IF preLost THEN <<>> ELSE [i \in 1..P |-> PreRow(i)]
+\* The rows fx counts as the shell's: its text, then any blank rows fx
+\* invented below it at launch.
+PreSeq == IF preLost THEN <<>> ELSE [i \in 1..P |-> PreRow(i)] \o [i \in 1..invented |-> Blank]
 History == [i \in 1..H |-> <<"h", gen, i>>]
 LiveRows == [j \in 1..Len(live) |-> <<"l", gen, j, live[j]>>]
 CardSeq == IF card THEN <<<<"c", gen>>>> ELSE <<>>
@@ -293,6 +328,10 @@ Init ==
     /\ shrunk = FALSE
     /\ screenTop = "progress"
     /\ grown = FALSE
+    /\ launch = IF LaunchModeled THEN "asking" ELSE "known"
+    /\ invented = 0
+    /\ answered = FALSE
+    /\ traced = FALSE
 
 \* A frame moves the debt: in the design whenever rows are owed. Only a
 \* planted bug clears `paced`: the pacing flag, or a debt the anchor does
@@ -452,6 +491,14 @@ OnScreenRun(scr, p, rows, n) ==
     IF n >= Len(rows) \/ p + n + 1 > S THEN n
     ELSE IF scr[p + n + 1] = rows[n + 1] THEN OnScreenRun(scr, p, rows, n + 1) ELSE n
 
+\* As OnScreenRun, but a row counts as shown when the screen holds any
+\* version of it (mutant_rewrite_trusted only).
+RECURSIVE OnScreenIdRun(_, _, _, _)
+OnScreenIdRun(scr, p, rows, n) ==
+    IF n >= Len(rows) \/ p + n + 1 > S THEN n
+    ELSE IF SubSeq(scr[p + n + 1], 1, Min(3, Len(scr[p + n + 1]))) = SubSeq(rows[n + 1], 1, Min(3, Len(rows[n + 1])))
+        THEN OnScreenIdRun(scr, p, rows, n + 1) ELSE n
+
 \* The first row below the shell rows `p` where `scr` differs from `view`,
 \* the view of its S - p rows, or S + 1.
 FirstDiff(scr, p, view) ==
@@ -486,11 +533,17 @@ BusyFrame ==
            from == IF recovering /\ Variant \in {"main_retry", "mutant_resume_at_base"}
                    THEN base ELSE ledger
            pastCut == recovering /\ Variant = "mutant_append_past_cut"
+           rewriteTrusted == recovering /\ Variant = "mutant_rewrite_trusted"
            start == IF pastCut THEN S + 1 ELSE pres + 1
        IN
        \E slice \in {SubSeq(ViewFlow, from + 1, Min(Len(ViewFlow), ledger + pub + S))}:
-       \E skip \in {IF wholeBand THEN 0 ELSE OnScreenRun(screen, pres, slice, 0)}:
-       \E rows \in {IF pastCut THEN SubSeq(slice, S - pres + 1, Len(slice)) ELSE slice}:
+       \E skip \in {IF wholeBand THEN 0
+                     ELSE IF rewriteTrusted THEN OnScreenIdRun(screen, pres, slice, 0)
+                     ELSE OnScreenRun(screen, pres, slice, 0)}:
+       \* The leading rows fx does not send again stay as the screen shows them.
+       \E rows \in {IF pastCut THEN SubSeq(slice, S - pres + 1, Len(slice))
+                     ELSE IF rewriteTrusted THEN [i \in 1..Len(slice) |-> IF i <= skip THEN screen[pres + i] ELSE slice[i]]
+                     ELSE slice}:
        \E full \in {Write(screen, sb, start, rows)}:
        \E fullP \in {Max(0, pres - (Len(full[2]) - Len(sb)))}:
        \E view \in {Viewport(S - fullP)}:
@@ -823,19 +876,65 @@ Quit == phase = "run" /\ phase' = "quit"
                    gen, alt, framed, written, prepared, resets, changes, idle>> /\ UNCHANGED keyVars
     /\ UNCHANGED recoveryVars
 
-Next == Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
+\* Launch. fx's first row goes where the terminal's answer puts it: the
+\* row below the shell's text. Without an answer, fx puts it at the footer
+\* row, the content bottom (here the screen's last row), and every blank row
+\* between the shell's text and it counts as the shell's.
+Guess(trace) ==
+    /\ launch' = "guessed"
+    /\ pres' = Max(P, S - 1)
+    /\ invented' = Max(0, S - 1 - P)
+    /\ traced' = trace
+
+OthersUnchanged == UNCHANGED <<screen, sb, preLost, ledger, live, liveFinal, card, prepLive, paced,
+                               gen, alt, framed, written, prepared, resets, changes, idle, phase>>
+                   /\ UNCHANGED keyVars /\ UNCHANGED recoveryVars
+
+\* The terminal answers at once.
+CursorReply ==
+    /\ launch = "asking"
+    /\ launch' = "known" /\ answered' = TRUE
+    /\ UNCHANGED <<pres, invented, traced>> /\ OthersUnchanged
+
+\* The answer comes after the 100 ms fx used to wait, but within
+\* cursor_reply_deadline_ms of the query. The design still waits for it;
+\* main had stopped waiting and guessed, silently.
+LateCursorReply ==
+    /\ launch = "asking"
+    /\ answered' = TRUE
+    /\ IF Variant = "launch_main"
+       THEN Guess(FALSE)
+       ELSE launch' = "known" /\ UNCHANGED <<pres, invented, traced>>
+    /\ OthersUnchanged
+
+\* No answer within cursor_reply_deadline_ms, as from a terminal that
+\* ignores the query: fx guesses, and the design traces it.
+NoCursorReply ==
+    /\ launch = "asking"
+    /\ answered' = FALSE
+    /\ Guess(Variant = "launch_design")
+    /\ OthersUnchanged
+
+LaunchStep == CursorReply \/ LateCursorReply \/ NoCursorReply
+
+\* Every other step waits until fx knows where its rows begin: the first
+\* frame needs it.
+Settled(A) == launch # "asking" /\ A /\ UNCHANGED launchVars
+
+Next == LaunchStep \/ Settled(Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
      \/ SourceRewrite \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled \/ Quit
-     \/ ResizeCut \/ ResetResend \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering
+     \/ ResizeCut \/ ResetResend \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
 
 \* Quit and ResizeCut, which end fx, are left out of the fair spec, so
 \* liveness reads "while fx runs".
-FairNext == Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
+FairNext == LaunchStep \/ Settled(Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
      \/ SourceRewrite \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled
-     \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering
+     \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
 
 Spec == Init /\ [][Next]_vars
-FairSpec == Init /\ [][FairNext]_vars /\ SF_vars(Frame) /\ WF_vars(CtrlOClose)
-    /\ WF_vars(LiveFinalize) /\ WF_vars(Adopt) /\ WF_vars(KeyHandled)
+FairSpec == Init /\ [][FairNext]_vars /\ SF_vars(Settled(Frame)) /\ WF_vars(Settled(CtrlOClose))
+    /\ WF_vars(Settled(LiveFinalize)) /\ WF_vars(Settled(Adopt)) /\ WF_vars(Settled(KeyHandled))
+    /\ WF_vars(LaunchStep)
 
 ----------------------------------------------------------------------------
 \* L1: scrollback holds the shell rows, then the flow from its first row, in
@@ -879,7 +978,14 @@ CutRepaired == cut ~> ~cut
 \* a screen of rows written.
 KeyWaitsForOneSlice == key => keyWork <= K + S
 
+\* L10: fx never writes a row it did not mean. Blank rows count as the
+\* shell's only when the terminal did not answer within
+\* cursor_reply_deadline_ms, and then fx traced `launch_cursor_unknown`.
+NoInventedRows == invented > 0 => (~answered /\ traced)
+
 TypeOK == /\ ledger \in Nat /\ pres \in 0..S /\ Len(screen) = S /\ prepLive \in Nat
+          /\ launch \in {"asking", "known", "guessed"} /\ invented \in Nat
+          /\ answered \in BOOLEAN /\ traced \in BOOLEAN
           /\ key \in BOOLEAN /\ keyWork \in Nat
           /\ recovering \in BOOLEAN /\ liveSincePartial \in BOOLEAN /\ behind \in BOOLEAN
           /\ resetting \in BOOLEAN /\ cut \in BOOLEAN /\ base \in Nat /\ shrunk \in BOOLEAN

@@ -13,6 +13,7 @@ const types = @import("../core/shared/types.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
 const frame_layout = @import("render_engine/frame_layout.zig");
 const cursor_probe = @import("terminal/cursor_probe.zig");
+pub const launch_cursor = @import("terminal/launch_cursor.zig");
 const resize_runtime = @import("resize_runtime.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
@@ -194,7 +195,7 @@ pub const TerminalState = struct {
     pub fn disableRawMode(self: *TerminalState) void {
         if (!self.raw_enabled) return;
         if (comptime builtin.target.os.tag != .wasi) {
-            io_mod.tcsetattr(self.stdin_fd, .FLUSH, self.original_termios) catch {};
+            io_mod.setTerminalMode(self.stdin_fd, self.original_termios) catch {};
         }
         self.raw_enabled = false;
     }
@@ -246,6 +247,9 @@ pub const TerminalState = struct {
             ui_terminal.queryLayout(self.stdin_fd, footer_rows);
     }
 
+    /// Where the cursor is, for `fx ask`'s output, which waits for the
+    /// answer at most 100 ms after the query. The interactive launch asks
+    /// with `askLaunchCursor` instead.
     pub fn queryCursorPosition(self: TerminalState) !CursorPosition {
         if (comptime builtin.target.os.tag == .wasi) {
             // JavaScript hosts provide a fresh terminal surface rather than an
@@ -255,6 +259,45 @@ pub const TerminalState = struct {
         var stdout_file = std.Io.File.stdout();
         try stdout_file.writeStreamingAll(io_mod.getIo(), "\x1b[6n");
         return self.readCursorPositionUntilDeadline(io_mod.milliTimestamp() + 100);
+    }
+
+    /// Sends the launch cursor query (`launch_cursor.zig`) through the one
+    /// tty writer. A JavaScript host shows a fresh terminal with no rows of
+    /// its own above fx, so fx starts at the top without asking.
+    pub fn askLaunchCursor(self: TerminalState, launch: *launch_cursor.LaunchCursor) !void {
+        if (comptime builtin.target.os.tag == .wasi) return launch.noteFreshSurface();
+        const query = self.cursorQueryBytes(.ansi_tagged);
+        if (self.writeThroughShell(query)) |written| {
+            try written;
+        } else {
+            var stdout_file = std.Io.File.stdout();
+            try stdout_file.writeStreamingAll(io_mod.getIo(), query);
+        }
+        launch.noteAsked(io_mod.milliTimestamp());
+    }
+
+    /// Reads the launch cursor answer until it comes whole or its deadline
+    /// passes. Past the deadline, bytes that already wait are still read: an
+    /// answer that came in time was only read late. A resize wake does not
+    /// end the wait. When no byte waits, the bytes read so far end a
+    /// delivery (`LaunchCursor.endDelivery`), as in the input loop.
+    pub fn awaitLaunchCursorAnswer(self: TerminalState, launch: *launch_cursor.LaunchCursor) void {
+        while (launch.waiting()) {
+            if (!launch.canTakeByte()) return launch.giveUp(.hold_full);
+            const ready = self.pollInput(0) catch return launch.giveUp(.terminal_closed);
+            if (!ready.readable and !ready.closed()) launch.endDelivery();
+            const remaining_ms = launch.remainingMs(io_mod.milliTimestamp());
+            const poll = if (ready.readable or ready.closed()) ready else self.pollInput(remaining_ms) catch return launch.giveUp(.terminal_closed);
+            if (poll.closed()) return launch.giveUp(.terminal_closed);
+            if (!poll.readable) {
+                if (remaining_ms == 0) return launch.giveUp(.no_answer);
+                continue;
+            }
+            var byte: [1]u8 = undefined;
+            const n = self.read(&byte) catch return launch.giveUp(.terminal_closed);
+            if (n == 0) return launch.giveUp(.terminal_closed);
+            launch.feed(byte[0]);
+        }
     }
 
     fn readCursorPositionUntilDeadline(self: TerminalState, deadline_ms: i64) !CursorPosition {
@@ -313,9 +356,21 @@ pub const TerminalState = struct {
         self: TerminalState,
         protocol: cursor_probe.Protocol,
     ) !void {
-        if (self.writeThroughShell(cursor_probe.queryBytes(protocol))) |written| return written;
+        const query = self.cursorQueryBytes(protocol);
+        if (self.writeThroughShell(query)) |written| return written;
         var stdout_file = std.Io.File.stdout();
-        try stdout_file.writeStreamingAll(io_mod.getIo(), cursor_probe.queryBytes(protocol));
+        try stdout_file.writeStreamingAll(io_mod.getIo(), query);
+    }
+
+    /// The cursor query, inside a synchronized update only when the frames
+    /// use one: the shell's `sync_updates_enabled`, or the same environment
+    /// rule before there is a shell.
+    fn cursorQueryBytes(self: TerminalState, protocol: cursor_probe.Protocol) []const u8 {
+        const synchronized = if (self.tty_writer) |writer|
+            writer.shell.sync_updates_enabled
+        else
+            syncUpdatesEnabledForValues(io_mod.getenv("FX_SYNC_UPDATES"), io_mod.getenv("TERM"));
+        return cursor_probe.queryBytes(protocol, synchronized);
     }
 
     pub fn enableBracketedPaste(self: TerminalState, paste_events_enabled: bool) !void {
@@ -653,14 +708,11 @@ pub fn presentActiveToolCancelling(alloc: Allocator, shell: anytype) !bool {
     return shell.presentActiveToolCancelling(alloc);
 }
 
-pub fn writeTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics) !void {
-    if (comptime !@hasDecl(@TypeOf(shell.*), "writeTurnCancelling")) return;
-    try shell.writeTurnCancelling(alloc, metrics);
-}
+pub const CancelQuestion = transcript_runtime.CancelQuestion;
 
-pub fn finishTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics) !void {
-    if (comptime !@hasDecl(@TypeOf(shell.*), "finishTurnCancelling")) return;
-    try shell.finishTurnCancelling(alloc, metrics);
+pub fn writeTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics, question: CancelQuestion) !void {
+    if (comptime !@hasDecl(@TypeOf(shell.*), "writeTurnCancelling")) return;
+    try shell.writeTurnCancelling(alloc, metrics, question);
 }
 
 pub fn writeTurnCancellation(
@@ -668,10 +720,11 @@ pub fn writeTurnCancellation(
     shell: anytype,
     metrics: *Metrics,
     record: bool,
+    question: CancelQuestion,
 ) !void {
     const Shell = @TypeOf(shell.*);
     if (comptime !@hasDecl(Shell, "writeTurnCancellation")) return;
-    try shell.writeTurnCancellation(alloc, metrics, record);
+    try shell.writeTurnCancellation(alloc, metrics, record, question);
 }
 
 pub fn requestRedraw(
@@ -993,6 +1046,77 @@ test "the startup cursor query reads at most its buffer past its deadline" {
 
     if (terminal.readCursorPositionUntilDeadline(0)) |_| return error.TestUnexpectedResult else |_| {}
     try std.testing.expectEqual(@as(usize, noise.len - 64), testBytesLeft(stdin_pipe[0]));
+}
+
+test "the launch cursor wait reads an answer that waited past its deadline, and holds the keys before it" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    const bytes = "hi\x1b[12;1R\x1b[12;2R!";
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
+
+    var launch: launch_cursor.LaunchCursor = .{};
+    // Asked long ago: the deadline has passed.
+    launch.noteAsked(io_mod.milliTimestamp() - 10 * launch_cursor.cursor_reply_deadline_ms);
+    terminal.awaitLaunchCursorAnswer(&launch);
+    try std.testing.expectEqual(CursorPosition{ .row = 12, .col = 1 }, launch.position.?);
+    try std.testing.expectEqualStrings("hi", launch.heldBytes());
+    // The wait read nothing past the answer.
+    try std.testing.expectEqual(@as(usize, 1), testBytesLeft(stdin_pipe[0]));
+}
+
+test "the launch cursor wait ends at its deadline when no answer waits, and holds what came" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    const bytes = "k\x1b[12;1R";
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
+
+    var launch: launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(io_mod.milliTimestamp() - 10 * launch_cursor.cursor_reply_deadline_ms);
+    const started = io_mod.milliTimestamp();
+    terminal.awaitLaunchCursorAnswer(&launch);
+    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expect(launch.position == null);
+    try std.testing.expectEqual(launch_cursor.Miss.no_answer, launch.miss.?);
+    try std.testing.expectEqualStrings(bytes, launch.heldBytes());
+}
+
+test "the launch cursor wait keeps waiting across SIGWINCH until the answer arrives" {
+    if (comptime !supports_resize_signal) return error.SkipZigTest;
+
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer test_pty.closeTestFd(stdin_pipe[0]);
+    defer test_pty.closeTestFd(stdin_pipe[1]);
+
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    terminal.installResizeSignal(test_winch.handler);
+    defer {
+        terminal.uninstallResizeSignal();
+        closeWakePipe(&terminal.resize_wake_pipe);
+    }
+
+    const Peer = struct {
+        fn run(pid: std.c.pid_t, write_fd: std.posix.fd_t, wake_fd: std.posix.fd_t, seen: u32) void {
+            _ = std.c.kill(pid, std.posix.SIG.WINCH);
+            // The answer goes only after the wait took the wake, so the wake comes first.
+            if (!test_winch.awaitHandled(seen, test_winch.peer_wait_ms)) return;
+            if (!test_winch.awaitWakeDrained(wake_fd, test_winch.peer_wait_ms)) return;
+            const answer = "\x1b[12;1R\x1b[12;2R";
+            _ = std.c.write(write_fd, answer.ptr, answer.len);
+        }
+    };
+    var launch: launch_cursor.LaunchCursor = .{};
+    // The wait lasts poll_timeout_ms, as the other wake tests' does.
+    launch.noteAsked(io_mod.milliTimestamp() + test_winch.poll_timeout_ms - launch_cursor.cursor_reply_deadline_ms);
+    const pid = std.c.getpid();
+    var thread = try std.Thread.spawn(.{}, Peer.run, .{ pid, stdin_pipe[1], terminal.resize_wake_pipe[0], test_winch.count() });
+    defer thread.join();
+
+    terminal.awaitLaunchCursorAnswer(&launch);
+    try std.testing.expectEqual(@as(u16, 12), launch.position.?.row);
 }
 
 test "inputWaiting and peekInput see the bytes stdin holds without waiting" {
@@ -1412,9 +1536,40 @@ test "terminal queries and modes on a busy terminal go out after the bytes it st
     const wire = try alloc.alloc(u8, @intCast(len));
     defer alloc.free(wire);
     _ = try file.readPositionalAll(std.testing.io, wire, 0);
-    const expected = try std.mem.concat(alloc, u8, &.{ "\x18\x1b[0m", ui_terminal.theme_background_query_with_fence, cursor_probe.queryBytes(.ansi_tagged), ui_terminal.paste_events_disable_sequence });
+    const expected = try std.mem.concat(alloc, u8, &.{ "\x18\x1b[0m", ui_terminal.theme_background_query_with_fence, cursor_probe.queryBytes(.ansi_tagged, true), ui_terminal.paste_events_disable_sequence });
     defer alloc.free(expected);
     try std.testing.expectEqualStrings(expected, wire);
+}
+
+test "the launch and resize cursor queries follow the shell's synchronized update setting" {
+    const transcript_io = @import("transcript/io.zig");
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |synchronized| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+        defer file.close(io_mod.getIo());
+        var shell = transcript_runtime.TranscriptRuntime{ .stdout_file = file, .sync_updates_enabled = synchronized };
+        defer shell.deinit(alloc);
+        var tty = transcript_io.TestTty{ .file = file };
+        shell.test_tty = &tty;
+        var metrics: types.Metrics = .{};
+        var terminal = TerminalState{ .tty_writer = .{ .shell = &shell, .metrics = &metrics } };
+        var launch: launch_cursor.LaunchCursor = .{};
+
+        try terminal.askLaunchCursor(&launch);
+        try terminal.requestResizeCursorPosition(.ansi_tagged);
+
+        const len = try file.length(std.testing.io);
+        const wire = try alloc.alloc(u8, @intCast(len));
+        defer alloc.free(wire);
+        _ = try file.readPositionalAll(std.testing.io, wire, 0);
+        const query = cursor_probe.queryBytes(.ansi_tagged, synchronized);
+        const expected = try std.mem.concat(alloc, u8, &.{ query, query });
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, wire);
+        try std.testing.expectEqual(synchronized, std.mem.find(u8, wire, "\x1b[?2026h") != null);
+    }
 }
 
 test "a terminal title a busy terminal cannot take gives way to the newer one" {

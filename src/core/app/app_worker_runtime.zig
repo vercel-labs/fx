@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const session_notices = @import("../session/session.zig");
 const agents = @import("../agents/agents.zig");
+const wait_mod = @import("../wait/wait.zig");
 const question_ui = @import("../../ui/footer/question_ui.zig");
 const credentials = @import("../auth/credentials.zig");
 const activity_status = @import("../output/activity_status.zig");
@@ -1249,7 +1250,8 @@ pub fn Runtime(comptime App: type) type {
                     _ = try app.shell.presentActiveToolCancellation(app.alloc);
                 },
                 .line => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "finishTurnCancelling")) {
-                    try app.shell.finishTurnCancelling(app.alloc, &app.metrics);
+                    const question: transcript_runtime.CancelQuestion = if (notice.asks) .ask else .none;
+                    try app.shell.finishTurnCancelling(app.alloc, &app.metrics, question);
                 },
                 .question => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "replaceTrailingTranscriptLine") and
                     @hasDecl(App, "appendReplaceableTranscriptLineClassified"))
@@ -1331,10 +1333,15 @@ pub fn Runtime(comptime App: type) type {
         /// its wait changes, and on its beat, so the row shows once the wait
         /// lasts, its seconds count, and its bullet blinks, with no frame in
         /// between (`requestWaitRowDue`). Reads the same waits as the row
-        /// (`agents.waitsOf`).
+        /// (`agents.waitsOf`): the agent's own, else, while no turn runs,
+        /// fx's own background wait, such as MCP servers connecting
+        /// (`app_render_runtime.Runtime.backgroundWait`).
         fn advanceWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
             if (offScreen(app, agent)) return false;
-            return app.shell.render_requests.requestWaitRowDue(&agents.waitsOf(agent), now_ms);
+            const waits = agents.waitsOf(agent);
+            if (wait_mod.oldest(&waits) != null or agent.stream.active) return app.shell.render_requests.requestWaitRowDue(&waits, now_ms);
+            const background: [1]?wait_mod.Wait = .{if (comptime @hasField(App, "mcp") and @hasDecl(@FieldType(App, "mcp"), "connectingWait")) app.mcp.connectingWait() else null};
+            return app.shell.render_requests.requestWaitRowDue(&background, now_ms);
         }
 
         /// Keeps frames coming while the idle agent on screen shows "waiting
@@ -6810,7 +6817,7 @@ const NoticeApp = struct {
             fn request(_: *@This(), _: anytype) void {}
         } = .{},
 
-        pub fn finishTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype) !void {
+        pub fn finishTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype, _: anytype) !void {
             self.cancelled_lines += 1;
         }
     } = .{},

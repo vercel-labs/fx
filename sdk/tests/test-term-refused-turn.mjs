@@ -170,11 +170,18 @@ async function start(gateway) {
 }
 
 async function expectExit(terminal, label) {
-  const code = await Promise.race([
-    terminal.runtime.exited,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`timed out waiting for exit ${label}`)), exitDeadlineMs)),
-  ]);
-  if (code !== 0) throw new Error(`the terminal exited with ${code} ${label}`);
+  let deadline;
+  try {
+    const code = await Promise.race([
+      terminal.runtime.exited,
+      new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(new Error(`timed out waiting for exit ${label}`)), exitDeadlineMs);
+      }),
+    ]);
+    if (code !== 0) throw new Error(`the terminal exited with ${code} ${label}`);
+  } finally {
+    clearTimeout(deadline);
+  }
 }
 
 async function holdTurn(gateway, terminal) {
@@ -319,7 +326,7 @@ async function heldStreamEscScenario() {
     const beforeEsc = terminal.capture.text().length;
     terminal.runtime.write("\x1b");
     await waitFor(
-      () => terminal.capture.text().slice(beforeEsc).includes("esc again to interrupt"),
+      () => terminal.capture.text().slice(beforeEsc).includes(escHint),
       "the first Esc to arm the interrupt",
       diagnostics,
     );
@@ -341,11 +348,7 @@ async function heldStreamEscScenario() {
       throw new Error("the request after Esc did not carry the next prompt");
     }
     terminal.runtime.write("/exit\r");
-    const code = await Promise.race([
-      terminal.runtime.exited,
-      new Promise((_, reject) => setTimeout(() => reject(new Error("timed out waiting for exit")), 5000)),
-    ]);
-    if (code !== 0) throw new Error(`the terminal exited with ${code}`);
+    await expectExit(terminal, "after streaming Esc");
   } finally {
     gateway.release();
   }

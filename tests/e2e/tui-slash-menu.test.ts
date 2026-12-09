@@ -33,7 +33,7 @@ import {
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
-import { catalogMenuItemCount } from "./tui-render-assertions";
+import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
 import { savedSessionIds } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
 import { execFxSync } from "./fx-spawn";
@@ -2144,7 +2144,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(filtered).toMatch(serverRow("context7"));
       expect(filtered).not.toMatch(serverRow("linear"));
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+      await session.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
 
       await session.sendKeys("C-u");
@@ -2227,6 +2227,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(sessionIds).toHaveLength(1);
 
       // A resumed session keeps its title in the tab, even in a new folder.
+      // A resume goes back to the session's own folder while it exists
+      // (D112), so the session works in the new folder once its own is gone.
+      rmSync(workspace, { recursive: true, force: true });
       gateway.stop();
       gateway = startFakeGateway([]);
       session = await TmuxSession.create({
@@ -4244,6 +4247,86 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(gateway.modelRequests.length).toBe(requestsAfterStartup + 1);
 
       await closePicker();
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a space typed in the /model columns stays in the text while the model list loads and after it fails",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      // The models reply waits for the gate, so the list loads until the
+      // test opens it; then every models request fails.
+      const modelsGate = creditsGate();
+      gateway = startFakeGateway([], {
+        models: async () => {
+          await modelsGate.wait;
+          return new Response("models unavailable", { status: 500 });
+        },
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-models-space-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: "anthropic/claude-opus-4.8",
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+      });
+      await session.waitForComposer(10_000);
+      // A pane capture drops trailing spaces, so each typed text ends in a
+      // visible character when its spaces matter.
+      const composerIs = (pane: string, text: string) =>
+        pane.split("\n").some((line) => isComposerLine(line) && line.replace(/^[ \t]*(?:┃|❯|>)[ \t]?/, "").trimEnd() === text.trimEnd());
+      const typeFresh = async (text: string) => {
+        await session!.sendKeys("C-e");
+        await session!.sendKeys("C-u");
+        await session!.waitForPane(hasEmptyComposer, 5_000);
+        await session!.sendLiteralText(text);
+        return session!.waitForPane((pane) => composerIs(pane, text), 5_000);
+      };
+
+      const loading = await typeFresh("/model opus high x");
+      expect(loading).toContain("loading models...");
+      // Enter applies a typed model and level as typed: with no model list
+      // read, the level stands.
+      await typeFresh("/model openai/gpt-5.5 high");
+      await session.sendKeys("Enter");
+      await session.waitForText("Switched to openai/gpt-5.5 (effort: high, speed: normal)", 10_000);
+
+      modelsGate.open();
+      await typeFresh("/model ");
+      await session.waitForText("unable to load models", 10_000);
+      for (const text of ["/model opus high x", "/model anthropic/claude-opus-4.8 high x", "/effort hi x"]) {
+        await typeFresh(text);
+      }
+      // A space typed inside a word splits it where it was typed.
+      await typeFresh("/model ab");
+      await session.sendKeys("Left");
+      await session.sendLiteralText(" ");
+      await session.waitForPane((pane) => composerIs(pane, "/model a b"), 5_000);
+
+      await typeFresh("/model anthropic/claude-opus-4.8 xhigh");
+      await session.sendKeys("Enter");
+      await session.waitForText("Switched to anthropic/claude-opus-4.8 (effort: xhigh, speed: normal)", 10_000);
+      await session.waitForPane(hasEmptyComposer, 5_000);
+      const settings = JSON.parse(readFileSync(fixture.settingsPath, "utf8"));
+      expect(settings.models?.gateway).toBe("anthropic/claude-opus-4.8");
+      expect(JSON.stringify(settings)).toContain("xhigh");
+
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendKeys("C-u");
+      await session.waitForPane(hasEmptyComposer, 5_000);
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;

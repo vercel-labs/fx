@@ -40,6 +40,7 @@ import {
   TITLE_GENERATION_MARKER,
   TmuxSession,
   tmuxAvailable,
+  rethrowUnlessNothingFound,
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -520,9 +521,11 @@ function terminalProcessRows(ttyPath: string): TerminalProcessRow[] {
     output = execFileSync(
       "ps",
       ["-ww", "-t", tty, "-o", "pid=,pgid=,tpgid=,stat=,command="],
-      { encoding: "utf8" },
+      { encoding: "utf8", timeout: 10_000 },
     );
   } catch (error: any) {
+    // ps exits 1 when no process uses the terminal; any other failure throws.
+    rethrowUnlessNothingFound(error, `ps -t ${tty}`);
     output = error?.stdout?.toString?.() ?? "";
   }
   return output.split("\n").flatMap((line) => {
@@ -3733,7 +3736,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForComposer(TIMEOUT);
       const fxPid = activeSession.processPid();
       expect(
-        execFileSync("ps", ["-ww", "-o", "args=", "-p", String(fxPid)], { encoding: "utf8" }),
+        execFileSync("ps", ["-ww", "-o", "args=", "-p", String(fxPid)], { encoding: "utf8", timeout: 10_000 }),
       ).toContain(FX_BIN);
       process.kill(fxPid, "SIGSEGV");
       expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -6362,9 +6365,12 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   // yet, a zombie, counts as ended.
   function processRuns(pid: number): boolean {
     try {
-      const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim();
+      const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
       return stat.length > 0 && !stat.startsWith("Z");
-    } catch {
+    } catch (error) {
+      // Only ps's exit 1, no such process, means it ended; a ps that did not
+      // answer or failed in another way throws.
+      rethrowUnlessNothingFound(error, `ps -o stat= -p ${pid}`);
       return false;
     }
   }
@@ -6372,11 +6378,13 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   // The safe git commands `parent` started that still run, by process ID.
   function safeGitChildren(parent: number, pattern = "no-optional-locks"): number[] {
     try {
-      return execFileSync("pgrep", ["-P", String(parent), "-f", pattern], { encoding: "utf8" })
+      return execFileSync("pgrep", ["-P", String(parent), "-f", pattern], { encoding: "utf8", timeout: 10_000 })
         .split("\n")
         .filter(Boolean)
         .map(Number);
-    } catch {
+    } catch (error) {
+      // pgrep exits 1 for no match; any other failure throws.
+      rethrowUnlessNothingFound(error, `pgrep -P ${parent} -f ${pattern}`);
       return [];
     }
   }
