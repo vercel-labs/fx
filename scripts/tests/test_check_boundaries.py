@@ -793,6 +793,10 @@ class ScanTests(unittest.TestCase):
                     "fn byCall(app: *App) bool {\n"
                     '    return @field(app.agent().worker, "agent_turn_settings").fast_mode;\n'
                     "}\n"
+                    # The name after the statement ends is not the field's.
+                    "fn other(app: *App) void {\n"
+                    '    _ = @field(app, "foo"); const s = "agent_turn_settings";\n'
+                    "}\n"
                 ),
             }
         )
@@ -802,7 +806,7 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b"src/core/session/speed.zig:8:     return agent.worker.agent_turn_settings.fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:16:     return @field(agent.worker, "agent_turn_settings").fast_mode;\n', result.stderr)
         self.assertIn(b'src/core/session/speed.zig:21:     return @field(app.agent().worker, "agent_turn_settings").fast_mode;\n', result.stderr)
-        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"worker_runtime.zig"):
+        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
 
     def test_only_the_capability_resolver_reads_its_catalog_state(self) -> None:
@@ -1021,6 +1025,14 @@ class SessionStoreTests(unittest.TestCase):
                     'const note = "an external store";\n'
                     "const store_pick = server.has_v2_session_store;\n"
                     "const log_pick = runtime_profile.host.durable_sessions;\n"
+                    # A call before the sink, or in @field's first argument.
+                    "fn bypass(app: anytype) void {\n"
+                    "    switch (app.session().sink) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    '    _ = @field(getSink(a, b), "v2");\n'
+                    "    switch (kind) { .a => keep(sink) }\n"
+                    "}\n"
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1039,14 +1051,14 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
-        for line in (3, 6, 16, 17, 18, 19, 21, 22):
+        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
         # A comment, an outbound request's kind, a test, the fact a snapshot
         # keeps, and the sink itself are not. Nor is a reach into the
         # journal's or the snapshot store's case: those cases are opaque, so
         # the build refuses it.
-        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"snapshot.zig:3:", b"session_sink.zig:"):
+        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"new.zig:28:", b"snapshot.zig:3:", b"session_sink.zig:"):
             self.assertNotIn(line, result.stderr)
 
 

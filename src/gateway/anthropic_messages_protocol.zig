@@ -21,6 +21,7 @@ const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -599,7 +600,7 @@ const Reducer = struct {
         self.content.deinit(self.alloc);
         if (self.generation_id) |id| self.alloc.free(id);
         if (self.response_model) |model| self.alloc.free(model);
-        if (self.failure) |failure| self.alloc.free(failure.detail);
+        if (self.failure) |failure| secret.zeroAndFree(self.alloc, failure.detail);
         self.* = undefined;
     }
 
@@ -615,7 +616,10 @@ const Reducer = struct {
         if (self.event_count == self.limits.events) return error.TooManyEvents;
         self.event_count += 1;
         try check_json_depth(data);
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, data, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
+        // The parse decodes every string, escapes too, before the event type
+        // says it is an error that can quote the key, so its blocks go back wiped.
+        var wiping: secret.Wiping = .init(self.alloc);
+        var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), data, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Valid JSON that fx refuses ends the turn. Text that is not JSON
             // at all was damaged on the way, so the request can be resent.
@@ -1716,12 +1720,13 @@ test "anthropic messages structured output is a forced tool whose input is the r
 
 test "anthropic messages error events fail the reply and a stream must reach message_stop" {
     const alloc = std.testing.allocator;
-    for ([_]struct { event: []const u8, kind: stream_provider.FailureKind }{
-        .{ .event = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", .kind = .server_error },
-        .{ .event = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Slow down\"}}", .kind = .rate_limited },
-        .{ .event = capture_unknown_model, .kind = .provider_error },
-        .{ .event = "{\"type\":\"error\"}", .kind = .provider_error },
+    for ([_]struct { name: []const u8, event: []const u8, kind: stream_provider.FailureKind }{
+        .{ .name = "an overloaded error", .event = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", .kind = .server_error },
+        .{ .name = "a rate limit error", .event = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Slow down\"}}", .kind = .rate_limited },
+        .{ .name = "an unknown model error", .event = capture_unknown_model, .kind = .provider_error },
+        .{ .name = "an error with no detail", .event = "{\"type\":\"error\"}", .kind = .provider_error },
     }) |case| for ([_]bool{ false, true }) |started| {
+        errdefer std.debug.print("failed case: {s}, started: {}\n", .{ case.name, started });
         const wire = try test_wire(alloc, if (started) &.{ test_start, test_text_start, test_text_delta, case.event, test_message_stop } else &.{case.event});
         defer alloc.free(wire);
         var result = try test_consume(alloc, wire, test_request(), null);
@@ -1729,12 +1734,13 @@ test "anthropic messages error events fail the reply and a stream must reach mes
         try std.testing.expectEqual(case.kind, result.failed.kind);
         try std.testing.expectEqualStrings(case.event, result.failed.detail.?);
     };
-    for ([_][]const []const u8{
-        &.{},
-        &.{test_start},
-        &.{ test_start, test_text_start, test_text_delta, test_stop_0, test_end_turn },
-    }) |events| {
-        const wire = try test_wire(alloc, events);
+    for ([_]struct { name: []const u8, events: []const []const u8 }{
+        .{ .name = "no events", .events = &.{} },
+        .{ .name = "only message_start", .events = &.{test_start} },
+        .{ .name = "a stop reason with no message_stop", .events = &.{ test_start, test_text_start, test_text_delta, test_stop_0, test_end_turn } },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const wire = try test_wire(alloc, case.events);
         defer alloc.free(wire);
         try std.testing.expectError(error.IncompleteStream, test_consume(alloc, wire, test_request(), null));
     }
@@ -1746,6 +1752,46 @@ test "anthropic messages error events fail the reply and a stream must reach mes
     try std.testing.expectEqualStrings("hello", result.completed.completion.content.?);
     // A finished reply needs a stop reason.
     try std.testing.expectError(error.InvalidFinishReason, test_consume(alloc, sse_wire(&.{ test_start, test_message_stop }), test_request(), null));
+}
+
+/// Error events that quote the key, plain and as a JSON escape. The framing
+/// holds the escaped one only as `\u0053ECRET_MARK`; only a parse decodes it.
+const test_quoting_errors = [_][]const u8{
+    "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"refused SECRET_MARK\"}}",
+    "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"refused \\u0053ECRET_MARK\"}}",
+};
+
+test "anthropic messages consume_stream wipes the parse of an error event that quotes the key, read in small pieces" {
+    for (test_quoting_errors) |event| for ([_]usize{ 1, 7, 64 }) |size| {
+        const wire = try test_wire(std.testing.allocator, &.{ test_start, event });
+        defer std.testing.allocator.free(wire);
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var buffer: [64]u8 = undefined;
+        var fixed = std.Io.Reader.fixed(wire);
+        var source = fixed.limited(.unlimited, buffer[0..size]);
+        const cancelled = std.atomic.Value(bool).init(false);
+        var result = try consume_stream(scan.allocator(), &source.interface, test_request(), .{}, null, &cancelled, null);
+        try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
+        // The caller masks the detail and gives it back wiped (`configured_transport.zig` post).
+        secret.zeroAndFree(scan.allocator(), result.failed.detail.?);
+        result.failed.detail = null;
+        result.deinit(scan.allocator());
+        try scan.expectWiped();
+    };
+}
+
+test "anthropic messages reducer wipes the unmasked detail of an error that a late cancel drops" {
+    // A cancel between the error event and `finish` leaves the detail, the
+    // event as sent, for `deinit` to give back.
+    for (test_quoting_errors) |event| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var reducer = try Reducer.init(scan.allocator(), test_request(), .{});
+        try test_accept(&reducer, test_start);
+        try test_accept(&reducer, event);
+        try std.testing.expectError(error.Cancelled, reducer.finish(true));
+        reducer.deinit();
+        try scan.expectWiped();
+    }
 }
 
 test "anthropic messages counts cached tokens in the prompt and leaves out a bad detail" {
