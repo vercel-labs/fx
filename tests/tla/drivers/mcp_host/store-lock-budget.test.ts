@@ -827,16 +827,25 @@ test("a Keychain call that has ended but is not reaped yet is not held for the c
     reader.releaseLock();
     const zombie = Number(printed.trim());
     expect(Number.isInteger(zombie) && zombie > 0, `the zombie's parent printed ${JSON.stringify(printed)}`).toBe(true);
-    // waitForStop polls until the state is a stop or a miss: here, Z.
-    expect(waitForStop(zombie)).toStartWith("Z");
+    // waitForStop polls until the state is a stop or a miss. Here it is a
+    // miss: Z on Linux and on most Macs, and no process at all on CI's macOS
+    // runner, where the ended child does not stay a zombie that ps shows.
+    expect(stopLanded(waitForStop(zombie))).toBe("missed");
     expect(holdStopped(s, zombie, 60_000)).toBe(false);
     expect(s.paused.has(zombie)).toBe(false);
+    // The zombie case on every system: a call whose state after the stop is Z
+    // is not held, though its SIGSTOP went through.
+    expect(holdStopped(s, call.pid, 60_000, () => "Z")).toBe(false);
+    expect(s.paused.has(call.pid)).toBe(false);
+    process.kill(call.pid, "SIGCONT");
     // A live call is still held and stopped, so the cleanup ends it.
     expect(holdStopped(s, call.pid, 60_000)).toBe(true);
     expect([...s.paused]).toEqual([call.pid]);
   } finally {
     cleanupOpenScenes();
     parent.kill("SIGKILL");
+    // Our own sleep, also when it was not held because the test failed.
+    call.kill("SIGKILL");
   }
   await Promise.all([parent.exited, call.exited]);
   expect(call.signalCode).toBe("SIGKILL");
