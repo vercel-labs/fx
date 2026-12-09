@@ -92,6 +92,20 @@ pub const Catalog = struct {
             .lists = lists,
         };
         for (lists) |*l| l.* = .{ .token = c.serial() };
+        errdefer {
+            c.names.deinit();
+            gpa.free(lists);
+        }
+        try c.namesServe(servers);
+    }
+
+    /// Tells the name registry which servers are configured, which decides
+    /// which tools keep their plain alias (`tool_names.Registry`).
+    fn namesServe(c: *Catalog, servers: []const config.Server) Allocator.Error!void {
+        const names = try c.gpa.alloc([]const u8, servers.len);
+        defer c.gpa.free(names);
+        for (servers, names) |s, *server_name| server_name.* = s.name;
+        try c.names.setServers(names);
     }
 
     pub fn deinit(c: *Catalog) void {
@@ -108,6 +122,7 @@ pub const Catalog = struct {
     pub fn reload(c: *Catalog, done: runtime_mod.Reloaded) Allocator.Error!void {
         const servers = c.runtime.servers();
         std.debug.assert(servers.len == done.kept.len);
+        try c.namesServe(servers);
         const lists = try c.gpa.alloc(List, servers.len);
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
@@ -773,7 +788,9 @@ pub const Catalog = struct {
             };
             const prefixed = c.names.name(a, c.builtins, server_name, parsed.name) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.McpToolNameLimitExceeded => {
+                // The registry is full, or the name the tool would get is another tool's: it gets none rather than
+                // another tool's.
+                error.McpToolNameLimitExceeded, error.McpToolNameTaken => {
                     debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ server_name, item.name, @errorName(err) });
                     continue;
                 },
@@ -1999,8 +2016,9 @@ test "a tool name is blamed on the server it is bound to, or the one server that
     defer arena.deinit();
     const a = arena.allocator();
 
-    // linear_dev's own tool is found.
-    const listed = (try c.toolSchema(a, "mcp_linear_dev_echo", .{}, .{}, .unrestricted, null)).?;
+    // The two names overlap, so their tools have hashed aliases (`tool_names.Registry`). linear_dev's own tool is found.
+    const dev_echo = try tool_names.hashedAliasOf(a, "linear_dev", "echo");
+    const listed = (try c.toolSchema(a, dev_echo, .{}, .{}, .unrestricted, null)).?;
     try testing.expect(listed == .selected);
     // A name that linear_dev's list lacks could be `gone` of linear_dev or `dev_gone` of linear. No list or alias binds it,
     // so it is blamed on neither, though `linear` has a reason.
@@ -2011,18 +2029,19 @@ test "a tool name is blamed on the server it is bound to, or the one server that
 
     // A name the registry bound goes to its server alone, whichever server's name comes first. linear_dev listed `vanished`
     // once and its list is loaded, so nothing keeps it from the model and `linear` is not asked.
-    _ = try c.names.name(a, .{}, "linear_dev", "vanished");
-    _ = try c.names.name(a, .{}, "linear", "dev_kept");
-    try testing.expect((try c.toolSchema(a, "mcp_linear_dev_vanished", .{}, .{}, .unrestricted, null)) == null);
-    // `linear` listed `dev_kept` once, so the same spelling is bound to `linear`, which is held.
-    try testing.expectEqualStrings(held, (try c.toolSchema(a, "mcp_linear_dev_kept", .{}, .{}, .unrestricted, null)).?.rejected.model_output);
+    const vanished = try c.names.name(a, .{}, "linear_dev", "vanished");
+    const dev_kept = try c.names.name(a, .{}, "linear", "dev_kept");
+    try testing.expect(!std.mem.eql(u8, vanished, dev_kept));
+    try testing.expect((try c.toolSchema(a, vanished, .{}, .{}, .unrestricted, null)) == null);
+    // `linear` listed `dev_kept` once, so its name is bound to `linear`, which is held.
+    try testing.expectEqualStrings(held, (try c.toolSchema(a, dev_kept, .{}, .{}, .unrestricted, null)).?.rejected.model_output);
 
     // The login case: the same names with `linear` waiting for a login.
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
     c.lists[0].state = .needs_login;
     try testing.expect((try c.whyUnavailableLocked(a, "mcp_linear_dev_gone", .unrestricted)) == null);
-    try testing.expect((try c.whyUnavailableLocked(a, "mcp_linear_dev_vanished", .unrestricted)) == null);
+    try testing.expect((try c.whyUnavailableLocked(a, vanished, .unrestricted)) == null);
     const login = (try c.whyUnavailableLocked(a, "mcp_linear_list", .unrestricted)).?;
     try testing.expectEqualStrings("MCP server 'linear' needs a login. Ask the user to run fx mcp login linear in a terminal, then try again.", login.rejected.model_output);
 }
@@ -2063,7 +2082,8 @@ test "a name no list holds refreshes each server whose name could own it, and a 
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    // Both serve `echo`: linear's tool is `mcp_linear_echo`, and linear_dev's is `mcp_linear_dev_echo`.
+    // Both serve `echo`. Their names overlap, so each `echo` has a hashed alias, and linear_dev's starts with
+    // `mcp_linear_dev_echo`, which either server could have given.
     const configs = [_]mcp_contract.McpServerConfig{
         .{ .name = "linear", .command = f.server },
         .{ .name = "linear_dev", .command = f.server },
@@ -2071,6 +2091,7 @@ test "a name no list holds refreshes each server whose name could own it, and a 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const dev_echo = try tool_names.hashedAliasOf(a, "linear_dev", "echo");
     {
         // Nothing binds the name, so `linear` is asked first and does not hold it, and `linear_dev` is asked next and does.
         var r: Runtime = undefined;
@@ -2079,8 +2100,8 @@ test "a name no list holds refreshes each server whose name could own it, and a 
         var c: Catalog = undefined;
         try c.init(testing.allocator, testing.io, &r, .{});
         defer c.deinit();
-        try c.ensure("mcp_linear_dev_echo", null);
-        try testing.expect(c.known("mcp_linear_dev_echo"));
+        try c.ensure(dev_echo, null);
+        try testing.expect(c.known(dev_echo));
         try testing.expect(c.lists[0].state == .loaded);
         try testing.expect(c.lists[1].state == .loaded);
     }
@@ -2092,12 +2113,58 @@ test "a name no list holds refreshes each server whose name could own it, and a 
         var c: Catalog = undefined;
         try c.init(testing.allocator, testing.io, &r, .{});
         defer c.deinit();
-        _ = try c.names.name(a, .{}, "linear_dev", "echo");
-        try c.ensure("mcp_linear_dev_echo", null);
-        try testing.expect(c.known("mcp_linear_dev_echo"));
+        try testing.expectEqualStrings(dev_echo, try c.names.name(a, .{}, "linear_dev", "echo"));
+        try c.ensure(dev_echo, null);
+        try testing.expect(c.known(dev_echo));
         try testing.expect(c.lists[0].state != .loaded);
         try testing.expect(c.lists[1].state == .loaded);
     }
+}
+
+test "servers whose names overlap give their tools two hashed aliases in either order, and neither names the other's tool" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // `mcp_a_b_c` would name `a`'s `b_c` and `a_b`'s `c` alike.
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "a", .command = f.server },
+        .{ .name = "a_b", .command = f.server },
+    };
+    const b_c = [_]runtime_mod.Tool{.{ .name = "b_c", .raw = "{\"name\":\"b_c\",\"inputSchema\":{\"type\":\"object\"}}" }};
+    const c_tool = [_]runtime_mod.Tool{.{ .name = "c", .raw = "{\"name\":\"c\",\"inputSchema\":{\"type\":\"object\"}}" }};
+    var seen: [2][2][]const u8 = undefined;
+    for ([_]bool{ false, true }, 0..) |a_first, run| {
+        var r: Runtime = undefined;
+        try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+        defer r.deinit();
+        var c: Catalog = undefined;
+        try c.init(testing.allocator, testing.io, &r, .{});
+        defer c.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var of_a: []McpTool = undefined;
+        var of_a_b: []McpTool = undefined;
+        if (a_first) {
+            of_a = try c.build(a, "a", &b_c);
+            of_a_b = try c.build(a, "a_b", &c_tool);
+        } else {
+            of_a_b = try c.build(a, "a_b", &c_tool);
+            of_a = try c.build(a, "a", &b_c);
+        }
+        try testing.expectEqual(@as(usize, 1), of_a.len);
+        try testing.expectEqual(@as(usize, 1), of_a_b.len);
+        try testing.expect(!std.mem.eql(u8, of_a[0].prefixed_name, of_a_b[0].prefixed_name));
+        try testing.expect(!std.mem.eql(u8, of_a[0].prefixed_name, "mcp_a_b_c"));
+        try testing.expect(!std.mem.eql(u8, of_a_b[0].prefixed_name, "mcp_a_b_c"));
+        try testing.expectEqualStrings("a", c.names.serverName(of_a[0].prefixed_name).?);
+        try testing.expectEqualStrings("a_b", c.names.serverName(of_a_b[0].prefixed_name).?);
+        try testing.expect(c.names.serverName("mcp_a_b_c") == null);
+        seen[run] = .{ try testing.allocator.dupe(u8, of_a[0].prefixed_name), try testing.allocator.dupe(u8, of_a_b[0].prefixed_name) };
+    }
+    defer for (seen) |pair| for (pair) |name| testing.allocator.free(name);
+    try testing.expectEqualStrings(seen[0][0], seen[1][0]);
+    try testing.expectEqualStrings(seen[0][1], seen[1][1]);
 }
 
 test "a name the registry bound to a server a reload dropped belongs to no server: nothing is loaded or blamed for it" {
@@ -2108,8 +2175,9 @@ test "a name the registry bound to a server a reload dropped belongs to no serve
     defer arena.deinit();
     const a = arena.allocator();
     {
-        // `linear` loads, and its name prefixes `mcp_linear_dev_echo`, which the registry binds to `linear_dev`. A reload
-        // drops `linear_dev`, so the name is no tool of any server now. Looking for it must not load `linear`'s list.
+        // `linear` loads, and its name prefixes linear_dev's `echo`'s hashed alias, which the registry binds to
+        // `linear_dev`. A reload drops `linear_dev`, so the name is no tool of any server now. Looking for it must not
+        // load `linear`'s list.
         const linear: mcp_contract.McpServerConfig = .{ .name = "linear", .command = f.server };
         const linear_dev: mcp_contract.McpServerConfig = .{ .name = "linear_dev", .command = f.server };
         var r: Runtime = undefined;
@@ -2118,12 +2186,12 @@ test "a name the registry bound to a server a reload dropped belongs to no serve
         var c: Catalog = undefined;
         try c.init(testing.allocator, testing.io, &r, .{});
         defer c.deinit();
-        _ = try c.names.name(a, .{}, "linear_dev", "echo");
+        const dev_echo = try c.names.name(a, .{}, "linear_dev", "echo");
         try c.reload(try r.reload(&.{linear}, &f.inherited));
         try testing.expect(c.lists[0].state != .loaded);
-        try testing.expect((try c.toolSchema(a, "mcp_linear_dev_echo", .{}, .{}, .unrestricted, null)) == null);
+        try testing.expect((try c.toolSchema(a, dev_echo, .{}, .{}, .unrestricted, null)) == null);
         try testing.expect(c.lists[0].state != .loaded);
-        try testing.expect(!c.known("mcp_linear_dev_echo"));
+        try testing.expect(!c.known(dev_echo));
     }
     {
         // The same with `linear` held for a variable that is not set: it has a reason, and the name is not blamed on it.
@@ -2136,9 +2204,9 @@ test "a name the registry bound to a server a reload dropped belongs to no serve
         var c: Catalog = undefined;
         try c.init(testing.allocator, testing.io, &r, .{});
         defer c.deinit();
-        _ = try c.names.name(a, .{}, "linear_dev", "echo");
+        const dev_echo = try c.names.name(a, .{}, "linear_dev", "echo");
         try c.reload(try r.reload(&.{linear}, &f.inherited));
-        try testing.expect((try c.toolSchema(a, "mcp_linear_dev_echo", .{}, .{}, .unrestricted, null)) == null);
+        try testing.expect((try c.toolSchema(a, dev_echo, .{}, .{}, .unrestricted, null)) == null);
         // A name only `linear` could own still hears why it is held.
         const held = (try c.toolSchema(a, "mcp_linear_list", .{}, .{}, .unrestricted, null)).?;
         try testing.expectEqualStrings("MCP server 'linear' needs FX_MCP_HOST_TEST_UNSET set before fx starts.", held.rejected.model_output);
