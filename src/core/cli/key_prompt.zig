@@ -3,7 +3,6 @@
 //! for each byte of the paste.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const secret = @import("../auth/secret.zig");

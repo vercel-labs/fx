@@ -58,7 +58,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/mcp_host/mcp_call_client.zig", "stdoutIsTerminal", /stdio_acquisition/, "terminal_probe", "fx mcp call result summary TTY probe"),
   rule("src/core/cli/cli_replay.zig", "(?:writeStdout|writeStderr)", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "replay process output"),
   rule("src/core/cli/cli_surface.zig", "(?:writeRealStdout|writeRealStderr|writeFdAll)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write|delegated_fd_write|fixed_descriptor)/, "noninteractive_output", "top-level CLI output"),
-  rule("src/core/cli/cli_surface.zig", "(?:setupTerminalAvailableDefault|enable)", /fixed_descriptor/, "terminal_probe", "masked setup prompt TTY and raw-mode setup"),
+  rule("src/core/cli/cli_surface.zig", "(?:setupTerminalAvailableDefault|enterKeyModeDefault)", /fixed_descriptor/, "terminal_probe", "masked setup prompt TTY probe and the hidden key mode on stdin"),
   rule("src/core/cli/cli_surface.zig", "stderrIsTerminal", /stdio_acquisition/, "terminal_probe", "fx doctor wait notice TTY probe"),
   rule("src/core/cli/cli_surface.zig", "failIfLoginTerminalHungUp", /fixed_descriptor/, "terminal_probe", "fx login hang-up probe of stdin and stdout before it sends kept sign-outs"),
   rule("src/core/cli/cli_surface.zig", "sawHangUp", /fixed_descriptor/, "terminal_probe", "fx login, fx logout, fx provider, fx models, fx teams, fx credits, fx usage, fx slack, fx mcp, and fx doctor hang-up probe of stdout before, while, and right after a request waits"),
