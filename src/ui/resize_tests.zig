@@ -13459,9 +13459,11 @@ test "a live reply of characters terminals draw other than one cell each, cut an
 
 test "a cut on a resize's redraw ends fx and counts no row as written" {
     // A settled resize redraws the whole flow in one frame. The terminal takes
-    // none of it, and the next frame would redraw it all again, so the frame
+    // none of it, this sink cannot keep the frame's tail owed as a terminal
+    // that would block does (`tests/tla/flow_ledger/FlowLedger.tla`
+    // ResizeCut), and the next frame would redraw it all again, so the frame
     // ends fx. It records no recovery: the commit state stays invalid, so no
-    // row counts as written (`tests/tla/flow_ledger/FlowLedger.tla` ResizeCut).
+    // row counts as written.
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 12, 4);
     defer h.deinit();

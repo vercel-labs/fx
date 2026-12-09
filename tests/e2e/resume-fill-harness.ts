@@ -37,12 +37,14 @@ const LINE_FILL = "alpha beta gamma delta ".repeat(15).trimEnd();
 const HISTORY_ROW = /^ {2}history line (\d{5})(?: |$)/;
 /// A row of the reply `replyWhileStopped` streams (`replyRows`).
 const REPLY_ROW = /^\s*reply row (\d{5})(?: |$)/;
+const SYNC_START = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
+/// The kind of an `FX_RECORD` tape record that holds a resize.
+const RESIZE_RECORD = 3;
+
 /// How a cut frame's cleanup starts: CAN, then the hyperlink and style reset.
 const RECOVERY_START = "\x18\x1b]8;;\x1b\\\x1b[0m";
 export const TRANSCRIPT_VIEW_HINT = "esc close · pgup/pgdn scroll";
-/// What fx says when a busy terminal took only part of a full redraw.
-export const BUSY_REDRAW_MESSAGE = "the terminal was too busy to take a full redraw, so fx stopped";
 
 export type Scenario = {
   lines: number;
@@ -124,16 +126,16 @@ export type Scenario = {
   /// how many progress reports the terminal got when it read again
   /// (`progress`).
   progressWhileStopped?: { reports: number };
-  /// fx must end on its own: the run returns its stderr instead of the fill's
-  /// facts.
-  expectExit?: boolean;
   /// With `busyTerminal`: fx runs behind a relay that stands for a terminal
   /// on a slow link, which stops reading fx's output while fx still gets
   /// keys. Once every history row is written and fx owes nothing, the relay
   /// stops reading, and the terminal is resized, so fx's redraw is cut and
-  /// its tail owed. Then Ctrl+C is pressed twice while the relay still reads
-  /// nothing, and the run returns how fx ended (`quit`).
-  heldRedraw?: { quit: true };
+  /// its tail owed. With `progressReports`, the relay reads again after the
+  /// running turn wrote that many progress reports (5 s apart) the terminal
+  /// could not take, and the run goes on (`held_redraw`). With `quit`, Ctrl+C
+  /// is pressed twice while the relay still reads nothing, and the run
+  /// returns how fx ended (`quit`).
+  heldRedraw?: { progressReports: number; quit?: never } | { quit: true; progressReports?: never };
 };
 
 /// The relay `heldRedraw` puts between tmux and fx: fx runs on a terminal of
@@ -356,7 +358,8 @@ export function scrollbackFacts(scrollback: string, lines: number, pattern = HIS
 /// What each complete frame showed, from the first frame that showed the
 /// prompt row until the reply: the frames without it, and the largest write.
 export function frameFacts(tapePath: string, framesRoot: string, promptRow = PROMPT_ROW) {
-  const writes = readTapeFrames(tapePath, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1);
+  const records = readTapeFrames(tapePath, { ignoreTruncatedTail: true });
+  const writes = records.filter((frame) => frame.kind === 1);
   const largestWrite = writes.reduce((most, write) => Math.max(most, write.payload.length), 0);
   let grids: Map<number, string[]>;
   try {
@@ -373,14 +376,43 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
   let blankBottom = 0;
   let firstBlankBottom = "";
   let largest = 0;
-  for (const write of writes) {
+  let open = false;
+  let resizedInside = false;
+  let straddled = 0;
+  let screenBefore = "";
+  for (const write of records) {
+    // A resize the terminal took while a frame's owed tail was still going
+    // out: the rest of that frame was planned for the old size, so its end
+    // is not checked; the resize's replay, a later reset frame, must show the
+    // live view (FXC-3561).
+    if (write.kind === RESIZE_RECORD) {
+      if (open) resizedInside = true;
+      continue;
+    }
+    if (write.kind !== 1) continue;
     largest = Math.max(largest, write.payload.length);
     const payload = write.payload.toString("latin1");
-    if (!payload.includes(SYNC_END)) continue;
+    const lastStart = payload.lastIndexOf(SYNC_START);
+    const lastEnd = payload.lastIndexOf(SYNC_END);
+    const closes = lastEnd !== -1;
+    if (lastStart !== -1 || closes) open = lastStart > lastEnd;
+    const grid = grids.get(write.index) ?? [];
+    const screen = `${replayedCursor(framesRoot, write.index)}\n${grid.join("\n")}`;
+    // A write that changes no cell and leaves the cursor where it found it,
+    // such as fx's cursor probe (`cursor_probe.queryBytes`), paints nothing,
+    // so it ends no frame.
+    const paintsNothing = screen === screenBefore;
+    screenBefore = screen;
+    if (!closes) continue;
+    if (resizedInside) {
+      resizedInside = false;
+      straddled++;
+      continue;
+    }
+    if (paintsNothing) continue;
     // A cut frame's cleanup (`terminal_diff` recoveryBytes) ends no frame:
     // the frame after it is the one that must show the live view.
     if (payload.includes(RECOVERY_START)) continue;
-    const grid = grids.get(write.index) ?? [];
     if (grid.some((row) => row.includes(DONE))) ended = true;
     // Ctrl+O's transcript view covers the live view on purpose.
     if (grid.some((row) => row.includes(TRANSCRIPT_VIEW_HINT))) continue;
@@ -397,7 +429,13 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
       if (!firstBlankBottom) firstBlankBottom = grid.filter((row) => row.trim()).slice(-6).join(" | ");
     }
   }
-  return { shown, hidden, first_hidden: firstHidden, blank_bottom: blankBottom, first_blank_bottom: firstBlankBottom, largest_write: largest };
+  return { shown, hidden, first_hidden: firstHidden, blank_bottom: blankBottom, first_blank_bottom: firstBlankBottom, largest_write: largest, straddled };
+}
+
+/// Where `fx replay --frames-dir` left the cursor after tape record `index`.
+function replayedCursor(framesRoot: string, index: number): string {
+  const facts = JSON.parse(readFileSync(join(framesRoot, "frames", `${String(index).padStart(4, "0")}.json`), "utf8"));
+  return JSON.stringify(facts.cursor);
 }
 
 /// OSC 9;4 progress reports fx wrote between `from` and `to` (ms since the
@@ -484,7 +522,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       FX_TRACE_LOG: tracePath,
       FX_TRACE_SCOPES: traceScopes,
       // A terminal that shows OSC 9;4 progress (`terminal_progress.supportedFor`).
-      ...(scenario.progressWhileStopped ? { WT_SESSION: "fx-resume-fill" } : {}),
+      ...(scenario.progressWhileStopped || scenario.heldRedraw?.progressReports ? { WT_SESSION: "fx-resume-fill" } : {}),
       FX_RECORD: tapePath,
       ...(scenario.sliceBytes !== undefined ? { FX_TEST_HISTORY_SLICE_BYTES: String(scenario.sliceBytes) } : {}),
     };
@@ -538,6 +576,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         tmux(["paste-buffer", ...tmuxRawPasteFlags(), "-d", "-b", buffer, "-t", session.name]);
       },
     });
+    let heldRedraw: { resets_cut: number; frames_while_owed: number; progress_reports: number; held_seconds: number; cpu_seconds: number } | undefined;
     if (scenario.heldRedraw) {
       requireTerminalScope(traceScopes);
       const heldFile = join(relayFolder, "held");
@@ -546,6 +585,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       // The relay writes its own process id last, after fx's.
       const relayPidFile = join(relayFolder, "relay.pid");
       await waitFor(() => existsSync(relayPidFile) && readFileSync(relayPidFile, "utf8") !== "", "the relay to start fx", TIMEOUT);
+      const fxPid = Number(readFileSync(join(relayFolder, "fx.pid"), "utf8"));
       const relayPid = Number(readFileSync(relayPidFile, "utf8"));
       // A fill frame cut while nothing reads would hold every later frame,
       // the resize's redraw included, so the relay stops reading once every
@@ -556,7 +596,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       const beforeResize = trace().length;
       await terminal.resizeWindow(90, 36);
       // fx finishes building the cut redraw after it owes the tail, and the
-      // redraw's commit follows.
+      // redraw's commit follows; the time it reads nothing starts there.
       const redrawCommitted = () => {
         const since = trace().slice(beforeResize);
         const owedAt = since.indexOf("[terminal] frame owed bytes=");
@@ -564,27 +604,42 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       };
       await waitFor(redrawCommitted, "the resize's redraw, cut with its tail owed, and its commit", TIMEOUT);
       const cutAt = trace().length;
+      const cpuBefore = cpuSeconds(fxPid);
+      const heldFrom = performance.now();
       const sinceCut = () => trace().slice(cutAt);
-      await terminal.sendKeys("C-c");
-      await waitFor(() => sinceCut().includes("ctrl_c_exit_hint_armed"), "fx to read the first Ctrl+C while the terminal reads nothing", TIMEOUT);
-      const owedAtQuit = owesTerminal(trace());
-      const pressed = performance.now();
-      await terminal.sendKeys("C-c");
-      await waitFor(() => existsSync(exitFile), "fx to end after the second Ctrl+C", TIMEOUT);
-      const secondsToEnd = (performance.now() - pressed) / 1000;
-      const ended = await terminal.waitForSessionEnd(TIMEOUT);
-      if (ended) terminal = undefined;
-      passed = ended;
-      return {
-        quit: {
-          ended,
-          owed_at_quit: owedAtQuit,
-          status: Number(readFileSync(exitFile, "utf8")),
-          seconds_to_end: secondsToEnd,
-          stderr: readFileSync(stderrPath, "utf8"),
-          frames_while_owed: owedFrameTails(trace()).frames_while_owed,
-        },
+      if (scenario.heldRedraw.quit) {
+        await terminal.sendKeys("C-c");
+        await waitFor(() => sinceCut().includes("ctrl_c_exit_hint_armed"), "fx to read the first Ctrl+C while the terminal reads nothing", TIMEOUT);
+        const owedAtQuit = owesTerminal(trace());
+        const pressed = performance.now();
+        await terminal.sendKeys("C-c");
+        await waitFor(() => existsSync(exitFile), "fx to end after the second Ctrl+C", TIMEOUT);
+        const secondsToEnd = (performance.now() - pressed) / 1000;
+        const ended = await terminal.waitForSessionEnd(TIMEOUT);
+        if (ended) terminal = undefined;
+        passed = ended;
+        return {
+          quit: {
+            ended,
+            owed_at_quit: owedAtQuit,
+            status: Number(readFileSync(exitFile, "utf8")),
+            seconds_to_end: secondsToEnd,
+            stderr: readFileSync(stderrPath, "utf8"),
+            frames_while_owed: owedFrameTails(trace()).frames_while_owed,
+          },
+        };
+      }
+      const owedReports = () => sinceCut().split("progress owed bytes=").length - 1;
+      await waitFor(() => owedReports() >= scenario.heldRedraw!.progressReports!, "progress reports the terminal could not take while it read nothing", TIMEOUT * 4);
+      heldRedraw = {
+        resets_cut: owedFrameTails(trace().slice(beforeResize)).resets_cut,
+        frames_while_owed: owedFrameTails(trace().slice(beforeResize)).frames_while_owed,
+        progress_reports: owedReports(),
+        held_seconds: (performance.now() - heldFrom) / 1000,
+        cpu_seconds: cpuSeconds(fxPid) - cpuBefore,
       };
+      process.kill(relayPid, "SIGUSR2");
+      await waitFor(() => !existsSync(heldFile), "the relay to read again", TIMEOUT);
     }
     let stop: { cpu_seconds: number; owed_at_stop: boolean; frames_while_stopped: number; frames_taking_nothing: number } | undefined;
     let resumedAt = 0;
@@ -676,20 +731,6 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         drainedAt = Number(line.split(" ")[0]);
       }
     }
-    if (scenario.expectExit) {
-      const ended = await terminal.waitForSessionEnd(TIMEOUT * 2);
-      if (ended) terminal = undefined;
-      // A run where fx did not end keeps its evidence.
-      passed = ended;
-      return {
-        exit: {
-          ended,
-          stderr: readFileSync(stderrPath, "utf8"),
-          reset_cuts: trace().split("reset_cut=true").length - 1,
-        },
-        stop,
-      };
-    }
     await waitFor(() => held, "the turn's request");
     if (scenario.escThenSecond || scenario.escOnly) {
       // The first Esc arms the stop and the second stops the turn. Typing
@@ -776,7 +817,9 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       frames,
       partial_frames: partialFrames(trace()),
       reset_frames: resetFrames(trace()),
+      owed_tails: owedFrameTails(trace()),
       key_shown: keyShown,
+      held_redraw: heldRedraw,
       stop,
       native_clear: nativeClear,
       progress,
