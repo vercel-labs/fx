@@ -269,6 +269,10 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             writeStderr(deps, recordingStartMessage(err));
             return .{ .exit = 1 };
         },
+        error.ControlKeyNotSocket => {
+            writeStderr(deps, "fx: --control-key-fd must name one end of a Unix socket pair; a pipe or a file could expose the key while fx starts\n");
+            return .{ .exit = 2 };
+        },
         error.ControlKeyUnreadable, error.ControlKeyInvalid => {
             writeStderr(deps, "fx: --control-key-fd must give 64 hex digits and then end; fx reads it once at startup\n");
             return .{ .exit = 2 };

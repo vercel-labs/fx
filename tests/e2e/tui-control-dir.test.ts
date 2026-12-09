@@ -66,21 +66,40 @@ const SEAL_LABEL: Record<SealedKind, string> = {
   ack: "fx-control-ack-v1",
 };
 
+/// Starts a program with fd 3 as one end of a Unix socket pair whose other
+/// end has already sent the key file's bytes and closed, as a controller
+/// hands fx its key: `python3 <helper> <key file> <program> <args...>`.
+const KEY_SOCKET_LAUNCHER = `import os, socket, sys
+key_path, program = sys.argv[1], sys.argv[2]
+ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+with open(key_path, "rb") as key_file:
+    ours.sendall(key_file.read())
+ours.close()
+os.dup2(theirs.fileno(), 3)
+if theirs.fileno() != 3:
+    theirs.close()
+os.execv(program, sys.argv[2:])
+`;
+
 /// The signer side of the control dir, as fx-manager implements it: one fresh
-/// key per launch, handed to fx on fd 3, and HMAC-SHA256 over
-/// `label 0x00 session_id 0x00 payload`.
+/// key per launch, handed to fx over a Unix socket on fd 3, and HMAC-SHA256
+/// over `label 0x00 session_id 0x00 payload`.
 class Controller {
   readonly key = randomBytes(32);
   readonly keyPath: string;
+  readonly launcherPath: string;
 
-  constructor(dir: string, name: string) {
+  constructor(dir: string, name: string, keyText?: string) {
     this.keyPath = join(dir, `${name}.key`);
-    writeFileSync(this.keyPath, `${this.key.toString("hex")}\n`, { mode: 0o600 });
+    writeFileSync(this.keyPath, keyText ?? `${this.key.toString("hex")}\n`, { mode: 0o600 });
+    this.launcherPath = join(dir, "key-socket-launcher.py");
+    writeFileSync(this.launcherPath, KEY_SOCKET_LAUNCHER);
   }
 
-  /// The launch words for a control root, with fd 3 opened on the key file.
-  launchArgs(controlRoot: string): string {
-    return `--control-dir ${shellQuote(controlRoot)} --control-key-fd 3 3<${shellQuote(this.keyPath)}`;
+  /// The pane command that starts `program` with `args` on a control root,
+  /// its key fd a socket that holds the key.
+  command(program: string, args: string, controlRoot: string): string {
+    return `python3 ${shellQuote(this.launcherPath)} ${shellQuote(this.keyPath)} ${shellQuote(program)} ${args} --control-dir ${shellQuote(controlRoot)} --control-key-fd 3`;
   }
 
   mac(kind: SealedKind, sessionId: string, payload: string): string {
@@ -253,7 +272,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       });
 
       active = await TmuxSession.create({
-        cmd: `${shellQuote(FX_BIN)} ${ctrl.launchArgs(controlRoot)}`,
+        cmd: ctrl.command(FX_BIN, "", controlRoot),
         cwd: workspace,
         env: gatewayEnv(home, gateway),
         stderrPath,
@@ -367,7 +386,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       });
 
       active = await TmuxSession.create({
-        cmd: `${shellQuote(FX_BIN)} --ask ${ctrl.launchArgs("control-rel")}`,
+        cmd: ctrl.command(FX_BIN, "--ask", "control-rel"),
         cwd: workspace,
         env: gatewayEnv(home, gateway),
         stderrPath,
@@ -473,7 +492,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       });
 
       active = await TmuxSession.create({
-        cmd: `${shellQuote(FX_BIN)} --yolo ${ctrl.launchArgs(controlRoot)}`,
+        cmd: ctrl.command(FX_BIN, "--yolo", controlRoot),
         cwd: workspace,
         env: gatewayEnv(home, gateway),
         stderrPath,
@@ -532,7 +551,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       gateway = startDynamicFakeGateway(async () => fakeGatewayFinalText("UNEXPECTED"));
 
       active = await TmuxSession.create({
-        cmd: `${shellQuote(FX_BIN)} ${ctrl.launchArgs(linked)}`,
+        cmd: ctrl.command(FX_BIN, "", linked),
         cwd: workspace,
         env: gatewayEnv(home, gateway),
         stderrPath,
@@ -549,7 +568,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
   );
 
   test(
-    "--control-dir never starts unsigned: no key fd is a usage error and a bad key ends the launch",
+    "--control-dir never starts unsigned: no key fd is a usage error, and a bad key or a key fd that is not a socket ends the launch",
     async () => {
       root = mkdtempSync(join(tmpdir(), "fx-control-dir-k-"));
       const home = join(root, "home");
@@ -567,13 +586,12 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       expect(noKey.stderr).toContain("--control-dir requires --control-key-fd");
       expect(existsSync(controlRoot)).toBe(false);
 
-      const badKeyPath = join(root, "bad.key");
-      writeFileSync(badKeyPath, "not-a-key\n", { mode: 0o600 });
+      const bad = new Controller(root, "bad", "not-a-key\n");
       const stderrPath = join(root, "stderr.log");
       writeFileSync(stderrPath, "");
       gateway = startDynamicFakeGateway(async () => fakeGatewayFinalText("UNEXPECTED"));
       active = await TmuxSession.create({
-        cmd: `${shellQuote(FX_BIN)} --control-dir ${shellQuote(controlRoot)} --control-key-fd 3 3<${shellQuote(badKeyPath)}`,
+        cmd: bad.command(FX_BIN, "", controlRoot),
         cwd: workspace,
         env: gatewayEnv(home, gateway),
         stderrPath,
@@ -583,6 +601,32 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toContain("--control-key-fd must give 64 hex digits");
       expect(existsSync(controlRoot)).toBe(false);
+      await active.kill();
+      active = null;
+
+      // A key in a file or a pipe could be copied through /proc before fx is
+      // protected, so fx refuses it even when the key itself is good.
+      const good = new Controller(root, "good");
+      for (const [name, redirect] of [
+        ["file", `3<${shellQuote(good.keyPath)}`],
+        ["pipe", `3< <(cat ${shellQuote(good.keyPath)})`],
+      ] as const) {
+        const refusedStderr = join(root, `${name}.stderr.log`);
+        writeFileSync(refusedStderr, "");
+        active = await TmuxSession.create({
+          cmd: `bash -c ${shellQuote(`exec ${shellQuote(FX_BIN)} --control-dir ${shellQuote(controlRoot)} --control-key-fd 3 ${redirect}`)}`,
+          cwd: workspace,
+          env: gatewayEnv(home, gateway),
+          stderrPath: refusedStderr,
+          width: 100,
+          height: 32,
+        });
+        expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+        expect(readFileSync(refusedStderr, "utf8")).toContain("--control-key-fd must name one end of a Unix socket pair");
+        expect(existsSync(controlRoot)).toBe(false);
+        await active.kill();
+        active = null;
+      }
     },
     TIMEOUT * 2,
   );
@@ -615,7 +659,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
         const stderrPath = join(root!, `${name}.stderr.log`);
         writeFileSync(stderrPath, "");
         active = await TmuxSession.create({
-          cmd: `${shellQuote(FX_BIN)} ${args} ${ctrl.launchArgs(controlRoot)}`,
+          cmd: ctrl.command(FX_BIN, args, controlRoot),
           cwd: workspace,
           env: gatewayEnv(home, gateway!),
           stderrPath,
@@ -709,7 +753,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
         const stderrPath = join(root!, `${name}.stderr.log`);
         writeFileSync(stderrPath, "");
         active = await TmuxSession.create({
-          cmd: `${shellQuote(FX_BIN)} ${args} ${ctrl.launchArgs(controlRoot)}`,
+          cmd: ctrl.command(FX_BIN, args, controlRoot),
           cwd: workspace,
           env: gatewayEnv(home, gateway!),
           stderrPath,
@@ -833,7 +877,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
         });
 
         active = await TmuxSession.create({
-          cmd: `${shellQuote(installedFx)} ${ctrl.launchArgs(controlRoot)}`,
+          cmd: ctrl.command(installedFx, "", controlRoot),
           cwd: workspace,
           env: {
             ...gatewayEnv(home, gateway),
@@ -915,7 +959,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
         );
 
         active = await TmuxSession.create({
-          cmd: `${shellQuote(installedFx)} ${ctrl.launchArgs(controlRoot)}`,
+          cmd: ctrl.command(installedFx, "", controlRoot),
           cwd: workspace,
           env: {
             ...gatewayEnv(home, gateway),

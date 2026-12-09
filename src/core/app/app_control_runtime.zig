@@ -13,8 +13,8 @@
 //! the root (`permissions.protectControlRoot`).
 //!
 //! fx's own upgrade relaunch keeps the channel: it writes the same key, the
-//! seen ids, and the wait and permission request counts into a fresh pipe
-//! whose read end is the only fd the new fx inherits, and passes the root and
+//! seen ids, and the wait and permission request counts into a fresh Unix
+//! socket whose read end is the only fd the new fx inherits, and passes the root and
 //! that fd as the launch flags (`prepareHandoff`). The controller's commands
 //! stay valid, a command taken before the relaunch stays a replay, and an old
 //! answer cannot match a new prompt's id.
@@ -276,10 +276,15 @@ fn encodeHandoff(alloc: Allocator, key: *const Key, wait_seq: u64, next_request_
 }
 
 /// Reads a key fd once, to the end of its input, and closes it whatever
-/// happens, so no child inherits it. Waits at most `timeout_ms`. The caller
-/// owns the result and zeroes it before it frees it.
-pub fn readKeyInput(alloc: Allocator, fd: i32, timeout_ms: i64) error{ ControlKeyUnreadable, ControlKeyInvalid, OutOfMemory }![]u8 {
+/// happens, so no child inherits it. Waits at most `timeout_ms`. The fd must
+/// be a Unix socket: another process of this user can reopen a pipe or a
+/// file through `/proc/<pid>/fd` in the moment after exec, before fx is
+/// non-dumpable, but never a socket (vercel-labs/fx security finding 21). The
+/// caller owns the result and zeroes it before it frees it.
+pub fn readKeyInput(alloc: Allocator, fd: i32, timeout_ms: i64) error{ ControlKeyUnreadable, ControlKeyInvalid, ControlKeyNotSocket, OutOfMemory }![]u8 {
     defer _ = std.c.close(fd);
+    const stat = ownerAndMode(fd) catch return error.ControlKeyUnreadable;
+    if (stat.mode & file_type_mask != socket_file_type) return error.ControlKeyNotSocket;
     const buf = try alloc.alloc(u8, max_key_input_bytes + 1);
     defer {
         std.crypto.secureZero(u8, buf);
@@ -306,25 +311,36 @@ pub fn readKeyInputAtStartup(alloc: Allocator, fd: i32) ![]u8 {
     return readKeyInput(alloc, fd, key_read_timeout_ms);
 }
 
-/// A pipe that holds `bytes` for the next fx to read on its key fd. Both ends
+/// The socket buffer the handoff asks for on each end: macOS gives a Unix
+/// stream socket 8 KiB unless asked, less than a full handoff.
+const handoff_socket_buffer_bytes: c_int = 64 * 1024;
+
+/// A Unix socket pair that holds `bytes` for the next fx to read on its key
+/// fd. A socket, not a pipe: Linux resets a process's non-dumpable flag on
+/// exec, and until the new fx sets it again another process of this user
+/// could reopen a pipe through `/proc/<pid>/fd` and copy it with `tee(2)`,
+/// which no socket allows (vercel-labs/fx security finding 21). Both ends
 /// are close-on-exec, so nothing fx starts inherits them; the relaunch clears
 /// it on the read end alone, right before it replaces the process. The write
 /// end never blocks: a handoff that does not fit is an error, never a hang.
-/// Returns the read end; the write end is closed.
-fn handoffPipe(bytes: []const u8) error{ HandoffPipeFailed, HandoffTooLarge }!i32 {
+/// Returns the read end; the write end is closed, so the reader sees the end.
+fn handoffSocket(bytes: []const u8) error{ HandoffChannelFailed, HandoffTooLarge }!i32 {
     var fds: [2]std.c.fd_t = undefined;
-    if (std.c.pipe(&fds) != 0) return error.HandoffPipeFailed;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.HandoffChannelFailed;
     var keep_read = false;
     defer if (!keep_read) {
         _ = std.c.close(fds[0]);
     };
     defer _ = std.c.close(fds[1]);
     for (fds) |fd| {
-        if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.HandoffPipeFailed;
+        if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.HandoffChannelFailed;
     }
+    const size = handoff_socket_buffer_bytes;
+    if (std.c.setsockopt(fds[1], std.c.SOL.SOCKET, std.c.SO.SNDBUF, &size, @sizeOf(c_int)) != 0) return error.HandoffChannelFailed;
+    if (std.c.setsockopt(fds[0], std.c.SOL.SOCKET, std.c.SO.RCVBUF, &size, @sizeOf(c_int)) != 0) return error.HandoffChannelFailed;
     const flags = std.c.fcntl(fds[1], std.c.F.GETFL, @as(c_int, 0));
-    if (flags < 0) return error.HandoffPipeFailed;
-    if (std.c.fcntl(fds[1], std.c.F.SETFL, flags | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) != 0) return error.HandoffPipeFailed;
+    if (flags < 0) return error.HandoffChannelFailed;
+    if (std.c.fcntl(fds[1], std.c.F.SETFL, flags | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) != 0) return error.HandoffChannelFailed;
     var written: usize = 0;
     while (written < bytes.len) {
         const n = std.c.write(fds[1], bytes[written..].ptr, bytes.len - written);
@@ -335,8 +351,27 @@ fn handoffPipe(bytes: []const u8) error{ HandoffPipeFailed, HandoffTooLarge }!i3
     return fds[0];
 }
 
+/// Makes fx non-dumpable before anything else runs when it was started with
+/// a key fd, so the fd's key is never readable through `/proc` or a debugger
+/// while startup runs (vercel-labs/fx security finding 21). Covers a
+/// controller's first launch and fx's own upgrade relaunch alike.
+pub fn protectBeforeStart(argc: c_int, argv: [*][*:0]c_char) void {
+    var index: usize = 1;
+    while (index < @as(usize, @intCast(@max(argc, 0)))) : (index += 1) {
+        if (!namesKeyFd(std.mem.span(@as([*:0]const u8, @ptrCast(argv[index]))))) continue;
+        // Safe to ignore: configure makes the same call before it uses the
+        // key and refuses to start when it fails.
+        denyMemoryReads() catch {};
+        return;
+    }
+}
+
+fn namesKeyFd(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--control-key-fd") or std.mem.startsWith(u8, arg, "--control-key-fd=");
+}
+
 /// What an upgrade relaunch passes to the new fx: the read end of its key
-/// pipe and the control root, absolute. Owned; `deinit` closes and frees.
+/// socket and the control root, absolute. Owned; `deinit` closes and frees.
 pub const Handoff = struct {
     read_fd: i32,
     root_dir: []u8,
@@ -849,6 +884,8 @@ fn encodeApprovalWaitJson(
 }
 
 const OwnerAndMode = struct { uid: u32, mode: u32 };
+const file_type_mask: u32 = 0o170000;
+const socket_file_type: u32 = 0o140000;
 
 fn ownerAndMode(fd: std.posix.fd_t) error{ControlDirUnsafe}!OwnerAndMode {
     if (comptime builtin.target.os.tag == .linux) {
@@ -953,7 +990,7 @@ pub fn Runtime(comptime App: type) type {
             app.main_agent.worker.continuePermissionRequestIdsFrom(next);
         }
 
-        /// Writes the key and the control state into a fresh pipe for the fx
+        /// Writes the key and the control state into a fresh socket for the fx
         /// an upgrade relaunch starts, before this process shuts the channel
         /// down. The same key keeps the controller's commands valid; the seen
         /// ids keep a replay refused; the wait and request counts keep an old
@@ -972,7 +1009,7 @@ pub fn Runtime(comptime App: type) type {
                 std.crypto.secureZero(u8, bytes);
                 app.alloc.free(bytes);
             }
-            const read_fd = handoffPipe(bytes) catch |err| return .{ .failed = err };
+            const read_fd = handoffSocket(bytes) catch |err| return .{ .failed = err };
             const root_copy = app.alloc.dupe(u8, root_dir) catch |err| {
                 _ = std.c.close(read_fd);
                 return .{ .failed = err };
@@ -1496,9 +1533,9 @@ test "the MAC is HMAC-SHA256 over the kind label, the session, and the payload, 
     try std.testing.expectEqualSlices(u8, &want, &macOf(&key, .command, "sess-9", "{\"id\":\"a\",\"op\":\"quit\"}"));
 }
 
-fn writeKeyPipe(text: []const u8, close_write: bool) ![2]std.posix.fd_t {
+fn writeKeySocket(text: []const u8, close_write: bool) ![2]std.posix.fd_t {
     var fds: [2]std.posix.fd_t = undefined;
-    if (std.c.pipe(&fds) != 0) return error.PipeFailed;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
     if (text.len > 0 and std.c.write(fds[1], text.ptr, text.len) != @as(isize, @intCast(text.len))) return error.WriteFailed;
     if (close_write) {
         _ = std.c.close(fds[1]);
@@ -1515,7 +1552,7 @@ fn testReadKey(fd: i32, timeout_ms: i64) !Key {
 
 test "the key reads once from its fd as 64 hex digits, and the fd is closed after" {
     const hex = "00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF";
-    const good = try writeKeyPipe(hex ++ "\n", true);
+    const good = try writeKeySocket(hex ++ "\n", true);
     const key = try testReadKey(good[0], 1000);
     try std.testing.expectEqual(@as(u8, 0x00), key[0]);
     try std.testing.expectEqual(@as(u8, 0xff), key[31]);
@@ -1523,18 +1560,24 @@ test "the key reads once from its fd as 64 hex digits, and the fd is closed afte
     var probe: [1]u8 = undefined;
     try std.testing.expect(std.c.read(good[0], &probe, 1) < 0);
 
-    try std.testing.expectError(error.ControlKeyInvalid, testReadKey((try writeKeyPipe("abcd\n", true))[0], 1000));
-    try std.testing.expectError(error.ControlKeyInvalid, testReadKey((try writeKeyPipe(hex ++ hex, true))[0], 1000));
-    try std.testing.expectError(error.ControlKeyInvalid, testReadKey((try writeKeyPipe("zz" ++ hex[2..], true))[0], 1000));
+    try std.testing.expectError(error.ControlKeyInvalid, testReadKey((try writeKeySocket("abcd\n", true))[0], 1000));
+    try std.testing.expectError(error.ControlKeyInvalid, testReadKey((try writeKeySocket(hex ++ hex, true))[0], 1000));
+    try std.testing.expectError(error.ControlKeyInvalid, testReadKey((try writeKeySocket("zz" ++ hex[2..], true))[0], 1000));
     // A second line that is not fx's own handoff is refused.
-    try std.testing.expectError(error.ControlKeyInvalid, testReadKey((try writeKeyPipe(hex ++ "\nmore\n", true))[0], 1000));
+    try std.testing.expectError(error.ControlKeyInvalid, testReadKey((try writeKeySocket(hex ++ "\nmore\n", true))[0], 1000));
+    // A pipe or a file could leak the key in the moment after exec.
+    var pipe_fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&pipe_fds));
+    _ = std.c.write(pipe_fds[1], hex, hex.len);
+    _ = std.c.close(pipe_fds[1]);
+    try std.testing.expectError(error.ControlKeyNotSocket, testReadKey(pipe_fds[0], 1000));
     // A controller that never finishes the key does not hold startup.
-    const open = try writeKeyPipe(hex, false);
+    const open = try writeKeySocket(hex, false);
     defer _ = std.c.close(open[1]);
     try std.testing.expectError(error.ControlKeyUnreadable, testReadKey(open[0], 50));
 }
 
-test "an upgrade relaunch hands the same key, the counts, and the seen ids to the next fx through one close-on-exec pipe" {
+test "an upgrade relaunch hands the same key, the counts, and the seen ids to the next fx through one close-on-exec socket" {
     const alloc = std.testing.allocator;
     var state: State = .{ .key = testKey(0x33), .wait_seq = 7 };
     defer state.seen.deinit(alloc);
@@ -1543,7 +1586,7 @@ test "an upgrade relaunch hands the same key, the counts, and the seen ids to th
 
     const bytes = try encodeHandoff(alloc, &state.key, state.wait_seq, 42, &state.seen);
     defer alloc.free(bytes);
-    const read_fd = try handoffPipe(bytes);
+    const read_fd = try handoffSocket(bytes);
     // Close-on-exec until the relaunch clears it on this end alone.
     try std.testing.expect(std.c.fcntl(read_fd, std.c.F.GETFD, @as(c_int, 0)) & std.c.FD_CLOEXEC != 0);
 
@@ -1565,6 +1608,33 @@ test "an upgrade relaunch hands the same key, the counts, and the seen ids to th
     try std.testing.expectEqual(Seen.replayed, next.noteSeen(alloc, "cmd-1"));
     try std.testing.expectEqual(Seen.replayed, next.noteSeen(alloc, "cmd-2"));
     try std.testing.expectEqual(Seen.fresh, next.noteSeen(alloc, "cmd-3"));
+}
+
+test "the handoff's read end is a socket that /proc cannot reopen, and the largest handoff fits" {
+    const alloc = std.testing.allocator;
+    const largest = try alloc.alloc(u8, max_key_input_bytes);
+    defer alloc.free(largest);
+    @memset(largest, 'x');
+    const read_fd = try handoffSocket(largest);
+    if (comptime builtin.target.os.tag == .linux) {
+        // A same-user reader in the window after exec would reopen a pipe
+        // here and copy it with tee(2); a socket refuses the open.
+        var path_buf: [64]u8 = undefined;
+        const path = try std.mem.printSentinel(&path_buf, "/proc/self/fd/{d}", .{read_fd}, 0);
+        const reopened = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+        if (reopened >= 0) _ = std.c.close(reopened);
+        try std.testing.expect(reopened < 0);
+    }
+    const input = try readKeyInput(alloc, read_fd, 1000);
+    defer alloc.free(input);
+    try std.testing.expectEqual(largest.len, input.len);
+}
+
+test "only a launch that names a key fd turns non-dumpable before start" {
+    try std.testing.expect(namesKeyFd("--control-key-fd"));
+    try std.testing.expect(namesKeyFd("--control-key-fd=3"));
+    try std.testing.expect(!namesKeyFd("--control-dir"));
+    try std.testing.expect(!namesKeyFd("--control-key-fdx"));
 }
 
 test "a handoff input with a wrong count, length, or label is refused" {
