@@ -11195,6 +11195,25 @@ test "a key typed right after the key mode starts is read whole and never echoes
     try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&screen, 0));
 }
 
+test "input typed before the key mode starts is dropped, and input after it is the key" {
+    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
+    const pty = try openTestPtyPair();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+
+    try typeIntoPty(pty.master, "typed_before_the_prompt\r");
+    // A pty hands typed bytes to the terminal later; wait until they arrive,
+    // so the mode's start is what drops them.
+    var typed_in = [_]std.posix.pollfd{.{ .fd = pty.slave, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&typed_in, -1));
+    const mode = try key_prompt.Mode.enter(pty.slave, pty.slave);
+    defer mode.leave();
+    try typeIntoPty(pty.master, "vck_after\r");
+    const key = try key_prompt.readKey(std.testing.allocator, pty.slave, ignoreMask, null);
+    defer secret.zeroAndFree(std.testing.allocator, key);
+    try std.testing.expectEqualStrings("vck_after", key);
+}
+
 test "Ctrl+C typed in the key mode reaches the read as a byte and cancels it" {
     if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
     const pty = try openTestPtyPair();
@@ -11203,7 +11222,9 @@ test "Ctrl+C typed in the key mode reaches the read as a byte and cancels it" {
 
     const mode = try key_prompt.Mode.enter(pty.slave, pty.slave);
     defer mode.leave();
-    try typeIntoPty(pty.master, "vck_half\x03");
+    // Where the terminal still took Ctrl+C as its signal key, it would drop
+    // what came before and the read would return "x".
+    try typeIntoPty(pty.master, "vck_half\x03x\r");
     try std.testing.expectError(error.SetupCancelled, key_prompt.readKey(std.testing.allocator, pty.slave, ignoreMask, null));
 }
 
