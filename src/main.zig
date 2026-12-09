@@ -2751,7 +2751,7 @@ const App = struct {
     /// changes the host only while no turn of any agent runs, so each turn
     /// keeps the servers it started with.
     pub fn applyMcpHostReload(self: *App, agent: *agents.Agent) void {
-        if (self.noTurnGoing()) self.mcp.letReloadChange();
+        self.mcp.gateReload(self.noTurnGoing());
         if (self.mcp.takeReload()) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         _ = self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .requested);
         self.mcp.signInAfterAdd();

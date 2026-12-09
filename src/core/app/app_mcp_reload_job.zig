@@ -16,8 +16,8 @@ const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 pub const Changes = enum {
     /// At once, as for a `/mcp` command or the menu.
     now,
-    /// Only once `State.letChange` says so: a reload a prompt started waits until no turn runs, so a turn keeps the
-    /// servers it started with.
+    /// Only while no turn runs: a reload a prompt started waits at its hook while one does, so a turn keeps the
+    /// servers it started with. The terminal's thread opens and closes the gate (`State.gate`).
     between_turns,
 };
 
@@ -42,17 +42,20 @@ pub const Outcome = union(enum) {
     cancelled,
 };
 
-/// The values of `Job.gate`. One word holds both the go-ahead and the cancel, so a wake for either is never lost.
+/// The values of `Job.gate`. One word holds the go-ahead, the cancel, and whether the load went on, so a wake is never
+/// lost, and a close of the gate never comes after the load began to change the host.
 const gate_wait: u32 = 0;
 const gate_go: u32 = 1;
 const gate_cancelled: u32 = 2;
+const gate_passed: u32 = 3;
 
 const Job = struct {
     alloc: std.mem.Allocator,
     /// Its `workspace_root` is the job's own copy.
     request: Request,
-    /// Whether the load may change the host (`gate_go`), waits (`gate_wait`), or must stop (`gate_cancelled`). The
-    /// terminal's thread sets it; the load reads it after it read the config, before it changes a host.
+    /// Whether the load may change the host (`gate_go`), waits (`gate_wait`), must stop (`gate_cancelled`), or went on
+    /// to change it (`gate_passed`). The terminal's thread sets the first three; the load reads it after it read the
+    /// config, and sets `gate_passed` as it goes on.
     gate: std.atomic.Value(u32),
     /// Set by the job's task when it returns. The terminal's thread reads `outcome` only after this is set.
     done: std.atomic.Value(bool) = .init(false),
@@ -81,8 +84,9 @@ const Job = struct {
         const self: *Job = @ptrCast(@alignCast(context));
         if (self.gate.load(.acquire) == gate_wait) debug_trace.logf("mcp", "MCP config reload read; it changes the host once no turn runs", .{});
         while (true) switch (self.gate.load(.acquire)) {
-            gate_go => return,
+            gate_go => if (self.gate.cmpxchgStrong(gate_go, gate_passed, .acq_rel, .acquire) == null) return,
             gate_cancelled => return error.Canceled,
+            gate_passed => return,
             else => io_mod.getIo().futexWait(u32, &self.gate.raw, gate_wait) catch return error.Canceled,
         };
     }
@@ -98,6 +102,8 @@ pub const State = struct {
     job: ?*Job = null,
     /// Set by the first `cancel`: fx closes, and no reload starts from then on.
     stopped: bool = false,
+    /// The running reload changes the host at once: it was started so, or a person asked for MCP since.
+    now: bool = false,
 
     /// Starts a reload as an `std.Io` task. One runs at a time: the caller waits for `finished` before it starts
     /// another. `alloc` must be thread-safe; the load builds a new host with it. After `cancel`, it starts none and
@@ -112,6 +118,7 @@ pub const State = struct {
         job.* = .{ .alloc = alloc, .request = request, .gate = .init(if (go) gate_go else gate_wait) };
         job.request.workspace_root = try alloc.dupe(u8, request.workspace_root);
         errdefer alloc.free(job.request.workspace_root);
+        self.now = go;
         if (comptime builtin.single_threaded) {
             job.run();
         } else {
@@ -125,12 +132,23 @@ pub const State = struct {
         return self.job != null;
     }
 
-    /// Lets the running reload change the host once it has read the config: a person asked for MCP, or no turn runs.
-    pub fn letChange(self: *State) void {
+    /// Each pass of the loop, and before a prompt's turn: a reload a prompt started may change the host only while
+    /// no turn runs. The gate opens when none runs and closes when one does, unless the load already went on or a
+    /// person asked for MCP (`changeNow`).
+    pub fn gate(self: *State, no_turn: bool) void {
         const job = self.job orelse return;
-        if (job.gate.cmpxchgStrong(gate_wait, gate_go, .acq_rel, .acquire) == null) {
-            io_mod.getIo().futexWake(u32, &job.gate.raw, 1);
+        if (no_turn) {
+            if (job.gate.cmpxchgStrong(gate_wait, gate_go, .acq_rel, .acquire) == null) io_mod.getIo().futexWake(u32, &job.gate.raw, 1);
+        } else if (!self.now) {
+            _ = job.gate.cmpxchgStrong(gate_go, gate_wait, .acq_rel, .acquire);
         }
+    }
+
+    /// A person asked for MCP, such as with `/mcp`: the running reload changes the host at once, even while a turn runs.
+    pub fn changeNow(self: *State) void {
+        if (self.job == null) return;
+        self.now = true;
+        self.gate(true);
     }
 
     /// The finished reload's outcome, or null while it runs. Valid until `finish`.
@@ -253,7 +271,7 @@ test "a reload runs as a task: nothing waits for it, and its outcome is there on
     try testing.expect(!state.running());
 }
 
-test "a reload a prompt started reads the config at once, and changes the host only once letChange says so" {
+test "a reload a prompt started reads the config at once, and changes the host only once the gate opens" {
     HeldLoad.reset();
     HeldLoad.letGo();
     var state: State = .{};
@@ -261,10 +279,30 @@ test "a reload a prompt started reads the config at once, and changes the host o
     try HeldLoad.waitRead();
     // It has read the config and waits at the hook: no outcome yet, so no host changed.
     try testing.expectEqual(@as(?Outcome, null), state.finished());
-    state.letChange();
+    state.gate(true);
     state.awaitForTest();
     try testing.expect(state.finished().? == .loaded);
     try testing.expect(!HeldLoad.saw_cancel.load(.acquire));
+    state.finish();
+}
+
+test "a gate opened while the reload waits on a pin closes again when a turn starts, unless a person asked for MCP" {
+    HeldLoad.reset();
+    var state: State = .{};
+    try state.start(testing.allocator, heldRequest(.between_turns));
+    try HeldLoad.waitStarted();
+    // A pass with no turn opens the gate while the load still waits on a pin; then a prompt starts a turn.
+    state.gate(true);
+    state.gate(false);
+    HeldLoad.letGo();
+    try HeldLoad.waitRead();
+    try testing.expectEqual(@as(?Outcome, null), state.finished());
+    // During the turn a person opens /mcp, and the reload goes on; a later turn's pass leaves it so.
+    state.changeNow();
+    state.gate(false);
+    state.awaitForTest();
+    try testing.expect(state.finished().? == .loaded);
+    try testing.expectEqual(gate_passed, state.job.?.gate.load(.acquire));
     state.finish();
 }
 

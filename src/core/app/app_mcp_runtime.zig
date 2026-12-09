@@ -226,7 +226,7 @@ pub const State = struct {
         files,
         /// The config files, before a prompt while no turn runs. The prompt
         /// goes on with the servers fx has: the reload reads the config at
-        /// once, and changes the host only between turns (`letReloadChange`).
+        /// once, and changes the host only between turns (`gateReload`).
         prompt,
     };
 
@@ -252,8 +252,9 @@ pub const State = struct {
         self.host_reload_due = null;
         if (!requested and due == null and check == .requested) return false;
         const now = requested or check == .files;
-        // A person asked for MCP, so a reload a prompt started may change the host now.
-        if (now) self.host_reload.letChange();
+        // A person asked for MCP, so a reload a prompt started may change the host now. A prompt's turn starts
+        // next: from here, a reload a prompt started waits for it.
+        if (now) self.host_reload.changeNow() else if (check == .prompt) self.host_reload.gate(false);
         // Read before the reload reads the files, as in `loadHost`.
         const stamp = configStamp(alloc, home, workspace_root);
         if (!requested and due == null) if (self.host_config_stamp) |last| if (last == stamp) return false;
@@ -271,10 +272,10 @@ pub const State = struct {
         return true;
     }
 
-    /// On the UI thread, while no turn of any agent runs: a reload a prompt
-    /// started may now change the host.
-    pub fn letReloadChange(self: *State) void {
-        self.host_reload.letChange();
+    /// On the UI thread, each pass: a reload a prompt started may change
+    /// the host only while no turn of any agent runs.
+    pub fn gateReload(self: *State, no_turn: bool) void {
+        self.host_reload.gate(no_turn);
     }
 
     /// Starts the reload task, leasing the current host for it. A reload that
@@ -2225,7 +2226,7 @@ test "a reload a prompt started changes the host only between turns, or once a p
     try std.testing.expect(!state.takeReload());
     try std.testing.expectEqual(@as(u32, 0), HeldReload.changed.load(.acquire));
     // The turn ends: the next pass lets it change the host.
-    state.letReloadChange();
+    state.gateReload(true);
     try landReload(&state);
     try std.testing.expectEqual(@as(u32, 1), HeldReload.changed.load(.acquire));
 
@@ -2249,14 +2250,14 @@ test "a reload a prompt started changes the host only between turns, or once a p
         \\{"mcp":{"a":{"url":"https://a.example/mcp"}}}
     );
     try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .prompt));
-    state.letReloadChange();
+    state.gateReload(true);
     try landReload(&state);
     try std.testing.expectEqual(@as(?mcp_reload_job.Changes, .between_turns), state.host_reload_due);
     try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .requested));
     try HeldReload.waitStarted(4);
     try std.testing.expect(!state.takeReload());
     try std.testing.expectEqual(@as(u32, 3), HeldReload.changed.load(.acquire));
-    state.letReloadChange();
+    state.gateReload(true);
     try landReload(&state);
     try std.testing.expectEqual(@as(u32, 4), HeldReload.changed.load(.acquire));
 }
