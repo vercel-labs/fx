@@ -2531,7 +2531,7 @@ test "compact auth picker keeps the selected hub action visible" {
     try std.testing.expect(std.mem.find(u8, row.items, "Credential source") != null);
 }
 
-test "setup connections shows linked Google plan email, sign-out actions, and manage access link" {
+test "setup connections shows linked Google plan email, sign-out actions, manage access, and help links" {
     const alloc = std.testing.allocator;
     const view = auth_runtime.PickerView{
         .active = true,
@@ -2545,7 +2545,7 @@ test "setup connections shows linked Google plan email, sign-out actions, and ma
     };
 
     const row_count = authPickerReservedRows(view, 30, 0, 0);
-    try std.testing.expectEqual(@as(u16, 10), row_count);
+    try std.testing.expectEqual(@as(u16, 11), row_count);
 
     var screen: std.ArrayList(u8) = .empty;
     defer screen.deinit(alloc);
@@ -2561,6 +2561,7 @@ test "setup connections shows linked Google plan email, sign-out actions, and ma
     try std.testing.expect(std.mem.find(u8, screen.items, "Sign out on this device: /logout google") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "Disconnect Google Account: /logout google --disconnect") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "Manage access: https://myaccount.google.com/connections") != null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "Help: https://ai.dev/connect") != null);
 }
 
 test "auth picker renders the staged switch and disabled team screens" {

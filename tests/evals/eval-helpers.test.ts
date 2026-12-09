@@ -20,6 +20,7 @@ import {
   fxChildEnv,
   fxEnvChanges,
   fxPaneEnvArgs,
+  isFxChildEnv,
   PANE_OWN_ENV_KEYS,
   runEval,
   runTeardown,
@@ -36,6 +37,23 @@ function evalHomes(): Set<string> {
 }
 
 describe("eval helpers", () => {
+  test("fxChildEnv marks its output, a spread keeps the mark, and its names stay as they were", () => {
+    const inherited = { PATH: "/usr/bin", HOME: "/Users/example", FX_TEST_RUNNER_CANARY: "1" };
+    const built = fxChildEnv({ FX_MODEL: "test/model" }, { inherited });
+    expect(isFxChildEnv(built)).toBe(true);
+    expect(isFxChildEnv({ ...built, NO_COLOR: "1" })).toBe(true);
+    expect(isFxChildEnv(Object.assign({}, built))).toBe(true);
+    expect(isFxChildEnv({ PATH: "/usr/bin" })).toBe(false);
+    expect(isFxChildEnv({ ...inherited })).toBe(false);
+    // The mark is a symbol key: no name, entry, or JSON field.
+    expect(Object.keys(built).sort()).toEqual(["FX_MODEL", "FX_SOUND", "HOME", "PATH"]);
+    expect(Object.entries(built).every(([key]) => typeof key === "string")).toBe(true);
+    expect(JSON.parse(JSON.stringify(built))).toEqual({ PATH: "/usr/bin", HOME: "/Users/example", FX_SOUND: "0", FX_MODEL: "test/model" });
+    // A copy through its entries or structuredClone keeps no mark.
+    expect(isFxChildEnv(Object.fromEntries(Object.entries(built)))).toBe(false);
+    expect(isFxChildEnv(structuredClone(built))).toBe(false);
+  });
+
   test("fxChildEnv mutes sound unless the caller sets FX_SOUND", () => {
     const loud = { FX_SOUND: "max", PATH: "/bin" };
     expect(fxChildEnv({}, { inherited: loud }).FX_SOUND).toBe("0");
