@@ -2503,12 +2503,7 @@ fn noticeContinuationIndent(text: []const u8, cursor: usize, cols: u16) usize {
     // A row can start with the sequences before its first character, which
     // `scanNoticeLine` leaves to the next row, so the indent is measured on
     // that character.
-    var at = cursor;
-    while (at < text.len and text[at] == 0x1b) {
-        const sequence_end = display_width.ansiSequenceEnd(text, at);
-        if (sequence_end <= at) break;
-        at = sequence_end;
-    }
+    const at = leadingSequencesEnd(text, cursor, text.len);
     if (at >= text.len or text[at] == '\n' or text[at] == '\r') return 2;
     const unit = display_width.displayUnitAt(text, at);
     return if (unit.cell_width <= cols - 2) 2 else 0;
@@ -2527,14 +2522,22 @@ fn appendNoticeRow(
     active_hyperlink: *?[]const u8,
 ) !void {
     try out.appendNTimes(alloc, ' ', indent);
+    // The link the terminal holds on this row: the one the row opens again,
+    // then the ones its own sequences open or close.
+    var on_row: ?[]const u8 = null;
     if (active_hyperlink.*) |opener| {
-        // The link opens again only when the sequences at the row's start,
-        // which the cut above left to it, keep it: ones that close it or
-        // open another write that themselves, so the row holds no link with
-        // no text.
+        // The link opens again only when the row has text after the
+        // sequences at its start, which the cut above left to it, and those
+        // keep it: ones that close it or open another write that themselves,
+        // so the row holds no link with no text. A blank line inside the link
+        // opens nothing.
+        const lead_end = leadingSequencesEnd(logical, start, end);
         var after_lead: ?[]const u8 = opener;
-        updateNoticeHyperlinkState(logical[start..leadingSequencesEnd(logical, start, end)], &after_lead);
-        if (after_lead != null and after_lead.?.ptr == opener.ptr) try out.appendSlice(alloc, opener);
+        updateNoticeHyperlinkState(logical[start..lead_end], &after_lead);
+        if (lead_end < end and after_lead != null and after_lead.?.ptr == opener.ptr) {
+            try out.appendSlice(alloc, opener);
+            on_row = opener;
+        }
     }
     if (start < @min(end, label_end)) {
         try out.appendSlice(alloc, noticeLabelStyle(styles, tone));
@@ -2548,7 +2551,8 @@ fn appendNoticeRow(
     }
     if (start == end) try out.appendSlice(alloc, styles.reset_style);
     updateNoticeHyperlinkState(logical[start..end], active_hyperlink);
-    if (active_hyperlink.* != null) {
+    updateNoticeHyperlinkState(logical[start..end], &on_row);
+    if (on_row != null) {
         try out.appendSlice(alloc, notice_link_underline_off);
         try out.appendSlice(alloc, notice_osc8_close);
     }
@@ -4562,6 +4566,38 @@ test "a notice row that breaks at a space leaves an opener before it to the next
         }
     }
     try std.testing.expectEqual(@as(usize, 4), linked);
+}
+
+test "a blank line inside a notice's link opens no link on its row" {
+    // From #4786's deep review: the blank row opened the link again with
+    // nothing after it, then closed it, an empty link.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = link ++ "abc\n\ndef" ++ close,
+    }, .{}, 20);
+    defer alloc.free(rendered);
+    expectRowsLinkTheirOwnText(rendered) catch |err| {
+        std.debug.print("rows: {any}\n", .{rendered});
+        return err;
+    };
+    // The link's text stays linked on both sides of the blank row.
+    const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
+    defer alloc.free(fed);
+    var grid = try vt_emulator.Grid.init(alloc, 20, 6);
+    defer grid.deinit();
+    try grid.feed(fed);
+    var linked: usize = 0;
+    for (1..7) |row| for (1..21) |col| {
+        const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+        if (cell.style.hyperlink_id == 0) continue;
+        linked += 1;
+        try std.testing.expect(cell.codepoint >= 'a' and cell.codepoint <= 'f');
+    };
+    try std.testing.expectEqual(@as(usize, 6), linked);
 }
 
 test "a notice row cut inside a word leaves the sequences before the cut to the next row" {
