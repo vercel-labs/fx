@@ -343,6 +343,22 @@ test "dashes quotes and emoji end a word" {
     try std.testing.expectEqual(@as(usize, "foo—".len), previousWordStart(text, "foo—bar".len));
 }
 
+test "word boundaries stay in bounds and move one way on broken utf8" {
+    const cases = [_][]const u8{
+        "",                 "'",                                 "a'",            "'a",         "\x80'a",
+        "a'\x80",           "\xe2\x80",                          "a\xe2\x80\x99", "\xff\xfe'x", "x'\xbf\xbf\xbf\xbfy",
+        "don\xe2\x80\x99t", "\xf0\x9f\x99\x82'\xf0\x9f\x99\x82",
+    };
+    for (cases) |text| {
+        for (0..text.len + 2) |cursor| {
+            const end = nextWordEnd(text, cursor);
+            try std.testing.expect(end >= @min(cursor, text.len) and end <= text.len);
+            try std.testing.expect(previousWordStart(text, cursor) <= @min(cursor, text.len));
+            if (cursor < text.len) _ = isWordCharacterAt(text, cursor);
+        }
+    }
+}
+
 test "logical line boundaries clamp to the current line" {
     const text = "alpha\nbeta\ngamma";
     try std.testing.expectEqual(@as(usize, 0), logicalLineStart(text, 5));
