@@ -824,10 +824,15 @@ fn streamAgentCompletion(
             .ownership = .owned,
         } };
     }
-    return .{ .completed = .{
+    var completed: agent_stream_provider_contract.Result = .{ .completed = .{
         .completion = result.completion,
         .ownership = .owned,
     } };
+    chat_completions_protocol.redactCompletionFailureDetail(alloc, &completed.completed.completion, request.credential.secret()) catch |err| {
+        completed.deinit(alloc);
+        return err;
+    };
+    return completed;
 }
 
 /// Gateway reports the last provider it tried, so a provider's size rejection
@@ -929,6 +934,61 @@ test "a Gateway 400 that quotes the key in its schema fields keeps no key in its
         try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.invalid_request, failure.kind);
         try std.testing.expectEqualStrings(case.schema, schema);
         try std.testing.expect(!detail_has_key);
+        try scan.expectWiped();
+    }
+}
+
+test "a Gateway reply whose error event quotes the key hands out its detail masked" {
+    const alloc = std.testing.allocator;
+    const finish = "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"error\",\"raw\":\"provider_error\"}}\n\ndata: [DONE]\n\n";
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    for ([_][]const u8{
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK\"}}\n\n" ++ finish,
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK\"}}\n\n" ++ finish,
+    }) |wire| {
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/chat");
+        defer alloc.free(url);
+        const env = try raw_answer_testing.Env.install(alloc, &.{.{ chat_url_env, url }});
+        defer env.deinit();
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var cancelled: std.atomic.Value(bool) = .init(false);
+        var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+        var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+        const streamed = streamAgentCompletion(null, scan.allocator(), .{
+            .credential = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .ai_gateway_api_key } },
+            .model = "test/model",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .prepared_request_body = "{}",
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+            .admission = .{ .context = &cancelled, .admit_fn = Ignore.admit },
+            .cancel_flag = &cancelled,
+        });
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        const completion = switch (result) {
+            .completed => |completed| completed.completion,
+            .failed => return error.TestExpectedCompletion,
+        };
+        const detail = completion.provider_failure_detail orelse "";
+        const finished_failed = completion.finish_reason.? == .provider_error;
+        const masked = std.mem.find(u8, detail, "refused") != null and std.mem.find(u8, detail, "SECRET_MARK") == null;
+        result.deinit(scan.allocator());
+        try std.testing.expect(finished_failed);
+        try std.testing.expect(masked);
         try scan.expectWiped();
     }
 }

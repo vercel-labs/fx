@@ -54,7 +54,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
+import { collectFiles, ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 import { bunSpawnFx, bunSpawnFxSync, spawnFx } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5.5";
@@ -16349,6 +16349,43 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.recovery).toEqual({ state: "recovered", attempt: 2, cause: "server" });
       expect(gateway.requestCount()).toBe(2);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    ["plain", "SECRET_GW_42"],
+    ["as a JSON escape", "\\u0053ECRET_GW_42"],
+  ])("a key that a gateway error event quotes %s reaches no output, trace, or saved session", async (_form, quoted) => {
+    const key = "SECRET_GW_42";
+    const root = createFixtureRoot("gateway-error-key");
+    const tracePath = join(root.root, "trace.log");
+    const gateway = startGateway(() =>
+      sse(
+        `data: {"type":"error","error":{"code":"invalid_api_key","message":"refused ${quoted}"}}\n\n` +
+          'data: {"type":"finish","finishReason":{"unified":"error","raw":"provider_error"}}\n\n' +
+          "data: [DONE]\n\n",
+      ),
+    );
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "Return the fixture response."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, tracePath), AI_GATEWAY_API_KEY: key },
+        timeoutMs: 15_000,
+      });
+      const trace = readFileSync(tracePath, "utf8");
+      const saved = collectFiles(join(root.home, ".fx")).map(path => readFileSync(path, "utf8")).join("\n");
+
+      expect(result.code).toBe(1);
+      expect(gateway.requestCount()).toBe(1);
+      // The provider's own words still reach every place, without the key.
+      expect(JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n")).toContain("invalid_api_key: refused");
+      expect(result.stderr).toContain("[notice] invalid_api_key: refused");
+      expect(trace).toContain("event=route_failure");
+      expect(trace).toContain("detail=invalid_api_key: refused");
+      for (const place of [result.stdout, result.stderr, trace, saved]) expect(place).not.toContain(key);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });

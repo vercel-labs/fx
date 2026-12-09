@@ -736,7 +736,7 @@ pub const Result = union(enum) {
             },
             .failed => |failure| if (failure.ownership == .owned) {
                 if (failure.detail) |detail| secret.zeroAndFree(alloc, detail);
-                if (failure.interactive_detail) |detail| alloc.free(detail);
+                if (failure.interactive_detail) |detail| secret.zeroAndFree(alloc, detail);
                 // A schema copies names from the provider's error body.
                 if (failure.diagnostics.schema) |schema| secret.zeroAndFree(alloc, schema);
                 if (failure.diagnostics.request_shape) |shape| alloc.free(shape);
@@ -823,6 +823,19 @@ test "an owned failure wipes its schema diagnostic before it frees it" {
         .ownership = .owned,
     } };
     result.deinit(alloc);
+    try scan.expectWiped();
+}
+
+test "an owned failure wipes its interactive detail before it frees it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var result: Result = .{ .failed = .{
+        .kind = .unauthorized,
+        .interactive_detail = try alloc.dupe(u8, "refused SECRET_MARK"),
+        .ownership = .owned,
+    } };
+    result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), scan.released);
     try scan.expectWiped();
 }
 

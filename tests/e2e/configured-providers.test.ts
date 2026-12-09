@@ -1181,6 +1181,37 @@ describe("custom connection options", () => {
   }, 15000);
 
   test.each([
+    ["plain", "own-provider-token", "org-fixture-123"],
+    ["as JSON escapes", "\\u006fwn-provider-token", "\\u006frg-fixture-123"],
+  ])("request: a key and a header value that a Responses error event quotes %s reach no output, trace, or saved session", async (_form, quotedKey, quotedHeader) => {
+    // The reply is a 200 whose stream ends on the error event.
+    const event = { type: "error", code: "invalid_api_key", message: `refused ${quotedKey} hdr=${quotedHeader}`, sequence_number: 0 };
+    const wire = `event: error\ndata: ${JSON.stringify(event).replaceAll("\\\\u", "\\u")}\n\n`;
+    const f = fixture(undefined, { [responsesFake.path]: () => new Response(wire, { headers: { "content-type": "text/event-stream" } }) });
+    try {
+      connection(f, "remote").protocol = "openai-responses";
+      connection(f, "remote").headers = { "X-Org": { env: "FX_TEST_PROVIDER_ORG" } };
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const env = { ...f.env, FX_PROVIDER: "remote", FX_TEST_PROVIDER_ORG: "org-fixture-123", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,core,gateway,stream" };
+      const result = await runFx(["ask", "--json", "hello"], { cwd: f.workspace, env, timeoutMs: 15000 });
+      const trace = readFileSync(tracePath, "utf8");
+      const saved = collectFiles(join(f.home, ".fx")).map(path => readFileSync(path, "utf8")).join("\n");
+      expect(result.code).toBe(1);
+      expect(f.requests.filter(request => request.path === responsesFake.path)).toHaveLength(1);
+      // The server's own words still reach every place, without the secrets.
+      expect(JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n")).toContain("invalid_api_key: refused");
+      expect(result.stderr).toContain("[notice] invalid_api_key: refused");
+      expect(trace).toContain("event=route_failure");
+      expect(trace).toContain("detail=invalid_api_key: refused");
+      for (const place of [result.stdout, result.stderr, trace, saved]) {
+        expect(place).not.toContain("own-provider-token");
+        expect(place).not.toContain("org-fixture-123");
+      }
+    } finally { f.close(); }
+  }, 20000);
+
+  test.each([
     ["a model's request fields", (f: ReturnType<typeof fixture>) => { metadata(f).request = { messages: [] }; }, "ReservedRequestField"],
     ["an effort level's fields", (f: ReturnType<typeof fixture>) => { metadata(f).reasoning_efforts = { high: { model: "other" } }; }, "ReservedRequestField"],
     ["the output limit, through a model's request fields", (f: ReturnType<typeof fixture>) => { metadata(f).request = { max_tokens: 1 }; }, "ReservedRequestField"],

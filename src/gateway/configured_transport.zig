@@ -317,11 +317,21 @@ fn post(
         return err;
     }
     // A reply that reports its own failure may quote a secret, as an error
-    // body may.
+    // body may: a failed reply in its detail, and a completed one, which an
+    // error event ended, in its provider failure detail.
     if (result == .failed and result.failed.ownership == .owned) {
         if (result.failed.detail) |detail| {
             result.failed.detail = null;
             result.failed.detail = headers.mask(alloc, @constCast(detail), token) catch |err| {
+                result.deinit(alloc);
+                return err;
+            };
+        }
+    }
+    if (result == .completed and result.completed.ownership == .owned) {
+        if (result.completed.completion.provider_failure_detail) |detail| {
+            result.completed.completion.provider_failure_detail = null;
+            result.completed.completion.provider_failure_detail = headers.mask(alloc, @constCast(detail), token) catch |err| {
                 result.deinit(alloc);
                 return err;
             };
@@ -850,6 +860,51 @@ test "a configured connection wipes the unmasked failure detail that a late canc
         var cancel = std.atomic.Value(bool).init(false);
         try std.testing.expectError(error.Cancelled, sendTestRequestWith(scan.allocator(), registry.get("local").?, &cancel, "SECRET_MARK", LateCancelConsume(completed).consume));
         try server.finish();
+        try scan.expectWiped();
+    }
+}
+
+test "a configured connection masks the key and a header value that a reply's error event quotes" {
+    const configured_responses = @import("configured_responses.zig");
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ "LOCAL_MODEL_HEADER", "HEADER_MARK" }});
+    defer env.deinit();
+    for ([_][]const u8{
+        "{\"type\":\"error\",\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK hdr=HEADER_MARK\"}",
+        "{\"type\":\"error\",\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK hdr=\\u0048EADER_MARK\"}",
+        "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK hdr=HEADER_MARK\"}}}",
+        "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK hdr=\\u0048EADER_MARK\"}}}",
+    }) |event| {
+        const wire = try alloc.print("data: {s}\n\n", .{event});
+        defer alloc.free(wire);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+        defer alloc.free(answer);
+        var server = try CaptureServer.start(alloc, &.{answer});
+        defer server.deinit();
+        const base_url = try server.url(alloc, "/v1");
+        defer alloc.free(base_url);
+        const json = try alloc.print(
+            "{{\"local\":{{\"protocol\":\"openai-responses\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"bearer\",\"env\":\"LOCAL_MODEL_KEY\"}},\"headers\":{{\"X-Org\":{{\"env\":\"LOCAL_MODEL_HEADER\"}}}}}}}}",
+            .{base_url},
+        );
+        defer alloc.free(json);
+        var registry = try definitions.Registry.parse_json(alloc, json);
+        defer registry.deinit(alloc);
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var cancel = std.atomic.Value(bool).init(false);
+        var result = try sendTestRequestWith(scan.allocator(), registry.get("local").?, &cancel, "SECRET_MARK", configured_responses.consume);
+        try server.finish();
+        const completion = result.completed.completion;
+        const detail = completion.provider_failure_detail orelse "";
+        const finished_failed = completion.finish_reason.? == .provider_error;
+        const masked = std.mem.find(u8, detail, "refused") != null and
+            std.mem.find(u8, detail, "SECRET_MARK") == null and
+            std.mem.find(u8, detail, "HEADER_MARK") == null;
+        result.deinit(scan.allocator());
+        try std.testing.expect(finished_failed);
+        try std.testing.expect(masked);
         try scan.expectWiped();
     }
 }
