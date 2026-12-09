@@ -407,7 +407,10 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
     if (resizedInside) {
       resizedInside = false;
       straddled++;
-      continue;
+      // A whole later frame in the same write, after the straddled frame's
+      // end, is checked as any frame is.
+      const laterFrameEnds = lastStart > payload.indexOf(SYNC_END) && lastEnd > lastStart;
+      if (!laterFrameEnds) continue;
     }
     if (paintsNothing) continue;
     // A cut frame's cleanup (`terminal_diff` recoveryBytes) ends no frame:

@@ -250,7 +250,7 @@ describe.skipIf(!existsSync(FX_BIN))("LiveShown checks the frames that paint, fr
     head.writeUInt32LE(payload.length, 5);
     return Buffer.concat([head, payload]);
   }
-  function factsOf(afterTheStraddle: string) {
+  function factsOf(afterTheStraddle: string, straddledEnd = `\r\nold size row${SYNC_END}`) {
     const dir = mkdtempSync(join(tmpdir(), "fx-live-shown-"));
     try {
       const header = Buffer.alloc(5 + 2 + 2 + 8 + 1);
@@ -266,7 +266,7 @@ describe.skipIf(!existsSync(FX_BIN))("LiveShown checks the frames that paint, fr
         record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
         record(1, Buffer.from(`${SYNC_START}\x1b[H\x1b[2Jold size row`)),
         record(3, resize),
-        record(1, Buffer.from(`\r\nold size row${SYNC_END}`)),
+        record(1, Buffer.from(straddledEnd)),
         record(1, Buffer.from(afterTheStraddle)),
         record(1, Buffer.from(screen(["history", PROMPT_ROW]).replace("\x1b[2J", "\x1b[3J\x1b[2J"))),
       ]));
@@ -278,6 +278,11 @@ describe.skipIf(!existsSync(FX_BIN))("LiveShown checks the frames that paint, fr
 
   test("the cursor probe paints nothing, so it ends no frame", () => {
     expect(factsOf(CURSOR_PROBE)).toMatchObject({ shown: true, hidden: 0, straddled: 1 });
+  });
+
+  test("a whole frame in the same write after the straddled frame's end is checked", () => {
+    const later = `\r\nold size row${SYNC_END}${screen(["history", "no prompt here"])}`;
+    expect(factsOf(CURSOR_PROBE, later)).toMatchObject({ shown: true, hidden: 1, straddled: 1 });
   });
 
   test("a write that changes one cell ends a frame, which must show the live view", () => {

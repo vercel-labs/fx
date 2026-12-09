@@ -72,9 +72,9 @@
 \*                                sent again from the start in place of its
 \*                                tail, and cut again, without end (busy
 \*                                loop).
-\*   "mutant_frame_while_owed"    a frame is planned while the tail of a cut
-\*                                replay is still owed, and its bytes wait
-\*                                behind that tail.
+\*   "mutant_frame_while_owed"    a frame does not wait while the tail of a
+\*                                cut replay is owed: it is planned, and its
+\*                                bytes queue behind that tail.
 \*   "mutant_drop_debt"           a live row's replacement drops the debt.
 \*   "mutant_stale_prepare"       a frame paints the live rows prepared by the
 \*                                frame before it, as a second frame source
@@ -394,9 +394,17 @@ RecoverHolds ==
 \* after a cut one recovers from it and runs even with no change; rows that
 \* landed meanwhile are live rows like any other, so it ends the recovery
 \* (`recovery_tracks_semantic_progress` in `src/ui/transcript/runtime.zig`).
+\* A frame waits while a cut replay's tail is owed (OneFrameOwed). In
+\* mutant_frame_while_owed, WholeFrame and BusyFrame do not wait.
+FrameMayGo == owed = 0 \/ Variant = "mutant_frame_while_owed"
+
+\* What fx owes after a frame of `rows` rows: they queue behind a tail
+\* still owed.
+OwedAfterFrame(rows) == IF owed > 0 THEN owed + rows ELSE owed
+
 WholeFrame ==
     /\ Take = 0
-    /\ phase = "run" /\ owed = 0
+    /\ phase = "run" /\ FrameMayGo
     /\ KeysRead
     /\ ~alt \/ Variant = "mutant_alt_write"
     /\ ~DefersForever /\ ~(ScrollsAfterDeferral /\ Gap > 0 /\ pres < S)
@@ -437,7 +445,8 @@ WholeFrame ==
                             ELSE PaintFrom(res[1], p2, painted)
        /\ recovering' = FALSE /\ liveSincePartial' = FALSE /\ behind' = FALSE /\ shrunk' = FALSE
        /\ screenTop' = "progress" /\ grown' = FALSE
-       /\ UNCHANGED <<owed, cut, base>>
+       /\ owed' = OwedAfterFrame(Len(slice) + S)
+       /\ UNCHANGED <<cut, base>>
        \* mutant_recut_drops_behind: the recovery commits the rows the view
        \* passed with no debt recorded, so no later frame moves them.
        /\ paced' = IF Variant = "mutant_recut_drops_behind" /\ recovering /\ ~behind /\ liveSincePartial
@@ -525,7 +534,7 @@ FirstDiff(scr, p, view) ==
 \* the terminal holds made no progress (NoBusyFrames).
 BusyFrame ==
     /\ Take > 0
-    /\ phase = "run" /\ owed = 0 /\ KeysRead /\ ~alt
+    /\ phase = "run" /\ FrameMayGo /\ KeysRead /\ ~alt
     /\ ~DefersForever /\ ~(ScrollsAfterDeferral /\ Gap > 0 /\ pres < S)
     /\ \/ ~framed
        \/ recovering /\ ~ScreenOffProgress
@@ -595,7 +604,8 @@ BusyFrame ==
        \* A cut puts no row the deferred frame passed back on a screen.
        /\ screenTop' = IF isCut THEN screenTop ELSE "progress"
        /\ grown' = (isCut /\ grown)
-       /\ UNCHANGED <<preLost, live, liveFinal, card, paced, gen, alt, resets, changes, phase, key, owed>>
+       /\ owed' = OwedAfterFrame(sliceOps + paintOps)
+       /\ UNCHANGED <<preLost, live, liveFinal, card, paced, gen, alt, resets, changes, phase, key>>
 
 \* The transcript area gets one row shorter while fx recovers: a tool row
 \* after raw rows adds a gap row above the footer, or a draft wraps the
@@ -843,15 +853,6 @@ ResetResend ==
                    gen, alt, framed, written, prepared, resets, changes, phase>> /\ UNCHANGED keyVars
     /\ UNCHANGED recoveryVars
 
-\* mutant_frame_while_owed: a frame is planned while the cut replay's tail
-\* is still owed, and its bytes wait behind that tail.
-FrameWhileOwed ==
-    /\ Variant = "mutant_frame_while_owed" /\ phase = "run" /\ ~alt /\ owed > 0
-    /\ owed' = owed + S
-    /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
-                   gen, alt, framed, written, prepared, resets, changes, idle, phase>> /\ UNCHANGED keyVars
-    /\ UNCHANGED <<recovering, liveSincePartial, behind, cut, base, shrunk, screenTop, grown>>
-
 CtrlOOpen == phase = "run" /\ ~alt /\ alt' = TRUE /\ idle' = 0
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
                    gen, framed, written, prepared, resets, changes, phase>> /\ UNCHANGED keyVars
@@ -951,7 +952,7 @@ Settled(A) == launch # "asking" /\ A /\ UNCHANGED launchVars
 
 Next == LaunchStep \/ Settled(Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
      \/ SourceRewrite \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled \/ Quit
-     \/ ResizeCut \/ RedrawDrain \/ ResetResend \/ FrameWhileOwed \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
+     \/ ResizeCut \/ RedrawDrain \/ ResetResend \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
 
 \* Quit, which ends fx, is left out of the fair spec, so liveness reads
 \* "while fx runs".
