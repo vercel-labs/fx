@@ -914,6 +914,11 @@ const StepCancel = struct {
     /// `partial_assistant.*` is empty. The turn is saved with the message at
     /// once, so a crash during the wait keeps it (`RULES.md` R3.4). As for
     /// every steer, the resend the step planned is dropped (`joinSteering`).
+    ///
+    /// A request that waits for the person, such as for a sign-in or past a
+    /// content filter's resends, takes no message in place: the message is
+    /// the person's answer, so it ends the wait (`stopped`) and takes the
+    /// request's place.
     fn waitForResend(
         self: *const StepCancel,
         request_recovery: *runtime_request_recovery.RequestRecovery,
@@ -924,7 +929,7 @@ const StepCancel = struct {
         var steered = false;
         while (true) {
             if (try request_recovery.waitForSend() != null) return if (steered) .steered_resend else .resend;
-            if (request_recovery.budgetExhausted()) return .stopped;
+            if (request_recovery.budgetExhausted() or request_recovery.waitsForUser()) return .stopped;
             runtime_telemetry.traceCancelObserved(self.step_ctx, false);
             try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
             try runtime_assistant_stream.flushAssistantStream(stream_ctx);
@@ -993,11 +998,11 @@ const SteeredWaitCheckpoint = struct {
     requested_fast_mode: bool,
     fast_mode: bool,
 
-    /// Saves the turn with the steering, as each gateway attempt saves it
-    /// before its send. The module's record stays as it is: the request
-    /// still waits.
+    /// Saves the turn with the steering, on every provider: the message was
+    /// taken from the queue, so only this save keeps it if fx dies before
+    /// the resend. The module's record stays as it is: the request still
+    /// waits.
     fn save(self: SteeredWaitCheckpoint, cancel: *const StepCancel, request_recovery: *runtime_request_recovery.RequestRecovery) !void {
-        if (cancel.job.provider != .gateway) return;
         try persistRecoveryCheckpoint(
             cancel.deps,
             cancel.finalization,
@@ -12347,7 +12352,13 @@ fn processQueuedPromptLoop(
                     auth_reason_shown = true;
                 }
                 _ = try request_recovery.failed(.{ .kind = .refused });
-                if (try request_recovery.waitForSend() != null) {
+                var partial_assistant = stream_ctx.interruption_source_or("");
+                const wait = try step_cancel.waitForResend(&request_recovery, &stream_ctx, &partial_assistant, .{
+                    .route_model = gateway_model,
+                    .requested_fast_mode = selected_fast_mode,
+                    .fast_mode = attempt_fast_mode,
+                });
+                if (wait != .stopped) {
                     stream_result.deinit(arena);
                     stream_result_set = false;
                     // Another fx process may have saved a newer login.
@@ -12356,9 +12367,11 @@ fn processQueuedPromptLoop(
                     // login whose refresh stops working waits for a sign-in
                     // instead of retrying here forever.
                     auth_retry_used = false;
-                    // A refused request reached no model.
-                    recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
-                    recovery_cause = .authentication;
+                    if (wait == .resend) {
+                        // A refused request reached no model.
+                        recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
+                        recovery_cause = .authentication;
+                    }
                     reset_stream_for_next_attempt = true;
                     continue;
                 }
@@ -12758,13 +12771,8 @@ fn processQueuedPromptLoop(
                     // joins the wait takes it into the turn.
                     var unjoined_partial = partial_assistant;
                     if (!request_recovery.budgetExhausted()) {
-                        // A content filter past its resends waits for the
-                        // person's answer, not for time, so a message then
-                        // takes the request's place as before.
                         const wait: StepCancel.ResendWait = if (resend_now)
                             .resend
-                        else if (content_filtered)
-                            (if (try request_recovery.waitForSend() != null) .resend else .stopped)
                         else
                             try step_cancel.waitForResend(&request_recovery, &stream_ctx, &unjoined_partial, .{
                                 .route_model = gateway_model,

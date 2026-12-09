@@ -502,6 +502,12 @@ fn resendsOnItsOwn(label: RetryLabel) bool {
     };
 }
 
+/// Whether the request waits for the user, such as for a sign-in or past a
+/// content filter's resends, rather than for time or a send on the wire.
+pub fn waitsForUser(state: *const State) bool {
+    return state.phase == .need_user;
+}
+
 /// The try number of the request's latest send, counted across the fx
 /// processes it ran in, as the status line names it: a resumed request
 /// goes on from the try that was cut off.
@@ -1135,6 +1141,29 @@ test "recovery: a record a close saved clean reads as closed, and no other recor
     torn[1] ^= 1;
     try testing.expect(!closedCleanly(torn));
     try testing.expect(!closedCleanly(@splat(0)));
+}
+
+test "a request waits for the user only at a question, never while it waits for time or a send" {
+    var state: State = .{};
+    _ = step(&state, .{ .start = .{} }, 0);
+    try testing.expect(!waitsForUser(&state));
+    _ = step(&state, .{ .failed = .{ .kind = .rate_limited } }, 0);
+    try testing.expect(!waitsForUser(&state));
+    _ = step(&state, .{ .failed = .{ .kind = .quota } }, 0);
+    try testing.expect(!waitsForUser(&state));
+    _ = step(&state, .tick, 60_000);
+    _ = step(&state, .{ .failed = .{ .kind = .quota } }, 60_000);
+    try testing.expect(waitsForUser(&state));
+    // A sign-in wait's own resend that fails on the way waits for the
+    // sign-in again.
+    var signing: State = .{};
+    _ = step(&signing, .{ .start = .{} }, 0);
+    _ = step(&signing, .{ .failed = .{ .kind = .sign_in } }, 0);
+    try testing.expect(waitsForUser(&signing));
+    _ = step(&signing, .tick, sign_in_poll_ms);
+    try testing.expect(!waitsForUser(&signing));
+    _ = step(&signing, .{ .failed = .{ .kind = .server } }, sign_in_poll_ms);
+    try testing.expect(waitsForUser(&signing));
 }
 
 test "a failure's own words name it in the wait and the resend, and a failure without them keeps its kind's name" {
