@@ -4904,6 +4904,13 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(ctx));
         return self.terminal_input_runtime.takeDeferredTerminalInputByte();
     }
+
+    /// Whether the collected byte just handled was read at launch at the end
+    /// of a delivery, so the loop settles it, as after a read.
+    pub fn loopCollectedDeliveryEnded(ctx: *anyopaque) bool {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        return self.terminal_input_runtime.takeLaunchDeliveryEnd();
+    }
 };
 
 comptime {
