@@ -18,6 +18,9 @@ const TurnCancellationState = struct {
     turn_id: u64,
     interrupted: bool = false,
     notice_presented: bool = false,
+    /// Whether the turn's own "Cancelled" line asks what fx can do
+    /// differently, as the cancel decided when it was kept.
+    asks: bool = true,
 };
 
 pub const ToolPresentationRecord = struct {
@@ -175,6 +178,10 @@ pub const ToolActivityState = struct {
     batch_finalized_turn_watermark: ?u64 = null,
     finalized_turn_watermark: u64 = 0,
     turn_cancellation: ?TurnCancellationState = null,
+    /// The last turn whose cancel the transcript shows, on a cancelled row or
+    /// on the turn's own line. It outlives the turn's records, which the
+    /// turn's committed end removes.
+    cancel_shown_turn_id: u64 = 0,
     next_focus_seq: u64 = 0,
 
     pub fn deinit(self: *ToolActivityState, alloc: std.mem.Allocator) void {
@@ -271,8 +278,16 @@ pub const ToolActivityState = struct {
     pub fn markTurnCancellationPresented(
         self: *ToolActivityState,
         turn_id: u64,
+        asks: bool,
     ) void {
-        self.turn_cancellation = .{ .turn_id = turn_id };
+        self.turn_cancellation = .{ .turn_id = turn_id, .asks = asks };
+    }
+
+    /// Whether the line the turn's end writes for its cancel asks what fx
+    /// can do differently. A turn with no kept cancel asks, as before.
+    pub fn turnCancellationAsks(self: *const ToolActivityState, turn_id: u64) bool {
+        const cancellation = self.turn_cancellation orelse return true;
+        return cancellation.turn_id != turn_id or cancellation.asks;
     }
 
     pub fn markTurnInterrupted(
@@ -291,6 +306,15 @@ pub const ToolActivityState = struct {
         if (self.turn_cancellation) |*cancellation| {
             if (cancellation.turn_id == turn_id) cancellation.notice_presented = true;
         }
+        self.noteCancelShown(turn_id);
+    }
+
+    pub fn noteCancelShown(self: *ToolActivityState, turn_id: u64) void {
+        self.cancel_shown_turn_id = turn_id;
+    }
+
+    pub fn cancelShown(self: *const ToolActivityState, turn_id: u64) bool {
+        return turn_id != 0 and self.cancel_shown_turn_id == turn_id;
     }
 
     pub fn focusedRecord(

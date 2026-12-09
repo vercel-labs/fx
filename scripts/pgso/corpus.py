@@ -22,6 +22,7 @@ from scripts.pgso.model import (
     checked_is_file,
     copy_executable,
     copy_notes,
+    is_scenario_name,
     make_folder,
     matching_names,
     missing_or_empty,
@@ -875,13 +876,6 @@ def _execute_scenario(
                 # is noted on it instead of being dropped.
                 primary_error.add_note(f"the tmux cleanup also failed: {cleanup_error}")
                 copy_notes(cleanup_error, primary_error)
-
-
-def is_scenario_name(name: object) -> bool:
-    """Whether `name` is a scenario name: lower-case letters, digits and
-    hyphens, not starting with a hyphen. Such a name is one plain folder
-    name, so it cannot be `..`, a path, or hold a NUL."""
-    return isinstance(name, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) is not None
 
 
 def _reset_failed_tmux_e2e_attempt(
