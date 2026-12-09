@@ -1095,13 +1095,15 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     // Taken once, so the failed calls and the shell record agree.
     const shell_view = try arena.create(shell_snapshot.TraceView);
     shell_view.* = shell_snapshot.processOwner().traceView();
+    // Read once, so the problems and the runtime context say the same of each server and of its login.
+    const mcp = if (comptime @hasDecl(App, "mcpHostStatusesForReport")) try mcpStatusesForReport(app, arena) else null;
     var holes: Holes = .{ .records = r };
 
     try writeHeader(r, App.app_version, io_mod.milliTimestamp());
     if (fatal) |err| try writeFatalError(r, err);
     try writeSummary(r, app, permissions.permissionModeLabel(permission_view.mode));
     holes.addSpan(.process, try writeCurrentState(r, app));
-    try writeProblems(r, app);
+    try writeProblems(r, app, mcp);
     holes.add(.last_shutdown);
     // A crash report never embeds an older crash report, so the file cannot grow on each crash.
     if (fatal == null) holes.add(.last_crash);
@@ -1118,7 +1120,7 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     holes.add(.git);
     holes.add(.settings);
     try writeSkills(r, app);
-    try writeRuntimeContext(r, app);
+    try writeRuntimeContext(r, mcp);
     try writeMcpSignIns(r, app);
     holes.add(.shell);
     // Prepared first: masking the transcript collects the secrets the visible rows need.
@@ -1473,7 +1475,8 @@ fn processMemorySnapshot(alloc: std.mem.Allocator, pid: std.c.pid_t) ![]u8 {
 }
 
 /// Writes the `problems` record and a `problem` record for each problem.
-noinline fn writeProblems(r: *Records, app: anytype) !void {
+/// `mcp` is the MCP servers' statuses the report read once (`mcpStatusesForReport`), or null with no MCP host.
+noinline fn writeProblems(r: *Records, app: anytype, mcp: anytype) !void {
     const later = try Buffer.create(r.arena);
     const p = &later.records;
     try writeActiveTurnProblem(p, app);
@@ -1483,7 +1486,7 @@ noinline fn writeProblems(r: *Records, app: anytype) !void {
     try writeOsErrorProblems(p);
     try writeToolProblems(p);
     try writeCompactionProblems(p);
-    try writeMcpHostProblems(p, app);
+    try writeMcpHostProblems(p, app, mcp);
     try writeModelCatalogProblems(p);
     try writeSignInProblems(p);
     try writeOutputLimitProblems(p);
@@ -1624,14 +1627,18 @@ fn writeCompactionProblems(p: *Records) !void {
 /// every server reads as signed out, so the report says the logins were not
 /// read and states no server's login.
 fn mcpStatusesForReport(app: anytype, alloc: std.mem.Allocator) @TypeOf(app.mcpHostStatusesForReport(alloc)) {
+    if (comptime builtin.is_test) mcp_report_reads_for_test += 1;
     return app.mcpHostStatusesForReport(alloc);
 }
 
+/// Test-only: how many times a report read the MCP servers' statuses. Only the terminal's thread reads them.
+pub var mcp_report_reads_for_test: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+
 /// The MCP servers that need someone to act: down, retrying, missing a
 /// variable, or, once fx read the saved logins, waiting for a login.
-fn writeMcpHostProblems(p: *Records, app: anytype) !void {
-    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesForReport")) return;
-    const report = (try mcpStatusesForReport(app, p.arena)) orelse return;
+fn writeMcpHostProblems(p: *Records, app: anytype, mcp: anytype) !void {
+    if (comptime @TypeOf(mcp) == @TypeOf(null)) return;
+    const report = mcp orelse return;
     for (report.statuses) |s| {
         const issue: McpIssue = switch (s.state) {
             .failed => .failed,
@@ -3245,9 +3252,10 @@ fn writeSkillRecords(
     }
 }
 
-fn writeRuntimeContext(r: *Records, app: anytype) !void {
-    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesForReport")) return writeTerminalContext(r, 0, null);
-    const report = (try mcpStatusesForReport(app, r.arena)) orelse return writeTerminalContext(r, 0, null);
+/// `mcp` as `writeProblems` takes it.
+fn writeRuntimeContext(r: *Records, mcp: anytype) !void {
+    if (comptime @TypeOf(mcp) == @TypeOf(null)) return writeTerminalContext(r, 0, null);
+    const report = mcp orelse return writeTerminalContext(r, 0, null);
     try writeTerminalContext(r, report.statuses.len, if (report.saved_logins_read) "read" else "not_read");
     for (report.statuses) |s| {
         if (report.saved_logins_read) {
@@ -8114,8 +8122,8 @@ test "a report does not say an MCP server is signed out before fx has read the s
     } };
     const before = try TestWriter.create();
     defer before.destroy();
-    try writeRuntimeContext(&before.records, &stub);
-    try writeMcpHostProblems(&before.records, &stub);
+    try writeRuntimeContext(&before.records, try mcpStatusesForReport(&stub, (&before.records).arena));
+    try writeMcpHostProblems(&before.records, &stub, try mcpStatusesForReport(&stub, (&before.records).arena));
     var unread = try before.trace();
     defer unread.deinit();
     try std.testing.expectEqualStrings("not_read", try testString(try unread.one("runtime_context"), "mcp_saved_logins"));
@@ -8130,8 +8138,8 @@ test "a report does not say an MCP server is signed out before fx has read the s
     stub.logins_read = true;
     const after = try TestWriter.create();
     defer after.destroy();
-    try writeRuntimeContext(&after.records, &stub);
-    try writeMcpHostProblems(&after.records, &stub);
+    try writeRuntimeContext(&after.records, try mcpStatusesForReport(&stub, (&after.records).arena));
+    try writeMcpHostProblems(&after.records, &stub, try mcpStatusesForReport(&stub, (&after.records).arena));
     var read = try after.trace();
     defer read.deinit();
     try std.testing.expectEqualStrings("read", try testString(try read.one("runtime_context"), "mcp_saved_logins"));
@@ -8172,8 +8180,8 @@ test "trace permissions and MCP servers become records with errors masked" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writePermissions(&w.records, &grants);
-    try writeRuntimeContext(&w.records, &stub);
-    try writeMcpHostProblems(&w.records, &stub);
+    try writeRuntimeContext(&w.records, try mcpStatusesForReport(&stub, (&w.records).arena));
+    try writeMcpHostProblems(&w.records, &stub, try mcpStatusesForReport(&stub, (&w.records).arena));
     var trace = try w.trace();
     defer trace.deinit();
     try expectNotIn(w.out.written(), "abcdefghijklmnop");
@@ -8210,11 +8218,10 @@ test "trace permissions and MCP servers become records with errors masked" {
     try std.testing.expectEqualStrings("missing_env", try testString(env, "issue"));
     try std.testing.expectEqualStrings("API_TOKEN", try testString(env, "variable"));
 
-    const NoHost = struct {};
-    var no_host: NoHost = .{};
+    // An app with no MCP host gives the report no statuses.
     const bare = try TestWriter.create();
     defer bare.destroy();
-    try writeRuntimeContext(&bare.records, &no_host);
+    try writeRuntimeContext(&bare.records, null);
     var bare_trace = try bare.trace();
     defer bare_trace.deinit();
     try std.testing.expectEqual(@as(i64, 0), try testInt(try bare_trace.one("runtime_context"), "mcp_servers"));
@@ -8286,7 +8293,7 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
     const w = try TestWriter.create();
     defer w.destroy();
     try writeMcpSignIns(&w.records, &stub);
-    try writeMcpHostProblems(&w.records, &stub);
+    try writeMcpHostProblems(&w.records, &stub, try mcpStatusesForReport(&stub, (&w.records).arena));
     try std.testing.expect(std.mem.find(u8, w.out.written(), "\x1b") == null);
     var trace = try w.trace();
     defer trace.deinit();
@@ -9081,7 +9088,7 @@ test "trace stays well formed with every ring full and a long transcript" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writeHeader(&w.records, "stress", started);
-    try writeProblems(&w.records, &app);
+    try writeProblems(&w.records, &app, null);
     try writeCompaction(&w.records);
     try writeNetwork(&w.records);
     try writeModelCatalog(&w.records, &struct {}{});
@@ -9171,7 +9178,7 @@ test "crash-mode problems do not wait while a worker holds its lock" {
             try r.begin("current_state");
             try writeWorkerState(r, &self.app.main_agent.worker);
             try r.end();
-            try writeProblems(r, self.app);
+            try writeProblems(r, self.app, null);
         }
     };
     const w = try TestWriter.create();
@@ -9256,11 +9263,15 @@ test "MCP records do not wait for saved logins to be read" {
         fn report(self: *@This()) void {
             defer self.finished.set(io_mod.getIo());
             const r = &self.records.records;
-            writeProblems(r, self.app) catch |err| {
+            const mcp = mcpStatusesForReport(self.app, r.arena) catch |err| {
                 self.failure = err;
                 return;
             };
-            writeRuntimeContext(r, self.app) catch |err| {
+            writeProblems(r, self.app, mcp) catch |err| {
+                self.failure = err;
+                return;
+            };
+            writeRuntimeContext(r, mcp) catch |err| {
                 self.failure = err;
             };
         }
@@ -9275,7 +9286,8 @@ test "MCP records do not wait for saved logins to be read" {
     if (!finished) return error.CrashReportWaitedForMcpLogins;
     try std.testing.expect(probe.failure == null);
     try std.testing.expectEqual(@as(u32, 0), app.waiting_reads.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 2), app.immediate_reads.load(.monotonic));
+    // One read serves the problems and the runtime context.
+    try std.testing.expectEqual(@as(u32, 1), app.immediate_reads.load(.monotonic));
 
     var trace = try w.trace();
     defer trace.deinit();
@@ -9314,8 +9326,9 @@ test "a report lists no MCP server for an app with only the status read that wai
     } };
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeRuntimeContext(&w.records, &stub);
-    try writeMcpHostProblems(&w.records, &stub);
+    // `takeSnapshot` gives such an app's report no statuses.
+    try writeRuntimeContext(&w.records, null);
+    try writeMcpHostProblems(&w.records, &stub, null);
     var trace = try w.trace();
     defer trace.deinit();
     try std.testing.expectEqual(@as(i64, 0), try testInt(try trace.one("runtime_context"), "mcp_servers"));
