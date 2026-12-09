@@ -1,10 +1,10 @@
 const std = @import("std");
-const display_width = @import("../shared/display_width.zig");
 const types = @import("../shared/types.zig");
 const composer_insertion = @import("composer_insertion.zig");
 const composer_replacement = @import("composer_replacement.zig");
 const edit_history = @import("edit_history.zig");
 const editor_state = @import("editor_state.zig");
+const horizontal_navigation = @import("horizontal_navigation.zig");
 const input_limit_rejection = @import("input_limit_rejection.zig");
 const picker_state = @import("picker_state.zig");
 const registered_entities = @import("registered_entities.zig");
@@ -107,27 +107,7 @@ fn wordLeftRange(
         return .{ .start = entity.span.raw_start, .end = entity.span.raw_end };
     }
 
-    var start = cursor;
-    while (start > 0) {
-        if (entities.entityEndingAt(input, start)) |entity| {
-            start = entity.span.raw_start;
-            break;
-        }
-        const previous = text_boundaries.previousCharacterStart(input, start);
-        const rune = display_width.decodeNextRune(input, previous);
-        if (text_boundaries.isWordCharacter(rune.codepoint)) break;
-        start = previous;
-    }
-    while (start > 0) {
-        if (entities.entityEndingAt(input, start)) |entity| {
-            start = entity.span.raw_start;
-            break;
-        }
-        const previous = text_boundaries.previousCharacterStart(input, start);
-        const rune = display_width.decodeNextRune(input, previous);
-        if (!text_boundaries.isWordCharacter(rune.codepoint)) break;
-        start = previous;
-    }
+    const start = horizontal_navigation.previousWordStart(input, cursor, entities);
     if (start == cursor) return null;
     return .{ .start = start, .end = cursor };
 }
@@ -145,18 +125,7 @@ fn wordRightRange(
         };
     }
 
-    var end = cursor;
-    while (end < input.len) {
-        const rune = display_width.decodeNextRune(input, end);
-        if (!text_boundaries.isWordCharacter(rune.codepoint)) break;
-        end += rune.len;
-    }
-    while (end < input.len) {
-        if (entities.entityStartingAt(input, end) != null) break;
-        const rune = display_width.decodeNextRune(input, end);
-        if (text_boundaries.isWordCharacter(rune.codepoint)) break;
-        end += rune.len;
-    }
+    const end = horizontal_navigation.nextWordEnd(input, cursor, entities);
     if (end == cursor) return null;
     return .{ .start = cursor, .end = end };
 }
@@ -223,6 +192,62 @@ test "character and word deletion use terminal-independent ranges" {
     ));
     try std.testing.expectEqualStrings("foo-", fixture.edit.input.items);
     try std.testing.expectEqualStrings("bar  ", fixture.history.peekUndo().?.removed.items);
+}
+
+test "word deletion removes the text that word motion moves over, as on macOS" {
+    const alloc = std.testing.allocator;
+    var fixture: Fixture = .{};
+    defer fixture.deinit(alloc);
+
+    const Case = struct { text: []const u8, cursor: usize, kind: Kind, after: []const u8 };
+    const cases = [_]Case{
+        .{ .text = "hello world", .cursor = 0, .kind = .word_right, .after = " world" },
+        .{ .text = " world", .cursor = 0, .kind = .word_right, .after = "" },
+        .{ .text = "hello world", .cursor = "hello".len, .kind = .word_right, .after = "hello" },
+        .{ .text = "hel world", .cursor = "he".len, .kind = .word_right, .after = "he world" },
+        .{ .text = "one\ntwo", .cursor = "one".len, .kind = .word_right, .after = "one" },
+        .{ .text = "don't stop", .cursor = 0, .kind = .word_right, .after = " stop" },
+        .{ .text = "foo—bar", .cursor = 0, .kind = .word_right, .after = "—bar" },
+        .{ .text = "hello world", .cursor = "hello world".len, .kind = .word_left, .after = "hello " },
+        .{ .text = "hello ", .cursor = "hello ".len, .kind = .word_left, .after = "" },
+        .{ .text = "say don’t", .cursor = "say don’t".len, .kind = .word_left, .after = "say " },
+        .{ .text = "foo—bar", .cursor = "foo—bar".len, .kind = .word_left, .after = "foo—" },
+        .{ .text = "a 🙂", .cursor = "a 🙂".len, .kind = .word_left, .after = "" },
+    };
+    for (cases) |case| {
+        try fixture.edit.setText(alloc, case.text);
+        _ = fixture.edit.setCursor(case.cursor);
+        try std.testing.expect(fixture.deletion(null).delete(alloc, case.kind));
+        try std.testing.expectEqualStrings(case.after, fixture.edit.input.items);
+    }
+}
+
+test "forward word deletion takes a registered image after separators whole" {
+    const alloc = std.testing.allocator;
+    const placeholder = "[Image #7]";
+    var fixture: Fixture = .{};
+    defer fixture.deinit(alloc);
+    try fixture.edit.setText(alloc, "x " ++ placeholder ++ " tail");
+    _ = fixture.edit.setCursor("x".len);
+    try fixture.entities.image_tokens.append(alloc, .{
+        .id = 7,
+        .span = .{ .raw_start = "x ".len, .raw_end = "x ".len + placeholder.len },
+    });
+    var images: composer_replacement.ImageBlocks = .empty;
+    defer {
+        for (images.items) |image| types.freeImageAttachment(alloc, image);
+        images.deinit(alloc);
+    }
+    try images.append(alloc, .{
+        .id = 7,
+        .path = try alloc.dupe(u8, "/tmp/7.png"),
+        .media_type = try alloc.dupe(u8, "image/png"),
+    });
+
+    try std.testing.expect(fixture.deletion(&images).delete(alloc, .word_right));
+    try std.testing.expectEqualStrings("x tail", fixture.edit.input.items);
+    try std.testing.expectEqual(@as(usize, 0), fixture.entities.image_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, 0), images.items.len);
 }
 
 test "selection deletion wins and forgets the model picker highlights only when the text changes" {
