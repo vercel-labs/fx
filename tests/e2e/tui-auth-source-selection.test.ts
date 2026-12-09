@@ -11884,7 +11884,6 @@ for (const reply of ["a team list", "a failed team list"] as const) {
           : { teamsStatus: 500 }),
       });
       writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
-      turnOnGoogle(home);
       const teamCalls = () => oauth!.requests.filter((request) => request.path === "/v2/teams").length;
       const providerSetting = () =>
         existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")).provider : undefined;
