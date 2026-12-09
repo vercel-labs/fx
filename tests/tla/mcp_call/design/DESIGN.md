@@ -137,7 +137,7 @@ L22 to L27 and L29 are laws of context requests, which the model has and the cor
 | L26 | A refused context request changes nothing | `prop:RefusedContextChangesNothing`, `mutation:S39`, `finish:F2` |
 | L27 | Answer only a valid context request | `prop:ContextAnswersOnlyValid`, `mutation:S40`, `finish:F2` |
 | L28 | A command's end revokes its token | `prop:CommandEndRevokes`, `trace:CommandEndRevokes`, `mutation:S41`, `mutation:C31`, `zig:src/core/tool_bridge/core.zig#a command's requests act for it, and its end lets them go` |
-| L29 | Only a status sets a status | `prop:StatusOnlyFromStatus`, `mutation:S42`, `mutation:S43`, `mutation:S44`, `mutation:S45`, `mutation:S46`, `finish:F2` |
+| L29 | Only a status sets a status | `prop:StatusOnlyFromStatus`, `mutation:S42`, `mutation:S43`, `mutation:S44`, `mutation:S45`, `mutation:S46`, `mutation:S47`, `mutation:S48`, `finish:F2` |
 
 ## Final design
 

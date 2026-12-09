@@ -338,6 +338,22 @@
       "replace": "       ELSE /\\ out' = {}\n            /\\ UNCHANGED <<registered, entries>>\n            /\\ statuses' = [statuses EXCEPT ![o] = 1]",
       "expect": "StatusOnlyFromStatus",
       "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S47",
+      "breaks": "A stop keeps every status.",
+      "find": "            /\\ AbandonAll(entries)\n            /\\ statuses' = NoStatus",
+      "replace": "            /\\ AbandonAll(entries)\n            /\\ UNCHANGED statuses",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S48",
+      "breaks": "A crash keeps every status.",
+      "find": "    /\\ out' = {}\n    /\\ statuses' = NoStatus",
+      "replace": "    /\\ out' = {}\n    /\\ UNCHANGED statuses",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
     }
   ],
   "code": [

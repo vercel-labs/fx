@@ -663,6 +663,7 @@ CommandEndRevokes ==
 \* every status as it is.
 StatusOnlyFromStatus ==
     [][/\ \A e \in out' : (e.kind = "answer" /\ e.op = "status") => statuses'[e.owner] = 1
+       /\ act'.name \in {"Stopped", "Crash"} => statuses' = NoStatus
        /\ statuses' # statuses =>
               \/ /\ act'.name = "OwnerRemoved"
                  /\ act'.owner # "main"
