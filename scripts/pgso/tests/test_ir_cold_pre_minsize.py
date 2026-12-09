@@ -724,6 +724,321 @@ elif cmd == "rename-profile":
             f"expected cleanup note on KeyboardInterrupt, got {getattr(raised.exception, '__notes__', ())}",
         )
 
+    def test_hot_called_extra_unmarks_cold_caller_and_converges(self) -> None:
+        from scripts.pgso import platforms
+
+        state_file = self.root / "mark-state.json"
+        opt = self._write_exec(
+            "fake-opt-hot-extra",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+""",
+        )
+        profdata = self._write_exec(
+            "fake-profdata-hot-extra",
+            """import pathlib, sys
+if sys.argv[1] == "merge" and "--text" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_text(":ir\\n\\nhot_a\\n# Func Hash:\\n1\\n# Num Counters:\\n1\\n# Counter Values:\\n1000\\n\\ncold_widen\\n# Func Hash:\\n2\\n# Num Counters:\\n1\\n# Counter Values:\\n0\\n\\n")
+elif sys.argv[1] == "merge" and "--binary" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"prof-renamed")
+elif sys.argv[1] == "show":
+    print("Total functions: 2\\nTotal count: 1000")
+""",
+        )
+        nm = self._write_exec("fake-nm-hot-extra", "print('_main T ---------------- 0')\n")
+        ir_size = self._write_exec(
+            "fake-ir-size-hot-extra",
+            """import pathlib, sys
+if "dropped-outputs" in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if "check-outlined" in sys.argv:
+    print('{"checked": 0}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
+print("{}")
+""",
+        )
+        ir_merge = self._write_exec(
+            "fake-ir-merge-hot-extra",
+            """import pathlib, sys
+pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"merged")
+print('{"pass": "merge-similar-cold"}')
+""",
+        )
+        ir_cold = self._write_exec(
+            "fake-ir-cold-hot-extra",
+            f"""import json, pathlib, sys
+state_path = pathlib.Path({str(state_file)!r})
+cmd = next(a for a in sys.argv[1:] if a in ("inspect", "mark-cold", "rename-profile"))
+if cmd == "mark-cold":
+    fn_file = pathlib.Path(sys.argv[sys.argv.index("--functions") + 1])
+    marked = [l.strip() for l in fn_file.read_text().splitlines() if l.strip()]
+    state_path.write_text(json.dumps({{"marked": marked}}))
+    pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"marked")
+    print(json.dumps({{"marked": len(marked)}}))
+elif cmd == "rename-profile":
+    pathlib.Path(sys.argv[-1]).write_text(":ir\\n")
+    print(json.dumps({{"kept": 1, "renamed": 1}}))
+elif cmd == "inspect":
+    bc = sys.argv[-1]
+    if "cold-pre-minsize" in bc and pathlib.Path(bc).name.startswith("candidate"):
+        marked = set(json.loads(state_path.read_text())["marked"])
+        if "cold_widen" in marked:
+            payload = {{
+                "hot": ["hot_a", "shared_hot_helper"],
+                "optsize": ["start_a"],
+                "minsize": ["cold_widen", "cold_other"],
+                "cold": ["cold_widen", "cold_other"],
+                "all_defined": ["cold_other", "cold_widen", "hot_a", "shared_hot_helper", "start_a"],
+                "callees": {{
+                    "hot_a": ["shared_hot_helper"],
+                    "cold_widen": ["shared_hot_helper"],
+                    "shared_hot_helper": [],
+                    "start_a": [],
+                    "cold_other": [],
+                }},
+                "insns": {{"hot_a": 50, "start_a": 50, "cold_widen": 200, "cold_other": 200, "shared_hot_helper": 40}},
+            }}
+        else:
+            payload = {{
+                "hot": ["hot_a"],
+                "optsize": ["start_a"],
+                "minsize": ["cold_widen", "cold_other"],
+                "cold": ["cold_widen", "cold_other"],
+                "all_defined": ["cold_other", "cold_widen", "hot_a", "start_a"],
+                "callees": {{"hot_a": [], "cold_widen": [], "start_a": [], "cold_other": []}},
+                "insns": {{"hot_a": 50, "start_a": 50, "cold_widen": 200, "cold_other": 200}},
+            }}
+    elif "cold-pre-minsize" in bc and "after-prep" in bc:
+        payload = {{
+            "hot": ["hot_a"],
+            "optsize": ["start_a"],
+            "minsize": [],
+            "cold": [],
+            "all_defined": ["cold_other", "cold_widen", "hot_a", "shared_hot_helper", "start_a"],
+            "callees": {{
+                "hot_a": ["shared_hot_helper"],
+                "cold_widen": ["shared_hot_helper"],
+                "shared_hot_helper": [],
+                "start_a": [],
+                "cold_other": [],
+            }},
+            "insns": {{"hot_a": 50, "start_a": 50, "cold_widen": 200, "cold_other": 200, "shared_hot_helper": 40}},
+        }}
+    else:
+        payload = {{
+            "hot": ["hot_a"],
+            "optsize": ["start_a"],
+            "minsize": ["cold_widen", "cold_other"],
+            "cold": ["cold_widen", "cold_other"],
+            "all_defined": ["cold_other", "cold_widen", "hot_a", "start_a"],
+            "callees": {{"hot_a": [], "cold_widen": [], "start_a": [], "cold_other": []}},
+            "insns": {{"hot_a": 50, "start_a": 50, "cold_widen": 200, "cold_other": 200}},
+        }}
+    if "--output" in sys.argv:
+        pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload))
+        print(json.dumps({{"defined": len(payload["all_defined"]), "hot": len(payload["hot"])}}))
+    else:
+        print(json.dumps(payload))
+""",
+        )
+        dummy = self._write_exec("dummy-hot-extra", "import sys; sys.exit(0)\n")
+        tc = Toolchain(
+            zig=dummy,
+            llvm_bin=self.root,
+            opt=opt,
+            llc=dummy,
+            llvm_profdata=profdata,
+            llvm_ar=dummy,
+            llvm_nm=nm,
+            llvm_link=dummy,
+            llvm_split=dummy,
+            clang=dummy,
+            libllvm=self.root / "libLLVM.so",
+            ir_size=ir_size,
+            platform=platforms.for_target("aarch64-macos"),
+            tools=None,
+            profile_runtime=self.root / "libclang_rt.profile_osx.a",
+            zig_version="0.17.1",
+            llvm_version="22.1.8",
+            target="aarch64-macos",
+            host_arch="arm64",
+            ir_merge_similar=ir_merge,
+            ir_cold_pre_minsize=ir_cold,
+        )
+        apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+        summary = json.loads((self.paths.logs / "cold-pre-minsize.json").read_text())
+        self.assertEqual(["hot_a"], summary["hot_functions"])
+        self.assertEqual(2, summary["attempts"])
+        self.assertEqual(["cold_other"], json.loads(state_file.read_text())["marked"])
+
+    def test_pinned_unmarked_caller_does_not_oscillate_on_hash_warning(self) -> None:
+        from scripts.pgso import platforms
+
+        state_file = self.root / "mark-state-osc.json"
+        opt = self._write_exec(
+            "fake-opt-osc",
+            f"""import json, pathlib, sys
+state_path = pathlib.Path({str(state_file)!r})
+out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if any(a.startswith("-profile-file=") and "cold-pre-minsize" in a for a in sys.argv):
+    marked = set(json.loads(state_path.read_text())["marked"])
+    # After cold_widen is unmarked, if its 2-hop large callee cold_h2 is still marked,
+    # cold_widen emits a hash warning; unmarking must expand its cone instead of re-marking cold_widen.
+    if "cold_widen" not in marked and "cold_h2" in marked:
+        sys.stderr.write("warning: mod.bc: function control flow change detected (hash mismatch) cold_widen Hash = 7\\n")
+""",
+        )
+        profdata = self._write_exec(
+            "fake-profdata-osc",
+            """import pathlib, sys
+if sys.argv[1] == "merge" and "--text" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_text(":ir\\n\\nhot_a\\n# Func Hash:\\n1\\n# Num Counters:\\n1\\n# Counter Values:\\n1000\\n\\n")
+elif sys.argv[1] == "merge" and "--binary" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"prof-renamed")
+elif sys.argv[1] == "show":
+    print("Total functions: 1\\nTotal count: 1000")
+""",
+        )
+        nm = self._write_exec("fake-nm-osc", "print('_main T ---------------- 0')\n")
+        ir_size = self._write_exec(
+            "fake-ir-size-osc",
+            """import pathlib, sys
+if "dropped-outputs" in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if "check-outlined" in sys.argv:
+    print('{"checked": 0}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
+print("{}")
+""",
+        )
+        ir_merge = self._write_exec(
+            "fake-ir-merge-osc",
+            """import pathlib, sys
+pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"merged")
+print('{"pass": "merge-similar-cold"}')
+""",
+        )
+        ir_cold = self._write_exec(
+            "fake-ir-cold-osc",
+            f"""import json, pathlib, sys
+state_path = pathlib.Path({str(state_file)!r})
+cmd = next(a for a in sys.argv[1:] if a in ("inspect", "mark-cold", "rename-profile"))
+if cmd == "mark-cold":
+    fn_file = pathlib.Path(sys.argv[sys.argv.index("--functions") + 1])
+    marked = [l.strip() for l in fn_file.read_text().splitlines() if l.strip()]
+    state_path.write_text(json.dumps({{"marked": marked}}))
+    pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"marked")
+    print(json.dumps({{"marked": len(marked)}}))
+elif cmd == "rename-profile":
+    pathlib.Path(sys.argv[-1]).write_text(":ir\\n")
+    print(json.dumps({{"kept": 1, "renamed": 1}}))
+elif cmd == "inspect":
+    bc = sys.argv[-1]
+    if "cold-pre-minsize" in bc and pathlib.Path(bc).name.startswith("candidate"):
+        marked = set(json.loads(state_path.read_text())["marked"])
+        if "cold_widen" in marked:
+            payload = {{
+                "hot": ["hot_a", "shared_hot_helper"],
+                "optsize": ["start_a"],
+                "minsize": ["cold_widen", "cold_h1", "cold_h2", "cold_deep", "cold_other"],
+                "cold": ["cold_widen", "cold_h1", "cold_h2", "cold_deep", "cold_other"],
+                "all_defined": ["cold_deep", "cold_h1", "cold_h2", "cold_other", "cold_widen", "hot_a", "shared_hot_helper", "start_a"],
+                "callees": {{
+                    "hot_a": ["shared_hot_helper"],
+                    "cold_widen": ["shared_hot_helper", "cold_h1"],
+                    "cold_h1": ["cold_h2"],
+                    "cold_h2": ["cold_deep"],
+                    "cold_deep": [],
+                    "shared_hot_helper": [],
+                    "start_a": [],
+                    "cold_other": [],
+                }},
+                "insns": {{"hot_a": 50, "start_a": 50, "cold_widen": 200, "cold_h1": 250, "cold_h2": 250, "cold_deep": 250, "cold_other": 200, "shared_hot_helper": 40}},
+            }}
+        else:
+            payload = {{
+                "hot": ["hot_a"],
+                "optsize": ["start_a"],
+                "minsize": ["cold_widen", "cold_other"],
+                "cold": ["cold_widen", "cold_other"],
+                "all_defined": ["cold_other", "cold_widen", "hot_a", "start_a"],
+                "callees": {{"hot_a": [], "cold_widen": [], "start_a": [], "cold_other": []}},
+                "insns": {{"hot_a": 50, "start_a": 50, "cold_widen": 200, "cold_other": 200}},
+            }}
+    elif "cold-pre-minsize" in bc and "after-prep" in bc:
+        payload = {{
+            "hot": ["hot_a"],
+            "optsize": ["start_a"],
+            "minsize": [],
+            "cold": [],
+            "all_defined": ["cold_deep", "cold_h1", "cold_h2", "cold_other", "cold_widen", "hot_a", "shared_hot_helper", "start_a"],
+            "callees": {{
+                "hot_a": ["shared_hot_helper"],
+                "cold_widen": ["shared_hot_helper", "cold_h1"],
+                "cold_h1": ["cold_h2"],
+                "cold_h2": ["cold_deep"],
+                "cold_deep": [],
+                "shared_hot_helper": [],
+                "start_a": [],
+                "cold_other": [],
+            }},
+            "insns": {{"hot_a": 50, "start_a": 50, "cold_widen": 200, "cold_h1": 250, "cold_h2": 250, "cold_deep": 250, "cold_other": 200, "shared_hot_helper": 40}},
+        }}
+    else:
+        payload = {{
+            "hot": ["hot_a"],
+            "optsize": ["start_a"],
+            "minsize": ["cold_widen", "cold_other"],
+            "cold": ["cold_widen", "cold_other"],
+            "all_defined": ["cold_other", "cold_widen", "hot_a", "start_a"],
+            "callees": {{"hot_a": [], "cold_widen": [], "start_a": [], "cold_other": []}},
+            "insns": {{"hot_a": 50, "start_a": 50, "cold_widen": 200, "cold_other": 200}},
+        }}
+    if "--output" in sys.argv:
+        pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload))
+        print(json.dumps({{"defined": len(payload["all_defined"]), "hot": len(payload["hot"])}}))
+    else:
+        print(json.dumps(payload))
+""",
+        )
+        dummy = self._write_exec("dummy-osc", "import sys; sys.exit(0)\n")
+        tc = Toolchain(
+            zig=dummy,
+            llvm_bin=self.root,
+            opt=opt,
+            llc=dummy,
+            llvm_profdata=profdata,
+            llvm_ar=dummy,
+            llvm_nm=nm,
+            llvm_link=dummy,
+            llvm_split=dummy,
+            clang=dummy,
+            libllvm=self.root / "libLLVM.so",
+            ir_size=ir_size,
+            platform=platforms.for_target("aarch64-macos"),
+            tools=None,
+            profile_runtime=self.root / "libclang_rt.profile_osx.a",
+            zig_version="0.17.1",
+            llvm_version="22.1.8",
+            target="aarch64-macos",
+            host_arch="arm64",
+            ir_merge_similar=ir_merge,
+            ir_cold_pre_minsize=ir_cold,
+        )
+        apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+        summary = json.loads((self.paths.logs / "cold-pre-minsize.json").read_text())
+        self.assertEqual(["hot_a"], summary["hot_functions"])
+        self.assertEqual(3, summary["attempts"])
+        self.assertEqual(["cold_deep", "cold_other"], json.loads(state_file.read_text())["marked"])
+
 
 if __name__ == "__main__":
     unittest.main()

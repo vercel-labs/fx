@@ -126,7 +126,7 @@ USE_POST_PREP_FLAGS = (
     "-passes=default<O2>,mergefunc",
 )
 
-COLD_PRE_MINSIZE_MAX_ROUNDS = 6
+COLD_PRE_MINSIZE_MAX_ROUNDS = 8
 
 # Each outliner input first goes through `ir_size.py expand-constant-exprs`,
 # `ir_size.py swap-compares`, and `ir_size.py widen-constants`, and each
@@ -2102,8 +2102,16 @@ def _refine_cold_pre_minsize(
             "cold-pre-minsize-summary-orig.json",
         )
 
+        prep_callers_of: dict[str, set[str]] = {}
+        for caller, callees in prep_callees.items():
+            for callee in callees:
+                prep_callers_of.setdefault(callee, set()).add(caller)
+
         candidate_bc = stage_dir / "candidate.bc"
         attempts_used = 0
+        pinned_unmarked: set[str] = set()
+        cand_info: dict[str, Any] | None = None
+        hot_or_startup = base_hot | base_opt
         for attempt in range(1, COLD_PRE_MINSIZE_MAX_ROUNDS + 1):
             attempts_used = attempt
             drop_prof_file = stage_dir / f"drop-prof-{attempt}.txt"
@@ -2200,13 +2208,50 @@ def _refine_cold_pre_minsize(
             if not converge_targets:
                 require_zero_hash_warnings(use_result.stderr)
                 check_profile_use_stderr(use_result.stderr)
+                _require_bitcode_header(candidate_bc)
+                cand_info = _inspect_bitcode_functions(
+                    toolchain,
+                    paths,
+                    candidate_bc,
+                    stage_dir / "cand-inspect.json",
+                    "cold-pre-minsize-cand-inspect.json",
+                )
+                extra_hot_round = sorted(set(cand_info["hot"]) - base_hot)
+                if extra_hot_round and attempt < COLD_PRE_MINSIZE_MAX_ROUNDS:
+                    cand_callers_of: dict[str, set[str]] = {}
+                    for caller, callees in cand_info["callees"].items():
+                        for callee in callees:
+                            cand_callers_of.setdefault(callee, set()).add(caller)
+                    hot_called_extra_round = [
+                        fn
+                        for fn in extra_hot_round
+                        if cand_callers_of.get(fn, set()) & hot_or_startup
+                    ]
+                    unmark_callers: set[str] = set()
+                    for fn in hot_called_extra_round:
+                        unmark_callers |= (
+                            cand_callers_of.get(fn, set())
+                            | prep_callers_of.get(fn, set())
+                            | {fn}
+                        ) & cold_mark
+                    if unmark_callers:
+                        pinned_unmarked |= unmark_callers
+                        for caller in unmark_callers:
+                            cold_mark -= expand_hash_warning_cone(
+                                caller,
+                                prep_callees,
+                                prep_insns,
+                                hops=1,
+                            )
+                        cand_info = None
+                        continue
                 break
             if attempt == COLD_PRE_MINSIZE_MAX_ROUNDS:
                 require_zero_hash_warnings(use_result.stderr)
                 check_profile_use_stderr(use_result.stderr)
                 break
             for fn in converge_targets:
-                if fn in (base_hot | base_opt) or (
+                if fn in (hot_or_startup | pinned_unmarked) or (
                     fn in k_roots and attempt <= 2
                 ):
                     cold_mark -= expand_hash_warning_cone(
@@ -2222,13 +2267,14 @@ def _refine_cold_pre_minsize(
                     cold_mark.add(fn)
 
         _require_bitcode_header(candidate_bc)
-        cand_info = _inspect_bitcode_functions(
-            toolchain,
-            paths,
-            candidate_bc,
-            stage_dir / "cand-inspect.json",
-            "cold-pre-minsize-cand-inspect.json",
-        )
+        if cand_info is None:
+            cand_info = _inspect_bitcode_functions(
+                toolchain,
+                paths,
+                candidate_bc,
+                stage_dir / "cand-inspect.json",
+                "cold-pre-minsize-cand-inspect.json",
+            )
         cand_hot = set(cand_info["hot"])
         cand_opt = set(cand_info["optsize"])
         missing_hot = sorted(base_hot - cand_hot)
@@ -2251,7 +2297,6 @@ def _refine_cold_pre_minsize(
             for caller, callees in cand_info["callees"].items():
                 for callee in callees:
                     callers_of.setdefault(callee, set()).add(caller)
-            hot_or_startup = base_hot | base_opt
             hot_called_extra = [
                 fn for fn in extra_hot if callers_of.get(fn, set()) & hot_or_startup
             ]
