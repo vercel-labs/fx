@@ -23893,17 +23893,37 @@ test "input records held before turn 1 publish with turn 1" {
 var test_read_to_count: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
 var test_reads_from_line_one: if (builtin.is_test) std.atomic.Value(u64) else void = if (builtin.is_test) .init(0) else {};
 var test_reads_of: if (builtin.is_test) []const u8 else void = if (builtin.is_test) "" else {};
+/// The copy of the counted id that `test_reads_of` points into. A slice of
+/// the caller's own memory went bad when the caller freed it, and every
+/// later read from line 1 in the same test process compared against it.
+var test_reads_of_buf: if (builtin.is_test) [128]u8 else void = if (builtin.is_test) undefined else {};
 
 /// Test builds: the reads of session `id`'s log from its line 1, by this
 /// adapter and by an open that reads the lines before an older snapshot
-/// again (D114). `id` must outlive the count.
+/// again (D114). The count keeps its own copy of `id`.
 pub fn testWholeLogReads(id: []const u8) u64 {
     if (comptime !builtin.is_test) return 0;
     if (!std.mem.eql(u8, test_reads_of, id)) {
-        test_reads_of = id;
+        std.debug.assert(id.len <= test_reads_of_buf.len);
+        @memcpy(test_reads_of_buf[0..id.len], id);
+        test_reads_of = test_reads_of_buf[0..id.len];
         test_reads_from_line_one.store(0, .monotonic);
     }
     return test_reads_from_line_one.load(.monotonic) + sm.testRecounts();
+}
+
+test "testWholeLogReads keeps counting after its caller frees the id" {
+    // FXC-3581: the count kept a slice of the caller's id, and a test freed
+    // that id when it ended. A later read compared against the freed bytes,
+    // which crashed a test in the same process.
+    const first = try testing.allocator.dupe(u8, "whole-log-reads-copy-test-id");
+    const before = testWholeLogReads(first);
+    testing.allocator.free(first);
+    _ = test_reads_from_line_one.fetchAdd(1, .monotonic);
+    const again = try testing.allocator.dupe(u8, "whole-log-reads-copy-test-id");
+    defer testing.allocator.free(again);
+    // The same id: the count goes on, and is not reset as for another id.
+    try testing.expectEqual(before + 1, testWholeLogReads(again));
 }
 
 /// Test builds: a log whose snapshots read as an older fx wrote them.
