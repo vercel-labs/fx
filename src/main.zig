@@ -1937,7 +1937,7 @@ const App = struct {
         const session_picker = &self.screenAgent().session_persistence.session_picker;
         const session_loading = session_picker.isLoading() or
             (session_picker.active and session_picker.loading_more) or
-            self.screenAgent().session_persistence.session_picker_open.busy();
+            self.screenAgent().session_persistence.session_picker_open.working();
         return self.input_runtime.usage_menu.active or
             file_listing_in_flight or
             model_loading or
@@ -4565,8 +4565,14 @@ const App = struct {
     }
 
     /// Instance `agent`'s permission mode: its profile's own, else `parent`.
-    pub fn instanceProfileMode(_: *App, agent: *agents.Agent, parent: PermissionMode) PermissionMode {
-        return ProfileAppRuntime.profileMode(agent, "instance", parent);
+    /// A mode the launch named wins for the launch's own instances, as for
+    /// the first (`applyLaunchMode`), but not for a `/launch <name>`.
+    pub fn instanceProfileMode(self: *App, agent: *agents.Agent, parent: PermissionMode, starter: app_instances_runtime.Starter) PermissionMode {
+        const profile_mode = ProfileAppRuntime.profileMode(agent, "instance", parent);
+        return switch (starter) {
+            .startup => ProfileAppRuntime.launchModeOver(self, profile_mode),
+            .later_launch => profile_mode,
+        };
     }
 
     /// The footer's agent indicator, such as "fx 2/3 ↓".
@@ -5704,6 +5710,27 @@ test "poll timeout stays active 8 ms while session picker loads" {
     try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
 
     picker.loading_more = true;
+    try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+}
+
+test "poll timeout is idle 250 ms while the picker's folder question waits on the person, and active while an open is queued" {
+    const SessionPickerOpen = @import("core/session/session_persistence.zig").SessionPickerOpen;
+    var app = App{ .alloc = std.testing.allocator };
+    defer app.lifecycle_runtime.deinit();
+    const persistence = &app.screenAgent().session_persistence;
+    persistence.session_picker.active = true;
+    persistence.session_picker.load_state = .ready;
+    const open = &persistence.session_picker_open;
+    defer open.cancel("test_done");
+    // The open owns its request and folder, which it frees with the C allocator.
+    open.question = .{
+        .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+        .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+    };
+    try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
+
+    // An open that waits for an abandoned one is work the loop polls for.
+    open.pending = try SessionPickerOpen.Request.init("1786460757753-queued", "/w");
     try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
 }
 

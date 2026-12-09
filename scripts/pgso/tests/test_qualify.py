@@ -158,6 +158,25 @@ class PgsoQualificationTests(unittest.TestCase):
         ui_plan = next(plan for plan in BENCHMARK_PLANS if plan.selector == "ui_activity")
         self.assertIn("core.agent.presentation.inline_render.", ui_plan.function_prefixes)
 
+    def test_benchmark_plan_function_prefixes_match_existing_source_modules(self) -> None:
+        repo_src = pathlib.Path(__file__).resolve().parents[3] / "src"
+        missing: list[str] = []
+        for plan in BENCHMARK_PLANS:
+            for prefix in plan.function_prefixes:
+                self.assertTrue(prefix.endswith("."), f"{plan.selector}: {prefix}")
+                rel = prefix.rstrip(".").replace(".", "/")
+                zig_file = repo_src / f"{rel}.zig"
+                zig_dir = repo_src / rel
+                has_dir = zig_dir.is_dir() and any(zig_dir.glob("*.zig"))
+                if not zig_file.is_file() and not has_dir:
+                    missing.append(f"{plan.selector}:{prefix}")
+        self.assertEqual([], missing, f"stale benchmark function_prefixes: {missing}")
+        approval_plan = next(
+            plan for plan in BENCHMARK_PLANS if plan.selector == "approval_review"
+        )
+        self.assertIn("core.terminal.engine.", approval_plan.function_prefixes)
+        self.assertNotIn("core.terminal.vt_emulator.", approval_plan.function_prefixes)
+
     def test_startup_selection_returns_only_the_assigned_command(self) -> None:
         selected = select_startup_commands(("sessions",))
 
