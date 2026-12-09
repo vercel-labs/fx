@@ -31,6 +31,7 @@ export const allowlist: AllowRule[] = [
   rule("src/ui/shell_runtime.zig", "enableBracketedPaste", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal bracketed paste control"),
   rule("src/ui/shell_runtime.zig", "disablePasteEvents", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal paste events session disable"),
   rule("src/core/app/app_lifecycle.zig", "abnormalExitHandlerWithRestore", /(?:fixed_descriptor|raw_fd_write)/, "crash_recovery", "async-signal-safe terminal restoration"),
+  rule("src/core/app/app_lifecycle.zig", "(?:exitCutFinish|writeExitLines)", /fixed_fd_write/, "crash_recovery", "async-signal-safe terminal give-back and last words when the closer cuts the exit"),
   rule("src/core/hosts/wasm_panic.zig", "panicToStderr", /debug_print/, "crash_recovery", "WASM panic message before trap"),
   rule("src/ui/shell_runtime.zig", "ensureInteractive", /fixed_descriptor/, "terminal_probe", "TTY capability probe"),
   rule("src/ui/shell_runtime.zig", "(?:query|requestResize)CursorPosition", /stdio_(?:acquisition|write)/, "terminal_probe", "cursor-position query"),
