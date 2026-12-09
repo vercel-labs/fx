@@ -1963,6 +1963,15 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// A bare `fx --resume` names no session, so its first prompt is
+        /// for none (D112): it waits while the picker shows, and then goes to
+        /// the composer of the session the person opens, unsent.
+        fn launchPromptWaitsForPick(agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "submission")) return;
+            agent.submission.launch_prompt_waits = agent.submission.launch_prompt != null;
+            agent.submission.launch_prompt_session = .{};
+        }
+
         fn writeLaunchFolderGone(app: *App, saved: []const u8) !void {
             var line: std.Io.Writer.Allocating = .init(app.alloc);
             defer line.deinit();
@@ -2069,6 +2078,7 @@ pub fn Runtime(comptime App: type) type {
             const v2_target: session_adapter.Target = switch (target) {
                 .pick => {
                     try openSessionPicker(app, agent);
+                    launchPromptWaitsForPick(agent);
                     return .on_pick;
                 },
                 .last => .last,
