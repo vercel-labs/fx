@@ -1248,8 +1248,11 @@ pub fn Runtime(comptime App: type) type {
             }
             const Shell = @TypeOf(app.shell);
             switch (notice.shown_on) {
-                .tool_rows => if (comptime @hasDecl(Shell, "presentActiveToolCancellation")) {
-                    _ = try app.shell.presentActiveToolCancellation(app.alloc);
+                // The rows can end on their own before the cancel is kept,
+                // and then the turn's own line says it.
+                .tool_rows => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "finishToolCancelling")) {
+                    const question: transcript_runtime.CancelQuestion = if (notice.asks) .ask else .none;
+                    try app.shell.finishToolCancelling(app.alloc, &app.metrics, notice.turn_id, question);
                 },
                 .line => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "finishTurnCancelling")) {
                     const question: transcript_runtime.CancelQuestion = if (notice.asks) .ask else .none;
@@ -6918,6 +6921,209 @@ test "a cancel whose turn's end failed to save never says Cancelled without its 
     try Runtime(NoticeApp).finishCancelNotice(&app, agent);
     try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_lines);
     agent.worker.finishProcessing();
+}
+
+/// An app whose screen is a real transcript, to show what a cancel whose
+/// running rows said "Cancelling…" ends with once it is kept
+/// (`finishCancelNotice`).
+const RowsNoticeApp = struct {
+    alloc: std.mem.Allocator,
+    metrics: types.Metrics = .{},
+    main_agent: struct {
+        worker: worker_runtime.WorkerRuntime = .{},
+        cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+    } = .{},
+    shell: transcript_runtime.TranscriptRuntime = .{ .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    } },
+
+    const turn_id: u64 = 41;
+    const call: types.ToolLifecycleId = .{ .turn_id = turn_id, .call_id = "head" };
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+
+    fn deinit(self: *RowsNoticeApp) void {
+        self.shell.deinit(self.alloc);
+        self.main_agent.worker.deinit(std.heap.c_allocator);
+    }
+
+    /// The person presses Esc while the turn's call runs, in a saved
+    /// session: its row says "Cancelling…" until the cancel is kept.
+    fn startAndCancel(self: *RowsNoticeApp) !void {
+        try self.apply(.{ .authoritative_started = .{
+            .id = call,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+        } });
+        try std.testing.expect(try self.shell.presentActiveToolCancelling(self.alloc));
+        self.main_agent.cancel_notice = .{ .turn_id = turn_id, .shown_on = .tool_rows };
+    }
+
+    fn apply(self: *RowsNoticeApp, event: types.ToolLifecycleEvent) !void {
+        _ = try self.shell.applyToolLifecycle(self.alloc, event);
+    }
+
+    fn endCall(self: *RowsNoticeApp, kind: types.ToolOutcomeKind, summary: []const u8) !void {
+        try self.apply(.{ .terminal = .{ .id = call, .outcome = .{ .kind = kind, .summary = summary } } });
+    }
+
+    /// The turn's interrupted end reaches the screen, and the drain that
+    /// carried it commits its batch.
+    fn endTurn(self: *RowsNoticeApp) !void {
+        try self.apply(.{ .turn_finished = .{ .turn_id = turn_id, .outcome = .interrupted } });
+        try self.shell.finishLifecycleBatch(self.alloc);
+    }
+
+    /// The turn's end is saved, so the cancel is kept, and the loop settles
+    /// its notice.
+    fn keepCancel(self: *RowsNoticeApp) !void {
+        Runtime(RowsNoticeApp).noteTurnEnd(self.agent(), turn_id, true);
+        try Runtime(RowsNoticeApp).finishCancelNotice(self, self.agent());
+        try std.testing.expect(self.main_agent.cancel_notice == null);
+    }
+
+    /// How many times the screen says the turn was cancelled: a cancelled
+    /// row and the turn's own line each end with the same question.
+    fn cancelNoticeCount(self: *RowsNoticeApp) !usize {
+        var rendered = try self.shell.prepareTranscriptSource(self.alloc, null);
+        defer rendered.deinit(self.alloc);
+        return std.mem.count(u8, rendered.bytes, "What can fx do differently?");
+    }
+};
+
+test "a cancel kept after its running row ended on its own says Cancelled at the turn's end" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.keepCancel();
+    try app.endTurn();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a cancel kept after its row ended on its own and its turn ended says Cancelled" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.endTurn();
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a cancel whose row ended cancelled before it was kept says Cancelled once" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.cancelled, "Cancelled head");
+    try app.endTurn();
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a cancel kept while its row runs says Cancelled on the row once" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.keepCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.endTurn();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a cancel with nothing to ask says Cancelled without the question, before or after its turn ends" {
+    for ([_]bool{ true, false }) |kept_first| {
+        var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        try app.startAndCancel();
+        app.main_agent.cancel_notice.?.asks = false;
+        try app.endCall(.completed, "Ran head");
+        if (kept_first) {
+            try app.keepCancel();
+            try app.endTurn();
+        } else {
+            try app.endTurn();
+            try app.keepCancel();
+        }
+        var rendered = try app.shell.prepareTranscriptSource(app.alloc, null);
+        defer rendered.deinit(app.alloc);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered.bytes, "Cancelled"));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rendered.bytes, "What can fx do differently?"));
+    }
+}
+
+test "a cancel kept before its turn ends shows no line until the turn's end" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 0), try app.cancelNoticeCount());
+    try app.endTurn();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a second settle after the line it wrote writes no second line" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.endTurn();
+    try app.keepCancel();
+    app.main_agent.cancel_notice = .{ .turn_id = RowsNoticeApp.turn_id, .shown_on = .tool_rows };
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a second settle after the line the turn's end wrote writes no second line" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.keepCancel();
+    try app.endTurn();
+    app.main_agent.cancel_notice = .{ .turn_id = RowsNoticeApp.turn_id, .shown_on = .tool_rows };
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a second settle after its row said Cancelled writes no line" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    // The settle says Cancelled on the row that still runs.
+    try app.keepCancel();
+    try app.endTurn();
+    app.main_agent.cancel_notice = .{ .turn_id = RowsNoticeApp.turn_id, .shown_on = .tool_rows };
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a cancel kept after the turn's end closed its running row says Cancelled once" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endTurn();
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a settle that names no turn writes no line above the turn's later rows" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.shell.finishToolCancelling(app.alloc, &app.metrics, 0, .ask);
+    try std.testing.expectEqual(@as(usize, 0), try app.cancelNoticeCount());
 }
 
 test "clearing or replacing a deferred presentation in the pacer does not drop or touch the worker commit gate" {
