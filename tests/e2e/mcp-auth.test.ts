@@ -23,7 +23,7 @@ import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { startIdleDropProxy } from "./fixtures/idle-drop-proxy";
 import { runUntilTerminalHangsUp } from "./fixtures/pty-hangup";
-import { startLegacyStreamableHttpFixture } from "./fixtures/mcp-legacy-remote";
+import { LEGACY_REMOTE_TOOL_RESULT, startLegacyStreamableHttpFixture } from "./fixtures/mcp-legacy-remote";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { PtySession, revokeAvailable } from "./pty-session";
 import { stdoutFrames } from "./render-lab/tape";
@@ -315,6 +315,8 @@ function startAuthFixture(
   let requestedScope: string | null = null;
   // The next tool call waits here before its answer, while a test acts.
   let callHold: { arrived: () => void; released: Promise<void> } | null = null;
+  // The MCP server is down: its sessions are gone, and it refuses every new start.
+  let down = false;
 
   // The answer that carries tokens; `tokenTypeJson` writes its `token_type` as raw text, which
   // JSON.stringify can't, since it never escapes a letter.
@@ -365,6 +367,7 @@ function startAuthFixture(
         });
       }
 
+      if (protectedRoute && down) return new Response("", { status: request.headers.get("mcp-session-id") ? 404 : 503 });
       if (protectedRoute) {
         const bearer = request.headers.get("authorization");
         const token = bearer?.startsWith("Bearer ") ? bearer.slice(7) : "";
@@ -630,6 +633,10 @@ function startAuthFixture(
       const released = new Promise<void>((resolve) => { release = resolve; });
       refreshHold = { arrived, released };
       return { arrived: came, release };
+    },
+    /** Takes the MCP server down, or brings it back: while down, a request in a session gets 404 and any other 503. */
+    setDown(on: boolean) {
+      down = on;
     },
     /** From now on, a valid token gets a 403 asking for `scope` too; null stops it. */
     askForMoreScopes(scope: string | null) {
@@ -4979,6 +4986,55 @@ describe("MCP login", () => {
     expect(readFileSync(storePath, "utf8")).toContain(`${REFRESH_ROTATED}-3`);
     expect(auth.replays).toBe(0);
   }, 90_000);
+
+  // A running fx whose server was down until fx gave up on it, and whose login
+  // another fx replaced meanwhile, needs no restart and no reconnect: the next
+  // call starts the server once more, takes the login the store holds now, and
+  // is answered (tests/tla/mcp/Engine.tla Rejoin, GaveUpTakesDemand).
+  test.skipIf(!tmuxAvailable())("a shell's next call works again once a server it gave up on is back, with the login another fx saved meanwhile", async () => {
+    legacyStreamable = startLegacyStreamableHttpFixture("2025-06-18");
+    const options: { rotateAuthorizationToken?: boolean } = {};
+    auth = startAuthFixture(legacyStreamable.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("select", "toolbox", { open: TOOL_NAME }),
+      fakeGatewayToolCall("first", "toolbox", { run: TOOL_NAME, arguments: { text: "first" } }),
+      fakeGatewayFinalText("First call done."),
+      fakeGatewayToolCall("down", "toolbox", { run: TOOL_NAME, arguments: { text: "down" } }),
+      fakeGatewayFinalText("Down call done."),
+      fakeGatewayToolCall("back", "toolbox", { run: TOOL_NAME, arguments: { text: "back" } }),
+      fakeGatewayFinalText("Back call done."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 120, height: 40,
+      env: { ...env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: MODEL },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("Call the fixture.");
+    await tui.waitForReplyAndTurnEnd("First call done.", 20_000);
+    // Another fx signs in again, so the store holds a new login.
+    options.rotateAuthorizationToken = true;
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    // The server goes down: the shell's session is gone, and every start fails
+    // until the shell gives up on the server.
+    auth.setDown(true);
+    await tui.sendText("Call it while it is down.");
+    await tui.waitForReplyAndTurnEnd("Down call done.", 20_000);
+    await tui.waitForText("fixture failed · /mcp", 150_000);
+    // It comes back, and the shell's own login no longer works there.
+    auth.validTokens.delete(ACCESS_INITIAL);
+    auth.setDown(false);
+    await tui.sendText("Call it again.");
+    await tui.waitForReplyAndTurnEnd("Back call done.", 30_000);
+    expect(toolResultText(gateway.requests.at(-1)?.body ?? "", "back")).toContain(LEGACY_REMOTE_TOOL_RESULT);
+    const calls = auth.requests.filter((r) => r.body.includes("\"tools/call\""));
+    expect(calls.at(-1)?.authorization).toBe(`Bearer ${ACCESS_REFRESHED}`);
+    expect(auth.refreshes).toBe(0);
+    // The status line no longer names the server as failed.
+    await tui.waitForPane((pane) => !pane.includes("fixture failed · /mcp"), 5_000);
+  }, 240_000);
 
   // One fx refreshes a login at a time. Another that needs it meanwhile
   // waits for as long as the refresh is still going, here a token endpoint

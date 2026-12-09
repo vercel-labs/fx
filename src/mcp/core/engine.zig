@@ -6,7 +6,8 @@
 //! starts only when the host needs its tool list
 //! or a call waits for it (LazyConnect). After a failure it starts again by
 //! itself once its backoff is over, at most `max_attempts` times in a
-//! row; the tries start over once it has stayed up for `stable_ms`. After
+//! row; the tries start over once it has stayed up for `stable_ms`. One that
+//! gave up tries once more for each new call or tool list need. After
 //! `lost_limit` calls lost in a row with none in flight, the core drops the
 //! link, so the next call starts a new one. A step that also starts or
 //! restarts the server is traced as a second record. Pure.
@@ -171,12 +172,12 @@ pub const Gate = struct {
             .asked => |a| {
                 const open = for (&s.calls) |*c| {
                     if (!c.used) break c;
-                } else if (a.allowed and s.phase != .failed) return error.TooManyCalls else null;
+                } else if (a.allowed) return error.TooManyCalls else null;
                 s.last += 1;
                 out.action = "ask";
                 out.n = s.last;
                 if (!a.allowed) return out.emit(.{ .end = .{ .call = a.call, .end = .denied } });
-                if (s.phase == .failed) return out.emit(.{ .end = .{ .call = a.call, .end = .failed } });
+                s.rejoin();
                 open.?.* = .{ .used = true, .handle = a.call, .n = s.last, .sent = s.phase == .ready };
                 if (s.phase == .ready) out.emit(.{ .send = a.call }) else s.connect(out);
             },
@@ -192,9 +193,9 @@ pub const Gate = struct {
                         out.emit(.list);
                         return;
                     },
-                    .failed => return ignoreWith(out, .refuse_need),
                     else => if (s.need) return ignore(out),
                 }
+                s.rejoin();
                 s.need = true;
                 s.connect(out);
             },
@@ -348,6 +349,17 @@ pub const Gate = struct {
         out.emit(.connect);
     }
 
+    /// A server that gave up takes a new call or tool list need with one try
+    /// left, so the demand starts it once more and a failure that is over
+    /// ends with no reconnect (tests/tla/mcp/Engine.tla `Rejoin`,
+    /// `GaveUpTakesDemand`). A try that fails gives up again at once: one
+    /// try per demand, never a loop.
+    fn rejoin(s: *Gate) void {
+        if (s.phase != .failed) return;
+        s.phase = .idle;
+        s.attempts = s.config.max_attempts -| 1;
+    }
+
     /// Restarts a link that lost `lost_limit` calls in a row. With no call in
     /// flight, none ends (tests/tla/mcp/Engine.tla `Restart`). A tool list in
     /// flight goes down with the link, as a drop's would; the host hears its
@@ -494,6 +506,15 @@ const World = struct {
             .stable, .drop => w.downs = 0,
             else => {},
         };
+        // GaveUpTakesDemand: a new call or tool list need is never refused for
+        // the old failure. It starts one more try, which is the demand's own, not a
+        // start by itself.
+        const demand = (event == .asked and event.asked.allowed) or event == .need;
+        if (before.phase == .failed and demand) {
+            try testing.expectEqual(Phase.connecting, s.phase);
+            try testing.expectEqual(s.config.max_attempts, s.attempts);
+            w.downs = 0;
+        }
         // It starts again only after a failure, at most `max_attempts` times in a row.
         try testing.expect(w.downs <= @as(u32, s.config.max_attempts) + 1);
         if (s.retry) try testing.expect(w.downs > 0 and (s.phase == .backoff or s.phase == .idle or s.phase == .connecting));
@@ -684,13 +705,38 @@ test "a call fails with the start it waited for; the server backs off, then give
     out = try run(&s, .down);
     try testing.expectEqualSlices(Effect, &.{ .{ .end = .{ .call = 4, .end = .failed } }, .refuse_need }, out.effects());
     try testing.expectEqual(Phase.failed, s.phase);
-    out = try run(&s, .{ .asked = .{ .call = 2, .allowed = true } });
-    try testing.expectEqualSlices(Effect, &.{.{ .end = .{ .call = 2, .end = .failed } }}, out.effects());
     // Reconnect starts over.
     _ = try run(&s, .{ .asked = .{ .call = 3, .allowed = false } });
     out = try run(&s, .{ .drop = .{ .keep = true } });
     try testing.expectEqualSlices(Effect, &.{.teardown}, out.effects());
     try testing.expectEqual(Phase.idle, s.phase);
+}
+
+test "a server that gave up tries once more for each new call or tool list need, and works again once its server does" {
+    var s: Gate = .init(.{ .max_attempts = 2 });
+    _ = try run(&s, .need);
+    _ = try run(&s, .down);
+    _ = try run(&s, .backoff_over);
+    _ = try run(&s, .down);
+    try testing.expectEqual(Phase.failed, s.phase);
+    // A new call is never refused for the old failure: it waits for one more try.
+    var out = try run(&s, .{ .asked = .{ .call = 5, .allowed = true } });
+    try testing.expectEqualSlices(Effect, &.{.connect}, out.effects());
+    try testing.expectEqual(Phase.idle, out.mid.?.phase);
+    try testing.expectEqual(@as(u8, 1), out.mid.?.attempts);
+    // That try fails too: the call fails with it, and the server gives up at once, with no backoff loop.
+    out = try run(&s, .down);
+    try testing.expectEqualSlices(Effect, &.{.{ .end = .{ .call = 5, .end = .failed } }}, out.effects());
+    try testing.expectEqual(Phase.failed, s.phase);
+    // A tool list need tries once more too, and this time the server is back.
+    out = try run(&s, .need);
+    try testing.expect(!out.ignored);
+    try testing.expectEqualSlices(Effect, &.{.connect}, out.effects());
+    out = try run(&s, .{ .asked = .{ .call = 6, .allowed = true } });
+    try testing.expectEqual(@as(usize, 0), out.effect_count);
+    out = try run(&s, .up);
+    try testing.expectEqualSlices(Effect, &.{ .list, .{ .send = 6 }, .{ .arm_stable = 60_000 } }, out.effects());
+    try testing.expectEqual(Phase.ready, s.phase);
 }
 
 test "a server that dies soon after each start starts again by itself, then gives up" {

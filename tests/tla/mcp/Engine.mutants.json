@@ -7,8 +7,8 @@
   },
   {
     "description": "A call the host refused goes out anyway (SEC-01)",
-    "old": "              IF ~ok \\/ phase[s] = \"failed\" THEN \"done\"",
-    "new": "              IF phase[s] = \"failed\" THEN \"done\"",
+    "old": "              IF ~ok THEN \"done\"",
+    "new": "              IF FALSE THEN \"done\"",
     "invariant": "PermissionBeforeCall"
   },
   {
@@ -42,8 +42,8 @@
     "invariant": "StatusConsistent"
   },
   {
-    "description": "A failed or ready server takes a tool list need",
-    "old": "    /\\ phase[s] \\notin {\"ready\", \"failed\"}\n",
+    "description": "A ready server takes a tool list need",
+    "old": "    /\\ phase[s] # \"ready\"\n",
     "new": "    /\\ TRUE\n",
     "invariant": "StatusConsistent"
   },
@@ -54,10 +54,10 @@
     "property": "WaitsForOneStart"
   },
   {
-    "description": "A call to a failed server waits instead of ending",
-    "old": "              IF ~ok \\/ phase[s] = \"failed\" THEN \"done\"",
-    "new": "              IF ~ok THEN \"done\"",
-    "invariant": "StatusConsistent"
+    "description": "A call to a server that gave up ends at once, so it fails until the host reconnects it",
+    "old": "              IF ~ok THEN \"done\"",
+    "new": "              IF ~ok \\/ phase[s] = \"failed\" THEN \"done\"",
+    "invariant": "GaveUpTakesDemand"
   },
   {
     "description": "A call goes out to a server still connecting",
@@ -152,5 +152,17 @@
     "old": "    /\\ phase[s] = \"ready\"\n    /\\ lost[s] = LostLimit",
     "new": "    /\\ phase[s] = \"ready\" /\\ need[s]\n    /\\ lost[s] = LostLimit",
     "property": "LossesRestart"
+  },
+  {
+    "description": "A server that gave up refuses a tool list need, so it never lists again until the host reconnects it",
+    "old": "    /\\ phase[s] # \"ready\"\n",
+    "new": "    /\\ phase[s] \\notin {\"ready\", \"failed\"}\n",
+    "invariant": "GaveUpTakesDemand"
+  },
+  {
+    "description": "A server that gave up takes a new demand but gets no try for it",
+    "old": "    /\\ phase' = IF again THEN [phase EXCEPT ![s] = \"idle\"] ELSE phase\n",
+    "new": "    /\\ phase' = phase\n",
+    "invariant": "GaveUpTakesDemand"
   }
 ]
