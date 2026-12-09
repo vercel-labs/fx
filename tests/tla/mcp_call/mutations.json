@@ -298,6 +298,22 @@
       "find": "THEN /\\ registered' = {r \\in registered : r.owner # o}",
       "replace": "THEN /\\ registered' = registered",
       "expect": "CommandEndRevokes"
+    },
+    {
+      "id": "S42",
+      "breaks": "An answered hello also sets its owner's status.",
+      "find": "IF op = \"status\" THEN [statuses EXCEPT ![o] = 1] ELSE statuses",
+      "replace": "IF op \\in {\"status\", \"hello\"} THEN [statuses EXCEPT ![o] = 1] ELSE statuses",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S43",
+      "breaks": "An answered status sets no status.",
+      "find": "statuses' = IF op = \"status\" THEN [statuses EXCEPT ![o] = 1] ELSE statuses",
+      "replace": "statuses' = statuses",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
     }
   ],
   "code": [
