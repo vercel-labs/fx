@@ -7,7 +7,6 @@ const context_contract = @import("../../../workspace/context_contract.zig");
 const types = @import("../../../shared/types.zig");
 const full_transcript_metadata = @import("../../../output/full_transcript_metadata.zig");
 const token_estimate = @import("../../../shared/token_estimate.zig");
-const recovery_prompt = @import("../../../shared/recovery_prompt.zig");
 const result_store = @import("../../../session/result_store.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
