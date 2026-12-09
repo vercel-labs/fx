@@ -1295,21 +1295,27 @@ pub fn Runtime(comptime App: type) type {
 
         /// Runs `body` for every hidden agent with a prompt waiting to start, each in its own context, so the
         /// prompt goes on while another agent is on screen. While a scrollback handoff is pending it waits for a
-        /// later pass, as `tickChildren` does. A closed first instance has no prompt.
+        /// later pass and says so, as `tickChildren` does. A closed first instance has no prompt.
         pub fn visitHiddenWaitingPrompts(
             app: *App,
             context: anytype,
             comptime body: fn (@TypeOf(context), *App, *agents.Agent) anyerror!void,
         ) !void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
-            if (app.shell.sessionScrollbackHandoffPending()) return;
+            const handoff_pending = app.shell.sessionScrollbackHandoffPending();
+            var deferred: usize = 0;
             if (firstOpen(app) and app.agent_on_screen != null and app.main_agent.submission.pending != null) {
-                try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
+                if (handoff_pending) deferred += 1 else try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen or child.agent.submission.pending == null) continue;
+                if (handoff_pending) {
+                    deferred += 1;
+                    continue;
+                }
                 try visit(app, child, context, body);
             }
+            if (deferred > 0) debug_trace.eventf("host", "hidden_tick_deferred", .{}, "reason=scrollback_handoff_pending agents={d}", .{deferred});
         }
 
         /// The first instance's worker queue outlives it: every instance's
@@ -4811,10 +4817,13 @@ pub fn Runtime(comptime App: type) type {
                     var arena_state = std.heap.ArenaAllocator.init(app.alloc);
                     defer arena_state.deinit();
                     const arena = arena_state.allocator();
+                    // The start carries the names of the MCP tool it runs,
+                    // so the label names it in words as the child's rows do.
                     const call: types.ToolCall = .{
                         .id = started.id.call_id,
                         .name = started.tool_name,
                         .arguments_json = started.arguments_json orelse "{}",
+                        .mcp_tool = started.mcp_tool,
                     };
                     // The plain label, as fx ask names the call; the screen's
                     // own rows are styled.

@@ -671,6 +671,8 @@
     "--resume-last": "Removed resume spelling, matched only to name its replacement.",
     "--resume-": "Removed --resume-<id> spellings, matched only to name the replacement.",
     "--upgrade-relaunch": "The internal word fx upgrade passes when it restarts fx into the new version.",
+    "--control-key-fd": "Detected before any parser runs, as the first step of main, so fx turns non-dumpable before it reads the key; the launch parser reads its value.",
+    "--control-key-fd=": "Inline form of --control-key-fd, detected the same way.",
     "--id": "Removed fx session resume --id spelling, matched only to name its replacement.",
     "--golden": "Maps a missing-value failure onto fx replay's own error.",
     "-p": "Other agents' one-shot flag. fx doesn't accept it; it is matched only to point to fx ask.",

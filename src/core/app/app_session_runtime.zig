@@ -44,6 +44,7 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const tooling_presentation = @import("../tooling/tool_presentation.zig");
 const tool_args = @import("../tooling/tool_args.zig");
+const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const mcp_tool_words = @import("../mcp/tool_words.zig");
@@ -607,7 +608,7 @@ pub const PreferenceCommitResult = struct {
 /// toolbox's name, so the result's own tool name does not say.
 fn showsCommittedFilePresentation(call: types.ToolCall, result: types.PersistedToolResult) bool {
     return result.status == .success and
-        (std.mem.eql(u8, call.name, "write_file") or std.mem.eql(u8, call.name, "edit_file"));
+        file_mutation_contract.isToolName(call.name);
 }
 
 test "a resumed file change shows its diff for the call fx ran, also through toolbox" {
@@ -915,9 +916,8 @@ pub fn Runtime(comptime App: type) type {
             v2.setPreferences(saved.withRunChoices(.{ .pair = pair })) catch |err| warnPreferenceSaveFailed(app, agent, err);
         }
 
-        /// Saves `agent`'s session preferences into its open session.
-        fn saveSessionPreferences(app: *App, agent: *AppAgent) void {
-            const preferences = agent.session_persistence.session_preferences orelse return;
+        /// Saves `preferences` into `agent`'s open session.
+        fn savePreferences(app: *App, agent: *AppAgent, preferences: session_codec.DurableSessionPreferences) void {
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = agent.session_persistence.v2 orelse return;
@@ -1485,12 +1485,15 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.next_session_preferences = null;
             defer if (carried) |*value| value.deinit(app.alloc);
             const keeps_process_model = runsProcessModel(app, agent);
+            const run_model = try laterInstanceRunModel(app, agent);
+            defer if (run_model) |model| app.alloc.free(model);
             try beginFresh(app, agent, .later, carried);
             enableSessionStores(app, agent);
             // An instance launched after the first runs its session's model,
             // so the --model or FX_MODEL it ran is laid over it again; the
             // first keeps the app's selection across sessions.
             if (keeps_process_model) try applyProcessModelOverride(app, agent);
+            if (run_model) |model| try keepRunModel(app, agent, model);
             try finishLiveSessionTransition(app);
             try noteStoppedSubagentTasks(app, agent);
             noteSwitchDroppedPrompts(app, agent);
@@ -1591,14 +1594,39 @@ pub fn Runtime(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = body }, true);
         }
 
+        /// Whether `agent` is an instance launched after the first, which runs
+        /// its own session's preferences, not the app's selection, with this
+        /// run's choices laid over them.
+        fn isLaterInstance(app: *App, agent: *AppAgent) bool {
+            if (comptime !agents.hasAgentField(App, "role")) return false;
+            if (agent == &app.main_agent or agent.role != .instance) return false;
+            return agent.session_persistence.session_preferences != null;
+        }
+
         /// Whether `agent`, an instance launched after the first, runs the
         /// model `--model` or `FX_MODEL` chose, not one picked since with
         /// `/model`.
         fn runsProcessModel(app: *App, agent: *AppAgent) bool {
-            if (comptime !agents.hasAgentField(App, "role")) return false;
-            if (agent == &app.main_agent or agent.role != .instance) return false;
-            if (agent.session_persistence.session_preferences == null) return false;
+            if (!isLaterInstance(app, agent)) return false;
             return provider_runtime.runsProcessModel(app, agent);
+        }
+
+        /// The model a later instance runs, copied, for a fresh session that
+        /// saved no model (`keepRunModel`); null for the first. Caller owns it.
+        fn laterInstanceRunModel(app: *App, agent: *AppAgent) !?[]u8 {
+            if (!isLaterInstance(app, agent)) return null;
+            return try app.alloc.dupe(u8, provider_runtime.modelOf(app, agent));
+        }
+
+        /// A later instance's fresh session that saved no model
+        /// (`session_codec.no_model`) runs `model`, the one the instance ran,
+        /// as the first instance keeps the app's selection across sessions.
+        fn keepRunModel(app: *App, agent: *AppAgent, model: []const u8) !void {
+            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            if (!session_codec.isNoModel(preferences.model)) return;
+            const owned = try app.alloc.dupe(u8, model);
+            app.alloc.free(preferences.model);
+            preferences.model = owned;
         }
 
         fn releaseLiveSessionTransitionHold(app: *App, agent: *AppAgent) void {
@@ -2112,7 +2140,7 @@ pub fn Runtime(comptime App: type) type {
         /// session row is selected.
         pub fn resumeSelectedSession(app: *App, agent: *AppAgent) !bool {
             const picker = &agent.session_persistence.session_picker;
-            const selected_id = picker.selectedId() orelse return false;
+            const selected_id = picker.selectedId(app.input_runtime.edit_state.input.items) orelse return false;
             const v2_store = agent.session_persistence.v2_store orelse return false;
             const open = &agent.session_persistence.session_picker_open;
             if (open.openingId() != null) {
@@ -2182,8 +2210,7 @@ pub fn Runtime(comptime App: type) type {
                         return;
                     };
                     const launch_args: []const []const u8 = if (comptime @hasField(App, "launch_args")) app.launch_args else &.{};
-                    const mode = app_permission_runtime.Runtime(App).modeOf(app, agent);
-                    relaunch.args = session_persistence.FolderRelaunch.restartArgs(app.alloc, launch_args, mode) catch |err| {
+                    relaunch.args = session_persistence.FolderRelaunch.restartArgs(app.alloc, launch_args, chosenPermissionMode(app, agent)) catch |err| {
                         debug_trace.logf("session", "event=picker_folder_restart_failed err={s}", .{@errorName(err)});
                         question.refused = true;
                         return;
@@ -2197,6 +2224,15 @@ pub fn Runtime(comptime App: type) type {
                     if (comptime @hasField(App, "should_exit")) app.should_exit = true;
                 },
             }
+        }
+
+        /// The mode the person chose for `agent` in this run, which the
+        /// folder restart keeps; null when only startup or a profile set it.
+        fn chosenPermissionMode(app: *App, agent: *AppAgent) ?types.PermissionMode {
+            if (comptime !agents.hasAgentField(App, "permission_mode_chosen")) return null;
+            const Permission = app_permission_runtime.Runtime(App);
+            if (!Permission.chosenMode(app, agent)) return null;
+            return Permission.modeOf(app, agent);
         }
 
         fn folderRestartStopsWork(app: *App) bool {
@@ -2277,7 +2313,7 @@ pub fn Runtime(comptime App: type) type {
             noteConversionProblem(app, task.store, err);
             const picker = &agent.session_persistence.session_picker;
             const failure = session_catalog.classifyResumeFailure(err);
-            const still_selected = if (picker.selectedId()) |selected| std.mem.eql(u8, selected, task.request.session_id) else false;
+            const still_selected = if (picker.selectedId(app.input_runtime.edit_state.input.items)) |selected| std.mem.eql(u8, selected, task.request.session_id) else false;
             if (still_selected) {
                 picker.selection_failure = failure;
                 return;
@@ -3076,12 +3112,22 @@ pub fn Runtime(comptime App: type) type {
                 stop,
             );
             defer checkpoint.deinit(app.alloc);
+            // An answer that waited in the control dir answers the question the stop left open.
+            const resumed_answer = if (comptime @hasDecl(App, "takeResumedAskAnswer")) app.takeResumedAskAnswer(agent, &checkpoint.execution) else null;
             const v2 = agent.session_persistence.v2;
-            if (v2) |v2_session| v2_session.setContinuesYielded(&entry.execution, resumed.crashes);
+            // The log's stopped turn answers that call as one that may have
+            // partly run (D28), and a continuation that extends it would keep
+            // that answer. An empty base writes the turn in full instead, the
+            // copy format, which replaces the stopped turn on replay.
+            const no_base: types.ExecutionMemory = .{};
+            const base = if (resumed_answer != null) &no_base else &entry.execution;
+            if (v2) |v2_session| v2_session.setContinuesYielded(base, resumed.crashes);
             app.queueContinuedTurn(agent, &checkpoint, resumed, stop) catch |err| {
                 if (v2) |v2_session| v2_session.setContinuesYielded(null, 0);
+                if (resumed_answer) |answer| app.settleResumedAskAnswer(answer, false);
                 return err;
             };
+            if (resumed_answer) |answer| app.settleResumedAskAnswer(answer, true);
             taken_owned_elsewhere = true;
             debug_trace.logf("recovery", "event=turn_continued stop={s} tool_steps={d}", .{ @tagName(stop), entry.execution.tool_steps.len });
             types.freeHistoryTurn(app.alloc, taken.turn);
@@ -3216,7 +3262,9 @@ pub fn Runtime(comptime App: type) type {
                 preferences,
             );
             try restoreRuntimePreferences(app, agent, preferences, resume_model);
-            if (choices.any()) saveSessionPreferences(app, agent);
+            // The session's pair with the launch's flags, never the run's
+            // model `restoreRuntimePreferences` laid over a later instance's.
+            if (choices.any()) savePreferences(app, agent, preferences);
 
             agents.storeTotal(&agent.total_input_tokens, state.total_input_tokens);
             agents.storeTotal(&agent.total_output_tokens, state.total_output_tokens);
@@ -3314,7 +3362,7 @@ pub fn Runtime(comptime App: type) type {
             if (!picker.active) return;
             // A listing still in flight applies the query when it lands.
             if (picker.load_state != .ready) {
-                picker.setQuery(app.input_runtime.edit_state.input.items);
+                picker.resetForQuery();
                 return;
             }
             listSessionPicker(app, agent, picker.scope) catch |err| {
@@ -3332,7 +3380,6 @@ pub fn Runtime(comptime App: type) type {
             picker.active = true;
             picker.load_state = .loading;
             picker.scope = scope;
-            picker.setQuery(app.input_runtime.edit_state.input.items);
             const source = pickerSource(app, agent) orelse {
                 picker.load_state = .failed;
                 try writeSessionPickerError(app, error.SessionStoreUnavailable);
@@ -3355,6 +3402,7 @@ pub fn Runtime(comptime App: type) type {
                     app.alloc,
                     cache,
                     source.workspace_root,
+                    app.input_runtime.edit_state.input.items,
                     null,
                     limit,
                     false,
@@ -3445,6 +3493,7 @@ pub fn Runtime(comptime App: type) type {
                     app.alloc,
                     cache,
                     pickerSource(app, agent).?.workspace_root,
+                    app.input_runtime.edit_state.input.items,
                     null,
                     limit,
                     false,
@@ -3501,7 +3550,7 @@ pub fn Runtime(comptime App: type) type {
                 resumePageLimitForRows(app.shell.layout.rows)
             else
                 session_store.default_resume_page_limit;
-            applySessionPickerCatalogPage(picker, app.alloc, cache, source.workspace_root, null, limit, false) catch |err| {
+            applySessionPickerCatalogPage(picker, app.alloc, cache, source.workspace_root, app.input_runtime.edit_state.input.items, null, limit, false) catch |err| {
                 debug_trace.logf("core", "session picker first part not shown err={s}", .{@errorName(err)});
                 return;
             };
@@ -3523,7 +3572,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn loadMoreSessionPicker(app: *App, agent: *AppAgent) !bool {
             const picker = &agent.session_persistence.session_picker;
-            if (!picker.isLoadMoreSelected()) return false;
+            if (!picker.isLoadMoreSelected(app.input_runtime.edit_state.input.items)) return false;
             if (picker.loading_more) return true;
             try scheduleMoreSessions(app, agent);
             return true;
@@ -3548,6 +3597,7 @@ pub fn Runtime(comptime App: type) type {
                 app.alloc,
                 cache,
                 source.workspace_root,
+                app.input_runtime.edit_state.input.items,
                 picker_continuation.view(),
                 limit,
                 true,
@@ -3569,7 +3619,7 @@ pub fn Runtime(comptime App: type) type {
             if (!picker.active or picker.load_state != .ready) return;
             if (!picker.has_more or picker.loading_more) return;
             if (picker.summaries.items.len == 0) return;
-            if (picker.selected + 1 < picker.filteredItemCount()) return;
+            if (picker.selected + 1 < picker.filteredItemCount(app.input_runtime.edit_state.input.items)) return;
             scheduleMoreSessions(app, agent) catch |err| {
                 debug_trace.logf(
                     "core",
@@ -3616,7 +3666,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn moveSessionPicker(app: *App, agent: *AppAgent, delta: i32, visible_items: u16) bool {
-            const moved = agent.session_persistence.session_picker.moveVisibleItems(delta, visible_items);
+            const moved = agent.session_persistence.session_picker.moveVisibleItems(app.input_runtime.edit_state.input.items, delta, visible_items);
             // The question is about the row it asked on; moving off it goes back.
             if (moved) agent.session_persistence.session_picker_open.dropQuestion("selection_moved");
             maybePrefetchMoreSessions(app, agent);
@@ -4225,12 +4275,13 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.v2) |v2| {
                 if (result.session_error != null) return result;
                 const preferences = agent.session_persistence.session_preferences orelse return result;
-                // An instance launched after the first runs the --model or
-                // FX_MODEL model in its preferences; the session keeps its own
-                // unless this change picked one.
+                // An instance launched after the first runs this run's model
+                // in its preferences: the --model or FX_MODEL one, or the one
+                // it takes for a session that saved no model. The session
+                // keeps its own pair unless this change picked a model.
                 var without_run_model: ?session_codec.DurableSessionPreferences = null;
                 defer if (without_run_model) |*value| value.deinit(app.alloc);
-                if (patch.model == null and runsProcessModel(app, agent)) {
+                if (patch.model == null and isLaterInstance(app, agent)) {
                     without_run_model = withSavedModel(app.alloc, v2, preferences) catch |err| {
                         result.session_error = err;
                         warnDegraded(app, agent, err) catch {};
@@ -6077,10 +6128,11 @@ pub fn Runtime(comptime App: type) type {
             return try toolbox.shownBuiltinRun(arena, app.toolAdvertisementSet(agent).registry, call) orelse call;
         }
 
-        /// The MCP tool a starting call runs, for its compact rows: from the
-        /// live catalog, which the session then records so a resume knows it
-        /// before the servers connect (D46), else from that record. Null for
-        /// any other call, and for one neither knows. Copied into `arena`.
+        /// The MCP tool a starting call runs or a toolbox open opens, for its
+        /// compact rows: from the live catalog, which the session then
+        /// records so a resume knows it before the servers connect (D46),
+        /// else from that record. Null for any other call, and for one
+        /// neither knows. Copied into `arena`.
         pub fn liveMcpToolName(
             app: *App,
             agent: *AppAgent,
@@ -6088,7 +6140,7 @@ pub fn Runtime(comptime App: type) type {
             tool_name: []const u8,
             arguments_json: ?[]const u8,
         ) !?types.McpToolName {
-            const alias = try toolbox.mcpToolAlias(arena, tool_name, arguments_json) orelse return null;
+            const alias = try toolbox.mcpToolTarget(arena, tool_name, arguments_json) orelse return null;
             if (comptime @hasField(App, "mcp")) {
                 if (try app.mcp.toolIdentity(arena, alias)) |identity| {
                     rememberMcpToolName(agent, alias, identity);
@@ -6946,7 +6998,7 @@ pub fn Runtime(comptime App: type) type {
                 defer arena_state.deinit();
                 const arena = arena_state.allocator();
                 const name = if (comptime @hasField(@TypeOf(sink.*), "agent")) if (sink.agent) |agent| try replayedMcpToolName(app, agent, sink, arena, record.tool) else null else null;
-                const words = try mcp_tool_words.words(arena, record.tool, name, "") orelse mcp_tool_words.unnamed;
+                const words = try mcp_tool_words.words(arena, record.tool, name, "");
                 const status = try tooling_presentation.bridgeCallRowSummary(arena, words, record.outcome);
                 const kind = record.outcome.toolOutcome();
                 const entry_id = try writeCompletedToolStatus(sink, kind, status);
@@ -12185,7 +12237,7 @@ test "interactive session resume preserves the current writer when the target is
         app.agent().session_persistence.v2.?.id(),
     );
     try std.testing.expect(picker.active);
-    try std.testing.expectEqualStrings("missing-session", picker.selectedId().?);
+    try std.testing.expectEqualStrings("missing-session", picker.selectedId("").?);
     try std.testing.expectEqual(session_catalog.ResumeFailure.unavailable, picker.selection_failure.?);
     try std.testing.expect(Runtime(TestApp).openingSessionId(app.agent()) == null);
     try std.testing.expectEqual(@as(usize, 0), app.live_resume_prepare_count);
@@ -12273,14 +12325,14 @@ test "a failed open shows on its row while that row is selected, and in a notice
     const picker = &app.agent().session_persistence.session_picker;
 
     // Another holder has the selected session open, so opening it fails.
-    const busy_id = try alloc.dupe(u8, picker.selectedId().?);
+    const busy_id = try alloc.dupe(u8, picker.selectedId("").?);
     defer alloc.free(busy_id);
     const store = app.agent().session_persistence.v2_store.?;
     const holder = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, store, .{ .id = busy_id }, paths.workspace, .app);
     defer holder.close();
 
     try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
-    try std.testing.expect(picker.moveVisibleItems(1, 5));
+    try std.testing.expect(picker.moveVisibleItems("", 1, 5));
     const notices_before = app.notices.items.len;
     try waitForSessionPickerOpen(&app);
     try std.testing.expect(picker.active);
@@ -12289,7 +12341,7 @@ test "a failed open shows on its row while that row is selected, and in a notice
     try std.testing.expectEqual(notices_before + 1, app.notices.items.len);
     try std.testing.expect(std.mem.find(u8, app.notices.items[notices_before], "This session is open in another fx") != null);
 
-    try std.testing.expect(picker.moveVisibleItems(-1, 5));
+    try std.testing.expect(picker.moveVisibleItems("", -1, 5));
     try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
     try waitForSessionPickerOpen(&app);
     try std.testing.expectEqual(session_catalog.ResumeFailure.open_elsewhere, picker.selection_failure.?);
@@ -13830,7 +13882,7 @@ test "session picker reopen keeps the loaded page visible while refreshing" {
     try std.testing.expectEqual(.ready, app.agent().session_persistence.session_picker.load_state);
     try std.testing.expectEqualStrings(
         cached_session_id,
-        app.agent().session_persistence.session_picker.selectedId().?,
+        app.agent().session_persistence.session_picker.selectedId(app.input_runtime.edit_state.input.items).?,
     );
 
     Runtime(TestApp).cancelSessionPicker(&app, (&app).agent());
@@ -13853,12 +13905,12 @@ test "session picker reopen keeps the loaded page visible while refreshing" {
     try std.testing.expectEqual(.ready, app.agent().session_persistence.session_picker.load_state);
     try std.testing.expectEqualStrings(
         cached_session_id,
-        app.agent().session_persistence.session_picker.selectedId().?,
+        app.agent().session_persistence.session_picker.selectedId(app.input_runtime.edit_state.input.items).?,
     );
     try waitForSessionPickerPrewarm(&app);
     const picker = &app.agent().session_persistence.session_picker;
     try std.testing.expectEqual(@as(usize, 2), picker.summaries.items.len);
-    try std.testing.expectEqualStrings(cached_session_id, picker.selectedId().?);
+    try std.testing.expectEqualStrings(cached_session_id, picker.selectedId("").?);
     const renamed = session_catalog.summaryAt(picker.summaries.items, "renamed externally", 0);
     try std.testing.expect(renamed != null);
     try std.testing.expectEqualStrings(cached_session_id, renamed.?.id);
@@ -13872,7 +13924,7 @@ test "session picker reopen keeps the loaded page visible while refreshing" {
     try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
     try waitForSessionPickerPrewarm(&app);
     try std.testing.expectEqual(@as(usize, 1), picker.summaries.items.len);
-    try std.testing.expectEqualStrings(cached_session_id, picker.selectedId().?);
+    try std.testing.expectEqualStrings(cached_session_id, picker.selectedId("").?);
 }
 
 test "session picker refresh preserves selection and loaded pagination" {
@@ -13894,10 +13946,10 @@ test "session picker refresh preserves selection and loaded pagination" {
         errdefer summary.deinit(alloc);
         try cache.catalog.summaries.append(alloc, summary);
     }
-    try applySessionPickerCatalogPage(&picker, alloc, &cache, "/workspace", null, 1, false);
-    try applySessionPickerCatalogPage(&picker, alloc, &cache, "/workspace", picker.continuation.?.view(), 1, true);
+    try applySessionPickerCatalogPage(&picker, alloc, &cache, "/workspace", "", null, 1, false);
+    try applySessionPickerCatalogPage(&picker, alloc, &cache, "/workspace", "", picker.continuation.?.view(), 1, true);
     picker.selected = 1;
-    try std.testing.expectEqualStrings("two", picker.selectedId().?);
+    try std.testing.expectEqualStrings("two", picker.selectedId("").?);
 
     var added = try session_summary_codec.cloneSessionSummary(alloc, .{
         .id = @constCast("new"),
@@ -13911,17 +13963,17 @@ test "session picker refresh preserves selection and loaded pagination" {
         added.deinit(alloc);
         return err;
     };
-    try applySessionPickerCatalogPage(&picker, alloc, &cache, "/workspace", null, 1, false);
+    try applySessionPickerCatalogPage(&picker, alloc, &cache, "/workspace", "", null, 1, false);
     try std.testing.expectEqual(@as(usize, 3), picker.summaries.items.len);
     try std.testing.expectEqual(@as(usize, 2), picker.selected);
-    try std.testing.expectEqualStrings("two", picker.selectedId().?);
+    try std.testing.expectEqualStrings("two", picker.selectedId("").?);
     try std.testing.expectEqualStrings("two", picker.continuation.?.id);
 
-    try applySessionPickerCatalogPage(&picker, alloc, &cache, "/workspace", picker.continuation.?.view(), 1, true);
+    try applySessionPickerCatalogPage(&picker, alloc, &cache, "/workspace", "", picker.continuation.?.view(), 1, true);
     try std.testing.expectEqual(@as(usize, 4), picker.summaries.items.len);
     try std.testing.expectEqualStrings("three", picker.summaries.items[3].id);
     try std.testing.expect(!picker.has_more);
-    try std.testing.expectEqualStrings("two", picker.selectedId().?);
+    try std.testing.expectEqualStrings("two", picker.selectedId("").?);
 }
 
 test "session picker loads on demand and shares one catalog across workspace views" {
@@ -13957,14 +14009,14 @@ test "session picker loads on demand and shares one catalog across workspace vie
     try std.testing.expectEqual(.ready, app.agent().session_persistence.session_picker.load_state);
     try std.testing.expectEqualStrings(
         prewarmed_session_id,
-        app.agent().session_persistence.session_picker.selectedId().?,
+        app.agent().session_persistence.session_picker.selectedId(app.input_runtime.edit_state.input.items).?,
     );
     try std.testing.expect(try Runtime(TestApp).toggleSessionPickerScope(&app, (&app).agent()));
     try std.testing.expectEqual(.ready, app.agent().session_persistence.session_picker.load_state);
     try std.testing.expectEqual(SessionPickerScope.all_workspaces, app.agent().session_persistence.session_picker.scope);
     try std.testing.expectEqualStrings(
         prewarmed_session_id,
-        app.agent().session_persistence.session_picker.selectedId().?,
+        app.agent().session_persistence.session_picker.selectedId(app.input_runtime.edit_state.input.items).?,
     );
 }
 
@@ -14034,7 +14086,6 @@ test "session picker reuses a held catalog after resize and workspace switch" {
         try std.testing.expectEqual(.ready, picker.load_state);
         try std.testing.expectEqual(resumePageLimitForRows(80), picker.summaries.items.len);
         try std.testing.expect(picker.has_more);
-        try std.testing.expectEqualStrings("saved", picker.query());
         try std.testing.expectEqualStrings("saved", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqualStrings("/foreign-workspace", picker.summaries.items[1].workspace_root.?);
         try std.testing.expectEqual(@as(usize, 0), app.notices.items.len);
@@ -14210,12 +14261,12 @@ test "session picker navigation clamps at both ends instead of wrapping" {
     }
 
     // At the top, moving up stays on the first item (no wrap to the last).
-    try std.testing.expect(picker.moveVisibleItems(-1, 2));
+    try std.testing.expect(picker.moveVisibleItems("", -1, 2));
     try std.testing.expectEqual(@as(usize, 0), picker.selected);
 
     // At the bottom, moving down stays on the last item (no wrap to the first).
     picker.selected = 1;
-    try std.testing.expect(picker.moveVisibleItems(1, 2));
+    try std.testing.expect(picker.moveVisibleItems("", 1, 2));
     try std.testing.expectEqual(@as(usize, 1), picker.selected);
 }
 
@@ -14239,7 +14290,7 @@ test "a session picker move starts from the rows a short terminal draws" {
     // three rows draw it from the third. Up stays inside the drawn rows.
     picker.selected = 4;
     picker.window_start = 0;
-    try std.testing.expect(picker.moveVisibleItems(-1, 3));
+    try std.testing.expect(picker.moveVisibleItems("", -1, 3));
     try std.testing.expectEqual(@as(usize, 3), picker.selected);
     try std.testing.expectEqual(@as(usize, 2), picker.window_start);
 }
@@ -14290,13 +14341,13 @@ test "session picker clears selection feedback when the target context changes" 
 
     picker.selection_failure = .open_elsewhere;
     try std.testing.expectEqual(session_catalog.ResumeFailure.open_elsewhere, picker.selection_failure.?);
-    try std.testing.expect(picker.moveVisibleItems(1, 2));
+    try std.testing.expect(picker.moveVisibleItems("", 1, 2));
     try std.testing.expectEqual(@as(usize, 1), picker.selected);
     try std.testing.expectEqual(@as(?session_catalog.ResumeFailure, null), picker.selection_failure);
 
     picker.selection_failure = .unavailable;
-    picker.setQuery("first");
-    try std.testing.expectEqualStrings("first", picker.query());
+    picker.resetForQuery();
+    try std.testing.expectEqual(@as(usize, 0), picker.selected);
     try std.testing.expectEqual(@as(?session_catalog.ResumeFailure, null), picker.selection_failure);
 }
 

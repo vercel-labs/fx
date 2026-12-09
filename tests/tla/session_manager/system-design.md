@@ -2738,12 +2738,22 @@ not drop the cached prompt):
   shares, and only a launch reads a folder's settings, instructions,
   skills, hooks, and MCP servers. The restart keeps this launch's own
   flags, such as `--ask`, `--model`, or `--add-dir` (made absolute), but not
-  `--instances`, and names the permission mode in use last, so a restart
-  never trades a stricter mode for a saved or inherited full access
-  (`FolderRelaunch.restartArgs`). A mode the launch names wins over an
+  `--instances`, and names last the permission mode the person chose in
+  this run, with `/permissions` or its key, so a restart never trades a
+  chosen mode for a saved or inherited one. A mode fx only started in is
+  not named, so the session's own profile decides it as `fx --resume <id>`
+  there would (`FolderRelaunch.restartArgs`, `Agent.permission_mode_chosen`). A mode the launch names wins over an
   agent profile's own, the launch profile's and the one a resumed session
   restores, as `--model` wins over a profile's model
   (`app_profile_runtime` `applyLaunchMode`).
+
+  ACP stays client-led: a `cwd` that exists still wins on `session/load`
+  and `session/resume` (D43), and one that names no folder opens a saved
+  session in the folder `fx acp` started in, whatever folder an earlier
+  session bound, instead of refusing, with the line that
+  names both as an agent message after the replay, the channel of the other
+  restore notices (`src/acp/sessions.zig` `sendGoneCwdNotice`); a session
+  that is not saved, and `session/new`, still refuse it.
 
   **Why:** a resume from another folder ran the conversation against the
   wrong tree, with that folder's instructions, skills, permission

@@ -17,6 +17,8 @@
 \*     removed and the saved login is still its own.
 \*   - PickUp: a process that needs a login takes the saved one, unless it
 \*     already had or tried it.
+\*     One that still holds its own (a step-up) and finds no saved login
+\*     at all signs out, as a refresh does (PickUpGone).
 \*   - Logout: a sign-out on purpose removes the saved login, whoever saved
 \*     it. Where the server takes revocations (Revocation) it revokes what the
 \*     process holds, and the saved login too when another process saved a
@@ -215,6 +217,15 @@ SignOutToo(p) ==
     /\ UNCHANGED <<store, next, chain, out, dropped>>
     /\ UNCHANGED ghosts
 
+\* p needs a login but still holds its own, after a step-up, and no login is
+\* saved where it had one: another process logged out of it or dropped it. p
+\* signs out too, as Refresh does (`pickUpLogin`, `lostHeldLogin`).
+PickUpGone(p) ==
+    /\ needs[p]
+    /\ held[p] # 0
+    /\ EndedElsewhere(p)
+    /\ SignOutToo(p)
+
 \* Under the login's refresh lock: a newer saved login if there is one; none
 \* where p had one, and p signs out; else a refresh.
 Refresh(p) ==
@@ -228,7 +239,7 @@ Idle == UNCHANGED vars
 
 Next ==
     \/ \E p \in Procs :
-        SignIn(p) \/ Refused(p) \/ NeedsScope(p) \/ PickUp(p) \/ Logout(p) \/ Refresh(p)
+        SignIn(p) \/ Refused(p) \/ NeedsScope(p) \/ PickUp(p) \/ PickUpGone(p) \/ Logout(p) \/ Refresh(p)
     \/ Idle
 
 Spec == Init /\ [][Next]_vars

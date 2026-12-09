@@ -14,6 +14,7 @@ const pgso_inflate = @import("core/shared/pgso_inflate.zig");
 comptime {
     if (!build_options.libfx) {
         _ = &pgso_inflate.__pgso_inflate_once;
+        _ = &pgso_inflate.__pgso_inflate_once_ro;
     }
 }
 
@@ -83,6 +84,7 @@ const render_input = @import("ui/footer/render_input.zig");
 const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
 const app_theme_runtime = @import("core/app/app_theme_runtime.zig");
 const app_instances_runtime = @import("core/app/app_instances_runtime.zig");
+const app_control_runtime = @import("core/app/app_control_runtime.zig");
 const profiles = @import("core/profiles/profiles.zig");
 const app_workspace_runtime = @import("core/app/app_workspace_runtime.zig");
 const terminal_clipboard_runtime = @import("core/app/terminal_clipboard_runtime.zig");
@@ -462,6 +464,7 @@ const App = struct {
     const AgentsAppRuntime = app_agents_runtime.Runtime(Self);
     const MonitorAppRuntime = app_monitor_runtime.Runtime(Self);
     const InstancesAppRuntime = app_instances_runtime.Runtime(Self);
+    const ControlAppRuntime = app_control_runtime.Runtime(Self);
     const WorkspaceAppRuntime = app_workspace_runtime.Runtime(Self);
     const TerminalClipboardAppRuntime = terminal_clipboard_runtime.Runtime(Self);
 
@@ -742,6 +745,7 @@ const App = struct {
     launch_permission_override: ?PermissionMode = null,
     input_runtime: InputRuntime = .{},
     terminal_input_runtime: TerminalInputRuntime = .{},
+    control: app_control_runtime.State = .{},
     /// The clipboard image read for /paste and Ctrl+V, off the input loop.
     clipboard_read: clipboard_read_mod.Runtime = .{},
     /// The main conversation's own state.
@@ -921,6 +925,11 @@ const App = struct {
         // A copy: a failed init runs again on the same launch.
         app.launch_args = try cli_surface.dupeArgs(alloc, launch.modifiers.relaunch_args);
         errdefer cli_surface.freeArgs(alloc, app.launch_args);
+        if (comptime !host_target.is_wasm) {
+            try app.control.configure(alloc, launch.modifiers.control_dir, launch.modifiers.control_key_input);
+            ControlAppRuntime.adoptHandoffState(&app);
+        }
+        errdefer app.control.deinit(alloc);
         // The `fx "<prompt>"` prompt is the first instance's.
         app.main_agent.submission.launch_prompt = launch.initial_prompt;
         launch.initial_prompt = null;
@@ -1368,6 +1377,21 @@ const App = struct {
         return UpgradeAppRuntime.takeRelaunchForExit(self);
     }
 
+    /// Reads `--control-key-fd` once, before the app starts: a start can run
+    /// twice, and the fd is closed after the read.
+    pub fn readControlKeyInput(alloc: std.mem.Allocator, modifiers: *cli_surface.LaunchModifiers) !void {
+        if (comptime host_target.is_wasm) return;
+        const fd = modifiers.control_key_fd orelse return;
+        if (modifiers.control_key_input != null) return;
+        modifiers.control_key_input = try app_control_runtime.readKeyInputAtStartup(alloc, fd);
+    }
+
+    /// The control dir's handoff to the fx an upgrade relaunch starts.
+    pub fn takeControlHandoff(self: *App) app_control_runtime.HandoffResult {
+        if (comptime host_target.is_wasm) return .off;
+        return ControlAppRuntime.prepareHandoff(self);
+    }
+
     pub fn takeSessionFolderRelaunch(self: *App) ?app_session_runtime.FolderRelaunch {
         const relaunch = self.session_folder_relaunch;
         self.session_folder_relaunch = null;
@@ -1432,6 +1456,7 @@ const App = struct {
         main_agent.managed_executions.terminateForProcessExit();
         // Kills an osascript still exporting the clipboard and joins its worker.
         self.clipboard_read.deinit(self.alloc);
+        ControlAppRuntime.deinit(self);
         shutdown_trace.begin("terminals_end");
         // Terminals belong to this process and end with it, with no prompt.
         // Subagents share this client, so theirs end here too. Ending them
@@ -1564,6 +1589,7 @@ const App = struct {
         main_agent.managed_executions.deinit();
         main_agent.monitors.deinit();
         self.clipboard_read.deinit(self.alloc);
+        ControlAppRuntime.deinit(self);
         self.model_cache.deinit();
         self.usage_dashboard.deinit();
         self.credits_lookup.deinit();
@@ -2213,6 +2239,18 @@ const App = struct {
     /// runs.
     pub fn startPendingResume(self: *App, agent: *agents.Agent) void {
         SessionAppRuntime.startPendingResume(self, agent);
+    }
+
+    /// Answers the question a stopped turn left open with an answer waiting
+    /// in the control dir, before the turn goes on.
+    pub fn takeResumedAskAnswer(self: *App, agent: *agents.Agent, execution: *types.ExecutionMemory) ?app_control_runtime.ResumedAnswer {
+        if (comptime host_target.is_wasm) return null;
+        return ControlAppRuntime.takeResumedAnswer(self, agent, execution);
+    }
+
+    pub fn settleResumedAskAnswer(self: *App, answer: app_control_runtime.ResumedAnswer, applied: bool) void {
+        if (comptime host_target.is_wasm) return;
+        ControlAppRuntime.settleResumedAnswer(self, answer, applied);
     }
 
     /// Queues the turn that continues one a previous fx process stopped: one
@@ -2979,6 +3017,7 @@ const App = struct {
                 "interactive_refresh",
                 self.skills.diagnostics,
             );
+            self.skills.menuTextChanged(self.input_runtime.edit_state.input.items);
         }
         return completion;
     }
@@ -4110,6 +4149,8 @@ const App = struct {
         {
             return;
         }
+        const own_background = if (self.shell.shadow_vt) |shadow| shadow.default_background != null else false;
+        self.terminal_input_runtime.terminal_theme_monitor.noteOwnBackground(own_background);
         if (self.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now_ms)) |request| {
             debug_trace.logf("theme", "theme_query_requested kind={s}", .{@tagName(request)});
             const query_result = switch (request) {
@@ -4191,8 +4232,11 @@ const App = struct {
             app_permission_runtime.monotonicMillis(),
         );
         InstancesAppRuntime.syncRecord(self);
+        if (comptime !host_target.is_wasm) {
+            ControlAppRuntime.tick(self);
+        }
 
-        if (try self.model_cache.pollLoadTransition()) {
+        if (try self.model_cache.pollLoadTransition(self.input_runtime.edit_state.input.items)) {
             TokenPassCheckRuntime.observeCatalog(self);
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -4898,6 +4942,8 @@ pub fn runWasmTerminal(init: std.process.Init) !void {
 }
 
 pub fn main(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) callconv(.c) c_int {
+    // First, so a key fd is never readable by another process while fx starts.
+    app_control_runtime.protectBeforeStart(c_argc, c_argv);
     // fx exports its own C main, so Zig's start code does not set up the signal stack or the segfault handler.
     std.Thread.maybeAttachSignalStack();
     std.debug.maybeEnableSegfaultHandler();
@@ -9849,6 +9895,44 @@ test "hidden work held over a thousand passes is all handled once the handoff en
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, passes), std.mem.count(u8, trace, "event=hidden_tick_deferred"));
     try std.testing.expectEqual(@as(usize, passes), std.mem.count(u8, trace, "reason=scrollback_handoff_pending agents=1"));
+}
+
+test "a hidden prompt held back by a pending scrollback handoff says so in the trace, as hidden work does" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "hidden-prompt.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "host");
+
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const hidden = try addTestChildAgent(&app, "hidden");
+    hidden.agent.submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+    defer hidden.agent.submission.pending = null;
+    var visits: HiddenWorkVisits = .{};
+    defer visits.deinit(alloc);
+
+    app.shell.pending_session_scrollback_handoff = test_pending_handoff;
+    try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, &visits, HiddenWorkVisits.record);
+    app.shell.pending_session_scrollback_handoff = null;
+    try std.testing.expectEqual(@as(usize, 0), visits.seen.items.len);
+    try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, &visits, HiddenWorkVisits.record);
+    try std.testing.expectEqual(@as(usize, 1), visits.seen.items.len);
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=hidden_tick_deferred"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "reason=scrollback_handoff_pending agents=1"));
 }
 
 test "main and every hidden subagent wait during a pending handoff and are each handled once after it" {

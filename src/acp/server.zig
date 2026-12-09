@@ -291,8 +291,8 @@ pub const ActiveSessionState = struct {
     account_id: ?[]const u8 = null,
     agent_step_limit: usize,
     /// The settings this session's turns run with: the server's, with the
-    /// session's own speeds, effort, and folder limits. Its lists borrow the
-    /// server's, which outlive every session.
+    /// session's own speeds and effort. Its lists borrow the server's, which
+    /// outlive every session.
     turn_settings: AgentTurnSettings,
     permission_mode: types.PermissionMode,
     permission_rules: types.PermissionRuleSet,
@@ -412,6 +412,10 @@ pub const ServerState = struct {
     client_notices: bool = false,
     client_elicitation: elicitation.Capabilities = .{},
     workspace_root: []u8 = &.{},
+    /// The folder `fx acp` started in, as `initialize` found it. A session's
+    /// `cwd` moves `workspace_root`, never this; a restore whose `cwd` is gone
+    /// opens here (D112).
+    launch_workspace_root: []u8 = &.{},
     workspace_access: workspace_access.WorkspaceAccess = .{},
     api_key: []u8 = &.{},
     credential_source: ?types.CredentialSource = null,
@@ -422,10 +426,6 @@ pub const ServerState = struct {
     selected_model: []u8 = &.{},
     provider: model_provider.ProviderId = .gateway,
     configured_model: []u8 = &.{},
-    /// Startup's choice of a model for each provider, for a session that
-    /// saved no model (`settingsModelFor`). Owns its lists.
-    settings_models: @import("../core/config/model_preferences.zig").Preferences = .{},
-    settings_default_model: []const u8 = "",
     process_model_override: bool = false,
     /// The provider and model a new session keeps, from the settings and
     /// fx's default alone, never the environment's (`StartupState.seed_model`).
@@ -585,13 +585,13 @@ pub const ServerState = struct {
         if (self.session_listing) |*listing| listing.deinit(self.alloc);
         self.workspace_access.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
+        if (self.launch_workspace_root.len > 0) self.alloc.free(self.launch_workspace_root);
         if (self.api_key.len > 0) secret.zeroAndFree(self.alloc, self.api_key);
         if (self.gateway_team) |team| self.alloc.free(team);
         if (self.account_id) |account_id| self.alloc.free(account_id);
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
         if (self.seed_model.len > 0) self.alloc.free(self.seed_model);
-        self.settings_models.deinit(self.alloc);
         self.turn_settings.deinit(self.alloc);
         self.permission_rules.deinit(self.alloc);
         if (!self.cfg.minimalKernel()) self.skills.deinit(self.alloc);
@@ -4196,6 +4196,9 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     // An `initialize` that a cancel or an error reply ended before
     // `state.initialized` left its values in the state, and the client can
     // send it again: each value below frees the one it replaces.
+    const launch_root = try state.alloc.dupe(u8, startup.workspace_root);
+    if (state.launch_workspace_root.len > 0) state.alloc.free(state.launch_workspace_root);
+    state.launch_workspace_root = launch_root;
     if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = startup.takeWorkspaceRoot();
     state.workspace_access.deinit(state.alloc);
@@ -4242,10 +4245,6 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.seed_model = &.{};
     state.seed_model = try alloc.dupe(u8, startup.seed_model);
     state.seed_provider = startup.seed_provider;
-    state.settings_models.deinit(state.alloc);
-    state.settings_models = startup.settings_models;
-    startup.settings_models = .{};
-    state.settings_default_model = startup.default_model;
 
     if (state.cfg.auth_mode == .host_managed or hostManagesRoute(state.cfg, state.provider)) {
         // No session exists before `initialize` succeeds, so nothing borrows
@@ -4509,10 +4508,33 @@ fn inputWatch(state: *const ServerState) input_watch.Watch {
     return .{ .alloc = state.alloc, .reader = state.input_reader, .request = state.handled_request };
 }
 
+/// The person's settings files as they are now, with the workspace's. Caller
+/// owns them.
+fn loadMergedSettings(state: *const ServerState, alloc: Allocator) !config_runtime.Settings {
+    if (state.cfg.home_override) |home| return config_runtime.loadMergedSettingsFromHome(alloc, home, state.workspace_root);
+    return config_runtime.loadMergedSettings(alloc, state.workspace_root);
+}
+
 /// The model a session on `provider` takes when no flag or environment value
-/// names one, as a new session does (`config_runtime.settingsModelFor`).
-pub fn settingsModelFor(state: *const ServerState, provider: model_provider.ProviderId) config_runtime.ModelSelectionError![]const u8 {
-    return config_runtime.settingsModelFor(state.settings_default_model, &state.settings_models, provider, null);
+/// names one, as a new session does (`config_runtime.settingsModelFor`). It
+/// reads the settings now, not at `initialize`, so a load refused for want of
+/// a model works once the person saves one, as the refusal says. A libfx host
+/// reads no settings files and takes fx's own models. Caller owns it.
+pub fn settingsModelFor(state: *const ServerState, alloc: Allocator, provider: model_provider.ProviderId) ![]u8 {
+    var settings: config_runtime.Settings = if (state.cfg.minimalKernel()) .{} else try loadMergedSettings(state, alloc);
+    defer settings.deinit(alloc);
+    return alloc.dupe(u8, try config_runtime.settingsModelFor(state.cfg.default_model, &settings.models, provider, null));
+}
+
+/// The model a loaded session runs in place of the no model it saved
+/// (`session_codec.no_model`): its provider's model from `settingsModelFor`,
+/// or the not-selected error. Null when the session saved a model, or when
+/// the run's `--model`, `--provider`, FX_MODEL or FX_PROVIDER decides, as each
+/// does for any session. Caller owns it.
+pub fn resumeModel(state: *const ServerState, alloc: Allocator, preferences: session_codec.DurableSessionPreferences) !?[]u8 {
+    if (state.process_model_override or state.process_provider_override) return null;
+    if (!session_codec.isNoModel(preferences.model)) return null;
+    return try settingsModelFor(state, alloc, preferences.provider);
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
@@ -5241,10 +5263,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .message = "Provider returned no supported models",
                 });
             }
-            var settings = if (state.cfg.home_override) |home|
-                try config_runtime.loadMergedSettingsFromHome(alloc, home, state.workspace_root)
-            else
-                try config_runtime.loadMergedSettings(alloc, state.workspace_root);
+            var settings = try loadMergedSettings(state, alloc);
             defer settings.deinit(alloc);
             const saved_model = settings.models.get(target);
             var selected_model = if (target == .configured)

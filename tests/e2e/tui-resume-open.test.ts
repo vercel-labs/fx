@@ -831,7 +831,10 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteral("n");
       await active.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        return text.includes(`this session worked in ${fixture.first} · it now works in ${fixture.other}`) && hasEmptyComposer(text);
+        // The line wraps where the folder paths are long, as macOS's temp
+        // folders are, so its rows are joined before it is read.
+        const joined = text.replace(/\n +/g, "");
+        return joined.includes(`this session worked in ${fixture.first} · it now works in ${fixture.other}`) && hasEmptyComposer(text);
       }, TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
@@ -928,6 +931,66 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
       expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);
       // 3 refuses the command, and the turn ends without it.
+      await active.sendKeys("3");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("TOUCH_DONE") && hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
+      expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "the folder restart names no mode the person did not choose, so a session's ask profile still asks (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    const profileDir = join(fixture.home, ".fx", "agents", "careful");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Asks first", permission_mode: "ask" }));
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      // A session that ran in the ask profile, in the session's folder.
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --profile careful`,
+        cwd: fixture.first,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+      });
+      await active.waitForPane((pane) => hasEmptyComposer(stripAnsi(pane)) && stripAnsi(pane).includes("ask · "), TIMEOUT);
+      await active.sendText("CAREFUL_START");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("FOLDER_STARTED") && hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+
+      // fx -r in the other folder starts in full access (FX_PERMISSION_MODE),
+      // and the person chooses no mode before the restart.
+      active = await openPickerOnAllFolders(fixture);
+      await active.waitForPane((pane) => stripAnsi(pane).includes("CAREFUL_START"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("CAREFUL_START") && text.includes("FOLDER_STARTED") && hasEmptyComposer(text);
+      }, TIMEOUT);
+      await active.sendText("FOLDER_TOUCH");
+      await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);
       await active.sendKeys("3");
       await active.waitForPane((pane) => stripAnsi(pane).includes("TOUCH_DONE") && hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
       expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);

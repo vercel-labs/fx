@@ -163,6 +163,16 @@ class WorkflowContractTests(unittest.TestCase):
                     )
                     self.assertIn("          overwrite: true\n", upload)
 
+    def test_training_shards_upload_startup_profiles_on_all_platforms(self) -> None:
+        for name in ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
+            workflow = (self.workflows / name).read_text()
+            upload = _job(workflow, "train").split("uses: actions/upload-artifact@", 1)[1]
+            with self.subTest(workflow=name):
+                self.assertIn(
+                    "${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/profiles/startup\n",
+                    upload,
+                )
+
     def test_linux_artifacts_never_meet_another_platforms_artifacts(self) -> None:
         # The release runs every PGSO workflow in one run, where artifact
         # names and download patterns are shared.

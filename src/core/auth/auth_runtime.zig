@@ -2955,6 +2955,10 @@ pub const Runtime = struct {
     secret_store: host.SecretStore = host.unavailable_secret_store,
     auth_mode: credentials.AuthMode = .local,
     selected_credential: ?credentials.Credential = null,
+    /// The configured connection `selected_credential` was resolved for, or null. Every configured connection's
+    /// credential has the source `.configured`, so only this says whose it is. `selectForProvider` sets it, and every
+    /// other adoption clears it (R4.8).
+    configured_for: ?model_provider.ProviderId = null,
     credential_failure: ?struct {
         failure: CredentialFailure,
         /// The screens that showed this failure's notice
@@ -3061,7 +3065,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 45) {
+            if (@typeInfo(Self).@"struct".field_names.len != 46) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3071,6 +3075,7 @@ pub const Runtime = struct {
         storage.secret_store = secret_store;
         storage.auth_mode = auth_mode;
         storage.selected_credential = null;
+        storage.configured_for = null;
         storage.credential_failure = null;
         storage.source_inventory = .empty;
         storage.unavailable_sources = .empty;
@@ -3279,6 +3284,14 @@ pub const Runtime = struct {
         if (self.auth_mode == .host_managed) return .host_managed;
         const credential = self.selected_credential orelse return null;
         return credential.source;
+    }
+
+    /// The configured connection the selected credential was resolved for, or null when the credential is no
+    /// configured connection's, or none is selected.
+    pub fn configuredCredentialFor(self: *const Self) ?model_provider.ProviderId {
+        const credential = self.selected_credential orelse return null;
+        if (credential.source != .configured) return null;
+        return self.configured_for;
     }
 
     pub fn accountId(self: *const Self) ?[]const u8 {
@@ -4441,6 +4454,7 @@ pub const Runtime = struct {
         if (self.selected_credential) |*selected| selected.deinit(alloc);
 
         self.selected_credential = credential.*;
+        self.configured_for = null;
         self.credential_failure = null;
         credential.token = &.{};
         credential.account_id = null;
@@ -4510,7 +4524,9 @@ pub const Runtime = struct {
         };
         defer if (resolution.credential) |*credential| credential.deinit(alloc);
         if (resolution.credential) |*credential| {
-            return if (self.adoptCredential(alloc, credential)) .selected else .unchanged;
+            const changed = self.adoptCredential(alloc, credential);
+            if (provider == .configured) self.configured_for = provider;
+            return if (changed) .selected else .unchanged;
         }
         if (resolution.failure) |failure| return .{ .failed = failure };
         return .missing;
@@ -6387,6 +6403,27 @@ test "provider selection leaves compatible expired credentials for deferred refr
     try std.testing.expectEqual(ProviderCredentialSelection.unchanged, try runtime.selectForProvider(alloc, .gateway, .stored_key));
     try std.testing.expectEqual(@as(usize, 0), fixture.load_calls);
     try std.testing.expectEqual(@as(?i64, 0), runtime.selected_credential.?.refresh_after_ms);
+}
+
+test "a configured credential names its connection only after a check resolved it for that connection" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    const connection: model_provider.ProviderId = .{ .configured = .{ .len = 0 } };
+    var configured = try makeTestCredential(alloc, "", .configured, null, null);
+    defer configured.deinit(alloc);
+    // An adoption that no check made for a connection names none, so no configured check holds on it.
+    _ = runtime.adoptCredential(alloc, &configured);
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, null), runtime.configuredCredentialFor());
+    // As `selectForProvider` records it.
+    runtime.configured_for = connection;
+    try std.testing.expect(runtime.configuredCredentialFor().?.eql(connection));
+    // Any later adoption, such as a source choice, forgets the connection.
+    var gateway = try makeTestCredential(alloc, "gateway-key", .ai_gateway_api_key, null, null);
+    defer gateway.deinit(alloc);
+    _ = runtime.adoptCredential(alloc, &gateway);
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, null), runtime.configured_for);
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, null), runtime.configuredCredentialFor());
 }
 
 test "host-managed provider selection never reads local credentials" {
