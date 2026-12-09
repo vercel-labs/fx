@@ -1898,16 +1898,6 @@ pub fn handlePrompt(
     return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null);
 }
 
-fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) void {
-    const id = maybe_id orelse return;
-    if (!session.sink.keeps(.inputs)) return;
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
-        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
-    };
-}
-
 /// Pure, I/O-free check for a bare `/compact` ACP prompt. Rejects any prompt
 /// with non-text content blocks (images, resources, resource links, etc.) or
 /// recovery/rerun metadata (`continueRecovery`, `freshOutput`, `rerun`), and
@@ -2242,7 +2232,7 @@ const PromptExitScope = struct {
         if (self.prior_image_catalog) |cat_ptr| {
             if (cat_ptr.*) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
         }
-        if (self.unused_v2_input_id) |id| withdrawUnusedV2Input(self.session, id);
+        if (self.unused_v2_input_id) |id| server.withdrawUnusedV2Input(self.session, id);
     }
 };
 
@@ -2366,7 +2356,7 @@ pub fn handlePromptWithInputId(
     const is_manual_compact = preclassified_manual_compact orelse
         try isManualCompactParams(state, session, alloc, msg.params_raw);
     if (is_manual_compact) {
-        withdrawUnusedV2Input(session, scope.unused_v2_input_id);
+        server.withdrawUnusedV2Input(session, scope.unused_v2_input_id);
         scope.unused_v2_input_id = null;
         return handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total);
     }
