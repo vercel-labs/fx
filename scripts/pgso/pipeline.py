@@ -1629,6 +1629,11 @@ _COLD_RODATA_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("config-help", ("config", "--help")),
 )
 
+_COLD_RODATA_TUI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("tui-first-frame", ()),
+    ("tui-debug-record", ("FX_DEBUG_RECORD=1",)),
+)
+
 
 def collect_cold_rodata_exclude_functions(
     toolchain: Toolchain,
@@ -1640,9 +1645,10 @@ def collect_cold_rodata_exclude_functions(
 ) -> pathlib.Path | None:
     """Build the function exclusion list for `compress-cold-rodata`: every
     function in `no_merge_functions` (benchmarks + 4 direct startup scenarios)
-    plus the functions executed by one bare TUI first-frame launch and the
-    three short cold CLI commands (`completion zsh`, `mcp --help`,
-    `config --help`) on THIS build's instrumented binary."""
+    plus the functions executed by bare TUI first-frame launches (normal and
+    `FX_DEBUG_RECORD=1`) and the three short cold CLI commands
+    (`completion zsh`, `mcp --help`, `config --help`) on THIS build's
+    instrumented binary."""
     excluded: set[str] = set()
     if no_merge_functions is not None:
         try:
@@ -1708,12 +1714,11 @@ def collect_cold_rodata_exclude_functions(
                     f"cold-rodata probe '{tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
                 )
             raw_files.extend(produced)
-        tui_tag = "tui-first-frame"
-        for stale in probe_dir.glob(f"{tui_tag}-*.profraw"):
-            remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
-        tui_pattern = probe_dir / f"{tui_tag}-%m-%p-%c.profraw"
-        run_checked(
-            (
+        for tui_tag, extra_env in _COLD_RODATA_TUI_PROBES:
+            for stale in probe_dir.glob(f"{tui_tag}-*.profraw"):
+                remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
+            tui_pattern = probe_dir / f"{tui_tag}-%m-%p-%c.profraw"
+            tui_argv: list[str] = [
                 sys.executable,
                 str(first_frame_script),
                 "--isolated-home",
@@ -1731,22 +1736,26 @@ def collect_cold_rodata_exclude_functions(
                 "FX_SOUND=0",
                 "--env",
                 "FX_TEST_SKIP_ONBOARDING=1",
-            ),
-            cwd=root_dir,
-            env=base_env,
-            timeout_s=60,
-            log_path=paths.logs / "cold-rodata-probe-tui-first-frame.json",
-        )
-        tui_produced = sorted(
-            p
-            for p in probe_dir.glob(f"{tui_tag}-*.profraw")
-            if p.is_file() and read_size(p, "cold-rodata probe profile") > 0
-        )
-        if not tui_produced:
-            raise PgsoError(
-                f"cold-rodata probe '{tui_tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+            ]
+            for entry in extra_env:
+                tui_argv.extend(("--env", entry))
+            run_checked(
+                tuple(tui_argv),
+                cwd=root_dir,
+                env=base_env,
+                timeout_s=60,
+                log_path=paths.logs / f"cold-rodata-probe-{tui_tag}.json",
             )
-        raw_files.extend(tui_produced)
+            tui_produced = sorted(
+                p
+                for p in probe_dir.glob(f"{tui_tag}-*.profraw")
+                if p.is_file() and read_size(p, "cold-rodata probe profile") > 0
+            )
+            if not tui_produced:
+                raise PgsoError(
+                    f"cold-rodata probe '{tui_tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+                )
+            raw_files.extend(tui_produced)
     merged_probe = probe_dir / "probes.profdata"
     run_checked(
         (
