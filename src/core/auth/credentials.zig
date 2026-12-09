@@ -301,7 +301,30 @@ pub const missing_grok_credential_message = "fx needs a Grok subscription login 
 pub const missing_grok_interactive_credential_message = "Grok needs a subscription login. Run /login, open Connections, then choose Grok subscription.";
 pub const missing_google_credential_message = "fx needs a Google login or Gemini API key for this model. Run fx login google, fx login google --api-key, or set GEMINI_API_KEY.";
 pub const google_sign_in_required_message = "Sign in with Google again: run fx login google.";
+pub const no_active_google_account_message = "No Google account is active. Run fx login google to choose the Google account to use.";
+pub const no_active_google_account_interactive_message = "No Google account is active. Run /login google to choose the Google account to use.";
+/// Said after a sign-out, or a sign-out with nothing to sign out of, while
+/// other Google accounts stay saved and none is active.
+pub const google_others_saved_message = "No Google account is active. Your other Google accounts stay saved on this device; run fx login google to choose one.";
+pub const google_others_saved_interactive_message = "No Google account is active. Your other Google accounts stay saved on this device; run /login google to choose one.";
 pub const google_session_damaged_message = "Your saved Google sign-in is damaged. Run fx login google to sign in again.";
+/// The text for a Google model with no usable credential: that no Google
+/// account is active when accounts are saved but none is, else
+/// `missing_google_credential_message`.
+pub fn missingGoogleCredentialMessage(alloc: std.mem.Allocator) []const u8 {
+    if (experiments.on(.google) and google_oauth.savedWithoutActive(alloc)) return no_active_google_account_message;
+    return missing_google_credential_message;
+}
+
+pub const missing_google_interactive_message = "Google authentication is unavailable.";
+
+/// The TUI's text for a Google model with no usable credential, as
+/// `missingGoogleCredentialMessage` decides it.
+pub fn missingGoogleInteractiveMessage(alloc: std.mem.Allocator) []const u8 {
+    if (experiments.on(.google) and google_oauth.savedWithoutActive(alloc)) return no_active_google_account_interactive_message;
+    return missing_google_interactive_message;
+}
+
 pub const unreadable_store_message = "fx could not read the stored API key from " ++ stored_key_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.";
 pub const host_managed_auth_message = "Authentication is managed by the host.";
 
@@ -771,6 +794,15 @@ pub fn sourcePresence(
         .google_subscription => if (!experiments.on(.google)) .missing else google_session.presence(),
         .host_managed, .configured => .missing,
     };
+}
+
+/// `sourcePresence`, except that Google accounts saved with none active read
+/// as missing: there is no Google plan login to use until the person picks
+/// one by signing in.
+pub fn credentialPresence(alloc: std.mem.Allocator, secret_store: host.SecretStore, source: Source) host.SecretStorePresence {
+    const presence = sourcePresence(secret_store, source);
+    if (source == .google_subscription and presence == .present and google_oauth.savedWithoutActive(alloc)) return .missing;
+    return presence;
 }
 
 /// Shared admission for reading a saved OAuth credential.
@@ -2823,4 +2855,45 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
         try std.testing.expect(res.credential == null);
         try std.testing.expect(res.failure == null);
     }
+
+    // 6. After a sign-out of the active account of two, no Google account is
+    // active: the plan login resolves to none, never to the other account, and
+    // the missing-credential text says so.
+    try std.testing.expectEqualStrings(missing_google_credential_message, missingGoogleCredentialMessage(alloc));
+    try std.testing.expectEqualStrings(missing_google_interactive_message, missingGoogleInteractiveMessage(alloc));
+    {
+        var mutation = try google_session.beginMutation(alloc);
+        defer mutation.deinit(alloc);
+        var record = google_session.Record{};
+        defer record.deinit(alloc);
+        for ([_][]const u8{ "sub-a", "sub-b" }) |sub| try record.upsertAccount(alloc, .{
+            .subject = sub,
+            .email = "user@example.com",
+            .client_id = "test-client-id",
+            .refresh_token = "1//saved-refresh",
+            .refresh_token_expires_at_s = now_s + 86400,
+            .access_token = "ya29.live",
+            .access_token_expires_at_s = now_s + 3600,
+            .dpop_private_key = dpop_key,
+            .granted_scopes = &.{google_oauth.required_scope},
+        }, true);
+        try mutation.save(alloc, record);
+    }
+    try std.testing.expect(try google_session.signOutOnDevice(alloc, "sub-b"));
+    {
+        var res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, .google_subscription);
+        defer if (res.credential) |*c| c.deinit(alloc);
+        try std.testing.expect(res.credential == null);
+    }
+    {
+        var res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, null);
+        defer if (res.credential) |*c| c.deinit(alloc);
+        try std.testing.expectEqual(Source.gemini_api_key, res.credential.?.source);
+    }
+    try std.testing.expectEqualStrings(no_active_google_account_message, missingGoogleCredentialMessage(alloc));
+    try std.testing.expectEqualStrings(no_active_google_account_interactive_message, missingGoogleInteractiveMessage(alloc));
+    // The file is there, but no Google plan login is ready to use.
+    try std.testing.expectEqual(host.SecretStorePresence.present, sourcePresence(host.unavailable_secret_store, .google_subscription));
+    try std.testing.expectEqual(host.SecretStorePresence.missing, credentialPresence(alloc, host.unavailable_secret_store, .google_subscription));
+    try std.testing.expect(!(try sourceExists(alloc, host.unavailable_secret_store, .google_subscription)));
 }

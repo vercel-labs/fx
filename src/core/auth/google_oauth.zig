@@ -989,6 +989,15 @@ fn validateIdTokenClaims(
     };
 }
 
+/// Whether Google accounts are saved on this device while none is active:
+/// the active one signed out and the person has not picked another by
+/// signing in. Errors read as false.
+pub fn savedWithoutActive(alloc: Allocator) bool {
+    var record = (google_session.load(alloc) catch return false) orelse return false;
+    defer record.deinit(alloc);
+    return record.active_account_sub == null and record.accounts.items.len > 0;
+}
+
 pub fn sourceExists(alloc: Allocator) !bool {
     var account = (try google_session.loadActiveAccount(alloc)) orelse return false;
     defer account.deinit(alloc);
@@ -1026,7 +1035,15 @@ pub fn loadAccess(
     var mutation = (try google_session.beginExistingMutation(alloc)) orelse return null;
     defer mutation.deinit(alloc);
     const record = &(mutation.record orelse return null);
-    const active = record.activeAccount() orelse return null;
+    const active = record.activeAccount() orelse {
+        // The account the caller holds signed out and no account is active:
+        // it refreshes no other account and says so.
+        if (expected_subject != null) {
+            debug_trace.logf("auth", "Google refresh refused: no Google account is active", .{});
+            return error.GoogleNoActiveAccount;
+        }
+        return null;
+    };
 
     const now_s = nowSeconds();
     const rejected: ?[]const u8 = switch (mode) {
@@ -2920,6 +2937,78 @@ test "Google OAuth callback parsers handle fuzzed URLs and targets cleanly" {
 
 test "every saved input of the google_oauth_callback fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_oauth_callback, google_oauth_callback_buffer_bytes);
+}
+
+test "a sign-out of the active Google account leaves no account active and keeps the others saved" {
+    const alloc = testing.allocator;
+    var home = try TestHome.init(alloc, &.{.{ e2e_revoke_url_env, "http://127.0.0.1:1/revoke" }});
+    defer home.deinit();
+
+    // A, then B, which the newest sign-in makes active.
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+
+    // Signing out of A, which is not active, keeps B active.
+    try testing.expect(try signOutOnDevice(alloc, "sub-A"));
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqualStrings("sub-B", saved.active_account_sub.?);
+        try testing.expect(saved.findAccount("sub-A") == null);
+    }
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+
+    // Signing out of the active B on this device leaves no account active,
+    // and A stays saved.
+    try testing.expect(try signOutOnDevice(alloc, null));
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqual(@as(?[]u8, null), saved.active_account_sub);
+        try testing.expect(saved.findAccount("sub-A") != null);
+        try testing.expect(saved.findAccount("sub-B") == null);
+    }
+    try testing.expect((try google_session.loadActiveAccount(alloc)) == null);
+    // With no account active there is nothing to sign out of by default.
+    try testing.expect(!try signOutOnDevice(alloc, null));
+
+    // The same for a disconnect of the active account.
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    const local = try disconnectLocally(alloc, null);
+    defer if (local.refresh_token) |rt| secret.zeroAndFree(alloc, rt);
+    defer if (local.kept != null) pending_revocation.forget(alloc, .google, local.refresh_token.?);
+    try testing.expect(local.local_deleted);
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqual(@as(?[]u8, null), saved.active_account_sub);
+        try testing.expect(saved.findAccount("sub-A") != null);
+        try testing.expect(saved.findAccount("sub-B") == null);
+    }
+}
+
+test "with no Google account active a load refreshes no account: a held account refuses, a startup load finds none" {
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    // A and B are saved, both due; B was active and signed out.
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() - 10, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() - 10, nowSeconds() + 86400, null);
+    try testing.expect(!savedWithoutActive(alloc));
+    try testing.expect(try signOutOnDevice(alloc, null));
+    try testing.expect(savedWithoutActive(alloc));
+
+    var transport = ErrorTransport(error.ConnectionRefused){};
+    // An fx that held B, or A, refuses and refreshes neither.
+    try testing.expectError(error.GoogleNoActiveAccount, loadAccess(alloc, transport.provider(), .force, "sub-B"));
+    try testing.expectError(error.GoogleNoActiveAccount, loadAccess(alloc, transport.provider(), .if_needed, "sub-A"));
+    // A startup load holds no account yet and finds none to use.
+    try testing.expect((try loadAccess(alloc, transport.provider(), .if_needed, null)) == null);
+    try testing.expect((try loadAccess(alloc, transport.provider(), .stored, null)) == null);
+    try testing.expectEqual(@as(usize, 0), transport.calls);
+    try testing.expect(!(try sourceExists(alloc)));
 }
 
 test "Google signOutOnDevice removes local login without revoking, and failed disconnect queues retry" {

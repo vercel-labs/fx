@@ -2,7 +2,7 @@
 // `fx ask` that holds account A's Google login refreshes it after a 401 while
 // account B becomes active, and TLC checks each run's log through
 // GoogleAccountRefreshTrace.tla (NoForeignRedeem, NoLostAccount,
-// ActiveOnlyBySignIn). The harness holds google-auth.lock so the refresh, or
+// ActiveOnlyByPick). The harness holds google-auth.lock so the refresh, or
 // the startup load, waits for it, as it would behind another fx.
 //
 //   bun test ./tests/tla/drivers/gemini_auth/account.test.ts
@@ -29,6 +29,7 @@ type AccountEvent =
   | { event: "start"; data: { p: string; account: string } }
   | { event: "token_req"; data: { p: string; account: string } }
   | { event: "signed_in"; data: { account: string } }
+  | { event: "signed_out"; data: { account: string } }
   | { event: "final"; data: { accounts: string[]; active: string } };
 
 const b64 = (value: string) => Buffer.from(value).toString("base64url");
@@ -63,8 +64,10 @@ function writeRecord(home: string, accounts: ReturnType<typeof accountRecord>[],
 function readRecord(home: string): { accounts: string[]; active: string } {
   const path = join(home, ".fx", "google-auth.json");
   if (!existsSync(path)) return { accounts: [], active: "none" };
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as { active_account_sub?: string; accounts?: Record<string, unknown> };
-  return { accounts: Object.keys(parsed.accounts ?? {}).sort(), active: parsed.active_account_sub ?? "none" };
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as { active_account_sub?: string; active_account_picked?: boolean; accounts?: Record<string, unknown> };
+  // active_account_picked false: the file names an account for an older fx, but none is active.
+  const active = parsed.active_account_picked === false ? "none" : (parsed.active_account_sub ?? "none");
+  return { accounts: Object.keys(parsed.accounts ?? {}).sort(), active };
 }
 
 function geminiReply(text: string): Response {
@@ -227,7 +230,7 @@ async function checkRun(name: string, records: AccountEvent[]): Promise<Verdict>
     "====",
     "",
   ].join("\n"));
-  writeFileSync(join(dir, "GoogleAccountRefreshTrace.cfg"), "INIT TraceInit\nNEXT TraceNext\nINVARIANTS NoForeignRedeem NoLostAccount ActiveOnlyBySignIn Consumed\n");
+  writeFileSync(join(dir, "GoogleAccountRefreshTrace.cfg"), "INIT TraceInit\nNEXT TraceNext\nINVARIANTS NoForeignRedeem NoLostAccount ActiveOnlyByPick Consumed\n");
   writeFileSync(join(dir, "trace.json"), JSON.stringify(records, null, 2));
   const run = await runTlc(dir, "GoogleAccountRefreshTrace", "GoogleAccountRefreshTrace.cfg", ["GoogleAccountRefreshTrace.tla"], join(TLA_ROOT, "gemini_auth"), ["-deadlock"]);
   if (run.exitCode === 0 && /No error has been found/.test(run.output)) return { verdict: "ACCEPTED", broken: null, dir, records };
@@ -345,6 +348,57 @@ test("an fx ask refreshing account A and an fx login google for account B at onc
   console.log(outcomes.join("\n"));
 }, TIMEOUT * 4);
 
+test("an fx ask holding account B whose refresh waits while another fx signs out of B refreshes no other account, and no account becomes active", async () => {
+  const outcomes: string[] = [];
+  for (let round = 0; round < 4; round += 1) {
+    const home = newHome();
+    const nowS = Math.floor(Date.now() / 1000);
+    // A, then B, which the newest sign-in made active; Gemini refuses B's token once.
+    writeRecord(home, [accountRecord("sub-a", 0, nowS + 3600), accountRecord("sub-b", 0, nowS + 3600)], "sub-b");
+    const events: AccountEvent[] = [{ event: "signed_in", data: { account: "sub-b" } }];
+    let otherFx: Awaited<ReturnType<typeof holdLock>> | null = null;
+    const google = startFakeGoogle(events, "sub-b", accessToken("sub-b", 0), async () => {
+      otherFx ??= await holdLock(home);
+    });
+    try {
+      const ask = askRefreshingA(home, google.baseUrl);
+      await waitForTrace(ask.trace, "Google login lock waiting");
+      // Even rounds: the sign-out waits beside the refresh and they race for
+      // the lock. Odd rounds: the refresh takes it before the sign-out starts.
+      const signOutFirst = round % 2 === 0;
+      if (!signOutFirst) {
+        await otherFx!.release();
+        const deadline = Date.now() + TIMEOUT;
+        while (!events.some((e) => e.event === "token_req") && Date.now() < deadline) await Bun.sleep(10);
+      }
+      const logout = spawnFx(home, ["logout", "google"], {}, join(home, "trace-o1.log"));
+      if (signOutFirst) {
+        await waitForTrace(logout.trace, "Google login lock waiting");
+        await otherFx!.release();
+      }
+      const [askCode, logoutCode] = await Promise.all([ask.done, logout.done]);
+      if (logoutCode === 0) events.push({ event: "signed_out", data: { account: "sub-b" } });
+      events.push({ event: "final", data: readRecord(home) });
+      const verdict = await checkRun(`sign-out-${round}`, events);
+      outcomes.push(`round ${round}: ask=${askCode} logout=${logoutCode} ${verdict.verdict}${verdict.broken ? ` ${verdict.broken}` : ""}`);
+      expect(verdict, JSON.stringify(verdict, null, 2)).toMatchObject({ verdict: "ACCEPTED" });
+      expect(logoutCode).toBe(0);
+      // A refresh that took the lock first refreshed B, its own account; one
+      // that came after the sign-out found no account active and refused.
+      if (!signOutFirst) expect(askCode).toBe(0);
+      expect(askCode === 0 || askCode === 1).toBe(true);
+      expect(logout.stdout()).toContain("No Google account is active.");
+      expect(readRecord(home)).toEqual({ accounts: ["sub-a"], active: "none" });
+      expect(events.some((e) => e.event === "token_req" && e.data.account === "sub-a")).toBe(false);
+    } finally {
+      await otherFx?.release();
+      google.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+  console.log(outcomes.join("\n"));
+}, TIMEOUT * 2);
+
 test("controls: planted faults in an account log are refused by their named rule", async () => {
   const start: AccountEvent = { event: "start", data: { p: "p1", account: "sub-a" } };
   const signedInB: AccountEvent = { event: "signed_in", data: { account: "sub-b" } };
@@ -352,7 +406,9 @@ test("controls: planted faults in an account log are refused by their named rule
     ["clean", [start, signedInB, { event: "token_req", data: { p: "p1", account: "sub-a" } }, { event: "final", data: { accounts: ["sub-a", "sub-b"], active: "sub-b" } }], null],
     ["foreign-redeem", [start, signedInB, { event: "token_req", data: { p: "p1", account: "sub-b" } }, { event: "final", data: { accounts: ["sub-a", "sub-b"], active: "sub-b" } }], "NoForeignRedeem"],
     ["lost-account", [start, signedInB, { event: "final", data: { accounts: ["sub-a"], active: "sub-b" } }], "NoLostAccount"],
-    ["swapped-active", [start, signedInB, { event: "final", data: { accounts: ["sub-a", "sub-b"], active: "sub-a" } }], "ActiveOnlyBySignIn"],
+    ["swapped-active", [start, signedInB, { event: "final", data: { accounts: ["sub-a", "sub-b"], active: "sub-a" } }], "ActiveOnlyByPick"],
+    ["sign-out-leaves-none", [signedInB, { event: "signed_out", data: { account: "sub-b" } }, { event: "final", data: { accounts: ["sub-a"], active: "none" } }], null],
+    ["sign-out-promotes", [signedInB, { event: "signed_out", data: { account: "sub-b" } }, { event: "final", data: { accounts: ["sub-a"], active: "sub-a" } }], "ActiveOnlyByPick"],
     ["load-redeems-active", [signedInB, { event: "token_req", data: { p: "p1", account: "sub-b" } }, { event: "final", data: { accounts: ["sub-a", "sub-b"], active: "sub-b" } }], null],
     ["load-redeems-other", [signedInB, { event: "token_req", data: { p: "p1", account: "sub-a" } }, { event: "final", data: { accounts: ["sub-a", "sub-b"], active: "sub-b" } }], "NoForeignRedeem"],
   ];

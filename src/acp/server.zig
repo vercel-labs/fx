@@ -624,12 +624,12 @@ fn credentialMatchesProvider(
     return model_provider.authorizesCredential(provider, source);
 }
 
-pub fn missingCredentialMessage(provider: model_provider.ProviderId) []const u8 {
+pub fn missingCredentialMessage(alloc: Allocator, provider: model_provider.ProviderId) []const u8 {
     return switch (provider) {
         .gateway => credentials.missing_credential_message,
         .codex => credentials.missing_chatgpt_credential_message,
         .grok => credentials.missing_grok_credential_message,
-        .google => credentials.missing_google_credential_message,
+        .google => credentials.missingGoogleCredentialMessage(alloc),
         .configured => "Configured provider authentication is unavailable",
     };
 }
@@ -4260,7 +4260,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             if (routed_credential == null) {
                 return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_request,
-                    .message = missingCredentialMessage(state.provider),
+                    .message = missingCredentialMessage(alloc, state.provider),
                 });
             }
             break :routed &routed_credential.?;
@@ -4268,7 +4268,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         if (credential.token.len == 0 and credential.source != .configured) {
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
-                .message = missingCredentialMessage(state.provider),
+                .message = missingCredentialMessage(alloc, state.provider),
             });
         }
         adoptServerCredential(state, credential);
@@ -5047,7 +5047,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 if (!selected) {
                     return state.writer.writeError(alloc, msg.id, .{
                         .code = ErrorCode.invalid_request,
-                        .message = missingCredentialMessage(session.provider),
+                        .message = missingCredentialMessage(alloc, session.provider),
                     });
                 }
             }
@@ -5138,7 +5138,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 break :credential prepared orelse
                     return state.writer.writeError(alloc, msg.id, .{
                         .code = ErrorCode.invalid_request,
-                        .message = missingCredentialMessage(target),
+                        .message = missingCredentialMessage(alloc, target),
                     });
             };
             defer if (staged_credential) |*credential| credential.deinit(alloc);
@@ -8028,9 +8028,9 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
 }
 
 test "ACP missingCredentialMessage returns provider-specific guidance for every provider" {
-    try std.testing.expectEqualStrings(credentials.missing_credential_message, missingCredentialMessage(.gateway));
-    try std.testing.expectEqualStrings(credentials.missing_chatgpt_credential_message, missingCredentialMessage(.codex));
-    try std.testing.expectEqualStrings(credentials.missing_grok_credential_message, missingCredentialMessage(.grok));
-    try std.testing.expectEqualStrings(credentials.missing_google_credential_message, missingCredentialMessage(.google));
-    try std.testing.expectEqualStrings("Configured provider authentication is unavailable", missingCredentialMessage(.{ .configured = .{ .len = 0 } }));
+    try std.testing.expectEqualStrings(credentials.missing_credential_message, missingCredentialMessage(std.testing.allocator, .gateway));
+    try std.testing.expectEqualStrings(credentials.missing_chatgpt_credential_message, missingCredentialMessage(std.testing.allocator, .codex));
+    try std.testing.expectEqualStrings(credentials.missing_grok_credential_message, missingCredentialMessage(std.testing.allocator, .grok));
+    try std.testing.expectEqualStrings(credentials.missing_google_credential_message, missingCredentialMessage(std.testing.allocator, .google));
+    try std.testing.expectEqualStrings("Configured provider authentication is unavailable", missingCredentialMessage(std.testing.allocator, .{ .configured = .{ .len = 0 } }));
 }

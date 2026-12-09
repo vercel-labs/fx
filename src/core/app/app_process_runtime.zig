@@ -10,6 +10,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const compactor = @import("../compactor/compactor.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
+const credentials = @import("../auth/credentials.zig");
 
 /// Errors whose notice the turn already showed, so the worker adds no error
 /// line. `CrashLoop` is the crash-loop guard's notice (`recovery.crash_loop_notice`).
@@ -187,6 +188,8 @@ pub fn Runtime(comptime App: type) type {
                 error.ConnectionSetupTimedOut => return alloc.dupe(u8, "Connection setup timed out after 30 seconds."),
                 error.TlsInitializationFailed => return alloc.dupe(u8, "Couldn't make a secure connection."),
                 error.ModelImageCapabilityUnavailable => return alloc.dupe(u8, image_attachments.model_image_capability_unavailable_notice),
+                // The turn's Google account signed out and no account is active.
+                error.GoogleNoActiveAccount => return alloc.dupe(u8, credentials.no_active_google_account_interactive_message),
                 else => {},
             }
             // Only a host that upgrades itself holds a turn for the restart.
@@ -375,6 +378,14 @@ test "formatErrorBody describes terminal connection setup failures plainly" {
     const other = try Rt.formatErrorBody(alloc, "request failed", error.InvalidProviderCompletion);
     defer alloc.free(other);
     try std.testing.expectEqualStrings("request failed: invalid provider completion", other);
+}
+
+test "formatErrorBody says that no Google account is active and how to choose one" {
+    const alloc = std.testing.allocator;
+    const Rt = Runtime(DummyApp);
+    const body = try Rt.formatErrorBody(alloc, "Request failed", error.GoogleNoActiveAccount);
+    defer alloc.free(body);
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_interactive_message, body);
 }
 
 test "formatErrorBody says why a turn stopped after a cancelled restart and what to do next" {

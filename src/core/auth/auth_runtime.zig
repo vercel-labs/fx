@@ -133,6 +133,8 @@ pub const CredentialFailure = struct {
     source: credentials.Source,
     reason: CredentialFailureReason,
     damaged_google_session: bool = false,
+    /// The Google account this fx held signed out and no account is active.
+    no_active_google_account: bool = false,
 
     pub fn retryable(self: CredentialFailure) bool {
         return self.reason == .temporary_unavailable;
@@ -150,6 +152,7 @@ pub fn classifyCredentialFailure(
     return .{
         .source = source,
         .damaged_google_session = source == .google_subscription and isGoogleSessionDamagedError(err),
+        .no_active_google_account = source == .google_subscription and err == error.GoogleNoActiveAccount,
         .reason = switch (err) {
             error.InvalidGrant,
             error.AccessDenied,
@@ -159,6 +162,7 @@ pub fn classifyCredentialFailure(
             error.CredentialRefreshRejected,
             error.CredentialRefreshUnavailable,
             error.GoogleSignInRequired,
+            error.GoogleNoActiveAccount,
             => .invalid_credential,
             error.InvalidAuthSession,
             error.InvalidOAuthKeychainSession,
@@ -625,6 +629,7 @@ pub fn preparationFailureNotice(err: anyerror) ?[]const u8 {
         error.CredentialRefreshPersistenceUncertain => "Credential could not be saved. Check authentication storage before signing in again.",
         error.CredentialAuthorityChanged => "The credential account or team changed. Review authentication before retrying.",
         error.GoogleSignInRequired => credentials.google_sign_in_required_message,
+        error.GoogleNoActiveAccount => credentials.no_active_google_account_message,
         error.GoogleSessionDamaged,
         error.InvalidGoogleSession,
         error.GoogleSessionTooLarge,
@@ -638,6 +643,7 @@ pub fn preparationFailureNotice(err: anyerror) ?[]const u8 {
 /// Returns an owned, secret-free explanation shared by activation surfaces.
 pub fn preparationFailureText(alloc: Allocator, provider: model_provider.ProviderId, err: anyerror) ![]u8 {
     if (err == error.GoogleSignInRequired) return alloc.dupe(u8, credentials.google_sign_in_required_message);
+    if (err == error.GoogleNoActiveAccount) return alloc.dupe(u8, credentials.no_active_google_account_message);
     if (isGoogleSessionDamagedError(err)) return alloc.dupe(u8, credentials.google_session_damaged_message);
     const label = provider_catalog.label(provider);
     if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) return alloc.print("{s}: {s}", .{ label, preparationFailureNotice(err).? });
@@ -1082,6 +1088,7 @@ const SourceInventory = struct {
     unavailable: SourceSet = .empty,
     google_email_buf: [256]u8 = undefined,
     google_email_len: usize = 0,
+    google_saved_without_active: bool = false,
 
     fn detect(alloc: Allocator, ctx: ?*anyopaque, probe: SourceProbeFn) !SourceInventory {
         var inventory: SourceInventory = .{};
@@ -1100,6 +1107,9 @@ const SourceInventory = struct {
             if (google_oauth.activeEmailInto(alloc, &inventory.google_email_buf)) |email| {
                 inventory.google_email_len = email.len;
             }
+        }
+        if (probe == probeCredentialSource and !inventory.available.contains(.google_subscription)) {
+            inventory.google_saved_without_active = googleSavedWithoutActive(alloc, .google);
         }
         return inventory;
     }
@@ -2357,6 +2367,10 @@ pub const google_plan_linked_details = [_][]const u8{
     "Manage access: https://myaccount.google.com/connections",
 };
 
+/// The Google plan row while Google accounts are saved but none is active:
+/// choosing it signs in, which picks the account to use.
+pub const google_plan_none_active_label = "No Google account active · Sign in with Google (AI Ultra)";
+
 pub const PickerView = struct {
     active: bool,
     available_sources: SourceSet,
@@ -2382,6 +2396,8 @@ pub const PickerView = struct {
     api_key_backend_label: []const u8 = credentials.stored_key_backend_label,
     google_plan_label: []const u8 = "",
     google_plan_current_label: []const u8 = "",
+    /// Google accounts are saved but none is active.
+    google_saved_without_active: bool = false,
 
     pub fn activeSourceLabel(self: PickerView) []const u8 {
         return sourceLabelOrMissing(self.active_source);
@@ -2389,14 +2405,14 @@ pub const PickerView = struct {
 
     pub fn googlePlanLabel(self: PickerView) []const u8 {
         if (!self.available_sources.contains(.google_subscription)) {
-            return "Sign in with Google (AI Ultra)";
+            return if (self.google_saved_without_active) google_plan_none_active_label else "Sign in with Google (AI Ultra)";
         }
         return if (self.google_plan_label.len > 0) self.google_plan_label else "Google AI Ultra plan";
     }
 
     pub fn googlePlanCurrentLabel(self: PickerView) []const u8 {
         if (!self.available_sources.contains(.google_subscription)) {
-            return "Sign in with Google (AI Ultra)";
+            return if (self.google_saved_without_active) google_plan_none_active_label else "Sign in with Google (AI Ultra)";
         }
         return if (self.google_plan_current_label.len > 0) self.google_plan_current_label else "Google AI Ultra plan · current";
     }
@@ -2653,6 +2669,9 @@ pub const StatusSnapshot = struct {
     chatgpt_connected: bool = false,
     grok_connected: bool = false,
     google_connected: bool = false,
+    /// Google accounts are saved but none is active: the active one signed
+    /// out and the person has not picked another.
+    google_saved_without_active: bool = false,
     /// The active credential is past its refresh deadline. Distinct from `refreshable`,
     /// which answers whether this source type can refresh at all.
     expired: bool = false,
@@ -2681,6 +2700,10 @@ pub const StatusSnapshot = struct {
             return credentials.unreadable_store_message;
         }
         if (self.failure) |failure| {
+            if (failure.no_active_google_account) return switch (surface) {
+                .cli => credentials.no_active_google_account_message,
+                .interactive => credentials.no_active_google_account_interactive_message,
+            };
             if (failure.source == .google_subscription and failure.reason == .invalid_credential) {
                 return credentials.google_sign_in_required_message;
             }
@@ -2689,6 +2712,13 @@ pub const StatusSnapshot = struct {
             }
             if (preparationError(failure)) |err| return preparationFailureNotice(err);
         }
+        if (self.google_saved_without_active) if (self.required_source) |required| switch (required) {
+            .google_subscription, .gemini_api_key => return switch (surface) {
+                .cli => credentials.no_active_google_account_message,
+                .interactive => credentials.no_active_google_account_interactive_message,
+            },
+            else => {},
+        };
         const automatic_help: []const u8 = switch (surface) {
             .cli => credentials.missing_credential_message,
             .interactive => credentials.missing_interactive_credential_message,
@@ -2801,6 +2831,7 @@ pub fn loadStatusSnapshotForProvider(
         else => false,
     };
     const google_connected = google_plan_connected or google_key_connected;
+    const google_saved_without_active = experiments.on(.google) and !google_plan_connected and google_oauth.savedWithoutActive(alloc);
     // Resolves in `.stored` mode: a diagnostic must not refresh, because refreshing
     // rewrites the session file and performs network I/O. It reports the expired state
     // instead of repairing it.
@@ -2875,7 +2906,14 @@ pub fn loadStatusSnapshotForProvider(
         .chatgpt_connected = chatgpt_connected,
         .grok_connected = grok_connected,
         .google_connected = google_connected,
+        .google_saved_without_active = google_saved_without_active,
     };
+}
+
+/// Whether a request for `provider` would find Google accounts saved while
+/// none is active (`google_oauth.savedWithoutActive`).
+pub fn googleSavedWithoutActive(alloc: Allocator, provider: model_provider.ProviderId) bool {
+    return provider == .google and experiments.on(.google) and google_oauth.savedWithoutActive(alloc);
 }
 
 pub const View = struct {
@@ -2935,6 +2973,9 @@ pub const Runtime = struct {
     } = null,
     source_inventory: SourceSet = .empty,
     unavailable_sources: SourceSet = .empty,
+    /// Google accounts are saved but none is active, as the last inventory
+    /// refresh read.
+    google_saved_without_active: bool = false,
     stored_key_status: credentials.StoredKeyReadStatus = .not_attempted,
     fx_login_status: credentials.FxLoginReadStatus = .not_attempted,
     onboarding_skipped: bool = false,
@@ -3033,7 +3074,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 45) {
+            if (@typeInfo(Self).@"struct".field_names.len != 46) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3046,6 +3087,7 @@ pub const Runtime = struct {
         storage.credential_failure = null;
         storage.source_inventory = .empty;
         storage.unavailable_sources = .empty;
+        storage.google_saved_without_active = false;
         storage.stored_key_status = .not_attempted;
         storage.fx_login_status = .not_attempted;
         storage.onboarding_skipped = false;
@@ -3305,6 +3347,7 @@ pub const Runtime = struct {
             .chatgpt_connected = chatgpt_connected,
             .grok_connected = grok_connected,
             .google_connected = google_connected,
+            .google_saved_without_active = provider == .google and self.google_saved_without_active,
         };
         return .{
             .active_source = credential.source,
@@ -3590,6 +3633,7 @@ pub const Runtime = struct {
         self.source_inventory = inventory.available;
         self.unavailable_sources = inventory.unavailable;
         self.fx_login_session_available = inventory.available.contains(.fx_login);
+        self.google_saved_without_active = inventory.google_saved_without_active;
         self.setGooglePlanEmail(inventory.googleEmail());
         if (!inventory.available.contains(.stored_key) and !inventory.unavailable.contains(.stored_key)) {
             self.stored_key_status = .not_found;
@@ -3676,6 +3720,7 @@ pub const Runtime = struct {
                 credentials.stored_key_backend_label,
             .google_plan_label = self.google_plan_label_buf[0..self.google_plan_label_len],
             .google_plan_current_label = self.google_plan_current_label_buf[0..self.google_plan_current_label_len],
+            .google_saved_without_active = self.google_saved_without_active,
         };
     }
 
@@ -4866,10 +4911,10 @@ test "host-managed runtime exposes authority without local credential state" {
     try std.testing.expectEqual(@as(usize, 0), runtime.source_inventory.count());
 }
 
-fn probeCredentialSource(raw_context: ?*anyopaque, _: Allocator, source: credentials.Source) !bool {
+fn probeCredentialSource(raw_context: ?*anyopaque, alloc: Allocator, source: credentials.Source) !bool {
     const self: *Runtime = @ptrCast(@alignCast(raw_context.?));
     if (self.auth_mode == .host_managed) return false;
-    return switch (credentials.sourcePresence(self.secret_store, source)) {
+    return switch (credentials.credentialPresence(alloc, self.secret_store, source)) {
         .present => true,
         .missing => false,
         .unavailable => error.CredentialStorageUnavailable,
@@ -5399,6 +5444,41 @@ test "a Google refresh for one account never redeems another account another fx 
         try std.testing.expectEqualStrings("fxsentinel-w1-refresh-A", saved.findAccount("sub-A").?.refresh_token);
         try std.testing.expectEqualStrings("fxsentinel-w1-refresh-B", saved.findAccount("sub-B").?.refresh_token);
     }
+}
+
+test "the Google plan row says no account is active and offers the sign-in while accounts are saved but none is active" {
+    const none_active: PickerView = .{ .active = true, .available_sources = .empty, .selected_choice = null, .active_source = null, .include_skip = false, .google_saved_without_active = true };
+    try std.testing.expectEqualStrings(google_plan_none_active_label, none_active.googlePlanLabel());
+    try std.testing.expectEqualStrings(google_plan_none_active_label, none_active.googlePlanCurrentLabel());
+    const none_saved: PickerView = .{ .active = true, .available_sources = .empty, .selected_choice = null, .active_source = null, .include_skip = false };
+    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", none_saved.googlePlanLabel());
+    const signed_in: PickerView = .{ .active = true, .available_sources = SourceSet.initOne(.google_subscription), .selected_choice = null, .active_source = null, .include_skip = false, .google_plan_label = "Google AI Ultra plan · a@example.com" };
+    try std.testing.expectEqualStrings("Google AI Ultra plan · a@example.com", signed_in.googlePlanLabel());
+}
+
+test "a Google request with accounts saved but none active says no Google account is active and how to choose one" {
+    const saved_without_active: StatusSnapshot = .{ .required_source = .gemini_api_key, .google_saved_without_active = true };
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, saved_without_active.missingHelp(.cli).?);
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_interactive_message, saved_without_active.missingHelp(.interactive).?);
+    const plan: StatusSnapshot = .{ .required_source = .google_subscription, .google_saved_without_active = true };
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, plan.missingHelp(.cli).?);
+    // Another provider's help is unchanged.
+    const gateway: StatusSnapshot = .{ .required_source = .fx_login, .google_saved_without_active = true };
+    try std.testing.expect(std.mem.find(u8, gateway.missingHelp(.cli).?, "Google") == null);
+    // No saved account: the help is as before.
+    const none: StatusSnapshot = .{ .required_source = .gemini_api_key };
+    try std.testing.expect(std.mem.find(u8, none.missingHelp(.cli).?, "No Google account is active") == null);
+
+    // A held account's refresh that found no account active.
+    const failure = classifyCredentialFailure(.google_subscription, error.GoogleNoActiveAccount);
+    try std.testing.expect(failure.no_active_google_account);
+    try std.testing.expectEqual(CredentialFailureReason.invalid_credential, failure.reason);
+    const refused: StatusSnapshot = .{ .required_source = .google_subscription, .failure = failure };
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, refused.missingHelp(.cli).?);
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, preparationFailureNotice(error.GoogleNoActiveAccount).?);
+    const text = try preparationFailureText(std.testing.allocator, .google, error.GoogleNoActiveAccount);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, text);
 }
 
 test "auth failure snapshot names every selected source without exposing styling" {

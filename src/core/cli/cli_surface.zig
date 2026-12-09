@@ -1970,7 +1970,10 @@ fn activateProviderSelectionFallible(
             switch (target) {
                 .codex => "Codex credential is unavailable",
                 .grok => "Grok credential is unavailable",
-                .google => "configure a Google credential first: run fx login google to use your Google AI Ultra plan, or, for a Gemini API key, run fx login google --api-key or set GEMINI_API_KEY",
+                .google => if (auth_runtime.googleSavedWithoutActive(alloc, .google))
+                    "no Google account is active. Run fx login google to choose the Google account to use"
+                else
+                    "configure a Google credential first: run fx login google to use your Google AI Ultra plan, or, for a Gemini API key, run fx login google --api-key or set GEMINI_API_KEY",
                 .gateway => "configure a Gateway credential first",
                 .configured => blk: {
                     configured_detail = try configuredCredentialDetail(alloc, definition);
@@ -3695,12 +3698,15 @@ fn runGoogleLogout(
                     "fx logout: local Google session removed, but remote revocation could not be confirmed.\n");
                 try writeStderr(deps, "You can also remove fx at " ++ google_oauth.connections_url ++ ".\n");
             }
+            if (google_oauth.savedWithoutActive(alloc)) try writeStdout(deps, credentials.google_others_saved_message ++ "\n");
             return .handled_success;
         }
         // No saved session to revoke, but an earlier disconnect or a stopped
         // sign-in may have kept one.
         try retryKeptSignOuts(alloc, cfg, deps, hangup_watch, .google);
-        if (!key_deleted) try writeStdout(deps, "No Google Account session found.\n");
+        if (google_oauth.savedWithoutActive(alloc)) {
+            try writeStdout(deps, credentials.google_others_saved_message ++ "\n");
+        } else if (!key_deleted) try writeStdout(deps, "No Google Account session found.\n");
         return .handled_success;
     }
 
@@ -3717,7 +3723,10 @@ fn runGoogleLogout(
     try retryKeptSignOuts(alloc, cfg, deps, hangup_watch, .google);
     if (plan_deleted) try writeStdout(deps, "Signed out of Google AI Ultra plan on this device.\n");
     if (key_deleted) try writeStdout(deps, "Signed out of Google.\n");
-    if (!plan_deleted and !key_deleted) try writeStdout(deps, "No Google API key found.\n");
+    // No account becomes active after a sign-out; the person picks one.
+    const others_saved = google_oauth.savedWithoutActive(alloc);
+    if (others_saved) try writeStdout(deps, credentials.google_others_saved_message ++ "\n");
+    if (!plan_deleted and !key_deleted and !others_saved) try writeStdout(deps, "No Google API key found.\n");
     return .handled_success;
 }
 
@@ -9007,6 +9016,45 @@ test "logout google deletes the saved Gemini key and reports when none is left" 
     try std.testing.expectEqualStrings("No Google API key found.\n", capture.stdout.written());
 }
 
+test "logout google of the active account of two leaves no account active and says how to choose one" {
+    const google_session = @import("../auth/google_session.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try putGeminiTestHome(&environ, home);
+    defer io_mod.resetEnvironForTest();
+    try saveTwoGoogleTestAccounts(alloc);
+
+    {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        const result = try runIfRequestedWithDeps(alloc, &.{ @constCast("logout"), @constCast("google") }, testConfig(), capture.deps());
+        try std.testing.expectEqual(RunResult.handled_success, result);
+        try std.testing.expectEqualStrings("Signed out of Google AI Ultra plan on this device.\n" ++ credentials.google_others_saved_message ++ "\n", capture.stdout.written());
+        try std.testing.expectEqualStrings("", capture.stderr.written());
+    }
+    try std.testing.expect((try google_session.loadActiveAccount(alloc)) == null);
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try std.testing.expect(saved.findAccount("sub-a") != null);
+    }
+
+    // With no account active there is nothing to sign out of, and A stays.
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const again = try runIfRequestedWithDeps(alloc, &.{ @constCast("logout"), @constCast("google") }, testConfig(), capture.deps());
+    try std.testing.expectEqual(RunResult.handled_success, again);
+    try std.testing.expectEqualStrings(credentials.google_others_saved_message ++ "\n", capture.stdout.written());
+    var saved = (try google_session.load(alloc)).?;
+    defer saved.deinit(alloc);
+    try std.testing.expect(saved.findAccount("sub-a") != null);
+}
+
 test "provider google without a credential names the plan sign-in first, then the API key, and fails" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -9028,6 +9076,55 @@ test "provider google without a credential names the plan sign-in first, then th
         capture.stderr.written(),
     );
     try std.testing.expectEqualStrings("", capture.stdout.written());
+}
+
+/// Saves Google accounts sub-a, then sub-b, which is active.
+fn saveTwoGoogleTestAccounts(a: std.mem.Allocator) !void {
+    const dpop = @import("../auth/dpop.zig");
+    const google_session = @import("../auth/google_session.zig");
+    const seed: [dpop.seed_bytes]u8 = @splat(0x42);
+    const encoded_key = try dpop.encodeSecretKeyAlloc(a, try dpop.keyPairFromSeed(seed));
+    defer a.free(encoded_key);
+    var mutation = try google_session.beginMutation(a);
+    defer mutation.deinit(a);
+    var record = google_session.Record{};
+    defer record.deinit(a);
+    for ([_][]const u8{ "sub-a", "sub-b" }) |sub| try record.upsertAccount(a, .{
+        .subject = sub,
+        .email = "u@example.com",
+        .client_id = "cid",
+        .refresh_token = "1//refresh-secret",
+        .refresh_token_expires_at_s = 1_900_000_000,
+        .access_token = "ya29.access",
+        .access_token_expires_at_s = 1_900_000_000,
+        .dpop_private_key = encoded_key,
+        .dpop_nonce = null,
+        .granted_scopes = &.{"openid"},
+    }, true);
+    try mutation.save(a, record);
+}
+
+test "provider google with Google accounts saved but none active says so and fails" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try putGeminiTestHome(&environ, home);
+    defer io_mod.resetEnvironForTest();
+    try saveTwoGoogleTestAccounts(alloc);
+    try std.testing.expect(try google_oauth.signOutOnDevice(alloc, null));
+
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const result = try runIfRequestedWithDeps(alloc, &.{ @constCast("provider"), @constCast("google") }, testConfig(), capture.deps());
+    try std.testing.expectEqual(RunResult.handled_failure, result);
+    try std.testing.expectEqualStrings(
+        "fx provider: no Google account is active. Run fx login google to choose the Google account to use\n",
+        capture.stderr.written(),
+    );
 }
 
 test "provider google with a saved key selects Google with its default model" {
