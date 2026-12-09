@@ -165,13 +165,13 @@ class CallScan:
 
 @dataclass(frozen=True)
 class FieldSwitchScan:
-    """No @field call that reads a field `fields` names, and no switch whose
-    operand ends in a name `switch_on` names, in the files of `sources`
-    outside their top-level tests. Zig's own parser reads both (zig_facts'
-    `fields` and `switches`), so a call or an operand that zig fmt splits
-    over lines, or that holds a comment, is one; a field name is read as Zig
-    decodes it, through a constant too; and text in a string or a comment
-    is neither. The files and folders `allowed`, each of which must be in
+    """No @field call that can read a field `fields` names, and no switch
+    whose operand can end in a name `switch_on` names, in the files of
+    `sources` outside their top-level tests. Zig's own parser reads both
+    (zig_facts' `fields` and `switches`), so a call or an operand that zig
+    fmt splits over lines, or that holds a comment, is one; a field name is
+    read as Zig decodes it, through a constant, a branch, or `++` too; and
+    text in a string or a comment is neither. The files and folders `allowed`, each of which must be in
     the tree, may hold them."""
 
     sources: str | tuple[str, ...]
@@ -1047,8 +1047,8 @@ def field_switch_scan(tree: Tree, rule: FieldSwitchScan) -> list[str]:
     tree.load(sources)
     for source in sources:
         facts = tree.facts_of(source)
-        hits = {line for line, name in facts.fields if name in rule.fields}
-        hits |= {line for line, name in facts.switches if name in rule.switch_on}
+        hits = {line for line, names in facts.fields if any(name in rule.fields for name in names)}
+        hits |= {line for line, names in facts.switches if any(name in rule.switch_on for name in names)}
         hits = {number for number in hits if not any(first <= number <= last for first, last, _ in facts.tests)}
         if hits:
             lines = zig_text.lines(tree.text(source))

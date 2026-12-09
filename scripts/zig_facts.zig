@@ -19,8 +19,8 @@
 //!      "decls": [[FIRST, LAST, TEST, PUB, HEX or null], ...],
 //!      "uses": [[LINE, HEX], ...],
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
-//!      "fields": [[LINE, NAME], ...],      each @field call
-//!      "switches": [[LINE, NAME], ...],    each switch
+//!      "fields": [[LINE, [NAME, ...]], ...],    each @field call
+//!      "switches": [[LINE, [NAME, ...]], ...],  each switch
 //!      "calls": [[LINE, FN, CALLEE, [ARG, ...]], ...],   only with --calls
 //!      "code": HEX,                        only with --code
 //!      "strings": HEX}                     only with --strings
@@ -59,15 +59,18 @@
 //! whether an argument names something in std.testing, and the call's path.
 //!
 //! `fields` holds each @field call, in source order: the line of its first
-//! token, and the field name its second argument gives, read as `eql` reads
-//! a value once a `comptime` before it is taken off: a string with its
-//! escapes decoded, or a constant bound to one, as HEX, or null for any other
-//! argument. `switches` holds each switch, in source order: the line of its
-//! first token, and the name its operand ends in once its `try`, `comptime`,
-//! `.*`, `.?`, and parentheses are taken off, a field's name,
-//! such as `sink` in `app.session().sink`, or a plain name, as HEX, or null
-//! for any other operand, such as a call. A call or an operand that zig fmt
-//! splits over lines, or that holds a comment, is one.
+//! token, and each field name its second argument can give (`fieldNames`):
+//! a string with its escapes decoded, or a constant bound to one, as `eql`
+//! reads a value, either branch of an `if` or side of an `orelse` or a
+//! `catch`, and the two sides of `++` joined, each as HEX; none for any
+//! other argument. `switches` holds each switch, in source order: the line
+//! of its first token, and each name its operand can end in
+//! (`operandNames`): a field's name, such as `sink` in
+//! `app.session().sink`, or a plain name, through `try`, `comptime`, `.*`,
+//! `.?`, parentheses, either branch of an `if`, and either side of an
+//! `orelse` or a `catch`, each as HEX; none for any other operand, such as
+//! a call. A call or an operand that zig fmt splits over lines, or that
+//! holds a comment, is one. Each list holds at most `max_names` names.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -750,12 +753,10 @@ fn writeFields(gpa: Allocator, out: *Writer, source: *const Source) !void {
         if (n > 0) try out.writeByte(',');
         var buffer: [2]Ast.Node.Index = undefined;
         const params = tree.builtinCallParams(&buffer, entry[1]).?;
-        const name: ?[]const u8 = if (params.len != 2) null else switch (try source.resolve(withoutComptime(tree, params[1]), 0)) {
-            .str => |text| text,
-            else => null,
-        };
+        var names: std.ArrayList([]const u8) = .empty;
+        if (params.len == 2) try fieldNames(source, params[1], 0, &names);
         try out.print("[{d},", .{entry[0]});
-        if (name) |text| try writeHex(out, text) else try out.writeAll("null");
+        try writeNames(out, names.items);
         try out.writeByte(']');
     }
     try out.writeByte(']');
@@ -775,12 +776,18 @@ fn writeSwitches(gpa: Allocator, out: *Writer, source: *const Source) !void {
     try out.writeAll(",\"switches\":[");
     for (switches.items, 0..) |entry, n| {
         if (n > 0) try out.writeByte(',');
+        var names: std.ArrayList([]const u8) = .empty;
+        try operandNames(source, tree.fullSwitch(entry[1]).?.ast.condition, 0, &names);
         try out.print("[{d},", .{entry[0]});
-        if (try operandName(source, tree.fullSwitch(entry[1]).?.ast.condition)) |name| try writeHex(out, name) else try out.writeAll("null");
+        try writeNames(out, names.items);
         try out.writeByte(']');
     }
     try out.writeByte(']');
 }
+
+/// The most names `fieldNames` or `operandNames` gives one expression, so
+/// a chain of `++` or of branches cannot grow without end.
+const max_names = 16;
 
 /// `node` without its parentheses and a `comptime` before it.
 fn withoutComptime(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
@@ -789,24 +796,74 @@ fn withoutComptime(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
     return inner;
 }
 
-/// The name a switch's operand ends in, without its `try`, `comptime`, `.*`,
-/// `.?`, and parentheses: a field's name or a plain name, or null for any
-/// other operand.
-fn operandName(source: *const Source, operand: Ast.Node.Index) Allocator.Error!?[]const u8 {
+/// Appends to `names` each field name `node` can give, as the file's
+/// comment says.
+fn fieldNames(source: *const Source, node: Ast.Node.Index, depth: u8, names: *std.ArrayList([]const u8)) Allocator.Error!void {
+    if (depth > 64 or names.items.len >= max_names) return;
     const tree = &source.tree;
-    var node = ungrouped(tree, operand);
-    while (true) : (node = ungrouped(tree, node)) {
-        switch (tree.nodeTag(node)) {
-            .@"try", .@"comptime", .deref => node = tree.nodeData(node).node,
-            .unwrap_optional => node = tree.nodeData(node).node_and_token[0],
-            else => break,
-        }
+    const inner = withoutComptime(tree, node);
+    switch (tree.nodeTag(inner)) {
+        .@"orelse", .@"catch" => {
+            const left, const right = tree.nodeData(inner).node_and_node;
+            try fieldNames(source, left, depth + 1, names);
+            try fieldNames(source, right, depth + 1, names);
+        },
+        .@"if", .if_simple => {
+            const branches = tree.fullIf(inner).?.ast;
+            try fieldNames(source, branches.then_expr, depth + 1, names);
+            if (branches.else_expr.unwrap()) |other| try fieldNames(source, other, depth + 1, names);
+        },
+        .array_cat => {
+            const left, const right = tree.nodeData(inner).node_and_node;
+            var firsts: std.ArrayList([]const u8) = .empty;
+            var lasts: std.ArrayList([]const u8) = .empty;
+            try fieldNames(source, left, depth + 1, &firsts);
+            try fieldNames(source, right, depth + 1, &lasts);
+            for (firsts.items) |first| for (lasts.items) |last| {
+                if (names.items.len >= max_names) return;
+                try names.append(source.gpa, try std.mem.concat(source.gpa, u8, &.{ first, last }));
+            };
+        },
+        else => switch (try source.resolve(inner, depth)) {
+            .str => |text| try names.append(source.gpa, text),
+            else => {},
+        },
     }
-    return switch (tree.nodeTag(node)) {
-        .identifier => try source.name(tree.nodeMainToken(node)),
-        .field_access => try source.name(tree.nodeData(node).node_and_token[1]),
-        else => null,
-    };
+}
+
+/// Appends to `names` each name a switch's operand can end in, as the
+/// file's comment says.
+fn operandNames(source: *const Source, operand: Ast.Node.Index, depth: u8, names: *std.ArrayList([]const u8)) Allocator.Error!void {
+    if (depth > 64 or names.items.len >= max_names) return;
+    const tree = &source.tree;
+    const node = ungrouped(tree, operand);
+    switch (tree.nodeTag(node)) {
+        .@"try", .@"comptime", .deref => try operandNames(source, tree.nodeData(node).node, depth + 1, names),
+        .unwrap_optional => try operandNames(source, tree.nodeData(node).node_and_token[0], depth + 1, names),
+        .@"orelse", .@"catch" => {
+            const left, const right = tree.nodeData(node).node_and_node;
+            try operandNames(source, left, depth + 1, names);
+            try operandNames(source, right, depth + 1, names);
+        },
+        .@"if", .if_simple => {
+            const branches = tree.fullIf(node).?.ast;
+            try operandNames(source, branches.then_expr, depth + 1, names);
+            if (branches.else_expr.unwrap()) |other| try operandNames(source, other, depth + 1, names);
+        },
+        .identifier => try names.append(source.gpa, try source.name(tree.nodeMainToken(node))),
+        .field_access => try names.append(source.gpa, try source.name(tree.nodeData(node).node_and_token[1])),
+        else => {},
+    }
+}
+
+/// Writes `names` as a JSON list of HEX.
+fn writeNames(out: *Writer, names: []const []const u8) Writer.Error!void {
+    try out.writeByte('[');
+    for (names, 0..) |name, n| {
+        if (n > 0) try out.writeByte(',');
+        try writeHex(out, name);
+    }
+    try out.writeByte(']');
 }
 
 /// Sorts `items` by line, then by node, so the output is in source order.

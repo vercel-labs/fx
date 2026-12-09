@@ -831,6 +831,14 @@ class ScanTests(unittest.TestCase):
                     "fn byComptime(w: anytype) void {\n"
                     '    _ = @field(w, comptime "agent_turn_settings");\n'
                     "}\n"
+                    # Each name an argument can give: either branch, or the
+                    # joined sides of `++`. A name it cannot give is not one.
+                    "fn joined(w: anytype, c: bool) void {\n"
+                    '    _ = @field(w, "agent_turn_settings" ++ "");\n'
+                    '    _ = @field(w, if (c) "agent_turn_settings" else "x");\n'
+                    '    _ = @field(w, "agent_" ++ "turn_settings");\n'
+                    '    _ = @field(w, if (c) "x" else "y");\n'
+                    "}\n"
                 ),
             }
         )
@@ -845,7 +853,9 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b'src/core/session/speed.zig:40:         const s = @field(app.agent().worker, "agent_turn_settings");\n', result.stderr)
         self.assertIn(b"src/core/session/speed.zig:49:     return @field(app.agent().worker, name).fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:52:     _ = @field(w, comptime "agent_turn_settings");\n', result.stderr)
-        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"worker_runtime.zig"):
+        for line in (55, 56, 57):
+            self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
+        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"speed.zig:58:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
 
     def test_only_the_capability_resolver_reads_its_catalog_state(self) -> None:
@@ -1117,6 +1127,21 @@ class SessionStoreTests(unittest.TestCase):
                     "        inline else => |x| _ = x,\n"
                     "    }\n"
                     "}\n"
+                    # Each value an operand or a name can be: either side of
+                    # `orelse` or `catch`, either branch, or `++` joined.
+                    "fn fallback(app: anytype, other: anytype, c: bool) !void {\n"
+                    "    switch (other orelse app.sink) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "    switch (app.open() catch sink) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    '    _ = @field(app, "v2" ++ "");\n'
+                    '    _ = @field(app, if (c) "v2" else "x");\n'
+                    "    switch (if (c) other else other) {\n"
+                    "        else => {},\n"
+                    "    }\n"
+                    "}\n"
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1135,14 +1160,14 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
-        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65):
+        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65, 70, 73, 76, 77):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
         # A comment, an outbound request's kind, a test, the fact a snapshot
         # keeps, and the sink itself are not. Nor is a reach into the
         # journal's or the snapshot store's case: those cases are opaque, so
         # the build refuses it.
-        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"new.zig:28:", b"new.zig:60:", b"new.zig:61:", b"new.zig:62:", b"snapshot.zig:3:", b"session_sink.zig:"):
+        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"new.zig:28:", b"new.zig:60:", b"new.zig:61:", b"new.zig:62:", b"new.zig:78:", b"snapshot.zig:3:", b"session_sink.zig:"):
             self.assertNotIn(line, result.stderr)
 
 
