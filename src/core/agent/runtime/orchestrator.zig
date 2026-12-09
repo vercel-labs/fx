@@ -39,6 +39,7 @@ const auth_transition = @import("../../auth/auth_transition.zig");
 const credentials = @import("../../auth/credentials.zig");
 const credential_authority = @import("../../auth/credential_authority.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
+const tool_input_repair = @import("../../tooling/tool_input_repair.zig");
 const command_result_mapping = @import("../../tooling/command_result_mapping.zig");
 const tooling_presentation = @import("../../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
@@ -2300,6 +2301,43 @@ fn normalize_terminal_request_tool_calls(
     return normalized orelse source;
 }
 
+/// Validates each built-in tool call as sent and repairs only one that fails
+/// (`src/core/tool_repair/`), before it is stored or admitted, so the
+/// permission check and history see the call that runs. A valid call keeps
+/// its bytes. Each repaired or still invalid call is traced with its model
+/// and tool.
+fn repair_builtin_tool_calls(
+    alloc: Allocator,
+    registry: tool_dispatch.Registry,
+    attempt_eligible: bool,
+    model: []const u8,
+    trace_ctx: debug_trace.TraceContext,
+    source: []const ToolCall,
+) Allocator.Error![]const ToolCall {
+    if (!attempt_eligible) return source;
+    var repaired: ?[]ToolCall = null;
+    for (source, 0..) |call, index| {
+        if (call.argument_integrity != .valid) continue;
+        const tool = registry.lookup(call.name) orelse continue;
+        if (!tool_input_repair.checksTool(tool.executor_kind)) continue;
+        const outcome = try tool_input_repair.validateThenRepair(alloc, tool.model_schema, tool.input_rules, call.arguments_json);
+        switch (outcome) {
+            .valid => {},
+            .invalid => debug_trace.eventfDynamic("tool", "tool_input_invalid", trace_ctx, "model={s} tool={s}", .{ model, call.name }),
+            .repaired => |result| {
+                debug_trace.eventfDynamic("tool", "tool_input_repaired", trace_ctx, "model={s} tool={s} repairs={s}", .{
+                    model,
+                    call.name,
+                    try tool_input_repair.describeApplied(alloc, result.applied),
+                });
+                if (repaired == null) repaired = try alloc.dupe(ToolCall, source);
+                repaired.?[index].arguments_json = result.arguments_json;
+            },
+        }
+    }
+    return repaired orelse source;
+}
+
 fn normalize_subagent_request_tool_calls(
     alloc: Allocator,
     registry: tool_dispatch.Registry,
@@ -3292,6 +3330,46 @@ fn check_terminal_request_normalization_allocation_failures(alloc: Allocator) !v
 fn testInferRunAction(object: std.json.ObjectMap) ?[]const u8 {
     if (object.get("action") != null or object.get("command") == null) return null;
     return "run";
+}
+
+test "intake repairs only a built-in call that fails its check, before it is stored" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const probe = tool_dispatch.Tool{
+        .name = "probe",
+        .description = "probe",
+        .model_schema = .{ .name = "probe", .description = "probe", .input_schema = comptime @import("../../tooling/model_tool_schema.zig").ObjectSchema.pack(.{
+            .properties = &.{
+                .{ .name = "path", .json_type = .string },
+                .{ .name = "limit", .json_type = .integer },
+            },
+            .required = &.{"path"},
+            .additional_properties = false,
+        }) },
+        .decode = undefined,
+        .call = undefined,
+        .reads_only_fn = undefined,
+        .irreversible_fn = undefined,
+    };
+    var mcp = probe;
+    mcp.name = "mcp_probe";
+    mcp.executor_kind = .mcp_tool;
+    const registry = tool_dispatch.Registry{ .tools = &.{ probe, mcp } };
+    const calls = [_]ToolCall{
+        .{ .id = "valid", .name = "probe", .arguments_json = "{\"path\": \"a.md\", \"limit\": 3}" },
+        .{ .id = "repaired", .name = "probe", .arguments_json = "{\"path\":\"[a.md](http://a.md)\",\"limit\":\"3\"}" },
+        .{ .id = "invalid", .name = "probe", .arguments_json = "{\"limit\":3}" },
+        .{ .id = "mcp", .name = "mcp_probe", .arguments_json = "{\"path\":\"a\",\"limit\":null}" },
+        .{ .id = "unknown", .name = "other", .arguments_json = "{\"limit\":null}" },
+    };
+    const result = try repair_builtin_tool_calls(arena, registry, true, "test-model", .{}, &calls);
+    try std.testing.expectEqualStrings("{\"path\":\"a.md\",\"limit\":3}", result[1].arguments_json);
+    for ([_]usize{ 0, 2, 3, 4 }) |index| {
+        try std.testing.expectEqual(calls[index].arguments_json.ptr, result[index].arguments_json.ptr);
+    }
+    const ineligible = try repair_builtin_tool_calls(arena, registry, false, "test-model", .{}, &calls);
+    try std.testing.expectEqual(calls[0..].ptr, ineligible.ptr);
 }
 
 test "terminal intake adds the action a call leaves out before it is stored" {
@@ -11933,6 +12011,14 @@ fn processQueuedPromptLoop(
                     arena,
                     deps.tool_registry,
                     request_unwrap,
+                    completion.tool_calls,
+                );
+                completion.tool_calls = try repair_builtin_tool_calls(
+                    arena,
+                    deps.tool_registry,
+                    request_unwrap,
+                    gateway_model,
+                    step_ctx,
                     completion.tool_calls,
                 );
             }

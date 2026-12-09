@@ -3,6 +3,7 @@ const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
+const tool_repair = @import("../tool_repair/tool_repair.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const core_permissions = @import("../permissions/permissions.zig");
@@ -631,6 +632,9 @@ pub const Tool = struct {
     /// it out before the call is stored or admitted, so admission and decode
     /// read the same arguments.
     infer_action_fn: ?InferActionFn = null,
+    /// The tool's own rules for validate-then-repair at intake, beyond what
+    /// its schema says (`tool_input_repair.zig`).
+    input_rules: tool_repair.ToolRules = .{},
     process_local_fn: ?ProcessLocalFn = null,
     cancel_if_requested_after_call: bool = false,
     run_command_compatibility: ?RunCommandCompatibility = null,

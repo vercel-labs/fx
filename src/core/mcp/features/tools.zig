@@ -4,6 +4,7 @@ const testing_allocator = @import("../../shared/testing_allocator.zig");
 const json_depth = @import("../../shared/json_depth.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const json_number = @import("../json_number.zig");
+const tool_repair = @import("../../tool_repair/tool_repair.zig");
 const mcp_contract = @import("../mcp_contract.zig");
 const server_json_depth = @import("../server_json_depth.zig");
 const mem_utils = @import("../../shared/mem_utils.zig");
@@ -288,28 +289,16 @@ fn singleRepairType(property: std.json.Value) ?RepairType {
 }
 
 /// `text` as a value of `json_type`, or null when it is not exactly one.
+/// The rule is the tool input repair's, shared with built-in tools.
 fn decodeAs(arena: Allocator, text: []const u8, json_type: RepairType) Allocator.Error!?std.json.Value {
-    switch (json_type) {
-        .number, .integer => {
-            const number = json_number.Number.parse(arena, text, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return null,
-            };
-            if (json_type == .integer and !number.isInteger()) return null;
-            return .{ .number_string = text };
-        },
-        .boolean => {
-            if (std.mem.eql(u8, text, "true")) return .{ .bool = true };
-            if (std.mem.eql(u8, text, "false")) return .{ .bool = false };
-            return null;
-        },
-        .array, .object => {
-            const decoded = try parseRepairInput(arena, text) orelse return null;
-            const wanted: std.meta.Tag(std.json.Value) = if (json_type == .array) .array else .object;
-            if (std.meta.activeTag(decoded) != wanted) return null;
-            return decoded;
-        },
-    }
+    const expected: tool_repair.Expected = switch (json_type) {
+        .number => .number,
+        .integer => .integer,
+        .boolean => .boolean,
+        .array => .array,
+        .object => .object,
+    };
+    return tool_repair.textAsType(arena, text, expected);
 }
 
 fn prepareSchema(schema: std.json.Value, object_root: bool) Error!void {
