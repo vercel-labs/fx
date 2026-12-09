@@ -497,7 +497,8 @@ class DebugFuzzCheckTests(unittest.TestCase):
     def test_reads_the_run_counts_from_the_zig_local_cache_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other:
             root = pathlib.Path(tmp)
-            for folder, cache in ((other, pathlib.Path(other)), ("cache", root / "cache")):
+            # Set but empty, it names the root itself, as zig build reads it.
+            for folder, cache in ((other, pathlib.Path(other)), ("cache", root / "cache"), ("", root)):
                 with self.subTest(folder=folder), mock.patch.dict(os.environ, {"ZIG_LOCAL_CACHE_DIR": folder}):
 
                     def runner(command, cwd, timeout, cache=cache):
