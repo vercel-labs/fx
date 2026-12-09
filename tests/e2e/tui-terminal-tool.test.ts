@@ -25,6 +25,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { execFxSync } from "./fx-spawn";
+import { untilChange } from "./hooks-helpers";
 
 const TIMEOUT = 30_000;
 const sessions: TmuxSession[] = [];
@@ -1686,11 +1687,8 @@ test.skipIf(!tmuxAvailable())("Esc after a command printed the start of its fx m
   try {
     await session.waitForStableComposer(30_000);
     await session.sendText("Print the start of the token.");
-    const deadline = Date.now() + 30_000;
-    while (!existsSync(join(workspace, "printed"))) {
-      if (Date.now() > deadline) throw new Error("the command never printed");
-      await Bun.sleep(50);
-    }
+    // The command made `printed` right after it printed the digits; the test's own timeout ends a wait that never sees it.
+    await untilChange(workspace, () => existsSync(join(workspace, "printed")));
     await session.sendKeys("Escape");
     await session.waitForText("esc again to interrupt", 15_000);
     await session.sendKeys("Escape");
