@@ -415,6 +415,37 @@ describe("fx ask gives back the colors its theme set", () => {
     },
     TIMEOUT,
   );
+
+  test.skipIf(!tmuxAvailable())(
+    "a SIGTSTP that the parent shell ignores does not stop fx ask",
+    async () => {
+      let release: (() => void) | undefined;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const gateway = startDynamicFakeGateway(async () => {
+        await released;
+        return fakeGatewayFinalText("HOLLY_KEPT_RUNNING");
+      });
+      gateways.push(gateway);
+      const { session, wire, wireHas, pidFile, ask } = await themedAskShell(gateway, { prelude: "trap '' TSTP; " });
+      await session.sendText(`${ask}; echo "__FX_EXIT_$?__"`);
+      expect(await waitForCondition(() => gateway.requests.length > 0 && existsSync(pidFile), TIMEOUT)).toBe(true);
+      await wireHas(THEME_BACKGROUND);
+      await session.sendKeys("C-z");
+      // kill(2) makes the signal pending before it returns, so fx takes it
+      // before it can read the reply.
+      process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGTSTP");
+      release!();
+      const exited = () => /__FX_EXIT_\d+__/.test(readFileSync(wire, "latin1"));
+      expect(await waitForCondition(exited, TIMEOUT)).toBe(true);
+      const written = readFileSync(wire, "latin1");
+      expect(written).toContain("HOLLY_KEPT_RUNNING");
+      expect(written).toContain("__FX_EXIT_0__");
+      expect(written).not.toContain("Stopped");
+    },
+    TIMEOUT,
+  );
 });
 
 describe("fx ask presentation", () => {

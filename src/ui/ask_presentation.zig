@@ -62,6 +62,11 @@ const giveback = struct {
     fn installSuspend() void {
         if (comptime !handles_suspend) return;
         if (suspend_installed) return;
+        // A parent that starts fx with SIGTSTP ignored, as `trap '' TSTP`
+        // does, expects fx not to stop.
+        var inherited: std.posix.Sigaction = undefined;
+        std.posix.sigaction(std.posix.SIG.TSTP, null, &inherited);
+        if (inherited.handler.handler == std.posix.SIG.IGN) return;
         const action = actionOf(suspendHandler);
         std.posix.sigaction(std.posix.SIG.TSTP, &action, &old_suspend_action);
         suspend_installed = true;
@@ -986,6 +991,20 @@ test "a close signal or a suspend gives back what the presentation's normal end 
         try std.testing.expectEqual(held.foreground, std.mem.find(u8, bytes, ui_terminal.foreground_reset_sequence) != null);
         try std.testing.expectEqual(held.background, std.mem.find(u8, bytes, ui_terminal.background_reset_sequence) != null);
     }
+}
+
+test "a SIGTSTP that fx ask's parent ignored stays ignored" {
+    if (comptime !giveback.handles_suspend) return error.SkipZigTest;
+    const ignore = giveback.actionOf(std.posix.SIG.IGN);
+    var inherited: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, &ignore, &inherited);
+    defer std.posix.sigaction(std.posix.SIG.TSTP, &inherited, null);
+
+    giveback.installSuspend();
+    var current: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, null, &current);
+    giveback.uninstallSuspend();
+    try std.testing.expect(current.handler.handler == std.posix.SIG.IGN);
 }
 
 test "fx ask sets a theme's background and gives the terminal its own back at the end, after an outside prompt too" {
