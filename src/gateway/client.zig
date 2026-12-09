@@ -489,9 +489,11 @@ const UsageGetOperation = struct {
         if (req.connection) |conn| try conn.flush();
 
         var response = try req.receiveHead(&.{});
+        // A refusal's body can quote the bearer, so it is read and freed
+        // wiped, and the transfer buffer that held it is wiped too.
         var transfer_buffer: [16 * 1024]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer_buffer);
         const reader = response.reader(&transfer_buffer);
-        // A refusal's body can quote the bearer, so it is read and freed wiped.
         const body = secret.allocRemaining(
             self.alloc,
             reader,
@@ -3389,7 +3391,9 @@ fn readFetchResponseBody(
     };
     defer if (options.decompress_buffer == null) client_alloc.free(decompress_buffer);
 
+    // A token answer, or a refusal that quotes the key, passes through it.
     var small_transfer_buffer: [64]u8 = undefined;
+    defer std.crypto.secureZero(u8, &small_transfer_buffer);
     const zstd_transfer_buffer: ?[]u8 = if (response.head.content_encoding == .zstd) try client_alloc.alloc(u8, zstd_transfer_buffer_bytes) else null;
     defer if (zstd_transfer_buffer) |buffer| client_alloc.free(buffer);
     const transfer_buffer: []u8 = zstd_transfer_buffer orelse &small_transfer_buffer;
