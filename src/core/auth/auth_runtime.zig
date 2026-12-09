@@ -1,5 +1,4 @@
 const std = @import("std");
-const experiments = @import("../config/experiments.zig");
 const builtin = @import("builtin");
 const api_key_validator = @import("api_key_validator.zig");
 const auth_transition = @import("auth_transition.zig");
@@ -900,14 +899,23 @@ pub const ApiKeySaveStart = enum {
 
 pub const ApiKeySaveResult = union(enum) {
     empty,
-    saved: bool,
+    saved: SavedApiKey,
     gateway_refused,
     gateway_unavailable,
     store_failed,
     reload_failed,
-    gemini_saved: bool,
+    gemini_saved: SavedApiKey,
     gemini_store_failed,
     gemini_reload_failed,
+};
+
+pub const SavedApiKey = struct {
+    /// Whether the live credential changed.
+    changed: bool,
+    /// The caller's provider choice generation from when the person asked
+    /// this save to switch to its provider, or null when it only stores the
+    /// key. The caller switches only while that generation is still current.
+    switch_generation: ?u64 = null,
 };
 
 /// The save does a gateway round trip and a key-store write, either of which can
@@ -2480,7 +2488,7 @@ pub const PickerView = struct {
             else
                 4,
             .connections => connectionChoiceCount(),
-            .provider => provider_picker_catalog.offeredProviders().len,
+            .provider => provider_picker_catalog.visible_providers.len,
             .sign_in, .api_key => 0,
             .change_team => teamFilter(self.teams, self.team_query).count(),
             .switch_credential => gatewaySourceCount(self.available_sources) + 1,
@@ -2504,8 +2512,8 @@ pub const PickerView = struct {
                 else => null,
             },
             .connections => connectionChoiceAt(index),
-            .provider => if (index < provider_picker_catalog.offeredProviders().len)
-                .{ .provider = provider_picker_catalog.offeredProviders()[index] }
+            .provider => if (index < provider_picker_catalog.visible_providers.len)
+                .{ .provider = provider_picker_catalog.visible_providers[index] }
             else
                 null,
             .sign_in, .api_key => null,
@@ -2626,24 +2634,12 @@ const connection_actions: []const AcquisitionAction = blk: {
     break :blk actions ++ [_]AcquisitionAction{.setup};
 };
 
-/// `connection_actions` without Google's rows, while `experimental.google` is off.
-const connection_actions_without_google: []const AcquisitionAction = blk: {
-    var actions: []const AcquisitionAction = &.{};
-    for (provider_picker_catalog.visible_providers_without_google) |id| actions = actions ++ connectionActions(id);
-    break :blk actions ++ [_]AcquisitionAction{.setup};
-};
-
-fn offeredConnectionActions() []const AcquisitionAction {
-    return if (experiments.on(.google)) connection_actions else connection_actions_without_google;
-}
-
 fn connectionChoiceCount() usize {
-    return offeredConnectionActions().len;
+    return connection_actions.len;
 }
 
 fn connectionChoiceAt(index: usize) ?Choice {
-    const actions = offeredConnectionActions();
-    return if (index < actions.len) .{ .action = actions[index] } else null;
+    return if (index < connection_actions.len) .{ .action = connection_actions[index] } else null;
 }
 
 /// Teams match by name or slug, and keep their order, as every fx menu
@@ -3018,6 +3014,8 @@ pub const Runtime = struct {
     api_key_returns_to_root: bool = false,
     api_key_target: ApiKeyTarget = .gateway,
     api_key_save: ApiKeySaveRuntime = .{},
+    /// The running save's `SavedApiKey.switch_generation`.
+    api_key_save_switch_generation: ?u64 = null,
     inventory_refresh_task: ?*InventoryRefreshTask = null,
     prompt_credential_refresh_task: ?*PromptCredentialRefreshTask = null,
     /// Refreshes a prompt stopped waiting for, still running. Each still saves
@@ -3088,7 +3086,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 46) {
+            if (@typeInfo(Self).@"struct".field_names.len != 47) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3124,6 +3122,7 @@ pub const Runtime = struct {
         storage.api_key_returns_to_root = false;
         storage.api_key_target = .gateway;
         storage.api_key_save = .{};
+        storage.api_key_save_switch_generation = null;
         storage.inventory_refresh_task = null;
         storage.prompt_credential_refresh_task = null;
         storage.abandoned_prompt_refreshes = .empty;
@@ -4166,8 +4165,9 @@ pub const Runtime = struct {
     /// Hands the entered key to a worker and pops the stage immediately. The key
     /// store write can block for seconds on a locked keychain, and the gateway
     /// check is a network round trip; neither may run on the event loop.
-    pub fn beginApiKeySave(self: *Self, alloc: Allocator) ApiKeySaveStart {
-        return self.beginApiKeySaveWithDeps(alloc, .{
+    /// `switch_generation` comes back in the saved result (`SavedApiKey`).
+    pub fn beginApiKeySave(self: *Self, alloc: Allocator, switch_generation: ?u64) ApiKeySaveStart {
+        const start = self.beginApiKeySaveWithDeps(alloc, .{
             .ctx = self,
             .target = self.api_key_target,
             .validator = self.api_key_validator,
@@ -4175,6 +4175,8 @@ pub const Runtime = struct {
             .store_gemini = storeGeminiSecret,
             .loader = loadRuntimeCredentialSource,
         });
+        if (start == .started) self.api_key_save_switch_generation = switch_generation;
+        return start;
     }
 
     fn beginApiKeySaveWithDeps(self: *Self, alloc: Allocator, deps: ApiKeySaveDeps) ApiKeySaveStart {
@@ -4208,6 +4210,8 @@ pub const Runtime = struct {
     /// keeps `selected_credential` off the worker.
     pub fn takeApiKeySaveResult(self: *Self, alloc: Allocator) ?ApiKeySaveResult {
         var outcome = self.api_key_save.take(alloc) orelse return null;
+        const switch_generation = self.api_key_save_switch_generation;
+        self.api_key_save_switch_generation = null;
         return switch (outcome) {
             .gateway_refused => .gateway_refused,
             .gateway_unavailable => .gateway_unavailable,
@@ -4219,13 +4223,19 @@ pub const Runtime = struct {
                 var owned = credential.*;
                 outcome = .reload_failed;
                 defer owned.deinit(alloc);
-                break :blk .{ .saved = self.adoptCredential(alloc, &owned) };
+                break :blk .{ .saved = .{
+                    .changed = self.adoptCredential(alloc, &owned),
+                    .switch_generation = switch_generation,
+                } };
             },
             .gemini_loaded => |*credential| blk: {
                 var owned = credential.*;
                 outcome = .gemini_reload_failed;
                 defer owned.deinit(alloc);
-                break :blk .{ .gemini_saved = self.adoptCredential(alloc, &owned) };
+                break :blk .{ .gemini_saved = .{
+                    .changed = self.adoptCredential(alloc, &owned),
+                    .switch_generation = switch_generation,
+                } };
             },
         };
     }
@@ -6976,13 +6986,16 @@ test "auth runtime saves and reloads through its injected secret store" {
     defer runtime.deinit(alloc);
 
     try enterTestApiKey(&runtime, alloc, "host-port-test-value");
-    try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySave(alloc));
+    const switch_generation: u64 = 7;
+    try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySave(alloc, switch_generation));
 
     const result = while (true) {
         if (runtime.takeApiKeySaveResult(alloc)) |value| break value;
     };
 
     try std.testing.expect(result == .saved);
+    try std.testing.expectEqual(@as(?u64, switch_generation), result.saved.switch_generation);
+    try std.testing.expectEqual(@as(?u64, null), runtime.api_key_save_switch_generation);
     try std.testing.expectEqual(@as(usize, 1), fixture.validate_calls);
     try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
     try std.testing.expectEqual(@as(usize, 1), fixture.load_calls);
@@ -6996,7 +7009,7 @@ test "an empty api key entry starts no save worker" {
     defer runtime.deinit(alloc);
 
     runtime.openApiKeyPicker(alloc);
-    try std.testing.expectEqual(ApiKeySaveStart.empty, runtime.beginApiKeySave(alloc));
+    try std.testing.expectEqual(ApiKeySaveStart.empty, runtime.beginApiKeySave(alloc, null));
     try std.testing.expect(!runtime.apiKeySaveInFlight());
 }
 
@@ -7102,12 +7115,12 @@ test "api key stage zeroes its allocation on every exit path" {
         defer outcome.deinit(alloc);
         runtime.exitApiKeyStage(alloc, .saved);
         const result: ApiKeySaveResult = switch (outcome) {
-            .loaded => .{ .saved = true },
+            .loaded => .{ .saved = .{ .changed = true } },
             .gateway_refused => .gateway_refused,
             .gateway_unavailable => .gateway_unavailable,
             .store_failed => .store_failed,
             .reload_failed => .reload_failed,
-            .gemini_loaded => .{ .gemini_saved = true },
+            .gemini_loaded => .{ .gemini_saved = .{ .changed = true } },
             .gemini_store_failed => .gemini_store_failed,
             .gemini_reload_failed => .gemini_reload_failed,
         };
@@ -7134,12 +7147,12 @@ test "api key stage zeroes its allocation on every exit path" {
         defer outcome.deinit(alloc);
         runtime.exitApiKeyStage(alloc, .saved);
         const result: ApiKeySaveResult = switch (outcome) {
-            .loaded => .{ .saved = true },
+            .loaded => .{ .saved = .{ .changed = true } },
             .gateway_refused => .gateway_refused,
             .gateway_unavailable => .gateway_unavailable,
             .store_failed => .store_failed,
             .reload_failed => .reload_failed,
-            .gemini_loaded => .{ .gemini_saved = true },
+            .gemini_loaded => .{ .gemini_saved = .{ .changed = true } },
             .gemini_store_failed => .gemini_store_failed,
             .gemini_reload_failed => .gemini_reload_failed,
         };
@@ -7166,12 +7179,12 @@ test "api key stage zeroes its allocation on every exit path" {
         defer outcome.deinit(alloc);
         runtime.exitApiKeyStage(alloc, .saved);
         const result: ApiKeySaveResult = switch (outcome) {
-            .loaded => .{ .saved = true },
+            .loaded => .{ .saved = .{ .changed = true } },
             .gateway_refused => .gateway_refused,
             .gateway_unavailable => .gateway_unavailable,
             .store_failed => .store_failed,
             .reload_failed => .reload_failed,
-            .gemini_loaded => .{ .gemini_saved = true },
+            .gemini_loaded => .{ .gemini_saved = .{ .changed = true } },
             .gemini_store_failed => .gemini_store_failed,
             .gemini_reload_failed => .gemini_reload_failed,
         };
@@ -7198,12 +7211,12 @@ test "api key stage zeroes its allocation on every exit path" {
         defer outcome.deinit(alloc);
         runtime.exitApiKeyStage(alloc, .saved);
         const result: ApiKeySaveResult = switch (outcome) {
-            .loaded => .{ .saved = true },
+            .loaded => .{ .saved = .{ .changed = true } },
             .gateway_refused => .gateway_refused,
             .gateway_unavailable => .gateway_unavailable,
             .store_failed => .store_failed,
             .reload_failed => .reload_failed,
-            .gemini_loaded => .{ .gemini_saved = true },
+            .gemini_loaded => .{ .gemini_saved = .{ .changed = true } },
             .gemini_store_failed => .gemini_store_failed,
             .gemini_reload_failed => .gemini_reload_failed,
         };
@@ -7230,12 +7243,12 @@ test "api key stage zeroes its allocation on every exit path" {
         defer outcome.deinit(alloc);
         runtime.exitApiKeyStage(alloc, .saved);
         const result: ApiKeySaveResult = switch (outcome) {
-            .loaded => .{ .saved = true },
+            .loaded => .{ .saved = .{ .changed = true } },
             .gateway_refused => .gateway_refused,
             .gateway_unavailable => .gateway_unavailable,
             .store_failed => .store_failed,
             .reload_failed => .reload_failed,
-            .gemini_loaded => .{ .gemini_saved = true },
+            .gemini_loaded => .{ .gemini_saved = .{ .changed = true } },
             .gemini_store_failed => .gemini_store_failed,
             .gemini_reload_failed => .gemini_reload_failed,
         };
@@ -7875,7 +7888,7 @@ test "google api key save stores off the event loop without gateway validation" 
     const result = while (true) {
         if (runtime.takeApiKeySaveResult(alloc)) |value| break value;
     };
-    try std.testing.expectEqual(ApiKeySaveResult{ .gemini_saved = true }, result);
+    try std.testing.expectEqual(ApiKeySaveResult{ .gemini_saved = .{ .changed = true } }, result);
     try std.testing.expectEqual(@as(usize, 0), fixture.validate_calls);
     try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
     try std.testing.expectEqual(credentials.Source.gemini_api_key, runtime.credentialSource().?);
@@ -7935,27 +7948,6 @@ test "reconcileAfterGoogleLogout clears active gemini_api_key credential" {
     const changed = try runtime.reconcileAfterGoogleLogout(alloc);
     try std.testing.expect(changed);
     try std.testing.expect(runtime.credentialSource() == null);
-}
-
-test "with experimental.google off, the provider stage and the connections list have no Google rows" {
-    experiments.forceForTest(.google, false);
-    defer experiments.forceForTest(.google, true);
-    var picker: Runtime = .{};
-    var view = picker.pickerView();
-    view.stage = .provider;
-    const expected = [_]model_provider.ProviderId{ .gateway, .codex, .grok };
-    try std.testing.expectEqual(expected.len, view.choiceCount());
-    for (expected, 0..) |id, index| {
-        try std.testing.expect((Choice{ .provider = id }).eql(view.choiceAt(index).?));
-    }
-    view.stage = .connections;
-    try std.testing.expect(view.choiceCount() > 0);
-    for (0..view.choiceCount()) |index| {
-        const choice = view.choiceAt(index).?;
-        try std.testing.expect(!choice.eql(.{ .action = .google_login }));
-        try std.testing.expect(!choice.eql(.{ .action = .gemini_api_key }));
-    }
-    try std.testing.expect(view.choiceAt(view.choiceCount()) == null);
 }
 
 test "auth provider stage lists Vercel, Google, Codex, then Grok" {
