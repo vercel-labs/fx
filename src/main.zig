@@ -17521,6 +17521,11 @@ fn deinitTestAgentParts(alloc: Allocator, agent: *agents.Agent) void {
 /// Adds `id` to the model catalog with low and high effort, and marks the
 /// catalog ready.
 fn addTestCatalogModel(app: *App, id_text: []const u8) !void {
+    return addTestCatalogModelWithLevels(app, id_text, &.{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") });
+}
+
+/// Adds `id` to the model catalog with `levels`, and marks the catalog ready.
+fn addTestCatalogModelWithLevels(app: *App, id_text: []const u8, levels: []const types.ReasoningEffort) !void {
     const cache_alloc = std.heap.c_allocator;
     const id = try cache_alloc.dupe(u8, id_text);
     errdefer cache_alloc.free(id);
@@ -17528,8 +17533,7 @@ fn addTestCatalogModel(app: *App, id_text: []const u8) !void {
     errdefer cache_alloc.free(model_type);
     var efforts: std.ArrayList(types.ReasoningEffort) = .empty;
     errdefer efforts.deinit(cache_alloc);
-    try efforts.append(cache_alloc, types.ReasoningEffort.literal("low"));
-    try efforts.append(cache_alloc, types.ReasoningEffort.literal("high"));
+    try efforts.appendSlice(cache_alloc, levels);
     try app.model_cache.catalog.append(cache_alloc, .{
         .id = id,
         .model_type = model_type,
@@ -17537,6 +17541,56 @@ fn addTestCatalogModel(app: *App, id_text: []const u8) !void {
         .reasoning_efforts = efforts,
     });
     app.model_cache.state = .ready;
+}
+
+const standing_pick_model = "acme/unlisted-model";
+
+/// Main's pick of `standing_pick_model`, which no catalog entry lists, at high
+/// effort with the effort standing: a typed `/model <id> high` when the model
+/// list was not read (`setting_change.PickedModel.effort_stands`).
+fn submitStandingPick(app: *App) !void {
+    try @import("core/session/session_commands.zig").Commands(App).selectPickFrom(app, &app.main_agent, .{
+        .model = standing_pick_model,
+        .fast_mode = false,
+        .ultrafast_mode = false,
+        .effort_stands = true,
+    }, model_capabilities.resolveForApp(App, app, standing_pick_model), types.ReasoningEffort.literal("high"));
+}
+
+test "a pick whose effort stands asks the ConfigChange hook, and a refusal keeps the model and the effort" {
+    var fixture: HookHeldFixture = undefined;
+    try fixture.init(std.testing.allocator, hookHeldConfigChange(.deny));
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const effort_before = app.main_agent.effort;
+
+    try submitStandingPick(app);
+    try std.testing.expect(app.hook_gate.pending != null);
+    try fixture.answer(.deny);
+
+    try std.testing.expect(app.hook_gate.pending == null);
+    try std.testing.expectEqualStrings(fixture.main_model_before, provider_runtime.modelOf(app, &app.main_agent));
+    try std.testing.expectEqualStrings(effort_before.label(), app.main_agent.effort.label());
+}
+
+test "a pick whose effort stands keeps its level, and requests fit it once the catalog lists the model" {
+    var fixture: HookHeldFixture = undefined;
+    try fixture.init(std.testing.allocator, hookHeldConfigChange(.allow));
+    defer fixture.deinit();
+    const app = &fixture.app;
+
+    try submitStandingPick(app);
+    try std.testing.expect(app.hook_gate.pending != null);
+    try fixture.answer(.allow);
+    try std.testing.expectEqualStrings(standing_pick_model, provider_runtime.modelOf(app, &app.main_agent));
+    try std.testing.expectEqualStrings("high", app.main_agent.effort.label());
+
+    // The catalog lists the model later, without high: the saved level stays,
+    // and a request sends the level it fits to, as for a saved effort.
+    try addTestCatalogModelWithLevels(app, standing_pick_model, &.{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("medium") });
+    const capabilities = app.resolvedModelCapabilitiesOf(&app.main_agent, standing_pick_model);
+    try std.testing.expectEqualStrings("high", app.main_agent.effort.label());
+    try std.testing.expectEqualStrings("medium", model_capabilities.effectiveEffort(capabilities, app.main_agent.effort).label());
 }
 
 const HookHeldMeanwhile = enum { sign_in_opens, newer_card_picker, newer_ctrl_p, subagent_closes };
