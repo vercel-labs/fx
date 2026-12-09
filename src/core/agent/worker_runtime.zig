@@ -392,6 +392,17 @@ pub const ResumedTurn = struct {
     source_presented: bool = false,
 };
 
+/// The prompts the person typed that wait in a worker's queue and have not started: the ones the session log keeps,
+/// which come back with the session, and the ones it does not.
+pub const PendingUserPrompts = struct {
+    recorded: usize = 0,
+    unrecorded: usize = 0,
+
+    pub fn total(self: PendingUserPrompts) usize {
+        return self.recorded + self.unrecorded;
+    }
+};
+
 pub const QueuedPrompt = struct {
     turn_id: u64 = 0,
     input_id: ?u64 = null,
@@ -3893,15 +3904,25 @@ pub const WorkerRuntime = struct {
         self.accepted_input_hooks = hooks;
     }
 
-    pub fn countPendingAcceptedUserPrompts(self: *WorkerRuntime) usize {
-        if (comptime !runtime_profile.host.durable_sessions) return 0;
+    /// The prompts the person typed that wait in this worker's queue and have not started
+    /// (`pendingUserPromptsIn`).
+    pub fn countPendingUserPrompts(self: *WorkerRuntime) PendingUserPrompts {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        var count: usize = 0;
-        for (self.queued_prompts.items) |queued| {
-            if (queued.author == .user and queued.input_id != null) count += 1;
+        return pendingUserPromptsIn(self.queued_prompts.items, runtime_profile.host.durable_sessions);
+    }
+
+    /// The prompts in `queued` that the person typed and that have not started, by whether the session log keeps
+    /// them: a kept one (`input_id`) comes back with the session, and the rest, from an unsaved session or a
+    /// failed write of the accepted input, leave with the queue. Without `durable` sessions none is kept. A resumed
+    /// turn's continuation is not one the person typed now.
+    fn pendingUserPromptsIn(queued: []const QueuedPrompt, comptime durable: bool) PendingUserPrompts {
+        var counts: PendingUserPrompts = .{};
+        for (queued) |prompt| {
+            if (!typedByUser(prompt) or prompt.resumed.checkpoint != null or prompt.resumed.request != null) continue;
+            if (durable and prompt.input_id != null) counts.recorded += 1 else counts.unrecorded += 1;
         }
-        return count;
+        return counts;
     }
 
     /// Whether every queued item comes back after an upgrade's restart: a
@@ -14313,4 +14334,39 @@ test "a one-thread wait inside its own pulse ends at once as a cancel" {
     try std.testing.expectError(error.Timeout, runtime.waitThroughPulse(oneMillisecond()));
     try std.testing.expectEqual(@as(usize, 1), host.runs);
     try std.testing.expectError(error.Canceled, host.nested.?);
+}
+
+test "the pending user prompts count each typed prompt that has not started, kept in the log or not" {
+    const Make = struct {
+        fn prompt(input_id: ?u64, author: MessageAuthor, resumed: bool) QueuedPrompt {
+            var queued: QueuedPrompt = .{
+                .input_id = input_id,
+                .author = author,
+                .prompt = @constCast("queued"),
+                .images = &.{},
+                .model = @constCast("m"),
+                .api_key = @constCast("k"),
+                .permission_mode = .auto,
+                .history = &.{},
+                .grants = &.{},
+            };
+            if (resumed) queued.resumed.request = .{};
+            return queued;
+        }
+    };
+    const queued = [_]QueuedPrompt{
+        Make.prompt(5, .user, false),
+        Make.prompt(null, .user, false),
+        Make.prompt(null, .user, false),
+        // Another agent's message and a resumed turn's continuation are not the person's new prompts.
+        Make.prompt(null, .child, false),
+        Make.prompt(6, .user, true),
+    };
+    const durable = WorkerRuntime.pendingUserPromptsIn(&queued, true);
+    try std.testing.expectEqual(@as(usize, 1), durable.recorded);
+    try std.testing.expectEqual(@as(usize, 2), durable.unrecorded);
+    // fx-term.wasm keeps no session, so every one of them leaves with the queue.
+    const not_durable = WorkerRuntime.pendingUserPromptsIn(&queued, false);
+    try std.testing.expectEqual(@as(usize, 0), not_durable.recorded);
+    try std.testing.expectEqual(@as(usize, 3), not_durable.unrecorded);
 }

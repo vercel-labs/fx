@@ -4425,7 +4425,7 @@ pub fn Runtime(comptime App: type) type {
         /// when it is the first row (`tests/tla/agents_menu/spec/AgentsMenu.tla`
         /// CloseShowsRowAbove). Then stops and drops every subagent in the
         /// tree, each before the agent that started it. The instance's own
-        /// turn is cancelled; its teardown is the caller's. Returns the prompts the tree's subagents dropped before
+        /// worker is stopped, so it starts no queued prompt; its teardown is the caller's. Returns the prompts the tree's subagents dropped before
         /// they started, which the caller counts in its one notice.
         fn closeTree(app: *App, root: *AppAgent, hosted: ?*ChildAgent, next: ?*ChildAgent, label: []const u8) !DroppedPrompts {
             var tree: std.ArrayList(*ChildAgent) = .empty;
@@ -4442,7 +4442,11 @@ pub fn Runtime(comptime App: type) type {
             // owes a report into the tree.
             const root_host: ?*subagent_tool_host.Runtime = if (comptime agents.hasAgentField(App, "session_persistence")) root.session_persistence.subagent_host else null;
             stopSet(app, tree.items, root_host);
-            root.worker.requestCancel();
+            // A stop, not only a cancel: a cancelled worker goes on to its next
+            // queued prompt, which would start before the close counts it
+            // (`dropPrompts`, `tests/tla/submit_gate/SubmitGate.tla`
+            // NoSilentDrop, `mutant-close-cancels-only`).
+            root.worker.requestShutdown();
             debug_trace.eventf("host", "instance_closed", .{}, "agent={s} subagents={d}", .{ label, tree.items.len });
             return dropSet(app, tree.items);
         }
@@ -4501,15 +4505,16 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// Drops the prompts `agent` waited to send, which its worker never had, and counts the ones its worker
-        /// had queued and not started, which leave with it. Call once its worker was told to stop: a stopped worker
+        /// Drops the prompts `agent` waited to send, which its worker never had, and counts the ones the person
+        /// typed that its worker had queued and not started, which leave with it, whether its session log kept
+        /// them or not. Call once its worker was told to stop: a stopped worker
         /// starts no queued prompt, so none it counts starts after. The close or the switch that drops it says so
         /// once, for every agent it drops (R3.8). At exit, `discardChildSubmissions` counts the first kind for the
         /// exit line instead.
         fn dropPrompts(app: *App, agent: *AppAgent) DroppedPrompts {
             return .{
                 .unsent = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed"),
-                .queued = agent.worker.countPendingAcceptedUserPrompts(),
+                .queued = agent.worker.countPendingUserPrompts().total(),
             };
         }
 

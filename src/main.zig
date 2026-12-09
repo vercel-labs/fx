@@ -7907,9 +7907,11 @@ test "a hidden instance's prompt that the off-screen pass moved on is counted on
 }
 
 /// Accepted-input hooks for a test worker: each prompt the worker takes is kept in the session log, as a real
-/// session's hooks do, so it counts as a queued prompt the person sent.
+/// session's hooks do, so it counts as a queued prompt the person sent. With `fails`, each write fails, as a full
+/// disk does, so the worker queues the prompt with no record.
 const TestAcceptedInput = struct {
     next_id: u64 = 100,
+    fails: bool = false,
 
     fn hooks(self: *TestAcceptedInput) worker_runtime.AcceptedInputHooks {
         return .{ .ctx = self, .record_accepted = recordAccepted, .record_withdrawn = recordWithdrawn };
@@ -7917,6 +7919,7 @@ const TestAcceptedInput = struct {
 
     fn recordAccepted(ctx: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
         const self: *TestAcceptedInput = @ptrCast(@alignCast(ctx));
+        if (self.fails) return null;
         self.next_id += 1;
         return self.next_id;
     }
@@ -8060,13 +8063,14 @@ fn joinedLines(alloc: Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-/// Gives `agent`'s worker `count` prompts the person sent that wait behind its turn, each kept in the session log.
-fn giveTestQueuedPrompts(agent: *agents.Agent, count: usize) !void {
+/// Gives `agent`'s worker `count` prompts the person sent that wait behind its turn, each kept in the session log
+/// when `recorded`. An unsaved session, or a failed write of the accepted input, queues them with no record.
+fn giveTestQueuedPrompts(agent: *agents.Agent, count: usize, recorded: bool) !void {
     const alloc = std.heap.c_allocator;
     for (0..count) |index| {
         try agent.worker.admitInteractivePrompt(alloc, .{
             .turn_id = 10 + index,
-            .input_id = 10 + index,
+            .input_id = if (recorded) 10 + index else null,
             .author = .user,
             .prompt = try alloc.dupe(u8, "queued"),
             .images = &.{},
@@ -8079,6 +8083,79 @@ fn giveTestQueuedPrompts(agent: *agents.Agent, count: usize) !void {
     }
 }
 
+test "closing an instance counts the queued prompts its session could not save" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    // An unsaved session queues the person's prompts with no record.
+    try giveTestQueuedPrompts(&second.agent, 2, false);
+
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
+}
+
+test "closing an instance counts the queued prompts whose accepted-input write failed" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    defer app.model_cache.deinit();
+    // A credential that serves every provider, so the hidden instance's passed check holds off screen.
+    app.auth.auth_mode = .host_managed;
+    // A catalog fetched just now for this access, so queuing the prompt starts no fetch: a unit test has no network.
+    app.model_cache.state = .ready;
+    app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+    app.model_cache.last_attempt_ms = model_catalog.clockMs();
+    const second = try addTestInstanceAgent(&app, "second");
+    var accepted: TestAcceptedInput = .{ .fails = true };
+    second.agent.worker.setAcceptedInputHooks(accepted.hooks());
+    try giveTestAdmittedPrompt(alloc, &second.agent, 1);
+    try second.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
+
+    try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
+    try std.testing.expectEqual(@as(usize, 2), second.agent.worker.queued_prompts.items.len);
+    for (second.agent.worker.queued_prompts.items) |queued| try std.testing.expectEqual(@as(?u64, null), queued.input_id);
+
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
+}
+
+test "/new says which of the main agent's queued prompts come back and which were not saved, in one notice" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    try app.shell.enableShadowVt(alloc);
+    const subagent = try addTestChildAgent(&app, "alpha");
+    try giveTestQueuedPrompts(&subagent.agent, 1, true);
+    try giveTestUnsentPrompts(alloc, &app.main_agent, 0);
+    try giveTestQueuedPrompts(&app.main_agent, 1, true);
+    try giveTestQueuedPrompts(&app.main_agent, 2, false);
+
+    try app.newSession(app.screenAgent());
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: Your last prompt had not started, so it was not sent. " ++
+        "1 queued prompt was not sent. It comes back when you reopen this session. " ++
+        "2 queued prompts were not saved, so they were not sent. " ++
+        "1 queued subagent prompt was not sent.") != null);
+}
+
 test "closing an instance says in one notice how many of its prompts had not started and how many its worker had queued" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -8087,7 +8164,7 @@ test "closing an instance says in one notice how many of its prompts had not sta
     defer deinitClosingApp(&app);
     const second = try addTestInstanceAgent(&app, "second");
     try giveTestUnsentPrompts(alloc, &second.agent, 0);
-    try giveTestQueuedPrompts(&second.agent, 2);
+    try giveTestQueuedPrompts(&second.agent, 2, true);
 
     try App.AgentsAppRuntime.closeInstance(&app, second);
 
@@ -8108,7 +8185,7 @@ test "closing the first instance says how many prompts its worker had queued" {
     var app = closingAppForTest(alloc, sink);
     defer deinitClosingApp(&app);
     _ = try addTestInstanceAgent(&app, "second");
-    try giveTestQueuedPrompts(&app.main_agent, 1);
+    try giveTestQueuedPrompts(&app.main_agent, 1, true);
 
     try App.AgentsAppRuntime.closeFirstInstance(&app);
 
@@ -8127,7 +8204,7 @@ test "a batch close of subagents says once how many prompts the whole batch drop
     const beta = try addTestChildAgent(&app, "beta");
     try giveTestUnsentPrompts(alloc, &alpha.agent, 0);
     try giveTestUnsentPrompts(alloc, &beta.agent, 1);
-    try giveTestQueuedPrompts(&alpha.agent, 1);
+    try giveTestQueuedPrompts(&alpha.agent, 1, true);
 
     // The parent's `close` of both, in one call, leaves both ids with its host. Only the fields that path reads
     // are set.
@@ -8164,7 +8241,7 @@ test "/new says in the new session how many prompts its subagents' workers had q
     defer deinitClosingApp(&app);
     try app.shell.enableShadowVt(alloc);
     const subagent = try addTestChildAgent(&app, "alpha");
-    try giveTestQueuedPrompts(&subagent.agent, 2);
+    try giveTestQueuedPrompts(&subagent.agent, 2, true);
 
     try app.newSession(app.screenAgent());
 
@@ -8183,10 +8260,10 @@ test "/new says in one notice the prompts that had not started, the root's queue
     var app = closingAppForTest(alloc, sink);
     defer deinitClosingApp(&app);
     try app.shell.enableShadowVt(alloc);
-    try giveTestQueuedPrompts(&app.main_agent, 2);
+    try giveTestQueuedPrompts(&app.main_agent, 2, true);
     const subagent = try addTestChildAgent(&app, "alpha");
     try giveTestUnsentPrompts(alloc, &subagent.agent, 0);
-    try giveTestQueuedPrompts(&subagent.agent, 1);
+    try giveTestQueuedPrompts(&subagent.agent, 1, true);
 
     try app.newSession(app.screenAgent());
 
@@ -8203,7 +8280,7 @@ test "/new with only the root's queued prompts says they come back" {
     var app = closingAppForTest(alloc, sink);
     defer deinitClosingApp(&app);
     try app.shell.enableShadowVt(alloc);
-    try giveTestQueuedPrompts(&app.main_agent, 1);
+    try giveTestQueuedPrompts(&app.main_agent, 1, true);
 
     try app.newSession(app.screenAgent());
 
@@ -8251,7 +8328,7 @@ test "a batch close says the exact total of the prompts it dropped when an alloc
         const beta_id = try std.testing.allocator.dupe(u8, beta.id);
         defer std.testing.allocator.free(beta_id);
         try giveTestUnsentPrompts(alloc, &alpha.agent, 0);
-        try giveTestQueuedPrompts(&alpha.agent, 1);
+        try giveTestQueuedPrompts(&alpha.agent, 1, true);
         try giveTestUnsentPrompts(alloc, &beta.agent, 1);
         // An agent that a failure left open keeps its prompts, which the app's teardown frees as here.
         defer _ = App.AgentsAppRuntime.discardChildSubmissions(&app);

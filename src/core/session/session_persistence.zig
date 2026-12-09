@@ -2044,6 +2044,10 @@ pub const Persistence = struct {
     /// How many accepted user prompts stayed queued in the previous session
     /// across `/new` or session switch, for its notice in the opened session.
     switch_kept_queued_prompts: usize = 0,
+    /// How many prompts the person typed were queued and not started with no
+    /// record in the previous session's log, from an unsaved session or a
+    /// failed write, which the switch drops for good, for the same notice.
+    switch_unsaved_queued_prompts: usize = 0,
     /// How many prompts that had not started the last switch dropped, which
     /// no session log keeps, for its notice in the opened session.
     switch_dropped_unstarted_prompts: usize = 0,
@@ -2100,7 +2104,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 51) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 52) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2133,6 +2137,7 @@ pub const Persistence = struct {
         storage.fork_menu = .{};
         storage.switch_stopped_tasks = 0;
         storage.switch_kept_queued_prompts = 0;
+        storage.switch_unsaved_queued_prompts = 0;
         storage.switch_dropped_unstarted_prompts = 0;
         storage.switch_dropped_queued_prompts = 0;
         storage.switch_deferred_save_failure = null;
