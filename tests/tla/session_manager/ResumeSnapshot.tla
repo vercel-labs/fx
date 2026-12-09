@@ -16,6 +16,11 @@
 (* the reader's answer is the whole log's scan (`fold.zig` and            *)
 (* `session_adapter.zig` `PendingInputsReader` property tests).           *)
 (*                                                                         *)
+(* An open for writing counts what an older fx's newest snapshot lacks    *)
+(* from the lines before it, then writes the state it opened as a         *)
+(* snapshot, once, so the next open counts nothing (D114, `session.zig`   *)
+(* `openResume`, its property tests).                                     *)
+(*                                                                         *)
 (* Design: system-design.md "Fold".                                       *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
@@ -58,24 +63,29 @@ Strip(l) ==
     ELSE IF Head(l).k \in {"snap", "oldsnap"} THEN Strip(Tail(l))
          ELSE <<Head(l)>> \o Strip(Tail(l))
 
-VARIABLES log
-vars == <<log>>
+\* `down`: the log takes no more lines, as after a failed write that
+\* fails the session.
+VARIABLES log, down
+vars == <<log, down>>
 
-Init == log = <<>>
+Init == log = <<>> /\ down = FALSE
 
 Set(v) ==
     /\ Len(log) < MaxLen
     /\ log' = Append(log, Entry("set", v, Empty))
+    /\ UNCHANGED down
 
 Start ==
     /\ Len(log) < MaxLen
     /\ ~Full(log).open
     /\ log' = Append(log, Entry("start", NoVal, Empty))
+    /\ UNCHANGED down
 
 Commit ==
     /\ Len(log) < MaxLen
     /\ Full(log).open
     /\ log' = Append(log, Entry("commit", NoVal, Empty))
+    /\ UNCHANGED down
 
 \* Every id the log accepted, and every id it settled: what a scan of the
 \* whole log reads.
@@ -89,22 +99,54 @@ Accept(i) ==
     /\ i \notin Accepted(log)
     /\ \A j \in Accepted(log) : j < i
     /\ log' = Append(log, Entry("accept", i, Empty))
+    /\ UNCHANGED down
 
 Settle(i) ==
     /\ Len(log) < MaxLen
     /\ i \in Accepted(log)
     /\ log' = Append(log, Entry("settle", i, Empty))
+    /\ UNCHANGED down
 
 \* The manager writes a snapshot of the state folded so far. Snapshots
 \* may land anywhere, including inside an open turn.
 Snapshot ==
     /\ Len(log) < MaxLen
     /\ log' = Append(log, Entry("snap", NoVal, Full(log)))
+    /\ UNCHANGED down
+
+\* The newest snapshot lacks the open inputs, which an open counts again.
+Lacks(l) == LastSnap(l) # 0 /\ ~l[LastSnap(l)].st.known
+
+\* What open(.resume) for writing computes: the newest snapshot, with the
+\* inputs it lacks counted from the lines up to it, then the tail.
+Opened(l) ==
+    LET j == LastSnap(l)
+        st == IF j = 0 THEN Empty
+              ELSE IF l[j].st.known THEN l[j].st
+              ELSE [l[j].st EXCEPT !.inputs = Scan(SubSeq(l, 1, j)), !.known = TRUE]
+    IN IF j = 0 THEN Full(l) ELSE FoldFrom(l, j + 1, st)
+
+\* An open for writing whose newest snapshot lacks what it counted writes
+\* the state it opened as a snapshot (D114).
+Open ==
+    /\ Len(log) < MaxLen
+    /\ Lacks(log)
+    /\ log' = Append(log, Entry("snap", NoVal, Opened(log)))
+    /\ UNCHANGED down
+
+\* The open's snapshot write fails: a full disk, a quota, an I/O error.
+\* The log is cut back to where the write began and stays up, so the open
+\* goes on with what it counted and the next open writes it (D114).
+OpenWriteFails ==
+    /\ Lacks(log)
+    /\ log' = log
+    /\ down' = FALSE
 
 \* An older fx's snapshot: everything but the open inputs.
 OldSnapshot ==
     /\ Len(log) < MaxLen
     /\ log' = Append(log, Entry("oldsnap", NoVal, [Full(log) EXCEPT !.inputs = {}, !.known = FALSE]))
+    /\ UNCHANGED down
 
 Next ==
     \/ \E v \in Vals : Set(v)
@@ -113,6 +155,8 @@ Next ==
     \/ \E i \in Ids : Accept(i) \/ Settle(i)
     \/ Snapshot
     \/ OldSnapshot
+    \/ Open
+    \/ OpenWriteFails
 
 Spec == Init /\ [][Next]_vars
 
@@ -137,4 +181,15 @@ PendingInputsAreTheScan == Pending(log) = Scan(log)
 FullReplayKnowsInputs == Full(log).known
 
 SnapshotsAreIgnorable == Full(Strip(log)) = Full(log)
+
+\* An open for writing gets the state of a full replay, open inputs too.
+OpenEqualsFullReplay == Opened(log) = Full(log)
+
+\* The snapshot an open writes leaves nothing for the next open to count.
+UpgradesOnce == [][Open => ~Lacks(log')]_vars
+
+\* A failed snapshot write neither fails the open nor leaves a torn line
+\* that a later line lands after.
+FailedWriteKeepsOpen == ~down
+NoTornLineBeforeAnother == \A i \in 1..(Len(log) - 1) : log[i].k # "torn"
 =============================================================================

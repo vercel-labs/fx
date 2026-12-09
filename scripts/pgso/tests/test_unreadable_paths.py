@@ -2750,7 +2750,39 @@ class UnreadablePathTests(unittest.TestCase):
     }
 
     @staticmethod
-    def bare_resolves() -> set[tuple[str, str, str]]:
+    def own_file_path(tree):
+        """A test of whether an AST node is `Path(__file__)`: a call of
+        pathlib.Path, by any name the imports of `tree` bind to it (`import
+        pathlib [as p]` and `p.Path`, or `from pathlib import Path [as P]`),
+        with `__file__` as its only argument. That names the module's own
+        file, which Python has just read, so its resolve() cannot loop."""
+        import ast
+
+        modules: set[str] = set()
+        classes: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules.update(alias.asname or alias.name for alias in node.names if alias.name == "pathlib")
+            elif isinstance(node, ast.ImportFrom) and node.module == "pathlib" and not node.level:
+                classes.update(alias.asname or alias.name for alias in node.names if alias.name == "Path")
+
+        def test(node) -> bool:
+            if not (isinstance(node, ast.Call) and not node.keywords and len(node.args) == 1):
+                return False
+            argument, function = node.args[0], node.func
+            if not (isinstance(argument, ast.Name) and argument.id == "__file__"):
+                return False
+            if isinstance(function, ast.Name):
+                return function.id in classes
+            return (
+                isinstance(function, ast.Attribute) and function.attr == "Path"
+                and isinstance(function.value, ast.Name) and function.value.id in modules
+            )
+
+        return test
+
+    @classmethod
+    def bare_resolves(cls) -> set[tuple[str, str, str]]:
         """Each Path.resolve() call in scripts/pgso outside the tests, as
         (file, enclosing function, call), but those of __file__."""
         import ast
@@ -2758,13 +2790,13 @@ class UnreadablePathTests(unittest.TestCase):
         found = set()
         for module in sorted(pathlib.Path(pgso_main.__file__).parent.glob("*.py")):
             tree = ast.parse(module.read_text(encoding="utf-8"))
+            own_file = cls.own_file_path(tree)
             for function in [None, *[node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]]:
                 body = tree if function is None else function
                 for node in ast.walk(body):
                     if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "resolve" and not node.args):
                         continue
-                    receiver = ast.unparse(node.func.value)
-                    if receiver == "pathlib.Path(__file__)":
+                    if own_file(node.func.value):
                         continue
                     found.add((module.name, "<module>" if function is None else function.name, ast.unparse(node)))
         # A call inside a function is also seen at module level; keep the
@@ -2900,22 +2932,24 @@ class UnreadablePathTests(unittest.TestCase):
     # The deep review of #5012, FOLLOW-UP 3: the remaining bare file calls in
     # these modules were a raw OSError, now each names its file.
 
-    @staticmethod
-    def bare_file_calls_in(source: str) -> list[str]:
+    @classmethod
+    def bare_file_calls_in(cls, source: str) -> list[str]:
         """Each Path mkdir, unlink, read_text, read_bytes, write_text,
-        write_bytes, open and rename, each Path.replace(target), each
-        Path.resolve(), each open(), os.replace(), os.rename() and
+        write_bytes, open, rename and is_symlink, each Path.replace(target),
+        each Path.resolve(), each open(), os.replace(), os.rename() and
         os.symlink(), each sha256_file and each stat().st_size anywhere in
         `source` that no handler of OSError around it in its own function
         guards, as `<function>: <call>`. A `with contextlib.suppress(OSError)`
         block counts as such a handler. PipelinePaths.open opens no file. A
         replace with one positional argument and no keywords is
         Path.replace: str.replace takes two or three, and dataclasses.replace
-        takes keywords. `pathlib.Path(__file__).resolve()` names the
-        module's own file, which Python has just read."""
+        takes keywords. `Path(__file__).resolve()` (own_file_path) names
+        the module's own file, which Python has just read."""
         import ast
 
-        methods = ("mkdir", "unlink", "read_text", "read_bytes", "write_text", "write_bytes", "open", "rename")
+        methods = ("mkdir", "unlink", "read_text", "read_bytes", "write_text", "write_bytes", "open", "rename", "is_symlink")
+        tree = ast.parse(source)
+        own_file = cls.own_file_path(tree)
 
         def is_file_call(call: ast.Call) -> bool:
             function = call.func
@@ -2931,7 +2965,7 @@ class UnreadablePathTests(unittest.TestCase):
             if function.attr == "replace":
                 return len(call.args) == 1 and not call.keywords
             if function.attr == "resolve":
-                return not call.args and ast.unparse(receiver) != "pathlib.Path(__file__)"
+                return not call.args and not own_file(receiver)
             return function.attr in methods
 
         catching = ("OSError", "PermissionError", "Exception", "BaseException")
@@ -2979,12 +3013,13 @@ class UnreadablePathTests(unittest.TestCase):
             for child in ast.iter_child_nodes(node):
                 visit(child, guarded, function)
 
-        for node in ast.parse(source).body:
+        for node in tree.body:
             visit(node, False, "<module>")
         return found
 
     def test_the_scan_finds_each_kind_of_bare_file_call(self) -> None:
         source = "\n".join([
+            "import pathlib",
             "def f(path, other):",
             "    path.open('rb')",
             "    path.rename(other)",
@@ -3007,14 +3042,53 @@ class UnreadablePathTests(unittest.TestCase):
             "        path.unlink()",
             "    with contextlib.suppress(ValueError):",
             "        path.read_text()",
+            "    path.is_symlink()",
         ])
         self.assertEqual(
             [
                 "f: path.open('rb')", "f: path.rename(other)", "f: os.replace(path, other)", "f: open(path)",
                 "f: path.replace(other)", "f: os.symlink(path, other)", "f: path.resolve()", "f: path.read_text()",
+                "f: path.is_symlink()",
             ],
             self.bare_file_calls_in(source),
         )
+
+    def test_the_scan_knows_the_modules_own_file_by_its_meaning(self) -> None:
+        # The #5081 gate: only the text `pathlib.Path(__file__)` was taken
+        # as the module's own file, so `from pathlib import Path` and
+        # `Path(__file__).resolve()` was flagged.
+        import ast
+
+        for imports, call, own in (
+            ("import pathlib", "pathlib.Path(__file__).resolve()", True),
+            ("from pathlib import Path", "Path(__file__).resolve()", True),
+            ("from pathlib import Path as P", "P(__file__).resolve()", True),
+            ("import pathlib as pl", "pl.Path(__file__).resolve()", True),
+            ("from pathlib import Path", "Path(other).resolve()", False),
+            ("from pathlib import Path", "Path(__file__, 'x').resolve()", False),
+            ("from pathlib import Path", "Path(__file__).parent.resolve()", False),
+            ("import pathlib", "Path(__file__).resolve()", False),
+            ("from other import Path", "Path(__file__).resolve()", False),
+            ("from pathlib import PurePath as Path", "Path(__file__).resolve()", False),
+        ):
+            source = f"{imports}\ndef f(other):\n    {call}\n"
+            with self.subTest(imports=imports, call=call):
+                self.assertEqual([] if own else [f"f: {call}"], self.bare_file_calls_in(source))
+                tree = ast.parse(source)
+                resolve = next(node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "resolve")
+                self.assertEqual(own, self.own_file_path(tree)(resolve.func.value))
+
+    # The bare is_symlink() calls that stay, with why each cannot give a raw
+    # OSError to the user.
+    KEPT_LINK_CHECKS = {
+        # Its parent is /tmp, checked on the line before.
+        ("corpus.py", "_cleanup_tmux: tmux_dir.is_symlink()"),
+        # Their only caller, _artifact_document_paths, names any OSError:
+        # "could not read shard artifacts under <root>: ...".
+        ("distributed.py", "_root_document: direct.is_symlink()"),
+        ("distributed.py", "_artifact_documents_under: entry.is_symlink()"),
+        ("distributed.py", "_artifact_documents_under: directory.is_symlink()"),
+    }
 
     def test_no_bare_file_call_is_left_in_the_reviewed_modules(self) -> None:
         # Every PGSO module but model.py, which holds the raw calls that its
@@ -3025,9 +3099,14 @@ class UnreadablePathTests(unittest.TestCase):
         modules = sorted(path.name for path in folder.glob("*.py") if path.name != "model.py")
         for expected in ("__main__.py", "toolchain.py", "unit_tests.py", "platforms.py", "profile_supplement.py", "repository_copy.py"):
             self.assertIn(expected, modules)
+        kept = set()
         for module in modules:
             with self.subTest(module=module):
-                self.assertEqual([], self.bare_file_calls_in((folder / module).read_text(encoding="utf-8")))
+                found = self.bare_file_calls_in((folder / module).read_text(encoding="utf-8"))
+                kept.update((module, call) for call in found if (module, call) in self.KEPT_LINK_CHECKS)
+                self.assertEqual([], [call for call in found if (module, call) not in self.KEPT_LINK_CHECKS])
+        # Each kept call is still there, so the list cannot go stale.
+        self.assertEqual(self.KEPT_LINK_CHECKS, kept)
 
     def refused_and_locked(self, path: pathlib.Path):
         """The ways `path` cannot be read, each as a name and a function that
@@ -3298,6 +3377,73 @@ class UnreadablePathTests(unittest.TestCase):
                     snapshot.chmod(0o755)
                 self.assertEqual(f"could not remove the snapshot's a.txt: {placed}: Permission denied", str(raised.exception))
                 self.assertEqual("old", placed.read_text(encoding="utf-8"))
+
+    def test_an_output_folder_that_cannot_be_checked_for_a_link_is_named(self) -> None:
+        # The #5081 gate: (source / entry).is_symlink() in _link_outputs was a
+        # raw PermissionError on 3.12 and 3.13 in an output folder that can be
+        # listed but not searched; on 3.14 it said False.
+        repo = self.root / "repo"
+        outputs = repo / "zig-out"
+        lib = outputs / "lib"
+        (lib / "sub").mkdir(parents=True)
+        (lib / "file").write_bytes(b"x")
+        snapshot = self.root / "snapshot"
+        # A real folder there, so the walk goes into lib.
+        (snapshot / "zig-out" / "lib").mkdir(parents=True)
+        message = f"could not read build outputs under {outputs}: {lib / 'sub'}: Permission denied"
+        with self.subTest(case="a refused lstat"):
+            with denied("lstat", lib / "sub"), self.assertRaises(PgsoError) as raised:
+                repository_copy._link_outputs(repo, snapshot, "zig-out", set())
+            self.assertEqual(message, str(raised.exception))
+        for leftover in (snapshot / "zig-out" / "lib").iterdir():
+            leftover.unlink()
+        lib.chmod(0o444)
+        try:
+            if mode_holds(lambda: (lib / "file").lstat()):
+                with self.subTest(case="a folder at 444"):
+                    with self.assertRaises(PgsoError) as raised:
+                        repository_copy._link_outputs(repo, snapshot, "zig-out", set())
+                    self.assertEqual(message, str(raised.exception))
+        finally:
+            lib.chmod(0o755)
+        for leftover in (snapshot / "zig-out" / "lib").iterdir():
+            leftover.unlink()
+        with self.subTest(case="a folder that can be searched"):
+            repository_copy._link_outputs(repo, snapshot, "zig-out", set())
+            self.assertEqual(lib / "sub", (snapshot / "zig-out" / "lib" / "sub").readlink())
+
+    def test_a_snapshot_folder_that_cannot_be_checked_is_named(self) -> None:
+        # The same is_symlink() and is_dir() check in _snapshot_folder: raw on
+        # 3.12 and 3.13, and on 3.14 a later mkdir error that did not name it.
+        snapshot = self.root / "snapshot"
+        snapshot.mkdir()
+        (snapshot / "probe").write_bytes(b"")
+        first = snapshot / "zig-out"
+        message = f"could not read the snapshot's zig-out/lib/x: {first}: Permission denied"
+        with self.subTest(case="a refused lstat"):
+            with denied("lstat", first), self.assertRaises(PgsoError) as raised:
+                repository_copy._snapshot_folder(snapshot, ("zig-out", "lib"), "zig-out/lib/x")
+            self.assertEqual(message, str(raised.exception))
+        for mode in (0o000, 0o444):
+            snapshot.chmod(mode)
+            try:
+                if not mode_holds(lambda: (snapshot / "probe").lstat()):
+                    continue
+                with self.subTest(case=f"a folder at {mode:o}"):
+                    with self.assertRaises(PgsoError) as raised:
+                        repository_copy._snapshot_folder(snapshot, ("zig-out", "lib"), "zig-out/lib/x")
+                    self.assertEqual(message, str(raised.exception))
+            finally:
+                snapshot.chmod(0o755)
+        with self.subTest(case="folders that can be made, a file and a link in the way"):
+            self.assertEqual(first / "lib", repository_copy._snapshot_folder(snapshot, ("zig-out", "lib"), "zig-out/lib/x"))
+            self.assertTrue((first / "lib").is_dir())
+            (snapshot / "file").write_bytes(b"")
+            (snapshot / "link").symlink_to(first)
+            for name in ("file", "link"):
+                with self.assertRaises(PgsoError) as raised:
+                    repository_copy._snapshot_folder(snapshot, (name, "lib"), f"{name}/lib/x")
+                self.assertEqual(f"{name}/lib/x goes through {name}, which is not a folder of the snapshot", str(raised.exception))
 
     def test_a_snapshot_link_that_cannot_be_made_is_named(self) -> None:
         # The deep review of #5043, FOLLOW-UP 3: os.symlink in _link_outputs

@@ -6523,7 +6523,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
-    "closing the window while main and a subagent wait on the model resumes main without a crash notice",
+    "closing the window while main and a subagent wait on the model resumes main and the subagent without a crash notice",
     async () => {
       // Full access runs the subagent's command without a review.
       const env: Record<string, string> = { FX_PERMISSION_MODE: "full-access" };
@@ -6559,18 +6559,19 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(records.child).toEqual({ phase: 1, clean: true });
 
         // The window closes the same way again, while main's resumed request
-        // and a new subagent request wait.
+        // and the subagent's continued turn wait: the close stopped the
+        // subagent's turn too, so it goes on by itself.
         const second = await context.launch(`--resume ${records.rootId}`);
         await until("main's resumed request", () => mainSends === 2, 30_000);
-        await showAgent(second, "solo");
-        await second.sendText("SOLO_AGAIN");
-        await until("the subagent's request after main's", () => subagentSends === 2, 30_000);
+        await until("the subagent's continued request", () => subagentSends === 2, 30_000);
         process.kill(second.processPid(), "SIGHUP");
         expect(await second.waitForSessionEnd(15_000)).toBe(true);
 
-        // fx never crashed, so main's request goes out again without asking.
+        // fx never crashed, so main's request and the subagent's go out
+        // again without asking.
         const third = await context.launch(`--resume ${records.rootId}`);
         await until("main's request to resume again", () => mainSends === 3, 30_000);
+        await until("the subagent's request to continue again", () => subagentSends === 3, 30_000);
         expect(await third.capturePane()).not.toContain("This turn crashed fx three times");
       }, (dir) => {
         home = dir;

@@ -367,6 +367,17 @@ pub const Log = struct {
         log.next_seq = next_seq;
     }
 
+    /// After a failed `append`: cuts the file back to the log's end, where the
+    /// batch began, so no torn bytes stay for the next line to land before,
+    /// and opens the log again. False, with the log still down, when the cut
+    /// fails too (D114).
+    pub fn cutBack(log: *Log) bool {
+        if (log.status != .down) return false;
+        log.s.setLength(log.file, log.end) catch return false;
+        log.status = .open;
+        return true;
+    }
+
     /// A durability point: every line appended so far survives a crash. Kept
     /// `pub` for the standalone trace driver (`SessionLog.tla` `Fsync`,
     /// `tests/tla/session_manager/trace/README.md`).

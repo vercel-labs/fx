@@ -315,7 +315,7 @@ jobs:
         if: steps.forward.outputs.move == 'true'
         run: |
           set -euo pipefail
-          VERSION=$(grep 'pub const version' src/main.zig | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          VERSION=$(grep 'pub const version' src/version.zig | head -1 | sed 's/.*"\(.*\)".*/\1/')
           # The same number the binary carries (build.zig readBuildNumber).
           # fx installs a dev build only when this number is higher.
           BUILD=$(git rev-list --count --first-parent "$RELEASE_SHA")

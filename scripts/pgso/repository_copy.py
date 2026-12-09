@@ -143,7 +143,15 @@ def _snapshot_folder(folder: pathlib.Path, parts: tuple[str, ...], shown: str) -
     here = folder
     for count, part in enumerate(parts, 1):
         here = here / part
-        if here.is_symlink() or (os.path.lexists(here) and not here.is_dir()):
+        # One lstat, as in _place: is_symlink() and is_dir() raise a raw
+        # PermissionError on 3.12 and 3.13 in a folder that cannot be searched.
+        try:
+            mode = here.lstat().st_mode
+        except FileNotFoundError:
+            mode = None
+        except OSError as error:
+            raise PgsoError(f"could not read the snapshot's {shown}: {path_error(here, error)}") from error
+        if mode is not None and not stat.S_ISDIR(mode):
             raise PgsoError(f"{shown} goes through {'/'.join(parts[:count])}, which is not a folder of the snapshot")
         try:
             here.mkdir(exist_ok=True)
@@ -195,7 +203,15 @@ def _link_outputs(repo_root: pathlib.Path, folder: pathlib.Path, name: str, plac
                 continue
             target = destination / entry
             holds_placed = any(path[: len(parts)] == parts for path in placed)
-            real_folder = entry in folders and not (source / entry).is_symlink()
+            # One lstat, as in _place: is_symlink() raises a raw
+            # PermissionError on 3.12 and 3.13 in an output folder that can be
+            # listed but not searched, and says False there on 3.14.
+            real_folder = False
+            if entry in folders:
+                try:
+                    real_folder = not stat.S_ISLNK((source / entry).lstat().st_mode)
+                except OSError as error:
+                    unlisted(error)
             if holds_placed and not real_folder:
                 raise PgsoError(f"{source / entry} is not a folder, so the snapshot cannot hold a placed file inside it")
             if real_folder and (holds_placed or os.path.lexists(target)):
