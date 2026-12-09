@@ -12,6 +12,7 @@ import { FX_BIN } from "../evals/eval-helpers";
 import { keystrokeFrames, lastTranscriptRow, replayGrids } from "./info-panel";
 import { readTapeFrames } from "./render-lab/tape";
 import { createConfiguredProviderFixture as configuredProvider } from "./fixtures/chat-completions";
+import { onlySessionId } from "./saved-sessions";
 import {
   composerContains,
   fakeGatewayFinalText,
@@ -638,6 +639,189 @@ test.skipIf(!tmuxAvailable())("a launch --model the catalog does not list runs, 
   await quit(current);
   const resumed = await askOnce("--resume last", env, current);
   expect(resumed.model).not.toBe(unlisted);
+}, TIMEOUT * 2);
+
+/// The models of the chat requests `requests` holds, in order.
+function sentModels(requests: ReturnType<typeof startDynamicFakeGateway>["requests"]): (string | null)[] {
+  return requests.map((request) => request.headers.get("ai-language-model-id"));
+}
+
+/// Sends `prompt` and waits until a model request has gone out and its turn
+/// has ended, whichever provider it went to.
+async function sendAndSettle(current: Shell, prompt: string, sent: () => number): Promise<void> {
+  const before = sent();
+  await current.session.sendText(prompt);
+  await current.session.waitForPane(() => sent() > before, 15_000);
+  await current.session.waitForComposer(15_000);
+}
+
+// The person's own choice in a session wins over a launch flag, also one
+// still waiting for its catalog: after `/provider remote`, no late catalog
+// moves the session back to the launch's provider, so no later run sends
+// the conversation there (R4.7).
+test.skipIf(!tmuxAvailable())("a /provider switch before the catalog answers keeps the session on the provider the person chose", async () => {
+  const remote = configuredProvider();
+  try {
+    const env = { FX_MODEL: undefined, FX_TEST_PROVIDER_TOKEN: "own-provider-token" };
+    const remoteChats = () => remote.requests.filter((request) => request.path === "/v1/chat/completions");
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const current = await launch({
+      args: "--model acme/unlisted",
+      env,
+      width: 200,
+      settings: { providers: { remote: remote.settings.providers.remote }, models: { remote: "remote-model" } },
+      models: async () => { await held; return catalog; },
+      awaitCatalog: false,
+    });
+    await current.session.sendText("/provider remote");
+    await current.session.waitForText("Switched to remote", 15_000);
+    release();
+    await sendAndSettle(current, "question", () => remoteChats().length + current.gateway.requests.length);
+    expect(remoteChats().map((request) => request.body.model)).toEqual(["remote-model"]);
+    expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+    await quit(current);
+
+    const resumed = await launch({ args: "--resume last", env, reuse: current, awaitCatalog: false });
+    await sendAndSettle(resumed, "again", () => remoteChats().length + resumed.gateway.requests.length);
+    expect(sentModels(resumed.gateway.requests)).toEqual([]);
+    expect(remoteChats().map((request) => request.body.model)).toEqual(["remote-model", "remote-model"]);
+    await quit(resumed);
+  } finally {
+    remote.close();
+  }
+}, TIMEOUT * 2);
+
+// `/model` chooses the pair, and turns Fast off on a model without it: both
+// win over the launch's `--model` and `--fast` in a session the launch opens
+// later, which goes on with what it saved.
+test.skipIf(!tmuxAvailable())("a /model choice wins over the launch's --model and --fast in a session /resume opens later", async () => {
+  const env = { FX_MODEL: undefined };
+  const swift = { ...quickFast, id: "acme/swift" };
+  const models = [...catalog, quickFast, swift];
+  const first = await askOnce("--model acme/quick", env, undefined, models);
+  const saved = onlySessionId(first.current.home);
+  const current = await launch({ args: "--model acme/swift --fast", env, reuse: first.current, catalog: models, width: 200 });
+  await current.session.sendText(`/model ${PLAIN_MODEL}`);
+  await current.session.waitForPane((pane) => pane.includes("· plain"), 10_000);
+  // This launch saved no turn yet, so the picker lists the first session only.
+  await current.session.sendText("/resume");
+  await current.session.waitForPane((pane) => pane.includes("enter resume"), 15_000);
+  await current.session.sendKeys("Enter");
+  await current.session.waitForText("session resumed", 15_000);
+  await current.session.waitForComposer(10_000);
+  await sendAndSettle(current, "question", () => current.gateway.requests.length);
+  const request = current.gateway.requests.at(-1)!;
+  expect(request.headers.get("ai-language-model-id")).toBe("acme/quick");
+  expect((JSON.parse(request.body) as { providerOptions?: { gateway?: { speed?: string } } }).providerOptions?.gateway?.speed).toBeUndefined();
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+  const again = await askOnce(`--resume ${saved}`, env, current, models);
+  expect(again.model).toBe("acme/quick");
+}, TIMEOUT * 3);
+
+// A `--provider` alone pairs with that provider's own model from the
+// settings, which no catalog check refuses, as fx ask's does: only a flagged
+// `--model` waits for a catalog to list it.
+test.skipIf(!tmuxAvailable())("a launch --provider with no --model is kept with the provider's settings model, unlisted or not, and says nothing of a --model", async () => {
+  const local = configuredProvider();
+  try {
+    const env = { FX_MODEL: undefined };
+    const settingsModel = "acme/settings-unlisted";
+    const localChats = () => local.requests.filter((request) => request.path === "/v1/chat/completions");
+    const current = await launch({
+      args: "--provider gateway",
+      env,
+      width: 200,
+      settings: { provider: "local", providers: { local: local.settings.providers.local }, models: { local: "local-model", gateway: settingsModel } },
+    });
+    await sendAndSettle(current, "question", () => localChats().length + current.gateway.requests.length);
+    expect(sentModels(current.gateway.requests)).toEqual([settingsModel]);
+    expect(await current.session.captureFullScrollback()).not.toContain("is not kept");
+    await quit(current);
+
+    const resumed = await launch({ args: "--resume last", env, reuse: current });
+    await sendAndSettle(resumed, "again", () => localChats().length + resumed.gateway.requests.length);
+    expect(localChats()).toEqual([]);
+    expect(sentModels(resumed.gateway.requests)).toEqual([settingsModel]);
+    expect(readFileSync(resumed.stderrPath, "utf8")).toBe("");
+    await quit(resumed);
+  } finally {
+    local.close();
+  }
+}, TIMEOUT * 2);
+
+// `fx --resume --model` opens the startup picker before any session: the
+// model waits for the session the person picks, and for the catalog of the
+// provider that session runs on, never the settings provider's.
+test.skipIf(!tmuxAvailable())("fx --resume --model waits for the picked session and its own provider before it keeps the model", async () => {
+  const remote = configuredProvider();
+  try {
+    const env = { FX_MODEL: undefined, FX_TEST_PROVIDER_TOKEN: "own-provider-token" };
+    const remoteChats = () => remote.requests.filter((request) => request.path === "/v1/chat/completions");
+    const first = await launch({
+      args: "--provider remote",
+      env,
+      width: 200,
+      awaitCatalog: false,
+      settings: { providers: { remote: remote.settings.providers.remote }, models: { remote: "remote-model" } },
+    });
+    await sendAndSettle(first, "question", () => remoteChats().length + first.gateway.requests.length);
+    expect(remoteChats().map((request) => request.body.model)).toEqual(["remote-model"]);
+    await quit(first);
+
+    const picking = await launch({
+      args: "--resume --model remote-new",
+      env,
+      width: 200,
+      reuse: first,
+      awaitCatalog: false,
+      traceScopes: "input,catalog",
+    });
+    const catalogLoaded = () => existsSync(picking.trace) && readFileSync(picking.trace, "utf8").includes("model catalog load end outcome=loaded");
+    await picking.session.waitForPane((pane) => pane.includes("enter resume") && catalogLoaded(), 15_000);
+    // A filter key the picker shows is a loop turn after the settings
+    // provider's catalog has answered; nothing settles against that catalog.
+    await picking.session.sendLiteralText("q");
+    await picking.session.waitForPane((pane) => pane.includes("┃ q"), 10_000);
+    expect(await picking.session.captureFullScrollback()).not.toContain("is not kept");
+    await picking.session.sendKeys("Enter");
+    await picking.session.waitForText("session resumed", 15_000);
+    await picking.session.waitForComposer(10_000);
+    await sendAndSettle(picking, "again", () => remoteChats().length + picking.gateway.requests.length);
+    expect(remoteChats().map((request) => request.body.model)).toEqual(["remote-model", "remote-new"]);
+    expect(await picking.session.captureFullScrollback()).not.toContain("is not kept");
+    expect(readFileSync(picking.stderrPath, "utf8")).toBe("");
+    await quit(picking);
+
+    const resumed = await launch({ args: "--resume last", env, reuse: first, awaitCatalog: false });
+    await sendAndSettle(resumed, "last", () => remoteChats().length + resumed.gateway.requests.length);
+    expect(sentModels(resumed.gateway.requests)).toEqual([]);
+    expect(remoteChats().map((request) => request.body.model)).toEqual(["remote-model", "remote-new", "remote-new"]);
+    await quit(resumed);
+  } finally {
+    remote.close();
+  }
+}, TIMEOUT * 3);
+
+test.skipIf(!tmuxAvailable())("a /fast off choice wins over the launch's --fast in a session /resume opens later", async () => {
+  const env = { FX_MODEL: undefined };
+  const models = [...catalog, quickFast];
+  const first = await askOnce("--model acme/quick", env, undefined, models);
+  const current = await launch({ args: "--model acme/quick --fast", env, reuse: first.current, catalog: models, width: 200 });
+  await current.session.sendText("/fast off");
+  await current.session.waitForText("fast: off", 10_000);
+  await current.session.sendText("/resume");
+  await current.session.waitForPane((pane) => pane.includes("enter resume"), 15_000);
+  await current.session.sendKeys("Enter");
+  await current.session.waitForText("session resumed", 15_000);
+  await current.session.waitForComposer(10_000);
+  await sendAndSettle(current, "question", () => current.gateway.requests.length);
+  const request = current.gateway.requests.at(-1)!;
+  expect(request.headers.get("ai-language-model-id")).toBe("acme/quick");
+  expect((JSON.parse(request.body) as { providerOptions?: { gateway?: { speed?: string } } }).providerOptions?.gateway?.speed).toBeUndefined();
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
 }, TIMEOUT * 2);
 
 test.skipIf(!tmuxAvailable())("/effort on GPT-6 keeps the session's first effort and sends the change as an update before the next message", async () => {
