@@ -417,3 +417,38 @@ test "a tool's own check decides validity, and its own repair runs after the sha
     // A repair the tool's check still refuses leaves the call as sent.
     try std.testing.expect(try validateThenRepair(arena, contract, rules, "{\"action\":\"pwd\"}") == .invalid);
 }
+
+/// The most bytes of arguments text that `fuzzValidateThenRepair` reads.
+const tool_input_repair_buffer_bytes = 4096;
+
+/// Fuzzed arguments text never aborts, and a repaired call passes the check
+/// it was repaired for.
+fn fuzzValidateThenRepair(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [tool_input_repair_buffer_bytes]u8 = undefined;
+    const arguments = buffer[0..smith.slice(&buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    switch (try validateThenRepair(arena, test_contract, .{}, arguments)) {
+        .valid, .invalid => {},
+        .repaired => |result| {
+            try std.testing.expect(result.applied.len > 0);
+            try std.testing.expect(try validateThenRepair(arena, test_contract, .{}, result.arguments_json) == .valid);
+        },
+    }
+}
+
+test "fuzzed arguments are repaired only into a call that passes its check" {
+    try std.testing.fuzz({}, fuzzValidateThenRepair, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"path\":\"a\",\"limit\":null}",
+            "{\"path\":\"/w/[notes.md](http://notes.md)\",\"patterns\":\"[\\\"a\\\"]\"}",
+            "{\"path\":\"a\",\"items\":{},\"verbose\":\"true\",\"other\":\"none\"}",
+            "{\"path\":\"[[a](http://a)](http://[a](http://a))\"}",
+        }) ++ @import("fuzz_corpus").tool_input_repair.*),
+    });
+}
+
+test "every saved input of the tool_input_repair fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_input_repair, tool_input_repair_buffer_bytes);
+}
