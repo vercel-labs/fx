@@ -1649,17 +1649,34 @@ def _probe_input_is_file(path: pathlib.Path, what: str) -> bool:
         raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
 
 
+def _probe_profile_paths(probe_dir: pathlib.Path, tag: str) -> list[pathlib.Path]:
+    """The raw profiles of the cold-rodata probe `tag` in `probe_dir`, in name
+    order (matching_names). Path.glob gives no names for a folder it cannot
+    list; such a folder is PgsoError `could not read cold-rodata probe
+    profile folder: ...`."""
+    try:
+        names = matching_names(probe_dir, f"{tag}-*.profraw")
+    except OSError as error:
+        raise PgsoError(f"could not read cold-rodata probe profile folder: {path_error(probe_dir, error)}") from error
+    return [probe_dir / name for name in sorted(names)]
+
+
+def _remove_stale_probe_profiles(probe_dir: pathlib.Path, tag: str) -> None:
+    """Removes the raw profiles that an earlier run of the probe `tag` left in
+    `probe_dir`. A folder that cannot be listed is a named error before the
+    probe runs: with Path.glob the old profiles stayed, and the probe ran for
+    up to a minute before its profiles could not be read."""
+    for stale in _probe_profile_paths(probe_dir, tag):
+        remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
+
+
 def _probe_profiles(probe_dir: pathlib.Path, tag: str) -> list[pathlib.Path]:
     """The non-empty raw profiles that the cold-rodata probe `tag` wrote in
     `probe_dir`, in name order. Path.glob gives no names for a folder it
     cannot list, and on 3.14 is_file() says False in a folder that cannot be
     searched, so the probe looked as if it wrote nothing; each is a named
     error now."""
-    try:
-        names = matching_names(probe_dir, f"{tag}-*.profraw")
-    except OSError as error:
-        raise PgsoError(f"could not read cold-rodata probe profile folder: {path_error(probe_dir, error)}") from error
-    paths = [probe_dir / name for name in sorted(names)]
+    paths = _probe_profile_paths(probe_dir, tag)
     return [path for path in paths if _probe_input_is_file(path, "cold-rodata probe profile") and read_size(path, "cold-rodata probe profile") > 0]
 
 
@@ -1724,8 +1741,7 @@ def collect_cold_rodata_exclude_functions(
             }
         )
         for tag, argv in _COLD_RODATA_CLI_PROBES:
-            for stale in probe_dir.glob(f"{tag}-*.profraw"):
-                remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
+            _remove_stale_probe_profiles(probe_dir, tag)
             pattern = probe_dir / f"{tag}-%m-%p-%c.profraw"
             run_checked(
                 (str(instrumented_binary), *argv),
@@ -1741,8 +1757,7 @@ def collect_cold_rodata_exclude_functions(
                 )
             raw_files.extend(produced)
         for tui_tag, extra_env in _COLD_RODATA_TUI_PROBES:
-            for stale in probe_dir.glob(f"{tui_tag}-*.profraw"):
-                remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
+            _remove_stale_probe_profiles(probe_dir, tui_tag)
             tui_pattern = probe_dir / f"{tui_tag}-%m-%p-%c.profraw"
             tui_argv: list[str] = [
                 sys.executable,
