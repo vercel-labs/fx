@@ -6059,8 +6059,8 @@ const Source = struct {
     /// read back changed closes the continuation's log turn as superseded and
     /// writes it again as a copy that opens with the marker (D106), so the
     /// read follows that copy to the turn that ends the continuation, as
-    /// `replay` joins it. Each page, and each superseded item's data, goes
-    /// back to the store's allocator before the next.
+    /// `replay` joins it. It holds one page, and one superseded item's data,
+    /// at a time, as `replay` does.
     fn givenUpStart(src: Source, line: sm.Cursor, turn: u64) !?HistoryStart {
         var current = turn;
         // `current` closed as superseded with no start; the next turn
@@ -6070,8 +6070,11 @@ const Source = struct {
         var from: sm.From = .{ .at = line };
         var piece_arena = std.heap.ArenaAllocator.init(src.store.manager.gpa);
         defer piece_arena.deinit();
+        var pages = std.heap.ArenaAllocator.init(src.store.manager.gpa);
+        defer pages.deinit();
         while (true) {
-            var page = try src.read(src.store.manager.gpa, from, replay_page_lines);
+            _ = pages.reset(.retain_capacity);
+            var page = try src.read(pages.allocator(), from, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
                 _ = piece_arena.reset(.retain_capacity);
@@ -8142,8 +8145,9 @@ fn classifyForPageStart(entry: sm.Entry) PageStartLine {
     }
 }
 
-/// Each page it reads goes back to the store's allocator before the next, so
-/// a replay over a long log holds one page at a time whatever `alloc` is.
+/// It reads every page into one scratch arena of the store's allocator and
+/// clears it before the next, so a replay over a long log holds one page at
+/// a time whatever `alloc` is, and asks the allocator for that space once.
 noinline fn replay(
     src: Source,
     alloc: Allocator,
@@ -8197,8 +8201,11 @@ noinline fn replay(
     // step's own assistant piece supersedes it (D51).
     var running_text: ?[]const u8 = null;
     var from = start;
+    var pages = std.heap.ArenaAllocator.init(src.store.manager.gpa);
+    defer pages.deinit();
     reading: while (true) {
-        var page = try src.read(src.store.manager.gpa, from, replay_page_lines);
+        _ = pages.reset(.retain_capacity);
+        var page = try src.read(pages.allocator(), from, replay_page_lines);
         defer page.deinit();
         for (page.entries) |entry| {
             if (sink.stop_offset) |stop| if (entry.offset >= stop) break :reading;
