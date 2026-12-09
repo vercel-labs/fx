@@ -73,6 +73,11 @@ NAMED_FILES = (
     *dict.fromkeys(path for path, _function in check_boundaries.THREAD_STARTS_BEFORE),
     # A file of src/acp, the folder the session-store rule scans.
     "src/acp/server.zig",
+    # The transcript's write door and the files the transcript-write rule allows.
+    "src/ui/transcript/store.zig",
+    "src/ui/transcript/command_output_runtime.zig",
+    "src/ui/transcript/runtime_tests.zig",
+    "src/ui/transcript/runtime.zig",
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -760,6 +765,76 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b"src/core/indexer/walk.zig:2:     // fork(", result.stderr)
         self.assertIn(b"src/tools/filesystem/glob_files.zig:1: const c = std.process.Child;", result.stderr)
 
+
+    def test_only_the_transcript_store_and_the_detail_door_change_a_notebook_s_lists(self) -> None:
+        # The incremental transcript's spike missed a detail write that went
+        # around toolDetailPtr: a change that passes no door is one that
+        # nothing can know of.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/ui/transcript/runtime.zig": (
+                    "const T = struct {\n"
+                    "    fn toolDetailPtr(self: *T, id: u32) ?*D {\n"
+                    "        return &self.notebook.tool_details.items[id];\n"
+                    "    }\n"
+                    "    fn nameMcpTool(self: *T, id: u32) void {\n"
+                    "        const detail = self.toolDetailPtr(id) orelse return;\n"
+                    "        detail.mcp_tool = null;\n"
+                    "    }\n"
+                    "    fn attachCommandOutputEntryForLifecycle(self: *T) void {\n"
+                    "        for (self.notebook.tool_details.items) |*detail| detail.x = 1;\n"
+                    "    }\n"
+                    "    fn attachAroundTheDoor(self: *T) void {\n"
+                    "        for (self.notebook.tool_details.items, 0..) |*detail, i| detail.x = i;\n"
+                    "    }\n"
+                    "    fn readsThenWrites(self: *T, id: u32) void {\n"
+                    "        const detail = self.toolDetailPtr(id) orelse return;\n"
+                    "        detail.x = 2;\n"
+                    "    }\n"
+                    "};\n"
+                    'test "t" {\n'
+                    "    try runtime.notebook.entries.append(alloc, entry);\n"
+                    "    _ = runtime.toolDetailPtr(1);\n"
+                    "}\n"
+                ),
+                "src/ui/transcript/painter.zig": (
+                    "fn drop(shell: *S, index: usize) void {\n"
+                    "    var removed = shell.notebook.entries.orderedRemove(index);\n"
+                    "    _ = &removed;\n"
+                    "}\n"
+                    "fn set(shell: *S) !void {\n"
+                    '    shell.notebook.entries.items[0].raw_bytes.bytes = "";\n'
+                    "    const block = &shell.notebook.command_output_blocks.items[0];\n"
+                    "    _ = block;\n"
+                    "    try shell.notebook.command_output_blocks\n"
+                    "        .append(alloc, b);\n"
+                    "}\n"
+                    "fn read(shell: *S) usize {\n"
+                    "    for (shell.notebook.entries.items) |entry| _ = entry;\n"
+                    "    if (shell.notebook.tool_details.items[0].x == 1) return 0;\n"
+                    "    return shell.notebook.tool_details.items.len;\n"
+                    "}\n"
+                    "// shell.notebook.entries.append(alloc, e) in a note\n"
+                    'const note = "&shell.notebook.entries";\n'
+                ),
+                "src/ui/transcript/store.zig": "fn add(self: *S) !void {\n    try self.notebook.entries.append(alloc, e);\n}\n",
+            }
+        )
+        result = repo.check("transcript-write")
+        self.assertEqual(1, result.returncode, result.stderr)
+        found = [line for line in result.stderr.splitlines() if line.startswith(b"src/")]
+        self.assertEqual(
+            [
+                b"src/ui/transcript/painter.zig:2:     var removed = shell.notebook.entries.orderedRemove(index);",
+                b'src/ui/transcript/painter.zig:6:     shell.notebook.entries.items[0].raw_bytes.bytes = "";',
+                b"src/ui/transcript/painter.zig:7:     const block = &shell.notebook.command_output_blocks.items[0];",
+                b"src/ui/transcript/painter.zig:9:     try shell.notebook.command_output_blocks",
+                b"src/ui/transcript/runtime.zig:13:         for (self.notebook.tool_details.items, 0..) |*detail, i| detail.x = i;",
+                b"src/ui/transcript/runtime.zig:16:         const detail = self.toolDetailPtr(id) orelse return;",
+            ],
+            found,
+        )
 
     def test_only_the_worker_reads_or_writes_its_turn_settings_outside_tests(self) -> None:
         # The deep review of #4531: hosts changed agent_turn_settings with no

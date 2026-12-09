@@ -63,7 +63,7 @@ pub const ResumeProjection = struct {
 
     fn appendEntry(self: *ResumeProjection, entry: transcript_runtime.TranscriptEntry) !u32 {
         const entry_id = entry.id();
-        try self.runtime.notebook.entries.append(self.alloc, entry);
+        try transcript_store.appendBuiltEntry(&self.runtime, self.alloc, entry);
         self.runtime.notebook.next_entry_id +%= 1;
         self.runtime.notebook.replaceable_last_line = false;
         self.runtime.notebook.replaceable_start = 0;
@@ -452,17 +452,11 @@ pub const ResumeProjection = struct {
         std.debug.assert(self.finalized);
         std.debug.assert(!self.consumed);
 
-        std.mem.swap(@TypeOf(target.notebook.entries), &target.notebook.entries, &self.runtime.notebook.entries);
-        std.mem.swap(@TypeOf(target.notebook.tool_details), &target.notebook.tool_details, &self.runtime.notebook.tool_details);
+        transcript_store.swapNotebookLists(target, &self.runtime);
         std.mem.swap(
             @TypeOf(target.notebook.folded_command_blocks),
             &target.notebook.folded_command_blocks,
             &self.runtime.notebook.folded_command_blocks,
-        );
-        std.mem.swap(
-            @TypeOf(target.notebook.command_output_blocks),
-            &target.notebook.command_output_blocks,
-            &self.runtime.notebook.command_output_blocks,
         );
         std.mem.swap(@TypeOf(target.notebook.transcript), &target.notebook.transcript, &self.runtime.notebook.transcript);
         target.notebook.next_entry_id = self.runtime.notebook.next_entry_id;

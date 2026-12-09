@@ -2360,6 +2360,21 @@ pub fn appendRawBytesEntry(self: anytype, alloc: Allocator, bytes: []const u8) !
     return entry_id;
 }
 
+/// Appends `entry`, which its caller built and hands over, to the notebook a
+/// resumed transcript builds before it installs it.
+pub fn appendBuiltEntry(self: anytype, alloc: Allocator, entry: TranscriptEntry) !void {
+    try self.notebook.entries.append(alloc, entry);
+}
+
+/// Gives `target` the entries, tool details, and command output blocks of
+/// `built`, a resumed transcript's notebook, and `built` the target's, which
+/// it frees with itself.
+pub fn swapNotebookLists(target: anytype, built: anytype) void {
+    std.mem.swap(@TypeOf(target.notebook.entries), &target.notebook.entries, &built.notebook.entries);
+    std.mem.swap(@TypeOf(target.notebook.tool_details), &target.notebook.tool_details, &built.notebook.tool_details);
+    std.mem.swap(@TypeOf(target.notebook.command_output_blocks), &target.notebook.command_output_blocks, &built.notebook.command_output_blocks);
+}
+
 pub fn appendRawBytesEntryClassified(
     self: anytype,
     alloc: Allocator,

@@ -108,6 +108,8 @@ Key rules:
 
 * `src/ui/` owns terminal rendering, event loop, input, transcript. It must not own product state.
 
+* A transcript notebook's entries, tool details, and command output blocks change only in `src/ui/transcript/store.zig`, `src/ui/transcript/command_output_runtime.zig`, and the detail door of `src/ui/transcript/runtime.zig`, its named setters and list functions; other code reads a tool detail with `toolDetailForEntry`. `scripts/check-transcript-write-boundary.sh` enforces this in CI; it reads names, not types, so a review still checks a write through another name.
+
 * Every tmux command fx runs goes through `src/ui/tmux_command.zig`. In a test build it reaches only a server of the test's own, by a socket in the test's tmp folder, and never the default server or the one `TMUX` names, so a test never touches the developer's tmux. `scripts/check-tmux-door-boundary.sh` enforces in CI that no other file under `src/`, tests included, names tmux as a command.
 
 * `src/gateway/` owns provider transport. It must not absorb product-state logic.

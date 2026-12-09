@@ -163,6 +163,24 @@ class CallScan:
     allowed_in: tuple[tuple[str, str], ...] = ()
 
 
+@dataclass(frozen=True)
+class DoorScan:
+    """Outside the top-level tests of the files of `sources`, a folder or a
+    list of files, no call is one that `matches` names and no line of their
+    code holds one of `patterns`, but in the files and folders `allowed` and
+    in the functions that `allowed_in` names with their file. A line belongs
+    to the innermost function that holds it. Zig's own parser reads the calls
+    and the functions, so a call that zig fmt splits over lines is one call;
+    a pattern reads one line of the code view (see Scan)."""
+
+    sources: str | tuple[str, ...]
+    matches: Callable[[zig_facts.Call], bool]
+    patterns: tuple[str, ...]
+    message: str
+    allowed: tuple[str, ...] = ()
+    allowed_in: tuple[tuple[str, str], ...] = ()
+
+
 TMUX_DOOR_MESSAGE = (
     "Every tmux command goes through src/ui/tmux_command.zig, which in a test build reaches only a server of "
     "the test's own, by a socket in the test's tmp folder, and never the default server or the one TMUX names, "
@@ -216,6 +234,100 @@ def appends_session_log(call: zig_facts.Call) -> bool:
     named `handle`, a session's field or a plain name. The check reads names,
     not types, so the same call through another name passes it."""
     return call.callee.split(".")[-2:] in (["handle", "append"], ["handle", "appendAt"])
+
+
+# The notebook's lists, whose content every byte the transcript shows comes
+# from, and the list methods that change them.
+TRANSCRIPT_LISTS = ("entries", "tool_details", "command_output_blocks")
+TRANSCRIPT_LIST_CHANGES = frozenset(
+    {
+        "append",
+        "appendAssumeCapacity",
+        "appendSlice",
+        "appendSliceAssumeCapacity",
+        "addOne",
+        "addOneAssumeCapacity",
+        "insert",
+        "insertAssumeCapacity",
+        "insertSlice",
+        "orderedRemove",
+        "swapRemove",
+        "replaceRange",
+        "replaceRangeAssumeCapacity",
+        "pop",
+        "resize",
+        "clearRetainingCapacity",
+        "clearAndFree",
+        "shrinkRetainingCapacity",
+        "shrinkAndFree",
+        "toOwnedSlice",
+        "deinit",
+    }
+)
+_LISTS = r"notebook\.(?:entries|tool_details|command_output_blocks)"
+TRANSCRIPT_WRITE_PATTERNS = (
+    # A pointer to a list or to one of its items.
+    rf"&[\w.]*\b{_LISTS}\b",
+    # A loop that takes each item by pointer.
+    rf"\b{_LISTS}\.items(?:\[[^\]\n]*\])?(?:\s*,[^)\n]*)?\)\s*\|\s*\*",
+    # An assignment to an item, a field of one, or a list.
+    rf"\b{_LISTS}\.items\[[^\]\n]*\][\w.]*\s*=[^=]",
+    rf"\b{_LISTS}\s*=[^=]",
+)
+
+
+# The setters of src/ui/transcript/runtime.zig that change a tool detail in
+# place, each through toolDetailPtr.
+TRANSCRIPT_DETAIL_SETTERS = (
+    "attachHistoricalBridgeCall",
+    "attachHistoricalCancelledCallDetail",
+    "attachHistoricalCancelledCommandDetail",
+    "attachHistoricalCommandOutput",
+    "attachHistoricalMcpToolName",
+    "attachHistoricalToolCallWithoutResult",
+    "attachHistoricalToolDetailResolved",
+    "attachSubagentReportDetail",
+    "commitToolDetailTerminal",
+    "commitToolPresentationGroup",
+    "keepCancelledSummary",
+    "keepShownToolDetail",
+    "nameMcpTool",
+    "setToolCommandMetadataForEntry",
+    "setToolDetailEnd",
+    "settleToolDetailAfterTerminal",
+)
+# The functions of src/ui/transcript/runtime.zig that change the notebook's
+# lists themselves: they add, remove, or free details and entries, or hand
+# out a pointer to one.
+TRANSCRIPT_DETAIL_DOOR = (
+    "appendTurnSummaryEntry",
+    "attachCommandOutputEntryForLifecycle",
+    "clearToolDetails",
+    "commitCommandProcessPresentationEntry",
+    "commitToolDetailStart",
+    "deinit",
+    "discardAssistantAttempt",
+    "pruneToolDetailsForRetainedEntries",
+    "shrinkSpareEntriesCapacity",
+    "toolDetailForEntry",
+    "toolDetailPtr",
+    "trimTranscriptArchiveToNewestPage",
+    # A test helper that builds a notebook directly.
+    "checkToolDetailResultReplacementAllocationFailures",
+)
+
+
+def writes_transcript(call: zig_facts.Call) -> bool:
+    """Whether `call` changes a notebook's entries, tool details, or command
+    output blocks with a list method. The check reads names, not types, so
+    the same call through another name passes it."""
+    parts = call.callee.split(".")
+    return len(parts) >= 3 and parts[-3] == "notebook" and parts[-2] in TRANSCRIPT_LISTS and parts[-1] in TRANSCRIPT_LIST_CHANGES
+
+
+def opens_tool_detail(call: zig_facts.Call) -> bool:
+    """Whether `call` takes a tool detail to change, with toolDetailPtr."""
+    return call.callee.split(".")[-1] == "toolDetailPtr"
 
 
 @dataclass(frozen=True)
@@ -683,6 +795,31 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             allowed=("src/core/agent/worker_runtime.zig",),
         ),
     ),
+    "transcript-write": (
+        DoorScan(
+            "src",
+            writes_transcript,
+            TRANSCRIPT_WRITE_PATTERNS,
+            "Only the transcript store, the command output runtime, and the detail door of src/ui/transcript/runtime.zig "
+            "change a notebook's entries, tool details, or command output blocks, so each change passes one place that "
+            "knows what it changed (RULES.md R1.1). Change them there, through a store function or a detail setter:",
+            allowed=(
+                "src/ui/transcript/store.zig",
+                "src/ui/transcript/command_output_runtime.zig",
+                # Test fixtures, which build notebooks directly.
+                "src/ui/transcript/runtime_tests.zig",
+            ),
+            allowed_in=tuple(("src/ui/transcript/runtime.zig", name) for name in TRANSCRIPT_DETAIL_DOOR),
+        ),
+        DoorScan(
+            "src",
+            opens_tool_detail,
+            (),
+            "Only the detail setters of src/ui/transcript/runtime.zig take a tool detail to change with toolDetailPtr. "
+            "Read one with toolDetailForEntry, or add a setter:",
+            allowed_in=tuple(("src/ui/transcript/runtime.zig", name) for name in TRANSCRIPT_DETAIL_SETTERS),
+        ),
+    ),
     "capability-resolver": (
         Scan(
             "src",
@@ -1016,6 +1153,35 @@ def call_scan(tree: Tree, rule: CallScan) -> list[str]:
     return found
 
 
+def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
+    patterns = [re.compile(pattern) for pattern in rule.patterns]
+    found = []
+    for place in rule.allowed:
+        tree.need(place, folder=not place.endswith(".zig"))
+    for path, _ in rule.allowed_in:
+        tree.need(path)
+    sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
+    tree.load(sources, code=True, calls=True)
+    for source in sources:
+        facts = tree.facts_of(source, code=True, calls=True)
+
+        def innermost(number: int) -> str:
+            holding = [(first, name) for first, last, name in facts.functions or () if first <= number <= last]
+            return max(holding)[1] if holding else ""
+
+        def in_test(number: int) -> bool:
+            return any(first <= number <= last for first, last, _ in facts.tests)
+
+        hits = {call.line for call in facts.calls or () if rule.matches(call)}
+        code_lines = zig_text.lines(zig_text.decode(view_of("code", facts, tree.text(source))))
+        hits |= {number for number, line in enumerate(code_lines, start=1) if any(pattern.search(line) for pattern in patterns)}
+        hits = {number for number in hits if not in_test(number) and (source, innermost(number)) not in rule.allowed_in}
+        if hits:
+            lines = zig_text.lines(tree.text(source))
+            found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
+    return found
+
+
 def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFrontDoor) -> bool:
     """Whether `value`, one value an argument of a std.mem.eql call in
     `source` names, is the module's constant or its text."""
@@ -1082,6 +1248,8 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
             broken.append((rule.message, name_front_door(tree, rule)))
         elif isinstance(rule, CallScan):
             broken.append((rule.message, call_scan(tree, rule)))
+        elif isinstance(rule, DoorScan):
+            broken.append((rule.message, door_scan(tree, rule)))
         elif isinstance(rule, StartDoor):
             broken.append((rule.message, start_door(tree, rule)))
         else:

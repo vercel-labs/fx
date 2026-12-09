@@ -102,6 +102,9 @@ class Facts:
     uses: tuple[tuple[int, str], ...] = ()
     starts: tuple[StartCall, ...] = ()
     calls: tuple[Call, ...] | None = None
+    # Each named function: its first and last lines and its name. Read with
+    # the calls.
+    functions: tuple[tuple[int, int, str], ...] | None = None
     code: str | None = None
     strings: str | None = None
 
@@ -269,6 +272,7 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             )
             if "calls" in entry
             else None,
+            functions=tuple((first, last, text(name)) for first, last, name in entry["functions"]) if "functions" in entry else None,
             code=text(entry["code"]) if "code" in entry else None,
             strings=text(entry["strings"]) if "strings" in entry else None,
         )

@@ -20,6 +20,7 @@
 //!      "uses": [[LINE, HEX], ...],
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
 //!      "calls": [[LINE, FN, CALLEE, [ARG, ...]], ...],   only with --calls
+//!      "functions": [[FIRST, LAST, HEX], ...],          only with --calls
 //!      "code": HEX,                        only with --code
 //!      "strings": HEX}                     only with --strings
 //!
@@ -49,7 +50,8 @@
 //! the name of the innermost function it is in ("" outside one), and its
 //! callee and each argument as their tokens joined, without the spaces and
 //! comments between them, each cut to its first 256 bytes. A call that
-//! zig fmt splits over several lines is one call.
+//! zig fmt splits over several lines is one call. `functions` holds every
+//! named function, in source order: its first and last lines and its name.
 //!
 //! `starts` holds each call that starts a process (`startsProcess`): a std
 //! spawn, run, exec, or fork, named through any constants as `eql` reads
@@ -645,6 +647,13 @@ fn writeCalls(gpa: Allocator, out: *Writer, source: *const Source) !void {
             try writeHex(out, try tokenText(gpa, tree, param));
         }
         try out.writeAll("]]");
+    }
+    try out.writeAll("],\"functions\":[");
+    for (functions.items, 0..) |function, n| {
+        if (n > 0) try out.writeByte(',');
+        try out.print("[{d},{d},", .{ source.line(function.first), source.line(function.last) });
+        try writeHex(out, function.name);
+        try out.writeByte(']');
     }
     try out.writeByte(']');
 }

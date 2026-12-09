@@ -6910,7 +6910,7 @@ pub const TranscriptRuntime = struct {
         try detail_starts.ensureTotalCapacity(alloc, active.len);
         var missing_detail_count: usize = 0;
         for (active, 0..) |entry, index| {
-            if (self.toolDetailPtr(entry.record.entry_id) == null) {
+            if (self.toolDetailForEntry(entry.record.entry_id) == null) {
                 missing_detail_count += 1;
             }
             detail_starts.appendAssumeCapacity(try self.prepareToolDetailStart(
@@ -6941,9 +6941,7 @@ pub const TranscriptRuntime = struct {
                 entry.record.entry_id,
                 detail_start,
             );
-            const detail = self.toolDetailPtr(entry.record.entry_id).?;
-            detail.outcome = .cancelled;
-            detail.fallback_disposition = null;
+            self.setToolDetailEnd(entry.record.entry_id, .cancelled, null);
         }
         return true;
     }
@@ -7505,7 +7503,7 @@ pub const TranscriptRuntime = struct {
         else
             null;
         defer if (turn_cancellation_line) |value| alloc.free(value);
-        var detail_start: ?PendingToolDetailStart = if (self.toolDetailPtr(record.entry_id) == null)
+        var detail_start: ?PendingToolDetailStart = if (self.toolDetailForEntry(record.entry_id) == null)
             try self.prepareToolDetailStart(
                 alloc,
                 record.entry_id,
@@ -7565,45 +7563,82 @@ pub const TranscriptRuntime = struct {
             shown_kind,
             &detail_update,
         );
-        if (self.toolDetailPtr(record.entry_id)) |detail| {
-            if (!keeps_cancelled_row) detail.check_found_command_ended = check_found_command_ended;
-            if (owned_resolved_path) |path| {
-                if (detail.resolved_path) |old| alloc.free(old);
-                detail.resolved_path = path;
-                owned_resolved_path = null;
-            }
-            tool_group_projection.extractProjectionFlagsFromResult(alloc, detail);
-            const can_read_stored = if (self.transcript_window) |window| window.state.config.saved else true;
-            if (can_read_stored) {
-                const has_stored_replay = if (detail.command_output_replay) |replay| replay == .available else false;
-                const replay_unavailable = if (detail.command_output_replay) |replay| replay == .unavailable else false;
-                const has_stored_copy = detail.result_handle != null or
-                    detail.command_artifact_handle != null or
-                    has_stored_replay;
-                if (has_stored_copy and !replay_unavailable) {
-                    if (detail.result) |old| {
-                        alloc.free(old);
-                        detail.result = null;
-                    }
+        self.settleToolDetailAfterTerminal(
+            alloc,
+            record.entry_id,
+            id,
+            record.activity_kind,
+            if (keeps_cancelled_row) null else check_found_command_ended,
+            &owned_resolved_path,
+        );
+        return null;
+    }
+
+    /// Sets how the call of the tool detail at `entry_id` ended, as its row
+    /// shows it.
+    fn setToolDetailEnd(
+        self: *TranscriptRuntime,
+        entry_id: u32,
+        outcome: @FieldType(ToolDetailRecord, "outcome"),
+        fallback_disposition: @FieldType(ToolDetailRecord, "fallback_disposition"),
+    ) void {
+        const detail = self.toolDetailPtr(entry_id).?;
+        detail.outcome = outcome;
+        detail.fallback_disposition = fallback_disposition;
+    }
+
+    /// Keeps on the tool detail at `entry_id` what its call's terminal event
+    /// decided: whether a check found its command ended (null keeps it, for
+    /// a row that shows its cancelled end), the file the call resolved, which
+    /// it takes from `owned_resolved_path`, its projection flags, and only the
+    /// stored copy of a result that has one. A finished command's output
+    /// block is trimmed then.
+    fn settleToolDetailAfterTerminal(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        entry_id: u32,
+        id: types.ToolLifecycleId,
+        activity_kind: types.ToolActivityKind,
+        check_found_command_ended: ?bool,
+        owned_resolved_path: *?[]u8,
+    ) void {
+        const detail = self.toolDetailPtr(entry_id) orelse return;
+        if (check_found_command_ended) |found| detail.check_found_command_ended = found;
+        if (owned_resolved_path.*) |path| {
+            if (detail.resolved_path) |old| alloc.free(old);
+            detail.resolved_path = path;
+            owned_resolved_path.* = null;
+        }
+        tool_group_projection.extractProjectionFlagsFromResult(alloc, detail);
+        const can_read_stored = if (self.transcript_window) |window| window.state.config.saved else true;
+        if (can_read_stored) {
+            const has_stored_replay = if (detail.command_output_replay) |replay| replay == .available else false;
+            const replay_unavailable = if (detail.command_output_replay) |replay| replay == .unavailable else false;
+            const has_stored_copy = detail.result_handle != null or
+                detail.command_artifact_handle != null or
+                has_stored_replay;
+            if (has_stored_copy and !replay_unavailable) {
+                if (detail.result) |old| {
+                    alloc.free(old);
+                    detail.result = null;
                 }
-                if (record.activity_kind == .command and
-                    (detail.command_artifact_handle != null or has_stored_replay))
-                {
-                    for (self.notebook.command_output_blocks.items, 0..) |block, block_index| {
-                        const same_entry = detail.command_output_entry_id != null and
-                            block.entry_id == detail.command_output_entry_id;
-                        const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, id);
-                        if (same_entry or same_lifecycle) {
-                            _ = command_output_runtime.trimFinishedCommandOutputBlock(self, alloc, block_index) catch |err| {
-                                debug_trace.logf("command_output", "trim skipped err={s}", .{@errorName(err)});
-                            };
-                            break;
-                        }
+            }
+            if (activity_kind == .command and
+                (detail.command_artifact_handle != null or has_stored_replay))
+            {
+                for (self.notebook.command_output_blocks.items, 0..) |block, block_index| {
+                    const same_entry = detail.command_output_entry_id != null and
+                        block.entry_id == detail.command_output_entry_id;
+                    const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, id);
+                    if (same_entry or same_lifecycle) {
+                        _ = command_output_runtime.trimFinishedCommandOutputBlock(self, alloc, block_index) catch |err| {
+                            debug_trace.logf("command_output", "trim skipped err={s}", .{@errorName(err)});
+                        };
+                        break;
                     }
                 }
             }
         }
-        return null;
     }
 
     fn applyTurnFinishedLifecycle(
@@ -7651,7 +7686,7 @@ pub const TranscriptRuntime = struct {
         try lines.ensureTotalCapacity(alloc, fallbacks.len);
         try detail_starts.ensureTotalCapacity(alloc, fallbacks.len);
         for (fallbacks, 0..) |fallback, index| {
-            if (self.toolDetailPtr(fallback.record.entry_id) == null) {
+            if (self.toolDetailForEntry(fallback.record.entry_id) == null) {
                 missing_detail_count += 1;
             }
             detail_starts.appendAssumeCapacity(try self.prepareToolDetailStart(
@@ -7665,7 +7700,7 @@ pub const TranscriptRuntime = struct {
             // An interrupted call reads as the cancel key would show it,
             // with its own words when its start sent them.
             const own_cancelled_summary = if (finished.outcome == .interrupted)
-                if (self.toolDetailPtr(fallback.record.entry_id)) |detail| detail.cancelled_summary else null
+                if (self.toolDetailForEntry(fallback.record.entry_id)) |detail| detail.cancelled_summary else null
             else
                 null;
             const line = if (own_cancelled_summary) |summary|
@@ -7722,16 +7757,14 @@ pub const TranscriptRuntime = struct {
         };
         for (fallbacks, detail_starts.items) |fallback, *detail_start| {
             self.commitToolDetailStart(alloc, fallback.record.entry_id, detail_start);
-            const detail = self.toolDetailPtr(fallback.record.entry_id).?;
-            detail.outcome = fallback_outcome;
             fallback.record.cancellation_presentation = if (fallback_outcome == .cancelled)
                 .tool_status
             else
                 .none;
-            detail.fallback_disposition = lifecycleFallbackDisposition(
+            self.setToolDetailEnd(fallback.record.entry_id, fallback_outcome, lifecycleFallbackDisposition(
                 finished.outcome,
                 fallback.was_provisional,
-            );
+            ));
         }
         if (finished.outcome == .interrupted) {
             self.notebook.lifecycle_state.markTurnInterrupted(finished.turn_id);
@@ -8099,7 +8132,7 @@ pub const TranscriptRuntime = struct {
     /// The row a cancelled call shows: its own words when its start sent
     /// them, else the plain label. The caller owns the line.
     fn cancelledToolLine(self: *TranscriptRuntime, alloc: Allocator, entry_id: u32) ![]u8 {
-        const summary = if (self.toolDetailPtr(entry_id)) |detail| detail.cancelled_summary else null;
+        const summary = if (self.toolDetailForEntry(entry_id)) |detail| detail.cancelled_summary else null;
         return lifecycleTerminalLine(alloc, .cancelled, summary orelse "Cancelled");
     }
 
@@ -8252,7 +8285,7 @@ pub const TranscriptRuntime = struct {
         activity_kind: ?types.ToolActivityKind,
         arguments_json: ?[]const u8,
     ) !PendingToolDetailStart {
-        const existing = if (entry_id) |id| self.toolDetailPtr(id) else null;
+        const existing = if (entry_id) |id| self.toolDetailForEntry(id) else null;
         if (existing == null) try self.notebook.tool_details.ensureUnusedCapacity(alloc, 1);
 
         var pending: PendingToolDetailStart = .{};
@@ -8408,7 +8441,7 @@ pub const TranscriptRuntime = struct {
             0,
         );
         defer pending.deinit(alloc);
-        if (self.toolDetailPtr(entry_id) == null) {
+        if (self.toolDetailForEntry(entry_id) == null) {
             try self.upsertToolDetailStart(alloc, entry_id, lifecycle_id, tool_name, activity_kind, null);
         }
         self.commitToolDetailTerminal(alloc, entry_id, activity_kind, outcome, &pending);
@@ -19052,4 +19085,63 @@ test "a cut paint that cannot grow what it keeps keeps it whole, and a later dro
     defer alloc.free(trace);
     var want: [96]u8 = undefined;
     try std.testing.expect(std.mem.find(u8, trace, try std.mem.print(&want, "screen paint cut dropped bytes={d} reason=alternate_screen_owner_change", .{kept})) != null);
+}
+
+test "a tool detail's end setter sets how its call ended and nothing else" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{};
+    defer runtime.deinit(alloc);
+    try runtime.notebook.tool_details.append(alloc, .{
+        .entry_id = 7,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .outcome = .completed,
+        .fallback_disposition = .completion_unreported,
+        .check_found_command_ended = true,
+    });
+
+    runtime.setToolDetailEnd(7, .cancelled, null);
+    const detail = runtime.toolDetailForEntry(7).?;
+    try std.testing.expectEqual(@as(?types.ToolOutcomeKind, .cancelled), detail.outcome);
+    try std.testing.expectEqual(@as(?transcript_blocks.ToolFallbackDisposition, null), detail.fallback_disposition);
+    try std.testing.expect(detail.check_found_command_ended);
+    try std.testing.expectEqualStrings("shell", detail.tool_name);
+
+    runtime.setToolDetailEnd(7, .failed, .not_executed);
+    try std.testing.expectEqual(@as(?types.ToolOutcomeKind, .failed), detail.outcome);
+    try std.testing.expectEqual(@as(?transcript_blocks.ToolFallbackDisposition, .not_executed), detail.fallback_disposition);
+}
+
+test "settling a tool detail after its terminal takes the resolved path and keeps only a result's stored copy" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{};
+    defer runtime.deinit(alloc);
+    try runtime.notebook.tool_details.append(alloc, .{
+        .entry_id = 3,
+        .tool_name = try alloc.dupe(u8, "read_file"),
+        .result = try alloc.dupe(u8, "inline result"),
+        .result_handle = try alloc.dupe(u8, "result-1.txt"),
+        .resolved_path = try alloc.dupe(u8, "/old/notes.md"),
+        .check_found_command_ended = true,
+    });
+    const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "read" };
+
+    var resolved: ?[]u8 = try alloc.dupe(u8, "/new/notes.md");
+    defer if (resolved) |path| alloc.free(path);
+    // A row that shows its cancelled end keeps what a check found.
+    runtime.settleToolDetailAfterTerminal(alloc, 3, id, .read, null, &resolved);
+    try std.testing.expect(resolved == null);
+    const detail = runtime.toolDetailForEntry(3).?;
+    try std.testing.expectEqualStrings("/new/notes.md", detail.resolved_path.?);
+    try std.testing.expect(detail.result == null);
+    try std.testing.expectEqualStrings("result-1.txt", detail.result_handle.?);
+    try std.testing.expect(detail.check_found_command_ended);
+
+    runtime.settleToolDetailAfterTerminal(alloc, 3, id, .read, false, &resolved);
+    try std.testing.expect(!detail.check_found_command_ended);
+    try std.testing.expectEqualStrings("/new/notes.md", detail.resolved_path.?);
+
+    // A detail that is gone takes nothing, and the caller keeps its path.
+    resolved = try alloc.dupe(u8, "/kept.md");
+    runtime.settleToolDetailAfterTerminal(alloc, 99, id, .read, true, &resolved);
+    try std.testing.expectEqualStrings("/kept.md", resolved.?);
 }
