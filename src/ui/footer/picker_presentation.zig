@@ -2688,7 +2688,7 @@ test "api key stage renders only a bounded mask and the configured backend label
     var backend = try composeAuthPickerRow(alloc, view, 3, 4, 80);
     defer backend.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, backend.items, "Saves to") != null);
-    try std.testing.expect(std.mem.find(u8, backend.items, credentials.stored_key_backend_label) != null);
+    try std.testing.expect(std.mem.find(u8, backend.items, view.api_key_backend_label) != null);
 
     const google_view = auth_runtime.PickerView{
         .active = true,

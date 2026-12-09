@@ -197,8 +197,25 @@ pub const LaunchModifiers = struct {
     /// `--instances <n>`: how many fx instances the host opens at startup,
     /// each with its own session.
     instances: ?usize = null,
+    /// `--control-dir <path>`: opt-in external control directory for an
+    /// interactive session. Owned.
+    control_dir: ?[]u8 = null,
+    /// `--control-key-fd <n>`: the inherited file descriptor fx reads the
+    /// control dir's signing key from, once, at startup.
+    control_key_fd: ?i32 = null,
+    /// What fx read from `control_key_fd`, read once before the app starts,
+    /// since an app start can run twice and the fd is closed after the read.
+    /// Owned; zeroed when freed.
+    control_key_input: ?[]u8 = null,
+    /// The launch flags again, as argv words (`--ask`, `--model=x`) in the
+    /// order given, for the restart in a session's folder (D112), which must
+    /// keep every choice of this launch. A relative `--add-dir` is made
+    /// absolute against the launch folder. `--instances` is left out: the
+    /// restart runs only when every other instance is closed. Owned.
+    relaunch_args: [][]u8 = &.{},
 
     pub fn deinit(self: *LaunchModifiers, alloc: Allocator) void {
+        freeArgs(alloc, self.relaunch_args);
         if (self.context_limit_overrides.len > 0) alloc.free(self.context_limit_overrides);
         if (self.tool_placement_overrides.len > 0) alloc.free(self.tool_placement_overrides);
         for (self.additional_directories) |path| alloc.free(path);
@@ -206,6 +223,11 @@ pub const LaunchModifiers = struct {
         if (self.model_override) |model| alloc.free(model);
         if (self.provider_order_override) |order| provider_order.free(alloc, order);
         if (self.profile_name) |name| alloc.free(name);
+        if (self.control_dir) |dir| alloc.free(dir);
+        if (self.control_key_input) |input| {
+            std.crypto.secureZero(u8, input);
+            alloc.free(input);
+        }
         self.* = .{};
     }
 
@@ -237,6 +259,41 @@ fn parseProviderOrderFlag(alloc: Allocator, raw: []const u8, previous: ?[][]cons
     };
     if (previous) |old| provider_order.free(alloc, old);
     return parsed;
+}
+
+/// Frees argv words that `LaunchModifiers.relaunch_args` owns.
+pub fn freeArgs(alloc: Allocator, args: []const []u8) void {
+    for (args) |arg| alloc.free(arg);
+    if (args.len > 0) alloc.free(args);
+}
+
+/// A copy of `args` that `freeArgs` frees. Caller owns it.
+pub fn dupeArgs(alloc: Allocator, args: []const []const u8) ![][]u8 {
+    if (args.len == 0) return &.{};
+    const copy = try alloc.alloc([]u8, args.len);
+    var filled: usize = 0;
+    errdefer {
+        for (copy[0..filled]) |arg| alloc.free(arg);
+        alloc.free(copy);
+    }
+    for (args) |arg| {
+        copy[filled] = try alloc.dupe(u8, arg);
+        filled += 1;
+    }
+    return copy;
+}
+
+/// One launch flag as one argv word: `--ask`, or `--model=x`, which keeps a
+/// value that starts with `-` from reading as a flag. A relative `--add-dir`
+/// joins `launch_folder`, when known. Caller owns the word.
+fn relaunchWord(alloc: Allocator, name: []const u8, value: ?[]const u8, add_dir: bool, launch_folder: ?[]const u8) ![]u8 {
+    const text = value orelse return alloc.dupe(u8, name);
+    if (add_dir and !std.Io.Dir.path.isAbsolute(text)) if (launch_folder) |folder| {
+        const absolute = try std.Io.Dir.path.join(alloc, &.{ folder, text });
+        defer alloc.free(absolute);
+        return std.mem.concat(alloc, u8, &.{ name, "=", absolute });
+    };
+    return std.mem.concat(alloc, u8, &.{ name, "=", text });
 }
 
 pub const InteractiveLaunch = struct {
@@ -657,6 +714,8 @@ const LaunchFlag = enum {
     yolo,
     profile,
     instances,
+    control_dir,
+    control_key_fd,
 };
 
 const launch_flag_ids = cli_flags.idTable(LaunchFlag, builtin_commands.launch_options);
@@ -694,7 +753,16 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
         if (modifiers.model_override) |model| alloc.free(model);
         if (modifiers.provider_order_override) |order| provider_order.free(alloc, order);
         if (modifiers.profile_name) |name| alloc.free(name);
+        if (modifiers.control_dir) |dir| alloc.free(dir);
     }
+
+    var relaunch_words: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (relaunch_words.items) |word| alloc.free(word);
+        relaunch_words.deinit(alloc);
+    }
+    var launch_folder: ?[]u8 = null;
+    defer if (launch_folder) |folder| alloc.free(folder);
 
     var prompt: ?[]const u8 = null;
     var parser: cli_flags.Parser = switch (mode) {
@@ -712,7 +780,21 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
             },
         };
         const value = match.value orelse "";
-        switch (launch_flag_ids[match.index].?) {
+        const flag_id = launch_flag_ids[match.index].?;
+        // The control flags are not kept for a restart in a session's folder:
+        // its key fd is read and closed at startup. An upgrade relaunch hands
+        // the control dir over itself (`app_control_runtime.prepareHandoff`).
+        if (flag_id != .instances and flag_id != .control_dir and flag_id != .control_key_fd) {
+            const path_flag = flag_id == .add_dir;
+            if (path_flag and launch_folder == null and !std.Io.Dir.path.isAbsolute(value)) {
+                launch_folder = io_mod.realpathAlloc(alloc, ".") catch null;
+            }
+            const name = cli_flags.flagName(builtin_commands.launch_options.flag(match.index));
+            const word = try relaunchWord(alloc, name, match.value, path_flag, launch_folder);
+            errdefer alloc.free(word);
+            try relaunch_words.append(alloc, word);
+        }
+        switch (flag_id) {
             .context_limit => try overrides.append(alloc, try config_runtime.context_limits.parseOverride(value)),
             .tool_placement => try placements.append(alloc, try config_runtime.tool_placement.parseOverride(value)),
             .add_dir => {
@@ -761,8 +843,26 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
                 if (count == 0) return error.InvalidInstancesValue;
                 modifiers.instances = count;
             },
+            .control_dir => {
+                const trimmed = std.mem.trim(u8, value, " \t\r\n");
+                if (trimmed.len == 0) return error.MissingControlDirValue;
+                const owned = try alloc.dupe(u8, trimmed);
+                if (modifiers.control_dir) |old| alloc.free(old);
+                modifiers.control_dir = owned;
+            },
+            .control_key_fd => {
+                const fd = std.fmt.parseInt(i32, value, 10) catch return error.InvalidControlKeyFdValue;
+                // 0, 1, and 2 are the terminal.
+                if (fd < 3) return error.InvalidControlKeyFdValue;
+                modifiers.control_key_fd = fd;
+            },
         }
     }
+
+    // The control dir accepts only commands signed with the key, so one never
+    // goes without the other.
+    if (modifiers.control_dir != null and modifiers.control_key_fd == null) return error.MissingControlKeyFd;
+    if (modifiers.control_key_fd != null and modifiers.control_dir == null) return error.MissingControlDirForKey;
 
     const override_slice = try overrides.toOwnedSlice(alloc);
     errdefer if (override_slice.len > 0) alloc.free(override_slice);
@@ -770,6 +870,9 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
     const placement_slice = try placements.toOwnedSlice(alloc);
     errdefer if (placement_slice.len > 0) alloc.free(placement_slice);
     modifiers.tool_placement_overrides = placement_slice;
+    const relaunch_slice = try relaunch_words.toOwnedSlice(alloc);
+    errdefer freeArgs(alloc, relaunch_slice);
+    modifiers.relaunch_args = relaunch_slice;
     modifiers.additional_directories = try directories.toOwnedSlice(alloc);
     return .{ .remaining = args[parser.index..], .modifiers = modifiers, .prompt = prompt };
 }
@@ -2252,6 +2355,10 @@ fn runNonInteractiveWithDeps(
         try writeStderr(deps, "fx: --instances applies to interactive sessions\n");
         return usage_failure;
     }
+    if (global_args.modifiers.control_dir != null) {
+        try writeStderr(deps, "fx: --control-dir applies to interactive sessions\n");
+        return usage_failure;
+    }
 
     if (isVersionFlag(effective_args[0])) {
         if (effective_args.len != 1) {
@@ -3442,10 +3549,6 @@ fn runPasteSetup(
     deps: RunDeps,
     command: []const u8,
 ) !bool {
-    if (secret_store.isDisabled()) {
-        try writePasteFailure(alloc, deps, command, "stored API keys are disabled by FX_DISABLE_KEYCHAIN");
-        return false;
-    }
     if (!try deps.setup_terminal_available(deps.setup_ctx)) {
         try writePasteFailure(alloc, deps, command, "an interactive terminal is required to paste an API key");
         return false;
@@ -3481,7 +3584,7 @@ fn runPasteSetup(
 
     const message = try alloc.print(
         "Saved API key to {s}.\n",
-        .{secret_store.backend_label},
+        .{secret_store.backendLabel()},
     );
     defer alloc.free(message);
     try writeStdout(deps, message);
@@ -6066,6 +6169,10 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
         error.MissingProfileValue => "--profile requires a profile name",
         error.InvalidProfileName => "--profile names use lowercase letters, digits, '-', or '_'",
         error.InvalidInstancesValue => "--instances takes a whole number of at least 1",
+        error.MissingControlDirValue => "--control-dir requires a directory path",
+        error.MissingControlKeyFd => "--control-dir requires --control-key-fd <n>, the fd fx reads its signing key from",
+        error.MissingControlDirForKey => "--control-key-fd applies only with --control-dir",
+        error.InvalidControlKeyFdValue => "--control-key-fd takes a file descriptor number of at least 3",
         error.InvalidEffortValue => "--effort value is not a valid reasoning effort",
         error.InvalidProviderValue => agent_run_flags.valueRule(.provider),
         error.InvalidProviderOrderValue => agent_run_flags.valueRule(.provider_order),
@@ -6153,6 +6260,15 @@ fn runConfigSchema(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !R
 }
 
 fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Options) !RunResult {
+    if (opts.verb == .schema) {
+        // The schema reads no setting, so a profile fx can't read does not
+        // stop it, as fx config schema does not.
+        var schema_arena: std.heap.ArenaAllocator = .init(alloc);
+        defer schema_arena.deinit();
+        const schema = try cli_theme.render(schema_arena.allocator(), opts, null, .global);
+        try writeStdout(deps, schema.text);
+        return .handled_success;
+    }
     var startup = deps.load_startup_state_without_credentials(alloc, cfg.default_model, cfg.default_agent_step_limit) catch |err| {
         try writeCommandFailure(alloc, deps, "theme", err, opts.format);
         return .handled_failure;
@@ -6840,12 +6956,46 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     var unconfirmed: ?[]u8 = null;
     defer if (unconfirmed) |detail| alloc.free(detail);
     try mergeDoctorChecks(alloc, local.items, probe_checks.items, probes.catalog != null, &checks, &unconfirmed);
-    // An area the person named always gets a line, so the report says it was
-    // checked; only MCP has no line of its own when nothing is configured.
-    if (opts.areas.contains(.mcp) and mcp_inspection.snapshot.servers.len == 0) {
+    // Each configured server gets a line, and so does an MCP area with none.
+    // When servers are configured but doctor checked none of them, as with no
+    // HOME, where fx starts no MCP server, one line says so, whatever other
+    // MCP lines, such as a skipped entry, the area already has.
+    var unchecked_mcp: ?[]u8 = null;
+    defer if (unchecked_mcp) |detail| alloc.free(detail);
+    var unreadable_mcp: ?[]u8 = null;
+    defer if (unreadable_mcp) |detail| alloc.free(detail);
+    if (opts.areas.contains(.mcp)) {
         var mcp_lines = false;
         for (checks.items) |entry| mcp_lines = mcp_lines or entry.name.area() == .mcp;
-        if (!mcp_lines) try checks.append(alloc, .{ .name = .mcp_config, .status = .ok, .detail = "no MCP server is configured" });
+        const configured = mcp_inspection.snapshot.servers.len;
+        if (configured > 0 and !probes.mcp_checked) {
+            const no_home = io_mod.homeDir() == null;
+            unchecked_mcp = try alloc.print("{d} MCP server{s} not checked: {s}", .{
+                configured,
+                if (configured == 1) " was" else "s were",
+                if (no_home) io_mod.no_home_dir_reason else "fx could not load them",
+            });
+            try checks.append(alloc, .{
+                .name = .mcp,
+                .status = .warn,
+                .detail = unchecked_mcp.?,
+                .fix = if (no_home) "set HOME, then " ++ doctor_areas.Area.again(.mcp) else "fx mcp list",
+            });
+        } else if (!mcp_lines) {
+            // A config fx could not read lists no server, but that does not
+            // mean none is configured.
+            if (mcp_inspection.inspection_error) |reason| {
+                unreadable_mcp = try alloc.print("the MCP config could not be read: {s}", .{reason});
+                try checks.append(alloc, .{
+                    .name = .mcp_config,
+                    .status = .fail,
+                    .detail = unreadable_mcp.?,
+                    .fix = profile_paths.displayText("check that .mcp.json and ~/.fx/mcp.json can be read, then " ++ doctor_areas.Area.again(.mcp)),
+                });
+            } else if (configured == 0) {
+                try checks.append(alloc, .{ .name = .mcp_config, .status = .ok, .detail = "no MCP server is configured" });
+            }
+        }
     }
 
     var failed = false;
@@ -7453,6 +7603,82 @@ test "launch flags may follow the resume word and its target" {
     try std.testing.expectError(error.InvalidFlag, parseInteractiveLaunch(alloc, bad, command_catalog));
     try std.testing.expectEqualStrings("--bogus", launchFlagFailure(bad).?.unknown.flag);
     try std.testing.expectError(error.InvalidResumeArgs, parseInteractiveLaunch(alloc, &.{ "session", "resume", "last", "hello" }, command_catalog));
+}
+
+test "control-dir launch flags parse together, stay out of relaunch_args, and refuse each other's absence" {
+    const alloc = std.testing.allocator;
+    const command_catalog = testCommandCatalog();
+    var parsed = try parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl", "--control-key-fd", "3" }, command_catalog);
+    const launch = switch (parsed) {
+        .interactive => |*launch| launch,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer launch.deinit(alloc);
+    try std.testing.expectEqualStrings("/tmp/fx-ctrl", launch.modifiers.control_dir.?);
+    try std.testing.expectEqual(@as(?i32, 3), launch.modifiers.control_key_fd);
+    try std.testing.expectEqual(@as(usize, 0), launch.modifiers.relaunch_args.len);
+    try std.testing.expectError(error.MissingControlDirValue, parseInteractiveLaunch(alloc, &.{ "--control-dir=", "--control-key-fd=3" }, command_catalog));
+    try std.testing.expectError(error.MissingControlKeyFd, parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl" }, command_catalog));
+    try std.testing.expectError(error.MissingControlDirForKey, parseInteractiveLaunch(alloc, &.{ "--control-key-fd", "3" }, command_catalog));
+    try std.testing.expectError(error.InvalidControlKeyFdValue, parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl", "--control-key-fd", "1" }, command_catalog));
+}
+
+test "a launch keeps its flags as argv words that start the same launch again in a session's folder (D112)" {
+    const alloc = std.testing.allocator;
+    const command_catalog = testCommandCatalog();
+    var parsed = try parseInteractiveLaunch(alloc, &.{ "--ask", "--model", "x", "--instances", "2", "-r", "--effort", "low", "--add-dir", "rel/extra", "--add-dir=/abs/extra", "--context-limit", "skill_file_bytes=1" }, command_catalog);
+    const launch = switch (parsed) {
+        .interactive => |*launch| launch,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer launch.deinit(alloc);
+    const words = launch.modifiers.relaunch_args;
+    try std.testing.expectEqual(@as(usize, 6), words.len);
+    try std.testing.expectEqualStrings("--ask", words[0]);
+    try std.testing.expectEqualStrings("--model=x", words[1]);
+    try std.testing.expectEqualStrings("--effort=low", words[2]);
+    const here = try io_mod.realpathAlloc(alloc, ".");
+    defer alloc.free(here);
+    const relative = try std.Io.Dir.path.join(alloc, &.{ here, "rel/extra" });
+    defer alloc.free(relative);
+    try std.testing.expect(std.mem.startsWith(u8, words[3], "--add-dir="));
+    try std.testing.expectEqualStrings(relative, words[3]["--add-dir=".len..]);
+    try std.testing.expectEqualStrings("--add-dir=/abs/extra", words[4]);
+    try std.testing.expectEqualStrings("--context-limit=skill_file_bytes=1", words[5]);
+
+    // The words and `--resume <id>` give the same launch, but in one instance.
+    var line: std.ArrayList([:0]const u8) = .empty;
+    defer {
+        for (line.items) |word| alloc.free(word);
+        line.deinit(alloc);
+    }
+    for (words) |word| try line.append(alloc, try alloc.dupeSentinel(u8, word, 0));
+    try line.append(alloc, try alloc.dupeSentinel(u8, "--resume", 0));
+    try line.append(alloc, try alloc.dupeSentinel(u8, "abc123", 0));
+    var again = try parseInteractiveLaunch(alloc, line.items, command_catalog);
+    const relaunched = switch (again) {
+        .interactive => |*value| value,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer relaunched.deinit(alloc);
+    try std.testing.expectEqualStrings("abc123", relaunched.requested_resume.?.id);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), relaunched.modifiers.permission_override);
+    try std.testing.expectEqualStrings("x", relaunched.modifiers.model_override.?);
+    try std.testing.expectEqualStrings("low", relaunched.modifiers.effort_override.?.label());
+    try std.testing.expectEqual(@as(?usize, null), relaunched.modifiers.instances);
+    try std.testing.expectEqual(@as(usize, 2), relaunched.modifiers.additional_directories.len);
+    try std.testing.expectEqualStrings(relative, relaunched.modifiers.additional_directories[0]);
+    try std.testing.expectEqual(@as(usize, 1), relaunched.modifiers.context_limit_overrides.len);
+    try std.testing.expectEqual(words.len, relaunched.modifiers.relaunch_args.len);
 }
 
 test "interactive invocation is the bare launch, not another command" {
@@ -8816,17 +9042,31 @@ test "login --api-key stores a pasted key without a warning" {
         try std.testing.expectEqual(@as(usize, 1), capture.setup_store_calls);
         try std.testing.expect(capture.setup_value_matched);
         try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "deprecated") == null);
-        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), cfg.secret_store.backend_label) != null);
+        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), cfg.secret_store.backendLabel()) != null);
     }
+
+    // With FX_DISABLE_KEYCHAIN=1, `fx login --api-key` saves to ~/.fx/api-key instead of Keychain.
+    const native_secret_store = @import("../hosts/native_secret_store.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(home);
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
 
     var capture = CaptureOutput.init(std.testing.allocator);
     defer capture.deinit();
-    capture.setup_store_disabled = true;
     var cfg = testConfig();
-    cfg.secret_store = capture.secretStore();
+    cfg.secret_store = native_secret_store.provider;
     const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ "login", "--api-key" }, cfg, capture.deps());
-    try std.testing.expectEqual(RunResult.handled_failure, result);
-    try std.testing.expectEqualStrings("fx login: stored API keys are disabled by FX_DISABLE_KEYCHAIN\n", capture.stderr.written());
+    try std.testing.expectEqual(RunResult.handled_success, result);
+    try std.testing.expectEqualStrings("Saved API key to profile file.\n", capture.stdout.written());
+    const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
+    try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
 }
 
 test "login arguments take one provider and --api-key only for vercel and google" {
@@ -10113,7 +10353,6 @@ const CaptureOutput = struct {
     setup_read_calls: usize = 0,
     setup_value_matched: bool = false,
     setup_interactive_store: bool = false,
-    setup_store_disabled: bool = false,
     setup_terminal: bool = true,
     setup_terminal_hung_up: bool = false,
     gemini_interactive: bool = false,
@@ -10153,7 +10392,6 @@ const CaptureOutput = struct {
         return .{
             .context = self,
             .backend_label = "test credential store",
-            .is_disabled_fn = captureSecretStoreIsDisabled,
             .load_fn = captureSecretStoreLoad,
             .store_fn = captureSecretStoreWrite,
             .store_interactive_fn = captureSecretStoreInteractiveWrite,
@@ -10198,11 +10436,6 @@ fn captureReadMaskedKey(
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
     capture.setup_read_calls += 1;
     return alloc.dupe(u8, "paste-only-test-key");
-}
-
-fn captureSecretStoreIsDisabled(ctx: ?*anyopaque) bool {
-    const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
-    return capture.setup_store_disabled;
 }
 
 fn captureSecretStoreLoad(
@@ -10256,6 +10489,115 @@ fn clearMcpConfigInspectionForTest(
 var mcp_local_inspection_calls_for_test: usize = 0;
 var mcp_profile_add_calls_for_test: usize = 0;
 var mcp_profile_remove_calls_for_test: usize = 0;
+
+test "doctor mcp warns that configured servers were not checked when the MCP host does not load" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("PATH", "");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var cfg = testConfig();
+    cfg.inspect_mcp_local_config = oneServerMcpLocalInspectionForTest;
+    cfg.load_mcp_host = failingMcpHostLoadForTest;
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const result = try runIfRequestedWithDeps(alloc, &.{ @constCast("doctor"), @constCast("mcp"), @constCast("--json") }, cfg, capture.deps());
+    // A warning, not a failure: the server may be fine.
+    try std.testing.expectEqual(RunResult.handled_success, result);
+    try std.testing.expect(std.mem.find(
+        u8,
+        capture.stdout.written(),
+        "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"",
+    ) != null);
+}
+
+test "doctor mcp still names the servers it did not check when a config issue shares the area" {
+    const alloc = std.testing.allocator;
+    const out = try doctorMcpJsonForTest(alloc, oneServerAndIssueMcpLocalInspectionForTest);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.find(u8, out, "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"~/.fx/mcp.json server 'bad' was skipped") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"") != null);
+}
+
+test "doctor mcp says the MCP config could not be read, not that no server is configured" {
+    const alloc = std.testing.allocator;
+    const out = try doctorMcpJsonForTest(alloc, unreadableWorkspaceMcpLocalInspectionForTest);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.find(u8, out, "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"the MCP config could not be read: AccessDenied\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "no MCP server is configured") == null);
+}
+
+/// Runs `fx doctor mcp --json` with HOME set, the inspection `inspect`, and a
+/// host load that fails. The caller frees the stdout it returns.
+fn doctorMcpJsonForTest(alloc: Allocator, inspect: mcp_health.InspectLocalConfigFn) ![]u8 {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("PATH", "");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var cfg = testConfig();
+    cfg.inspect_mcp_local_config = inspect;
+    cfg.load_mcp_host = failingMcpHostLoadForTest;
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    _ = try runIfRequestedWithDeps(alloc, &.{ @constCast("doctor"), @constCast("mcp"), @constCast("--json") }, cfg, capture.deps());
+    return alloc.dupe(u8, capture.stdout.written());
+}
+
+/// One configured server, `docs`, and one profile entry fx skipped.
+fn oneServerAndIssueMcpLocalInspectionForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try oneServerMcpLocalInspectionForTest(alloc, workspace_root);
+    errdefer inspection.deinit(alloc);
+    alloc.free(inspection.snapshot.configuration_issues);
+    inspection.snapshot.configuration_issues = &.{};
+    const issues = try alloc.alloc(mcp_health.ConfigurationIssue, 1);
+    errdefer alloc.free(issues);
+    issues[0] = .{ .message = try alloc.dupe(u8, "~/.fx/mcp.json server 'bad' was skipped: fx can't read it."), .profile = true };
+    inspection.snapshot.configuration_issues = issues;
+    return inspection;
+}
+
+/// No server listed, because the project's MCP config could not be read.
+fn unreadableWorkspaceMcpLocalInspectionForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try mcp_health.inspectLocalConfigUnavailable(alloc, workspace_root);
+    inspection.inspection_error = "AccessDenied";
+    return inspection;
+}
+
+/// One configured server, `docs`, and nothing wrong with the config.
+fn oneServerMcpLocalInspectionForTest(
+    alloc: Allocator,
+    _: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    const servers = try alloc.alloc(mcp_health.ConfiguredServerSnapshot, 1);
+    errdefer alloc.free(servers);
+    servers[0] = .{ .configured_name = try alloc.dupe(u8, "docs"), .source = .profile, .scope = .profile, .required = false, .transport = .stdio };
+    errdefer alloc.free(servers[0].configured_name);
+    return .{ .snapshot = .{ .servers = servers, .configuration_issues = try alloc.alloc(mcp_health.ConfigurationIssue, 0) } };
+}
+
+fn failingMcpHostLoadForTest(_: Allocator, _: []const u8, _: @import("../tooling/tool_dispatch.zig").Registry, _: mcp_host.Extras) anyerror!?*mcp_host.Host {
+    return error.TestMcpHostLoadFailed;
+}
 
 fn failingMcpLocalInspectionForTest(
     alloc: Allocator,

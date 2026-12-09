@@ -22,6 +22,8 @@ const file_index = @import("../workspace/file_index.zig");
 const app_workspace_runtime = @import("app_workspace_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_commands = @import("app_commands.zig");
+const composer_menu = @import("composer_menu.zig");
+const ComposerMenu = composer_menu.ComposerMenu;
 const copy_targets = @import("copy_targets.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
@@ -400,17 +402,13 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         fn routeNonSlashPickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {
-            if (try routeAgentsMenuMove(app, agent, delta)) return true;
-            if (try routeMcpHostMenuMove(app, agent, delta)) return true;
-            if (try routeSettingsMenuMove(app, agent, delta)) return true;
-            if (try routeHelpMenuMove(app, agent, delta)) return true;
-            if (try routeModelMenuMove(app, agent, delta)) return true;
-            if (try routeEffortMenuMove(app, agent, delta)) return true;
-            if (try routeUsageMenuMove(app, agent, delta)) return true;
+            if (composer_menu.Menus(App).active(app, agent)) |menu| {
+                if (try routeComposerMenuMove(app, agent, menu, delta)) return true;
+            }
             if (routeAuthPickerMove(app, agent, delta)) return true;
+            // A `$` skill list, which searches with part of the draft.
             if (try routeSkillsMenuMove(app, agent, delta)) return true;
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
-                if (try routeSessionPickerMove(app, agent, delta)) return true;
                 if (try routeForkMenuMove(app, agent, delta)) return true;
             }
             if (hasCopyQuery(app)) {
@@ -436,6 +434,26 @@ pub fn CompletionRuntime(comptime App: type) type {
             // Mid-turn bare `/model`: consume arrows without slash/skill navigation.
             if (agent.stream.active and picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) return true;
             return false;
+        }
+
+        /// ↑ and ↓ in `menu`, which holds the composer, move its selection.
+        /// A session picker moves none while a response streams, so the arrow
+        /// goes on to the composer.
+        pub fn routeComposerMenuMove(app: *App, agent: *AppAgent, menu: ComposerMenu, delta: i32) !bool {
+            return switch (menu) {
+                .agents => try routeAgentsMenuMove(app, agent, delta),
+                .settings => try routeSettingsMenuMove(app, agent, delta),
+                .model => try routeModelMenuMove(app, agent, delta),
+                .help => try routeHelpMenuMove(app, agent, delta),
+                .effort => try routeEffortMenuMove(app, agent, delta),
+                .usage => try routeUsageMenuMove(app, agent, delta),
+                .mcp => try routeMcpHostMenuMove(app, agent, delta),
+                .skills => try routeSkillsMenuMove(app, agent, delta),
+                .sessions => if (comptime runtime_profile.allows(App, .durable_sessions))
+                    try routeSessionPickerMove(app, agent, delta)
+                else
+                    false,
+            };
         }
 
         fn routeMcpHostMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
@@ -465,15 +483,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             const menu = &app.input_runtime.settings_menu;
             if (!menu.active) return false;
             const snapshot = app_commands.settingsCatalogSnapshot(app);
-            var projection = render_input.settingsMenuProjection(
-                menu,
-                snapshot,
-                app.input_runtime.edit_state.input.items,
-            );
+            const projection = if (comptime @hasField(App, "model_cache"))
+                render_input.settingsMenuWithModels(menu, snapshot, &app.model_cache, app.input_runtime.edit_state.input.items)
+            else
+                render_input.settingsMenuProjection(menu, snapshot, app.input_runtime.edit_state.input.items);
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) {
-                    projection.models = render_input.modelMenuProjection(&app.model_cache);
                     _ = app.model_cache.menu.moveVisibleItems(
+                        app.input_runtime.edit_state.input.items,
                         delta,
                         @max(
                             settings_menu_presentation.visibleModelItemsForBudget(
@@ -518,10 +535,12 @@ pub fn CompletionRuntime(comptime App: type) type {
         fn routeModelMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (comptime !@hasField(App, "model_cache")) return false;
             if (!app.model_cache.menu.active) return false;
+            const query = app.input_runtime.edit_state.input.items;
             _ = app.model_cache.menu.moveVisibleItems(
+                query,
                 delta,
                 model_menu_presentation.visibleNavigationItemsForBudget(
-                    render_input.modelMenuProjection(&app.model_cache),
+                    render_input.modelMenuProjection(&app.model_cache, query),
                     try inlineMenuRowBudget(app, agent, model_menu_presentation.max_inline_rows),
                 ),
             );
@@ -598,12 +617,12 @@ pub fn CompletionRuntime(comptime App: type) type {
             // Each arrow key passes here, so a menu not drawn reads no
             // footer, and its keys go to the composer: a `$` mention can
             // keep the menu open with nothing drawn.
-            if (!app.skills.menuVisible()) return false;
-            return app.skills.moveMenuSelectionVisibleRows(delta, try skillsMenuVisibleRows(app, agent));
+            if (!app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return false;
+            return app.skills.moveMenuSelectionVisibleRows(app.input_runtime.edit_state.input.items, delta, try skillsMenuVisibleRows(app, agent));
         }
 
         fn skillsMenuVisibleRows(app: *App, agent: *AppAgent) !u16 {
-            const projection = render_input.skillsMenuProjection(&app.skills);
+            const projection = render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items);
             return skills_menu_presentation.inlineVisibleNavigationRowsForBudget(
                 projection,
                 try inlineMenuRowBudget(app, agent, input_presentation.max_model_picker_rows + 2),
@@ -663,12 +682,13 @@ pub fn CompletionRuntime(comptime App: type) type {
         pub fn syncSessionPickerWindowStart(app: *App, agent: *AppAgent) !void {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
             const picker = &agent.session_persistence.session_picker;
-            const item_count = picker.navigationItemCount();
+            const query = app.input_runtime.edit_state.input.items;
+            const item_count = picker.navigationItemCount(query);
             if (!picker.active or item_count == 0) {
                 picker.window_start = 0;
                 return;
             }
-            picker.syncWindowStart(try sessionPickerVisibleItems(app, agent));
+            picker.syncWindowStart(query, try sessionPickerVisibleItems(app, agent));
         }
 
         fn sessionPickerVisibleItems(app: *App, agent: *AppAgent) !u16 {
@@ -682,7 +702,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .scope = picker.scope,
                 .selected_index = picker.selected,
                 .window_start = picker.window_start,
-                .query = picker.query(),
+                .query = app.input_runtime.edit_state.input.items,
                 .selection_failure = picker.selection_failure,
             };
             return resume_menu_presentation.visibleNavigationItemsForBudget(
@@ -851,8 +871,12 @@ pub fn CompletionRuntime(comptime App: type) type {
         pub fn visibleInlineSkillCompletion(app: *App, agent: *AppAgent) ?InlineSkillCompletion {
             if (comptime !@hasField(App, "skills")) return null;
             if (!inlineCompletionSurfaceAvailable(app, agent)) return null;
-            if (app.input_runtime.picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .skill) return null;
-            const query = app.input_runtime.picker.activeInlineSkillQuery(&app.input_runtime.edit_state) orelse return null;
+            const editor = &app.input_runtime.edit_state;
+            // The suffix draws after the cursor, so as the slash one it shows
+            // only at the end of the text, never over the text after it.
+            if (editor.cursor != editor.input.items.len) return null;
+            if (app.input_runtime.picker.inlinePickerTriggerKind(editor) != .skill) return null;
+            const query = app.input_runtime.picker.activeInlineSkillQuery(editor) orelse return null;
             const match = skill_runtime.firstSkillNameCompletion(app.skills.items, query.query) orelse return null;
             if (!inlineSuffixCanRender(app, agent, match.suffix)) return null;
             return .{
@@ -963,30 +987,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             return true;
         }
 
+        /// A menu that holds the composer, or a `$` skill list on screen,
+        /// draws in the footer where an inline completion would.
         fn catalogMenuOwnsSurface(app: *App, agent: *AppAgent) bool {
-            if (app.input_runtime.help_menu.active or app.input_runtime.settings_menu.active) return true;
-            if (comptime @hasField(App, "instances")) {
-                if (app.instances.agents_menu.open) return true;
-            }
+            if (composer_menu.Menus(App).active(app, agent) != null) return true;
             if (comptime @hasField(App, "skills")) {
                 if (comptime @hasField(@TypeOf(app.skills), "menu")) {
-                    if (app.skills.menuVisible()) return true;
+                    if (app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return true;
                 }
-            }
-            if (comptime @hasField(App, "model_cache")) {
-                if (app.model_cache.menu.active) return true;
-            }
-            if (comptime @hasField(App, "mcp")) {
-                if (comptime @hasDecl(@TypeOf(app.mcp), "hostMenuActive")) {
-                    if (app.mcp.hostMenuActive()) return true;
-                }
-            }
-            if (app.input_runtime.effort_menu.active) return true;
-            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
-                if (app.input_runtime.usage_menu.active) return true;
-            }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                if (agent.session_persistence.session_picker.active) return true;
             }
             return false;
         }
@@ -1596,25 +1604,17 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// A model picker or key prompt that a worker or a card opens takes
         /// the composer, so every menu that holds the composer or the footer
         /// closes first: one left open would hide it or take Enter, Esc, and
-        /// Ctrl+C ahead of it. `/effort`, `/usage`, help, and the agent list
-        /// give back the draft they set aside. A menu that searches with the
-        /// composer has its query cleared (`closeQueryMenus`), so the picker
+        /// Ctrl+C ahead of it. Each gives back the draft it set aside and
+        /// drops its query (`app_commands.closeComposerMenu`), so the picker
         /// never sets the query aside as the draft. The panels set nothing
         /// aside and hold no query, so the composer keeps its text: a shortcut
         /// bound to `/status` opens one over the person's draft. A `$` skill
         /// list reads its query from the draft, so that text stays too.
         pub fn closeComposerMenusForPicker(app: *App, reason: []const u8) void {
-            const InputRuntime = @TypeOf(app.input_runtime);
-            if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, reason);
-            if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, reason);
-            if (comptime @hasDecl(InputRuntime, "closeHelpMenu")) {
-                _ = app.input_runtime.closeHelpMenu(app.alloc, reason);
-            } else if (comptime @hasField(InputRuntime, "help_menu")) app.input_runtime.help_menu.close();
             const composer_agent = if (comptime agents.hasAgentField(App, "session_persistence")) composerAgentOf(app) else {};
-            _ = app_commands.Handlers(App).closeQueryMenus(app, composer_agent, reason);
-            if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
-            if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();
-            if (comptime @hasField(InputRuntime, "workspace_menu")) app.input_runtime.workspace_menu.close();
+            const commands = app_commands.Handlers(App);
+            _ = commands.closeComposerMenus(app, composer_agent, reason, composer_menu.ComposerMenuSet.initOne(.agents));
+            commands.closePanelsIfPresent(app);
             if (comptime @hasField(App, "skills")) app.skills.closeMenu();
             if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "pickerView")) {
                 const auth_picker = app.auth.pickerView();
@@ -1637,15 +1637,14 @@ pub fn CompletionRuntime(comptime App: type) type {
                     composer_agent.session_persistence.fork_menu.close(app.alloc);
                 }
             }
-            // After the query is cleared: the agent list gives back the draft
+            // Last, after the other queries are cleared and the sign-in
+            // picker's key line is gone: the agent list gives back the draft
             // it set aside.
-            if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
+            if (composer_menu.Menus(App).isOpen(app, composer_agent, .agents)) {
+                _ = commands.closeComposerMenu(app, composer_agent, .agents, reason);
+            }
         }
 
-        /// The agent whose composer is on screen. The session picker, `/fork`,
-        /// and a prompt that waits for a sign-in are its own. A hidden
-        /// subagent's events run with that subagent as the screen's owner
-        /// (`visitScreen`), so `screenAgentOf` would name it.
         fn composerAgentOf(app: *App) *AppAgent {
             if (comptime @hasField(App, "agent_on_screen")) {
                 return if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
@@ -1946,8 +1945,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             count: usize = 0,
             index: usize = 0,
             window_start: usize = 0,
-            /// The highlight is on the speed the arrows moved to.
-            follows_arrows: bool = false,
 
             pub fn rows(self: *const SpeedColumn) []const []const u8 {
                 return self.labels[0..self.count];
@@ -1964,7 +1961,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             const exact = if (speedSelection(typed)) |speed| speedRow(rows, speed.label) else null;
             column.index = picker_columns.highlightRow(highlighted, exact, speedRow(rows, speedInUse(app)), typed.len == 0);
             column.window_start = app.input_runtime.picker.model_picker_fast_window_start;
-            column.follows_arrows = highlighted != null;
             return column;
         }
 
@@ -2907,7 +2903,7 @@ test "an arrow key reads no footer for the skills menu while it is closed" {
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.snapshot_calls);
 
     // Open, the move reads the footer's rows once and moves the selection.
-    app.skills.openMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
     try std.testing.expect(try rt.routeSkillsMenuMove(&app, &app.main_agent, 1));
     try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.snapshot_calls);
     try std.testing.expectEqual(@as(usize, 1), app.skills.menu.selected_index);
@@ -2924,14 +2920,15 @@ test "an arrow key leaves a hidden $ mention menu alone and reads no footer" {
     var app = SkillsMoveTestApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
     defer app.input_runtime.deinit(alloc);
 
-    for ([_][]const u8{ "missing", "alpha." }) |query| {
-        app.skills.openMenuWithQuery(.dollar, null, query);
+    for ([_][]const u8{ "$missing", "$alpha." }) |mention| {
+        try app.input_runtime.edit_state.setText(alloc, mention);
+        app.skills.openMenuAt(.dollar, .{ .start = 0, .end = mention.len }, mention);
         try std.testing.expect(app.skills.menu.active);
-        try std.testing.expect(!app.skills.menuVisible());
+        try std.testing.expect(!app.skills.menuVisible(mention));
         try std.testing.expect(!try rt.routeSkillsMenuMove(&app, &app.main_agent, -1));
         try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.snapshot_calls);
     }
-    try std.testing.expect(app.skills.menuItemCount() > 0);
+    try std.testing.expect(app.skills.menuItemCount(app.input_runtime.edit_state.input.items) > 0);
 }
 
 test "model picker ownership suppresses inline skill completion" {

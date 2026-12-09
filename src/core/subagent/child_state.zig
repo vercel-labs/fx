@@ -1760,9 +1760,9 @@ test "every saved child line's data reads without a crash on fuzzed bytes, and w
             "{\"closed\":true}",
             "",
         }, &.{
-            &.{ .{ .bytes = fuzz_spawn_line }, .{ .bytes = "w1" }, @import("fuzz_seed").value(bool, false), .{ .int = 1 } },
-            &.{ .{ .bytes = fuzz_spawn_line }, .{ .bytes = "w2" }, @import("fuzz_seed").value(bool, true), .{ .int = 5 } },
-            &.{ .{ .bytes = "{\"agent\":\"Bad Name\",\"fingerprint\":\"ab\",\"by\":7}" }, .{ .bytes = "" }, @import("fuzz_seed").value(bool, false), .{ .int = 4 } },
+            &.{ .{ .bytes = fuzz_spawn_line }, .{ .bytes = "w1" }, @import("fuzz_seed").value(bool, false), variantRead(session_adapter.ChildOutcome, .failed) },
+            &.{ .{ .bytes = fuzz_spawn_line }, .{ .bytes = "w2" }, @import("fuzz_seed").value(bool, true), variantRead(session_adapter.ChildOutcome, null) },
+            &.{ .{ .bytes = "{\"agent\":\"Bad Name\",\"fingerprint\":\"ab\",\"by\":7}" }, .{ .bytes = "" }, @import("fuzz_seed").value(bool, false), variantRead(session_adapter.ChildOutcome, .lost) },
         }) ++ fuzz_child_fact_seeds ++ @import("fuzz_corpus").subagent_child_data.*),
     });
 }
@@ -1775,13 +1775,36 @@ test "every saved child line's data reads without a crash on fuzzed bytes, and w
 /// JSON escapes.
 const fuzz_child_fact_seeds = seeds: {
     const seed = @import("fuzz_seed");
-    const no_bytes = [_]seed.Read{ .{ .bytes = "" }, .{ .bytes = "" }, .{ .bytes = "" }, seed.value(bool, false), .{ .int = 0 } };
+    const no_bytes = [_]seed.Read{ .{ .bytes = "" }, .{ .bytes = "" }, .{ .bytes = "" }, seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .ok) };
     break :seeds [_][]const u8{
-        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "reviewer" }, .{ .int = 1 }, .{ .int = 2 }, .{ .bytes = "w1" }, .{ .int = 1 }, seed.value(bool, true), seed.value(usize, 3), .{ .bytes = "boom" }, seed.value(bool, true), seed.value(bool, false), .{ .int = 1 } })),
-        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, .{ .int = 3 }, .{ .int = 0 }, .{ .bytes = "" }, .{ .int = 3 }, seed.value(bool, false), .{ .bytes = "" }, seed.value(bool, false), seed.value(bool, false), .{ .int = 0 } })),
-        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, .{ .int = 0 }, .{ .int = 1 }, .{ .bytes = "\x1d" }, .{ .int = 2 }, seed.value(bool, true), seed.value(usize, 0), .{ .bytes = "" }, seed.value(bool, true), seed.value(bool, false), .{ .int = 4 } })),
+        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "reviewer" }, variantRead(reports.Rule, .every_turn), variantRead(reports.StartedBy, .child), .{ .bytes = "w1" }, variantRead(Cause, .fx_quit), seed.value(bool, true), seed.value(usize, 3), .{ .bytes = "boom" }, seed.value(bool, true), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .failed) })),
+        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, variantRead(reports.Rule, null), variantRead(reports.StartedBy, .user), .{ .bytes = "" }, variantRead(Cause, null), seed.value(bool, false), .{ .bytes = "" }, seed.value(bool, false), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .ok) })),
+        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, variantRead(reports.Rule, .final), variantRead(reports.StartedBy, .parent), .{ .bytes = "\x1d" }, variantRead(Cause, .user_close), seed.value(bool, true), seed.value(usize, 0), .{ .bytes = "" }, seed.value(bool, true), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .lost) })),
     };
 };
+
+/// The read that makes `smith.index` pick `value` out of `E`'s values, as
+/// the fuzz targets here pick an enum, or, for null, the one just past them
+/// that an optional pick reads as none. A new order of `E` keeps each seed's
+/// pick.
+fn variantRead(comptime E: type, comptime value: ?E) @import("fuzz_seed").Read {
+    const values = comptime std.enums.values(E);
+    const picked = value orelse return .{ .int = values.len };
+    return .{ .int = comptime std.mem.findScalar(E, values, picked).? };
+}
+
+test "variantRead picks each value of the fuzzed enums, and none past them" {
+    const fuzz_seed = @import("fuzz_seed");
+    inline for (.{ session_adapter.ChildOutcome, reports.Rule, reports.StartedBy, Cause }) |E| {
+        const values = comptime std.enums.values(E);
+        inline for (values) |value| {
+            var smith: std.testing.Smith = .{ .in = comptime fuzz_seed.encode(&.{variantRead(E, value)}) };
+            try std.testing.expectEqual(value, values[smith.index(values.len + 1)]);
+        }
+        var none: std.testing.Smith = .{ .in = comptime fuzz_seed.encode(&.{variantRead(E, null)}) };
+        try std.testing.expectEqual(values.len, none.index(values.len + 1));
+    }
+}
 
 test "every saved input of the subagent_child_data fuzz target starts with the length of the bytes it holds" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_child_data, fuzz_child_data_bytes);
@@ -3522,12 +3545,8 @@ test "a parent's load of a child with fuzzed saved lines keeps the other child, 
     const no = comptime fuzz_seed.value(bool, false);
     const yes = comptime fuzz_seed.value(bool, true);
     const Seed = struct {
-        /// The read that picks `outcome` out of `ChildOutcome`'s values, as
-        /// `fuzzFoldedChild` reads it, so a new order of the enum keeps each
-        /// seed's outcome.
         fn outcome(comptime value: session_adapter.ChildOutcome) fuzz_seed.Read {
-            const values = comptime std.enums.values(session_adapter.ChildOutcome);
-            return .{ .int = comptime std.mem.findScalar(session_adapter.ChildOutcome, values, value).? };
+            return variantRead(session_adapter.ChildOutcome, value);
         }
     };
     // Each is a spawn line, whether a finish line follows and that line, then

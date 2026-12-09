@@ -341,6 +341,9 @@ pub const Grid = struct {
     /// The default text color OSC 10 gave the terminal, as 0xRRGGBB. Null is
     /// the terminal's own color, which OSC 110 and RIS bring back.
     default_foreground: ?u24 = null,
+    /// The background OSC 11 gave the terminal, kept as `default_foreground`
+    /// is, with OSC 111 and RIS bringing back the terminal's own.
+    default_background: ?u24 = null,
     scroll_top: u16,
     scroll_bottom: u16,
     origin_mode: bool = false,
@@ -988,22 +991,33 @@ pub const Grid = struct {
         try appendBounded(list, self.alloc, byte, max_string_bytes);
     }
 
-    /// Handles terminated OSC 8 payloads and the default text color of OSC
-    /// 10 and 110, and ignores other OSC codes. Empty URIs close the active
-    /// link; non-empty URIs open one.
+    /// The color of an OSC 10 or 11 that sets one as `#rrggbb`, the only form
+    /// fx writes. Null for a query (`?`) or another form, which leaves the
+    /// record as it was.
+    fn oscColor(spec: []const u8) ?u24 {
+        if (spec.len != 7 or spec[0] != '#') return null;
+        return std.fmt.parseInt(u24, spec[1..], 16) catch null;
+    }
+
+    /// Handles terminated OSC 8 payloads, the default text color of OSC 10
+    /// and 110, and the background of OSC 11 and 111, and ignores other OSC
+    /// codes. Empty URIs close the active link; non-empty URIs open one.
     fn dispatchOsc(self: *Grid) !void {
         const payload = self.osc_buffer.items;
         if (std.mem.eql(u8, payload, "110")) {
             self.default_foreground = null;
             return;
         }
+        if (std.mem.eql(u8, payload, "111")) {
+            self.default_background = null;
+            return;
+        }
         if (std.mem.startsWith(u8, payload, "10;")) {
-            // Only `#rrggbb` sets a color here; a query (`?`) or another
-            // color form leaves the record as it was.
-            const spec = payload["10;".len..];
-            if (spec.len == 7 and spec[0] == '#') {
-                self.default_foreground = std.fmt.parseInt(u24, spec[1..], 16) catch self.default_foreground;
-            }
+            self.default_foreground = oscColor(payload["10;".len..]) orelse self.default_foreground;
+            return;
+        }
+        if (std.mem.startsWith(u8, payload, "11;")) {
+            self.default_background = oscColor(payload["11;".len..]) orelse self.default_background;
             return;
         }
         if (payload.len < 2 or payload[0] != '8' or payload[1] != ';') return;
@@ -1267,6 +1281,7 @@ pub const Grid = struct {
         self.replaceActiveHyperlinkParams(params);
         self.current_style = source.current_style;
         self.default_foreground = source.default_foreground;
+        self.default_background = source.default_background;
     }
 
     /// Preserve the normal terminal buffer saved by DECSET ?1049 when
@@ -2133,6 +2148,7 @@ pub const Grid = struct {
         if (self.saved_normal_screen != null) self.leaveAlternateScreen();
         @memset(self.cells, .{});
         self.default_foreground = null;
+        self.default_background = null;
         self.row_origin = 0;
         self.cursor_row = 1;
         self.cursor_col = 1;
@@ -2698,9 +2714,15 @@ pub const Grid = struct {
 
     /// Whether `row` of `a` and `b`, grids of one size, holds the same cells.
     pub fn rowsMatch(a: Grid, b: Grid, row: u16) bool {
-        if (a.cols != b.cols or row == 0 or row > a.rows or row > b.rows) return false;
-        const a_base = a.rowBase(row);
-        const b_base = b.rowBase(row);
+        return rowsMatchAt(a, row, b, row);
+    }
+
+    /// Whether row `a_row` of `a` and row `b_row` of `b`, grids as wide,
+    /// hold the same cells. A row outside its grid matches nothing.
+    pub fn rowsMatchAt(a: Grid, a_row: u16, b: Grid, b_row: u16) bool {
+        if (a.cols != b.cols or a_row == 0 or b_row == 0 or a_row > a.rows or b_row > b.rows) return false;
+        const a_base = a.rowBase(a_row);
+        const b_base = b.rowBase(b_row);
         var col: usize = 0;
         while (col < a.cols) : (col += 1) {
             if (!cellsEqual(a, a.cells[a_base + col], b, b.cells[b_base + col])) return false;
@@ -6297,6 +6319,25 @@ test "bounded deterministic corrupt checkpoint fuzz" {
         ) catch continue;
         restored.deinit();
     }
+}
+
+test "OSC 11 sets the background the grid records, and OSC 111 and RIS clear it" {
+    var grid = try Grid.init(testing.allocator, 10, 2);
+    defer grid.deinit();
+    try testing.expectEqual(@as(?u24, null), grid.default_background);
+    try grid.feed("\x1b]11;#0b3d0b\x1b\\");
+    try testing.expectEqual(@as(?u24, 0x0b3d0b), grid.default_background);
+    try testing.expectEqual(@as(?u24, null), grid.default_foreground);
+    try grid.feed("\x1b]11;?\x1b\\\x1b]11;rgb:ff/ff/ff\x07");
+    try testing.expectEqual(@as(?u24, 0x0b3d0b), grid.default_background);
+    var copy = try Grid.init(testing.allocator, 10, 2);
+    defer copy.deinit();
+    try copy.copyPresentationStateFrom(grid);
+    try testing.expectEqual(@as(?u24, 0x0b3d0b), copy.default_background);
+    try grid.feed("\x1b]111\x1b\\");
+    try testing.expectEqual(@as(?u24, null), grid.default_background);
+    try grid.feed("\x1b]11;#010203\x07\x1bc");
+    try testing.expectEqual(@as(?u24, null), grid.default_background);
 }
 
 test "OSC 10 sets the default text color the grid records, and OSC 110 and RIS clear it" {

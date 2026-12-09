@@ -18,7 +18,7 @@ SKILL.md lists the ways in, the flags each one takes, and where flags go. These 
 - One concept has one name. Each surface writes it in its own case, as the table in SKILL.md shows. libfx and ACP options use their host language's case, such as `permissionMode`.
 - Values use the same words everywhere, in storage too. Permission mode is `ask`, `auto`, or `full-access`; [decided-names.md](decided-names.md) lists the legacy `yolo` spellings.
 - Boolean env values accept `1`/`0`, `true`/`false`, `on`/`off`, and `yes`/`no`, trimmed and case-insensitive.
-- Keys that other coding agents' project files already use keep their spelling, so the same files work with fx: `enabledMcpjsonServers`, `disabledMcpjsonServers`, and `enableAllProjectMcpServers`. `statusLine` was the one camelCase key fx chose itself; fx reads it until 0.0.18 and writes only `status_line`.
+- Keys that other coding agents' project files already use keep their spelling, so the same files work with fx: `enabledMcpjsonServers`, `disabledMcpjsonServers`, and `enableAllProjectMcpServers`. `statusLine` was the one camelCase key fx chose itself; fx reads it as `status_line` forever and writes only `status_line`.
 
 ## Precedence
 
@@ -116,6 +116,7 @@ Each env var has one job and that job's namespace:
 - Every public control carries one label: stable, experimental, deprecated, or internal.
 - During the cleanup, stable means `fx ask --json` fields, ACP behavior, and env vars documented on fx.sh. Everything else may change with a changelog entry. From 1.0, everything documented on fx.sh is stable.
 - A renamed or removed stable control keeps working with a warning that names its replacement, for at least two releases and at least 30 days, whichever is later. Help and completion show only the new name.
+- A renamed key in a saved settings file never expires. fx reads the old key under its new name forever, and the settings store writes the new name the next time it saves the file. Flags, commands, and slash commands keep the two-release rule.
 - The warning also names the release that drops the old spelling. A new deprecation adds `pub const old_spelling_removal = "<version>"` back to `src/core/slash_commands/command_specs.zig`, and its warning names that release. Pick a release after the first one that ships the warning, so every user sees it at least once. `scripts/check_cli_shape.py` fails once fx's version in `src/main.zig` reaches that release, so the old spellings come out on time.
 
 ## One source of truth

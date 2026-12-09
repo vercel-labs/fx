@@ -874,8 +874,9 @@ fn isCompleteSgr(sequence: []const u8) bool {
 /// resets and `38;05;0` is a color, and with a color's own parameters only
 /// after a `5` or a `2` that as many parameters follow, so the 0 of `38;5;0`
 /// is no reset, but the 0 of `38;0` is, and a bare `38` or `38;2;0;0` sets
-/// no color. `ESC[1;0m` ends styles; `ESC[0;1m` starts bold. A sequence with
-/// a private marker, such as `ESC[>4;0m`, is no SGR.
+/// no color. A mode with a colon is no such `5` or `2`, so `38;5:1;0` ends
+/// styles, as tmux reads it. `ESC[1;0m` ends styles; `ESC[0;1m` starts
+/// bold. A sequence with a private marker, such as `ESC[>4;0m`, is no SGR.
 pub fn sgrEndsStyles(sequence: []const u8) bool {
     if (!isCompleteSgr(sequence)) return false;
     const parameters = sequence[2 .. sequence.len - 1];
@@ -902,13 +903,9 @@ pub fn sgrEndsStyles(sequence: []const u8) bool {
                 // parameters after it count on their own.
                 if (std.mem.findScalar(u8, group, ':') != null) {
                     ends = false;
-                } else if (groups.peek()) |mode| {
-                    const operands: usize = switch (sgrParameterValue(mode)) {
-                        5 => 2,
-                        2 => 4,
-                        else => 0,
-                    };
-                    if (operands > 0 and std.mem.count(u8, groups.rest(), ";") + 1 >= operands) {
+                } else {
+                    const operands = semicolonColorOperands(groups.rest());
+                    if (operands > 0) {
                         ends = false;
                         color_operands = operands;
                     }
@@ -918,6 +915,25 @@ pub fn sgrEndsStyles(sequence: []const u8) bool {
         }
     }
     return ends;
+}
+
+/// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
+/// no colon, belong to its color: 2 for `5;N` and 4 for `2;R;G;B` when that
+/// many are there, and none otherwise. A mode with a colon, such as the `5:1`
+/// of `38;5:1;0`, is no semicolon mode, so the 0 after it resets, as tmux
+/// reads it. It reads at most 4 parameters, however long `rest` is.
+fn semicolonColorOperands(rest: []const u8) usize {
+    var groups = std.mem.splitScalar(u8, rest, ';');
+    const mode = groups.next() orelse return 0;
+    if (std.mem.findScalar(u8, mode, ':') != null) return 0;
+    const operands: usize = switch (sgrParameterValue(mode)) {
+        5 => 2,
+        2 => 4,
+        else => return 0,
+    };
+    var present: usize = 1;
+    while (present < operands and groups.next() != null) present += 1;
+    return if (present == operands) operands else 0;
 }
 
 /// The value of an SGR parameter, before any colon: an empty one is 0, and one
@@ -2420,11 +2436,13 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
             // A row with nothing drawn on it yet takes the character anyway,
             // with the sequences before it, so the scan always moves on and
             // no row is blank, even one that starts with an end, which
-            // starts no run. The ends right after the character end what
-            // it drew, so they stay with it, as after any text.
+            // starts no run. The row is full then, and the scan goes on as
+            // after any text that fills it, so the marks on the character,
+            // the ends right after it, and a line break stay with it.
             if (width == 0) {
-                const taken = endsAfter(text, index + unit.byte_len);
-                return .{ .end = taken, .next = taken };
+                width = max_width;
+                index += unit.byte_len;
+                continue;
             }
             return .{ .end = cut, .next = cut };
         }
@@ -2436,18 +2454,6 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
         }
     }
     return .{ .end = index, .next = index };
-}
-
-/// Where the sequences that only end styles or close a link, right at
-/// `start`, end.
-fn endsAfter(text: []const u8, start: usize) usize {
-    var index = start;
-    while (index < text.len and text[index] == 0x1b) {
-        const sequence_end = display_width.ansiSequenceEnd(text, index);
-        if (sequence_end <= index or !sequenceEndsStyles(text[index..sequence_end])) break;
-        index = sequence_end;
-    }
-    return index;
 }
 
 fn noticeLabelStyle(styles: Styles, tone: types.NoticeTone) []const u8 {
@@ -3519,6 +3525,24 @@ pub fn renderEntriesWithProjectionToBytes(
 ) ![]u8 {
     return (try renderEntries(alloc, entries, cols, styles, .{
         .entry_actions = entry_actions,
+    })).bytes;
+}
+
+pub fn renderEntriesWithProjectionToBytesResumable(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    entry_actions: []const EntryRenderAction,
+    resume_from: ?*const PreparationResume,
+    capture_at: ?usize,
+    captured: ?*?PreparationResume,
+) ![]u8 {
+    return (try renderEntries(alloc, entries, cols, styles, .{
+        .entry_actions = entry_actions,
+        .resume_from = resume_from,
+        .capture_at = capture_at,
+        .captured = captured,
     })).bytes;
 }
 
@@ -4667,9 +4691,18 @@ test "a notice row that starts with an end before a character too wide for it is
     // drew, so it stays on its row, and the next row keeps the notice color.
     const reset_after = scanNoticeLine("\x1b[1m\u{6f22}\x1b[0ma", 0, 1, false);
     try std.testing.expectEqual(("\x1b[1m\u{6f22}\x1b[0m").len, reset_after.end);
-    {
+    // From #4810's review: a mark on that character, and the end after the
+    // mark, stay with it too, and a line break after the end draws no blank
+    // row.
+    const mark_after = scanNoticeLine("\x1b[1m\u{6f22}\u{0301}\x1b[0ma", 0, 1, false);
+    try std.testing.expectEqual(("\x1b[1m\u{6f22}\u{0301}\x1b[0m").len, mark_after.end);
+    const break_after = scanNoticeLine("\x1b[1m\u{6f22}\x1b[0m\na", 0, 1, false);
+    try std.testing.expectEqual(("\x1b[1m\u{6f22}\x1b[0m").len, break_after.end);
+    try std.testing.expectEqual(("\x1b[1m\u{6f22}\x1b[0m\n").len, break_after.next);
+    for ([_][]const u8{ "\x1b[1m\u{6f22}\x1b[0ma", "\x1b[1m\u{6f22}\u{0301}\x1b[0ma" }) |body| {
+        errdefer std.debug.print("body {s}\n", .{body});
         const narrow_styles: Styles = .{ .system_notice_text_style = "\x1b[38;5;250m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" };
-        const rendered = try renderSemanticNotice(std.testing.allocator, .{ .topic = "", .tone = .neutral, .body = "\x1b[1m\u{6f22}\x1b[0ma" }, narrow_styles, 1);
+        const rendered = try renderSemanticNotice(std.testing.allocator, .{ .topic = "", .tone = .neutral, .body = body }, narrow_styles, 1);
         defer std.testing.allocator.free(rendered);
         var a_cells: usize = 0;
         var lines = std.mem.splitScalar(u8, rendered, '\n');
@@ -4694,6 +4727,8 @@ test "a notice row that starts with an end before a character too wide for it is
         notice_osc8_close ++ "\u{6f22}",
         opener ++ "a" ++ notice_osc8_close ++ "\u{6f22}",
         "a\u{0301}\x1b[0m\u{6f22}b",
+        opener ++ "\u{6f22}\u{0301}" ++ notice_osc8_close ++ "a",
+        "\x1b[1m\u{6f22}\x1b[0m\na",
     }) |body| for ([_]u16{ 1, 2 }) |cols| {
         errdefer std.debug.print("body {s} at {d} columns\n", .{ body, cols });
         const rendered = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = body }, styles, cols);
@@ -4744,6 +4779,37 @@ test "a notice row keeps a color whose mode has a leading zero" {
     }
 }
 
+test "a notice row keeps its color after a reset that follows a mode with a colon" {
+    // From #4810's review: the `5:1` of `38;5:1;0` was read as the 5 of
+    // `38;5;N`, so the reset after it counted as the color's index, the
+    // sequence went to the next row, and the text there lost the notice
+    // color when the terminal reset it.
+    const alloc = std.testing.allocator;
+    const styles: Styles = .{ .system_notice_text_style = "\x1b[38;5;250m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" };
+    for ([_][]const u8{ "\x1b[38;5:1;0m", "\x1b[38;2:1;0;0;0m" }) |reset| {
+        errdefer std.debug.print("reset {s}\n", .{reset[1..]});
+        const body = try std.mem.concat(alloc, u8, &.{ "aaaa\x1b[1mbbbb", reset, "cccc" });
+        defer alloc.free(body);
+        const rendered = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = body }, styles, 10);
+        defer alloc.free(rendered);
+        var c_cells: usize = 0;
+        var lines = std.mem.splitScalar(u8, rendered, '\n');
+        while (lines.next()) |line| {
+            var grid = try vt_emulator.Grid.init(alloc, 10, 1);
+            defer grid.deinit();
+            try grid.feed(line);
+            var col: u16 = 1;
+            while (col <= 10) : (col += 1) {
+                const cell = grid.cellAt(1, col).?;
+                if (cell.codepoint != 'c') continue;
+                c_cells += 1;
+                try std.testing.expect(cell.style.fg.eql(.{ .indexed = 250 }));
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 4), c_cells);
+    }
+}
+
 test "an SGR ends styles when it resets them or only turns them off" {
     for ([_][]const u8{ "\x1b[0m", "\x1b[m", "\x1b[1;0m", "\x1b[0;22m", "\x1b[22m", "\x1b[24;39m", "\x1b[49m", "\x1b[59m", "\x1b[0;59m" }) |sequence| {
         try std.testing.expect(sgrEndsStyles(sequence));
@@ -4762,9 +4828,16 @@ test "an SGR ends styles when it resets them or only turns them off" {
         errdefer std.debug.print("{s}\n", .{sequence[1..]});
         try std.testing.expect(sgrEndsStyles(sequence));
     }
-    // A private marker makes it no SGR, and a color with too few parameters,
-    // a color in the colon form, or a parameter fx does not know starts
-    // something.
+    // From #4810's review: a mode with a colon is no `5` or `2` that takes
+    // the parameters after it, so the 0 after it resets, as tmux reads it.
+    for ([_][]const u8{ "\x1b[38;5:1;0m", "\x1b[38;2:1;0;0;0m", "\x1b[48;5:1;0m" }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        try std.testing.expect(sgrEndsStyles(sequence));
+    }
+    // A private marker makes it no SGR. A 38 that too few parameters follow
+    // sets no color, but the parameters after it count on their own, so the
+    // 5 of `38;5` turns on blink. A color in the colon form, or a parameter
+    // fx does not know, starts something too.
     for ([_][]const u8{ "\x1b[>4;0m", "\x1b[?0m", "\x1b[38;5m", "\x1b[38;2;1m", "\x1b[38:5:0m", "\x1b[99999m" }) |sequence| {
         errdefer std.debug.print("{s}\n", .{sequence[1..]});
         try std.testing.expect(!sgrEndsStyles(sequence));

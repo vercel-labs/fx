@@ -348,6 +348,10 @@ pub const DispatchContext = struct {
     /// `ToolCall.carried_by`: the tool the model called when this is the call
     /// a `toolbox {run}` carries. Null for a direct call.
     tool_call_carried_by: ?[]const u8 = null,
+    /// `ToolCall.mcp_tool`: the names a host gave the MCP tool this call
+    /// runs, from its catalog or the session's record, so the person's line
+    /// names it after the tool went away. Borrowed for this call only.
+    tool_call_mcp_tool: ?core_types.McpToolName = null,
     web_search_progress_ctx: ?*anyopaque = null,
     on_web_search_progress: ?WebSearchProgressFn = null,
     web_fetch_progress_ctx: ?*anyopaque = null,
@@ -695,7 +699,7 @@ pub fn unsupportedToolOutputTexts(
     // A person reads an MCP tool in words, never its alias.
     if (!core_types.isMcpToolName(name)) return texts;
     errdefer texts.deinit(alloc);
-    const shown = try mcp_tool_words.missingText(alloc, name);
+    const shown = try mcp_tool_words.missingText(alloc, name, null);
     if (texts.display) |old| alloc.free(old);
     return .{ .model = texts.model, .display = shown };
 }
@@ -1010,7 +1014,7 @@ pub fn admitToolCall(ctx: DispatchContext, registry: Registry, call: message.Too
                 call_ctx.execution_authority = .ordinary;
             }
 
-            if (core_permissions.isFilesystemMutationTool(input.tool.name)) {
+            if (file_mutation_contract.isToolName(input.tool.name)) {
                 var execution_decision = permission_gate.decideOrdinary(input.tool, input.value, call_ctx);
                 defer execution_decision.deinit(call_ctx.allocator);
                 switch (execution_decision.action) {

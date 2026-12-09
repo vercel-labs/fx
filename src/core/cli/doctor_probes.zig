@@ -896,7 +896,9 @@ fn wordFailure(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8
 pub fn serverStatusChecks(checks: *std.ArrayList(Check), alloc: Allocator, statuses: []const mcp_runtime.Status) !void {
     for (statuses) |s| {
         const status, const detail = (try statusLine(alloc, s)) orelse continue;
-        const fix = statusFix(alloc, s) catch |err| {
+        // A server the person turned off or rejected is their choice, not a
+        // problem, so its line has no fix.
+        const fix = if (status == .ok) null else statusFix(alloc, s) catch |err| {
             alloc.free(detail);
             return err;
         };
@@ -905,7 +907,8 @@ pub fn serverStatusChecks(checks: *std.ArrayList(Check), alloc: Allocator, statu
 }
 
 /// The status and detail of a server that gets no child, or null when it
-/// gets one or needs no line. The caller owns the detail.
+/// gets one, so that each configured server gets one line. The caller owns
+/// the detail.
 fn statusLine(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error!?struct { CheckStatus, []u8 } {
     return switch (s.state) {
         .idle => if (readsAsOption(s.name)) .{ .warn, try fmt_rt.allocPrint(alloc, "{s} was not checked: fx mcp show reads a name that starts with \"-\" as an option", .{s.name}) } else null,
@@ -913,7 +916,9 @@ fn statusLine(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error!?struct {
         .missing_env, .invalid_env => .{ .fail, try fmt_rt.allocPrint(alloc, "{s} needs {s}", .{ s.name, s.missing orelse "an environment variable" }) },
         .unsupported => .{ .warn, try fmt_rt.allocPrint(alloc, "{s} uses a transport fx does not support", .{s.name}) },
         .failed => .{ .fail, try fmt_rt.allocPrint(alloc, "{s} failed: {s}", .{ s.name, s.last_error orelse "no detail" }) },
-        .connecting, .ready, .retrying, .rejected, .disabled => null,
+        .disabled => .{ .ok, try fmt_rt.allocPrint(alloc, "{s} is turned off, so fx does not start it", .{s.name}) },
+        .rejected => .{ .ok, try fmt_rt.allocPrint(alloc, "{s} was rejected, so fx does not start it", .{s.name}) },
+        .connecting, .ready, .retrying => null,
     };
 }
 

@@ -1006,11 +1006,17 @@ const TestApp = struct {
     model_cache: struct { menu: struct { active: bool = false } = .{} } = .{},
     skills: struct {
         active: bool = false,
-        pub fn menuVisible(self: *const @This()) bool {
+        pub fn menuVisible(self: *const @This(), _: []const u8) bool {
             return self.active;
         }
     } = .{},
-    mcp: struct { host_menu: struct { active: bool = false } = .{} } = .{},
+    mcp: struct {
+        host_menu: struct { active: bool = false } = .{},
+
+        pub fn hostMenuActive(self: *const @This()) bool {
+            return self.host_menu.active;
+        }
+    } = .{},
     auth: TestAuth = .{},
     subagents: TestSubagents = .{},
     terminal: TestTerminal = .{},

@@ -154,7 +154,7 @@ pub fn permissionTargetForCall(
 ) ![]const u8 {
     // A toolbox open or search is decided as the tool it replaced.
     if (call.toolbox_lookup) |lookup| return arena.dupe(u8, lookup.target);
-    if (isTypedFileMutationTool(call.name)) {
+    if (file_mutation_contract.isToolName(call.name)) {
         return error.TypedFileMutationTargetRequired;
     }
 
@@ -249,7 +249,7 @@ pub fn permissionTargetsForCall(
     call: types.ToolCall,
     target_kind: PermissionTargetKind,
 ) !PermissionCallTargets {
-    if (isTypedFileMutationTool(call.name)) {
+    if (file_mutation_contract.isToolName(call.name)) {
         return error.TypedFileMutationTargetRequired;
     }
 
@@ -366,11 +366,6 @@ pub fn unresolvedPathTargetForCallInScope(
     return resolved;
 }
 
-fn isTypedFileMutationTool(tool_name: []const u8) bool {
-    return std.mem.eql(u8, tool_name, "write_file") or
-        std.mem.eql(u8, tool_name, "edit_file");
-}
-
 const FileTargetEvaluationError = error{
     OutOfMemory,
     Canceled,
@@ -431,6 +426,38 @@ fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     return std.ascii.eqlIgnoreCase(target, resolved);
 }
 
+/// The control dir's root (`--control-dir`), absolute, or empty when it is
+/// off. No file tool writes under it: a command there acts for the person
+/// (RULES.md R4.4). The control runtime sets it once at startup, before any
+/// tool runs, and nothing changes it after.
+var control_root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+var control_root_len: usize = 0;
+
+pub fn protectControlRoot(absolute_root: []const u8) error{NameTooLong}!void {
+    if (absolute_root.len > control_root_buf.len) return error.NameTooLong;
+    @memcpy(control_root_buf[0..absolute_root.len], absolute_root);
+    control_root_len = absolute_root.len;
+}
+
+/// Whether `target`, a canonical path from the resolver, is the control root or
+/// inside it. The root resolves the way a target does, so a symlinked parent
+/// cannot hide it, and names compare without case, as `namesHooksTrustFile`
+/// does.
+fn insideControlRoot(alloc: std.mem.Allocator, target: []const u8) !bool {
+    if (control_root_len == 0) return false;
+    const root = control_root_buf[0..control_root_len];
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena_state.allocator(), root, 0) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => root,
+    };
+    const trimmed = std.mem.trimEnd(u8, resolved, "/");
+    if (target.len < trimmed.len) return false;
+    if (!std.ascii.eqlIgnoreCase(target[0..trimmed.len], trimmed)) return false;
+    return target.len == trimmed.len or target[trimmed.len] == '/';
+}
+
 pub fn prepareFileMutationTargets(
     alloc: std.mem.Allocator,
     workspace_root: []const u8,
@@ -463,6 +490,9 @@ pub fn prepareFileMutationTargets(
     // Every file tool admits its target here, before any permission mode, so full access is checked too.
     if (try namesHooksTrustFile(alloc, bounded.canonical_target_path)) {
         return .{ .target_resolution_failure = .hooks_trust_file };
+    }
+    if (try insideControlRoot(alloc, bounded.canonical_target_path)) {
+        return .{ .target_resolution_failure = .control_dir };
     }
     const component_count = bounded.relative_components.len;
     const traversal_count = component_count - 1;
@@ -1149,6 +1179,39 @@ test "the hooks trust file is refused as a file-mutation target, and a file besi
     defer beside.deinit(alloc);
 }
 
+test "no file tool writes inside the control dir, and a file beside it is written" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    try tmp.dir.createDirPath(io_mod.getIo(), "ctrl/sess-1/inbox");
+    const root = try std.Io.Dir.path.join(alloc, &.{ workspace, "ctrl" });
+    defer alloc.free(root);
+    try protectControlRoot(root);
+    defer control_root_len = 0;
+
+    for ([_][]const u8{ "ctrl/sess-1/inbox/cmd-1.json", "ctrl/sess-1/wait.json", "ctrl/new-session/inbox/cmd-2.json" }) |path| {
+        switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput(path))) {
+            .target_resolution_failure => |failure| try std.testing.expectEqual(
+                file_mutation_contract.FileTargetResolutionFailure.control_dir,
+                failure,
+            ),
+            .prepared => |value| {
+                var prepared = value;
+                prepared.deinit(alloc);
+                return error.TestExpectedRefusal;
+            },
+        }
+    }
+    // A name that only starts like the root is not inside it.
+    var beside = switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput("ctrl-notes.txt"))) {
+        .target_resolution_failure => return error.TestUnexpectedResult,
+        .prepared => |value| value,
+    };
+    defer beside.deinit(alloc);
+}
+
 fn checkHooksTrustFileRefusedAllocationFailures(alloc: std.mem.Allocator, workspace: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -1212,11 +1275,6 @@ test "allowsExternalPath preserves the exact eligible tool set" {
     }
     try std.testing.expect(!allowsExternalPath("run_command"));
     try std.testing.expect(!allowsExternalPath("missing_tool"));
-}
-
-pub fn isFilesystemMutationTool(tool_name: []const u8) bool {
-    return std.mem.eql(u8, tool_name, "write_file") or
-        std.mem.eql(u8, tool_name, "edit_file");
 }
 
 pub fn displayTargetForPolicy(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8, target_kind: PermissionTargetKind) ![]u8 {
@@ -1604,7 +1662,7 @@ pub fn liveSessionGrants(alloc: std.mem.Allocator, grants: []const types.Permiss
 
 pub fn permissionNameForTool(tool_name: []const u8) []const u8 {
     if (std.mem.eql(u8, tool_name, "read_file")) return "read";
-    if (std.mem.eql(u8, tool_name, "write_file") or std.mem.eql(u8, tool_name, "edit_file")) return "edit";
+    if (file_mutation_contract.isToolName(tool_name)) return "edit";
     if (std.mem.eql(u8, tool_name, "glob_files")) return "glob";
     if (std.mem.eql(u8, tool_name, "grep_files")) return "grep";
     if (std.mem.eql(u8, tool_name, "run_command")) return "bash";

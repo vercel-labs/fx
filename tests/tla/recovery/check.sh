@@ -63,6 +63,8 @@
 #                       synced                                             ShownCancelKept
 #   shows-cancelled-when-done  "Cancelled" once the worker is done, before
 #                       its end is saved or the mark synced                ShownCancelKept
+#   shows-cancelled-when-end-unsaved  "Cancelled" after the end's save
+#                       failed, with no mark synced                        ShownCancelKept
 #   tools-run-unsaved   a failed save of the tool calls still runs them    ToolsRunSaved
 #   tools-run-unsaved-later  the same, only on a step after one that ran  ToolsRunSaved
 #                       tools
@@ -270,6 +272,7 @@ Resume resume-cancel-today CloseKeepsCancel
 Resume resume-mutation-close-ignores-cancel CloseKeepsCancel
 Resume resume-mutation-shows-cancelled-at-esc ShownCancelKept
 Resume resume-mutation-shows-cancelled-when-done ShownCancelKept
+Resume resume-mutation-shows-cancelled-when-end-unsaved ShownCancelKept
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting
