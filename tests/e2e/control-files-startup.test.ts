@@ -184,7 +184,7 @@ describe("control files at startup: fx ask", () => {
     // Each change is ignored for the run, in the between-runs words, never put back as the agent's. The hook trust
     // file's change also blocks actions until a person decides: fx cannot tell who changed it.
     expect(o.notices.length).toBeGreaterThan(0);
-    const blocked = "~/.fx/hooks-trust.json changed while fx could not tell who changed it. Until you decide, fx runs none of its hooks and asks you before every action; where no one can answer, actions do not run. Run fx in a terminal to decide.";
+    const blocked = "~/.fx/hooks-trust.json changed while fx could not tell who changed it. Until you decide, fx runs none of its hooks and asks you before every action; where no one can answer, actions do not run. The file stays as it is. Run fx in a terminal to decide.";
     for (const notice of o.notices as Array<{ action: string; text: string }>) {
       if (notice.action === "held") expect(notice.text).toBe(blocked);
       else expect(notice.action).toBe("ignored");

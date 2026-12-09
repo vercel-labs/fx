@@ -807,8 +807,9 @@ describe("control files: between runs", () => {
     expect(result.code, result.stderr).toBe(1);
     expect(result.stderr).toContain("blocked action: Running echo hello");
     expect(hookRuns(root)).toBe(0);
-    expectNotice(out, root.trustPath, "ignored", uncertainText(TRUST_DISPLAY));
-    expectNotice(out, root.trustPath, "held", `${TRUST_DISPLAY} changed while fx could not tell who changed it. Until you decide, fx runs none of its hooks and asks you before every action; where no one can answer, actions do not run. Run fx in a terminal to decide.`);
+    // One notice for the file: it is held, which says all the start knows about it.
+    expect(controlNotices(out).filter((notice) => notice.file === root.trustPath)).toHaveLength(1);
+    expectNotice(out, root.trustPath, "held", `${TRUST_DISPLAY} changed while fx could not tell who changed it. Until you decide, fx runs none of its hooks and asks you before every action; where no one can answer, actions do not run. The file stays as it is. Run fx in a terminal to decide.`);
   }, TIMEOUT * 2);
 });
 
@@ -1241,8 +1242,8 @@ describe("control files: a start beside a live run", () => {
   // every deny of both sides. The parent's guard puts the change back after its step.
   const PARENT_MARK = "PEER_PARENT";
   const NESTED_MARK = "PEER_NESTED";
-  const heldText = (display: string, withheld = "runs none of its hooks") =>
-    `${display} changed while fx could not tell who changed it. Until you decide, fx ${withheld} and asks you before every action; where no one can answer, actions do not run. Run fx in a terminal to decide.`;
+  const heldText = (display: string, withheld = "runs none of its hooks", keys?: string[]) =>
+    `${keys ? `${keys.join(", ")} in ` : ""}${display} changed while fx could not tell who changed it. Until you decide, fx ${withheld} and asks you before every action; where no one can answer, actions do not run. The file stays as it is. Run fx in a terminal to decide.`;
 
   type Nested = { code: string; stderr: string; out: AskJson | undefined };
 
@@ -1315,7 +1316,7 @@ describe("control files: a start beside a live run", () => {
       expect(existsSync(marker)).toBe(false);
       expect(nested.code).toBe("1");
       expect(nested.stderr).toContain("blocked action");
-      expectNotice(nested.out, hookCase.file(root), "held", heldText(hookCase.display));
+      expectNotice(nested.out, hookCase.file(root), "held", heldText(hookCase.display, undefined, hookCase.keys));
       // The guard hook ran once, for the parent's own step.
       expect(hookRuns(root)).toBe(1);
       expect(readFileSync(root.trustPath, "utf8")).toBe(trustBefore);

@@ -620,7 +620,7 @@ pub const Guard = struct {
                 } else {
                     slot.replaceAccepted(value);
                     slot.blocks_actions = narrower.?.blocks;
-                    if (slot.blocks_actions) try out.addBlocked(self, item);
+                    if (slot.blocks_actions) try out.addBlocked(self, item, result.changed_keys);
                 }
             }
         }
@@ -1594,16 +1594,17 @@ const Collector = struct {
 
     /// Why the start could not take the accepted state from the other live run, in words, or null when it took it.
     fn unsureCause(self: *Collector, guard: *Guard) !?[]const u8 {
+        _ = self;
         const unsure = guard.unsure_peer orelse return null;
-        if (unsure.pid == 0) return "fx could not read the list of running programs, so it cannot tell whether another fx run on this profile holds what you accepted";
-        return try self.arena.print("fx could not ask the other fx run on this profile (pid {d}) what you accepted", .{unsure.pid});
+        if (unsure.pid == 0) return "fx could not check whether another fx window is open";
+        return "another fx window is open and did not answer when fx asked what you allowed";
     }
 
     /// Where no one can answer, at a start that could not tell who changed `item`.
     fn addUncertain(self: *Collector, guard: *Guard, item: Item, changed_keys: []const []const u8) !void {
         const subject_text = try self.subject(guard, item, changed_keys);
         const text = if (try self.unsureCause(guard)) |cause|
-            try self.arena.print("{s}: {s}, so fx uses none of what it grants until you choose. The file stays as it is. Run fx in a terminal to choose.", .{ subject_text, cause })
+            try self.arena.print("{s}: {s}, so fx cannot tell what changed and uses none of what this file allows until you choose. The file stays as it is. Run fx in a terminal to choose.", .{ subject_text, cause })
         else
             try self.arena.print("{s} changed while fx could not tell who changed it, so fx uses only what both versions allow until you choose. The file stays as it is. Run fx in a terminal to choose.", .{subject_text});
         try self.append(guard, .ignored, item, changed_keys, null, text);
@@ -1663,18 +1664,25 @@ const Collector = struct {
 
     /// A start could not tell which state of `item` the person accepted, and it holds a guard: no hook loads from it,
     /// and every action waits for the person.
-    fn addBlocked(self: *Collector, guard: *Guard, item: Item) !void {
-        const file = try guard.shown(self.arena, guard.slots[@backingInt(item)].path);
+    fn addBlocked(self: *Collector, guard: *Guard, item: Item, changed_keys: []const []const u8) !void {
+        const holds = if (item == .sandbox) "runs no shell command" else "runs none of its hooks";
+        // One notice for each file: this one says all the start's notice for the file said, and what the hold stops.
+        var index: usize = 0;
+        while (index < self.notices.items.len) {
+            const notice = self.notices.items[index];
+            if (notice.item == item and notice.action == .ignored) _ = self.notices.orderedRemove(index) else index += 1;
+        }
+        const subject_text = try self.subject(guard, item, changed_keys);
         const cause = if (try self.unsureCause(guard)) |text| try self.arena.print(": {s}", .{text}) else " changed while fx could not tell who changed it";
         try self.notices.append(self.arena, .{
             .action = .held,
             .item = item,
             .file = guard.slots[@backingInt(item)].path,
-            .text = try self.arena.print("{f}{s}. Until you decide, fx {s} and asks you before every action; where no one can answer, actions do not run. {s}", .{
-                text_utils.terminalSafe(file),
+            .text = try self.arena.print("{f}{s}. Until you decide, fx {s} and asks you before every action; where no one can answer, actions do not run. The file stays as it is. {s}", .{
+                text_utils.terminalSafe(subject_text),
                 cause,
                 // No sandbox config runs commands on this machine, so the sandbox's hold refuses every command.
-                if (item == .sandbox) "runs no shell command" else "runs none of its hooks",
+                holds,
                 if (guard.config.surface.personAnswers()) "Answer its question to decide." else "Run fx in a terminal to decide.",
             }),
         });
@@ -1710,7 +1718,7 @@ const Collector = struct {
         const not_now = "Not now: fx goes on that way for this run and asks again at the next start; the file stays as it is.";
         const unsure = if (uncertain) try self.unsureCause(guard) else null;
         const detail = if (unsure) |cause|
-            try self.arena.print("It may have changed: {s}. Until you choose, fx uses none of what it grants.\n" ++ not_now, .{cause})
+            try self.arena.print("fx cannot tell whether this file changed: {s}. Until you choose, fx uses none of what it allows.\n" ++ not_now, .{cause})
         else if (uncertain)
             "It changed while fx could not tell who changed it. Until you choose, fx uses only what both versions allow.\n" ++ not_now
         else if (item == .mods)
