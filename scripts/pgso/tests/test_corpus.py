@@ -456,8 +456,14 @@ class PgsoCorpusTests(unittest.TestCase):
             EXCLUDED_E2E_TESTS,
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
-        self.assertEqual(37, len(corpus.scenarios))
-        self.assertEqual(95, len(corpus.candidate_scenarios))
+        self.assertEqual(
+            len(corpus_module.REQUIRED_DIRECT_COMMANDS) + len(TRAINING_E2E_TESTS),
+            len(corpus.scenarios),
+        )
+        self.assertEqual(
+            len(corpus.scenarios) + len(VERIFICATION_E2E_TESTS),
+            len(corpus.candidate_scenarios),
+        )
         self.assertEqual(
             {
                 "direct-help": 100,
