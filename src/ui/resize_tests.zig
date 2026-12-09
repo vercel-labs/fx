@@ -2939,7 +2939,7 @@ fn nonBlankRunLength(h: *Harness, first: u16) !u16 {
     return count;
 }
 
-test "an open table draws its rows as the committed table does" {
+test "an open table shows its ended rows as the committed table draws them" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 80, 30, 4);
     defer h.deinit();
@@ -2947,16 +2947,19 @@ test "an open table draws its rows as the committed table does" {
 
     var open = DocumentStream{ .h = &h };
     defer open.deinit();
-    try open.push("| name | value |\n| --- | --- |\n| a | 1 |\n| b | 2 |\n| c | 3");
+    try open.push("| name | value |\n| --- | --- |\n| a | 1 |\n| b | 2 |\n| c | 3 |\n| d | 4 |\n| zz | 9");
 
     const first = try findRowContaining(&h, "name");
     const count = try nonBlankRunLength(&h, first);
-    try std.testing.expect(count >= 4);
+    try std.testing.expect(count >= 6);
     var open_text: std.ArrayList(u8) = .empty;
     defer open_text.deinit(alloc);
     try appendRows(&h, first, count, &open_text);
     try std.testing.expect(std.mem.find(u8, open_text.items, "| --- |") == null);
     try std.testing.expect(std.mem.find(u8, open_text.items, "| a |") == null);
+    try std.testing.expect(std.mem.find(u8, open_text.items, "d") != null);
+    // The open row shows only once it ends.
+    try std.testing.expect(std.mem.find(u8, open_text.items, "zz") == null);
     var open_styled: std.ArrayList(u8) = .empty;
     defer open_styled.deinit(alloc);
     try appendStyledRows(&h, first, count, &open_styled);
@@ -2973,7 +2976,7 @@ test "an open table draws its rows as the committed table does" {
     try std.testing.expectEqualStrings(committed_styled.items, open_styled.items);
 }
 
-test "a table header with no delimiter yet draws as a header, never as raw pipes" {
+test "a table header with no delimiter yet never draws as raw pipes" {
     var h = try Harness.init(std.testing.allocator, 80, 30, 4);
     defer h.deinit();
     try h.shell.initViewport(&h.metrics, 1);
@@ -2982,12 +2985,12 @@ test "a table header with no delimiter yet draws as a header, never as raw pipes
     defer open.deinit();
     try open.push("| name | value |");
 
-    const row = try findRowContaining(&h, "name");
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(h.alloc);
-    try h.vt.rowTextTrimmed(row, &buf);
-    try std.testing.expect(std.mem.find(u8, buf.items, "|") == null);
-    try std.testing.expect(std.mem.find(u8, buf.items, "value") != null);
+    // The table shows only once its widths are fixed, so the header waits.
+    var screen: std.ArrayList(u8) = .empty;
+    defer screen.deinit(h.alloc);
+    try appendScreenText(&h, &screen);
+    try std.testing.expect(std.mem.find(u8, screen.items, "|") == null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "name") == null);
 }
 
 test "an open code fence draws its lines as the committed block does" {
@@ -3024,59 +3027,6 @@ test "an open code fence draws its lines as the committed block does" {
     defer committed_styled.deinit(alloc);
     try appendStyledRows(&h, committed_top, committed_bottom - committed_top + 1, &committed_styled);
     try std.testing.expectEqualStrings(committed_styled.items, open_styled.items);
-}
-
-const tall_table_header = "| n | v |\n| --- | --- |\n";
-const tall_table_rows = blk: {
-    @setEvalBranchQuota(2000000);
-    var rows: [60][]const u8 = undefined;
-    for (&rows, 0..) |*row, index| {
-        row.* = std.fmt.comptimePrint("| row {d} | {d} |\n", .{ index + 1, index + 1 });
-    }
-    break :blk rows;
-};
-const tall_table_text = blk: {
-    @setEvalBranchQuota(2000000);
-    var text: []const u8 = "";
-    for (tall_table_rows) |row| text = text ++ row;
-    break :blk text;
-};
-
-test "a tall open table shows its newest rows and enters no history until it commits" {
-    const alloc = std.testing.allocator;
-    var h = try Harness.init(alloc, 80, 24, 4);
-    defer h.deinit();
-    try h.shell.initViewport(&h.metrics, 1);
-
-    var open = DocumentStream{ .h = &h };
-    defer open.deinit();
-    try open.push("Intro\n");
-    try open.push(tall_table_header);
-    for (tall_table_rows) |row| try open.push(row);
-
-    try std.testing.expect(historyOffset(&h) <= 1);
-    const newest = try findRowContaining(&h, "row 60");
-    try std.testing.expect(newest + 2 >= h.shell.layout.content_bottom);
-    try std.testing.expect(newest <= h.shell.layout.content_bottom);
-
-    try open.push("\n\nDone.\n");
-
-    var reference = try Harness.init(alloc, 80, 24, 4);
-    defer reference.deinit();
-    try reference.shell.initViewport(&reference.metrics, 1);
-    var whole = DocumentStream{ .h = &reference };
-    defer whole.deinit();
-    try whole.push("Intro\n" ++ tall_table_header ++ tall_table_text ++ "\n\nDone.\n");
-    try whole.finish();
-
-    try std.testing.expectEqual(historyOffset(&reference), historyOffset(&h));
-    var live_text: std.ArrayList(u8) = .empty;
-    defer live_text.deinit(alloc);
-    var reference_text: std.ArrayList(u8) = .empty;
-    defer reference_text.deinit(alloc);
-    try appendScreenText(&h, &live_text);
-    try appendScreenText(&reference, &reference_text);
-    try std.testing.expectEqualStrings(reference_text.items, live_text.items);
 }
 
 const s4_chunks = blk: {
@@ -3246,6 +3196,67 @@ test "a 49-row open table never loses visible rows when it commits" {
     const after_finish = try countPresentTableRows(alloc, &h, &probe, 49);
     try std.testing.expect(after_finish >= max_seen);
     try std.testing.expectEqual(@as(usize, 49), after_finish);
+}
+
+/// A review table like the one in a reply that streamed with its top cut off:
+/// four columns of long cells that wrap, taller than the screen.
+const review_table_text = blk: {
+    @setEvalBranchQuota(2000000);
+    var text: []const u8 = "Technical and factual correctness\n\n| Section | Current draft | Issue | Suggested fix |\n| --- | --- | --- | --- |\n";
+    for (1..9) |i| {
+        text = text ++ std.fmt.comptimePrint(
+            "| row{d:0>2} fact | \"Reading the guidance, the focus is on curves like P-256 and the long-lived static credentials campaign\" | Presents an inference as an explicit statement. Neither joint statement names the affected algorithms. | Separate fact from inference: the agencies have not publicly named the affected algorithms. |\n",
+            .{i},
+        );
+    }
+    break :blk text ++ "\nEND_OF_REPLY.\n";
+};
+
+test "a streamed table taller than the screen keeps its header and every shown row" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 90, 30, 4);
+    defer h.deinit();
+    var probe = try PhysicalHistoryProbe.init(h.vt.cols, h.vt.rows);
+    defer probe.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+
+    var stream = DocumentStream{ .h = &h };
+    defer stream.deinit();
+    var table_cb = assistant_presentation.TableCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverTable };
+    var code_cb = assistant_presentation.CodeBlockCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverCode };
+    const completions = assistant_presentation.MarkdownCompletions{ .table = &table_cb, .code = &code_cb };
+
+    const markers = [_][]const u8{ "Section", "row01", "row02", "row03", "row04", "row05", "row06", "row07", "row08" };
+    var seen: [markers.len]bool = @splat(false);
+    var start: usize = 0;
+    while (start < review_table_text.len) : (start += 7) {
+        const end = @min(start + 7, review_table_text.len);
+        try stream.processor.pushWithCompletions(alloc, review_table_text[start..end], &stream.formatted, completions);
+        try stream.commitText(&stream.formatted);
+        try applyProvisionalTail(&h, &stream.processor);
+        var ctx = defaultFooterContext(&input);
+        ctx.transcript_depth = h.shell.transcriptPresentationDepth();
+        ctx.activity = .{ .turn_thinking = .{ .label = "Generating" } };
+        h.frame_redraw = true;
+        try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
+        try capturePhysicalFrame(&h, &probe);
+
+        const screen = try captureTrimmedGrid(&h, alloc);
+        defer alloc.free(screen);
+        for (markers, &seen) |marker, *was_seen| {
+            const present = std.mem.find(u8, screen, marker) != null or std.mem.find(u8, probe.history.items, marker) != null;
+            if (was_seen.* and !present) {
+                std.debug.print("after byte {d}, '{s}' was shown and is now neither on screen nor in history\nscreen:\n{s}\n", .{ end, marker, screen });
+                return error.ShownTableRowLost;
+            }
+            was_seen.* = was_seen.* or present;
+        }
+    }
+    try std.testing.expect(seen[0]);
 }
 
 test "a 49-row open table committing mid-growth into a code block never loses visible rows" {

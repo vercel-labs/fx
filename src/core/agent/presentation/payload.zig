@@ -7,10 +7,20 @@ pub const TableRow = struct {
     cells: [][]u8,
 };
 
+/// The body rows that decide a table's column widths. A table streams row by
+/// row: once these rows have ended, its layout cannot change, so every row
+/// that ends after them shows at once and stays as it is.
+pub const layout_rows: usize = 3;
+
 pub const TablePayload = struct {
     rows: []TableRow,
     alignments: []TableColumnAlign,
     column_count: usize,
+    /// The rows before this one showed in an earlier piece of the same table,
+    /// so this piece draws from here. Zero is the table's first piece.
+    first_row: usize = 0,
+    /// False while more rows may follow, so the piece leaves the bottom open.
+    closes: bool = true,
 
     pub fn deinit(self: *TablePayload, alloc: Allocator) void {
         deinitTableRows(alloc, self.rows);
@@ -48,6 +58,8 @@ pub const TablePayload = struct {
             .rows = rows,
             .alignments = alignments,
             .column_count = self.column_count,
+            .first_row = self.first_row,
+            .closes = self.closes,
         };
     }
 };

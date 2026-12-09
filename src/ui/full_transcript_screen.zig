@@ -6315,7 +6315,7 @@ const ProjectionComposeContext = struct {
         };
         if (notice.tone != .neutral or !std.mem.eql(u8, notice.topic, full_transcript_metadata.model_call_topic)) return false;
         return switch (previous) {
-            .assistant_turn, .assistant_table, .assistant_code_block, .assistant_thematic_rule => true,
+            .assistant_turn, .assistant_table, .assistant_table_rows, .assistant_code_block, .assistant_thematic_rule => true,
             else => false,
         };
     }

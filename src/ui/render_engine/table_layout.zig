@@ -94,6 +94,49 @@ pub fn choose(columns: []const Column, cols: usize, widths: []usize) Layout {
     return .cards;
 }
 
+/// Widens the `widths` of a grid that `choose` laid out until it takes all
+/// of `cols`, each column in proportion to its width. A streamed table fixes
+/// its widths before its later rows arrive, so the free width goes to its
+/// columns, where a longer cell that comes later can fit.
+pub fn fill(layout: Layout, cols: usize, widths: []usize) void {
+    const frame = switch (layout) {
+        .boxed => boxedFrameCells(widths.len),
+        .borderless => borderlessGapCells(widths.len),
+        .cards => return,
+    };
+    if (cols <= frame) return;
+    const available = cols - frame;
+    var total: usize = 0;
+    for (widths) |width| total += width;
+    if (total == 0 or total >= available) return;
+    const extra = available - total;
+    var given: usize = 0;
+    for (widths) |*width| {
+        const share = extra * width.* / total;
+        width.* += share;
+        given += share;
+    }
+    // The rounding leaves at most one cell for each column, given from the left.
+    var index: usize = 0;
+    while (given < extra) : (index += 1) {
+        widths[index % widths.len] += 1;
+        given += 1;
+    }
+}
+
+test "fill gives a grid's free width to its columns in proportion" {
+    var widths = [_]usize{ 5, 6, 11 };
+    fill(.boxed, 72, &widths);
+    try std.testing.expectEqual(@as(usize, 72 - boxedFrameCells(3)), widths[0] + widths[1] + widths[2]);
+    try std.testing.expect(widths[0] < widths[1] and widths[1] < widths[2]);
+    var narrow = [_]usize{ 30, 40 };
+    fill(.borderless, 60, &narrow);
+    try std.testing.expectEqualSlices(usize, &.{ 30, 40 }, &narrow);
+    var cards = [_]usize{ 1, 2 };
+    fill(.cards, 80, &cards);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, &cards);
+}
+
 /// Marks a column whose width is still being chosen.
 const column_open = std.math.maxInt(usize);
 
