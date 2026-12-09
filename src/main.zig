@@ -1424,6 +1424,9 @@ const App = struct {
         // thread that can wait past it, and nothing is freed: the process
         // ends next.
         app_lifecycle.beginExit();
+        // A cut from here on, also one while the terminal is given back,
+        // ends with this line.
+        keepCutResumeLine(main_agent);
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
         if (comptime !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
@@ -1434,7 +1437,6 @@ const App = struct {
         self.releaseTerminalTraced(&shutdown_trace);
         app_lifecycle.noteTerminalGivenBack();
         defer app_lifecycle.uninstallAbnormalExitHandlers();
-        keepCutResumeLine(main_agent);
 
         shutdown_trace.begin("background_stops");
         // Exit never waits, not even for a sign-in refresh, which is never cut
@@ -1713,7 +1715,7 @@ const App = struct {
 
     /// Keeps the resume line a cut of the exit writes: main's saved
     /// session's, as its own close would name, in fx's own theme, as the exit
-    /// prints it after it released a named one.
+    /// prints it once it released a named one (`releaseAppliedThemes`).
     fn keepCutResumeLine(agent: *agents.Agent) void {
         var buffer: [512]u8 = undefined;
         const id = SessionAppRuntime.exitResumeSessionId(agent) orelse return;

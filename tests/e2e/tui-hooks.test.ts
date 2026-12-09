@@ -1682,6 +1682,9 @@ test.skipIf(!tmuxAvailable())(
       // The shell shows its prompt again with no key pressed, and has the terminal back in cooked mode: the terminal
       // echoes what is typed, and stty reports it.
       await expectShellPromptBack(session, "after the third Ctrl+C");
+      // The cut ends with the exit's last words, as the exit would have.
+      const scrollback = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      expect(scrollback).toMatch(/Resume this session with:\s+fx --resume \S+/);
       await session.sendLiteralText("pr7typed");
       await session.waitForText("pr7typed", 5_000);
       await session.sendKeys("C-u");

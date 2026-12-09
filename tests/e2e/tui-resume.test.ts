@@ -16171,10 +16171,10 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "SIGINT during normal /exit shutdown stays ignored and exits 0 with normal mode",
+  "SIGINT during normal /exit shutdown cuts the exit: it exits 130 with normal mode and the resume line",
   async () => {
-    const fixture = resumeFixture("fx-shutdown-int-guard-");
-    const { gateway } = holdingGateway("Unused.");
+    const fixture = resumeFixture("fx-shutdown-int-cut-");
+    const gateway = startFakeGateway([fakeGatewayFinalText("Answered before the exit.")]);
     const heldPath = join(fixture.root, "shutdown.held");
     const releasePath = join(fixture.root, "shutdown.release");
     let active: TmuxSession | null = null;
@@ -16186,14 +16186,22 @@ test.skipIf(!tmuxAvailable())(
         },
       });
       active = run.session;
+      await active.sendText("Answer before the exit.");
+      await active.waitForText("Answered before the exit.", TIMEOUT);
+      const sessionId = sessionIdFromHome(fixture.home);
       await active.sendText("/exit");
+      // The exit holds while it gives the terminal back; the SIGINT then
+      // cuts it, so the closer gives the terminal back and ends fx by it.
       await waitForMarkerFile(heldPath, TIMEOUT);
       process.kill(singleWrapperChildPid(active), "SIGINT");
-      writeFileSync(releasePath, "go");
       await run.session.waitForText(CLOSE_RECORDED_MARK, TIMEOUT);
-      expect(Number(readFileSync(run.statusPath, "utf8").trim())).toBe(0);
+      writeFileSync(releasePath, "go");
+      expect(Number(readFileSync(run.statusPath, "utf8").trim())).toBe(130);
       expect(enabledTtyFlags(readFileSync(run.ttyAfterPath, "utf8"))).toEqual(NORMAL_TTY_FLAGS);
       expect(alternateScreenOn(active)).toBe(false);
+      const scrollback = stripAnsi(await active.captureFullScrollback());
+      expect(countOccurrences(scrollback, `${RESUME_LABEL}\n${RESUME_COMMAND} ${sessionId}`)).toBe(1);
+      expect(readFileSync(run.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
       gateway.stop();
