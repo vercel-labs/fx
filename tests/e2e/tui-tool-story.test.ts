@@ -3483,3 +3483,60 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 2,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "FXC-3556: Ctrl+O hides a url nested in a fetch's other arguments, its own or a toolbox run's, as ACP does, live and after a resume",
+  async () => {
+    const root = createStoryRoot({ permission_mode: "auto", permission: { web_fetch: { "domain:example.com": "deny" } } });
+    roots.push(root);
+    const url = "https://example.com/ok";
+    // The model's own JSON text, so `\u0075` and `\u0074` reach fx as escapes of `u` and `t`.
+    const escapedExtra = String.raw`{"url":["https://\u0075ser:pw@host:\u0074ok_test_E3/x"]}`;
+    const finalText = "FXC3556_DONE";
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "fetch_nested_array", toolName: "web_fetch", input: { url, extra: { url: ["https://user:pw@host:tok_test_E1/x"] } } },
+        { type: "tool-call", toolCallId: "fetch_nested_string", toolName: "web_fetch", input: { url, extra: { url: "https://user:pw@host:tok_test_E2/x" } } },
+        { type: "tool-call", toolCallId: "fetch_nested_escape", toolName: "web_fetch", input: `{"url":"${url}","extra":${escapedExtra}}` },
+        { type: "tool-call", toolCallId: "toolbox_nested_object", toolName: "toolbox", input: { run: "web_fetch", arguments: { url, extra: { url: { u: "https://user:pw@host:tok_test_E4/x" } } } } },
+        { type: "tool-call", toolCallId: "toolbox_nested_escape", toolName: "toolbox", input: `{"run":"web_fetch","arguments":{"url":"${url}","extra":${escapedExtra}}}` },
+        TOOL_CALLS_FINISH,
+      ]),
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "auto" },
+      width: 120,
+      height: 60,
+    });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Fetch the pages.");
+    await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    const expectHidden = (screen: string) => {
+      if (screen.includes("tok_test_") || screen.includes("user:pw")) throw new Error(`the screen shows a nested URL's secret:\n${screen}`);
+    };
+    // Every call's top-level URL stays readable, and each nested url shows as ACP shows it.
+    // A toolbox run of web_fetch reads as a direct call of it (`toolbox.shownBuiltinRun`).
+    const expectFull = (screen: string) => {
+      expectHidden(screen);
+      expect(screen).toContain(`Failed ${url}`);
+      expect(screen.split(`extra: {"url":"[redacted URL]"}`).length - 1).toBe(5);
+    };
+    expectHidden(await session.captureFullScrollback());
+    await session.sendKeys("C-o");
+    expectFull(await session.waitForText("esc close", TIMEOUT));
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+
+    const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3556_DONE/, width: 120 });
+    expectHidden(lines.join("\n"));
+    await resumed.sendKeys("C-o");
+    expectFull(await resumed.waitForText("esc close", TIMEOUT));
+  },
+  TIMEOUT * 2,
+);

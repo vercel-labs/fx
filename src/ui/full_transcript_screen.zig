@@ -7232,53 +7232,35 @@ fn argumentVisibleInToolHeading(
     return containsIgnoringSgr(text[0..heading_end], value);
 }
 
-/// Puts the URL a fetch names in `arguments`, the call's own or the one its
-/// toolbox run carries, as `url_reader.writeDisplay` shows it, as the call's
-/// status line does (`tool_presentation.statusLabelValue`, RULES.md R4.8).
-/// The record keeps the call's own arguments. `scratch` owns what it puts
+/// A fetch's arguments as ACP and `fx ask` show them
+/// (`execution_memory.redactToolArgumentsJson`): each `url`, at any depth,
+/// as `url_reader.writeDisplay` shows it, and none of one that is not a
+/// string or of arguments no reader can tell a URL in (RULES.md R4.8). Other
+/// calls' arguments show as written. The record keeps the call's own
+/// arguments. The result is `arguments_json` or lives in `scratch`.
+fn shownArgumentsJson(scratch: Allocator, detail: *const ToolDetailRecord, arguments_json: []const u8) Allocator.Error![]const u8 {
+    if (!isFetchTool(detail.tool_name)) return arguments_json;
+    return execution_memory.redactToolArgumentsJson(scratch, detail.tool_name, arguments_json);
+}
+
+/// Puts the arguments a toolbox run of a fetch carries in `arguments`, as a
+/// direct fetch's show (`shownArgumentsJson`). `scratch` owns what it puts
 /// there.
-fn showFetchUrl(scratch: Allocator, detail: *const ToolDetailRecord, arguments: std.json.ObjectMap) Allocator.Error!void {
-    if (std.mem.eql(u8, detail.tool_name, "web_fetch")) return showUrlField(scratch, arguments);
+fn showCarriedFetchArguments(scratch: Allocator, detail: *const ToolDetailRecord, arguments: std.json.ObjectMap) Allocator.Error!void {
     const run = (try toolbox.carriedCall(scratch, detail.tool_name, detail.arguments_json orelse return)) orelse return;
-    if (!std.mem.eql(u8, run.name, "web_fetch")) return;
+    if (!isFetchTool(run.name)) return;
     const carried = arguments.getPtr("arguments") orelse return;
-    const run_arguments = std.json.parseFromSliceLeaky(std.json.Value, scratch, run.arguments_json, .{}) catch |err| switch (err) {
+    const shown = try execution_memory.redactToolArgumentsJson(scratch, run.name, run.arguments_json);
+    carried.* = std.json.parseFromSliceLeaky(std.json.Value, scratch, shown, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        // carriedCall wrote these arguments as a JSON object, so they parse.
-        else => return,
+        // The walk writes JSON (its fuzz target `tool_arguments_redaction`);
+        // were it ever not, none of the run's arguments shows.
+        else => .{ .string = url_reader.unreadable_text },
     };
-    if (run_arguments != .object) return;
-    try showUrlField(scratch, run_arguments.object);
-    carried.* = run_arguments;
 }
 
-/// A `url` that is not a string holds no URL a reader reads, so it shows as
-/// `url_reader.unreadable_text`, as ACP and `fx ask` show it
-/// (`execution_memory.redactToolArgumentsJson`).
-fn showUrlField(scratch: Allocator, arguments: std.json.ObjectMap) Allocator.Error!void {
-    const url = arguments.getPtr("url") orelse return;
-    // Read before the write: `url.* = .{ .string = switch (url.*) ... }`
-    // sets the tag first, so the switch would read any value as a string.
-    const shown: []const u8 = switch (url.*) {
-        .string => |text| try url_reader.displayAlloc(scratch, text),
-        else => url_reader.unreadable_text,
-    };
-    url.* = .{ .string = shown };
-}
-
-fn isFetchDetail(detail: *const ToolDetailRecord) bool {
-    return std.mem.eql(u8, detail.tool_name, "web_fetch");
-}
-
-/// Writes arguments that are not a JSON object. A fetch's show as ACP and
-/// `fx ask` show them (`execution_memory.redactToolArgumentsJson`), since no
-/// reader can tell its URL in them; other calls' show as written, as their
-/// parsed arguments do.
-fn writeUnreadArguments(alloc: Allocator, writer: *std.Io.Writer, detail: *const ToolDetailRecord, arguments_json: []const u8) !void {
-    if (!isFetchDetail(detail)) return writer.writeAll(arguments_json);
-    const shown = try execution_memory.redactToolArgumentsJson(alloc, detail.tool_name, arguments_json);
-    defer alloc.free(shown);
-    try writer.writeAll(shown);
+fn isFetchTool(tool_name: []const u8) bool {
+    return std.mem.eql(u8, tool_name, "web_fetch");
 }
 
 fn appendFullSemanticArguments(
@@ -7293,12 +7275,16 @@ fn appendFullSemanticArguments(
     // A call that streams in already has its whole arguments for the compact
     // row, but Ctrl+O shows them only once the call starts.
     if (detail.streaming) return false;
-    const arguments_json = detail.arguments_json orelse return false;
+    const own_arguments_json = detail.arguments_json orelse return false;
+    if (own_arguments_json.len == 0) return false;
+    var shown_state = std.heap.ArenaAllocator.init(alloc);
+    defer shown_state.deinit();
+    const arguments_json = try shownArgumentsJson(shown_state.allocator(), detail, own_arguments_json);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch {
         var fallback: std.Io.Writer.Allocating = .init(alloc);
         defer fallback.deinit();
         try fallback.writer.writeAll("arguments: ");
-        try writeUnreadArguments(alloc, &fallback.writer, detail, arguments_json);
+        try fallback.writer.writeAll(arguments_json);
         try appendTerminalSafeToolOutputInterruptible(
             writer,
             alloc,
@@ -7307,7 +7293,7 @@ fn appendFullSemanticArguments(
             cols,
             checkpoint,
         );
-        return arguments_json.len > 0;
+        return true;
     };
     defer parsed.deinit();
     const object = switch (parsed.value) {
@@ -7316,11 +7302,7 @@ fn appendFullSemanticArguments(
             var fallback: std.Io.Writer.Allocating = .init(alloc);
             defer fallback.deinit();
             try fallback.writer.writeAll("arguments: ");
-            if (isFetchDetail(detail)) {
-                try writeUnreadArguments(alloc, &fallback.writer, detail, arguments_json);
-            } else {
-                try text_utils.writeJsonCompact(parsed.value, &fallback.writer);
-            }
+            try text_utils.writeJsonCompact(parsed.value, &fallback.writer);
             try appendTerminalSafeToolOutputInterruptible(
                 writer,
                 alloc,
@@ -7333,9 +7315,7 @@ fn appendFullSemanticArguments(
         },
     };
 
-    var shown_state = std.heap.ArenaAllocator.init(alloc);
-    defer shown_state.deinit();
-    try showFetchUrl(shown_state.allocator(), detail, object);
+    try showCarriedFetchArguments(shown_state.allocator(), detail, object);
 
     const heading = try expandedToolHeading(alloc, entries, detail);
     defer if (heading) |text| alloc.free(text);
@@ -10158,6 +10138,75 @@ test "full projection shows a fetch's url that is not a string, its own or a too
         try std.testing.expect(std.mem.find(u8, painted, "tok_test_") == null);
         try std.testing.expect(std.mem.find(u8, painted, case.row) != null);
     }
+}
+
+test "full projection hides a url nested in a fetch's arguments, its own or a toolbox run's, as ACP does" {
+    const alloc = std.testing.allocator;
+    const top = "\"url\":\"https://example.com\"";
+    // The `\u0074` and `\u0075` escapes are JSON for `t` and `u`, so the
+    // parsed value holds the plain marker.
+    const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, row: []const u8 }{
+        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":[\"https://user:pw@host:tok_test_X1/x\"]}}", .row = "extra: {\"url\":\"[redacted URL]\"}" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":[\"https://\\u0075ser:pw@host:\\u0074ok_test_X2/x\"]}}", .row = "extra: {\"url\":\"[redacted URL]\"}" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":\"https://user:pw@host:tok_test_X3/x\"}}", .row = "extra: {\"url\":\"[redacted URL]\"}" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":[{\"a\":{\"url\":{\"u\":\"https://user:pw@host:tok_test_X4/x\"}}}]}", .row = "extra: [{\"a\":{\"url\":\"[redacted URL]\"}}]" },
+        // A nested URL that a reader reads keeps all but its secret.
+        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":\"https://example.com/p?token=tok_test_X5&b=1\"}}", .row = "extra: {\"url\":\"https://example.com/p?token=[redacted]&b=1\"}" },
+        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{" ++ top ++ ",\"extra\":{\"url\":[\"https://user:pw@host:tok_test_X6/x\"]}}}", .row = "arguments: {" ++ top ++ ",\"extra\":{\"url\":\"[redacted URL]\"}}" },
+        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{" ++ top ++ ",\"extra\":{\"url\":[\"https://\\u0075ser:pw@host:\\u0074ok_test_X7/x\"]}}}", .row = "arguments: {" ++ top ++ ",\"extra\":{\"url\":\"[redacted URL]\"}}" },
+        // Arguments the model wrote as JSON text.
+        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":\"{\\\"url\\\":\\\"https://example.com\\\",\\\"extra\\\":{\\\"url\\\":[\\\"https://\\\\u0075ser:pw@host:\\\\u0074ok_test_X8/x\\\"]}}\"}", .row = "arguments: {" ++ top ++ ",\"extra\":{\"url\":\"[redacted URL]\"}}" },
+    };
+    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+    var failed_cases: usize = 0;
+    for (cases) |case| {
+        const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+            .id = 1,
+            .bytes = @constCast("⊘ Denied https://example.com\n"),
+            .class = .tool_status,
+        } }};
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, case.tool_name),
+            .activity_kind = .read,
+            .arguments_json = try alloc.dupe(u8, case.arguments_json),
+            .outcome = .denied,
+        }};
+        defer details[0].deinit(alloc);
+        var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 160, null);
+        defer projection.deinit(alloc);
+        const painted = try paintProjectionRowsForTest(alloc, &projection, 160);
+        defer alloc.free(painted);
+        const hidden = std.mem.find(u8, painted, "tok_test_") == null and std.mem.find(u8, painted, "user:pw") == null;
+        if (hidden and std.mem.find(u8, painted, case.row) != null) continue;
+        failed_cases += 1;
+        std.debug.print("case {s} {s} shows:\n{s}\n", .{ case.tool_name, case.arguments_json, painted });
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed_cases);
+}
+
+test "full projection shows a url nested in another tool's arguments as written" {
+    const alloc = std.testing.allocator;
+    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+    const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+        .id = 1,
+        .bytes = @constCast("⊘ Failed a.txt\n"),
+        .class = .tool_status,
+    } }};
+    var details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = try alloc.dupe(u8, "read_file"),
+        .activity_kind = .read,
+        .arguments_json = try alloc.dupe(u8, "{\"path\":\"a.txt\",\"extra\":{\"url\":[\"https://example.com/x\"]}}"),
+        .outcome = .failed,
+    }};
+    defer details[0].deinit(alloc);
+    var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 120, null);
+    defer projection.deinit(alloc);
+    const painted = try paintProjectionRowsForTest(alloc, &projection, 120);
+    defer alloc.free(painted);
+    errdefer std.debug.print("{s}\n", .{painted});
+    try std.testing.expect(std.mem.find(u8, painted, "extra: {\"url\":[\"https://example.com/x\"]}") != null);
 }
 
 test "full projection shows a fetch's URL, its own or a toolbox run's, without a credential's value" {
