@@ -35,7 +35,9 @@ pub fn ensurePrivateDir(path: []const u8) !void {
 
 /// Writes `text` to `path` atomically, private to the owner (`RULES.md` R3.4).
 pub fn writePrivateFile(alloc: std.mem.Allocator, path: []const u8, text: []const u8) !void {
-    try io_mod.writeFileAtomic(alloc, path, text);
+    // Private from the first byte: a put-back that brings back a deleted file of the person's never shows its text
+    // to another account while it is written.
+    try io_mod.writeFileAtomicPrivate(alloc, path, text);
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), path, std.Io.File.Permissions.fromMode(private_file_mode), .{});
 }
 
