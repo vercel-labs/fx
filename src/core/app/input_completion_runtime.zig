@@ -1458,15 +1458,18 @@ pub fn CompletionRuntime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        pub fn advanceModelPickerOnSpace(app: *App, agent: *AppAgent) !bool {
+        /// Space at the end of a `/model` model or level the catalog names
+        /// writes the text that opens the next column. Returns false, with the
+        /// text unchanged, when it opens none, so the caller types the space.
+        /// Space never picks: a model with nothing more to pick waits for Enter.
+        pub fn advanceModelPickerOnSpace(app: *App) !bool {
             const query = modelPickerQuery(app) orelse return false;
             if (app.input_runtime.edit_state.cursor != app.input_runtime.edit_state.input.items.len) return false;
 
             switch (query.stage) {
                 .model => {
                     const model = exactModelCompletion(app, query.query) orelse return false;
-                    try beginModelPickerOptions(app, agent, model);
-                    return true;
+                    return openModelOptionColumn(app, model, model_capabilities.resolveForApp(App, app, model));
                 },
                 .effort => {
                     if (query.command == .effort) return false;
@@ -1660,31 +1663,31 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         fn beginModelPickerOptions(app: *App, agent: *AppAgent, model: []const u8) !void {
             const raw = model_capabilities.resolveForApp(App, app, model);
+            if (try openModelOptionColumn(app, model, raw)) return;
+
+            // The query text leaves the composer first, so the choice can
+            // give the person's draft back in its place.
+            app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, pickerTarget(app, agent).effort, pickerFastMode(app, agent, model), false);
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Writes the text that opens `model`'s first column after the model
+        /// column, from `raw`, the model's capabilities. Returns false, and
+        /// writes nothing, when the model has no level and no speed to pick.
+        fn openModelOptionColumn(app: *App, model: []const u8, raw: model_capabilities.Capabilities) !bool {
             const capabilities = pickerCapabilitiesFrom(model, raw);
-            const supports_effort = capabilities.reasoning_efforts.len > 0;
-            const supports_fast = capabilities.supports_fast_mode;
-            const supports_ultrafast = capabilities.supports_ultrafast_mode;
-            const supports_speed = supports_fast or supports_ultrafast;
-
-            if (!supports_effort and !supports_speed) {
-                // The query text leaves the composer first, so the choice can
-                // give the person's draft back in its place.
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, pickerTarget(app, agent).effort, pickerFastMode(app, agent, model), false);
-                app.shell.render_requests.request(.footer);
-                return;
-            }
-
-            if (supports_effort) {
+            if (capabilities.reasoning_efforts.len > 0) {
                 try setModelComposerText(app, "/model {s} ", .{model});
-            } else {
+            } else if (capabilities.supports_fast_mode or capabilities.supports_ultrafast_mode) {
                 // A model without levels runs at its default, so the text
                 // names it and the speed column opens at once.
                 const default_level: types.ReasoningEffort = .auto;
                 try setModelComposerText(app, "/model {s} {s} ", .{ model, default_level.displayLabel() });
-            }
+            } else return false;
             // The next column starts on the level or speed in use, so Enter keeps it.
             app.shell.render_requests.request(.footer);
+            return true;
         }
 
         /// The capabilities the model picker offers for `model`, from

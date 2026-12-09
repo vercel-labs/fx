@@ -1311,6 +1311,18 @@ pub fn Commands(comptime App: type) type {
             fast_mode: bool,
             ultrafast_mode: bool,
         ) !void {
+            return selectPickFrom(app, agent, .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode }, picked, effort);
+        }
+
+        /// `selectModelFromPickerFrom` for `pick`. With `pick.effort_stands`, the
+        /// effort is checked and applied though `picked` lists no levels.
+        pub fn selectPickFrom(
+            app: *App,
+            agent: *AppAgent,
+            pick: setting_change.PickedModel,
+            picked: model_capabilities.Capabilities,
+            effort: types.ReasoningEffort,
+        ) !void {
             // The picker's choice belongs to the agent it was opened for: a
             // view changes a subagent's model without touching the screen's.
             const target = modelChoiceTarget(app) orelse agent;
@@ -1325,8 +1337,8 @@ pub fn Commands(comptime App: type) type {
             endPickerOnSubmit(app);
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
             // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
-            const pick: setting_change.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
-            if (picked.reasoning_efforts.len > 0 and try holdEffortChange(app, target, effort, .none, pick)) return;
+            const sets_effort = picked.reasoning_efforts.len > 0 or pick.effort_stands;
+            if (sets_effort and try holdEffortChange(app, target, effort, .none, pick)) return;
             try continuePickedModel(app, target, pick, effort, picked);
         }
 
@@ -1378,7 +1390,7 @@ pub fn Commands(comptime App: type) type {
                 .from = provider_runtime.modelOf(app, agent),
                 .to = pick.model,
                 .announce = false,
-                .picker = .{ .effort = effort, .fast_mode = pick.fast_mode, .ultrafast_mode = pick.ultrafast_mode },
+                .picker = .{ .effort = effort, .fast_mode = pick.fast_mode, .ultrafast_mode = pick.ultrafast_mode, .effort_stands = pick.effort_stands },
             }, picked);
         }
 
@@ -1772,7 +1784,7 @@ pub fn Commands(comptime App: type) type {
                 .model = model,
             };
             const provider = provider_runtime.providerOf(app, agent);
-            if (capabilities.reasoning_efforts.len > 0) {
+            if (capabilities.reasoning_efforts.len > 0 or choice.effort_stands) {
                 try applyEffort(app, agent, choice.effort, .none, false);
                 patch.effort = choice.effort;
             }
@@ -1785,7 +1797,7 @@ pub fn Commands(comptime App: type) type {
             }
             patch.fast_mode = fastModeOf(app, agent);
             patch.ultrafast_mode = agent.worker.ultrafastMode();
-            try announceModelSelectionFrom(app, agent, model, capabilities);
+            try announceModelSelectionFrom(app, agent, model, capabilities, choice.effort_stands);
             try persistPreferenceTargets(app, agent, patch, "model picker", false);
             // A view that changed a waiting subagent's model continues that
             // subagent's request with it, as its picker would on its own
@@ -1887,8 +1899,8 @@ pub fn Commands(comptime App: type) type {
         /// The line a model change writes: the view's own for the agent on
         /// screen, and the subagent's name for a change a view made for a
         /// subagent, since that choice never reaches the agent on screen.
-        /// Caller owns the returned text.
-        fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities) ![]u8 {
+        /// `effort_stands` is `PickerChoice.effort_stands`. Caller owns the returned text.
+        fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool) ![]u8 {
             const speed: []const u8 = if (agent.worker.ultrafastMode())
                 "ultrafast"
             else if (fastModeOf(app, agent) or capabilities.intrinsic_fast)
@@ -1897,7 +1909,9 @@ pub fn Commands(comptime App: type) type {
                 "normal";
             // The level the new model runs at: a saved effort it does not
             // list shows the level it fits to (`model_capabilities.effectiveEffort`).
-            const runs_at = model_capabilities.effectiveEffort(capabilities, agent.effort);
+            // A level that stands with no model list read shows as typed:
+            // its fit is known only once the list loads.
+            const runs_at = if (effort_stands) agent.effort else model_capabilities.effectiveEffort(capabilities, agent.effort);
             // A catalog's model id and a subagent's name are outside text, so
             // their escapes show as text (R4.6).
             if (agent != agents.screenAgentOf(app)) {
@@ -1921,12 +1935,13 @@ pub fn Commands(comptime App: type) type {
 
         fn announceModelSelection(app: *App, agent: *AppAgent) !void {
             const selected = provider_runtime.modelOf(app, agent);
-            try announceModelSelectionFrom(app, agent, selected, model_capabilities.resolveForApp(App, app, selected));
+            try announceModelSelectionFrom(app, agent, selected, model_capabilities.resolveForApp(App, app, selected), false);
         }
 
         /// The announcement of `selected`, from `capabilities`, the one read its caller made of `selected`.
-        fn announceModelSelectionFrom(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities) !void {
-            const line = try modelChangeLine(app, agent, selected, capabilities);
+        /// `effort_stands` is `PickerChoice.effort_stands`.
+        fn announceModelSelectionFrom(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool) !void {
+            const line = try modelChangeLine(app, agent, selected, capabilities, effort_stands);
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
             try announceTokenPass(app, agent, selected, capabilities);
@@ -4758,13 +4773,13 @@ test "wait card: a model change for a subagent is told in its name and its own s
 
     // The subagent's choice is not the screen's: the line names it, and the
     // speed is the subagent's, not the screen's.
-    const line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
+    const line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
     defer alloc.free(line);
     try std.testing.expectEqualStrings("payer continues with openai/gpt-5-mini (effort: default, speed: fast)", line);
 
     // The screen's own notice keeps its wording and its speed.
     app.fast_mode = true;
-    const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
+    const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
 }
@@ -4791,11 +4806,11 @@ test "a model change's line draws escapes in the model id and the subagent's nam
     var app = HostileApp{ .alloc = alloc };
     const model = "acme/\x1b[31mred\x1b]0;owned\x07";
 
-    const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model));
+    const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false);
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", screen_line);
 
-    const child_line = try Commands(HostileApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model));
+    const child_line = try Commands(HostileApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false);
     defer alloc.free(child_line);
     try std.testing.expectEqualStrings("pay\\x1b[2Jer continues with acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", child_line);
 }
