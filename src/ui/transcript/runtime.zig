@@ -9188,19 +9188,19 @@ pub const TranscriptRuntime = struct {
     /// entry that holds it, so the main screen draws the calls after it below
     /// it, as it does after a notice.
     pub fn markOperationalText(self: *TranscriptRuntime) void {
-        const entries = self.notebook.entries.items;
-        const last = if (entries.len == 0) null else &entries[entries.len - 1];
-        const turn = if (last) |entry| switch (entry.*) {
-            .assistant_turn => |*turn| turn,
-            else => null,
-        } else null;
-        const marked = turn orelse {
-            debug_trace.logf("transcript", "operational_text_unmarked reason=no_trailing_text entries={d}", .{entries.len});
-            return;
-        };
-        if (marked.operational) return;
-        marked.operational = true;
-        self.markTranscriptContentDirtyFrom(marked.id);
+        switch (transcript_store.markTrailingTextOperational(self)) {
+            .marked => |entry_id| self.markTranscriptContentDirtyFrom(entry_id),
+            .unchanged => {},
+            .no_trailing_text => debug_trace.logf(
+                "transcript",
+                "operational_text_unmarked reason=no_trailing_text entries={d}",
+                .{self.notebook.entries.items.len},
+            ),
+        }
+    }
+
+    pub fn hideEntryInline(self: *TranscriptRuntime, entry_id: u32) bool {
+        return transcript_store.hideEntryInline(self, entry_id);
     }
 
     /// Removes what the current answer attempt added, so a restarted answer
@@ -19144,4 +19144,31 @@ test "settling a tool detail after its terminal takes the resolved path and keep
     resolved = try alloc.dupe(u8, "/kept.md");
     runtime.settleToolDetailAfterTerminal(alloc, 99, id, .read, true, &resolved);
     try std.testing.expectEqualStrings("/kept.md", resolved.?);
+}
+
+test "marking the trailing reply operational marks it once and only when the last entry is a reply" {
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    try std.testing.expectEqual(transcript_store.OperationalMark.no_trailing_text, transcript_store.markTrailingTextOperational(&runtime));
+    const reply = try runtime.appendAssistantTurnEntry(alloc);
+    try std.testing.expectEqual(transcript_store.OperationalMark{ .marked = reply }, transcript_store.markTrailingTextOperational(&runtime));
+    try std.testing.expect(runtime.notebook.entries.items[0].assistant_turn.operational);
+    try std.testing.expectEqual(transcript_store.OperationalMark.unchanged, transcript_store.markTrailingTextOperational(&runtime));
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "● Read a.txt\n", .tool_status);
+    try std.testing.expectEqual(transcript_store.OperationalMark.no_trailing_text, transcript_store.markTrailingTextOperational(&runtime));
+}
+
+test "hiding an entry inline hides only the entry with that id" {
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    const first = try runtime.appendRawTranscriptEntryClassified(alloc, "● Read a.txt\n", .tool_status);
+    const second = try runtime.appendRawTranscriptEntryClassified(alloc, "● Read b.txt\n", .tool_status);
+    try std.testing.expect(runtime.hideEntryInline(second));
+    try std.testing.expect(!runtime.notebook.entries.items[0].raw_bytes.inline_hidden);
+    try std.testing.expect(runtime.notebook.entries.items[1].raw_bytes.inline_hidden);
+    try std.testing.expect(!runtime.hideEntryInline(second + first + 100));
 }

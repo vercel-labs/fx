@@ -179,6 +179,11 @@ class DoorScan:
     message: str
     allowed: tuple[str, ...] = ()
     allowed_in: tuple[tuple[str, str], ...] = ()
+    # A pattern that binds a local name to what the rule guards, and the
+    # patterns that write through such a name, with NAME in its place. A
+    # name holds from its line to the end of the function that binds it.
+    alias: str | None = None
+    alias_writes: tuple[str, ...] = ()
 
 
 TMUX_DOOR_MESSAGE = (
@@ -265,14 +270,35 @@ TRANSCRIPT_LIST_CHANGES = frozenset(
     }
 )
 _LISTS = r"notebook\.(?:entries|tool_details|command_output_blocks)"
+# The methods that change an entry, a detail, a block, or a list inside one,
+# such as a reply's text.
+_ITEM_CHANGES = "|".join(sorted(TRANSCRIPT_LIST_CHANGES | {"hideInline"}))
 TRANSCRIPT_WRITE_PATTERNS = (
     # A pointer to a list or to one of its items.
     rf"&[\w.]*\b{_LISTS}\b",
     # A loop that takes each item by pointer.
     rf"\b{_LISTS}\.items(?:\[[^\]\n]*\])?(?:\s*,[^)\n]*)?\)\s*\|\s*\*",
-    # An assignment to an item, a field of one, or a list.
+    # An assignment to an item, a field of one, a list, or its length.
     rf"\b{_LISTS}\.items\[[^\]\n]*\][\w.]*\s*=[^=]",
     rf"\b{_LISTS}\s*=[^=]",
+    rf"\b{_LISTS}\.items\.len\s*[-+]?=[^=]",
+    # A method that changes an item or a list inside one.
+    rf"\b{_LISTS}\.items\[[^\]\n]*\](?:\.\w+)*\.(?:{_ITEM_CHANGES})\(",
+    rf"@memset\([\w.]*\b{_LISTS}\b",
+)
+# A local name for a list, its items, or a slice of them, such as
+# `const entries = self.notebook.entries.items;`.
+TRANSCRIPT_ALIAS = rf"\b(?:const|var)\s+(\w+)\s*(?::[^=]*)?=\s*&?[\w.()]*\b{_LISTS}(?:\.items)?(?:\[[^\]\n]*\])?\s*;"
+# A write through such a name: a pointer into it, a loop by pointer, an
+# assignment, a changing method, its length, or a fill.
+TRANSCRIPT_ALIAS_WRITES = (
+    r"&NAME\b(?:\.items)?\[",
+    r"\bfor\s*\(\s*NAME\b(?:\.items)?(?:\[[^\]\n]*\])?(?:\s*,[^)\n]*)?\)\s*\|\s*\*",
+    r"(?<![\w.])NAME(?:\.items)?\[[^\]\n]*\][\w.]*\s*=[^=]",
+    rf"(?<![\w.])NAME(?:\.items)?\[[^\]\n]*\](?:\.\w+)*\.(?:{_ITEM_CHANGES})\(",
+    rf"(?<![\w.])NAME\.(?:{_ITEM_CHANGES})\(",
+    r"(?<![\w.])NAME(?:\.items)?\.len\s*[-+]?=[^=]",
+    r"@memset\(\s*NAME\b",
 )
 
 
@@ -797,7 +823,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
     ),
     "transcript-write": (
         DoorScan(
-            "src",
+            ("src", "benchmarks"),
             writes_transcript,
             TRANSCRIPT_WRITE_PATTERNS,
             "Only the transcript store, the command output runtime, and the detail door of src/ui/transcript/runtime.zig "
@@ -806,13 +832,17 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             allowed=(
                 "src/ui/transcript/store.zig",
                 "src/ui/transcript/command_output_runtime.zig",
-                # Test fixtures, which build notebooks directly.
+                # Fixtures, which build a notebook directly before its first
+                # preparation.
                 "src/ui/transcript/runtime_tests.zig",
+                "benchmarks/approval_review.zig",
             ),
             allowed_in=tuple(("src/ui/transcript/runtime.zig", name) for name in TRANSCRIPT_DETAIL_DOOR),
+            alias=TRANSCRIPT_ALIAS,
+            alias_writes=TRANSCRIPT_ALIAS_WRITES,
         ),
         DoorScan(
-            "src",
+            ("src", "benchmarks"),
             opens_tool_detail,
             (),
             "Only the detail setters of src/ui/transcript/runtime.zig take a tool detail to change with toolDetailPtr. "
@@ -937,9 +967,14 @@ class Tree:
             files = self.files(sources)
             self.need(sources, folder=True)
             return files
+        found = []
         for name in sources:
-            self.need(name)
-        return list(sources)
+            if name.endswith(".zig"):
+                self.need(name)
+                found.append(name)
+            else:
+                found += self.sources(name)
+        return found
 
     def text(self, path: str) -> str:
         """The text of the file `path`, as `zig_text.read` gives it. It is
@@ -1153,6 +1188,23 @@ def call_scan(tree: Tree, rule: CallScan) -> list[str]:
     return found
 
 
+def alias_write_lines(rule: DoorScan, code_lines: list[str], functions: Iterable[tuple[int, int, str]]) -> set[int]:
+    """The lines that write through a name `rule.alias` binds, from the
+    binding to the end of the function that holds it."""
+    assert rule.alias is not None
+    binding = re.compile(rule.alias)
+    found = set()
+    for number, line in enumerate(code_lines, start=1):
+        match = binding.search(line)
+        if match is None:
+            continue
+        ends = [last for first, last, _ in functions if first <= number <= last]
+        end = min(ends) if ends else len(code_lines)
+        writes = [re.compile(pattern.replace("NAME", re.escape(match.group(1)))) for pattern in rule.alias_writes]
+        found |= {later for later in range(number, end + 1) if any(write.search(code_lines[later - 1]) for write in writes)}
+    return found
+
+
 def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
     patterns = [re.compile(pattern) for pattern in rule.patterns]
     found = []
@@ -1175,6 +1227,8 @@ def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
         hits = {call.line for call in facts.calls or () if rule.matches(call)}
         code_lines = zig_text.lines(zig_text.decode(view_of("code", facts, tree.text(source))))
         hits |= {number for number, line in enumerate(code_lines, start=1) if any(pattern.search(line) for pattern in patterns)}
+        if rule.alias is not None:
+            hits |= alias_write_lines(rule, code_lines, facts.functions or ())
         hits = {number for number in hits if not in_test(number) and (source, innermost(number)) not in rule.allowed_in}
         if hits:
             lines = zig_text.lines(tree.text(source))

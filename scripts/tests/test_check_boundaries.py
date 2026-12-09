@@ -78,6 +78,7 @@ NAMED_FILES = (
     "src/ui/transcript/command_output_runtime.zig",
     "src/ui/transcript/runtime_tests.zig",
     "src/ui/transcript/runtime.zig",
+    "benchmarks/approval_review.zig",
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -832,6 +833,75 @@ class ScanTests(unittest.TestCase):
                 b"src/ui/transcript/painter.zig:9:     try shell.notebook.command_output_blocks",
                 b"src/ui/transcript/runtime.zig:13:         for (self.notebook.tool_details.items, 0..) |*detail, i| detail.x = i;",
                 b"src/ui/transcript/runtime.zig:16:         const detail = self.toolDetailPtr(id) orelse return;",
+            ],
+            found,
+        )
+
+    def test_a_write_through_a_local_name_for_a_notebook_list_fails_the_transcript_write_rule(self) -> None:
+        # The ship gate of #5047: two writes went through a local name for
+        # the entries, a pointer into them and a method that hides one, and
+        # the rule saw neither.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/ui/ask_presentation.zig": (
+                    "fn markTurnEnd(self: *R) void {\n"
+                    "    const entries = self.shell.notebook.entries.items;\n"
+                    "    entries[entries.len - 1].hideInline();\n"
+                    "}\n"
+                ),
+                "src/ui/transcript/painter.zig": (
+                    "fn mark(self: *T) void {\n"
+                    "    const entries = self.notebook.entries.items;\n"
+                    "    const last = &entries[entries.len - 1];\n"
+                    "    last.operational = true;\n"
+                    "}\n"
+                    "fn forms(self: *T) void {\n"
+                    "    var details = self.notebook.tool_details.items;\n"
+                    "    details[0].x = 1;\n"
+                    "    for (details) |*detail| detail.x = 2;\n"
+                    "    @memset(details, undefined);\n"
+                    "    const list = &self.notebook.command_output_blocks;\n"
+                    "    list.clearRetainingCapacity();\n"
+                    "    self.notebook.entries.items[0].assistant_turn.segments.text.appendSlice(alloc, t);\n"
+                    "    self.notebook.entries.items[1].hideInline();\n"
+                    "    self.notebook.entries.items.len = 0;\n"
+                    "}\n"
+                    "fn reads(self: *T, into: *O) !usize {\n"
+                    "    const entries = self.notebook.entries.items;\n"
+                    "    for (entries) |entry| _ = entry.id();\n"
+                    "    try into.entries.appendSlice(alloc, entries);\n"
+                    "    if (entries[0].id() == 1) return entries.len;\n"
+                    "    return self.notebook.entries.items.len;\n"
+                    "}\n"
+                ),
+                "src/ui/transcript/store.zig": (
+                    "fn hide(self: *S) void {\n"
+                    "    const entries = self.notebook.entries.items;\n"
+                    "    entries[0].hideInline();\n"
+                    "}\n"
+                ),
+                "benchmarks/approval_review.zig": "fn fill(r: *R) !void {\n    try r.notebook.entries.append(alloc, e);\n}\n",
+                "benchmarks/other.zig": "fn fill(r: *R) !void {\n    const entries = &r.notebook.entries;\n    try entries.append(alloc, e);\n}\n",
+            }
+        )
+        result = repo.check("transcript-write")
+        self.assertEqual(1, result.returncode, result.stderr)
+        found = [line for line in result.stderr.splitlines() if line.startswith((b"src/", b"benchmarks/"))]
+        self.assertEqual(
+            [
+                b"src/ui/ask_presentation.zig:3:     entries[entries.len - 1].hideInline();",
+                b"src/ui/transcript/painter.zig:3:     const last = &entries[entries.len - 1];",
+                b"src/ui/transcript/painter.zig:8:     details[0].x = 1;",
+                b"src/ui/transcript/painter.zig:9:     for (details) |*detail| detail.x = 2;",
+                b"src/ui/transcript/painter.zig:10:     @memset(details, undefined);",
+                b"src/ui/transcript/painter.zig:11:     const list = &self.notebook.command_output_blocks;",
+                b"src/ui/transcript/painter.zig:12:     list.clearRetainingCapacity();",
+                b"src/ui/transcript/painter.zig:13:     self.notebook.entries.items[0].assistant_turn.segments.text.appendSlice(alloc, t);",
+                b"src/ui/transcript/painter.zig:14:     self.notebook.entries.items[1].hideInline();",
+                b"src/ui/transcript/painter.zig:15:     self.notebook.entries.items.len = 0;",
+                b"benchmarks/other.zig:2:     const entries = &r.notebook.entries;",
+                b"benchmarks/other.zig:3:     try entries.append(alloc, e);",
             ],
             found,
         )

@@ -330,9 +330,8 @@ pub const Runtime = struct {
     fn markTurnEnd(self: *Runtime) !void {
         const bytes = try self.alloc.dupe(u8, "\n");
         errdefer self.alloc.free(bytes);
-        _ = try self.shell.appendRawBytesEntryClassifiedAt(self.alloc, bytes, .turn_summary, io_mod.milliTimestamp());
-        const entries = self.shell.notebook.entries.items;
-        entries[entries.len - 1].hideInline();
+        const entry_id = try self.shell.appendRawBytesEntryClassifiedAt(self.alloc, bytes, .turn_summary, io_mod.milliTimestamp());
+        _ = self.shell.hideEntryInline(entry_id);
     }
 
     pub fn pushDiffBlock(self: *Runtime, payload: diff_mod.DiffEntryPayload) !void {

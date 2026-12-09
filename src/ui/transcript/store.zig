@@ -2360,6 +2360,41 @@ pub fn appendRawBytesEntry(self: anytype, alloc: Allocator, bytes: []const u8) !
     return entry_id;
 }
 
+pub const OperationalMark = union(enum) {
+    /// The trailing reply with this id is marked now.
+    marked: u32,
+    /// It was marked already.
+    unchanged,
+    /// The last entry is not a reply.
+    no_trailing_text,
+};
+
+/// Marks the trailing reply as a line fx wrote between steps.
+pub fn markTrailingTextOperational(self: anytype) OperationalMark {
+    const count = self.notebook.entries.items.len;
+    if (count == 0) return .no_trailing_text;
+    const turn = switch (self.notebook.entries.items[count - 1]) {
+        .assistant_turn => |*turn| turn,
+        else => return .no_trailing_text,
+    };
+    if (turn.operational) return .unchanged;
+    turn.operational = true;
+    return .{ .marked = turn.id };
+}
+
+/// Hides the entry with `entry_id` from the inline transcript. Returns
+/// whether the notebook holds it.
+pub fn hideEntryInline(self: anytype, entry_id: u32) bool {
+    var index = self.notebook.entries.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (self.notebook.entries.items[index].id() != entry_id) continue;
+        self.notebook.entries.items[index].hideInline();
+        return true;
+    }
+    return false;
+}
+
 /// Appends `entry`, which its caller built and hands over, to the notebook a
 /// resumed transcript builds before it installs it.
 pub fn appendBuiltEntry(self: anytype, alloc: Allocator, entry: TranscriptEntry) !void {
