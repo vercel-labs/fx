@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync
 import { join } from "node:path";
 import {
   cleanupIsolatedTestHome,
-  createIsolatedTestHome as createBareTestHome,
+  createIsolatedTestHome,
   FX_BIN,
   fxChildEnv,
   REPO_ROOT,
@@ -22,20 +22,6 @@ import {
 import { startFakeGateway, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { endedLogLines } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
-
-/**
- * The Google provider ships dark: fx offers it only when the profile sets
- * `experimental.google` (`src/core/config/experiments.zig`), so each test home
- * here turns it on.
- */
-const GOOGLE_ON = { experimental: { google: true } };
-
-function createIsolatedTestHome(_prefix?: string): string {
-  const home = createBareTestHome();
-  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(GOOGLE_ON) + "\n", { mode: 0o600 });
-  return home;
-}
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -876,6 +862,133 @@ test("auto-mode safety review on the Google plan route asks gemini-4-hydrogen wi
   expect(call?.name).toBe("shell");
 }, TIMEOUT);
 
+test("after the safety review hits the plan's monthly allowance, fx sends Google no request of its own", async () => {
+  const home = createIsolatedTestHome("fx-google-plan-pause-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "pause@example.com", sub: "sub-pause-1" });
+  cleanups.push(() => google.stop());
+
+  let reviews = 0;
+  let turnRequests = 0;
+  const geminiServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request) {
+      if (request.method === "GET") {
+        return Response.json({
+          models: [{ name: "models/gemini-4-hydrogen", supportedGenerationMethods: ["generateContent"], thinking: true }],
+        });
+      }
+      const body = await request.json();
+      if (isPermissionReviewRequest(body)) {
+        reviews += 1;
+        return Response.json(monthlyAllowanceBody, { status: 429, headers: { "retry-after": "86400" } });
+      }
+      if (typeof body.system_instruction === "string" && body.system_instruction.includes("Generate a short title")) {
+        return textReply(body.model, "int_pause_title", "Pause");
+      }
+      turnRequests += 1;
+      if (turnRequests === 1) {
+        return functionCallReply({
+          model: body.model,
+          id: "int_pause_turn_1",
+          callId: "call_pause_shell_1",
+          name: "shell",
+          args: { action: "run", command: "sh -c 'echo paused > proof.txt'" },
+          signature: "sig-pause-turn",
+        });
+      }
+      return textReply(body.model, "int_pause_turn_2", "This step should never reach Google.");
+    },
+  });
+  cleanups.push(() => geminiServer.stop(true));
+
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+
+  const result = await runFx(
+    ["ask", "--provider", "google", "--permission-mode", "auto", "--no-save", "Create proof.txt"],
+    {
+      cwd: home,
+      env: {
+        HOME: home,
+        FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`,
+        ...google.env,
+      },
+      timeoutMs: TIMEOUT,
+    },
+  );
+
+  // The review's 429 pauses the plan, so the turn's next step fails in fx on
+  // the same message, and only the person's first request and the review
+  // reached Google.
+  expect(reviews).toBe(1);
+  expect(turnRequests).toBe(1);
+  expect(result.code).not.toBe(0);
+  const combined = `${result.stderr}\n${result.stdout}`;
+  expect(combined).toContain("Monthly Google AI Ultra plan allowance used up; resets in");
+  expect(combined).not.toContain("This step should never reach Google.");
+  expect(existsSync(join(home, "proof.txt"))).toBe(false);
+}, TIMEOUT);
+
+test("fx ask on the Google plan resends a 503 or 504 twice, 2 s and then 4 s later, then stops on its error", async () => {
+  const home = createIsolatedTestHome("fx-google-plan-unavailable-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "unavailable@example.com", sub: "sub-unavailable-1" });
+  cleanups.push(() => google.stop());
+
+  const sentAtMs: number[] = [];
+  const statuses = [503, 504, 503, 503, 503, 503, 503, 503];
+  const geminiServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request) {
+      if (request.method === "GET") return Response.json({ models: [] });
+      const body = await request.json();
+      if (typeof body.system_instruction === "string" && body.system_instruction.includes("Generate a short title")) {
+        return textReply(body.model, "int_unavailable_title", "Unavailable");
+      }
+      const status = statuses[Math.min(sentAtMs.length, statuses.length - 1)]!;
+      sentAtMs.push(performance.now());
+      const error =
+        status === 503
+          ? { code: "service_unavailable", message: "Unable to verify your Google AI subscription." }
+          : { code: "deadline_exceeded", message: "Deadline exceeded." };
+      // A short Retry-After never changes Google's own 2 s and 4 s waits.
+      return Response.json({ error }, { status, headers: { "retry-after": "1" } });
+    },
+  });
+  cleanups.push(() => geminiServer.stop(true));
+
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+
+  const result = await runFx(["ask", "--provider", "google", "--no-save", "Say hello"], {
+    cwd: REPO_ROOT,
+    env: {
+      HOME: home,
+      FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`,
+      // Bounds a run of the old unbounded backoff, so a regression fails on
+      // the count instead of the timeout.
+      FX_TEST_RECOVERY_RETRY_BUDGET_MS: "20000",
+      ...google.env,
+    },
+    timeoutMs: TIMEOUT,
+  });
+
+  expect(sentAtMs).toHaveLength(3);
+  const firstWaitMs = sentAtMs[1]! - sentAtMs[0]!;
+  const secondWaitMs = sentAtMs[2]! - sentAtMs[1]!;
+  expect(firstWaitMs).toBeGreaterThanOrEqual(1_950);
+  expect(firstWaitMs).toBeLessThan(3_500);
+  expect(secondWaitMs).toBeGreaterThanOrEqual(3_950);
+  expect(secondWaitMs).toBeLessThan(5_500);
+  expect(result.code).not.toBe(0);
+  expect(`${result.stderr}\n${result.stdout}`).toContain("Gemini service error (HTTP 503); please retry.");
+}, TIMEOUT);
+
 tmuxTest(
   "TUI on the Google plan stops at the monthly allowance with no retry, offers only the API key, and opens /provider google api-key",
   async () => {
@@ -1045,7 +1158,7 @@ test("fx login google announces provider switch when changing from gateway and s
   cleanups.push(() => google.stop());
 
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ ...GOOGLE_ON, provider: "gateway" }) + "\n", {
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "gateway" }) + "\n", {
     mode: 0o600,
   });
 
@@ -1236,7 +1349,7 @@ for (const scenario of accountErrorCases) {
         expect((await login.closePromise).code).toBe(0);
       } else {
         mkdirSync(join(home, ".fx"), { recursive: true });
-        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ ...GOOGLE_ON, provider: "google", model: "gemini-4-hydrogen" }));
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "google", model: "gemini-4-hydrogen" }));
       }
 
       const launch = async (fxHome: string, args: string, label: string) => {
