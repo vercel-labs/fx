@@ -63,8 +63,11 @@
 (* (tests/tla/recovery/HeadlessClose.tla CloseResumes, StopsByKind,       *)
 (* ChildrenStopped).                                                      *)
 (*                                                                         *)
-(* Time is in ticks of 250 ms, as in the code: Deadline is 8 (2000 ms),   *)
-(* Handover is 6 (deadline - 500), and CutTime is 7 (deadline - 250).     *)
+(* Time is in ticks of 250 ms, as in the code: Deadline is 6 (1500 ms),   *)
+(* when every wait ends, Handover is 4 (deadline - 500), and CutTime is 5 *)
+(* (deadline - 250). The budget of 2000 ms keeps 500 ms after Deadline    *)
+(* for what this model leaves out: the stop's floor of 100 ms, the last   *)
+(* words, and the process's own end.                                       *)
 (* A close signal with no exit running sets its own deadline in the code  *)
 (* (now + 2000); this model leaves that close untimed, as for designs "a" *)
 (* and "b": HeadlessClose.tla checks the close itself.                    *)
@@ -198,12 +201,13 @@ RestoresTty == Design \in {"a", "b", "c"} /\ Bug # "no_tty"
 Timed == Design = "c"
 TimedOn == TRUE
 
-\* closer.zig in ticks of 250 ms: exit_budget_ms, the handover
-\* (exit_steps_reserve_ms before the deadline), and the watchdog's cut
+\* closer.zig in ticks of 250 ms: the waits' end (`waitsEndFrom`,
+\* exit_budget_ms less after_waits_reserve_ms), the handover
+\* (exit_steps_reserve_ms before it), and the watchdog's cut
 \* (save_and_stop_reserve_ms before it).
-Deadline == 8
-Handover == 6
-CutTime == 7
+Deadline == 6
+Handover == 4
+CutTime == 5
 MaxClock == Deadline + 1
 
 \* Main waits on another thread, a hook, or a revocation: each wait ends

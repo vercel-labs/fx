@@ -37,7 +37,8 @@
 (*   watchdog cuts it at CutTime, and the cut's saveAndStop marks each    *)
 (*   finished turn's open session turn closed, so the next launch resumes *)
 (*   it ("marked"). Time is in ticks of 250 ms, as in TuiClose.tla:       *)
-(*   Deadline 8 (2000 ms), CutTime 7 (deadline - 250).                    *)
+(*   Deadline 6 (1500 ms, when every wait ends), CutTime 5 (deadline -    *)
+(*   250).                                                                 *)
 (*                                                                         *)
 (* Rules, checked once fx has ended:                                      *)
 (* - RunningResumes: every turn running at the hang-up is left open and   *)
@@ -73,9 +74,10 @@ ASSUME /\ "main" \in Agents
 Sts  == {"idle", "run", "finished", "applied"}
 Outs == {"none", "clean", "cancelled", "crashed", "committed", "uncommitted", "marked"}
 
-\* closer.zig in ticks of 250 ms: exit_budget_ms, and the watchdog's cut.
-Deadline == 8
-CutTime == 7
+\* closer.zig in ticks of 250 ms: the waits' end (`waitsEndFrom`), and the
+\* watchdog's cut.
+Deadline == 6
+CutTime == 5
 
 VARIABLES
     phase,   \* "run", "exiting" (the bounded exit), or "ended"

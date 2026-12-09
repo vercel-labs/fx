@@ -59,7 +59,7 @@ pub const exit_budget_ms: i64 = 2_000;
 /// wait shares (`close_latch.endDeadline`) is this long before the budget
 /// ends, so the stop's last pass, the last words, and the process's own end
 /// fit in it, also on a loaded machine.
-const after_waits_reserve_ms: i64 = 400;
+const after_waits_reserve_ms: i64 = 500;
 
 /// The least time the stop of every process waits for them to end, also when
 /// the deadline passed, so each child gets its stop and a moment to end
