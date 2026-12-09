@@ -110,6 +110,15 @@
 \*                                holds the rows the cut frame planned, and
 \*                                appends the rows after them below it before
 \*                                it repaints the band.
+\*   "mutant_rewrite_trusted"     after a live row was replaced (LiveReplace)
+\*                                while the screen still shows its old
+\*                                version, the frame after a cut trusts the
+\*                                rows on screen by their identity alone, as
+\*                                if the rewrite were on screen
+\*                                (`flow_materialized` and `ScreenTop` in
+\*                                `src/ui/transcript/runtime.zig`): it does
+\*                                not send them again, so the old version
+\*                                scrolls into scrollback.
 \*   "mutant_defer_forever"       after the transcript area gets shorter while
 \*                                fx recovers (AreaShrink), the recovery waits
 \*                                for a view its progress can reach: each frame
@@ -452,6 +461,14 @@ OnScreenRun(scr, p, rows, n) ==
     IF n >= Len(rows) \/ p + n + 1 > S THEN n
     ELSE IF scr[p + n + 1] = rows[n + 1] THEN OnScreenRun(scr, p, rows, n + 1) ELSE n
 
+\* As OnScreenRun, but a row counts as shown when the screen holds any
+\* version of it (mutant_rewrite_trusted only).
+RECURSIVE OnScreenIdRun(_, _, _, _)
+OnScreenIdRun(scr, p, rows, n) ==
+    IF n >= Len(rows) \/ p + n + 1 > S THEN n
+    ELSE IF SubSeq(scr[p + n + 1], 1, Min(3, Len(scr[p + n + 1]))) = SubSeq(rows[n + 1], 1, Min(3, Len(rows[n + 1])))
+        THEN OnScreenIdRun(scr, p, rows, n + 1) ELSE n
+
 \* The first row below the shell rows `p` where `scr` differs from `view`,
 \* the view of its S - p rows, or S + 1.
 FirstDiff(scr, p, view) ==
@@ -486,11 +503,17 @@ BusyFrame ==
            from == IF recovering /\ Variant \in {"main_retry", "mutant_resume_at_base"}
                    THEN base ELSE ledger
            pastCut == recovering /\ Variant = "mutant_append_past_cut"
+           rewriteTrusted == recovering /\ Variant = "mutant_rewrite_trusted"
            start == IF pastCut THEN S + 1 ELSE pres + 1
        IN
        \E slice \in {SubSeq(ViewFlow, from + 1, Min(Len(ViewFlow), ledger + pub + S))}:
-       \E skip \in {IF wholeBand THEN 0 ELSE OnScreenRun(screen, pres, slice, 0)}:
-       \E rows \in {IF pastCut THEN SubSeq(slice, S - pres + 1, Len(slice)) ELSE slice}:
+       \E skip \in {IF wholeBand THEN 0
+                     ELSE IF rewriteTrusted THEN OnScreenIdRun(screen, pres, slice, 0)
+                     ELSE OnScreenRun(screen, pres, slice, 0)}:
+       \* The leading rows fx does not send again stay as the screen shows them.
+       \E rows \in {IF pastCut THEN SubSeq(slice, S - pres + 1, Len(slice))
+                     ELSE IF rewriteTrusted THEN [i \in 1..Len(slice) |-> IF i <= skip THEN screen[pres + i] ELSE slice[i]]
+                     ELSE slice}:
        \E full \in {Write(screen, sb, start, rows)}:
        \E fullP \in {Max(0, pres - (Len(full[2]) - Len(sb)))}:
        \E view \in {Viewport(S - fullP)}:
