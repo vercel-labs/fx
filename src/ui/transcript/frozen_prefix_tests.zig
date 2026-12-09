@@ -485,7 +485,7 @@ test "a cancelled turn re-marks a waiting check row in an earlier step" {
         try std.testing.expect(std.mem.find(u8, text, "Waiting for make") != null);
     }
 
-    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    try runtime.writeTurnCancellation(alloc, &metrics, true, .ask);
     {
         const text = try preparedText(alloc, &runtime);
         defer alloc.free(text);
@@ -611,7 +611,7 @@ fn driveDerived(alloc: Allocator, random: std.Random) !void {
             10 => runtime.collapse_tool_calls = !runtime.collapse_tool_calls,
             11 => {
                 _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = turn, .outcome = .interrupted } });
-                try runtime.writeTurnCancellation(alloc, &metrics, true);
+                try runtime.writeTurnCancellation(alloc, &metrics, true, .ask);
                 open_call = null;
             },
             12 => {
