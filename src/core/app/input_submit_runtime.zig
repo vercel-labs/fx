@@ -295,14 +295,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             agent.submission.launch_prompt_waits = false;
             defer app.alloc.free(prompt);
             if (step == .to_composer) return placeLaunchPromptInComposer(app, prompt);
-            if (app.input_runtime.edit_state.input.items.len != 0) {
-                debug_trace.logf(
-                    "input",
-                    "event=launch_prompt_dropped reason=composer_not_empty prompt_bytes={d}",
-                    .{prompt.len},
-                );
-                return;
-            }
+            if (app.input_runtime.edit_state.input.items.len != 0) return noteComposerHeldText(app, prompt);
             debug_trace.logf("input", "event=launch_prompt_submit prompt_bytes={d}", .{prompt.len});
             try app.input_runtime.edit_state.setText(app.alloc, prompt);
             try submit(app, max_prompt_history);
@@ -313,17 +306,22 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// holds the person's own text keeps it, and a notice says the
         /// prompt was not sent (R3.8).
         fn placeLaunchPromptInComposer(app: *App, prompt: []const u8) !void {
-            if (app.input_runtime.edit_state.input.items.len != 0) {
-                debug_trace.logf("input", "event=launch_prompt_dropped reason=composer_not_empty prompt_bytes={d}", .{prompt.len});
-                return app.writeDomainNotice(.{
-                    .topic = "session",
-                    .tone = .warning,
-                    .body = "the first prompt of the launch was not sent: the composer held text",
-                }, true);
-            }
+            if (app.input_runtime.edit_state.input.items.len != 0) return noteComposerHeldText(app, prompt);
             debug_trace.logf("input", "event=launch_prompt_to_composer prompt_bytes={d}", .{prompt.len});
             try app.input_runtime.edit_state.setText(app.alloc, prompt);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// The composer holds the person's own text, such as keys typed
+        /// before fx started, so the launch prompt is neither sent nor put
+        /// over it, and a notice says so (R3.8).
+        fn noteComposerHeldText(app: *App, prompt: []const u8) !void {
+            debug_trace.logf("input", "event=launch_prompt_dropped reason=composer_not_empty prompt_bytes={d}", .{prompt.len});
+            return app.writeDomainNotice(.{
+                .topic = "session",
+                .tone = .warning,
+                .body = "the first prompt of the launch was not sent: the composer held text",
+            }, true);
         }
 
         /// Frees a launch prompt that was never sent, such as when fx exits

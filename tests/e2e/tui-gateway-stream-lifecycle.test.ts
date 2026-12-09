@@ -2584,6 +2584,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(instructions[0].length).toBeGreaterThan(0);
     expect(instructions[1]).toEqual(instructions[0]);
     expect(instructions[2]).toEqual(instructions[0]);
+    const instructionText = JSON.stringify(instructions[0]);
+    expect(instructionText).not.toContain("Tests under tests/evals");
+    expect(instructionText).not.toContain("verify with focused checks");
     expect(readFileSync(join(root!, "workspace", "first.txt"), "utf8")).toBe("first\n");
     expect(readFileSync(join(root!, "workspace", "second.txt"), "utf8")).toBe("second\n");
     expect(await session!.captureFullScrollback()).toContain("STABLE_VERIFICATION_DONE");

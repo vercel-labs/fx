@@ -27,6 +27,7 @@ import {
   createIsolatedTestHome,
   FX_BIN,
   fxChildEnv,
+  plainEnv,
   HAS_API_KEY,
   REPO_ROOT,
   runFx,
@@ -6582,7 +6583,7 @@ describe("cli: fx ask --resume works in the session's folder", () => {
   /// another process removed it: the shell keeps its folder, gone.
   async function askFromRemovedFolder(folder: string, env: Record<string, string | undefined>, args: string[], launchArgs: string[] = []) {
     const proc = Bun.spawn(["sh", "-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", folder, FX_BIN, ...launchArgs, "ask", "--json", "--full-access", ...args], {
-      env: env as Record<string, string>,
+      env: plainEnv(env) as Record<string, string>,
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -15610,7 +15611,7 @@ describe("cli: ask stream events", () => {
               FAKE_GATEWAY_MODEL,
               "hello",
             ],
-            { cwd: workspace, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+            { cwd: workspace, env: plainEnv(env), stdin: "ignore", stdout: "ignore", stderr: "ignore" },
           );
           await proc.exited;
           expect(Number(readFileSync(statusPath, "utf8").trim())).toBe(141);
@@ -15661,7 +15662,7 @@ describe("cli: ask stream events", () => {
               FAKE_GATEWAY_MODEL,
               "hello",
             ],
-            { cwd: workspace, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+            { cwd: workspace, env: plainEnv(env), stdin: "ignore", stdout: "ignore", stderr: "ignore" },
           );
           await proc.exited;
           expect(Number(readFileSync(statusPath, "utf8").trim())).toBe(1);
@@ -16095,7 +16096,7 @@ describe("cli: ask stream events", () => {
             FAKE_GATEWAY_MODEL,
             "read q.txt",
           ],
-          { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+          { cwd: workspace, env: plainEnv(env), stdin: "ignore", stdout: "pipe", stderr: "pipe" },
         );
         const exitCode = await proc.exited;
         expect(exitCode).toBe(1);
@@ -16245,7 +16246,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
       const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Choose the team." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "mcp-eio-key",
@@ -16263,7 +16264,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
           FX_STDIN_EIO_RECORD: record,
           FX_TRACE_LOG: trace,
           FX_TRACE_SCOPES: "mcp",
-        }),
+        })),
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -16342,7 +16343,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
       const started = Date.now();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Run ask_twice." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "mcp-elicit2025-key",
@@ -16360,7 +16361,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
           FX_STDIN_EIO_RECORD: record,
           FX_TRACE_LOG: trace,
           FX_TRACE_SCOPES: "mcp",
-        }),
+        })),
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -16426,7 +16427,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx mcp cal
       const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" mcp call mcp_fixture_echo - 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           FX_DISABLE_KEYCHAIN: "1",
@@ -16437,7 +16438,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx mcp cal
           LD_PRELOAD: library,
           FX_STDIN_EIO_ARM: arm,
           FX_STDIN_EIO_RECORD: record,
-        }),
+        })),
         stdin: "ignore",
         stdout: "pipe",
         stderr: "ignore",
@@ -16488,7 +16489,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask pro
       const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --no-save 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "stdin-eio-key",
@@ -16503,7 +16504,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask pro
           LD_PRELOAD: library,
           FX_STDIN_EIO_ARM: arm,
           FX_STDIN_EIO_RECORD: record,
-        }),
+        })),
         stdin: "ignore",
         stdout: "pipe",
         stderr: "ignore",
@@ -16568,7 +16569,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
       const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", `exec "$1" ask --full-access ${askArgs} 0<"$2" 1>"$3" 2>"$3"`, "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: workspace,
-        env,
+        env: plainEnv(env),
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -16849,7 +16850,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         ["/bin/sh", "-c", 'bin="$1"; tty="$2"; out="$3"; err="$4"; shift 4; exec "$bin" ask "$@" 0<"$tty" 1>"$out" 2>"$err"', "sh", FX_BIN, ttyPath, stdoutPath, stderrPath, ...args],
         {
           cwd: workspace,
-          env: fxChildEnv({
+          env: plainEnv(fxChildEnv({
             HOME: home,
             FX_HOME: join(home, ".fx"),
             AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
@@ -16862,7 +16863,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
             FX_GATEWAY_BASE_URL: gateway.baseUrl,
             FX_GATEWAY_CHAT_URL: gateway.chatUrl,
             FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-          }),
+          })),
           stdin: "ignore",
           stdout: "ignore",
           stderr: "ignore",
