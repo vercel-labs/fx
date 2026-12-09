@@ -702,6 +702,10 @@ pub const FakeAgentRuntimeDeps = struct {
     continue_on_need_user: ?*std.atomic.Value(bool) = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
+    /// With `cancel_on_need_user`: only a wait whose status names this many
+    /// sends so far and whose wording holds `cancel_on_need_user_text`.
+    cancel_on_need_user_attempt: ?usize = null,
+    cancel_on_need_user_text: ?[]const u8 = null,
     /// The host's instrumentation, which sees each step start.
     observer: ?*runtime_observation.Observer = null,
     /// Asks for a compaction when a request is sent again, as a `/compact`
@@ -2277,7 +2281,11 @@ pub const FakeAgentRuntimeDeps = struct {
         }
         if (status.kind == .need_user) {
             if (self.continue_on_need_user) |flag| flag.store(true, .seq_cst);
-            if (self.cancel_on_need_user) |flag| flag.store(true, .seq_cst);
+            if (self.cancel_on_need_user) |flag| {
+                const attempt_matches = self.cancel_on_need_user_attempt == null or self.cancel_on_need_user_attempt.? == status.attempt;
+                const text_matches = if (self.cancel_on_need_user_text) |text| std.mem.find(u8, status.text.slice(), text) != null else true;
+                if (attempt_matches and text_matches) flag.store(true, .seq_cst);
+            }
             if (status.need) |need| if (need == .sign_in) {
                 if (self.sign_in_closed_on_sign_in_wait) |flag| flag.store(true, .seq_cst);
             };
