@@ -9,6 +9,7 @@ const json_depth = @import("../core/shared/json_depth.zig");
 const json_comparison = @import("../core/shared/json_comparison.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const served_model = @import("../core/config/served_model.zig");
+const secret = @import("../core/auth/secret.zig");
 
 pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay, _: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
     const source = replay orelse return null;
@@ -905,7 +906,7 @@ pub const Reducer = struct {
         self.tools.deinit(alloc);
         if (self.generation_id) |id| alloc.free(id);
         if (self.response_model) |model| alloc.free(model);
-        if (self.provider_failure_detail) |detail| alloc.free(detail);
+        if (self.provider_failure_detail) |detail| secret.zeroAndFree(alloc, detail);
         self.* = undefined;
     }
 
@@ -933,7 +934,10 @@ pub const Reducer = struct {
         // fx serializes parts of an event, such as a reasoning item or a tool
         // input, and std.json.Stringify aborts past 256 levels.
         if (json_depth.exceeds(json_text)) return error.InvalidEvent;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch |err| switch (err) {
+        // The parse decodes every string, escapes too, before the event type
+        // says it is a failure that can quote the key, so its blocks go back wiped.
+        var wiping: secret.Wiping = .init(alloc);
+        var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), json_text, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Valid JSON that fx refuses ends the turn. Text that is not JSON
             // at all was damaged on the way, so the caller resends it.
@@ -1560,14 +1564,15 @@ test "Responses output kinds remain exclusive across item event stages" {
 }
 
 test "Responses typed deltas cannot target a different owned kind" {
-    const cases = [_]struct { start: []const u8, event: []const u8 }{
-        .{ .start = ToolRecordTest.start, .event = "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"wrong\"}" },
-        .{ .start = ToolRecordTest.start, .event = "{\"type\":\"response.refusal.done\",\"output_index\":0,\"refusal\":\"wrong\"}" },
-        .{ .start = ToolRecordTest.start, .event = "{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"wrong\"}" },
-        .{ .start = "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\"}}", .event = "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{}\"}" },
-        .{ .start = "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\"}}", .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":\"{}\"}" },
+    const cases = [_]struct { name: []const u8, start: []const u8, event: []const u8 }{
+        .{ .name = "a text delta on a tool call", .start = ToolRecordTest.start, .event = "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"wrong\"}" },
+        .{ .name = "a refusal on a tool call", .start = ToolRecordTest.start, .event = "{\"type\":\"response.refusal.done\",\"output_index\":0,\"refusal\":\"wrong\"}" },
+        .{ .name = "a reasoning summary on a tool call", .start = ToolRecordTest.start, .event = "{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"wrong\"}" },
+        .{ .name = "an argument delta on a message", .start = "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\"}}", .event = "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{}\"}" },
+        .{ .name = "final arguments on reasoning", .start = "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\"}}", .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":\"{}\"}" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var stream = TextRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(case.start);
@@ -1578,6 +1583,7 @@ test "Responses typed deltas cannot target a different owned kind" {
 
 test "Responses non-null snapshot shapes remain invalid" {
     for ([_][]const u8{ "{}", "false", "0", "\"invalid\"" }) |snapshot| {
+        errdefer std.debug.print("failed case: output {s}\n", .{snapshot});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         const event = try stream.alloc.print("{{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":{s}}}}}", .{snapshot});
@@ -1936,6 +1942,29 @@ test "Responses terminal failures retain provider diagnostics as outcomes" {
         defer stream.freeCompletion(completion);
         try std.testing.expectEqual(types.ProviderFinishReason.provider_error, completion.finish_reason.?);
         try std.testing.expectEqualStrings("server_error: temporarily unavailable", completion.provider_failure_detail.?);
+    }
+}
+
+/// Failures that quote the key, plain and as a JSON escape, which only a
+/// parse decodes.
+pub const test_quoting_failures = [_][]const u8{
+    "{\"type\":\"error\",\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK\"}",
+    "{\"type\":\"error\",\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK\"}",
+    "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK\"}}}",
+    "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK\"}}}",
+};
+
+test "Responses reducer wipes the parse and the unmasked detail of a failure that a late cancel drops" {
+    // A cancel between the failing event and `finish` leaves the detail
+    // for `deinit` to give back.
+    for (test_quoting_failures) |event| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var stream = ToolRecordTest.init(scan.allocator());
+        try stream.apply(event);
+        stream.cancelled.store(true, .seq_cst);
+        try std.testing.expectError(error.Cancelled, stream.finish());
+        stream.deinit();
+        try scan.expectWiped();
     }
 }
 
@@ -2478,7 +2507,7 @@ test "Responses interleaved calls keep independent finalization" {
 test "Responses finalization checks correlation types and rejects unmatched final calls" {
     const cases = [_]struct { name: []const u8, event: []const u8, failure: anyerror }{
         .{ .name = "final arguments with another item id", .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"other\",\"arguments\":\"{}\"}", .failure = error.ResponsesToolCallConflict },
-        .{ .name = "final arguments with a name", .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"name\":\"read_file\",\"arguments\":\"{}\"}", .failure = error.ResponsesToolCallConflict },
+        .{ .name = "final arguments with another name", .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"name\":\"read_file\",\"arguments\":\"{}\"}", .failure = error.ResponsesToolCallConflict },
         .{ .name = "a null item id", .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":null,\"arguments\":\"{}\"}", .failure = error.InvalidEvent },
         .{ .name = "arguments as an object", .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":{}}", .failure = error.InvalidEvent },
         .{ .name = "a final item with a null call id", .event = "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":null,\"arguments\":\"{}\"}}", .failure = error.InvalidEvent },

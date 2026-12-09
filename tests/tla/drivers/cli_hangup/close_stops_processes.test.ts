@@ -91,8 +91,16 @@ function alive(pid: number): boolean {
     return false;
   }
   try {
-    return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim().startsWith("Z");
-  } catch {
+    return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim().startsWith("Z");
+  } catch (error) {
+    // ps exits 1 for a process that is gone; any other failure, such as a ps
+    // that timed out, also one that exited 1 on its deadline's SIGTERM, says
+    // nothing about the process, so it throws.
+    const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
+    if (status !== 1 || code !== undefined || signal) {
+      const reason = code === "ETIMEDOUT" ? "did not answer: ETIMEDOUT" : signal ? `did not answer: ended by ${signal}` : `failed: ${code ?? `exit status ${status}`}`;
+      throw new Error(`ps -o stat= -p ${pid} ${reason}`, { cause: error });
+    }
     return false;
   }
 }
@@ -100,7 +108,7 @@ function alive(pid: number): boolean {
 // The pid of fx's terminal launcher, the child fx starts for each tty
 // command's terminal, or 0.
 function launcherPid(fxPid: number): number {
-  const out = execFileSync("ps", ["-A", "-o", "pid=,ppid=,args="], { encoding: "utf8" });
+  const out = execFileSync("ps", ["-A", "-o", "pid=,ppid=,args="], { encoding: "utf8", timeout: 10_000 });
   for (const line of out.split("\n")) {
     const [pid, ppid, ...args] = line.trim().split(/\s+/);
     if (Number(ppid) === fxPid && args.join(" ").includes("--fx-internal-terminal-launcher")) return Number(pid);

@@ -209,6 +209,10 @@ pub const FakeCompletion = struct {
     provider_state_json: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
     streamed_tool_starts: []const ToolCall = &.{},
+    /// Provider-run calls whose final results stream in after the starts.
+    streamed_provider_results: []const ToolCall = &.{},
+    /// Text the reply streams after its tool starts and provider results.
+    chunks_after_tool_starts: []const []const u8 = &.{},
     provider_result_identity_failure: ?types.ProviderResultIdentityFailure = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
     provider_failure_detail: ?[]const u8 = null,
@@ -404,6 +408,8 @@ pub const FakeGateway = struct {
         for (completion.streamed_tool_starts) |call| {
             request.events.emit(.{ .tool_started = .{ .id = call.id, .name = call.name } });
         }
+        for (completion.streamed_provider_results) |call| request.events.emit(.{ .provider_tool_result = call });
+        for (completion.chunks_after_tool_starts) |chunk| request.events.emit(.{ .content_delta = chunk });
         if (completion.stream_error_after_tool_starts) |err| {
             recordNetworkFailureEvidence(request, err);
             return err;

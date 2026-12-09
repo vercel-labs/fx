@@ -135,18 +135,10 @@ pub const Monitor = struct {
     }
 
     /// While the terminal has fx's background, settles a waiting report
-    /// without an OSC 11 query: from the report's mode, or, when the report
-    /// is fx's own echo, by dropping it. False when fx may ask.
+    /// without an OSC 11 query. False when fx may ask.
     fn settleWithoutAsking(self: *Monitor) bool {
         if (!self.own_background) return false;
-        if (self.report_follows_background) {
-            debug_trace.logf("theme", "theme_report_dropped reason=own_background", .{});
-            self.query_state = .idle;
-            self.theme_dirty = false;
-            self.notification_light = null;
-        } else {
-            self.settleNotificationFallback();
-        }
+        self.settleNotificationFallback();
         return true;
     }
 
@@ -383,7 +375,14 @@ pub const Monitor = struct {
         return in_flight;
     }
 
+    /// Takes a color-scheme report. One that is fx's own echo changes
+    /// nothing: not an update that waits, not a query in flight, and not the
+    /// mode that waits for it (`tests/tla/theme/TerminalColors.tla` NoOwnEcho).
     fn queueRefresh(self: *Monitor, light: bool) void {
+        if (self.reportIsOwnEcho()) {
+            debug_trace.logf("theme", "theme_report_dropped reason=own_background", .{});
+            return;
+        }
         if (self.settled_update != null) {
             debug_trace.logf("theme", "theme_update_dropped reason=newer_notification", .{});
             self.settled_update = null;
@@ -410,11 +409,20 @@ pub const Monitor = struct {
         }
     }
 
+    /// Ends the query, and settles the mode of the report that waited for
+    /// it. While a report is fx's own echo, fx cannot tell the waiting one
+    /// from an echo of a color it set before, so it drops it as it drops a
+    /// report that comes now (`tests/tla/theme/TerminalColors.tla` FxGiveUp,
+    /// NoOwnEcho).
     fn settleNotificationFallback(self: *Monitor) void {
         self.query_state = .idle;
         self.theme_dirty = false;
         const light = self.notification_light orelse return;
         self.notification_light = null;
+        if (self.reportIsOwnEcho()) {
+            debug_trace.logf("theme", "theme_report_dropped reason=own_background", .{});
+            return;
+        }
         self.settled_update = .{ .light = light };
     }
 
@@ -573,6 +581,53 @@ test "the reply to an OSC 11 query sent before fx set its own background is the 
     const update = monitor.takeSettledUpdate().?;
     try std.testing.expect(update.light);
     try std.testing.expectEqual(@as(u8, 0xff), update.rgb.?.r);
+}
+
+/// fx asks for the terminal's background, then sets its own dark one, and
+/// tmux reports the mode its pane now derives from that color while the query
+/// waits.
+fn feedTmuxEchoDuringQueryForTest(monitor: *Monitor) !void {
+    monitor.report_follows_background = true;
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try beginBackgroundSampleForTest(monitor, 0);
+    monitor.noteOwnBackground(true);
+    for (dark_response) |byte| _ = monitor.feed(byte, 3);
+}
+
+test "inside tmux, fx's own echo during a query from before its background leaves the terminal's reply to settle" {
+    var monitor = Monitor{};
+    monitor.start();
+    try feedTmuxEchoDuringQueryForTest(&monitor);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| _ = monitor.feed(byte, 4);
+    for (response_fence) |byte| _ = monitor.feed(byte, 5);
+    const update = monitor.takeSettledUpdate() orelse return error.TestExpectedTerminalReply;
+    try std.testing.expect(update.light);
+    try std.testing.expectEqual(@as(u8, 0xff), update.rgb.?.r);
+    try std.testing.expect(monitor.takeQueryRequest(6) == null);
+}
+
+test "inside tmux, a query from before fx's background that times out settles no mode from fx's own echo" {
+    var monitor = Monitor{};
+    monitor.start();
+    try feedTmuxEchoDuringQueryForTest(&monitor);
+    monitor.poll(background_response_timeout_ms + 2);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    try std.testing.expect(monitor.takeQueryRequest(background_response_timeout_ms + 3) == null);
+}
+
+test "inside tmux, fx's own echo leaves an update that waits for the screen" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.report_follows_background = true;
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try beginBackgroundSampleForTest(&monitor, 0);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| _ = monitor.feed(byte, 3);
+    for (response_fence) |byte| _ = monitor.feed(byte, 4);
+    monitor.holdSettledUpdate("session_picker_open");
+    monitor.noteOwnBackground(true);
+    for (dark_response) |byte| _ = monitor.feed(byte, 5);
+    const update = monitor.takeSettledUpdate() orelse return error.TestExpectedHeldUpdate;
+    try std.testing.expect(update.light);
 }
 
 test "theme monitor settles a strict OSC 11 response" {

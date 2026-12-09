@@ -12,6 +12,7 @@ const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
 const clipboard_protocol = @import("../terminal/clipboard_protocol.zig");
 const cursor_probe = @import("../terminal/cursor_probe.zig");
+const launch_cursor = @import("../terminal/launch_cursor.zig");
 const mode_rearm = @import("../terminal/mode_rearm.zig");
 const theme_monitor = @import("../terminal/theme_monitor.zig");
 const gesture_state = @import("../../core/input/gesture_state.zig");
@@ -608,6 +609,9 @@ pub const PendingClipboardRead = union(enum) {
 
 pub const Runtime = struct {
     terminal_cursor_probe: cursor_probe.Parser = .{},
+    /// The launch cursor answer, and the bytes read at launch that were not
+    /// part of it (`launch_cursor.zig`).
+    terminal_launch_cursor: launch_cursor.LaunchCursor = .{},
     terminal_theme_monitor: theme_monitor.Monitor = .{},
     /// When fx next turns bracketed paste (DEC mode 2004) on again. Without
     /// it, the terminal sends a paste as typed keys, and each line break in
@@ -751,7 +755,18 @@ pub const Runtime = struct {
             self.deferred_terminal_input_source = .cursor_probe;
             return byte;
         }
-        return null;
+        // A byte read at launch that no launch reader owned, such as a key
+        // typed while fx waited for the cursor answer. It came before every
+        // byte still in the terminal, and no reader has seen it, so it goes
+        // through every one as a fresh byte (no deferred source).
+        return self.terminal_launch_cursor.takeHeldByte();
+    }
+
+    /// Whether the byte `takeDeferredTerminalInputByte` gave last was a
+    /// launch byte that ended a delivery, once: the input loop then settles
+    /// that delivery before the next byte, as after a read.
+    pub fn takeLaunchDeliveryEnd(self: *Runtime) bool {
+        return self.terminal_launch_cursor.takeDeliveryEnd();
     }
 
     pub fn takeDeferredThemeMonitorByte(self: *Runtime) ?u8 {
@@ -3507,7 +3522,7 @@ test "registered paste skill and image spans are atomic editor boundaries" {
             alloc,
             .word_right,
         ));
-        try std.testing.expectEqualStrings("[Image #1] TAIL", runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(" [Image #1] TAIL", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), images.items.len);
         try std.testing.expect(runtime.deletionState(&images).delete(
             alloc,
@@ -3992,14 +4007,14 @@ test "deleteWordRight removes the next word from input" {
         alloc,
         .word_right,
     ));
-    try std.testing.expectEqualStrings("world foo", runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(" world foo", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), runtime.edit_state.cursor);
 
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_right,
     ));
-    try std.testing.expectEqualStrings("foo", runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(" foo", runtime.edit_state.input.items);
 
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,

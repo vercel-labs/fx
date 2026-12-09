@@ -21,6 +21,9 @@ pub const PrepareError = Allocator.Error || error{
     InvalidParams,
     InvalidCwd,
     CwdNotAbsolute,
+    /// `cwd` names nothing, or a file: it names no folder, so a restore of a
+    /// saved session opens in the folder `fx acp` started in instead (D112).
+    CwdMissing,
     CwdUnavailable,
     WorkspaceSettingsUnavailable,
 };
@@ -44,7 +47,7 @@ pub fn prepareErrorMessage(err: PrepareError) []const u8 {
         error.InvalidParams => "Invalid params",
         error.InvalidCwd => "cwd must be a string",
         error.CwdNotAbsolute => "cwd must be an absolute path",
-        error.CwdUnavailable => "cwd must name an existing directory",
+        error.CwdMissing, error.CwdUnavailable => "cwd must name an existing directory",
         error.WorkspaceSettingsUnavailable => "Workspace settings for cwd could not be loaded",
     };
 }
@@ -65,19 +68,53 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
     if (cwd != .string) return error.InvalidCwd;
     if (!std.Io.Dir.path.isAbsolute(cwd.string)) return error.CwdNotAbsolute;
 
-    const root = io_mod.realpathAlloc(alloc, cwd.string) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.CwdUnavailable,
-    };
+    const root = io_mod.realpathAlloc(alloc, cwd.string) catch |err| return cwdFailure(err);
     var root_owned = true;
     defer if (root_owned) alloc.free(root);
     if (std.mem.eql(u8, root, state.workspace_root)) return null;
-    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch return error.CwdUnavailable;
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch |err| return cwdFailure(err);
     dir.close(io_mod.getIo());
 
     const access = try loadAccess(state, alloc, root);
     root_owned = false;
     return .{ .root = root, .access = access };
+}
+
+/// Stages the folder `fx acp` started in, for a restore whose `cwd` names no
+/// folder, whatever folder an earlier session bound (D112). Returns null when
+/// the server works there already. A launch folder that is gone, or that fx
+/// cannot open, is no place to open the session, so the restore is refused
+/// for its `cwd`, as before D112.
+pub fn prepareLaunchFolder(state: *const server.ServerState, alloc: Allocator) PrepareError!?Binding {
+    const launch_root = state.launch_workspace_root;
+    if (launch_root.len == 0) return error.CwdMissing;
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), launch_root, .{}) catch |err| return cwdFailure(err);
+    dir.close(io_mod.getIo());
+    if (std.mem.eql(u8, launch_root, state.workspace_root)) return null;
+    const root = try alloc.dupe(u8, launch_root);
+    errdefer alloc.free(root);
+    const access = try loadAccess(state, alloc, root);
+    return .{ .root = root, .access = access };
+}
+
+/// Why `cwd` cannot be the session's folder: it names nothing or a file, so
+/// no folder, or it names one fx cannot read, which stays an error.
+fn cwdFailure(err: anyerror) PrepareError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.FileNotFound, error.NotDir => error.CwdMissing,
+        else => error.CwdUnavailable,
+    };
+}
+
+test "a cwd that names nothing or a file names no folder, and one fx cannot read stays unavailable (D112)" {
+    try std.testing.expect(cwdFailure(error.FileNotFound) == error.CwdMissing);
+    try std.testing.expect(cwdFailure(error.NotDir) == error.CwdMissing);
+    try std.testing.expect(cwdFailure(error.AccessDenied) == error.CwdUnavailable);
+    try std.testing.expect(cwdFailure(error.SymLinkLoop) == error.CwdUnavailable);
+    try std.testing.expect(cwdFailure(error.OutOfMemory) == error.OutOfMemory);
+    // session/new still refuses either with the message it always had.
+    try std.testing.expectEqualStrings(prepareErrorMessage(error.CwdUnavailable), prepareErrorMessage(error.CwdMissing));
 }
 
 /// Saved directories come from the profile entry for the new root; command
