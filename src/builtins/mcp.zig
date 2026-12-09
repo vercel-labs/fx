@@ -113,6 +113,25 @@ pub fn loadModServersForProfile(
     return loaded_mods.configs;
 }
 
+/// The names of the servers `workspace_root` configures (`loadNativeConfigs`),
+/// read from their files without starting any. Each name and the slice are
+/// owned by `alloc`.
+pub fn configuredServerNames(alloc: Allocator, workspace_root: []const u8) anyerror![][]u8 {
+    var loaded = try loadNativeConfigs(alloc, workspace_root);
+    defer loaded.deinit(alloc);
+    const names = try alloc.alloc([]u8, loaded.configs.items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (names[0..filled]) |name| alloc.free(name);
+        alloc.free(names);
+    }
+    for (loaded.configs.items) |server| {
+        names[filled] = try alloc.dupe(u8, server.name);
+        filled += 1;
+    }
+    return names;
+}
+
 pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeConfigs {
     var profile: std.ArrayList(McpServerConfig) = .empty;
     errdefer freeConfigs(alloc, &profile);

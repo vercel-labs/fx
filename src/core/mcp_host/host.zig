@@ -50,6 +50,10 @@ pub const LoadFn = *const fn (
     extras: Extras,
 ) anyerror!?*Host;
 
+/// The names of the servers a workspace configures, read from their files
+/// without starting any. Each name and the slice are owned by `gpa`.
+pub const ServerNamesFn = *const fn (gpa: Allocator, workspace_root: []const u8) anyerror![][]u8;
+
 /// Test only: `destroy` of `host` waits on `release` after its runtime is torn down and before it frees the host, and
 /// sets `reached` when it gets there. It sets `done` as its last step, so a test that owns the hold can wait for the
 /// destroying thread to stop using it.

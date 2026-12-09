@@ -693,6 +693,28 @@ pub const Catalog = struct {
         };
     }
 
+    /// The tools of the loaded lists whose plain alias (`tool_names.plainAliasOf`) fits in 64 bytes but is not
+    /// their alias, so a rule that names one by it learns its new name. All in `alloc`.
+    pub fn renamedTools(c: *Catalog, alloc: Allocator) Allocator.Error![]tool_names.RenamedTool {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        var out: collections.List(tool_names.RenamedTool) = .empty;
+        for (c.servers, c.lists) |s, l| {
+            if (l.state != .loaded) continue;
+            for (l.tools) |tool| {
+                const plain = try tool_names.plainAliasOf(alloc, s.name, tool.original_name);
+                if (plain.len > tool_names.max_alias_bytes or std.mem.eql(u8, plain, tool.prefixed_name)) continue;
+                try out.append(alloc, .{
+                    .plain = plain,
+                    .server = try alloc.dupe(u8, s.name),
+                    .tool = try alloc.dupe(u8, tool.original_name),
+                    .alias = try alloc.dupe(u8, tool.prefixed_name),
+                });
+            }
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
     /// Who serves `name`, for an editor's tool-call display; null when no
     /// loaded list has it. Owned by the caller.
     pub fn toolIdentity(c: *Catalog, alloc: Allocator, name: []const u8) Allocator.Error!?catalog_state.ToolIdentity {

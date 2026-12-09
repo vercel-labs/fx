@@ -12,6 +12,7 @@ const workspace_config = @import("../mcp/workspace_config.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_config = @import("../mcp_host/config.zig");
 const catalog_state = @import("../mcp/catalog_state.zig");
+const tool_names = @import("../mcp/tool_names.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const mcp_status_words = @import("../mcp_host/status_words.zig");
 const mcp_menu = @import("../mcp_host/menu.zig");
@@ -331,6 +332,18 @@ pub const State = struct {
         const h = self.host orelse return null;
         h.leases += 1;
         return .{ .state = self, .host = h };
+    }
+
+    /// The configured servers and the loaded tools fx names another way now,
+    /// for the warnings `/permissions` gives about rules that name MCP tools.
+    /// In `alloc`, which should be an arena; empty when there is no host.
+    pub fn permissionNames(self: *State, alloc: Allocator) Allocator.Error!struct { servers: []const []const u8, renamed: []const tool_names.RenamedTool } {
+        const lease = self.leaseHost() orelse return .{ .servers = &.{}, .renamed = &.{} };
+        defer lease.deinit();
+        const configured = lease.host.runtime.servers();
+        const servers = try alloc.alloc([]const u8, configured.len);
+        for (configured, servers) |s, *name| name.* = try alloc.dupe(u8, s.name);
+        return .{ .servers = servers, .renamed = try lease.host.catalog.renamedTools(alloc) };
     }
 
     /// Who serves the MCP tool `name` (`Catalog.toolIdentity`), copied into
