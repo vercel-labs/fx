@@ -532,6 +532,12 @@ pub const Runtime = struct {
     /// Broadcast under `admission_mutex` when `busy` and `pending` become
     /// empty (`wakeIfQuietLocked`), which wakes `waitQuiet`.
     quiet_changed: std.Io.Condition = .init,
+    /// A pipe this host writes one byte to each time it goes quiet, after
+    /// `quiet` holds, so an owner that waits for its input too wakes for it,
+    /// as ACP's reader does for a catalog update that waited for the
+    /// subagents (`catalog_update.waitPlan`). The owner keeps it open until
+    /// `deinit` has joined every child.
+    quiet_wake: ?std.posix.fd_t = null,
     /// Signaled under `admission_mutex` when `closing` marks a child settling
     /// or drops it, the two states a close's wait looks for.
     closing_changed: std.Io.Condition = .init,
@@ -1368,7 +1374,11 @@ pub const Runtime = struct {
     }
 
     fn wakeIfQuietLocked(self: *Runtime) void {
-        if (self.quietLocked()) self.quiet_changed.broadcast(io_mod.getIo());
+        if (!self.quietLocked()) return;
+        self.quiet_changed.broadcast(io_mod.getIo());
+        if (comptime host_target.is_wasm) return;
+        // A write that fails finds the pipe full, which already holds a wake.
+        if (self.quiet_wake) |fd| _ = std.c.write(fd, &[1]u8{0}, 1);
     }
 
     /// Whether any child is working, or a message waits for one.
@@ -5168,6 +5178,87 @@ const TestThread = struct {
         self.join();
     }
 };
+
+/// Tests only: a host whose subagents' works wait until the test ends them,
+/// for tests outside this file, such as ACP's wake when the tree goes quiet.
+pub const HeldWorksForTest = struct {
+    fixture: MailboxFixture,
+    parent: child_state.TestParent,
+    arena: std.heap.ArenaAllocator,
+    runtime: *Runtime,
+    started: usize,
+
+    /// With `fail`, the first work fails once the test ends it.
+    pub fn init(self: *HeldWorksForTest, fail: bool) !void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        const alloc = std.testing.allocator;
+        self.fixture = .{ .hold = true, .fail_first = fail };
+        errdefer self.fixture.deinit();
+        try self.parent.init(alloc);
+        errdefer self.parent.deinit();
+        self.arena = .init(alloc);
+        errdefer self.arena.deinit();
+        self.runtime = try mailboxRuntime(alloc, &self.fixture, &self.parent);
+        self.started = 0;
+    }
+
+    pub fn deinit(self: *HeldWorksForTest) void {
+        // A held work ends before the host joins it.
+        self.fixture.release.set(io_mod.getIo());
+        self.runtime.deinit();
+        self.arena.deinit();
+        self.fixture.deinit();
+        self.parent.deinit();
+    }
+
+    /// Sends `agent` a work, and waits until it runs.
+    pub fn startWork(self: *HeldWorksForTest, agent: []const u8) !void {
+        self.started += 1;
+        _ = try callTool(self.runtime, self.arena.allocator(), .{ .message = .{ .agent = agent, .message = "work" } }, "call-held", null);
+        try waitForRuns(&self.fixture, self.started);
+    }
+
+    /// Lets the held works end: completed, or failed with `fail`.
+    pub fn release(self: *HeldWorksForTest) void {
+        self.fixture.release.set(io_mod.getIo());
+    }
+
+    /// Stops `agent`'s work, as its parent's stop does.
+    pub fn stop(self: *HeldWorksForTest, agent: []const u8) !void {
+        _ = try callTool(self.runtime, self.arena.allocator(), .{ .stop = .{ .agent = agent } }, "call-stop", null);
+    }
+};
+
+test "the host writes one byte to its quiet wake when its last work completes, fails, or is stopped" {
+    const End = enum { completes, fails, stopped };
+    for ([_]End{ .completes, .fails, .stopped }) |end| {
+        var held: HeldWorksForTest = undefined;
+        try held.init(end == .fails);
+        defer held.deinit();
+        const wake = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+        defer _ = std.c.close(wake[0]);
+        defer _ = std.c.close(wake[1]);
+        held.runtime.quiet_wake = wake[1];
+        try held.startWork("reviewer");
+        // What the start wrote, before the work ran, is not the end's wake.
+        var drained: [16]u8 = undefined;
+        while (std.c.read(wake[0], &drained, drained.len) > 0) {}
+        try std.testing.expect(!held.runtime.quiet());
+
+        switch (end) {
+            .completes, .fails => held.release(),
+            .stopped => try held.stop("reviewer"),
+        }
+        try waitUntilQuiet(held.runtime);
+        var fds = [_]std.posix.pollfd{.{ .fd = wake[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 0)) catch |err| {
+            std.debug.print("no quiet wake when the work {t}\n", .{end});
+            return err;
+        };
+        // The host ends with no pipe it could write after its owner closes it.
+        held.runtime.quiet_wake = null;
+    }
+}
 
 test "waitQuiet waits while a child works and returns once its work ends" {
     const alloc = std.testing.allocator;

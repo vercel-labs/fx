@@ -16,6 +16,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const host_target = @import("../core/hosts/target.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const io_mod = @import("../core/shared/io.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const server = @import("server.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
@@ -89,6 +90,18 @@ pub fn openWake(state: *server.ServerState, reader: *const jsonrpc.Reader) void 
     };
     state.catalog_wake = .{ .fds = fds };
 }
+
+/// The file the subagent host writes to when its tree goes quiet, so an
+/// update that waited for the subagents goes out then
+/// (`tool_host.Runtime.quiet_wake`). Null for a client that does not apply
+/// `config_option_update`, which gets no update.
+pub fn subagentsQuietWakeFd(state: *const server.ServerState) ?std.posix.fd_t {
+    return loadEndedFd(state, state.client_config_option_updates);
+}
+
+/// Tests only: set just before the reader polls in `waitForInputOrLoad`, so
+/// a test ends what the reader waits for only once it waits.
+pub var test_poll_entered: ?*std.Io.Event = null;
 
 /// The file catalog loads write to when they end, for a client that applies
 /// `config_option_update` (`ServerState.client_config_option_updates`).
@@ -218,7 +231,9 @@ const WaitFacts = struct {
     follow_up: bool,
     prompt_runs: bool,
     load: Progress,
-    /// `sendLanded` would take an ended load now.
+    /// `sendLanded` would take an ended load now. When subagents work it
+    /// would not, and the host writes the pipe when they go quiet
+    /// (`tool_host.Runtime.quiet_wake`).
     may_take_load: bool,
 };
 
@@ -237,7 +252,7 @@ fn waitPlan(facts: WaitFacts) WaitPlan {
     if (facts.prompt_runs) return .wait_both;
     return switch (facts.load) {
         .running => .wait_both,
-        .ended => if (facts.may_take_load) .take_now else .read_input,
+        .ended => if (facts.may_take_load) .take_now else .wait_both,
         .none => .read_input,
     };
 }
@@ -257,9 +272,10 @@ test "the reader waits for every read or load it has not taken, and loops at onc
     try std.testing.expectEqual(WaitPlan.wait_both, waitPlan(follow));
     follow.load = .ended;
     try std.testing.expectEqual(WaitPlan.take_now, waitPlan(follow));
-    // `sendLanded` would not take it, so a loop at once would spin.
+    // `sendLanded` would not take it, so a loop at once would spin; the
+    // subagents' quiet wakes the reader instead.
     follow.may_take_load = false;
-    try std.testing.expectEqual(WaitPlan.read_input, waitPlan(follow));
+    try std.testing.expectEqual(WaitPlan.wait_both, waitPlan(follow));
     follow.prompt_runs = true;
     try std.testing.expectEqual(WaitPlan.wait_both, waitPlan(follow));
     var closed = read;
@@ -322,6 +338,9 @@ pub fn waitForInputOrLoad(state: *server.ServerState, reader: *const jsonrpc.Rea
         .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
         .{ .fd = state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 },
     };
+    if (comptime builtin.is_test) {
+        if (test_poll_entered) |entered| entered.set(io_mod.getIo());
+    }
     _ = std.posix.poll(&fds, -1) catch |err| {
         // The read that follows blocks as before; the update goes out at the
         // next line instead.

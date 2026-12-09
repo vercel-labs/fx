@@ -1256,6 +1256,7 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
     // A child whose profile lists a tool kept behind toolbox keeps toolbox.
     state.subagent_host.?.authority_resolver.toolbox_behind = &state.toolbox_behind;
     state.subagent_host.?.report_sink = .{ .context = state, .post_fn = postAcpReport };
+    state.subagent_host.?.quiet_wake = catalog_update.subagentsQuietWakeFd(state);
     state.subagent_v2_children = children;
     // What a restart left owed reaches the session as its next turns.
     if (owed == .now) resumeOwedReports(state, children);
@@ -7193,6 +7194,109 @@ test "a catalog load that ends between the ACP loop's send and its wait still wa
     catalog_update.drainWakeForTest(&fixture.state);
 
     try loopUntilConfigOptionUpdate(&fixture);
+}
+
+/// Tests only: `serve`'s loop from its wait, on a task of its own, until the
+/// update is out or the wait would leave the loop to read input.
+const QuietWakeReader = struct {
+    fixture: *HeldKeychainFixture,
+    /// Set when the reader polls, and when it stops.
+    progressed: std.Io.Event = .unset,
+    finished: std.atomic.Value(bool) = .init(false),
+    outcome: enum { running, sent, would_read_input, too_many_rounds } = .running,
+
+    fn run(self: *QuietWakeReader) void {
+        defer {
+            self.finished.store(true, .release);
+            self.progressed.set(io_mod.getIo());
+        }
+        var rounds: usize = 0;
+        while (rounds < 8) : (rounds += 1) {
+            if (!catalog_update.waitForInputOrLoad(&self.fixture.state, &self.fixture.reader)) {
+                self.outcome = .would_read_input;
+                return;
+            }
+            takeEndedStartupRead(&self.fixture.state);
+            catalog_update.sendLanded(&self.fixture.state, std.testing.allocator);
+            if (sentConfigOptionUpdate(self.fixture.replies.items)) {
+                self.outcome = .sent;
+                return;
+            }
+        }
+        self.outcome = .too_many_rounds;
+    }
+};
+
+test "a catalog update that waits for working subagents goes out when they go quiet, with no client line" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const subagent_test_host = @import("../core/subagent/tool_host.zig");
+    const io = io_mod.getIo();
+    const limit: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms),
+        .clock = .awake,
+    } };
+    const End = enum { completes, fails, stopped };
+    for ([_]End{ .completes, .fails, .stopped }) |end| {
+        var catalog: ModelsCatalog = .{};
+        var fixture: HeldKeychainFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        // Runs before `fixture.deinit` joins the load.
+        defer catalog.released.set(io);
+        catalog.use(&fixture.state);
+        fixture.state.cfg.model_override = "test-model";
+        fixture.keychain.hold_loads = false;
+        try fixture.request(app_initialize_line);
+        try fixture.request(new_session_line_2);
+        try fixture.expectResultReply(2);
+        fixture.awaitReadEnded();
+        catalog_update.drainWakeForTest(&fixture.state);
+        // The loop takes the read, which starts the load the catalog holds.
+        takeEndedStartupRead(&fixture.state);
+
+        // A subagent works, as after its parent's prompt ended.
+        var held: subagent_test_host.HeldWorksForTest = undefined;
+        try held.init(end == .fails);
+        defer held.deinit();
+        // In place of the session's own host, which `state.deinit` ends; the
+        // held one ends before the pipe it writes.
+        const session_host = fixture.state.subagent_host;
+        fixture.state.subagent_host = held.runtime;
+        defer fixture.state.subagent_host = session_host;
+        held.runtime.quiet_wake = catalog_update.subagentsQuietWakeFd(&fixture.state);
+        try held.startWork("waiter");
+        catalog_update.drainWakeForTest(&fixture.state);
+        try std.testing.expect(!mayRefreshCatalog(&fixture.state));
+
+        // The load ends while the subagent works, and the loop cannot take it.
+        catalog.released.set(io);
+        var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+        catalog_update.drainWakeForTest(&fixture.state);
+        catalog_update.sendLanded(&fixture.state, std.testing.allocator);
+        try std.testing.expect(!sentConfigOptionUpdate(fixture.replies.items));
+
+        var reader: QuietWakeReader = .{ .fixture = &fixture };
+        catalog_update.test_poll_entered = &reader.progressed;
+        defer catalog_update.test_poll_entered = null;
+        var task = try std.Io.concurrent(io, QuietWakeReader.run, .{&reader});
+        // Only once the reader waits does the subagent end, with no line.
+        reader.progressed.waitTimeout(io, limit) catch {};
+        reader.progressed.reset();
+        if (!reader.finished.load(.acquire)) switch (end) {
+            .completes, .fails => held.release(),
+            .stopped => try held.stop("waiter"),
+        };
+        reader.progressed.waitTimeout(io, limit) catch {};
+        // A reader that missed the wake waits for input: a byte lets it go,
+        // so the test fails instead of hanging.
+        if (!reader.finished.load(.acquire)) try fixture.sendInput("\n");
+        task.await(io);
+        std.testing.expectEqual(@TypeOf(reader.outcome).sent, reader.outcome) catch |err| {
+            std.debug.print("the subagent's work {t}: the reader ended {t}\n", .{ end, reader.outcome });
+            return err;
+        };
+    }
 }
 
 test "session/load and session/resume for a client without configOptionUpdates fail on an unreadable Keychain item before the session opens" {
