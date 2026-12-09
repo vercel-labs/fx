@@ -2746,6 +2746,7 @@ test "gateway extra headers derive session identity and affinity together" {
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: session id {?s}\n", .{case.session_id});
         const headers = gatewayExtraHeaders(
             &buf,
             "test/model",
@@ -2810,14 +2811,16 @@ test "gateway extra headers leave out trace ids AI Gateway would refuse" {
     var buf: [gateway_extra_headers_max]std.http.Header = undefined;
     const too_long: [gateway_trace_id_max_bytes + 1]u8 = @splat('a');
     const cases = [_]struct {
+        name: []const u8,
         session_id: ?[]const u8,
         agent_trace: ?agent_stream_provider.AgentTrace,
     }{
-        .{ .session_id = null, .agent_trace = .{ .kind = .subagent, .parent_session_id = "" } },
-        .{ .session_id = &too_long, .agent_trace = .{ .kind = .subagent, .parent_session_id = &too_long } },
-        .{ .session_id = "has space", .agent_trace = .{ .kind = .subagent, .parent_session_id = "has/slash" } },
+        .{ .name = "no session and an empty parent", .session_id = null, .agent_trace = .{ .kind = .subagent, .parent_session_id = "" } },
+        .{ .name = "ids past the length limit", .session_id = &too_long, .agent_trace = .{ .kind = .subagent, .parent_session_id = &too_long } },
+        .{ .name = "ids with a space and a slash", .session_id = "has space", .agent_trace = .{ .kind = .subagent, .parent_session_id = "has/slash" } },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const headers = gatewayExtraHeaders(&buf, "test/model", null, case.session_id, case.agent_trace);
         try std.testing.expect(headerValue(headers, "x-ai-trace-id") == null);
         try std.testing.expect(headerValue(headers, "x-ai-parent-trace-id") == null);
@@ -6626,6 +6629,7 @@ test "consumeSseStream leaves missing and unknown service tiers unconfirmed" {
     };
 
     for (payloads) |payload| {
+        errdefer std.debug.print("failed case: {s}\n", .{payload});
         var reader = std.Io.Reader.fixed(payload);
         var cancel_flag = std.atomic.Value(bool).init(false);
         var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
@@ -6920,10 +6924,7 @@ test "errorEventClass retries only server errors, overload, and upstream timeout
         errdefer std.debug.print("failed case: {s}\n", .{case.event});
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.event, .{});
         defer parsed.deinit();
-        std.testing.expectEqual(case.class, errorEventClass(parsed.value)) catch |err| {
-            std.debug.print("event: {s}\n", .{case.event});
-            return err;
-        };
+        try std.testing.expectEqual(case.class, errorEventClass(parsed.value));
     }
     // A code or a usable status beats neither, a stream timeout beats a
     // transient class, a classified one beats both, and the first classified
