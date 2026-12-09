@@ -13436,7 +13436,7 @@ var setup_ran_beside_read: bool = false;
 /// finds that read held out to its limit.
 fn releaseHeldKeychainInSetup(_: *AskContext) !void {
     const keychain = setup_keychain.?;
-    keychain.awaitLoadStarted();
+    try keychain.awaitLoadStarted();
     setup_ran_beside_read = !keychain.timed_out.load(.acquire);
     keychain.release();
 }

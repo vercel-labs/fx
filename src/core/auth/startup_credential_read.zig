@@ -118,7 +118,7 @@ test "a launch credential read runs beside its caller, which takes the login it 
         .preferred = .fx_login,
         .mode = .refresh_if_needed,
     }, null);
-    keychain.awaitLoadStarted();
+    try keychain.awaitLoadStarted();
     try std.testing.expect(!read.isFinished());
     keychain.release();
     var resolution = try read.finish();

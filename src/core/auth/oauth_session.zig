@@ -1425,8 +1425,8 @@ pub const FakeOAuthKeychain = struct {
     }
 
     /// Waits until a load reached this Keychain, for `hold_limit_ms` at most.
-    pub fn awaitLoadStarted(self: *FakeOAuthKeychain) void {
-        self.load_started.waitTimeout(io_mod.getIo(), holdTimeout()) catch {};
+    pub fn awaitLoadStarted(self: *FakeOAuthKeychain) error{LoadNeverStarted}!void {
+        self.load_started.waitTimeout(io_mod.getIo(), holdTimeout()) catch return error.LoadNeverStarted;
     }
 
     fn holdTimeout() std.Io.Timeout {

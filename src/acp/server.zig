@@ -6961,7 +6961,7 @@ test "ACP initialize answers before a slow Keychain read of the fx login ends, a
     try fixture.expectResultReply(1);
     try std.testing.expect(fixture.state.initialized);
     // The read started at once, and the server holds no sign-in yet.
-    fixture.keychain.awaitLoadStarted();
+    try fixture.keychain.awaitLoadStarted();
     try std.testing.expectEqual(@as(usize, 0), fixture.state.api_key.len);
 
     fixture.keychain.release();
@@ -6989,7 +6989,7 @@ test "ACP session/load sent at once after initialize answers before a slow Keych
 
     try fixture.request(app_initialize_line);
     try fixture.expectResultReply(1);
-    fixture.keychain.awaitLoadStarted();
+    try fixture.keychain.awaitLoadStarted();
     try fixture.sessionRequest(2, "session/load", saved, load_params);
     try fixture.expectNoHeldReadWaitedOut();
     try fixture.expectResultReply(2);
@@ -7049,6 +7049,142 @@ test "the ACP request loop takes the fx login once the Keychain read ends, befor
     // What the credential opens starts with it.
     try std.testing.expect(fixture.state.token_pass_run != null);
     try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+}
+
+test "the Keychain read wakes the ACP request loop with one byte on its pipe when it ends" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.request(app_initialize_line);
+    try fixture.keychain.awaitLoadStarted();
+    var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&wake, 0));
+
+    fixture.keychain.release();
+    fixture.awaitReadEnded();
+    // The byte goes out just after the read says it ended.
+    wake[0].revents = 0;
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+}
+
+test "with no request after initialize, the ACP request loop takes the fx login when the Keychain read ends and starts the catalog load" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const oauth_session = HeldKeychainFixture.oauth_session;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var home: @import("../core/auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = true };
+    defer keychain.deinit();
+    keychain.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+    defer @import("../core/gateway/token_pass_team.zig").clear();
+    // A failed `serve` must not leave the read held for the hold limit.
+    defer keychain.release();
+
+    // Tells when the catalog's first load asks for the models.
+    const SeenCatalog = struct {
+        fetched: std.Io.Event = .unset,
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.fetched.set(io_mod.getIo());
+            return .{ .failure = .{ .category = .transport } };
+        }
+    };
+    var catalog: SeenCatalog = .{};
+    const Input = struct {
+        fds: [2]std.posix.fd_t,
+        open: bool = true,
+
+        fn read(raw: ?*anyopaque, destination: []u8) usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return std.posix.read(self.fds[0], destination) catch 0;
+        }
+
+        fn close(self: *@This()) void {
+            if (!self.open) return;
+            _ = std.c.close(self.fds[1]);
+            self.open = false;
+        }
+    };
+    var input: Input = .{ .fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) };
+    defer _ = std.c.close(input.fds[0]);
+    defer input.close();
+    var reader = jsonrpc.Reader.initCallback(&input, Input.read);
+    reader.fd = input.fds[0];
+    // Only `serve`'s thread writes it; the test reads it after `serve` ends.
+    const Output = struct {
+        bytes: std.ArrayList(u8) = .empty,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.bytes.appendSlice(std.testing.allocator, frame);
+        }
+    };
+    var output: Output = .{};
+    defer output.bytes.deinit(alloc);
+
+    var cfg = prompt_handler.testServerConfig();
+    cfg.provider_set.gateway.model_catalog = .{ .context = &catalog, .fetch_fn = SeenCatalog.fetch, .reports_connection = true };
+    cfg.provider_set.gateway.credits = gateway_provider.unavailable_credits_provider;
+    var served = try std.Io.concurrent(io, runWithTransport, .{ alloc, cfg, reader, jsonrpc.Writer.initCallback(&output, Output.write) });
+    const line = app_initialize_line ++ "\n";
+    try std.testing.expectEqual(@as(isize, line.len), std.c.write(input.fds[1], line, line.len));
+    try keychain.awaitLoadStarted();
+    keychain.release();
+    // No request comes after `initialize`: only the loop can take the read.
+    const fetched = catalog.fetched.waitTimeout(io, .{ .duration = .{
+        .raw = .fromMilliseconds(oauth_session.FakeOAuthKeychain.hold_limit_ms),
+        .clock = .awake,
+    } });
+    input.close();
+    try served.await(io);
+    fetched catch |err| {
+        std.debug.print("no catalog load after the read ended ({s}); replies: {s}\n", .{ @errorName(err), output.bytes.items });
+        return error.TestExpectedCatalogLoad;
+    };
+    try std.testing.expect(std.mem.find(u8, output.bytes.items, "\"id\":1,\"result\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+}
+
+test "another credential first keeps the running Keychain read aside, and the loop frees it once it ends, without its login" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.request(app_initialize_line);
+    try fixture.keychain.awaitLoadStarted();
+
+    supersedeStartupCredential(&fixture.state);
+    try std.testing.expect(!startupCredentialPending(&fixture.state));
+    const read = fixture.state.abandoned_startup_read orelse return error.TestExpectedAbandonedRead;
+    // The loop leaves a read that still runs.
+    takeEndedStartupRead(&fixture.state);
+    try std.testing.expect(fixture.state.abandoned_startup_read != null);
+
+    fixture.keychain.release();
+    while (!read.isFinished()) read.waitFor(startup_credential_poll_ns);
+    // The testing allocator fails the test on a read left unfreed.
+    takeEndedStartupRead(&fixture.state);
+    try std.testing.expect(fixture.state.abandoned_startup_read == null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.state.api_key.len);
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+}
+
+test "a Keychain read kept aside and still running at shutdown is freed when it ends" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.request(app_initialize_line);
+    try fixture.keychain.awaitLoadStarted();
+    supersedeStartupCredential(&fixture.state);
+    try std.testing.expect(fixture.state.abandoned_startup_read != null);
+    // `fixture.deinit` releases the read, and `ServerState.deinit` waits for
+    // it and frees it; the testing allocator fails the test on a leak.
 }
 
 test "an fx login the Keychain holds but does not hand over fails the first prompt with the error initialize gave before" {
