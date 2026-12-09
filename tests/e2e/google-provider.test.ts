@@ -18,7 +18,7 @@ import { waitForNewTraceReport } from "./trace-report";
 const TIMEOUT = 30_000;
 const MODEL = "gemini-4-hydrogen";
 /** The model fx picks on the Google route when none is saved or named. */
-const DEFAULT_MODEL = "gemini-4-neon";
+const DEFAULT_MODEL = "gemini-4-hydrogen";
 const TITLE_MODEL = "gemini-3.5-flash-lite";
 const TEST_API_KEY = "AIza-fake-gemini-key-for-e2e-tests";
 
@@ -312,7 +312,7 @@ describe("Google provider (Gemini API key)", () => {
     );
     expect(models.code).toBe(0);
     // Google lists Hydrogen first; fx shows Neon, Carbon, Hydrogen, then the rest in Google's order.
-    expect(JSON.parse(models.stdout).ids).toEqual(["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.8-flash"]);
+    expect(JSON.parse(models.stdout).ids).toEqual(["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.8-flash"]);
 
     const ask = await runFx(
       ["ask", "--provider", "google", "--model", "gemini-3.8-flash", "--no-save", "Say hello"],

@@ -13258,7 +13258,7 @@ tmuxTest(
     await session.waitForPane(
       (pane) =>
         pane.includes("Gemini API key saved.") &&
-        pane.includes("Switched to Google with gemini-4-neon."),
+        pane.includes("Switched to Google with gemini-4-hydrogen."),
       TIMEOUT,
     );
 
@@ -13287,8 +13287,8 @@ tmuxTest(
       TIMEOUT,
     );
     expect(modelPicker).toContain("Google catalog: authenticated with Gemini API key.");
-    // Neon leads, then Carbon and Hydrogen, whatever order Google lists them in.
-    const order = ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini 3.5 Flash-Lite"].map((name) => modelPicker.indexOf(name));
+    // Hydrogen, the default, leads, then Neon and Carbon, whatever order Google lists them in.
+    const order = ["Gemini 4 Hydrogen", "Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 3.5 Flash-Lite"].map((name) => modelPicker.indexOf(name));
     expect(order).toEqual([...order].sort((a, b) => a - b));
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !pane.includes("esc close"), TIMEOUT);
