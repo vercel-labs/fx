@@ -1924,10 +1924,9 @@ describe("mods change a running fx", () => {
 
   // The same hold as the test above: a prompt sent now waits about 5 s for its
   // skill refresh, in the adopted phase. Returns once the composer shows.
-  // Each locked mod's pin waits 2 s, so `mods` sets how long a load waits.
-  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean; env?: Record<string, string | undefined>; mods?: number } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
+  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean; env?: Record<string, string | undefined> } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
     const mods: Array<{ link: string; target: string; pin: string }> = [];
-    for (let i = 1; i <= (options.mods ?? 4); i++) {
+    for (let i = 1; i <= 4; i++) {
       const name = `locked-${i}`;
       const folder = makeModFolder(f, name, { name, version: "1.0.0", description: "Locked" }, { [`skills/${name}/SKILL.md`]: skillMd(name, "A locked mod's skill") });
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
@@ -2333,10 +2332,10 @@ describe("mods change a running fx", () => {
 
   // The same hold reaches the MCP config: reading it pins every mod, and waits
   // up to 2 s on each pin another process holds, so a reload of a changed
-  // config takes about 2 s for each locked mod. It runs off the terminal's
-  // thread (`src/core/app/app_mcp_reload_job.zig`), so keys show at once
-  // meanwhile, and a prompt waits for it at most
-  // `submission_state.mcp_reload_wait_ms`.
+  // config takes about 8 s. It runs off the terminal's thread
+  // (`src/core/app/app_mcp_reload_job.zig`), so keys show at once meanwhile.
+  // A prompt waits for it, and for its skill refresh, which the same pins
+  // hold, at most `submission_state.mcp_reload_wait_ms` in all.
   const MCP_STDIO_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
   const mcpServersJson = (...names: string[]) =>
     JSON.stringify({ mcpServers: Object.fromEntries(names.map(name => [name, { command: process.execPath, args: [MCP_STDIO_FIXTURE] }])) });
@@ -2372,19 +2371,17 @@ describe("mods change a running fx", () => {
     writeFileSync(mcpPath, mcpServersJson("first-srv"));
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
-      // Six pins hold the reload about 12 s: past the prompt's 5 s for its skill refresh and its 5 s for the reload.
-      held = await launchWithHeldSkillRefresh(f, tracePath, { mods: 6 });
+      held = await launchWithHeldSkillRefresh(f, tracePath);
       const session = held.session;
       writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
       const first = f.requests.length;
 
-      // Before, the submit read the config on the terminal's thread, and the keys showed about 12 s later.
+      // Before, the submit read the config on the terminal's thread, and the keys showed about 8 s later.
       expect(await msUntilTypingShows(session, prompt)).toBeLessThan(3000);
       await session.sendKeys("BSpace");
       await session.sendKeys("BSpace");
 
-      // The prompt waits for the reload, and says so; at the limit it goes with the servers fx had, and says that.
-      expect(await waitForPane(session, p => p.includes("Loading MCP config"), TIMEOUT_MS)).toContain("Loading MCP config");
+      // The prompt waits, typing live; at the limit it goes with the servers fx had, and says so.
       expect(await waitForPane(session, p => p.includes(MCP_RELOAD_SKIPPED), TIMEOUT_MS)).toContain(MCP_RELOAD_SKIPPED);
       expect(await waitForCondition(() => releaseFirst !== null, TIMEOUT_MS)).toBe(true);
       const skipped = /event=pending_prompt_mcp_reload_skipped turn_id=\d+ waited_ms=(\d+) limit_ms=5000 reason=reload_not_finished sent_with=current_servers/.exec(readFileSync(tracePath, "utf8"));

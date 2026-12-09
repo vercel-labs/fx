@@ -839,10 +839,12 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// no turn starts on servers that change under it.
         fn mcpReloadStillHolds(app: *App, pending: *PendingSubmission) bool {
             const now_ms = awakeNowMs(app);
-            const started_ms = pending.mcp_reload_wait_started_ms orelse {
-                pending.mcp_reload_wait_started_ms = now_ms;
-                return true;
-            };
+            // One clock for both waits: a prompt that waited for its skill refresh counts this wait from then, so the
+            // two together hold it no longer than the limit.
+            if (pending.mcp_reload_wait_started_ms == null) {
+                pending.mcp_reload_wait_started_ms = pending.skill_refresh_wait_started_ms orelse now_ms;
+            }
+            const started_ms = pending.mcp_reload_wait_started_ms.?;
             if (submission_state.waitsForMcpReload(started_ms, now_ms)) return true;
             if (!App.holdMcpReloadPastTurn(app)) return true;
             debug_trace.eventf(
@@ -3293,6 +3295,30 @@ test "a prompt that waits for an MCP reload goes with the servers fx has at the 
         trace,
         "[input] event=pending_prompt_mcp_reload_skipped turn_id=505 waited_ms=5000 limit_ms=5000 reason=reload_not_finished sent_with=current_servers\n",
     ) != null);
+}
+
+test "a prompt that waited its limit for its skill refresh does not wait for the MCP reload again" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 507);
+    defer app.deinit();
+    // The same busy pins hold both: the skill refresh and the MCP reload.
+    app.skill_refresh = .pending;
+    app.mcp_reload = .pending;
+    const started_ms: i64 = 1_000;
+    app.awake_now_ms = started_ms;
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(wait.Name.loading_skills, app.agent().submission.wait().?.name);
+    try std.testing.expectEqual(@as(usize, 0), app.mcp_reload_checks);
+
+    // At the limit the skill refresh is skipped, and the MCP wait counts from the same start, so the prompt goes now.
+    app.awake_now_ms = started_ms + submission_state.skill_refresh_wait_ms;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(?i64, started_ms), app.agent().submission.pending.?.mcp_reload_wait_started_ms);
+    try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
+    try std.testing.expectEqual(@as(usize, 1), app.mcp_reload_held_past_turn);
+    try std.testing.expectEqualStrings(mcp_reload_skipped_notice, app.lastNotice());
 }
 
 test "Esc while a prompt waits for an MCP reload withdraws the prompt and leaves the reload to land" {

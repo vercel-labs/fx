@@ -47,7 +47,8 @@ pub const PendingSubmission = struct {
     /// clock; null until it waits.
     skill_refresh_wait_started_ms: ?i64 = null,
     /// When the prompt began to wait for an MCP config reload, on the awake
-    /// clock; null until it waits.
+    /// clock, or for its skill refresh before it, since the two waits share
+    /// one limit; null until it waits.
     mcp_reload_wait_started_ms: ?i64 = null,
     /// What the prompt waits for now, which the activity row names. Cleared
     /// when it leaves a state that shows itself, so its next wait starts
@@ -125,9 +126,10 @@ test "a prompt waits for its skill refresh only until the limit" {
 }
 
 /// How long a prompt waits for the reload of a changed MCP config, as long
-/// as it waits for a skill refresh. The reload reads the config off the
-/// terminal's thread and waits on each mod pin another fx holds, so a busy
-/// pin would otherwise hold the turn too (R2.3).
+/// as it waits for a skill refresh, and counted from the start of that wait
+/// when there was one, so a prompt waits no longer for both. The reload
+/// reads the config off the terminal's thread and waits on each mod pin
+/// another fx holds, so a busy pin would otherwise hold the turn too (R2.3).
 pub const mcp_reload_wait_ms: i64 = skill_refresh_wait_ms;
 
 /// Whether a prompt that began to wait for an MCP reload at `started_ms`
