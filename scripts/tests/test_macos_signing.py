@@ -583,7 +583,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory(prefix="fx-release-check-") as tmp:
                     root = pathlib.Path(tmp)
                     (root / "src").mkdir()
-                    (root / "src/main.zig").write_text(
+                    (root / "src/version.zig").write_text(
                         'pub const version = "0.0.8";\n'
                     )
                     shown = (
@@ -617,6 +617,43 @@ class MacosSigningWorkflowTests(unittest.TestCase):
                     self.assertIn(f"needed={expected_needed}\n", output.read_text())
                     self.assertIn(f"publish={expected_publish}\n", output.read_text())
                     self.assertIn("version=v0.0.8\n", output.read_text())
+
+    def test_a_push_reads_the_previous_version_from_main_zig_before_version_zig_existed(self) -> None:
+        # The push that adds src/version.zig compares it with the version
+        # src/main.zig held before, so it does not release again.
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        check_step = workflow_step(workflow_job(release, "check-version"), "      - name: Check if release needed\n")
+        check_script = textwrap.dedent(check_step.split("        run: |\n", 1)[1])
+        for previous, expected_needed in (("0.0.8", "false"), ("0.0.7", "true")):
+            with self.subTest(previous=previous), tempfile.TemporaryDirectory(prefix="fx-release-check-") as tmp:
+                root = pathlib.Path(tmp)
+                (root / "src").mkdir()
+                (root / "src/version.zig").write_text('pub const version = "0.0.8";\n')
+                git = root / "git"
+                git.write_text(
+                    "#!/bin/sh\n"
+                    'case "$1 $2" in\n'
+                    "  rev-parse*) exit 1 ;;\n"
+                    f"  'show before:src/main.zig') printf 'pub const version = \"{previous}\";\\n' ;;\n"
+                    "  show*) exit 128 ;;\n"
+                    "esac\n"
+                )
+                git.chmod(0o755)
+                output = root / "outputs"
+                env = dict(
+                    os.environ,
+                    PATH=f"{root}:{os.environ['PATH']}",
+                    GITHUB_OUTPUT=str(output),
+                    VALIDATE_ONLY="false",
+                    EVENT_NAME="push",
+                    BEFORE_SHA="before",
+                )
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", check_script],
+                    cwd=root, env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn(f"needed={expected_needed}\n", output.read_text())
 
     def test_validation_keeps_both_arm64_signatures(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
