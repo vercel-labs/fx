@@ -193,9 +193,10 @@ pub const TextEmission = union(enum) {
     assistant_rendered: []const u8,
     assistant_restarted: []const u8,
     /// The next assistant text starts a new answer, as after a tool row,
-    /// though no row shows: fx cut a reply at its output limit and asked
-    /// for new work, not for the rest of its text. A host that shows tool
-    /// rows has already ended the answer and can ignore it.
+    /// though no row may show: a reply ended and another may follow, from
+    /// steering, a Stop hook, a later turn, or a cut reply that fx answered
+    /// with new work rather than the rest of its text. A host that draws a
+    /// separator or a tool row has already ended the answer and can ignore it.
     answer_break,
     /// fx's own text about the turn, such as a notice that it resends.
     operational: []const u8,
