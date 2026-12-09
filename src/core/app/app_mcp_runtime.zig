@@ -12,7 +12,6 @@ const workspace_config = @import("../mcp/workspace_config.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_config = @import("../mcp_host/config.zig");
 const catalog_state = @import("../mcp/catalog_state.zig");
-const tool_names = @import("../mcp/tool_names.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const mcp_status_words = @import("../mcp_host/status_words.zig");
 const mcp_menu = @import("../mcp_host/menu.zig");
