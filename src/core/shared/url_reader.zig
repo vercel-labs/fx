@@ -227,20 +227,31 @@ fn networkPathAuthorityShows(path: []const u8, nested_start: ?usize) bool {
 /// Where the hidden part of a nested URL's path starts: after the `=` of a
 /// `;` parameter whose key is a credential key, such as the `token=` of
 /// `/x;token=abc`. A `;` written as `%3B` starts a parameter too, as
-/// `isCredentialKey` decodes it in a key. Each `=` after a `;` in a segment
-/// ends a key: the text since that `;` or the previous `=`. Null when it all
-/// shows.
+/// `isCredentialKey` decodes it in a key, but the whole name before it is
+/// still a key, so `;access_token%3Bv=abc` hides as `access_token%3Bv`.
+/// Each `=` after a `;` in a segment ends a key: the text since that `;` or
+/// the previous `=`. Null when it all shows.
 fn credentialParameterValueStart(path: []const u8) ?usize {
     var key_start: ?usize = null;
+    var name_start: ?usize = null;
     for (path, 0..) |byte, index| switch (byte) {
-        '/' => key_start = null,
-        ';' => key_start = index + 1,
+        '/' => {
+            key_start = null;
+            name_start = null;
+        },
+        ';' => {
+            key_start = index + 1;
+            name_start = null;
+        },
         '%' => if (std.ascii.startsWithIgnoreCase(path[index..], "%3b")) {
+            if (name_start == null) name_start = key_start;
             key_start = index + "%3b".len;
         },
         '=' => if (key_start) |start| {
             if (isCredentialKey(path[start..index])) return index + 1;
+            if (name_start) |name| if (isCredentialKey(path[name..index])) return index + 1;
             key_start = index + 1;
+            name_start = null;
         },
         else => {},
     };
@@ -1232,10 +1243,15 @@ test "url_reader hides a path that starts with `//` when an `@` follows, where a
 test "url_reader hides the value of a credential parameter after a `%3B` in the path of a nested URL" {
     try expectDisplay("https://example.com/p?a=https://a.com/x%3Btoken=[redacted]", "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13");
     try expectDisplay("https://example.com/r/https://a.com/x%3bApi_Key=[redacted]?q=zig", "https://example.com/r/https://a.com/x%3bApi_Key=tok_test_P11/y?q=zig");
+    // A `%3B` inside a credential key's name leaves the whole name a key, so a
+    // value with no known token shape stays hidden after it.
+    try expectDisplay("https://example.com/p?a=https://a.com/x;access_token%3Bv=[redacted]", "https://example.com/p?a=https://a.com/x;access_token%3Bv=opaque_value_42");
+    try expectDisplay("https://example.com/r/https://a.com/x;session_token%3bv=[redacted]?q=zig", "https://example.com/r/https://a.com/x;session_token%3bv=opaque_value_42/y?q=zig");
     // As after a `;`, a parameter that names no credential shows, and so does
     // the path of the URL itself (design 3.3).
     for ([_][]const u8{
         "https://example.com/p?a=https://a.com/x%3Bv=1&b=2",
+        "https://example.com/p?a=https://a.com/x;a%3Bv=1&b=2",
         "https://example.com/x%3Btoken=y",
     }) |url| try expectDisplay(url, url);
 }
