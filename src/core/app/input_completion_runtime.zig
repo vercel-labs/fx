@@ -1154,7 +1154,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 return;
             };
             state.stage(app.alloc, source, status, rows);
-            debug_trace.logf("input", "file picker prepared revision={d} count={d} indexed={}", .{ state.next_revision -% 1, count, state.indexed });
+            debug_trace.logf("input", "file picker prepared revision={d} count={d} indexed={}", .{ state.next_revision -% 1, count, state.searchesIndex() });
             app.shell.render_requests.request(.footer);
         }
 

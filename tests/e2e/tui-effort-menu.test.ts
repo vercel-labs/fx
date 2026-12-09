@@ -824,6 +824,60 @@ test.skipIf(!tmuxAvailable())("a /fast off choice wins over the launch's --fast 
   await quit(current);
 }, TIMEOUT * 2);
 
+/// An OpenAI model with Fast and Ultrafast tiers.
+const ultraModel = {
+  ...catalog[0]!,
+  id: "openai/gpt-6-astra",
+  owned_by: "openai",
+  pricing: { service_tiers: { priority: { input: "0.00003", output: "0.00015" }, ultrafast: { input: "0.00006", output: "0.0003" } } },
+};
+
+/// The speed a gateway request asked for: `ultrafast`, `fast`, or `standard`.
+function requestSpeed(request: { body: string }): string {
+  const body = JSON.parse(request.body) as { providerOptions?: { gateway?: { speed?: string }; openai?: { serviceTier?: string } } };
+  if (body.providerOptions?.openai?.serviceTier === "ultrafast") return "ultrafast";
+  return body.providerOptions?.gateway?.speed === "fast" ? "fast" : "standard";
+}
+
+/// Saves a session from `saveArgs`, then launches `args`, runs `command`, and
+/// resumes that session with `/resume`. Returns the speed of the resumed
+/// session's first request.
+async function resumedSpeedAfter(saveArgs: string, args: string, command: string, notice: string): Promise<string> {
+  const env = { FX_MODEL: undefined };
+  const models = [...catalog, ultraModel] as typeof catalog;
+  const first = await askOnce(saveArgs, env, undefined, models);
+  const current = await launch({ args, env, reuse: first.current, catalog: models, width: 200 });
+  await current.session.sendText(command);
+  await current.session.waitForText(notice, 10_000);
+  // This launch saved no turn yet, so the picker lists the first session only.
+  await current.session.sendText("/resume");
+  await current.session.waitForPane((pane) => pane.includes("enter resume"), 15_000);
+  await current.session.sendKeys("Enter");
+  await current.session.waitForText("session resumed", 15_000);
+  await current.session.waitForComposer(10_000);
+  await sendAndSettle(current, "question", () => current.gateway.requests.length);
+  const request = current.gateway.requests.at(-1)!;
+  expect(request.headers.get("ai-language-model-id")).toBe(ultraModel.id);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+  return requestSpeed(request);
+}
+
+// `/ultrafast` and `/fast` are the person's choices for the session on
+// screen; a session a later `/resume` opens goes on at the speed it saved,
+// never on this one's paid Ultrafast tier.
+test.skipIf(!tmuxAvailable())("/ultrafast on leaves a session /resume opens later at the speed it saved", async () => {
+  expect(await resumedSpeedAfter(`--model ${ultraModel.id} --fast`, `--model ${ultraModel.id}`, "/ultrafast on", "ultrafast: requested on")).toBe("fast");
+}, TIMEOUT * 2);
+
+test.skipIf(!tmuxAvailable())("/ultrafast off leaves a session /resume opens later at the Ultrafast it saved", async () => {
+  expect(await resumedSpeedAfter(`--model ${ultraModel.id} --ultrafast`, `--model ${ultraModel.id} --ultrafast`, "/ultrafast off", "ultrafast: requested off")).toBe("ultrafast");
+}, TIMEOUT * 2);
+
+test.skipIf(!tmuxAvailable())("/fast on leaves a session /resume opens later at the Ultrafast it saved", async () => {
+  expect(await resumedSpeedAfter(`--model ${ultraModel.id} --ultrafast`, `--model ${ultraModel.id} --ultrafast`, "/fast on", "fast: on")).toBe("ultrafast");
+}, TIMEOUT * 2);
+
 test.skipIf(!tmuxAvailable())("/effort on GPT-6 keeps the session's first effort and sends the change as an update before the next message", async () => {
   // GPT-6 drops its whole prompt cache when the request's own effort changes
   // (D106).

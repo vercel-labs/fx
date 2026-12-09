@@ -995,20 +995,23 @@ pub fn Commands(comptime App: type) type {
             try applyFastModeFrom(app, agent, enabled, fastAvailabilityOf(app, agent), announce, persist);
         }
 
-        /// Applies fast mode from `availability`, the one read its caller decided on.
+        /// Applies the person's fast mode from `availability`, the one read its
+        /// caller decided on, in place of what the launch chose for the speed.
         fn applyFastModeFrom(app: *App, agent: *AppAgent, enabled: bool, availability: model_capabilities.FastAvailability, announce: bool, persist: bool) !void {
+            personChose(app, agent, .fast_mode);
+            if (enabled) personChose(app, agent, .ultrafast_mode);
+            try changeFastModeFrom(app, agent, enabled, availability, announce, persist);
+        }
+
+        /// Changes fast mode from `availability` without taking it as the
+        /// person's choice, as for the start model fx picks for the person
+        /// (`adoptStartModel`): the launch's `--fast` and `--ultrafast` stay.
+        fn changeFastModeFrom(app: *App, agent: *AppAgent, enabled: bool, availability: model_capabilities.FastAvailability, announce: bool, persist: bool) !void {
             const previous = fastModeOf(app, agent);
             const previous_ultrafast = agent.worker.ultrafastMode();
             // Fast mode on turns ultrafast off.
             const ultrafast = previous_ultrafast and !enabled;
             storeFastMode(app, agent, enabled);
-            personChose(app, agent, .fast_mode);
-            if (enabled) {
-                personChose(app, agent, .ultrafast_mode);
-                if (comptime agents.hasAgentField(App, "session_persistence")) {
-                    agent.session_persistence.process_ultrafast_override = false;
-                }
-            }
             agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
             if (previous_ultrafast != ultrafast) agent.worker.syncQueuedPromptUltrafastMode(ultrafast);
             debug_trace.logf(
@@ -1081,9 +1084,6 @@ pub fn Commands(comptime App: type) type {
             const previous_ultrafast = agent.worker.ultrafastMode();
             const previous_fast = fastModeOf(app, agent);
             personChose(app, agent, .ultrafast_mode);
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                agent.session_persistence.process_ultrafast_override = enabled;
-            }
             if (enabled) {
                 storeFastMode(app, agent, false);
                 personChose(app, agent, .fast_mode);
@@ -1902,7 +1902,7 @@ pub fn Commands(comptime App: type) type {
         pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, fast_mode: bool) !void {
             // Not asked of the hooks or announced: the token-pass start model is picked for the person.
             try applyResolvedModel(app, agent, model);
-            if (fastModeOf(app, agent) != fast_mode) try applyFastMode(app, agent, fast_mode, false, false);
+            if (fastModeOf(app, agent) != fast_mode) try changeFastModeFrom(app, agent, fast_mode, fastAvailabilityOf(app, agent), false, false);
         }
 
         /// The line a model change writes: the view's own for the agent on
@@ -2501,6 +2501,7 @@ const FakeApp = struct {
         effort: types.ReasoningEffort = .auto,
         session: FakeSession = .{},
         worker: FakeWorker = .{},
+        session_persistence: session_persistence.Persistence = .{},
     } = .{},
     cached_ids: ?[]const []const u8 = null,
     gateway_metadata_model: ?[]const u8 = null,
@@ -3856,6 +3857,32 @@ test "session_commands picker choice for a hidden subagent does not warn from th
     try Commands(FakeApp).finishPickerChoice(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = false });
 
     try std.testing.expect(std.mem.find(u8, app.text(), "Fast mode bills AI Gateway credits, not Token Pass.") == null);
+}
+
+test "session_commands a Token Pass start model keeps the launch's speed flags, and /fast replaces them" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    const persistence = &app.main_agent.session_persistence;
+    // `fx --fast --no-ultrafast`.
+    app.fast_mode = true;
+    persistence.process_fast_override = true;
+    persistence.process_ultrafast_override = false;
+    persistence.launch_choices = .{ .fast_mode = true, .ultrafast_mode = false };
+
+    // fx picks the start model for the person at standard speed.
+    try Commands(FakeApp).adoptStartModel(&app, &app.main_agent, "zai/glm-5.3", false);
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expectEqual(@as(?bool, true), persistence.launch_choices.fast_mode);
+    try std.testing.expectEqual(@as(?bool, true), persistence.process_fast_override);
+    try std.testing.expectEqual(@as(?bool, false), persistence.process_ultrafast_override);
+
+    // The person's `/fast on` replaces the launch's choice for the speed.
+    try Commands(FakeApp).setFastMode(&app, &app.main_agent, true);
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expect(persistence.launch_choices.fast_mode == null and persistence.process_fast_override == null);
+    try std.testing.expect(persistence.launch_choices.ultrafast_mode == null and persistence.process_ultrafast_override == null);
 }
 
 test "session_commands adoptStartModel keeps a hidden subagent's fast mode when it already matches" {
