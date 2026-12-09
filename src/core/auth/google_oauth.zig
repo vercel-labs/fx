@@ -496,12 +496,12 @@ fn completeSignIn(
     return completion;
 }
 
-fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCompletion) !void {
+fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCompletion, gate: login_flow.SaveGate) !void {
     const account = switch (completion) {
         .google => |account| account,
         .vercel, .chatgpt, .grok => return error.InvalidSignInCompletion,
     };
-    var mutation = try google_session.beginMutation(alloc);
+    var mutation = try google_session.beginCancellableMutation(alloc, gate.cancel_flag);
     defer mutation.deinit(alloc);
 
     var record = if (mutation.record) |*existing|
@@ -522,6 +522,7 @@ fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCom
         .dpop_nonce = account.dpop_nonce,
         .granted_scopes = account.granted_scopes,
     }, true);
+    if (!gate.enter()) return error.Cancelled;
     try mutation.save(alloc, record);
 }
 
@@ -617,10 +618,7 @@ pub fn runLoginWithOptions(
     var stdin_url: StdinManualUrlReader = .{};
     defer stdin_url.deinit();
     while (true) {
-        if (sigint.requested()) {
-            _ = runtime.cancel(alloc);
-            return error.Interrupted;
-        }
+        if (sigint.requested()) return endOnInterrupt(&runtime, alloc);
         if (try stdin_url.poll()) |pasted| {
             defer stdin_url.clear();
             _ = runtime.submitManualCode(alloc, pasted) catch |err| switch (err) {
@@ -642,18 +640,34 @@ pub fn runLoginWithOptions(
                 try login_flow.failIfTerminalHungUp(if (stdin_url.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
                 try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
             },
-            .succeeded => |completion| {
-                var owned = completion;
-                defer owned.deinit(alloc);
-                return switch (owned) {
-                    .google => |account| try alloc.dupe(u8, account.email),
-                    else => return error.InvalidGoogleOAuthResponse,
-                };
-            },
+            .succeeded => |completion| return connectedEmail(alloc, completion),
             .failed => |err| return err,
             .cancelled => return if (sigint.requested()) error.Interrupted else error.GoogleAccessDenied,
         }
     }
+}
+
+/// Ends a CLI sign-in on Ctrl+C. A cancel that comes after the login was
+/// saved is too late, so the sign-in's own end stands, and an interrupted
+/// sign-in never leaves a saved login (`tests/tla/gemini_auth/GoogleSignInCancel.tla`
+/// ToldMatchesSaved). Returns the connected email, owned by the caller.
+fn endOnInterrupt(runtime: *login_flow.SignInRuntime, alloc: Allocator) ![]u8 {
+    if (runtime.cancel(alloc)) return error.Interrupted;
+    return switch (runtime.pollTransition(alloc)) {
+        .succeeded => |completion| connectedEmail(alloc, completion),
+        .failed => |err| err,
+        .none, .cancelled => error.Interrupted,
+    };
+}
+
+/// The email of a sign-in's completion, owned by the caller. Frees `completion`.
+fn connectedEmail(alloc: Allocator, completion: login_flow.SignInCompletion) ![]u8 {
+    var owned = completion;
+    defer owned.deinit(alloc);
+    return switch (owned) {
+        .google => |account| try alloc.dupe(u8, account.email),
+        else => error.InvalidGoogleOAuthResponse,
+    };
 }
 
 const StdinManualUrlReader = struct {
@@ -2062,6 +2076,117 @@ test "Google manual fallback refuses bare code and accepts full callback URL" {
     var cb = try parseBrowserCallbackTarget(alloc, target, "st");
     defer cb.deinit(alloc);
     try testing.expectEqualStrings("4/abc", cb.code);
+}
+
+const SignInTokenTransport = struct {
+    nonce: []const u8 = "",
+
+    fn provider(self: *SignInTokenTransport) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *SignInTokenTransport = @ptrCast(@alignCast(raw.?));
+        const id_token = try buildTestIdToken(a, accepted_issuer_https, "test-client-id", nowSeconds() + 3600, self.nonce, "sub-save-wait", "save-wait@example.com");
+        defer a.free(id_token);
+        const body = try a.print(
+            "{{\"access_token\":\"fxsentinel-l3-access\",\"refresh_token\":\"fxsentinel-l3-refresh\",\"expires_in\":3599,\"token_type\":\"Bearer\",\"scope\":\"openid {s}\",\"id_token\":\"{s}\"}}",
+            .{ required_scope, id_token },
+        );
+        return .{ .disposition = .accepted, .status = 200, .body = body };
+    }
+};
+
+/// Starts a Google sign-in through `transport` and pastes its callback URL,
+/// so the worker exchanges the code and goes on to save. The caller frees the
+/// returned query, which `transport` borrows its nonce from.
+fn startPastedSignIn(runtime: *login_flow.SignInRuntime, alloc: Allocator, transport: *SignInTokenTransport) !AuthQueryParams {
+    try testing.expect(try startSignIn(runtime, alloc, transport.provider()));
+    var params = try AuthQueryParams.fromRuntime(alloc, runtime);
+    errdefer params.deinit(alloc);
+    transport.nonce = params.nonce;
+    const pasted = try alloc.print("{s}?code=4%2Fsave-wait&state={s}", .{ params.redirect_uri, params.state });
+    defer alloc.free(pasted);
+    try testing.expect(try runtime.submitManualCode(alloc, pasted));
+    return params;
+}
+
+/// Far below the 17 s lock wait, and far above its 10 ms tries.
+const cancel_ends_lock_wait_within_ms: i64 = 2_000;
+
+test "cancel while saveSignIn waits on google-auth.lock leaves no saved login" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    var transport: SignInTokenTransport = .{};
+    var params: ?AuthQueryParams = null;
+    defer if (params) |*query| query.deinit(alloc);
+    var runtime: login_flow.SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    // Another fx holds google-auth.lock, so the sign-in's save waits for it.
+    // It lets go before `runtime.deinit` joins the worker on every way out.
+    var other_fx = try google_session.beginMutation(alloc);
+    var other_fx_holds = true;
+    defer if (other_fx_holds) other_fx.deinit(alloc);
+    var save_waits: std.Io.Event = .unset;
+    leased_lock.test_busy_event.store(&save_waits, .release);
+    defer leased_lock.test_busy_event.store(null, .release);
+
+    params = try startPastedSignIn(&runtime, alloc, &transport);
+    try testing.expect(testing_event.setInTime(&save_waits));
+
+    // The person cancels while the other fx still holds the lock: the save's
+    // lock wait ends at the cancel, so `cancel` does not wait out the hold.
+    const cancel_started_ms = io_mod.awakeMilliTimestamp();
+    const cancel_returned = runtime.cancel(alloc);
+    const cancel_took_ms = io_mod.awakeMilliTimestamp() - cancel_started_ms;
+    other_fx.deinit(alloc);
+    other_fx_holds = false;
+    try testing.expect(cancel_took_ms < cancel_ends_lock_wait_within_ms);
+
+    var saved = try google_session.loadActiveAccount(alloc);
+    defer if (saved) |*account| account.deinit(alloc);
+    var transition = runtime.pollTransition(alloc);
+    defer switch (transition) {
+        .succeeded => |*completion| completion.deinit(alloc),
+        .none, .failed, .cancelled => {},
+    };
+    try testing.expectEqual(@as(?[]const u8, null), if (saved) |account| account.subject else null);
+    try testing.expectEqual(std.meta.Tag(login_flow.SignInTransition).cancelled, std.meta.activeTag(transition));
+    try testing.expect(cancel_returned);
+
+    // The issuer granted the tokens, so they are kept for the caller to revoke.
+    var discarded = runtime.takeDiscarded() orelse return error.TestExpectedDiscardedTokens;
+    defer discarded.deinit(alloc);
+    try testing.expectEqualStrings("fxsentinel-l3-refresh", discarded.refresh_token.?);
+}
+
+test "a Ctrl+C after the Google login was saved reports the saved login" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    var transport: SignInTokenTransport = .{};
+    var params: ?AuthQueryParams = null;
+    defer if (params) |*query| query.deinit(alloc);
+    var runtime: login_flow.SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    params = try startPastedSignIn(&runtime, alloc, &transport);
+    // Joins the worker as `cancel` would, so the save landed before the Ctrl+C.
+    const worker = runtime.thread orelse return error.TestExpectedSignInWorker;
+    runtime.thread = null;
+    worker.join();
+
+    const email = try endOnInterrupt(&runtime, alloc);
+    defer alloc.free(email);
+    try testing.expectEqualStrings("save-wait@example.com", email);
+    var saved = (try google_session.loadActiveAccount(alloc)) orelse return error.TestExpectedSavedLogin;
+    defer saved.deinit(alloc);
+    try testing.expectEqualStrings("sub-save-wait", saved.subject);
 }
 
 test "Google sign-in runtime saves account through pasted callback URL and refuses bare code" {

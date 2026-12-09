@@ -10,6 +10,13 @@
 # NoSpentRefresh at depth 10) because SignOutSticks is checked in all configs.
 # mutant-signout-unlocked (Design A without locking SignOut) fails SignOutSticks.
 #
+# GoogleSignInCancel.tla: a Ctrl+C during a Google sign-in while another fx
+# holds google-auth.lock. sign-in-design (the save passes the runtime's gate
+# under the lock, the runtime's mutex is free while the save waits, and the
+# lock wait ends at a cancel) holds every rule and Settles. sign-in-today (fx
+# before the gate) fails CancelStaysCancel, and each sign-in-mutant-* config
+# fails the rule named below.
+#
 # tests/tla/drivers/gemini_auth/ runs real fx along GeminiDpopRefreshTrace.tla:
 #   zig build && cd tests/tla/drivers/gemini_auth && bun test
 #
@@ -34,4 +41,12 @@ GeminiDpopRefresh mutant-decide-outside-lock NoSpentRefresh
 GeminiDpopRefresh mutant-signout-unlocked SignOutSticks
 GeminiDpopRefresh simulate-ideal simulate $sim
 GeminiDpopRefresh simulate-nonideal simulate $sim
+GoogleSignInCancel sign-in-design -
+GoogleSignInCancel sign-in-today CancelStaysCancel
+GoogleSignInCancel sign-in-mutant-mutex-held-across-wait InputNeverWaitsOnStore
+GoogleSignInCancel sign-in-mutant-lock-wait-ignores-cancel CancelStopsLockWait
+GoogleSignInCancel sign-in-mutant-check-before-lock RevokeWhatIsDropped
+GoogleSignInCancel sign-in-mutant-cancel-error-only RevokeWhatIsDropped
+GoogleSignInCancel sign-in-mutant-cancelled-save-fails RevokeWhatIsDropped
+GoogleSignInCancel sign-in-mutant-cli-ignores-cancel ToldMatchesSaved
 EOF

@@ -488,6 +488,23 @@ pub fn beginMutation(alloc: Allocator) !Mutation {
     return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, storageBackend(), native_keychain_backend);
 }
 
+/// Like `beginMutation`, except the wait for `google-auth.lock` ends with
+/// `error.Cancelled` once `cancel_flag` is set, so a cancelled sign-in does not
+/// wait out another fx's hold (`tests/tla/gemini_auth/GoogleSignInCancel.tla`
+/// CancelStopsLockWait).
+pub fn beginCancellableMutation(alloc: Allocator, cancel_flag: *const std.atomic.Value(bool)) !Mutation {
+    if (comptime host_target.is_wasm) return error.CredentialStorageUnavailable;
+    const fx_dir = (try openPrivateFxDir(true)).?;
+    const ops: io_mod.LockOps = .{ .ctx = @constCast(cancel_flag), .try_lock = tryLockUnlessCancelled };
+    return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, ops, storageBackend(), native_keychain_backend);
+}
+
+fn tryLockUnlessCancelled(ctx: ?*anyopaque, file: std.Io.File) anyerror!bool {
+    const cancel_flag: *const std.atomic.Value(bool) = @ptrCast(@alignCast(ctx.?));
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    return file.tryLock(io_mod.getIo(), .exclusive);
+}
+
 /// Like `beginMutation`, except on profile-file storage it returns null without
 /// creating `~/.fx` when the profile folder does not exist yet.
 pub fn beginExistingMutation(alloc: Allocator) !?Mutation {

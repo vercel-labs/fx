@@ -1,0 +1,26 @@
+%% GoogleSignInCancel.tla: a Ctrl+C during a Google sign-in while another fx
+%% holds google-auth.lock. Checked by tests/tla/gemini_auth/check.sh:
+%% sign-in-design passes; sign-in-today fails CancelStaysCancel.
+%% Left out: kill -9 at any step (the atomic write landed or not), a lock wait
+%% that gives up with no Ctrl+C, and a callback or token request that fails.
+stateDiagram-v2
+    [*] --> Waiting: fx login google prints the URL
+    Waiting --> Granted: the browser callback comes and Google grants tokens
+    Waiting --> Cancelled: you press Ctrl+C (the wait or token request stops)
+    Granted --> SaveWaits: fx starts the save, another fx holds the lock
+    Granted --> Dropped: you press Ctrl+C before the save starts
+    SaveWaits --> Dropped: you press Ctrl+C; the lock wait ends at once
+    SaveWaits --> Locked: the other fx frees the lock
+    SaveWaits --> LoopBlocked: fx's screen waits on the save's mutex (fx before the gate)
+    LoopBlocked --> SignedIn: the other fx frees the lock; your Ctrl+C is seen only after the save
+    Locked --> Dropped: you pressed Ctrl+C; the gate refuses the write
+    Locked --> Writing: the gate lets the save write
+    Writing --> SignedIn: google-auth.json is replaced
+    Writing --> SignedIn: you press Ctrl+C now (too late, so the login stands)
+    Dropped --> Cancelled: fx keeps the tokens to revoke and exits 130
+    SignedIn --> ToldSignedIn: fx prints "Google AI Ultra plan connected"
+    SignedIn --> Told130WithLogin: fx exits 130 after the save (a CLI that ignores the cancel's answer)
+    note right of LoopBlocked: breaks InputNeverWaitsOnStore and CancelStaysCancel
+    note right of Told130WithLogin: breaks ToldMatchesSaved
+    Cancelled --> [*]
+    ToldSignedIn --> [*]
