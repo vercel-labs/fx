@@ -154,6 +154,11 @@ pub const UserSettingsPatch = struct {
     /// so it falls back to its default. Distinct from the fields above, where
     /// null means "leave unchanged".
     remove: ?[]const u8 = null,
+    /// Set by `fx config set` and `unset`, which change a preference for
+    /// every workspace: the save also removes the `sound` copies in workspace
+    /// entries, which `/sound` keeps (`configWrittenPaths`). Not a change by
+    /// itself.
+    from_fx_config: bool = false,
 
     fn isEmpty(self: UserSettingsPatch) bool {
         return self.model_preference == null and
@@ -1785,10 +1790,15 @@ fn cleanupLegacyWorkspacePreferences(
     }
 }
 
-/// The settings paths a patch from `fx config set` or `unset` writes that the
-/// `/settings` cleanup above doesn't already cover.
-fn configWrittenPaths(patch: UserSettingsPatch) [14]?[]const u8 {
+/// The settings paths a patch writes whose workspace copies go too, beyond the
+/// `/settings` cleanup above. `sound` copies go only for `fx config`: `/sound`
+/// keeps a workspace's sound, and its notice says that value wins there.
+fn configWrittenPaths(patch: UserSettingsPatch) [17]?[]const u8 {
+    const fx_config = patch.from_fx_config;
     return .{
+        if (fx_config and patch.notification_turn_end != null) "sound.turn_end" else null,
+        if (fx_config and patch.notification_attention_required != null) "sound.attention_required" else null,
+        if (fx_config and patch.notification_max != null) "sound.max" else null,
         if (patch.theme != null) "theme" else null,
         if (patch.sandbox_team != null) "sandbox_team" else null,
         if (patch.sandbox_project != null) "sandbox_project" else null,
@@ -3021,6 +3031,48 @@ test "removing a setting saved only as a bad older switch clears it and is a cha
     const group = try applyMutationToRoot(arena.allocator(), &only_workspace, .{ .user = .{ .remove = "sound" } });
     try std.testing.expect(group.changed);
     try std.testing.expect(only_workspace.object.get("workspaces").?.object.get("/v") == null);
+}
+
+test "a /sound save keeps a workspace's sound, which still wins there" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"workspaces\":{\"/w\":{\"sound\":{\"max\":true,\"turn_end\":true}},\"/v\":{\"notifications\":{\"max\":true}}}}",
+        .{},
+    );
+    // The patch `/sound off` saves (`app_commands.applySoundLevelNow`).
+    const application = try applyMutationToRoot(arena.allocator(), &root, .{ .user = .{
+        .notification_turn_end = false,
+        .notification_attention_required = false,
+        .notification_max = false,
+    } });
+    try std.testing.expect(application.changed);
+    const workspaces = root.object.get("workspaces").?.object;
+    const kept = workspaces.get("/w").?.object.get("sound").?.object;
+    try std.testing.expect(kept.get("max").?.bool and kept.get("turn_end").?.bool);
+    try std.testing.expect(workspaces.get("/v").?.object.get("sound").?.object.get("max").?.bool);
+}
+
+test "an fx config save removes the workspace copies of the sound switch it writes" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"workspaces\":{\"/w\":{\"sound\":{\"max\":true,\"turn_end\":true}},\"/v\":{\"notifications\":{\"max\":true}}}}",
+        .{},
+    );
+    const application = try applyMutationToRoot(arena.allocator(), &root, .{ .user = .{ .notification_max = false, .from_fx_config = true } });
+    try std.testing.expect(application.changed);
+    try std.testing.expect(!root.object.get("sound").?.object.get("max").?.bool);
+    const workspaces = root.object.get("workspaces").?.object;
+    const kept = workspaces.get("/w").?.object.get("sound").?.object;
+    try std.testing.expect(!kept.contains("max") and kept.get("turn_end").?.bool);
+    try std.testing.expect(workspaces.get("/v") == null);
 }
 
 test "the store removes a setting named by its older path" {

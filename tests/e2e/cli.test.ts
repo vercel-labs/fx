@@ -5324,6 +5324,38 @@ describe("cli: status", () => {
   );
 
   test(
+    "fx config set sound removes the workspace copies, so the value takes effect",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-sound-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+
+        for (const group of ["notifications", "sound"]) {
+          const saved = { workspaces: { [cwd]: { [group]: { max: true, turn_end: true }, fast_mode: true } } };
+          writeFileSync(settingsPath, JSON.stringify(saved) + "\n", { mode: 0o600 });
+          const set = await runFx(["config", "set", "sound.max", "false"], { cwd, env });
+          expect([set.code, set.stdout, set.stderr]).toEqual([0, "sound.max set to false in ~/.fx/settings.json.\n", ""]);
+          const get = await runFx(["config", "get", "sound.max"], { cwd, env });
+          expect([get.code, get.stdout]).toEqual([0, "false\n"]);
+          // Only the key fx config wrote leaves the workspace entry.
+          expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({
+            workspaces: { [cwd]: { sound: { turn_end: true }, fast_mode: true } },
+            sound: { max: false },
+          });
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx config set and unset change plain preferences and refuse the rest",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-set-")));
