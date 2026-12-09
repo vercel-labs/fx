@@ -3,6 +3,7 @@ import { existsSync, type FSWatcher, mkdirSync, mkdtempSync, readFileSync, realp
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -51,8 +52,13 @@ type SlowTerminal = {
   delayMs?: number;
   // Only the cursor answers are late; keys and pastes reach fx at once.
   answersOnly?: boolean;
-  // Gets the line "answer" each time the terminal answers a cursor query.
+  // Gets the line "answer" each time the terminal answers a cursor query, and "burst" when `burst` goes.
   log?: string;
+  // Bytes, as hex, the terminal sends in one write with its answers to fx's
+  // launch queries, held until it answers the device attributes query.
+  burst?: string;
+  // Once fx wrote the bytes `typeAfter[0]` (hex), the terminal sends the bytes `typeAfter[1]` (hex), on their own.
+  typeAfter?: [string, string];
 };
 
 // The shell prints the marker, then starts fx through the slow terminal.
@@ -60,6 +66,8 @@ function slowLaunch(args: string, terminal: SlowTerminal = {}): string {
   const options = [
     `--delay-ms ${terminal.delayMs ?? ANSWER_DELAY_MS}`,
     ...(terminal.answersOnly ? ["--answers-only"] : []),
+    ...(terminal.burst ? [`--burst ${terminal.burst}`] : []),
+    ...(terminal.typeAfter ? [`--type-after ${terminal.typeAfter[0]} ${terminal.typeAfter[1]}`] : []),
     ...(terminal.log ? [`--log ${shellQuote(terminal.log)}`] : []),
   ].join(" ");
   const launch = `printf '${MARKER}\\n'; exec python3 ${shellQuote(SLOWTTY)} ${options} -- ${shellQuote(FX_BIN)}${args}`;
@@ -94,6 +102,39 @@ function promptsSent(gateway: ReturnType<typeof startFakeGateway>): string[] {
 
 function hexBytes(text: string): string[] {
   return [...Buffer.from(text, "utf8")].map((byte) => byte.toString(16).padStart(2, "0"));
+}
+
+const PASTE_SUFFIX_DROPPED = "Input that arrived right after the paste was ignored.";
+
+// Starts fx on a terminal that sends `burst`, a paste a person made while fx
+// started, in one write with its answers to fx's launch queries, so fx's theme
+// probe reads them together. Returns once that write went: the terminal logs
+// it right after the answer, so the log's content is read, not its change
+// events, which can run two writes into one.
+async function launchWithBurst(root: string, gateway: ReturnType<typeof startFakeGateway>, burst: string, typeAfter?: [string, string]) {
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const stderrPath = join(root, "stderr.log");
+  const log = join(root, "terminal.log");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(stderrPath, "");
+  const session = await TmuxSession.create({
+    cmd: slowLaunch("", { delayMs: 0, burst: hexBytes(burst).join(""), typeAfter: typeAfter && [hexBytes(typeAfter[0]).join(""), hexBytes(typeAfter[1]).join("")], log }),
+    cwd: workspace,
+    env: gatewayEnv(home, gateway),
+    stderrPath,
+    width: 100,
+    height: 40,
+    startupWaitMs: 0,
+  });
+  const sent = await waitForCondition(() => existsSync(log) && readFileSync(log, "utf8").includes("burst"), TIMEOUT);
+  if (!sent) {
+    const pane = await session.capturePane();
+    await session.kill();
+    throw new Error(`the terminal never sent its burst; log: ${existsSync(log) ? readFileSync(log, "utf8") : "none"}\n${pane}`);
+  }
+  return { session, stderrPath };
 }
 
 describe("a terminal that answers fx's launch cursor query late", () => {
@@ -261,6 +302,54 @@ describe("a terminal that answers fx's launch cursor query late", () => {
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
         terminal.close();
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "keys typed after a paste that came in one burst with the terminal's answers arrive",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-burst-paste-")));
+      const gateway = startFakeGateway([fakeGatewayFinalText("BURST_PASTE_ANSWER")]);
+      let session: TmuxSession | null = null;
+      try {
+        // Typed once fx asks for the color scheme, right after its theme probe read the burst, while fx still starts:
+        // a delivery of its own, not part of the paste's, which waits in the terminal for the input loop.
+        const launched = await launchWithBurst(root, gateway, "\x1b[200~PASTE_A\x1b[201~", ["\x1b[?996n", "world"]);
+        session = launched.session;
+        const pane = await session.waitForPane((p) => p.includes("PASTE_Aworld") || p.includes(PASTE_SUFFIX_DROPPED), TIMEOUT);
+        expect(pane).not.toContain(PASTE_SUFFIX_DROPPED);
+        await session.sendKeys("Enter");
+        await session.waitForText("BURST_PASTE_ANSWER", TIMEOUT);
+        expect(promptsSent(gateway)[0]!.slice(0, "PASTE_Aworld".length)).toBe("PASTE_Aworld");
+        expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "bytes in the same write as a paste's end are still dropped when the paste came in one burst with the terminal's answers",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-burst-suffix-")));
+      const gateway = startFakeGateway([]);
+      let session: TmuxSession | null = null;
+      try {
+        const launched = await launchWithBurst(root, gateway, "\x1b[200~SAFE\x1b[201~EVIL");
+        session = launched.session;
+        const pane = await session.waitForPane((p) => p.includes(PASTE_SUFFIX_DROPPED), TIMEOUT);
+        expect(pane).toMatch(/┃ SAFE\s*$/m);
+        expect(pane).not.toContain("SAFEEVIL");
+        expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
+      } finally {
         if (session) await session.kill();
         gateway.stop();
         rmSync(root, { recursive: true, force: true });
