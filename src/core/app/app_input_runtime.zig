@@ -5208,7 +5208,7 @@ const RoutingFakeApp = struct {
         self.usage_reload_count += 1;
     }
 
-    pub fn isCurrentFileCompletion(self: *RoutingFakeApp, _: []const u8, _: []const u8, kind: file_index.CandidateKind) bool {
+    pub fn isCurrentFileCompletion(self: *RoutingFakeApp, _: bool, _: []const u8, kind: file_index.CandidateKind) bool {
         self.validated_file_completion_kind = kind;
         return self.file_completion_current and
             (self.expected_file_completion_kind == null or self.expected_file_completion_kind.? == kind);

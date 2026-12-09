@@ -890,10 +890,7 @@ pub fn Runtime(comptime App: type) type {
             const file_anchor = if (file_query) |fq| fq.at_offset else 0;
             const file_selection = if (file_view.receipt) |receipt| receipt.selected else null;
             const file_status: ?[]const u8 = switch (file_view.status) {
-                .unavailable => if (app.input_runtime.picker.file_completion.indexed)
-                    "Files unavailable. tab to retry; esc to dismiss."
-                else
-                    "Directory unavailable. tab to retry; esc to dismiss.",
+                .unavailable => app.input_runtime.picker.file_completion.unavailableNotice(),
                 .stale => "Selection unavailable. navigate to choose; tab to retry.",
                 .loading, .ready, .empty => null,
             };
