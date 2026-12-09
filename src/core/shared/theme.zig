@@ -351,6 +351,11 @@ pub const max_restorable_open_bytes: usize = 24;
 /// three-value color, two for a palette color.
 const max_added_zeros: usize = 2;
 
+/// The longest escape a loaded theme gives a slot: bold, italic, and a
+/// truecolor foreground and background (`slotEscape`), with the most zeros
+/// `zeroPaddedEscape` adds.
+pub const max_slot_escape_bytes: usize = "\x1b[1;3;38;2;255;255;255;48;2;255;255;255m".len + max_added_zeros;
+
 /// Gives every escape slot a loaded theme sets its own bytes. Theme files
 /// often use one color for several slots, and the transcript keeps text as
 /// drawn bytes, so a light/dark flip could not tell which slot drew a color

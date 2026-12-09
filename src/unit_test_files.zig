@@ -41,7 +41,7 @@ test {
     _ = @import("core/agent/presentation/code_highlight.zig");
     _ = @import("core/agent/presentation/code_highlight_languages.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
-    _ = @import("core/agent/presentation/unicode_classes.zig");
+    _ = @import("core/shared/unicode_classes.zig");
     _ = @import("core/agent/question_answer.zig");
     _ = @import("core/agent/question_prompt.zig");
     _ = @import("core/agent/runtime/agent.zig");
@@ -424,6 +424,8 @@ test {
     _ = @import("core/profiles/started_with.zig");
     _ = @import("core/quiesce/quiesce.zig");
     _ = @import("core/recovery/recovery.zig");
+    _ = @import("core/regex/regex.zig");
+    _ = @import("core/regex/regex_fuzz.zig");
     _ = @import("core/rex_rename/answers.zig");
     _ = @import("core/rex_rename/gate.zig");
     _ = @import("core/rex_rename/plan.zig");

@@ -155,6 +155,29 @@
 # "a wait that starts as a subagent's work ends with nothing to report still
 # returns" in tests/e2e/gateway-stream-lifecycle.test.ts hold fx in the gap.
 #
+# The TurnStop configs:
+#
+# TurnStop models a parent's stop of a subagent's work on the child's own
+# agent, whose one worker runs that work's turn among the person's turns and
+# its own child's reports (stopHostedTurn, hostedPromptNamed and
+# hostedTurnBegins in managed_owner.zig, stopTurnWorkLocked in tool_host.zig,
+# and stopTurnById in src/core/agent/worker_runtime.zig), and the "Cancelled"
+# the child's screen says for a cancel (finishCancelNotice in
+# src/core/app/app_worker_runtime.zig, Session.watchCancelSynced).
+# turn-stop.cfg is the design and must pass. Each turn-stop-mutation-*.cfg
+# plants one defect, and the rule it names must catch it:
+#
+#   counted          fx in #4922: a stop latches "the next turn" by a count
+#                    of turns begun, which a failed start leaves armed      StopOnlyItsTurn
+#   counted-skips    the same: a turn queued ahead moves the count, so the
+#                    stop cancels it and the work's own turn runs           StopReachesItsTurn
+#   unlabeled-mark   fx in #4922: one synced flag, so a later turn's mark
+#                    settles an earlier turn whose end failed to save        ShownCancelKept
+#
+# No trace driver runs fx along it: the tests that name it in
+# managed_owner.zig, tool_host.zig, worker_runtime.zig and
+# app_worker_runtime.zig hold fx at each step.
+#
 # The ParentApproval configs:
 #
 # ParentApproval models a subagent's approval request reaching main and main
@@ -286,6 +309,10 @@ QuietRelay quiet-relay-mutation-relay-after-close NoRelayAfterClose
 QuietRelay quiet-relay-mutation-silent-drop EveryCrossingAccounted
 QuietRelay quiet-relay-mutation-no-cap MailboxBounded
 QuietRelay quiet-relay-mutation-check-first NoSleepOnMail
+TurnStop turn-stop -
+TurnStop turn-stop-mutation-counted StopOnlyItsTurn
+TurnStop turn-stop-mutation-counted-skips StopReachesItsTurn
+TurnStop turn-stop-mutation-unlabeled-mark ShownCancelKept
 WaitNudge wait-nudge -
 WaitNudge wait-nudge-today deadlock
 WaitNudge wait-nudge-mutation-check-first deadlock

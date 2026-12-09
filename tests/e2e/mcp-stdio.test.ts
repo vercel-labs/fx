@@ -1131,6 +1131,38 @@ describe("modern MCP stdio compatibility", () => {
     40_000,
   );
 
+  test.skipIf(process.platform === "win32" || !tmuxAvailable())(
+    "Ctrl+O over /mcp gives the frame back to the menu, and Esc then closes the menu",
+    async () => {
+      const root = createRoot("ctrl-o-menu", MODERN_FIXTURE);
+      cleanupRoot = root.root;
+      gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      const env = { ...fixtureEnv(root, gateway), FX_TRACE_SCOPES: "mcp,full_transcript" };
+      const trace = () => (existsSync(root.traceLogPath) ? readFileSync(root.traceLogPath, "utf8") : "");
+      tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, env });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText(/fixture +ready · 1 tool +profile/, 10_000);
+
+      await tui.sendKeys("C-o");
+      // Ctrl+O opens the full transcript, and the next frame closes it again for the menu.
+      await tui.waitForPane(
+        (pane) =>
+          trace().includes("depth_transition from=inline to=full") &&
+          trace().includes("close_full_transcript") &&
+          /fixture +ready · 1 tool +profile/.test(pane) &&
+          !pane.includes("pgup/pgdn scroll"),
+        10_000,
+      );
+
+      // The transcript is gone, so Esc closes the menu itself.
+      await tui.sendKeys("Escape");
+      await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("pgup/pgdn scroll"), 5_000);
+      await tui.waitForComposer(5_000);
+    },
+    40_000,
+  );
+
   for (const matchingPath of [false, true]) {
     test.skipIf(process.platform === "win32" || !tmuxAvailable())(
       `MCP slash add preserves scoped arguments with ${matchingPath ? "a matching" : "no matching"} local path`,

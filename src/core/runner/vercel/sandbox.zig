@@ -356,7 +356,7 @@ pub fn cannotOpen(alloc: Allocator, response: transport.Response) bool {
 }
 
 /// The 400 body is not masked, so it is parsed on the wiped scratch arena (R4.8).
-fn namesCannotOpen(_: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!bool {
+fn namesCannotOpen(scratch: Allocator, bytes: []const u8) reply.ParseError!bool {
     const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     const error_object = try reply.objectOf(object.get("error") orelse return false);
     const stderr = switch (error_object.get("stderr") orelse return false) {
@@ -618,12 +618,13 @@ fn commandLine(ctx: *Context, step: []const u8, bytes: []const u8) Error!Line {
 }
 
 /// One line of a command's stream: an output chunk, the exit code, or a command line
-/// that has not finished. Outside bytes, so every field is checked. The result is on `arena`.
+/// that has not finished. Outside bytes, so every field is checked. A setup command's
+/// output is read from stdout only, so a stderr chunk keeps no data. The result is on `arena`.
 fn parseLine(arena: Allocator, bytes: []const u8) reply.ParseError!Line {
     return reply.parseWiped(Line, arena, bytes, lineOf);
 }
 
-fn lineOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!Line {
+fn lineOf(scratch: Allocator, bytes: []const u8) reply.ParseError!Line {
     const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     if (object.get("command")) |command_value| {
         const command = try reply.objectOf(command_value);
@@ -637,11 +638,14 @@ fn lineOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseEr
         .string => |text| text,
         else => return error.BadReply,
     };
+    const is_stdout = std.mem.eql(u8, name, "stdout");
+    if (!is_stdout and !std.mem.eql(u8, name, "stderr")) return error.BadReply;
     const data = switch (object.get("data") orelse return error.BadReply) {
         .string => |text| text,
         else => return error.BadReply,
     };
-    return .{ .output = .{ .stream = try arena.dupe(u8, name), .data = try arena.dupe(u8, data) } };
+    if (is_stdout) return .{ .output = .{ .stream = "stdout", .data = data } };
+    return .{ .output = .{ .stream = "stderr", .data = "" } };
 }
 
 fn createSandbox(ctx: *Context) Error!State {
@@ -734,11 +738,11 @@ fn errorMessage(alloc: Allocator, body: []const u8) Allocator.Error![]const u8 {
     return reply.parseWiped([]const u8, alloc, body, messageOf) catch |err| detailFallback(err);
 }
 
-fn messageOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError![]const u8 {
+fn messageOf(scratch: Allocator, bytes: []const u8) reply.ParseError![]const u8 {
     const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     const error_value = object.get("error") orelse return no_detail;
     const error_object = try reply.objectOf(error_value);
-    return reply.requiredText(arena, error_object.get("message"), max_detail_bytes);
+    return reply.requiredText(scratch, error_object.get("message"), max_detail_bytes);
 }
 
 fn detailFallback(err: reply.ParseError) Allocator.Error![]const u8 {
@@ -767,16 +771,16 @@ const Parsed = union(enum) {
     bad: reply.Problem,
 };
 
-fn sandboxOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!Parsed {
+fn sandboxOf(scratch: Allocator, bytes: []const u8) reply.ParseError!Parsed {
     var problem: reply.Problem = .{};
-    const answer = readSandbox(arena, scratch, bytes, &problem) catch |err| switch (err) {
+    const answer = readSandbox(scratch, bytes, &problem) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadReply => return .{ .bad = problem },
     };
     return .{ .answer = answer };
 }
 
-fn readSandbox(arena: Allocator, scratch: Allocator, bytes: []const u8, problem: *reply.Problem) reply.ParseError!Answer {
+fn readSandbox(scratch: Allocator, bytes: []const u8, problem: *reply.Problem) reply.ParseError!Answer {
     const root = try reply.rootOf(scratch, bytes, problem);
     const sandbox = try reply.objectField(root.get("sandbox"), "sandbox", problem);
     var answer: Answer = .{
@@ -787,7 +791,7 @@ fn readSandbox(arena: Allocator, scratch: Allocator, bytes: []const u8, problem:
     if (sandbox.get("expiresAt")) |value| answer.expires_at_ms = try reply.integerField(value, "sandbox.expiresAt", problem);
     if (root.get("session")) |session_value| {
         const session = try reply.objectField(session_value, "session", problem);
-        answer.session_id = try api.idField(arena, session.get("id"), "session.id", api.max_id_bytes, problem);
+        answer.session_id = try api.idField(scratch, session.get("id"), "session.id", api.max_id_bytes, problem);
         if (answer.expires_at_ms == null) {
             const started = try reply.integerField(session.get("startedAt"), "session.startedAt", problem);
             const timeout = try reply.integerField(session.get("timeout"), "session.timeout", problem);
@@ -3159,6 +3163,55 @@ test "a refusal whose message quotes the token leaves no decoded copy in the are
     try std.testing.expectEqual(error.Refused, refused);
     try std.testing.expect(masked);
     try scan.expectWiped();
+}
+
+test "a setup command line with an unknown stream, or stderr data, that quotes the token leaves no copy in the arena (V4, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    inline for (.{ transport.test_token, escaped_token }) |token| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+        var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+        const arena = arena_state.allocator();
+        const unknown = parseLine(arena, "{\"stream\":\"invalid token " ++ token ++ "\",\"data\":\"\"}");
+        const stderr_line = parseLine(arena, "{\"stream\":\"stderr\",\"data\":\"invalid token " ++ token ++ "\"}");
+        const refused_unknown = if (unknown) |_| false else |err| err == error.BadReply;
+        const kept_no_stderr = if (stderr_line) |line|
+            line == .output and std.mem.eql(u8, "stderr", line.output.stream) and line.output.data.len == 0
+        else |_|
+            false;
+        arena_state.deinit();
+
+        try scan.expectWiped();
+        try std.testing.expect(refused_unknown);
+        try std.testing.expect(kept_no_stderr);
+    }
+}
+
+test "a sandbox answer refused for a later session field leaves no copy of the session id in the arena, and names that field (V3, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    const Case = struct { tail: []const u8, field: []const u8, reason: reply.Problem.Reason };
+    const cases = [_]Case{
+        .{ .tail = ",\"startedAt\":\"1\",\"timeout\":1}}", .field = "session.startedAt", .reason = .not_integer },
+        .{ .tail = ",\"startedAt\":1}}", .field = "session.timeout", .reason = .missing },
+        .{ .tail = ",\"startedAt\":9223372036854775807,\"timeout\":10}}", .field = "session.timeout", .reason = .out_of_range },
+    };
+    inline for (.{ transport.test_token, escaped_token }) |token| {
+        for (cases) |case| {
+            var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+            var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+            const arena = arena_state.allocator();
+            const bytes = try std.mem.concat(std.testing.allocator, u8, &.{ "{\"sandbox\":{\"vcpus\":4},\"session\":{\"id\":\"invalid token " ++ token ++ "\"", case.tail });
+            defer std.testing.allocator.free(bytes);
+            var problem: reply.Problem = .{};
+            const answer = parseSandbox(arena, bytes, &problem);
+            const refused = if (answer) |_| false else |err| err == error.BadReply;
+            arena_state.deinit();
+
+            try scan.expectWiped();
+            try std.testing.expect(refused);
+            try std.testing.expectEqualStrings(case.field, problem.field);
+            try std.testing.expectEqual(case.reason, problem.reason);
+        }
+    }
 }
 
 test "every field a sandbox answer, a command line or a refusal gives stays readable after its parse is wiped (R4.8)" {

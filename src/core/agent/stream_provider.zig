@@ -28,6 +28,8 @@ pub const ToolStartCallback = *const fn (
     label_value: ?[]const u8,
     arguments_json: ?[]const u8,
 ) void;
+/// A provider-run call with its final result, borrowed for the call only.
+pub const ProviderToolResultCallback = *const fn (ctx: *anyopaque, call: types.ToolCall) void;
 
 pub const Event = union(enum) {
     content_delta: []const u8,
@@ -47,6 +49,10 @@ pub const Event = union(enum) {
         id: []const u8,
         arguments: []const u8,
     },
+    /// A call the provider ran whose final result streamed in, while the
+    /// reply may still stream text after it. Borrowed only for synchronous
+    /// event delivery.
+    provider_tool_result: types.ToolCall,
 };
 
 pub const EventSink = struct {
@@ -84,6 +90,10 @@ pub const EventSink = struct {
         arguments_json: ?[]const u8,
     ) void {
         fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json } });
+    }
+
+    pub fn onProviderToolResult(context: *anyopaque, call: types.ToolCall) void {
+        fromContext(context).emit(.{ .provider_tool_result = call });
     }
 
     fn fromContext(context: *anyopaque) *EventSink {

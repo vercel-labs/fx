@@ -821,8 +821,23 @@ const commandsMatching = (ctx: TaskContext, script: string) => {
   return used(ctx, "shell").filter((s) => runs.test(String(s.input?.command ?? "")) && !s.error);
 };
 
-function killPort(port: number): void {
-  spawnSync("sh", ["-c", `lsof -ti tcp:${port} | xargs kill 2>/dev/null`], { stdio: "ignore" });
+/// Ends the processes that listen on tcp `port`, as a task's cleanup. lsof
+/// exits 1 when no process uses the port. A run that timed out, also one
+/// that exited 1 on its deadline's SIGTERM, that a signal ended, or that
+/// failed any other way throws, so a server left running is not read as
+/// ended (RULES.md R2.3). A process that is gone before its kill is not an
+/// error, as before.
+export function killPort(port: number, timeoutMs = 10_000): void {
+  const label = `lsof -ti tcp:${port}`;
+  const run = spawnSync("lsof", ["-ti", `tcp:${port}`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs });
+  const code = (run.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ETIMEDOUT" || run.signal) throw new Error(`${label} did not answer: ${code ?? `ended by ${run.signal}`}`, { cause: run.error });
+  if (code || (run.status !== 0 && run.status !== 1)) throw new Error(`${label} failed: ${code ?? `exit status ${run.status}`}`, { cause: run.error });
+  for (const pid of run.stdout.split(/\s+/).filter(Boolean)) {
+    try {
+      process.kill(Number(pid));
+    } catch {}
+  }
 }
 
 const shellCommands = (ctx: TaskContext) => used(ctx, "shell").map((s) => String(s.input?.command ?? "").trim());
