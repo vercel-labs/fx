@@ -10995,6 +10995,72 @@ test "light to dark theme retint preserves retention with equal-width tokens" {
     );
 }
 
+/// The grid a transcript shows for a hint line and a reply that `markdown`
+/// renders to, both drawn in `drawn_in`, after a live switch to `shown_in`.
+/// With the two themes the same, it is the grid as drawn. Caller owns it.
+fn gridAfterLiveSwitch(alloc: Allocator, drawn_in: shared_theme.Theme, shown_in: shared_theme.Theme, markdown: []const u8) !vt_emulator.Grid {
+    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+    ui_render.applyTheme(drawn_in, null);
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    try processor.push(alloc, markdown, &reply);
+    try processor.flush(alloc, &reply);
+    const hint = try std.mem.concat(alloc, u8, &.{ drawn_in.hint_style, "hint words", shared_theme.closingFor(drawn_in.hint_style), " after\n" });
+    defer alloc.free(hint);
+
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(48, 12, 8),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try runtime.enableShadowVt(alloc);
+    var metrics: Metrics = .{};
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, hint, .subagent_status);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, reply.items);
+    ui_render.applyTheme(shown_in, null);
+    try runtime.retintEntriesForTheme(alloc, drawn_in, shown_in);
+
+    var source = try runtime.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    const fed = try std.mem.replaceOwned(u8, alloc, source.bytes, "\n", "\r\n");
+    defer alloc.free(fed);
+    var grid = try vt_emulator.Grid.init(alloc, 48, 12);
+    errdefer grid.deinit();
+    try grid.feed(fed);
+    return grid;
+}
+
+test "a live switch from off keeps the close after each span, so the text after it keeps the default color" {
+    // From FXC-3641: `off` gave its first `39` slot the bytes of the
+    // foreground close, `ESC[39m`, so the switch's map rewrote the close
+    // after every span into the new theme's hint color.
+    const alloc = std.testing.allocator;
+    const previous = shared_theme.current();
+    defer ui_render.applyTheme(previous, null);
+    const markdown = "## Head one two\n\ntext `code a b` words\n";
+
+    var switched = try gridAfterLiveSwitch(alloc, shared_theme.off(false), shared_theme.fx_dark, markdown);
+    defer switched.deinit();
+    var drawn = try gridAfterLiveSwitch(alloc, shared_theme.fx_dark, shared_theme.fx_dark, markdown);
+    defer drawn.deinit();
+
+    var row: u16 = 1;
+    while (row <= 12) : (row += 1) {
+        var col: u16 = 1;
+        while (col <= 48) : (col += 1) {
+            const got = switched.cellAt(row, col).?;
+            const want = drawn.cellAt(row, col).?;
+            errdefer std.debug.print("row {d} col {d} '{u}': fg {any}, want '{u}' fg {any}\n", .{ row, col, got.codepoint, got.style.fg, want.codepoint, want.style.fg });
+            try std.testing.expectEqual(want.codepoint, got.codepoint);
+            try std.testing.expect(got.style.fg.eql(want.style.fg));
+            try std.testing.expect(got.style.bg.eql(want.style.bg));
+            try std.testing.expect(std.meta.eql(got.style.flags, want.style.flags));
+        }
+    }
+}
+
 fn checkThemeRetintAllocationFailures(alloc: Allocator) !void {
     var runtime = TranscriptRuntime{
         .layout = transcriptTestLayout(48, 12, 8),
