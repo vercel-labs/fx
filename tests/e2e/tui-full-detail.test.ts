@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onlySessionId } from "./saved-sessions";
+import { processAlive } from "./process-alive";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { stdoutFrames } from "./render-lab/tape";
 
@@ -674,6 +675,55 @@ describe("Ctrl+O full detail", () => {
     } finally {
       await session?.kill();
       env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("a message sent while a configured provider's request waits survives a kill and goes with the resumed request", async () => {
+    let sends = 0;
+    const reply = (body: any) => {
+      sends += 1;
+      if (sends === 1) {
+        return new Response(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "slow down" } }), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "20" },
+        });
+      }
+      const chunks = [
+        { id: "chatcmpl-KILL1", model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: "RESUMED_WITH_THE_MESSAGE" }, finish_reason: null }] },
+        { id: "chatcmpl-KILL1", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      ];
+      return new Response(chunks.map((value) => `data: ${JSON.stringify(value)}\n\n`).join("") + "data: [DONE]\n\n", {
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+    const f = createConfiguredProviderFixture(reply);
+    // How many times the session's saved files hold `text`.
+    const savedCopies = (text: string) =>
+      readdirSync(join(f.home, ".fx", "sessions"), { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .reduce((count, entry) => count + readFileSync(join(entry.parentPath, entry.name), "utf8").split(text).length - 1, 0);
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), f.workspace, f.env);
+      await session.sendText("Try the limited local route");
+      await session.waitForText("Rate limited · retrying in", TIMEOUT);
+      await session.sendText("STEER_BEFORE_KILL");
+      // The message joins the waiting request, and the turn is saved with it:
+      // the queued input is one copy, and the turn's save is another.
+      await session.waitForPane(() => savedCopies("STEER_BEFORE_KILL") >= 2, TIMEOUT);
+      expect(f.requests).toHaveLength(1);
+      const pid = session.processPid();
+      process.kill(pid, "SIGKILL");
+      await session.waitForPane(() => !processAlive(pid), TIMEOUT);
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(f.home)}`, f.workspace, f.env);
+      await session.waitForText("RESUMED_WITH_THE_MESSAGE", TIMEOUT);
+      const resent = JSON.stringify(f.requests[f.requests.length - 1]!.body);
+      expect(resent.split("STEER_BEFORE_KILL")).toHaveLength(2);
+      expect(await session.captureFullScrollback()).not.toContain("was not delivered");
+    } finally {
+      await session?.kill();
+      f.close();
     }
   }, 120_000);
 
