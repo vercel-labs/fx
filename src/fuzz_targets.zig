@@ -64,6 +64,7 @@ test {
     _ = @import("core/tooling/toolbox.zig");
     _ = @import("core/tooling/tool_presentation.zig");
     _ = @import("core/tooling/tool_mcp_registry.zig");
+    _ = @import("core/mcp/tool_names.zig");
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
     _ = @import("core/mcp/tool_words.zig");

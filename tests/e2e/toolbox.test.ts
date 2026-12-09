@@ -1017,3 +1017,242 @@ describe("toolbox", () => {
     expect(JSON.stringify(body(raws[2]!).prompt).split(TOOLBOX_CHANGE_NOTE).length - 1).toBe(1);
   }, 120_000);
 });
+
+// fx names an MCP tool `mcp_<server>_<tool>` only when that name needs no
+// change and no other configured server's name overlaps the server's, and
+// otherwise by the start of that name and a hash of the server and the tool,
+// so a name means one tool, or none, whatever order fx sees tools in. An fx
+// before that cut the name at 64 bytes and gave a name another tool had a
+// number, in the order it saw them, so after a resume a name the model held
+// for one tool could run another.
+describe("MCP tool names", () => {
+  const LISTED_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+  const LONG_SERVER = "alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx";
+  // The name an older fx gave the first tool it saw of LONG_SERVER.
+  const OLDER_FIRST = `mcp_${LONG_SERVER}`.slice(0, 64);
+  const NOT_AVAILABLE = (name: string) => `No tool named ${name} is in the toolbox. Use toolbox search to find it.`;
+
+  type Listed = { root: string; home: string; workspace: string; servers: string[] };
+
+  function listedRoot(servers: string[], settings: Record<string, unknown> = {}): Listed {
+    const root = realpathSync(mkdtempSync(join("/tmp", "fx-toolbox-names-")));
+    cleanupRoots.push(root);
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
+    const listed = { root, home, workspace, servers: [] as string[] };
+    for (const server of servers) addServer(listed, server, []);
+    return listed;
+  }
+
+  function serverFiles(listed: Listed, server: string) {
+    const index = listed.servers.indexOf(server);
+    return { tools: join(listed.root, `tools-${index}.json`), calls: join(listed.root, `calls-${index}.jsonl`) };
+  }
+
+  // Configures `server` in the profile, serving `tools`.
+  function addServer(listed: Listed, server: string, tools: string[]) {
+    listed.servers.push(server);
+    const files = serverFiles(listed, server);
+    writeFileSync(files.tools, JSON.stringify(tools));
+    const mcp = Object.fromEntries(listed.servers.map((name) => {
+      const own = serverFiles(listed, name);
+      return [name, { type: "local", command: [process.execPath, LISTED_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: own.tools, FX_MCP_CALL_LOG: own.calls } }];
+    }));
+    writeFileSync(join(listed.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
+  }
+
+  function serve(listed: Listed, server: string, tools: string[]) {
+    writeFileSync(serverFiles(listed, server).tools, JSON.stringify(tools));
+  }
+
+  function calledTools(listed: Listed, server: string): string[] {
+    const path = serverFiles(listed, server).calls;
+    if (!existsSync(path)) return [];
+    return readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => String(JSON.parse(line).tool));
+  }
+
+  // The name a server-wide search gave each tool, by the tool's own name,
+  // which the fixture's description holds. Each run gives its calls ids of
+  // their own: fx renames an id a session already holds.
+  function searchedNames(request: Body, callId: string): Record<string, string> {
+    const page = JSON.parse(resultValue(request, callId)) as { mcp_tools: Array<{ name: string; description: string }> };
+    return Object.fromEntries(page.mcp_tools.map((row) => [/^The (.+) tool of the listed-tools fixture$/.exec(row.description)![1]!, row.name]));
+  }
+
+  async function askIn(listed: Listed, steps: unknown[], args: string[], mode = "auto") {
+    gateway = start(steps);
+    const result = await runFx(["ask", "--json", ...args], {
+      cwd: listed.workspace,
+      env: { ...env({ root: listed.root, home: listed.home, workspace: listed.workspace, wireLogPath: "" }, gateway), FX_PERMISSION_MODE: mode },
+      timeoutMs: 60_000,
+    });
+    const active = gateway;
+    gateway = null;
+    active.stop();
+    return { result, requests: modelRequests(active).map(body) };
+  }
+
+  test("after a resume that lists a long server's tools in another order, the name alpha had never reaches beta, and an older fx's name for it is refused", async () => {
+    const listed = listedRoot([LONG_SERVER]);
+    serve(listed, LONG_SERVER, ["alpha", "beta"]);
+    let names: Record<string, string> = {};
+    const first = await askIn(listed, [
+      fakeGatewayToolCall("list", "toolbox", { search: "", server: LONG_SERVER }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list");
+        return fakeGatewayToolCall("run_alpha", "toolbox", { run: names.alpha, arguments: { text: "first run" } });
+      },
+      fakeGatewayFinalText("FIRST_DONE"),
+    ], ["Run alpha."]);
+    expect(first.result.code).toBe(0);
+    const session = JSON.parse(first.result.stdout).session_id as string;
+    expect(names.alpha!.length).toBeLessThanOrEqual(64);
+    expect(calledTools(listed, LONG_SERVER)).toEqual(["alpha"]);
+
+    // The server lists its tools the other way round now. A search that
+    // matches nothing loads the list without showing the model any name.
+    serve(listed, LONG_SERVER, ["beta", "alpha"]);
+    const second = await askIn(listed, [
+      fakeGatewayToolCall("load", "toolbox", { search: "gamma", server: LONG_SERVER }),
+      fakeGatewayToolCall("run_again", "toolbox", { run: names.alpha, arguments: { text: "meant for alpha" } }),
+      fakeGatewayToolCall("run_older", "toolbox", { run: OLDER_FIRST, arguments: { text: "meant for alpha" } }),
+      fakeGatewayFinalText("SECOND_DONE"),
+    ], ["--resume", session, "Run alpha again."]);
+    expect(second.result.code).toBe(0);
+    const last = second.requests.at(-1)!;
+    expect(resultValue(last, "run_again")).toContain("RAN_alpha");
+    expect(resultValue(last, "run_older")).toContain(NOT_AVAILABLE(OLDER_FIRST));
+    expect(calledTools(listed, LONG_SERVER)).toEqual(["alpha", "alpha"]);
+  }, 120_000);
+
+  test("an allow rule for an older fx's name of alpha lets nothing run after the tools change order, and fx permissions warns about it", async () => {
+    const listed = listedRoot([LONG_SERVER], { permission: { [OLDER_FIRST]: "allow" } });
+    serve(listed, LONG_SERVER, ["alpha", "beta"]);
+    let names: Record<string, string> = {};
+    const first = await askIn(listed, [
+      fakeGatewayToolCall("list", "toolbox", { search: "", server: LONG_SERVER }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list");
+        return fakeGatewayFinalText("FIRST_DONE");
+      },
+    ], ["List the tools."], "ask");
+    expect(first.result.code).toBe(0);
+    const session = JSON.parse(first.result.stdout).session_id as string;
+
+    serve(listed, LONG_SERVER, ["beta", "alpha"]);
+    const second = await askIn(listed, [
+      fakeGatewayToolCall("load", "toolbox", { search: "gamma", server: LONG_SERVER }),
+      fakeGatewayToolCall("run_older", "toolbox", { run: OLDER_FIRST, arguments: { text: "meant for alpha" } }),
+      fakeGatewayToolCall("run_beta", "toolbox", { run: names.beta, arguments: { text: "not allowed" } }),
+      fakeGatewayFinalText("SECOND_DONE"),
+    ], ["--resume", session, "Run the tools."], "ask");
+    // The rule covers neither name: the older one is no tool's, and beta's
+    // own needs an answer that a run with no terminal can't give.
+    expect(second.result.code).toBe(1);
+    expect(JSON.parse(second.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    expect(second.result.stderr).toContain(`fx ask: blocked action: Using ${LONG_SERVER[0]!.toUpperCase()}${LONG_SERVER.slice(1)} to beta\n`);
+    expect(resultValue(second.requests.at(-1)!, "run_older")).toContain(NOT_AVAILABLE(OLDER_FIRST));
+    expect(calledTools(listed, LONG_SERVER)).toEqual([]);
+
+    const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(shown.code).toBe(0);
+    expect(shown.stdout).toContain(` - allow ${OLDER_FIRST} -> *\n`);
+    expect(shown.stdout).toContain(
+      `[permissions] warning: the rule allow ${OLDER_FIRST} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, the tool has another name now and this rule no longer covers it. Add the rule again with the tool's new name.\n`,
+    );
+  }, 120_000);
+
+  test("get_item keeps its name across a resume after get.item is added, and that name never reaches get.item", async () => {
+    const listed = listedRoot(["fixture"]);
+    serve(listed, "fixture", ["get_item"]);
+    let names: Record<string, string> = {};
+    const first = await askIn(listed, [
+      fakeGatewayToolCall("list", "toolbox", { search: "", server: "fixture" }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list");
+        return fakeGatewayToolCall("run_item", "toolbox", { run: names.get_item, arguments: { text: "first run" } });
+      },
+      fakeGatewayFinalText("FIRST_DONE"),
+    ], ["Get the item."]);
+    expect(first.result.code).toBe(0);
+    expect(names.get_item).toBe("mcp_fixture_get_item");
+    const session = JSON.parse(first.result.stdout).session_id as string;
+
+    // get.item spells the same plain name, and the server lists it first.
+    serve(listed, "fixture", ["get.item", "get_item"]);
+    const second = await askIn(listed, [
+      fakeGatewayToolCall("list_again", "toolbox", { search: "", server: "fixture" }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list_again");
+        return fakeGatewayToolCall("run_again", "toolbox", { run: "mcp_fixture_get_item", arguments: { text: "meant for get_item" } });
+      },
+      fakeGatewayFinalText("SECOND_DONE"),
+    ], ["--resume", session, "Get the item again."]);
+    expect(second.result.code).toBe(0);
+    expect(names.get_item).toBe("mcp_fixture_get_item");
+    expect(names["get.item"]).toMatch(/^mcp_fixture_get_item_[0-9a-f]{8}$/);
+    expect(resultValue(second.requests.at(-1)!, "run_again")).toContain("RAN_get_item");
+    expect(calledTools(listed, "fixture")).toEqual(["get_item", "get_item"]);
+  }, 120_000);
+
+  test("servers a and a_b give a's b_c and a_b's c two hashed names in either order, and neither reaches the other's tool", async () => {
+    const listed = listedRoot(["a", "a_b"]);
+    serve(listed, "a", ["b_c"]);
+    serve(listed, "a_b", ["c"]);
+    const seen: Array<{ a: string; a_b: string }> = [];
+    for (const [index, order] of ([["a", "a_b"], ["a_b", "a"]] as const).entries()) {
+      const got: Record<string, Record<string, string>> = {};
+      const run = await askIn(listed, [
+        fakeGatewayToolCall(`list_0_${index}`, "toolbox", { search: "", server: order[0] }),
+        (raw: string) => {
+          got[order[0]] = searchedNames(body(raw), `list_0_${index}`);
+          return fakeGatewayToolCall(`list_1_${index}`, "toolbox", { search: "", server: order[1] });
+        },
+        (raw: string) => {
+          got[order[1]] = searchedNames(body(raw), `list_1_${index}`);
+          return fakeGatewayToolCall(`run_a_${index}`, "toolbox", { run: got.a!.b_c, arguments: { text: "for a" } });
+        },
+        () => fakeGatewayToolCall(`run_a_b_${index}`, "toolbox", { run: got.a_b!.c, arguments: { text: "for a_b" } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run both tools."]);
+      expect(run.result.code).toBe(0);
+      seen.push({ a: got.a!.b_c!, a_b: got.a_b!.c! });
+    }
+    for (const names of seen) {
+      expect(names.a).not.toBe(names.a_b);
+      expect(names.a).toMatch(/^mcp_a_b_c_[0-9a-f]{8}$/);
+      expect(names.a_b).toMatch(/^mcp_a_b_c_[0-9a-f]{8}$/);
+    }
+    expect(seen[1]).toEqual(seen[0]!);
+    expect(calledTools(listed, "a")).toEqual(["b_c", "b_c"]);
+    expect(calledTools(listed, "a_b")).toEqual(["c", "c"]);
+  }, 120_000);
+
+  test("a server added later whose name overlaps leaves the old plain name to no tool, and it never reaches the new server's tool", async () => {
+    const listed = listedRoot(["a"]);
+    serve(listed, "a", ["b_c"]);
+    const first = await askIn(listed, [
+      fakeGatewayToolCall("list", "toolbox", { search: "", server: "a" }),
+      fakeGatewayToolCall("run_plain", "toolbox", { run: "mcp_a_b_c", arguments: { text: "first run" } }),
+      fakeGatewayFinalText("FIRST_DONE"),
+    ], ["Run b_c."]);
+    expect(first.result.code).toBe(0);
+    expect(resultValue(first.requests.at(-1)!, "run_plain")).toContain("RAN_b_c");
+    const session = JSON.parse(first.result.stdout).session_id as string;
+
+    // a_b's c spells the same plain name, and its list loads first.
+    addServer(listed, "a_b", ["c"]);
+    const second = await askIn(listed, [
+      fakeGatewayToolCall("list_again", "toolbox", { search: "", server: "a_b" }),
+      fakeGatewayToolCall("run_plain_again", "toolbox", { run: "mcp_a_b_c", arguments: { text: "meant for a's b_c" } }),
+      fakeGatewayFinalText("SECOND_DONE"),
+    ], ["--resume", session, "Run b_c again."]);
+    expect(second.result.code).toBe(0);
+    expect(resultValue(second.requests.at(-1)!, "run_plain_again")).toContain(NOT_AVAILABLE("mcp_a_b_c"));
+    expect(calledTools(listed, "a_b")).toEqual([]);
+    expect(calledTools(listed, "a")).toEqual(["b_c"]);
+  }, 120_000);
+});

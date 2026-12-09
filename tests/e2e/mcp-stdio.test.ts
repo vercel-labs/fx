@@ -10,6 +10,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
@@ -2975,7 +2976,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     config.mcp[name] = config.mcp.fixture;
     delete config.mcp.fixture;
     writeFileSync(configPath, JSON.stringify(config));
-    return `mcp_${name.replace(/[^A-Za-z0-9_-]/g, "_")}_echo`;
+    return aliasOf(name, "echo");
   }
 
   function startAliasGateway(alias: string, finalText: string, classifierDecision?: "caution") {
@@ -3108,12 +3109,19 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     );
   }
 
-  // The alias of `tool` on `server`, as fx spells it: every byte outside
-  // letters, digits, "_", and "-" becomes "_", cut at 64 bytes
-  // (src/core/mcp/tool_names.zig).
+  // The alias of `tool` on `server`, the only server configured, as fx
+  // gives it (src/core/mcp/tool_names.zig): `mcp_<server>_<tool>` when both
+  // are only letters, digits, "_", and "-" and it fits in 64 bytes, and
+  // otherwise the start of that name, with every other byte written "_",
+  // then "_" and 8 hex digits of the SHA-256 of `<server's byte
+  // length>:<server><tool>`.
   function aliasOf(server: string, tool: string): string {
+    const safe = /^[A-Za-z0-9_-]+$/;
+    const plain = `mcp_${server}_${tool}`;
+    if (safe.test(server) && safe.test(tool) && plain.length <= 64) return plain;
     const spell = (text: string) => Array.from(new TextEncoder().encode(text)).map((byte) => (byte < 128 && /[A-Za-z0-9_-]/.test(String.fromCharCode(byte)) ? String.fromCharCode(byte) : "_")).join("");
-    return `mcp_${spell(server)}_${spell(tool)}`.slice(0, 64);
+    const identity = Buffer.concat([Buffer.from(`${Buffer.byteLength(server)}:`), Buffer.from(server), Buffer.from(tool)]);
+    return `${`mcp_${spell(server)}_${spell(tool)}`.slice(0, 55)}_${createHash("sha256").update(identity).digest("hex").slice(0, 8)}`;
   }
 
   // Serves the fixture as `server`, with `environment` added to its own.
@@ -3182,7 +3190,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     { label: "a unicode tool", server: "fixture", tool: "café_list", decision: "clear", row: "└ Used Fixture to café list" },
     { label: "a unicode server", server: "ünï", tool: "echo", decision: "clear", row: "└ Used ünï to echo" },
     { label: "a unicode server, held", server: "ünï", tool: "echo", decision: "caution", row: "└ Didn't use ünï to echo · safety caution" },
-    { label: "a tool whose alias is cut at 64 bytes", server: "fixture", tool: "a_very_long_tool_name_that_goes_well_beyond_the_sixty_four_byte_alias_limit", decision: "clear", row: "└ Used Fixture to a very long tool name that goes well beyond the sixty four byte alias limit" },
+    { label: "a tool whose plain alias is past 64 bytes", server: "fixture", tool: "a_very_long_tool_name_that_goes_well_beyond_the_sixty_four_byte_alias_limit", decision: "clear", row: "└ Used Fixture to a very long tool name that goes well beyond the sixty four byte alias limit" },
   ];
   for (const call of namedCalls) {
     test.skipIf(!tmuxAvailable())(
@@ -3388,15 +3396,16 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
   );
 
   test.skipIf(!tmuxAvailable())(
-    "the TUI names a tool whose alias took a _2 for a name another tool had, live and after a resume",
+    "the TUI names a tool whose plain alias another tool's name spells too, live and after a resume",
     async () => {
       const root = createRoot("tui-named-call-collision", MODERN_FIXTURE, { expectedElicitation: "both" });
-      // get.item and get_item both spell mcp_fixture_get_item, so the second
-      // in the list is mcp_fixture_get_item_2.
+      // get.item and get_item both spell mcp_fixture_get_item. Only get_item
+      // needs no change, so it keeps that name though the list has get.item
+      // first, and get.item takes its hashed alias.
       const tool = (name: string) => ({ name, description: "Echo text", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } });
       const list = { resultType: "complete", tools: [tool("get.item"), tool("get_item")], ttlMs: 60_000, cacheScope: "public" };
       configureFixtureServer(root, "fixture", { FX_MCP_LIST_REPLY: `"result":${JSON.stringify(list)}` });
-      await expectNamedCallRow(root, "mcp_fixture_get_item_2", "clear", "└ Used Fixture to get item", "Used Fixture to get item");
+      await expectNamedCallRow(root, "mcp_fixture_get_item", "clear", "└ Used Fixture to get item", "Used Fixture to get item");
       const calls = readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call");
       expect(calls.map((entry) => (entry.message.params as { name?: string }).name)).toEqual(["get_item"]);
     },

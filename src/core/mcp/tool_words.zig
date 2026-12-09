@@ -43,8 +43,9 @@ pub fn missingText(alloc: Allocator, alias: []const u8, name: ?types.McpToolName
 }
 
 /// The words from the names fx gave a tool's call: sure of the server and
-/// whole, with no alias cut short or `_2` it took for a name another tool
-/// had. Null when the names leave no words. Terminal-safe; lives in `scratch`.
+/// whole, with no hashed alias, nor an older fx's alias cut short or `_2` it
+/// took for a name another tool had. Null when the names leave no words.
+/// Terminal-safe; lives in `scratch`.
 fn named(scratch: Allocator, name: types.McpToolName) Allocator.Error!?[]const u8 {
     if (name.server.len == 0) return null;
     return phrase(scratch, name.server, withoutServerName(name.tool, name.server));
@@ -78,9 +79,10 @@ const AliasParts = struct {
     /// Whether the alias can only be this server's tool. Without a server
     /// hint, the alias shows where the server's name ends only when one "_"
     /// follows "mcp_": with more, the name may hold some, as "my_srv" and
-    /// "Team notes" do (`buildBaseToolName` in tool_names.zig). An alias cut
-    /// at `tool_names.max_alias_bytes` may also have lost the end of the
-    /// tool's name.
+    /// "Team notes" do (`buildBaseToolName` in tool_names.zig). A hashed
+    /// alias (`tool_names.isHashedAlias`) ends in hex digits, not the tool's
+    /// name, and an older fx's alias cut at `tool_names.max_alias_bytes` may
+    /// have lost the end of the tool's name.
     certain: bool,
 };
 
@@ -101,7 +103,7 @@ fn aliasParts(scratch: Allocator, alias: []const u8, server_hint: []const u8) Al
     return .{
         .server = if (known) server_hint else server_segment,
         .tool = tool,
-        .certain = (known or std.mem.count(u8, rest, "_") == 1) and alias.len < tool_names.max_alias_bytes,
+        .certain = (known or std.mem.count(u8, rest, "_") == 1) and alias.len < tool_names.max_alias_bytes and !tool_names.isHashedAlias(alias),
     };
 }
 
@@ -180,8 +182,9 @@ test "known names win over the alias, whatever the alias spells" {
         // A unicode server's alias is all "_" where it spells the server.
         .{ .alias = "mcp___n___echo", .server = "ünï", .tool = "echo", .words = "ünï to echo" },
         .{ .alias = "mcp_fixture_caf___list", .server = "fixture", .tool = "café_list", .words = "Fixture to café list" },
-        // An alias cut at 64 bytes, and one with the "_2" of a name another
-        // tool had first.
+        // A hashed alias, and from an older fx, an alias cut at 64 bytes and
+        // one with the "_2" of a name another tool had first.
+        .{ .alias = "mcp_files_read_page_0b1c2d3e", .server = "files", .tool = "read_page", .words = "Files to read page" },
         .{ .alias = "mcp_fixture_a_very_long_tool_name_that_goes_well_beyond_the_sixt", .server = "fixture", .tool = "a_very_long_tool_name_that_goes_well_beyond_the_sixty_four_byte_alias_limit", .words = "Fixture to a very long tool name that goes well beyond the sixty four byte alias limit" },
         .{ .alias = "mcp_a_b_c_2", .server = "a", .tool = "b_c", .words = "A to b c" },
         // A name the terminal would act on shows escaped.
@@ -218,9 +221,11 @@ test "with no names, the alias names a tool only when it can be no other" {
         .{ .alias = "mcp_my_srv_echo", .words = unnamed },
         .{ .alias = "mcp_bloop_get_account", .words = unnamed },
         .{ .alias = "mcp_bad_name_search", .hint = "bad\x1bname", .words = "Bad\\x1bname to search" },
-        // An alias cut at its length limit may have lost the end of the
-        // tool's name, even when the hint names the server.
+        // An alias an older fx cut at its length limit may have lost the end
+        // of the tool's name, even when the hint names the server, and a
+        // hashed alias ends in hex digits, not the tool's name.
         .{ .alias = "mcp_slack_list_every_channel_message_in_the_workspace_since_last", .hint = "slack", .words = unnamed },
+        .{ .alias = "mcp_files_read_page_0b1c2d3e", .hint = "files", .words = unnamed },
         // An alias that spells no server, as a unicode server's does, or no
         // tool still reads in words, never as the alias.
         .{ .alias = "mcp__filesystem__read_text_file", .words = unnamed },

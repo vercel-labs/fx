@@ -6,6 +6,7 @@
 // from the recorded tape through fx's own virtual terminal (vt_emulator),
 // then checks it against what fx was told and did.
 import { expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   closedAsBefore,
@@ -14,6 +15,7 @@ import {
   keystrokeFrames,
   lastTranscriptRow,
   PERMISSIONS_PANEL_LABELS,
+  PERMISSIONS_WARNING_LABEL,
   replayGrids,
   submittedFrames,
   waitForPanel,
@@ -77,6 +79,36 @@ scenario("the panel shows the mode, each configured rule, and how to change them
   expect(first!.fields["Saved rules"]).toBe("none");
   expectPanel(second!, "ask");
   expect(second!.items["Configured rules"]).toEqual(first!.items["Configured rules"]);
+});
+
+// fx names an MCP tool another way now when an older fx cut its name, or
+// when its server's name overlaps another configured server's, so a rule that
+// names a tool the older way may cover it no more. The panel says so under
+// the rules, and a rule fx's names still match gets no warning.
+scenario("rules that name an MCP tool by a name that may cover no tool now show a warning each under the configured rules", async (profile) => {
+  const older = "mcp_alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-";
+  const fixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+  const server = (index: number) => {
+    const tools = join(profile.root, `panel-tools-${index}.json`);
+    writeFileSync(tools, "[]");
+    return { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_TOOLS_FILE: tools, FX_MCP_CALL_LOG: join(profile.root, `panel-calls-${index}.jsonl`) } };
+  };
+  writeFileSync(join(profile.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { a: server(0), a_b: server(1) } }));
+  profile.settings({ permission: { [older]: "deny", mcp_a_b_c: "deny", mcp_fixture_echo: "deny" } });
+  const shell = await profile.launch({ width: 200, env: { FX_PERMISSION_MODE: "auto" } });
+  await shell.permissions();
+  expect(await shell.quit()).toBeNull();
+  expect(shell.stderrText()).toBe("");
+
+  const [report] = shell.reports("Permissions");
+  expectPanel(report!, "auto");
+  expect(report!.labels).toEqual(["Mode", "Configured rules", PERMISSIONS_WARNING_LABEL, PERMISSIONS_WARNING_LABEL, ...PERMISSIONS_PANEL_LABELS.slice(2)]);
+  expect(report!.items["Configured rules"]).toEqual([`deny ${older} → *`, "deny mcp_a_b_c → *", "deny mcp_fixture_echo → *"]);
+  // A label shown twice keeps its last value: the overlap's.
+  expect(report!.fields[PERMISSIONS_WARNING_LABEL]).toBe(
+    "The rule deny mcp_a_b_c names a tool of the MCP server a by its plain name, but that server's name overlaps a_b's, so fx gives its tools other names now and this rule no longer covers them. Add the rule again with the tool's new name.",
+  );
+  expect(report!.rows.join("\n")).toContain(`The rule deny ${older} names an MCP tool the way an older fx did.`);
 });
 
 scenario("a remembered rule shows with the id /permissions revoke takes, and is gone once revoked", async (profile) => {

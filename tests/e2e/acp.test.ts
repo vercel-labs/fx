@@ -11510,8 +11510,12 @@ describe("acp: model-independent", () => {
       async () => {
         const root = createIsolatedRoot("fx-acp-gone-named-");
         const releasePath = join(root.root, "list-change-release");
-        const spell = (text: string) => text.replace(/[^A-Za-z0-9_-]/g, "_");
-        const alias = `mcp_${spell(named.server)}_echo`.slice(0, 64);
+        // fx keeps `mcp_<server>_echo` when it fits in 64 bytes; a longer one
+        // is its start, "_", and 8 hex digits of the SHA-256 of the identity
+        // (src/core/mcp/tool_names.zig).
+        const plain = `mcp_${named.server}_echo`;
+        const identity = `${Buffer.byteLength(named.server)}:${named.server}echo`;
+        const alias = plain.length <= 64 ? plain : `${plain.slice(0, 55)}_${createHash("sha256").update(identity).digest("hex").slice(0, 8)}`;
         const words = `${named.server.charAt(0).toUpperCase()}${named.server.slice(1)} to echo`;
         const servers = [{
           name: named.server,

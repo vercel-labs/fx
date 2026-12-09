@@ -590,6 +590,79 @@ test "a rule's name is known to name a tool fx names another way now, for each r
     try std.testing.expect(ruleRename("shell", &servers, &renamed) == null);
 }
 
+test "an alias stays within 64 bytes of a function name's bytes, the same for the same identity, on fuzzed server and tool bytes" {
+    try std.testing.fuzz({}, fuzzAlias, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x07\x00fixtureecho",
+            "\x3e\x00" ++ long_server ++ "alpha",
+            "\x01\x03aa_bb_c",
+            "\x0a\x00caf\xc3\xa9 notelire.page",
+            "\x00\x00\x1b]0;x\x07",
+            "\x05\x03a/b_ca_bc",
+        }) ++ @import("fuzz_corpus").mcp_tool_alias.*),
+    });
+}
+
+test "every saved input of the mcp_tool_alias fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_tool_alias, mcp_tool_alias_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzAlias` reads. A saved input past it
+/// reads as empty.
+const mcp_tool_alias_buffer_bytes = 512;
+
+/// The first byte says how many of the bytes after the second name the
+/// server, the second how many after those name another configured server,
+/// and the rest name the tool. Two registries with those servers, one fresh,
+/// give the identity the same alias, of at most 64 letters, digits, `-`, and
+/// `_`, that its server could own, and hashed whenever the servers overlap.
+fn fuzzAlias(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [mcp_tool_alias_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const input = buffer[0..len];
+    const rest = if (input.len < 2) input[input.len..] else input[2..];
+    const server_len = if (input.len < 2) 0 else @min(input[0], rest.len);
+    const other_len = if (input.len < 2) 0 else @min(input[1], rest.len - server_len);
+    const server = rest[0..server_len];
+    const other = rest[server_len..][0..other_len];
+    const tool = rest[server_len + other_len ..];
+
+    const alloc = std.testing.allocator;
+    var one = Registry.init(alloc);
+    defer one.deinit();
+    var fresh = Registry.init(alloc);
+    defer fresh.deinit();
+    try one.setServers(&.{ server, other });
+    try fresh.setServers(&.{ other, server });
+    // A tool of the other server first, so `one` holds a name `fresh` does not.
+    const neighbor = one.name(alloc, .{}, other, tool) catch |err| switch (err) {
+        error.McpToolNameTaken => null,
+        else => return err,
+    };
+    defer if (neighbor) |name| alloc.free(name);
+    const first = one.name(alloc, .{}, server, tool) catch |err| switch (err) {
+        // Its name is the neighbor's: it gets none, never the neighbor's.
+        error.McpToolNameTaken => return,
+        else => return err,
+    };
+    defer alloc.free(first);
+    const again = try one.name(alloc, .{}, server, tool);
+    defer alloc.free(again);
+    const other_fresh = try fresh.name(alloc, .{}, server, tool);
+    defer alloc.free(other_fresh);
+
+    try std.testing.expectEqualStrings(first, again);
+    try std.testing.expectEqualStrings(first, other_fresh);
+    try std.testing.expect(first.len > 0 and first.len <= max_alias_bytes);
+    for (first) |byte| try std.testing.expect(isIdentifierByte(byte));
+    try std.testing.expect(core_types.isMcpToolName(first));
+    try std.testing.expect(couldOwn(first, server));
+    try std.testing.expectEqualStrings(server, one.serverName(first).?);
+    if (!std.mem.eql(u8, server, other) and serversOverlap(server, other)) try std.testing.expect(isHashedAlias(first));
+    if (neighbor) |name| if (!std.mem.eql(u8, server, other)) try std.testing.expect(!std.mem.eql(u8, name, first));
+}
+
 pub fn tagsFor(alloc: Allocator, server_name: []const u8, tool_name: []const u8) ![]const []u8 {
     var tags: std.ArrayList([]u8) = .empty;
     errdefer collections.freeStringList(alloc, &tags);
