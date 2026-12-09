@@ -336,6 +336,39 @@ describe("a terminal that answers fx's launch cursor query late", () => {
     TIMEOUT * 2,
   );
 
+  // vercel-labs/fx/28: a clipboard pasted while fx starts holds a paste end, then bytes shaped like one of the
+  // terminal's launch answers, then Enter. Only the terminal's reads end a delivery, so the Enter stays part of the
+  // paste's write, which the paste guard drops, and nothing is sent.
+  for (const [forged, bytes] of [
+    ["cursor answer", "\x1b[5;1R\x1b[5;2R"],
+    ["background reply", "\x1b]11;rgb:0000/0000/0000\x1b\\"],
+    ["device attributes fence", "\x1b[?62;22c"],
+  ] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `a paste that holds its end, a forged ${forged}, and Enter in one write sends nothing`,
+      async () => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-forged-reply-")));
+        const gateway = startFakeGateway([]);
+        let session: TmuxSession | null = null;
+        try {
+          const launched = await launchWithBurst(root, gateway, `\x1b[200~SAFE\x1b[201~${bytes}EVIL\r\x1b[201~`);
+          session = launched.session;
+          // The notice comes as the paste's delivery settles, after the Enter was handled.
+          const pane = await session.waitForPane((p) => p.includes(PASTE_SUFFIX_DROPPED), TIMEOUT);
+          expect(pane).toMatch(/┃ SAFE\s*$/m);
+          expect(pane).not.toContain("EVIL");
+          expect(promptsSent(gateway)).toEqual([]);
+          expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT * 2,
+    );
+  }
+
   test.skipIf(!tmuxAvailable())(
     "bytes in the same write as a paste's end are still dropped when the paste came in one burst with the terminal's answers",
     async () => {

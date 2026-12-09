@@ -14,14 +14,18 @@
 //! the time, so this module reads no clock and does no I/O.
 //!
 //! The held bytes keep where each delivery ended, so the input loop's paste
-//! guard reads them as it reads the terminal (`RULES.md` R3.8): a delivery
-//! ends where the terminal had no byte ready (`endDelivery`), before each
-//! answer the terminal wrote (the cursor answer here, the background reply
-//! and its fence in `theme_detection.zig`), and at the last held byte. So a
-//! key read after the launch is never part of a held paste's delivery. The
-//! one exception is a launch read cut short by its buffer while bytes still
-//! waited (`continuesInTerminal`): the rest of that delivery is in the
-//! terminal, and the input loop reads it next.
+//! guard reads them as it reads the terminal (`RULES.md` R3.8). Only a read
+//! ends a delivery, never a byte fx parsed: a delivery ends where the
+//! terminal had no byte ready (`endDelivery`), and at the last held byte, so
+//! a key typed after the launch is never part of a held paste's delivery. An
+//! answer, the background reply, and its fence end none, because a paste can
+//! hold bytes that look like them, and a delivery that ended inside one ends
+//! at the byte held before it. A launch read that stops at an answer, a
+//! fence, or the end of its buffer while bytes still wait leaves the last
+//! held delivery open (`continuesInTerminal`): the rest of it is in the
+//! terminal, and the input loop reads it next. So bytes in the same write as
+//! a paste's end, after a reply-shaped sequence, stay that paste's suffix
+//! (vercel-labs/fx/28).
 
 const std = @import("std");
 const cursor_probe = @import("cursor_probe.zig");
@@ -120,7 +124,7 @@ pub const LaunchCursor = struct {
             .forward => |bytes| self.hold(bytes.slice()),
             .position => |position| {
                 self.position = position;
-                self.endDeliveryBeforeAnswer();
+                self.moveDeliveryEndsOffAnswer();
             },
             // Only a parser that gave up reports a late answer, and fx stops
             // feeding it once it gives up.
@@ -149,18 +153,24 @@ pub const LaunchCursor = struct {
         self.delivery_ends.set(fed_end - 1);
     }
 
-    /// The answer took the bytes the parser kept, so no delivery ends inside
-    /// them. The terminal wrote the answer itself, so the bytes held before
-    /// it end a delivery there, also one that ended inside the answer.
-    fn endDeliveryBeforeAnswer(self: *LaunchCursor) void {
+    /// The answer took the bytes the parser kept, so a delivery that ended
+    /// inside them ends at the last byte held before them. The answer itself
+    /// ends none: a paste can hold bytes that look like it.
+    fn moveDeliveryEndsOffAnswer(self: *LaunchCursor) void {
+        var ended = false;
         var index: usize = self.held_len;
-        while (index < held_capacity) : (index += 1) self.delivery_ends.unset(index);
-        if (self.held_len > 0) self.delivery_ends.set(self.held_len - 1);
+        while (index < held_capacity) : (index += 1) {
+            if (!self.delivery_ends.isSet(index)) continue;
+            self.delivery_ends.unset(index);
+            ended = true;
+        }
+        if (ended and self.held_len > 0) self.delivery_ends.set(self.held_len - 1);
     }
 
-    /// The launch read that just stopped stopped at the end of its buffer, and
-    /// the terminal had bytes ready: they may be the rest of the delivery that
-    /// the last held byte is in, so the input loop goes on with it.
+    /// The launch read that just stopped, at an answer, a fence, or the end
+    /// of its buffer, left bytes ready in the terminal: they may be the rest
+    /// of the delivery that the last held byte is in, so the input loop goes
+    /// on with it.
     pub fn continuesInTerminal(self: *LaunchCursor) void {
         self.continues_in_terminal = true;
     }
@@ -344,17 +354,33 @@ test "the last held byte ends its delivery, so a key the input loop reads after 
     try testing.expectEqualStrings("~", ends.items);
 }
 
-test "the cursor answer ends the delivery of the bytes held before it, whatever came after it" {
+test "the cursor answer ends no delivery, so a paste that holds a forged answer keeps the bytes after it as its suffix" {
+    // vercel-labs/fx/28: a clipboard pasted while fx waits, with a paste end, an answer, and Enter inside, in one
+    // burst. Only the terminal's reads end a delivery, so the Enter stays in the paste's delivery.
     var launch: LaunchCursor = .{};
     launch.noteAsked(0);
-    // A key, the answer, and a key, all in one burst: the terminal wrote the answer itself, between the two.
+    feedAll(&launch, "\x1b[200~SAFE\x1b[201~");
+    feedAll(&launch, answer_row_3);
+    feedAll(&launch, "EVIL\r\x1b[201~");
+    try testing.expectEqual(@as(u16, 3), launch.position.?.row);
+    try testing.expectEqualStrings("\x1b[200~SAFE\x1b[201~EVIL\r\x1b[201~", launch.heldBytes());
+    var ends: std.ArrayList(u8) = .empty;
+    defer ends.deinit(testing.allocator);
+    try takeDeliveryEnds(&launch, &ends);
+    // Only the last held byte ends one, not the forged paste end before the answer.
+    try testing.expectEqualStrings("~", ends.items);
+}
+
+test "the cursor answer ends no delivery of keys around it in one burst" {
+    var launch: LaunchCursor = .{};
+    launch.noteAsked(0);
     feedAll(&launch, "k");
     feedAll(&launch, answer_row_3);
     feedAll(&launch, "z");
     var ends: std.ArrayList(u8) = .empty;
     defer ends.deinit(testing.allocator);
     try takeDeliveryEnds(&launch, &ends);
-    try testing.expectEqualStrings("kz", ends.items);
+    try testing.expectEqualStrings("z", ends.items);
 }
 
 test "a launch read cut short by its buffer leaves the last delivery to go on in the terminal, until a byte is fed after" {

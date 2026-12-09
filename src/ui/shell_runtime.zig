@@ -280,9 +280,18 @@ pub const TerminalState = struct {
     /// passes. Past the deadline, bytes that already wait are still read: an
     /// answer that came in time was only read late. A resize wake does not
     /// end the wait. When no byte waits, the bytes read so far end a
-    /// delivery (`LaunchCursor.endDelivery`), as in the input loop; the
-    /// answer and the last held byte end one too.
+    /// delivery (`LaunchCursor.endDelivery`), as in the input loop. The
+    /// answer ends the wait but no delivery: bytes still ready after it keep
+    /// the last held delivery open (`LaunchCursor.continuesInTerminal`), since
+    /// a paste can hold bytes that look like the answer (vercel-labs/fx/28).
     pub fn awaitLaunchCursorAnswer(self: TerminalState, launch: *launch_cursor.LaunchCursor) void {
+        // The theme probe may have read the answer already; then its own read decided.
+        if (!launch.waiting()) return;
+        defer if (launch.position != null) {
+            if (self.pollInput(0)) |after| {
+                if (after.readable) launch.continuesInTerminal() else if (!after.closed()) launch.endDelivery();
+            } else |_| {}
+        };
         while (launch.waiting()) {
             if (!launch.canTakeByte()) {
                 launch.giveUp(.hold_full);
@@ -1085,23 +1094,29 @@ fn testDeliveryEnds(launch: *launch_cursor.LaunchCursor, out: []u8) []const u8 {
     return out[0..len];
 }
 
-test "a launch cursor wait that ends at the answer ends the delivery of the keys before it, also when a key waits after it" {
+test "a launch cursor wait that ends at the answer ends the last delivery only when no byte waits after it" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    for ([_][]const u8{ "", "z" }) |after| {
+    // vercel-labs/fx/28: "EVIL\r" stands for the Enter of a clipboard that holds a paste end and a forged answer.
+    for ([_][]const u8{ "", "EVIL\r" }) |after| {
         const stdin_pipe = try testNonblockingPipe();
         defer closeTestPipe(stdin_pipe);
         const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
-        // A paste and the answer in one burst, so no read found the terminal idle after the paste.
+        // A paste and the answer, and maybe the bytes after it, in one write.
         const before = "\x1b[200~hi\x1b[201~\x1b[12;1R\x1b[12;2R";
-        try std.testing.expectEqual(@as(isize, before.len), std.c.write(stdin_pipe[1], before, before.len));
-        if (after.len > 0) try std.testing.expectEqual(@as(isize, @intCast(after.len)), std.c.write(stdin_pipe[1], after.ptr, after.len));
+        var bytes: [64]u8 = undefined;
+        @memcpy(bytes[0..before.len], before);
+        @memcpy(bytes[before.len..][0..after.len], after);
+        const burst = bytes[0 .. before.len + after.len];
+        try std.testing.expectEqual(@as(isize, @intCast(burst.len)), std.c.write(stdin_pipe[1], burst.ptr, burst.len));
 
         var launch: launch_cursor.LaunchCursor = .{};
         launch.noteAsked(io_mod.milliTimestamp());
         terminal.awaitLaunchCursorAnswer(&launch);
         try std.testing.expectEqual(@as(u16, 12), launch.position.?.row);
+        try std.testing.expectEqualStrings("\x1b[200~hi\x1b[201~", launch.heldBytes());
         var ends: [8]u8 = undefined;
-        try std.testing.expectEqualStrings("~", testDeliveryEnds(&launch, &ends));
+        // With bytes of the same write still waiting, the paste's delivery goes on in the terminal.
+        try std.testing.expectEqualStrings(if (after.len == 0) "~" else "", testDeliveryEnds(&launch, &ends));
         try std.testing.expectEqual(after.len, testBytesLeft(stdin_pipe[0]));
     }
 }

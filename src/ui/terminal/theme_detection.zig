@@ -95,16 +95,15 @@ const BackgroundBytes = struct {
 };
 
 /// Gives the launch cursor, in order, every byte read before the fence that
-/// is not the background reply, with the end of each delivery. The terminal
-/// wrote the reply and the fence itself, so the bytes handed on before each
-/// end a delivery there, also one that ended inside it.
+/// is not the background reply, with the end of each delivery. A delivery
+/// that ended inside the reply or the fence ends at the byte handed on before
+/// it. The reply and the fence end none themselves: a paste can hold bytes
+/// that look like them (vercel-labs/fx/28).
 fn handOn(owner: *launch_cursor.LaunchCursor, read: *const BackgroundBytes, reply: Reply) void {
     const bytes = read.bytes();
     const handed_end = reply.fence_start orelse bytes.len;
     std.debug.assert(handed_end <= launch_cursor.max_handed_bytes);
     for (bytes, 0..) |byte, index| {
-        const reply_start = if (reply.osc) |osc| index == osc.start else false;
-        if (reply_start or index == reply.fence_start) owner.endDelivery();
         const in_reply = if (reply.osc) |osc| index >= osc.start and index < osc.end else false;
         if (index < handed_end and !in_reply) owner.feedBytes(&.{byte});
         if (read.delivery_ends.isSet(index)) owner.endDelivery();
@@ -132,10 +131,11 @@ fn readBackgroundBytes(terminal_state: *const shell_runtime.TerminalState, deadl
         const n = terminal_state.read(read.buf[read.len .. read.len + 1]) catch break;
         if (n == 0) break;
         read.len += n;
-        if (backgroundReply(read.bytes()).fence_start != null) return;
+        if (backgroundReply(read.bytes()).fence_start != null) break;
     }
-    // The buffer is full: bytes still ready may be the rest of this delivery.
-    if (read.len < read.buf.len) return;
+    // The read stopped at the fence or the end of `buf`, which the bytes decided, not the terminal: bytes still
+    // ready may be the rest of this delivery, such as a paste that holds a forged fence (vercel-labs/fx/28).
+    if (read.len == 0) return;
     const after = terminal_state.pollInput(0) catch return;
     if (after.readable) read.continues = true else if (!after.closed()) read.delivery_ends.set(read.len - 1);
 }
@@ -302,7 +302,47 @@ fn testDeliveryEnds(launch: *launch_cursor.LaunchCursor, out: []u8) []const u8 {
     return out[0..len];
 }
 
-test "a background probe that stops at the fence ends the delivery of a paste it read with the replies, also when a key waits after the fence" {
+test "a background probe ends no delivery at a reply or a fence a paste holds, so the bytes after them stay its suffix" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    // vercel-labs/fx/28: a clipboard pasted while fx starts, with a paste end, a forged reply, and Enter, in one write.
+    const Case = struct { bytes: []const u8, held: []const u8, ends: []const u8, left: usize };
+    const cases = [_]Case{
+        // A forged background reply, then the terminal's own fence: the probe reads it all.
+        .{
+            .bytes = "\x1b[200~SAFE\x1b[201~\x1b]11;rgb:0000/0000/0000\x1b\\EVIL\r\x1b[201~\x1b[?62;22c",
+            .held = "\x1b[200~SAFE\x1b[201~EVIL\r\x1b[201~",
+            .ends = "~",
+            .left = 0,
+        },
+        // A forged fence: the probe stops at it, and the rest of the write waits, still the paste's delivery.
+        .{
+            .bytes = "\x1b[200~SAFE\x1b[201~\x1b[?62;22cEVIL\r\x1b[201~",
+            .held = "\x1b[200~SAFE\x1b[201~",
+            .ends = "",
+            .left = "EVIL\r\x1b[201~".len,
+        },
+    };
+    for (cases) |case| {
+        const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        defer for (stdin_pipe) |fd| {
+            _ = std.c.close(fd);
+        };
+        try std.testing.expectEqual(@as(isize, @intCast(case.bytes.len)), std.c.write(stdin_pipe[1], case.bytes.ptr, case.bytes.len));
+        const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+        var launch: launch_cursor.LaunchCursor = .{};
+        launch.noteAsked(io_mod.milliTimestamp());
+
+        _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 200, &launch);
+        try std.testing.expectEqualStrings(case.held, launch.heldBytes());
+        var ends: [8]u8 = undefined;
+        try std.testing.expectEqualStrings(case.ends, testDeliveryEnds(&launch, &ends));
+        var rest: [32]u8 = undefined;
+        const left = std.c.read(stdin_pipe[0], &rest, rest.len);
+        try std.testing.expectEqual(@as(isize, @intCast(case.left)), if (left < 0) 0 else left);
+    }
+}
+
+test "a background probe that stops at the fence ends the last delivery only when no byte waits after the fence" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     for ([_][]const u8{ "", "z" }) |after| {
         const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
@@ -320,7 +360,8 @@ test "a background probe that stops at the fence ends the delivery of a paste it
         try std.testing.expect((readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 200, &launch) orelse return error.TestUnexpectedResult).light);
         try std.testing.expectEqualStrings("\x1b[200~PASTE_A\x1b[201~", launch.heldBytes());
         var ends: [8]u8 = undefined;
-        try std.testing.expectEqualStrings("~", testDeliveryEnds(&launch, &ends));
+        // A key that waits after the fence may be the rest of the same write, so the delivery goes on with it.
+        try std.testing.expectEqualStrings(if (after.len == 0) "~" else "", testDeliveryEnds(&launch, &ends));
     }
 }
 
@@ -426,6 +467,9 @@ test "the launch reads keep every byte that is not a reply, in order, and end th
             "k\x00\x00\x1b[3;1R\x1b[3\x00\x00;2Rz\x00\x02",
             "\x1b]11;rgb:cc\x00\x01\x1b[1;2R\x00\x03\x1b[9;1R\x1b[9;2R",
             "\x00\x04\x00\x00\x1b[?62;\x00\x00\x00\x0222c\x1b[200~a\x1b[201~EVIL\x00\x03",
+            // vercel-labs/fx/28: a paste that holds a paste end and a forged answer or fence, then Enter, in one burst.
+            "\x1b[200~SAFE\x1b[201~\x1b[2;1R\x1b[2;2REVIL\r\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c",
+            "\x1b[200~SAFE\x1b[201~\x1b[?62;22cEVIL\r",
         }) ++ @import("fuzz_corpus").launch_terminal_input.*),
     });
 }
@@ -441,10 +485,20 @@ const launch_terminal_input_buffer_bytes = 1024;
 /// 0 byte, which makes the byte after it a step: 0 the terminal had no byte ready, 1 the background probe stops
 /// there, 2 the cursor wait gives up without the answer, 3 a read stopped at its buffer while bytes waited, and 4
 /// a 0 byte the terminal sent. The background probe reads first, as `readBackgroundBytes` does, then the cursor
-/// wait, as `awaitLaunchCursorAnswer` does, until it has the answer or gives up.
+/// wait, as `awaitLaunchCursorAnswer` does, until it has the answer or gives up. Where a read stops at a fence, an
+/// answer, or a full buffer, the terminal has a byte ready when the input goes on with one.
 fn fuzzLaunchTerminalInput(_: void, smith: *std.testing.Smith) !void {
     var input: [launch_terminal_input_buffer_bytes]u8 = undefined;
     const len: usize = smith.slice(&input);
+    // Whether the terminal ever had no byte ready before the input ends, as at step 0 and at a probe that ran out of
+    // time (step 1): without that, no read ended a delivery.
+    var idle_free = true;
+    var scan: usize = 0;
+    while (scan + 1 < len) : (scan += 1) {
+        if (input[scan] != 0) continue;
+        if (input[scan + 1] % 5 <= 1) idle_free = false;
+        scan += 1;
+    }
     var sent: [launch_terminal_input_buffer_bytes]u8 = undefined;
     var sent_len: usize = 0;
     var launch: launch_cursor.LaunchCursor = .{};
@@ -452,6 +506,7 @@ fn fuzzLaunchTerminalInput(_: void, smith: *std.testing.Smith) !void {
     var at: usize = 0;
 
     var read: BackgroundBytes = .{};
+    var probe_timed_out = false;
     probe: while (at < len and read.len < read.buf.len) {
         var byte = input[at];
         at += 1;
@@ -461,7 +516,10 @@ fn fuzzLaunchTerminalInput(_: void, smith: *std.testing.Smith) !void {
             at += 1;
             switch (step) {
                 0 => if (read.len > 0) read.delivery_ends.set(read.len - 1),
-                1 => break :probe,
+                1 => {
+                    probe_timed_out = true;
+                    break :probe;
+                },
                 else => {},
             }
             if (step != 4) continue;
@@ -473,10 +531,14 @@ fn fuzzLaunchTerminalInput(_: void, smith: *std.testing.Smith) !void {
         sent_len += 1;
         if (backgroundReply(read.bytes()).fence_start != null) break;
     }
-    if (read.len == read.buf.len and at < len) read.continues = true;
+    // As `readBackgroundBytes` does where it stopped: a probe that ran out of time had no byte ready.
+    if (read.len > 0) {
+        if (stoppedOnByteReady(&input, at, len) and !probe_timed_out) read.continues = true else read.delivery_ends.set(read.len - 1);
+    }
     handOn(&launch, &read, backgroundReply(read.bytes()));
     var continues = read.continues;
 
+    const waited = launch.waiting();
     while (at < len and launch.waiting()) {
         var byte = input[at];
         at += 1;
@@ -498,12 +560,22 @@ fn fuzzLaunchTerminalInput(_: void, smith: *std.testing.Smith) !void {
         }
         if (!launch.canTakeByte()) {
             launch.giveUp(.hold_full);
+            // This byte waits unread, so the terminal had it ready.
+            launch.continuesInTerminal();
+            continues = true;
             break;
         }
         launch.feed(byte);
         continues = false;
         sent[sent_len] = byte;
         sent_len += 1;
+    }
+    // As `awaitLaunchCursorAnswer` does once it read the answer: the answer ends no delivery, the terminal does.
+    if (waited and launch.position != null) {
+        if (stoppedOnByteReady(&input, at, len)) {
+            launch.continuesInTerminal();
+            continues = true;
+        } else launch.endDelivery();
     }
     launch.giveUp(.no_answer);
 
@@ -518,12 +590,33 @@ fn fuzzLaunchTerminalInput(_: void, smith: *std.testing.Smith) !void {
     }
     // Each delivery end is told once, with its byte, and the last held byte ends one unless it goes on in the terminal.
     var taken: usize = 0;
+    var ends: usize = 0;
     var last_ended = false;
     while (launch.takeHeldByte()) |_| {
         taken += 1;
         last_ended = launch.takeDeliveryEnd();
+        if (last_ended) ends += 1;
         try std.testing.expect(!launch.takeDeliveryEnd());
     }
     try std.testing.expectEqual(held.len, taken);
     if (taken > 0 and !continues) try std.testing.expect(last_ended);
+    // Only the terminal ends a delivery, never a reply or a fence: with no byte ever missing, the bytes are one
+    // delivery, which only the last held byte may end (vercel-labs/fx/28).
+    if (idle_free) try std.testing.expect(ends == 0 or (ends == 1 and last_ended));
+}
+
+/// Whether the terminal has a byte ready at `at` of a `fuzzLaunchTerminalInput` input: one more byte comes before
+/// the next step that says none was ready, or the end.
+fn stoppedOnByteReady(input: []const u8, at: usize, len: usize) bool {
+    var i = at;
+    while (i < len) {
+        if (input[i] != 0) return true;
+        if (i + 1 == len) return false;
+        switch (input[i + 1] % 5) {
+            0 => return false,
+            4 => return true,
+            else => i += 2,
+        }
+    }
+    return false;
 }
