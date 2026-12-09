@@ -195,7 +195,7 @@ const acp_option_docs = agentRunOptions("sessions this server starts", "", .with
     .{ .flag = "--log-file <path>", .description = "Write ACP logs to a file" },
 };
 
-pub const acp_usage = "acp " ++ agent_run_usage_base ++ " [--log-file <path>]";
+pub const acp_usage = "acp [login] " ++ agent_run_usage_base ++ " [--log-file <path>]";
 
 const pr_option_docs = agentRunOptions("this request", saved_choice, .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--create", .description = "Publish the drafted pull request via the GitHub CLI" },
@@ -411,6 +411,9 @@ const top_level_specs_src = [_]TopLevelSpec{
         .usage = acp_usage,
         .summary = "Start an ACP server over stdio",
         .options = &acp_option_docs,
+        .details = &.{
+            "With login, fx runs the sign-in an ACP client's terminal auth method starts, then exits.",
+        },
     },
     .{
         .kind = .pr,

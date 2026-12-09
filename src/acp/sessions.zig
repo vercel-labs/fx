@@ -509,6 +509,25 @@ fn startV2Session(
     // prompt stops, so a refused request leaves it running (R2.4, R3.8).
     var plan = (try planOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
     defer plan.deinit(alloc);
+    // A session whose first prompt could not send anything is refused here
+    // too, and the client hears which sign-in to run. A launch read still
+    // running is this session's sign-in, as with `session/load`.
+    var staged_credential: ?credentials.Credential = if (server.startupCredentialCovers(state, plan.provider))
+        null
+    else
+        server.prepareCredentialForProvider(state, plan.provider) catch |err| switch (err) {
+            error.GoogleSignInRequired => return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.authentication_required,
+                .message = credentials.google_sign_in_required_message,
+            }),
+            error.GoogleSessionDamaged => return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.authentication_required,
+                .message = credentials.google_session_damaged_message,
+            }),
+            error.ProviderCredentialUnavailable => return server.writeAuthenticationRequired(state, alloc, msg.id, plan.provider),
+            else => return err,
+        };
+    defer if (staged_credential) |*credential| credential.deinit(alloc);
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
@@ -563,6 +582,7 @@ fn startV2Session(
         .run_sources = run_sources,
         .model = model_copy,
         .provider = pair.provider,
+        .credential = if (staged_credential) |*credential| credential else null,
         .fast_mode = pair.speeds.fast_mode,
         .ultrafast_mode = pair.speeds.ultrafast_mode,
         .effort = state.turn_settings.effort,
