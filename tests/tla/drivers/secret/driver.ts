@@ -17,6 +17,10 @@
 //   grok-login      fx login grok: the code exchange body and reply, the saved session
 //   grok-refresh    fx ask with an expired Grok login: the refresh body and reply, the save
 //   grok-logout     fx logout grok: the load and the revocation body
+//   stored-key-load fx ask with the AI Gateway API key in ~/.fx/api-key: the file read
+//   gemini-key-load fx models with the Gemini API key in ~/.fx/gemini-api-key: the file read
+//   google-refresh  fx models with an expired Google plan login: the session load and parse,
+//                   the refresh body and reply, the saved session's JSON
 //   napi            libfx in Node: the API key copy, on destruction and on a failed construction
 //                   (in the ReleaseSafe addon only the failed construction can show the key:
 //                   destruction frees through a runtime allocator, whose @memset(undefined)
@@ -64,7 +68,7 @@
 // back to libc or missed a precondition, 2 a toolchain or build failure.
 import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { REPO_ROOT, TLA_ROOT, fxBin, outDir, runTlc, writeJson } from "../lib/tlc";
 
 const SPEC_DIR = join(TLA_ROOT, "secret");
@@ -255,7 +259,7 @@ class Run {
   }
 }
 
-type Request = { method: string; path: string; body: string; authorization: string | null };
+type Request = { method: string; path: string; body: string; authorization: string | null; googApiKey: string | null };
 
 function serve(handler: (request: Request, url: URL, base: string) => Response | Promise<Response>) {
   const requests: Request[] = [];
@@ -269,6 +273,7 @@ function serve(handler: (request: Request, url: URL, base: string) => Response |
         path: url.pathname,
         body: raw.method === "POST" ? await raw.text() : "",
         authorization: raw.headers.get("authorization"),
+        googApiKey: raw.headers.get("x-goog-api-key"),
       };
       requests.push(request);
       return handler(request, url, `http://127.0.0.1:${server.port}`);
@@ -506,6 +511,42 @@ function buildKeychainProbe(): string {
   return exe;
 }
 
+// The Gemini API's model list, which fx reads with a Gemini API key or a
+// Google plan login.
+const geminiModels = {
+  models: [{ name: "models/gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen", supportedGenerationMethods: ["generateContent"] }],
+};
+
+function geminiServer() {
+  return serve((request) => (request.path.endsWith("/models") ? Response.json(geminiModels) : new Response("not found", { status: 404 })));
+}
+
+const googlePlanScope = "https://www.googleapis.com/auth/generative-language.peruserquota";
+const googlePlanSubject = "10769150350006150715113082367";
+
+// A Google plan login whose access token has expired, so the next load refreshes it.
+function googlePlanSession(access: string, refresh: string) {
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const nowS = Math.floor(Date.now() / 1000);
+  return {
+    schema_version: 1,
+    active_account_sub: googlePlanSubject,
+    accounts: {
+      [googlePlanSubject]: {
+        subject: googlePlanSubject,
+        email: "user@example.com",
+        client_id: "test-client-id",
+        refresh_token: refresh,
+        refresh_token_expires_at_s: nowS + 7 * 86_400,
+        access_token: access,
+        access_token_expires_at_s: nowS - 10,
+        dpop_private_key: privateKey.export({ format: "jwk" }).d,
+        granted_scopes: [googlePlanScope],
+      },
+    },
+  };
+}
+
 function expired(): number {
   return Date.now() - 60_000;
 }
@@ -515,6 +556,70 @@ function live(): number {
 }
 
 const scenarios: Scenario[] = [
+  {
+    name: "stored-key-load",
+    async run(run) {
+      const key = run.token("STOREDKEY");
+      writeFileSync(join(run.fxHome, "api-key"), key + "\n", { mode: 0o600 });
+      const gateway = startGateway();
+      try {
+        const result = await run.fx(["ask", "--json", "--no-save", "Answer directly."], {
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: gatewayHelpers.FAKE_GATEWAY_MODEL,
+        });
+        run.expect("the gateway got the stored key",
+          gateway.requests.some((r: { headers: Headers }) => r.headers.get("authorization") === `Bearer ${key}`));
+        return result;
+      } finally {
+        gateway.stop();
+      }
+    },
+  },
+  {
+    name: "gemini-key-load",
+    async run(run) {
+      const key = run.token("GEMINIKEY");
+      writeFileSync(join(run.fxHome, "gemini-api-key"), key + "\n", { mode: 0o600 });
+      const gemini = geminiServer();
+      try {
+        run.seed("settings.json", { experimental: { google: true } });
+        const result = await run.fx(["models", "--json"], { FX_PROVIDER: "google", FX_TEST_GEMINI_BASE_URL: gemini.base });
+        run.expect("the Gemini API got the key from the file", gemini.requests.some((r) => r.googApiKey === key));
+        return result;
+      } finally {
+        gemini.stop();
+      }
+    },
+  },
+  {
+    name: "google-refresh",
+    async run(run) {
+      const old = { access: run.token("OLDACCESS"), refresh: `1//0${run.token("REFRESH")}` };
+      const access = `ya29.${run.token("ACCESS")}`;
+      const issuer = serve(() => Response.json({ access_token: access, expires_in: 3599, token_type: "Bearer", scope: googlePlanScope }));
+      const gemini = geminiServer();
+      try {
+        // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
+        run.seed("settings.json", { experimental: { google: true } });
+        run.seed("google-auth.json", googlePlanSession(old.access, old.refresh));
+        const result = await run.fx(["models", "--json"], {
+          FX_PROVIDER: "google",
+          FX_TEST_GEMINI_BASE_URL: gemini.base,
+          FX_TEST_GOOGLE_TOKEN_URL: `${issuer.base}/token`,
+          FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+          FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
+        });
+        run.expect("the refresh request carried the saved refresh token",
+          issuer.requests.some((r) => r.body.includes(encodeURIComponent(old.refresh))));
+        run.expect("the saved session holds the new access token", run.saved("google-auth.json").includes(access));
+        return result;
+      } finally {
+        gemini.stop();
+        issuer.stop();
+      }
+    },
+  },
   {
     name: "vercel-login",
     async run(run) {
