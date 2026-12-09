@@ -793,6 +793,10 @@ class ScanTests(unittest.TestCase):
                     "fn byCall(app: *App) bool {\n"
                     '    return @field(app.agent().worker, "agent_turn_settings").fast_mode;\n'
                     "}\n"
+                    # The name after the statement ends is not the field's.
+                    "fn other(app: *App) void {\n"
+                    '    _ = @field(app, "foo"); const s = "agent_turn_settings";\n'
+                    "}\n"
                 ),
             }
         )
@@ -802,7 +806,7 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b"src/core/session/speed.zig:8:     return agent.worker.agent_turn_settings.fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:16:     return @field(agent.worker, "agent_turn_settings").fast_mode;\n', result.stderr)
         self.assertIn(b'src/core/session/speed.zig:21:     return @field(app.agent().worker, "agent_turn_settings").fast_mode;\n', result.stderr)
-        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"worker_runtime.zig"):
+        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
 
     def test_only_the_capability_resolver_reads_its_catalog_state(self) -> None:
