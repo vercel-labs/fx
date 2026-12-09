@@ -44,6 +44,7 @@ const shared_servers = @import("shared_servers.zig");
 const dropped_tools = @import("dropped_tools.zig");
 const owner_core = @import("owner_core.zig");
 const share_key = @import("share_key.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 
 const Allocator = std.mem.Allocator;
 const engine = mcp.engine;
@@ -2603,7 +2604,7 @@ pub const Runtime = struct {
                 if (!next.shared[j]) continue;
                 const key = sh.keyOf(server.name) orelse continue;
                 const c = kept_next_engine[std.mem.findScalar(usize, next.engine_server, j) orelse continue];
-                if (std.mem.eql(u8, &key, &share_key.ofMod(c, server.mod_name))) kept_shared[j] = true;
+                if (std.mem.eql(u8, &key, &share_key.ofMod(c, server.mod_name, env_secrets.current()))) kept_shared[j] = true;
             }
             // Any other slot goes: its key changed, it was removed, or it is
             // no longer shared. Its calls end as cancelled through the

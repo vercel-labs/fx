@@ -8,6 +8,8 @@ const configured_provider = @import("../config/configured_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const bounded_process = @import("../shared/bounded_process.zig");
+const child_env = @import("../child_env/child_env.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
@@ -166,10 +168,25 @@ pub fn run(
     // limit or an output cap they are freed unread, so every block they give
     // back is wiped. They come straight from `alloc`, so `finishRun` frees
     // the output through it.
+    // With the person's rule on, the helper starts without the secrets that
+    // rule removes; off, it gets fx's own environment as before.
+    const secrets = env_secrets.current();
+    var environment: ?std.process.Environ.Map = if (secrets.remove) io_mod.cloneEnvironMap(alloc) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return failedWith(alloc, .spawn_failed, "fx could not read its environment", .{}),
+    } else null;
+    defer if (environment) |*map| map.deinit();
+    var removed_any = false;
+    if (environment) |*map| {
+        const counts = child_env.removeSecrets(map, secrets);
+        env_secrets.traceRemoved("command_helper", counts);
+        removed_any = counts.removed > 0;
+    }
     var wiping: secret.Wiping = .init(alloc);
     const outcome = bounded_process.run(wiping.allocator(), io_mod.getIo(), .{
         .argv = argv,
         .cwd = cwd,
+        .environ_map = if (environment) |*map| map else null,
         .stdout_limit = max_output_bytes,
         .stderr_limit = max_stderr_bytes,
         .timeout_ms = timeout_ms,
@@ -177,7 +194,7 @@ pub fn run(
         .scrub_abandoned_stdout = true,
     });
     return switch (outcome) {
-        .finished => |result| finishRun(alloc, timeout_ms, result),
+        .finished => |result| finishRun(alloc, timeout_ms, result, removed_any),
         .cancelled => failedWith(alloc, .cancelled, "the helper was cancelled", .{}),
         .unavailable => |err| failedWith(alloc, .spawn_failed, "the helper could not be run: {s}", .{@errorName(err)}),
     };
@@ -187,6 +204,9 @@ fn finishRun(
     alloc: std.mem.Allocator,
     timeout_ms: u32,
     result: std.process.RunError!std.process.RunResult,
+    /// Whether `env_secrets.remove` took variables from the helper, which a
+    /// failure then names.
+    removed_secrets: bool,
 ) std.mem.Allocator.Error!Result {
     const process = result catch |err| return runError(alloc, timeout_ms, err);
     // A helper can echo its token in a diagnostic, so stderr is wiped too.
@@ -196,7 +216,7 @@ fn finishRun(
         .exited => |status| if (status == 0)
             decodeStdout(alloc, process.stdout)
         else
-            exitFailure(alloc, status, process.stderr),
+            exitFailure(alloc, status, process.stderr, removed_secrets),
         .signal, .stopped => |signal| failedWith(alloc, .exited, "the helper was stopped by signal {d}", .{@backingInt(signal)}),
         .unknown => failedWith(alloc, .exited, "the helper ended abnormally", .{}),
     };
@@ -210,11 +230,12 @@ fn decodeStdout(alloc: std.mem.Allocator, stdout: []const u8) std.mem.Allocator.
     return .{ .ok = output };
 }
 
-fn exitFailure(alloc: std.mem.Allocator, status: u8, stderr: []const u8) std.mem.Allocator.Error!Result {
+fn exitFailure(alloc: std.mem.Allocator, status: u8, stderr: []const u8, removed_secrets: bool) std.mem.Allocator.Error!Result {
     debug_trace.logf("command_helper", "helper exited status={d}", .{status});
     const line = firstLine(stderr);
-    if (line.len == 0) return failedWith(alloc, .exited, "the helper exited with status {d}", .{status});
-    return failedWith(alloc, .exited, "the helper exited with status {d}: {f}", .{ status, text_utils.terminalSafe(line) });
+    const hint: []const u8 = if (removed_secrets) "; " ++ env_secrets.helper_hint else "";
+    if (line.len == 0) return failedWith(alloc, .exited, "the helper exited with status {d}{s}", .{ status, hint });
+    return failedWith(alloc, .exited, "the helper exited with status {d}: {f}{s}", .{ status, text_utils.terminalSafe(line), hint });
 }
 
 fn firstLine(stderr: []const u8) []const u8 {

@@ -77,6 +77,9 @@ pub const Kind = enum {
     shortcuts,
     /// A key fx refuses to load, so a file that has it fails.
     refused,
+    /// The `env_secrets` group: `remove`, true or false, and `keep`, a list
+    /// of variable names (`env_secrets.zig`).
+    env_secrets,
 };
 
 /// Sparse metadata present on a minority of keys, kept out-of-line so the
@@ -193,6 +196,11 @@ const experimental_child_descriptions = [_][]const u8{
     "Run shell commands in a Vercel Sandbox as rules in ~/.fx/sandbox/config.json say",
     "Record the repository's state at each turn's start and end in the session, for evals",
 };
+const env_secrets_children = [_][]const u8{ "keep", "remove" };
+const env_secrets_child_descriptions = [_][]const u8{
+    "Variable names to pass on even when remove is on",
+    "Remove variables whose name or value looks like a secret (off by default; GH_TOKEN, GITHUB_TOKEN, and proxy settings stay)",
+};
 const retired_description = "No longer used; fx ignores it";
 
 pub const keys = [_]Key{
@@ -210,6 +218,7 @@ pub const keys = [_]Key{
     .{ .name = "effort", .where = .profile, .kind = .string_or_null, .description = "Reasoning effort: auto or a name the model supports; null means auto" },
     .{ .name = "enableAllProjectMcpServers", .where = .profile, .kind = .boolean, .workspace_only = true, .description = "Approve every server in this workspace's .mcp.json, also ones added later; set it with /trust, and keep one server off with fx mcp reject" },
     .{ .name = "enabledMcpjsonServers", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Project MCP servers approved in this workspace; manage them with fx mcp approve and reject" },
+    .{ .name = "env_secrets", .where = .profile, .kind = .env_secrets, .extra = &.{ .children = &env_secrets_children, .child_descriptions = &env_secrets_child_descriptions }, .top_level_only = true, .description = "Remove secrets from the environment of commands, terminals, hooks, MCP servers, and command helpers that fx starts" },
     .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .secret_children = &.{ "google", "mods" } }, .description = "Unfinished features, off by default" },
     .{ .name = "fast_mode", .where = .profile, .kind = .boolean, .description = "Use faster inference when the model supports it" },
     .{ .name = "fast_mode_model_bound", .where = .profile, .kind = .boolean, .description = "Managed by fx alongside fast_mode" },
@@ -464,7 +473,7 @@ test "every key says what it holds and what it does" {
         errdefer std.debug.print("key {s}\n", .{key.name});
         try std.testing.expect(key.description.len > 0);
         try std.testing.expectEqual(key.children().len, key.childDescriptions().len);
-        try std.testing.expectEqual(key.children().len > 0, key.kind == .switches);
+        try std.testing.expectEqual(key.children().len > 0, key.kind == .switches or key.kind == .env_secrets);
         try std.testing.expectEqual(key.where == .retired, key.kind == .any);
         try std.testing.expect(!(key.workspace_only and key.top_level_only));
         if (key.values().len > 0) try std.testing.expect(key.kind == .string or key.kind == .string_map);

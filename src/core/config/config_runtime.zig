@@ -21,6 +21,7 @@ const types = @import("../shared/types.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const settings_store = @import("settings_store.zig");
 const settings_keys = @import("settings_keys.zig");
+const env_secrets = @import("env_secrets.zig");
 const project_config = @import("../mcp/project_config.zig");
 const model_provider = @import("model_provider.zig");
 const google_gemini_models = @import("../../gateway/google_gemini_models.zig");
@@ -284,6 +285,8 @@ pub const ConfigDiagnosticCause = enum {
     invalid_permission_mode_override,
     invalid_max_agent_steps_override,
     invalid_auto_compact_percent_override,
+    invalid_env_secrets_remove_override,
+    invalid_env_secrets_keep_override,
     reserved_provider_id,
     mod_provider_problem,
     unsupported_proxy,
@@ -1263,6 +1266,16 @@ fn loadMergedSettingsDetailedWithOptionalHome(
         debug_trace.logf("config", "refusing invalid FX_AUTO_COMPACT_PERCENT value", .{});
         refused.insert(.auto_compact_percent);
     }
+    // Read where each program starts (`env_secrets.current`), which fails
+    // closed on the same values.
+    if (envSecretsRemoveOverride() == .invalid) {
+        debug_trace.logf("config", "refusing invalid FX_ENV_SECRETS_REMOVE value", .{});
+        refused.insert(.env_secrets_remove);
+    }
+    if (!(try envSecretsKeepOverrideValid(alloc))) {
+        debug_trace.logf("config", "refusing invalid FX_ENV_SECRETS_KEEP value", .{});
+        refused.insert(.env_secrets_keep);
+    }
     var refused_overrides = refused.iterator();
     while (refused_overrides.next()) |override| {
         try diagnostics.append(alloc, .{ .layer = .user, .cause = refusedCause(override) });
@@ -1325,6 +1338,21 @@ fn envBoolOverride(name: []const u8) EnvBool {
 /// cannot widen cost: startup refuses it.
 pub fn ultrafastModeEnvOverride() EnvBool {
     return envBoolOverride("FX_ULTRAFAST");
+}
+
+/// FX_ENV_SECRETS_REMOVE, which overrides `env_secrets.remove`.
+pub fn envSecretsRemoveOverride() EnvBool {
+    const text = env_secrets.removeOverrideText() orelse return .unset;
+    const value = types.parseEnvBool(text) orelse return .invalid;
+    return .{ .value = value };
+}
+
+/// Whether FX_ENV_SECRETS_KEEP is unset, blank, or a list of variable names.
+fn envSecretsKeepOverrideValid(alloc: Allocator) Allocator.Error!bool {
+    const text = env_secrets.keepOverrideText() orelse return true;
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    return try env_secrets.parseKeepList(arena.allocator(), text) != null;
 }
 
 /// FX_PROVIDER_STRICT.
@@ -2401,6 +2429,13 @@ fn parseSettingsValueForLayer(
     errdefer settings.deinit(alloc);
 
     if (layer == .profile) {
+        if (root.object.get(env_secrets.key)) |value| {
+            // Checked here so a bad group fails like any other bad key; the
+            // rule itself is read where programs start (`env_secrets.current`).
+            var arena: std.heap.ArenaAllocator = .init(alloc);
+            defer arena.deinit();
+            _ = try env_secrets.parseSetting(arena.allocator(), value);
+        }
         if (root.object.get("providers")) |value| settings.providers = try configured_provider.Registry.parse(alloc, value);
         if (root.object.get("shortcuts")) |value| try parseShortcutsSetting(alloc, &settings, value);
     }

@@ -576,6 +576,8 @@ pub const RefusedEnvOverride = enum {
     permission_mode,
     max_agent_steps,
     auto_compact_percent,
+    env_secrets_remove,
+    env_secrets_keep,
 
     pub const Error = error{
         InvalidProviderOrderOverride,
@@ -585,6 +587,8 @@ pub const RefusedEnvOverride = enum {
         InvalidPermissionModeOverride,
         InvalidMaxAgentStepsOverride,
         InvalidAutoCompactPercentOverride,
+        InvalidEnvSecretsRemoveOverride,
+        InvalidEnvSecretsKeepOverride,
     };
 
     pub fn variable(self: RefusedEnvOverride) []const u8 {
@@ -596,6 +600,8 @@ pub const RefusedEnvOverride = enum {
             .permission_mode => "FX_PERMISSION_MODE",
             .max_agent_steps => "FX_MAX_AGENT_STEPS",
             .auto_compact_percent => "FX_AUTO_COMPACT_PERCENT",
+            .env_secrets_remove => "FX_ENV_SECRETS_REMOVE",
+            .env_secrets_keep => "FX_ENV_SECRETS_KEEP",
         };
     }
 
@@ -615,6 +621,8 @@ pub const RefusedEnvOverride = enum {
             .permission_mode => PermissionMode.names,
             .max_agent_steps => agent_steps.rule,
             .auto_compact_percent => auto_compact_percent.rule,
+            .env_secrets_remove => env_bool_words,
+            .env_secrets_keep => "variable names joined by commas (letters, digits, and _, not starting with a digit), at most 64",
         };
     }
 
@@ -628,6 +636,8 @@ pub const RefusedEnvOverride = enum {
             .permission_mode => error.InvalidPermissionModeOverride,
             .max_agent_steps => error.InvalidMaxAgentStepsOverride,
             .auto_compact_percent => error.InvalidAutoCompactPercentOverride,
+            .env_secrets_remove => error.InvalidEnvSecretsRemoveOverride,
+            .env_secrets_keep => error.InvalidEnvSecretsKeepOverride,
         };
     }
 

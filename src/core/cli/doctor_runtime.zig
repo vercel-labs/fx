@@ -459,6 +459,8 @@ fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")
             .invalid_permission_mode_override,
             .invalid_max_agent_steps_override,
             .invalid_auto_compact_percent_override,
+            .invalid_env_secrets_remove_override,
+            .invalid_env_secrets_keep_override,
             => return false,
         }
     }

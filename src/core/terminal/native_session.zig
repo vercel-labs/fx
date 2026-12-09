@@ -16,6 +16,8 @@ const process_provider_mod = @import(
 const process_tree = @import("../execution/process_tree.zig");
 const io_mod = @import("../shared/io.zig");
 const env_settings = @import("../config/env_settings.zig");
+const env_secrets = @import("../config/env_secrets.zig");
+const child_env = @import("../child_env/child_env.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
@@ -1895,11 +1897,19 @@ const Session = struct {
         // No signal from fx reaches it: a close ends the terminal by its own
         // stop (`client.closeEveryTerminal`), which then collects it
         // (`tests/tla/recovery/HeadlessClose.tla` StopsByKind).
+        // The launcher passes its environment on to the shell. With the
+        // person's rule on, it starts without the secrets; off, it gets fx's
+        // own environment as before.
+        const secrets = env_secrets.current();
+        var launcher_environment: ?std.process.Environ.Map = if (secrets.remove) try io_mod.cloneEnvironMap(self.alloc) else null;
+        defer if (launcher_environment) |*map| map.deinit();
+        if (launcher_environment) |*map| env_secrets.traceRemoved("terminal", child_env.removeSecrets(map, secrets));
         const spawned = try process_group.spawn(io_mod.getIo(), .{
             .argv = &helper_argv,
             .stdin = .pipe,
             .stdout = .{ .file = slave_file },
             .stderr = .pipe,
+            .environ_map = if (launcher_environment) |*map| map else null,
         }, .{ .terminal = true });
         var child = spawned.child;
         var child_owned = true;

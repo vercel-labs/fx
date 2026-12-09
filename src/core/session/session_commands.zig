@@ -180,6 +180,8 @@ fn postCommitResolutionError(
             .invalid_permission_mode_override,
             .invalid_max_agent_steps_override,
             .invalid_auto_compact_percent_override,
+            .invalid_env_secrets_remove_override,
+            .invalid_env_secrets_keep_override,
             => return error.InvalidSettingsFormat,
             .invalid_shortcuts,
             .ignored_project_user_only_setting,
