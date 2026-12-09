@@ -6789,7 +6789,8 @@ describe("gateway stream lifecycle", () => {
         cwd: root.workspace, env: fixtureEnv(root, gateway, join(root.root, "trace.log")), timeoutMs: 15_000,
       });
       expect(gateway.requestCount()).toBe(3);
-      expect(result.stdout).toContain("Repeated identical shell failures stopped the tool loop.");
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("Repeated identical shell failures stopped the tool loop.");
       expect(existsSync(marker)).toBe(false);
     } finally {
       gateway.stop();
