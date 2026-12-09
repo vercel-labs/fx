@@ -955,6 +955,17 @@ pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
     );
 }
 
+/// The resume line in fx's own theme for the terminal's mode, as the exit
+/// prints it once it released a named theme: for the line a cut of the exit
+/// writes, kept before that release.
+pub fn formatOwnResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
+    return std.mem.print(
+        buffer,
+        "{s}Resume this session with:\nfx --resume {s}{s}\n",
+        .{ shared_theme.builtin(is_light).dim_style, session_id, reset_style },
+    );
+}
+
 test "diff markers are monochrome by default and colored for selected themes" {
     const saved_truecolor = truecolorIsEnabled();
     defer {

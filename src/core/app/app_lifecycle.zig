@@ -64,11 +64,21 @@ var cut_restore: []const u8 = abnormal_exit_restore;
 /// signal during the exit restores it a second time.
 var terminal_given_back: std.atomic.Value(bool) = .init(false);
 
-/// The resume line the exit's cut writes, kept when the exit begins, and the
-/// prompts the exit dropped before they started.
+/// The exit's last words, kept as the exit learns them so a cut can write
+/// them from the closer thread or a signal handler: the line that counts the
+/// prompts the exit dropped before they started, then the resume line.
+var cut_unsent_line: [96]u8 = undefined;
+var cut_unsent_line_len: std.atomic.Value(usize) = .init(0);
 var cut_resume_line: [512]u8 = undefined;
 var cut_resume_line_len: std.atomic.Value(usize) = .init(0);
-var cut_unsent_prompts: std.atomic.Value(usize) = .init(0);
+
+/// Set by `beginExit`. Only an exit that began writes its last words once:
+/// a host that never began one, as the unit tests' apps, writes its own.
+var exit_began: std.atomic.Value(bool) = .init(false);
+
+/// Taken by the first of the exit's own end, a cut, or a close signal's
+/// handler to write the exit's last words, so they appear once.
+var exit_lines_claimed: std.atomic.Value(bool) = .init(false);
 
 /// The tty mode fx found at startup. Written once, before the close handlers
 /// are installed, and only read by them after that.
@@ -106,6 +116,9 @@ fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.S
             restore.len,
         );
     }
+    // A close signal after the exit kept its last words, such as one after
+    // its own end claimed the exit, still says them.
+    writeExitLines();
 
     const default_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
@@ -141,7 +154,7 @@ fn tmuxAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
 pub fn closeOnHangup(turn_running: bool) void {
     if (!turn_running) {
         // The exit that follows keeps this deadline (`closer.beginExit`).
-        _ = close_latch.setEndDeadline(io_mod.awakeMilliTimestamp() + closer.exit_budget_ms);
+        _ = close_latch.setEndDeadline(closer.waitsEndFrom(io_mod.awakeMilliTimestamp()));
         // The terminal's hang-up never reached a sign-in helper, git, or a
         // hook in a group of its own, nor a terminal's job-control command,
         // and releasing the terminal next puts SIGHUP's default back. So the
@@ -149,7 +162,7 @@ pub fn closeOnHangup(turn_running: bool) void {
         // one stops by how it stops, terminals included
         // (`tests/tla/process_group/ProcessGroup.tla` HangupStop,
         // `tests/tla/recovery/HeadlessClose.tla` StopsByKind).
-        _ = process_group.stopEvery(@intCast(close_latch.waitWithin(process_group.stop_every_wait_ms)));
+        _ = process_group.stopEvery(closer.stopWaitMs());
         return;
     }
     // The window's SIGHUP often comes with the hang-up. Only one of the two
@@ -221,15 +234,18 @@ fn installAbnormalExitHandlersWithProgress(
 
 /// Begins the app's own exit (`closer.beginExit`): from here one deadline
 /// bounds it, and past it, or on a close signal such as a third Ctrl+C, the
-/// closer cuts it, saves and stops, and ends fx. Keeps `resume_line`, which
-/// the cut writes as the exit would have.
-pub fn beginExit(resume_line: ?[]const u8) void {
-    if (resume_line) |line| {
-        const len = @min(line.len, cut_resume_line.len);
-        @memcpy(cut_resume_line[0..len], line[0..len]);
-        cut_resume_line_len.store(len, .release);
-    }
+/// closer cuts it, saves and stops, and ends fx with the exit's last words.
+pub fn beginExit() void {
+    exit_began.store(true, .release);
     closer.beginExit(exitCutFinish);
+}
+
+/// Keeps the resume line that a cut of the exit writes as the exit would
+/// have, once the exit gave the terminal back and fx's own theme styles it.
+pub fn keepExitResumeLine(line: []const u8) void {
+    const len = @min(line.len, cut_resume_line.len);
+    @memcpy(cut_resume_line[0..len], line[0..len]);
+    cut_resume_line_len.store(len, .release);
 }
 
 /// The exit gave the terminal back.
@@ -240,7 +256,38 @@ pub fn noteTerminalGivenBack() void {
 /// How many prompts the exit dropped before they started, for the cut's
 /// notice.
 pub fn noteExitUnsentPrompts(count: usize) void {
-    cut_unsent_prompts.store(count, .release);
+    const line = unsentPromptsLine(&cut_unsent_line, count) orelse "";
+    // The literal for one prompt is not in the buffer yet.
+    if (line.ptr != &cut_unsent_line) @memcpy(cut_unsent_line[0..line.len], line);
+    cut_unsent_line_len.store(line.len, .release);
+}
+
+/// Claims the exit's last words for its own end, which writes them itself.
+/// Returns false when a cut or a close signal took them first. A host that
+/// began no exit always writes its own.
+pub fn claimExitLines() bool {
+    if (!exit_began.load(.acquire)) return true;
+    return !exit_lines_claimed.swap(true, .acq_rel);
+}
+
+/// Test-only: forgets the exit's last words and their claim.
+fn resetExitLinesForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetExitLinesForTest is test-only");
+    exit_began.store(false, .seq_cst);
+    exit_lines_claimed.store(false, .seq_cst);
+    cut_unsent_line_len.store(0, .seq_cst);
+    cut_resume_line_len.store(0, .seq_cst);
+}
+
+/// Writes the exit's last words that it kept, unless another took them.
+/// Async-signal-safe: one atomic exchange and `write(2)`.
+fn writeExitLines() void {
+    if (exit_lines_claimed.swap(true, .acq_rel)) return;
+    // Nothing is left to tell when these writes fail.
+    const unsent_len = cut_unsent_line_len.load(.acquire);
+    if (unsent_len > 0) _ = std.c.write(std.posix.STDOUT_FILENO, &cut_unsent_line, unsent_len);
+    const resume_len = cut_resume_line_len.load(.acquire);
+    if (resume_len > 0) _ = std.c.write(std.posix.STDOUT_FILENO, &cut_resume_line, resume_len);
 }
 
 /// The line that says how many prompts the exit dropped before they started,
@@ -251,21 +298,19 @@ pub fn unsentPromptsLine(buffer: []u8, count: usize) ?[]const u8 {
     return std.mem.print(buffer, "{d} prompts had not started, so they were not sent.\n", .{count}) catch null;
 }
 
-/// Ends the closer's cut of the exit, on the closer thread after its save:
-/// gives the terminal back when the exit had not, then says what the exit
-/// would have said. The closer then ends fx with status 0.
+/// Ends every cut of the exit, on the closer thread after its save, at the
+/// deadline or on a close signal: gives the terminal back when the exit had
+/// not, then says what the exit would have said. The closer then ends fx,
+/// with status 0 for the deadline, or by the signal.
 fn exitCutFinish() void {
     if (!terminal_given_back.load(.acquire)) {
         restoreFoundTty(std.posix.STDIN_FILENO);
         // Nothing is left to tell when this write fails.
         _ = std.c.write(std.posix.STDOUT_FILENO, cut_restore.ptr, cut_restore.len);
+        // The signal's own handler then leaves the terminal as it is.
+        terminal_given_back.store(true, .release);
     }
-    var buffer: [96]u8 = undefined;
-    if (unsentPromptsLine(&buffer, cut_unsent_prompts.load(.acquire))) |line| {
-        _ = std.c.write(std.posix.STDOUT_FILENO, line.ptr, line.len);
-    }
-    const len = cut_resume_line_len.load(.acquire);
-    if (len > 0) _ = std.c.write(std.posix.STDOUT_FILENO, &cut_resume_line, len);
+    writeExitLines();
     debug_trace.logf("shutdown", "exit_ready cause=cut", .{});
 }
 
@@ -2452,4 +2497,32 @@ test "an owner change that drops a kept paint traces what it dropped and why" {
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "screen paint cut dropped"));
     try std.testing.expect(std.mem.find(u8, trace, "screen paint cut dropped bytes=19 reason=alternate_screen_owner_change") != null);
+}
+
+test "the exit's last words are claimed once, by the exit's end or by a cut, and kept ready to write" {
+    resetExitLinesForTest();
+    defer resetExitLinesForTest();
+    // A host that began no exit writes its own words every time.
+    try std.testing.expect(claimExitLines());
+    try std.testing.expect(claimExitLines());
+
+    exit_began.store(true, .seq_cst);
+    noteExitUnsentPrompts(1);
+    try std.testing.expectEqualStrings("1 prompt had not started, so it was not sent.\n", cut_unsent_line[0..cut_unsent_line_len.load(.seq_cst)]);
+    noteExitUnsentPrompts(3);
+    try std.testing.expectEqualStrings("3 prompts had not started, so they were not sent.\n", cut_unsent_line[0..cut_unsent_line_len.load(.seq_cst)]);
+    keepExitResumeLine("Resume this session with:\nfx --resume session-123\n");
+    try std.testing.expectEqualStrings("Resume this session with:\nfx --resume session-123\n", cut_resume_line[0..cut_resume_line_len.load(.seq_cst)]);
+    // The exit's own end takes them first: a cut after it writes nothing.
+    try std.testing.expect(claimExitLines());
+    try std.testing.expect(!claimExitLines());
+
+    // A cut takes them first: the exit's end then leaves them. The test
+    // writes no words, since stdout here is the test runner's.
+    resetExitLinesForTest();
+    exit_began.store(true, .seq_cst);
+    noteExitUnsentPrompts(0);
+    try std.testing.expectEqual(@as(usize, 0), cut_unsent_line_len.load(.seq_cst));
+    writeExitLines();
+    try std.testing.expect(!claimExitLines());
 }

@@ -351,7 +351,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         } else {
             var shutdown = app.shutdownForProcessExit();
             defer shutdown.deinit(alloc);
-            writeUnsentPrompts(deps, shutdown.unsent_prompts);
+            if (app_lifecycle.claimExitLines()) writeUnsentPrompts(deps, shutdown.unsent_prompts);
             if (shutdown.failure) |err| reportShutdownFailure(deps, err);
         }
     };
@@ -465,7 +465,11 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.deinit();
         break :blk .{};
     } else app.shutdownForProcessExit();
-    writeUnsentPrompts(deps, shutdown.unsent_prompts);
+    // The exit's last words appear once: a close signal from here on ends fx
+    // at once, and its handler writes them when this did not take them first
+    // (`app_lifecycle.claimExitLines`).
+    const writes_last_words = cooperative or app_lifecycle.claimExitLines();
+    if (writes_last_words) writeUnsentPrompts(deps, shutdown.unsent_prompts);
     const handoff_value = shutdown.handoff;
     if (shutdown.failure) |err| {
         if (handoff_value) |value| {
@@ -542,7 +546,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         else
             formatResumeHandoff(&message_buffer, handoff.session_id)) catch return .returned;
         debug_trace.logf("shutdown", "stage_begin name=resume_line_write", .{});
-        deps.write_stdout(deps.stdout_ctx, message) catch {};
+        if (writes_last_words) deps.write_stdout(deps.stdout_ctx, message) catch {};
     }
     debug_trace.logf("shutdown", "exit_ready", .{});
     return .returned;

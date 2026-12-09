@@ -1423,7 +1423,7 @@ const App = struct {
         // KeyExit, ExitWithinBudget, SessionResumable). Nothing below joins a
         // thread that can wait past it, and nothing is freed: the process
         // ends next.
-        self.beginProcessExit(main_agent);
+        app_lifecycle.beginExit();
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
         if (comptime !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
@@ -1434,6 +1434,7 @@ const App = struct {
         self.releaseTerminalTraced(&shutdown_trace);
         app_lifecycle.noteTerminalGivenBack();
         defer app_lifecycle.uninstallAbnormalExitHandlers();
+        keepCutResumeLine(main_agent);
 
         shutdown_trace.begin("background_stops");
         // Exit never waits, not even for a sign-in refresh, which is never cut
@@ -1524,8 +1525,16 @@ const App = struct {
             self.user_hooks = null;
         }
         self.hook_job.deinit();
-        // The MCP servers, the `/mods` jobs' commands, and every other child
-        // stop here by how each stops (`process_group.stopEvery`).
+        // No turn runs now, so nothing reads the named theme: the resume line
+        // the exit prints next takes fx's own dim style.
+        RenderAppRuntime.releaseAppliedThemes(self);
+        // The MCP host signals its servers and waits for none
+        // (`tests/tla/mcp_host/HostLifecycle.tla`); the stop below ends any
+        // that is left.
+        shutdown_trace.begin("mcp_servers_signal");
+        self.mcp.deinitForProcessExit();
+        // The `/mods` jobs' commands and every other child stop here by how
+        // each stops (`process_group.stopEvery`).
         shutdown_trace.begin("save_and_stop");
         _ = closer.finishExit();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
@@ -1702,14 +1711,13 @@ const App = struct {
         );
     }
 
-    /// Begins the process's exit (`app_lifecycle.beginExit`) with the resume
-    /// line a cut of it writes: main's saved session's, as its own close
-    /// would name.
-    fn beginProcessExit(self: *App, agent: *agents.Agent) void {
-        _ = self;
+    /// Keeps the resume line a cut of the exit writes: main's saved
+    /// session's, as its own close would name, in fx's own theme, as the exit
+    /// prints it after it released a named one.
+    fn keepCutResumeLine(agent: *agents.Agent) void {
         var buffer: [512]u8 = undefined;
-        const id = SessionAppRuntime.exitResumeSessionId(agent) orelse return app_lifecycle.beginExit(null);
-        app_lifecycle.beginExit(App.formatResumeHandoff(&buffer, id) catch null);
+        const id = SessionAppRuntime.exitResumeSessionId(agent) orelse return;
+        app_lifecycle.keepExitResumeLine(ui_render.formatOwnResumeHandoff(&buffer, id) catch return);
     }
 
     /// A wait of the exit ran out at its handover: the closer cuts the exit
