@@ -3898,6 +3898,43 @@ const session_tests = struct {
         }
     }
 
+    test "after a snapshot that fails to write, the next try waits for snapshot_every_bytes more, so a full disk is not tried on every append" {
+        if (!hooks) return error.SkipZigTest;
+        const every: u64 = 2048;
+        var t: TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = every });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{.turn_started});
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+
+        // Every append plans its snapshot to fail; a plan the append left
+        // unused means it tried no snapshot.
+        t.fault.fail_error = error.NoSpace;
+        var tries: std.ArrayList(u64) = .empty;
+        defer tries.deinit(gpa);
+        var longest: u64 = 0;
+        for (0..400) |_| {
+            const before = try logLen(&t, id);
+            t.fault.next_write = .{ .after_calls = 1, .keep = 10, .then = .fail };
+            _ = try s.append(&.{item});
+            const after = try logLen(&t, id);
+            longest = @max(longest, after - before);
+            if (t.fault.next_write == null) try tries.append(gpa, after) else t.fault.next_write = null;
+        }
+        try testing.expectEqual(tries.items.len, t.recorder.count(.snapshot_write_failed));
+        try testing.expect(tries.items.len >= 3);
+        // Each try waits as long as after a snapshot that was written.
+        for (tries.items[1..], tries.items[0 .. tries.items.len - 1]) |next, prev| {
+            try testing.expect(next - prev >= every);
+            try testing.expect(next - prev < every + longest);
+        }
+        try testing.expectEqual(@as(?storage.IoFault, null), s.failedCause());
+        _ = try s.append(&.{.turn_committed});
+        try closeAndDestroy(s);
+    }
+
     test "an import whose snapshot fails to write, on a full disk, a quota or an I/O error, is cut back, and the import is published" {
         if (!hooks) return error.SkipZigTest;
         for ([_]storage.Error{ error.NoSpace, error.Io }) |cause| {
