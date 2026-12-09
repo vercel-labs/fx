@@ -109,6 +109,11 @@ fn writeLocked(
     var lock = io_mod.acquireTimedAdvisoryLockCancellable(&sandbox, lock_name, lock_limit_ms, cancel_flag) catch |err| return switch (err) {
         error.LockBusy => .lock_busy,
         error.Cancelled => .cancelled,
+        error.PrivateStatePermissionsUnsupported => refusedFmt(
+            alloc,
+            "{s}/{s}/{s} has unsafe permissions; remove it or set mode 0600, then try again.",
+            .{ paths.fx_home, sandbox_name, lock_name },
+        ),
         else => ioFailed(alloc, "could not lock {s}: {s}", .{ lock_name, @errorName(err) }),
     };
     defer lock.release();
@@ -453,4 +458,31 @@ test "copy_writer respects config.lock and cancel flag" {
     const cancelled = appendWithLockLimit(testing.allocator, .{ .fx_home = fx_home, .home = "/Users/example" }, "/Users/example/code/app", &cancel_true, 1000);
     defer cancelled.deinit(testing.allocator);
     try testing.expectEqual(std.meta.Tag(WriteResult).cancelled, std.meta.activeTag(cancelled));
+}
+
+test "copy_writer reports plain message for unsafe config.lock permissions" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx_home = try makeFxHome(testing.allocator, tmp.dir);
+    defer testing.allocator.free(fx_home);
+
+    try tmp.dir.createDirPath(testing.io, "fxhome/sandbox");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fxhome/sandbox/config.lock", .data = "" });
+    const lock_path = try std.Io.Dir.path.join(testing.allocator, &.{ fx_home, "sandbox", "config.lock" });
+    defer testing.allocator.free(lock_path);
+    var lock_file = try std.Io.Dir.openFileAbsolute(testing.io, lock_path, .{});
+    defer lock_file.close(testing.io);
+    try lock_file.setPermissions(testing.io, .fromMode(0o644));
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const res = appendCopyFolder(testing.allocator, .{ .fx_home = fx_home, .home = "/Users/example" }, "/Users/example/code/app", &cancel);
+    defer res.deinit(testing.allocator);
+    switch (res) {
+        .refused => |msg| {
+            try testing.expect(std.mem.find(u8, msg, "config.lock") != null);
+            try testing.expect(std.mem.find(u8, msg, "PrivateStatePermissionsUnsupported") == null);
+            try testing.expect(std.mem.find(u8, msg, "0600") != null);
+        },
+        else => return error.TestExpectedRefused,
+    }
 }
