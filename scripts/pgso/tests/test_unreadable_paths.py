@@ -2894,13 +2894,27 @@ class UnreadablePathTests(unittest.TestCase):
 
     @staticmethod
     def bare_file_calls_in(source: str) -> list[str]:
-        """Each Path mkdir, unlink, read_text, read_bytes, write_text and
-        write_bytes, each sha256_file and each stat().st_size anywhere in
+        """Each Path mkdir, unlink, read_text, read_bytes, write_text,
+        write_bytes, open and rename, each open(), os.replace() and
+        os.rename(), each sha256_file and each stat().st_size anywhere in
         `source` that no handler of OSError around it in its own function
-        guards, as `<function>: <call>`."""
+        guards, as `<function>: <call>`. PipelinePaths.open opens no file."""
         import ast
 
-        methods = ("mkdir", "unlink", "read_text", "read_bytes", "write_text", "write_bytes")
+        methods = ("mkdir", "unlink", "read_text", "read_bytes", "write_text", "write_bytes", "open", "rename")
+
+        def is_file_call(call: ast.Call) -> bool:
+            function = call.func
+            if isinstance(function, ast.Name):
+                return function.id in ("sha256_file", "open")
+            if not isinstance(function, ast.Attribute):
+                return False
+            receiver = function.value
+            if isinstance(receiver, ast.Name) and receiver.id == "os":
+                return function.attr in ("replace", "rename")
+            if isinstance(receiver, ast.Name) and receiver.id == "PipelinePaths":
+                return False
+            return function.attr in methods
 
         def catches_os_error(handler: ast.ExceptHandler) -> bool:
             if handler.type is None:
@@ -2923,10 +2937,8 @@ class UnreadablePathTests(unittest.TestCase):
                     visit(child, guarded, function)
                 return
             if not guarded:
-                if isinstance(node, ast.Call):
-                    method = isinstance(node.func, ast.Attribute) and node.func.attr in methods
-                    if method or (isinstance(node.func, ast.Name) and node.func.id == "sha256_file"):
-                        found.append(f"{function}: {ast.unparse(node)}")
+                if isinstance(node, ast.Call) and is_file_call(node):
+                    found.append(f"{function}: {ast.unparse(node)}")
                 if isinstance(node, ast.Attribute) and node.attr == "st_size" and isinstance(node.value, ast.Call):
                     found.append(f"{function}: {ast.unparse(node)}")
             for child in ast.iter_child_nodes(node):
@@ -2936,11 +2948,160 @@ class UnreadablePathTests(unittest.TestCase):
             visit(node, False, "<module>")
         return found
 
+    def test_the_scan_finds_each_kind_of_bare_file_call(self) -> None:
+        source = "\n".join([
+            "def f(path, other):",
+            "    path.open('rb')",
+            "    path.rename(other)",
+            "    os.replace(path, other)",
+            "    open(path)",
+            "    PipelinePaths.open(path)",
+            "    'a'.replace('a', 'b')",
+            "    try:",
+            "        path.open('rb')",
+            "    except OSError:",
+            "        pass",
+        ])
+        self.assertEqual(
+            ["f: path.open('rb')", "f: path.rename(other)", "f: os.replace(path, other)", "f: open(path)"],
+            self.bare_file_calls_in(source),
+        )
+
     def test_no_bare_file_call_is_left_in_the_reviewed_modules(self) -> None:
+        # ir_size.py and ir_merge_similar.py run by their paths; their own
+        # handlers name each file, and main prints one escaped line.
         folder = pathlib.Path(pgso_main.__file__).parent
-        for module in ("corpus.py", "addon.py", "distributed.py", "pipeline.py", "qualify.py"):
+        for module in ("corpus.py", "addon.py", "distributed.py", "pipeline.py", "qualify.py", "linux.py", "macos.py", "ir_size.py", "ir_merge_similar.py"):
             with self.subTest(module=module):
                 self.assertEqual([], self.bare_file_calls_in((folder / module).read_text(encoding="utf-8")))
+
+    def refused_and_locked(self, path: pathlib.Path):
+        """The ways `path` cannot be read, each as a name and a function that
+        makes its context: an open refused as for mode 000, then, where the
+        mode holds for this user, real mode 000."""
+        yield "refused open", lambda: denied("open", path)
+        path.chmod(0)
+        try:
+            if mode_holds(path.read_bytes):
+                yield "mode 000", contextlib.nullcontext
+        finally:
+            path.chmod(0o644)
+
+    def test_the_stream_helpers_name_each_failure(self) -> None:
+        # The deep review of #5022, FOLLOW-UP 2: header reads, line reads and
+        # moves of the sibling modules were a raw OSError.
+        from scripts.pgso import model
+
+        file = self.root / "file.bc"
+        file.write_bytes(b"BC\xc0\xde and more\nsecond line\n")
+        self.assertEqual(b"BC\xc0\xde", model.read_start(file, 4, "the bitcode"))
+        self.assertEqual(["BC\ufffd\ufffd and more\n", "second line\n"], list(model.text_lines(file, "the IR", errors="replace")))
+        for case, refusal in self.refused_and_locked(file):
+            with self.subTest(case=case, helper="read_start"):
+                with refusal(), self.assertRaises(PgsoError) as raised:
+                    model.read_start(file, 4, "the bitcode")
+                self.assertEqual(f"could not read the bitcode: {file}: Permission denied", str(raised.exception))
+            with self.subTest(case=case, helper="text_lines"):
+                with refusal(), self.assertRaises(PgsoError) as raised:
+                    list(model.text_lines(file, "the IR"))
+                self.assertEqual(f"could not read the IR: {file}: Permission denied", str(raised.exception))
+        with self.subTest(helper="move_file"):
+            taken = self.root / "taken"
+            taken.mkdir()
+            (taken / "kept").write_text("x", encoding="utf-8")
+            with self.assertRaises(PgsoError) as raised:
+                model.move_file(file, taken, "the output")
+            self.assertRegex(str(raised.exception), rf"^could not write the output: {taken}: {file}: (Is a directory|Directory not empty|File exists)$")
+            model.move_file(file, self.root / "moved.bc", "the output")
+            self.assertEqual(b"BC", (self.root / "moved.bc").read_bytes()[:2])
+
+    def test_a_left_temporary_is_noted_only_when_it_is_there(self) -> None:
+        from scripts.pgso import model
+
+        left = self.root / "left.tmp"
+        for case, made in (("made and kept", True), ("never made", False)):
+            with self.subTest(case=case):
+                if made:
+                    left.write_text("partial", encoding="utf-8")
+                error = PgsoError("the step failed")
+                with denied("unlink", left):
+                    model.remove_left_file(left, "merged profile", error)
+                notes = getattr(error, "__notes__", [])
+                self.assertEqual([f"the temporary merged profile {left} could not be removed"] if made else [], notes)
+                left.unlink(missing_ok=True)
+        with self.subTest(case="removed"):
+            left.write_text("partial", encoding="utf-8")
+            error = PgsoError("the step failed")
+            model.remove_left_file(left, "merged profile", error)
+            self.assertFalse(left.exists())
+            self.assertEqual([], getattr(error, "__notes__", []))
+
+    def test_a_merged_profile_temporary_is_removed_after_an_error_or_an_interrupt(self) -> None:
+        # The deep review of #5022: _merge_profiles left the temporary
+        # profile that llvm-profdata wrote when a later step failed.
+        output = self.root / "profiles" / "merged.profdata"
+        toolchain = mock.Mock(llvm_profdata="llvm-profdata")
+
+        def merge_then(failure):
+            def run_checked(argv, **_kwargs):
+                pathlib.Path(argv[3]).write_bytes(b"profile")
+                if failure is not None:
+                    raise failure
+            return run_checked
+
+        def temporaries() -> list[str]:
+            return sorted(path.name for path in output.parent.iterdir() if path.name.endswith(".tmp"))
+
+        for case, failure in (("a failed merge", PgsoError("llvm-profdata merge failed")), ("an interrupt", KeyboardInterrupt())):
+            with self.subTest(case=case):
+                with mock.patch.object(pipeline, "run_checked", merge_then(failure)), self.assertRaises(type(failure)):
+                    pipeline._merge_profiles(toolchain, (self.root / "a.profraw",), output, self.root / "merge.json")
+                self.assertEqual([], temporaries())
+        with self.subTest(case="a move that fails"):
+            output.mkdir()
+            (output / "kept").write_text("x", encoding="utf-8")
+            with mock.patch.object(pipeline, "run_checked", merge_then(None)), self.assertRaises(PgsoError) as raised:
+                pipeline._merge_profiles(toolchain, (self.root / "a.profraw",), output, self.root / "merge.json")
+            self.assertTrue(str(raised.exception).startswith(f"could not write merged profile: {output}: "), str(raised.exception))
+            self.assertEqual([], temporaries())
+            (output / "kept").unlink()
+            output.rmdir()
+        with self.subTest(case="a temporary that cannot be removed"):
+            real_unlink = pathlib.Path.unlink
+
+            def refused(path, *args, **kwargs):
+                if path.name.endswith(".tmp"):
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_unlink(path, *args, **kwargs)
+
+            with mock.patch.object(pipeline, "run_checked", merge_then(PgsoError("llvm-profdata merge failed"))), mock.patch.object(pathlib.Path, "unlink", refused):
+                with self.assertRaises(PgsoError) as raised:
+                    pipeline._merge_profiles(toolchain, (self.root / "a.profraw",), output, self.root / "merge.json")
+            [left] = temporaries()
+            self.assertEqual([f"the temporary merged profile {output.parent / left} could not be removed"], raised.exception.__notes__)
+
+    def test_the_sibling_reads_name_their_files(self) -> None:
+        from scripts.pgso import ir_size, linux
+
+        bitcode = self.root / "module.bc"
+        bitcode.write_bytes(b"BC\xc0\xde")
+        ir = self.root / "module.ll"
+        ir.write_text("define void @f() {\n}\n", encoding="utf-8")
+        order = self.root / "startup.order"
+        order.write_text("f\n", encoding="utf-8")
+        cases = (
+            ("bitcode header", bitcode, lambda: pipeline._require_bitcode_header(bitcode), PgsoError, f"could not read LLVM bitcode: {bitcode}: Permission denied"),
+            ("ReleaseSafe IR", ir, lambda: pipeline.verify_release_safe_ir(ir), PgsoError, f"could not read ReleaseSafe check IR: {ir}: Permission denied"),
+            ("startup order", order, lambda: linux.link_order_text(mock.Mock(startup_order=order), self.root / "missing.order"), PgsoError, f"could not read startup function order: {order}: Permission denied"),
+            ("profile-use IR", ir, lambda: linux.append_outlined_helpers([], {"f": 0}, ir, set()), PgsoError, f"could not read profile-use IR: {ir}: Permission denied"),
+            ("skipped pass input", bitcode, lambda: ir_size._copy_unchanged(bitcode, self.root / "out.bc"), ir_size.PassError, f"could not read input bitcode: {bitcode}: Permission denied"),
+        )
+        for name, path, run, kind, message in cases:
+            for case, refusal in self.refused_and_locked(path):
+                with self.subTest(read=name, case=case):
+                    with refusal(), self.assertRaises(kind) as raised:
+                        run()
+                    self.assertEqual(message, str(raised.exception))
 
     def test_the_file_helpers_name_each_failure(self) -> None:
         from scripts.pgso import model
@@ -3167,17 +3328,14 @@ class UnreadablePathTests(unittest.TestCase):
 
         paths = addon.AddonPaths(self.root / "addon")
         paths.root.mkdir()
-        staged = paths.manifest.with_name(paths.manifest.name + ".staged")
-        staged.mkdir()
-        with self.assertRaises(PgsoError) as raised:
-            addon.write_manifest(paths, {"command": "build"})
-        self.assertEqual(f"could not write addon manifest: {staged}: Is a directory", str(raised.exception))
-        staged.rmdir()
         paths.manifest.mkdir()
         (paths.manifest / "kept").write_text("x", encoding="utf-8")
         with self.assertRaises(PgsoError) as raised:
             addon.write_manifest(paths, {"command": "build"})
         self.assertTrue(str(raised.exception).startswith(f"could not write addon manifest: {paths.manifest}: "), str(raised.exception))
+        # The deep review of #5022: the manifest goes through
+        # write_text_replacing, so no staged copy is left after an error.
+        self.assertEqual(["manifest.json"], sorted(path.name for path in paths.root.iterdir()))
         paths.home.write_text("a file in the way", encoding="utf-8")
         with self.assertRaises(PgsoError) as raised:
             addon.measure(paths, self.root / "control", self.root / "candidate", 1)

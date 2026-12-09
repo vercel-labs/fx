@@ -263,6 +263,20 @@ class PassError(Exception):
     pass
 
 
+def _copy_unchanged(source: pathlib.Path, output: pathlib.Path) -> None:
+    """Writes the input bitcode to `output` as it is, for a pass that skips.
+    A read or write that fails is a PassError that names the file, which
+    main reports on one escaped line."""
+    try:
+        data = source.read_bytes()
+    except OSError as error:
+        raise PassError(f"could not read input bitcode: {source}: {error.strerror or error}") from error
+    try:
+        output.write_bytes(data)
+    except OSError as error:
+        raise PassError(f"could not write output bitcode: {output}: {error.strerror or error}") from error
+
+
 class _Skip(Exception):
     pass
 
@@ -1851,7 +1865,7 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
                 summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(phi)))
                 raise reason
     except _Skip as reason:
-        output.write_bytes(source.read_bytes())
+        _copy_unchanged(source, output)
         summary["skipped"] = str(reason)
         return summary
 
@@ -2297,10 +2311,13 @@ def minsize_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
             if llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize):
                 small.append(name)
         fn = llvm.NextFunction(fn)
-    output.write_text(
-        json.dumps({"defined": sorted(defined), "minsize": sorted(small)}, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    try:
+        output.write_text(
+            json.dumps({"defined": sorted(defined), "minsize": sorted(small)}, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as error:
+        raise PassError(f"could not write minsize function list: {output}: {error.strerror or error}") from error
     return {"pass": "minsize-functions", "defined_functions": len(defined), "minsize_functions": len(small)}
 
 

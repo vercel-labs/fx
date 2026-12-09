@@ -1020,11 +1020,13 @@ class PgsoCorpusTests(unittest.TestCase):
         outcomes: list[BaseException | None],
         cleanups: list[BaseException | None],
         reset_error: BaseException | None = None,
+        stderr: io.StringIO | None = None,
     ):
         """run_behavior_corpus on one tmux E2E scenario whose attempts end as
         `outcomes` say (an error to raise, or None for a pass) and whose tmux
         cleanups after them as `cleanups` say. A `reset_error` makes the
-        reset before the retry raise it. Returns the result or the error, the
+        reset before the retry raise it, and `stderr` takes the place of the
+        stream the progress lines go to. Returns the result or the error, the
         stderr, and the number of attempts run."""
         scenario = dataclasses_replace_test_file(self.make_scenario(name, requires_tmux=True), f"{name}.test.ts")
         binary = self.root / f"{name}-candidate-fx"
@@ -1047,7 +1049,7 @@ class PgsoCorpusTests(unittest.TestCase):
             if error is not None:
                 raise error
 
-        stderr = io.StringIO()
+        stderr = io.StringIO() if stderr is None else stderr
         with contextlib.ExitStack() as patches:
             patches.enter_context(mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux))
             if reset_error is not None:
@@ -1155,6 +1157,26 @@ class PgsoCorpusTests(unittest.TestCase):
             ]
             self.assertEqual(notes, outcome.__notes__)
             self.assertEqual("\n".join([str(reset), *notes]), outcome.result.results[-1].error)
+        with self.subTest(case="a retry line that cannot be written"):
+            # The deep review of #5022: a stderr that is closed, as a pipe
+            # whose reader ended, made the error lose attempt 0's error.
+            class ClosedPipe(io.StringIO):
+                def write(self, _text: str) -> int:
+                    raise BrokenPipeError(32, "Broken pipe")
+
+            outcome, _stderr, ran = self.retried_tmux_scenario(
+                "tui-pipe", [PgsoError("first \x1b[2J failure"), None], [cleanup, None], stderr=ClosedPipe()
+            )
+            self.assertEqual(1, ran)
+            self.assertIsInstance(outcome, CorpusRunError)
+            self.assertEqual("behavior corpus scenario failed: tui-pipe: [Errno 32] Broken pipe", str(outcome))
+            notes = [
+                "the first attempt also failed: first \x1b[2J failure",
+                "the tmux cleanup also failed: could not read tmux directory: /tmp/fxp-tmux-a: Permission denied",
+                "the tmux directory /tmp/fxp-tmux-a could not be removed",
+            ]
+            self.assertEqual(notes, outcome.__notes__)
+            self.assertEqual("\n".join(["[Errno 32] Broken pipe", *notes]), outcome.result.results[-1].error)
         for interrupt in (KeyboardInterrupt(), SystemExit(3)):
             with self.subTest(case=type(interrupt).__name__):
                 outcome, stderr, ran = self.retried_tmux_scenario("tui-stop", [interrupt, None], [None, None])
