@@ -33,6 +33,7 @@ const shimmer_runtime = @import("transcript/shimmer_runtime.zig");
 const transcript_painter = @import("transcript/painter.zig");
 const transcript_io = @import("transcript/io.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
+const transcript_store = @import("transcript/store.zig");
 const resume_projection = @import("transcript/resume_projection.zig");
 const source_preparation = @import("transcript/source_preparation.zig");
 const full_transcript_screen = @import("full_transcript_screen.zig");
@@ -14293,7 +14294,7 @@ const FrameCutPhase = @FieldType(render_engine.terminal_diff.FrameCut, "phase");
 fn setUpRewriteShrinkWithFooterGrowth(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt, raw_rows: usize) !void {
     const alloc = h.alloc;
     try h.shell.initViewport(&h.metrics, 1);
-    const notice = try h.shell.appendReplaceableSemanticNotice(alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc\nd\ne\nf" });
+    const notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc\nd\ne\nf" });
     try fillFrame(h, screen, input, approval);
     for (0..raw_rows) |i| {
         var buf: [32]u8 = undefined;
@@ -14306,8 +14307,7 @@ fn setUpRewriteShrinkWithFooterGrowth(h: *Harness, screen: *FillScrollback, inpu
     try std.testing.expectEqual(.stable, h.shell.transcriptCommitDiagnostic().state);
     const before = try alloc.dupe(u8, h.shell.transcript_commit_state.stable.flow);
     defer alloc.free(before);
-    const replaced = try h.shell.replaceSemanticNotice(alloc, notice, .{ .topic = "t", .tone = .information, .body = "longer line one\nlonger line two" });
-    try std.testing.expect(replaced);
+    try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, alloc, notice, .{ .topic = "t", .tone = .information, .body = "longer line one\nlonger line two" });
     for (0..2 * @as(usize, h.shell.layout.cols)) |_| try input.insertionState().insertByte(alloc, 'k');
     var source = try h.shell.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
