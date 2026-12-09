@@ -884,6 +884,10 @@ def _reset_failed_tmux_e2e_attempt(
     state: object,
 ) -> None:
     scenario_home = runtime_home / scenario.name
+    # A home outside runtime_home is refused before anything outside it is
+    # read.
+    if scenario_home.parent != runtime_home:
+        raise PgsoError(f"refusing to reset unsafe scenario home: {scenario_home}")
     # One lstat: is_symlink() raises a raw PermissionError on 3.12 and 3.13
     # in a folder that cannot be searched.
     try:
@@ -892,7 +896,7 @@ def _reset_failed_tmux_e2e_attempt(
         linked = False
     except OSError as error:
         raise PgsoError(f"could not read scenario home: {path_error(scenario_home, error)}") from error
-    if scenario_home.parent != runtime_home or linked:
+    if linked:
         raise PgsoError(f"refusing to reset unsafe scenario home: {scenario_home}")
     try:
         shutil.rmtree(scenario_home, ignore_errors=False)

@@ -263,16 +263,19 @@ class PgsoCliTests(unittest.TestCase):
             locked = mode_holds(lambda: (output / "probe").write_text(""))
         finally:
             os.chmod(output, 0o755)
-        if not locked:
-            self.skipTest("this user can write into a folder at mode 555")
-        self.assertEqual("wrong LLVM version", str(raised.exception))
-        [note] = raised.exception.__notes__
-        self.assertRegex(
-            note,
-            rf"^the evidence manifest could not record this failure: could not write evidence manifest: {re.escape(str(output.resolve()))}/\.manifest\.json\.[0-9a-f]+\.tmp: Permission denied$",
-        )
-        # The manifest still says what it said before the failure.
-        self.assertEqual("running", json.loads((output / "manifest.json").read_text())["status"])
+        # The deep review of #5147: only this part needs a real folder at 555,
+        # so only it is left out when this user can write there (root), and
+        # the cases above stay reported as run.
+        if locked:
+            with self.subTest(case="a folder at 555"):
+                self.assertEqual("wrong LLVM version", str(raised.exception))
+                [note] = raised.exception.__notes__
+                self.assertRegex(
+                    note,
+                    rf"^the evidence manifest could not record this failure: could not write evidence manifest: {re.escape(str(output.resolve()))}/\.manifest\.json\.[0-9a-f]+\.tmp: Permission denied$",
+                )
+                # The manifest still says what it said before the failure.
+                self.assertEqual("running", json.loads((output / "manifest.json").read_text())["status"])
 
     def run_all_command(self, around=contextlib.nullcontext):
         """Runs the `all` command with every build step faked, inside

@@ -1494,6 +1494,13 @@ class PgsoCorpusTests(unittest.TestCase):
                 corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, linked, {}, set())
             self.assertEqual(f"refusing to reset unsafe scenario home: {runtime_home / 'linked'}", str(raised.exception))
             self.assertTrue(home.is_dir())
+        # The deep review of #5147: a home outside runtime_home is refused
+        # before its lstat, so nothing outside runtime_home is read.
+        with self.subTest(case="a home outside runtime_home is refused before it is read"):
+            outside = self.make_scenario("../outside/sub")
+            with mock.patch.object(pathlib.Path, "lstat", side_effect=AssertionError("lstat outside runtime_home")), self.assertRaises(PgsoError) as raised:
+                corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, outside, {}, set())
+            self.assertEqual(f"refusing to reset unsafe scenario home: {runtime_home / '../outside/sub'}", str(raised.exception))
 
     def test_the_raw_profile_listing_finds_what_glob_found(self) -> None:
         from scripts.pgso.model import raw_profiles
