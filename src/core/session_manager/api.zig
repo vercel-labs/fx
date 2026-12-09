@@ -17,6 +17,7 @@
 //! the diagnostics callback (`index_stale`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const schema = @import("schema.zig");
 const storage = @import("storage.zig");
 const lock_wait = @import("lock_wait.zig");
@@ -726,6 +727,15 @@ pub const Session = struct {
         };
     }
 };
+
+/// Test builds: how many loads read the lines before a snapshot again for
+/// what it lacked (D114).
+pub fn testRecounts() u64 {
+    return if (builtin.is_test) session_mod.test_recounts.load(.monotonic) else 0;
+}
+
+/// Test builds: a log whose snapshots read as an older fx wrote them.
+pub const testLogWithOlderSnapshots = session_mod.testLogWithOlderSnapshots;
 
 /// Test and driver builds only (`-Dhooks=true`): fault injection, the trace
 /// writer and the internals a tracer reads. Empty in the build fx uses. Kept

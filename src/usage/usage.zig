@@ -1991,6 +1991,26 @@ test "AI Gateway's 403 to a usage report says the team cannot read reports, not 
     }
 }
 
+test "a ChatGPT or Grok 403 to a usage read still says the sign-in was refused and asks for a newer token" {
+    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9" };
+    const xai: Credential = .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7" };
+    for ([_]Credential{ chatgpt, xai }) |credential| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(&tmp);
+        defer testing.allocator.free(home);
+        var gateway: FakeGateway = .{ .status = 403 };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer dashboard.deinit();
+        dashboard.open(credential);
+        dashboard.waitForFetch();
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expectEqual(Status{ .failed = .refused }, snap.status);
+        try testing.expectEqual(@as(usize, 1), gateway.renewals);
+    }
+}
+
 test "an answer that arrived but cannot be read shows as a bad response, not a network failure" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

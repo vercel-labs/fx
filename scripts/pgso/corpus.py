@@ -22,6 +22,7 @@ from scripts.pgso.model import (
     checked_is_file,
     copy_executable,
     copy_notes,
+    is_scenario_name,
     make_folder,
     matching_names,
     missing_or_empty,
@@ -204,7 +205,7 @@ def _parse_scenario(
     values.update(_mapping(raw, "scenario"))
 
     name = values.get("name")
-    if not isinstance(name, str) or re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) is None:
+    if not is_scenario_name(name):
         raise PgsoError(f"invalid scenario name: {name!r}")
     argv = _string_sequence(values.get("argv"), f"scenario {name} argv")
 
@@ -883,8 +884,23 @@ def _reset_failed_tmux_e2e_attempt(
     environment: Mapping[str, str],
     state: object,
 ) -> None:
+    # A name that is not a scenario name, such as `..`, a path or one with a
+    # NUL, is refused before anything is read: `..` is a child of
+    # runtime_home by its parts, but it names the folder above it.
+    if not is_scenario_name(scenario.name):
+        raise PgsoError(f"refusing to reset an unsafe scenario name: {scenario.name!r}")
     scenario_home = runtime_home / scenario.name
-    if scenario_home.parent != runtime_home or scenario_home.is_symlink():
+    if scenario_home.parent != runtime_home:
+        raise PgsoError(f"refusing to reset unsafe scenario home: {scenario_home}")
+    # One lstat: is_symlink() raises a raw PermissionError on 3.12 and 3.13
+    # in a folder that cannot be searched.
+    try:
+        linked = stat.S_ISLNK(scenario_home.lstat().st_mode)
+    except FileNotFoundError:
+        linked = False
+    except OSError as error:
+        raise PgsoError(f"could not read scenario home: {path_error(scenario_home, error)}") from error
+    if linked:
         raise PgsoError(f"refusing to reset unsafe scenario home: {scenario_home}")
     try:
         shutil.rmtree(scenario_home, ignore_errors=False)

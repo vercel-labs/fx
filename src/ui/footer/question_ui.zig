@@ -6,6 +6,7 @@ const types = @import("../../core/shared/types.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
 const question_freeform_layout = @import("question_freeform_layout.zig");
+const unicode_classes = @import("../../core/shared/unicode_classes.zig");
 
 const markdown_document = render_engine.markdown_document;
 const question_resolution = render_engine.question_resolution;
@@ -318,8 +319,10 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
         cut = unit_start + unit.byte_len;
         // A zero-width mark before any text has no character of its own to
         // mark, so it makes no text: the row is blank, or it would accent
-        // its indent.
-        if (row[unit_start] != ' ' and (unit.cell_width > 0 or text_end > 0)) text_end = cut;
+        // its indent. Nor does one after a blank that the cut drops: it
+        // would bring the blank back before the ellipsis.
+        const blank = question_resolution.blankLength(row[unit_start..]) > 0;
+        if (!blank and (unit.cell_width > 0 or (text_end > 0 and text_end == unit_start))) text_end = cut;
     }
 
     // Spaces before the cut are dropped, and with them the sequences that go
@@ -450,23 +453,38 @@ fn writeWindowedQuestionPanel(
         above += @intFromBool(start < window.top);
         below += @intFromBool(start >= window_end);
     }
-    if (window.top > 0) try writeScrollMarker(writer, "↑", above);
+    if (window.top > 0) try writeScrollMarker(writer, "↑", above, row_budget);
     for (lines.items[window.top..window_end]) |line| {
         try writer.writeAll(line);
         try writer.writeByte('\n');
     }
-    if (window_end < total) try writeScrollMarker(writer, "↓", below);
+    if (window_end < total) try writeScrollMarker(writer, "↓", below, row_budget);
 }
 
 /// A dim row that stands for the option rows scrolled out of the window.
-/// `count` is 0 when only the rest of a visible option is hidden.
-fn writeScrollMarker(writer: *std.Io.Writer, arrow: []const u8, count: usize) !void {
+/// `count` is 0 when only the rest of a visible option is hidden. On a row
+/// too narrow for `    ↓ 2 more`, it takes the first shorter form that fits:
+/// without the indent, then `↓ 2`, then the arrow alone.
+fn writeScrollMarker(writer: *std.Io.Writer, arrow: []const u8, count: usize, row_budget: usize) !void {
+    var words_buf: [32]u8 = undefined;
+    var count_buf: [32]u8 = undefined;
+    const words = if (count > 0)
+        try std.mem.print(&words_buf, "{s} {d} more", .{ arrow, count })
+    else
+        try std.mem.print(&words_buf, "{s} more", .{arrow});
+    const counted = if (count > 0) try std.mem.print(&count_buf, "{s} {d}", .{ arrow, count }) else arrow;
+    const indent = question_freeform_layout.option_row_indent;
+    const words_width = display_width.visibleWidth(words);
     try writer.writeAll(ui_render.dim_style);
-    try writer.writeAll(question_freeform_layout.option_row_indent);
-    if (count > 0) {
-        try writer.print("{s} {d} more", .{ arrow, count });
+    if (display_width.visibleWidth(indent) + words_width <= row_budget) {
+        try writer.writeAll(indent);
+        try writer.writeAll(words);
+    } else if (words_width <= row_budget) {
+        try writer.writeAll(words);
+    } else if (display_width.visibleWidth(counted) <= row_budget) {
+        try writer.writeAll(counted);
     } else {
-        try writer.print("{s} more", .{arrow});
+        try writer.writeAll(arrow);
     }
     try writer.writeAll(ui_render.reset_style);
     try writer.writeByte('\n');
@@ -869,6 +887,9 @@ test "a question panel draws no mark on a blank before an option label or its de
         .{ .label = "Later" },
         .{ .label = " \u{0301}Maybe", .description = " \u{0301}not now" },
         .{ .label = "\u{00A0}\u{0301}Sure", .description = "\u{3000}\u{0301}fine" },
+        // From #4844's deep review: the other Unicode spaces kept the mark.
+        .{ .label = "\u{202F}\u{0301}Narrow", .description = "\u{2003}\u{0301}em" },
+        .{ .label = "\u{205F}\u{0301}Math", .description = "\u{1680}\u{0301}ogham" },
     };
     for ([_][]const u8{ "\u{0301}Pick one", "Pick one", " \u{0301}Pick one" }) |question| for ([_]bool{ false, true }) |markdown| for ([_]u16{ unbounded_rows, 4 }) |max_rows| {
         var prompt = question_prompt.QuestionPrompt{};
@@ -892,7 +913,7 @@ test "a question panel draws no mark on a blank before an option label or its de
                 var col: u16 = 1;
                 while (col <= cols) : (col += 1) {
                     const cell = grid.cellAt(1, col).?;
-                    const blank = cell.codepoint == ' ' or cell.codepoint == 0 or cell.codepoint == 0x00A0 or cell.codepoint == 0x3000;
+                    const blank = cell.codepoint == ' ' or cell.codepoint == 0 or (cell.codepoint >= 0x80 and unicode_classes.isWhitespace(cell.codepoint));
                     if (blank) try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
                 }
             }
@@ -1105,6 +1126,43 @@ test "tall question panel counts the options outside its window" {
     try std.testing.expect(std.mem.find(u8, text, "↓ 2 more") != null);
     try std.testing.expect(std.mem.find(u8, text, "3) Charlie") == null);
     try std.testing.expect(std.mem.find(u8, text, "6) Foxtrot") == null);
+}
+
+test "a tall question panel's scroll markers fit a narrow terminal" {
+    // From #4844's ship gate: a marker such as `    ↓ 2 more` is 12 columns
+    // wide, and it was never cut, so a windowed panel under 12 columns drew
+    // a row wider than the terminal.
+    const alloc = std.testing.allocator;
+    const Case = struct { question: []const u8, labels: []const []const u8 };
+    for ([_]Case{
+        .{ .question = "Pick one", .labels = &.{"Yes"} },
+        .{ .question = "Pick one", .labels = &.{ "Yes", "No" } },
+        .{ .question = "Which file should I keep?", .labels = &.{ "Yes", "No", "Maybe", "Later" } },
+    }) |case| {
+        var options: [4]types.QuestionOption = undefined;
+        for (case.labels, 0..) |label, index| options[index] = .{ .label = label };
+        var prompt = question_prompt.QuestionPrompt{};
+        defer prompt.deinit(alloc);
+        const entries = [_]types.QuestionBatchEntry{.{ .question = case.question, .options = options[0..case.labels.len] }};
+        try prompt.syncFrom(alloc, &entries);
+        var markers: usize = 0;
+        // Under 8 columns an option row is wider than the panel too, its
+        // indent and ordinal alone (FXC-3560), so the check starts at 8.
+        var cols: u16 = 8;
+        while (cols <= 20) : (cols += 1) {
+            const text = try composeQuestionPanelText(alloc, prompt.projection().?, cols, 4);
+            defer alloc.free(text);
+            var line_start: usize = 0;
+            while (line_start < text.len) {
+                const line = nextPanelLine(text, &line_start);
+                errdefer std.debug.print("{s} at {d} columns: {s}\n", .{ case.question, cols, line });
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+                if (std.mem.find(u8, line, "↓") != null) markers += 1;
+            }
+        }
+        // The marker still shows, cut to fit.
+        try std.testing.expect(markers > 0);
+    }
 }
 
 test "tall question panel shortens a long question before it hides the options" {
@@ -1353,6 +1411,28 @@ test "a cut question row with only a mark before its cut is blank" {
     out.clearRetainingCapacity();
     try writeRowWithEllipsis(&out.writer, "  a\u{0301}\u{6f22}", 4);
     try std.testing.expectEqualStrings("  a\u{0301}…" ++ ui_render.reset_style, out.written());
+}
+
+test "a cut question row drops the blank before its cut with the mark after it" {
+    // From #4844's deep review: a mark after a blank the cut drops counted as
+    // text, so the blank came back before the ellipsis with the mark on it.
+    // A no-break space and an ideographic space are blanks too.
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    for ([_]struct { row: []const u8, budget: usize }{
+        .{ .row = "  hello \u{0301}world", .budget = 9 },
+        .{ .row = "  hello\u{00A0}\u{0301}world", .budget = 9 },
+        .{ .row = "  hello\u{3000}\u{0301}world", .budget = 10 },
+        .{ .row = "  hello\u{3000}world", .budget = 10 },
+    }) |case| {
+        out.clearRetainingCapacity();
+        try writeRowWithEllipsis(&out.writer, case.row, case.budget);
+        try std.testing.expectEqualStrings("  hello…" ++ ui_render.reset_style, out.written());
+    }
+    // A mark right after drawn text still stays with it.
+    out.clearRetainingCapacity();
+    try writeRowWithEllipsis(&out.writer, "  hello\u{0301} world", 9);
+    try std.testing.expectEqualStrings("  hello\u{0301}…" ++ ui_render.reset_style, out.written());
 }
 
 test "a cut question row writes no sequence of the text it leaves out" {

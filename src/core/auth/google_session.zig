@@ -697,8 +697,9 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     if (bytes.len == 0) return error.InvalidGoogleSession;
     if (bytes.len > max_record_bytes) return error.GoogleSessionTooLarge;
 
-    // The arena holds the parse's copies of the tokens, also when the parse
-    // fails midway, so every block it gives back is wiped.
+    // The parse decodes the tokens, the DPoP key, and the nonce, so its arena
+    // wipes every block it gives back, also when the parse fails (R4.8).
+    // `Account.init` copies every field the record keeps onto `alloc`.
     var wiping: secret.Wiping = .init(alloc);
     var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer arena.deinit();
@@ -1318,6 +1319,52 @@ fn checkParseAllocationFailures(alloc: Allocator) !void {
     ;
     var record = try parse(alloc, sample);
     record.deinit(alloc);
+}
+
+const quoted_session_token = "SECRET_MARK_google_session";
+/// A token as a writer that escapes `/` saves it, such as a Google refresh
+/// token's `1//`. Its many escapes make the decoded copy grow after it holds
+/// the secret.
+const escaped_session_token = "\\u0053" ++ quoted_session_token[1..] ++ text_utils.repeat("\\/", 2048);
+const decoded_session_token = quoted_session_token ++ text_utils.repeat("/", 2048);
+
+/// A saved record whose refresh token, access token, and DPoP nonce are
+/// `token_json`.
+fn testSecretRecord(comptime token_json: []const u8) []const u8 {
+    return "{\"schema_version\":1,\"active_account_sub\":\"1076915035\",\"accounts\":{\"1076915035\":{\"subject\":\"1076915035\",\"email\":\"developer@example.com\",\"client_id\":\"client-1\",\"refresh_token\":\"" ++ token_json ++
+        "\",\"refresh_token_expires_at_s\":1764115200,\"access_token\":\"" ++ token_json ++
+        "\",\"access_token_expires_at_s\":1763514000,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"dpop_nonce\":\"" ++ token_json ++
+        "\",\"granted_scopes\":[\"openid\"]}}}";
+}
+
+fn expectSessionParseWiped(comptime token_json: []const u8, decoded: []const u8) !void {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
+    const alloc = scan.allocator();
+    var record = try parse(alloc, testSecretRecord(token_json));
+    const account = record.activeAccount().?;
+    try testing.expectEqualStrings(decoded, account.refresh_token);
+    try testing.expectEqualStrings(decoded, account.access_token);
+    try testing.expectEqualStrings(decoded, account.dpop_nonce.?);
+    record.deinit(alloc);
+    try scan.expectWiped();
+}
+
+test "a saved Google session with plain tokens parses and gives back no block that still holds them" {
+    // A plain token stays in the input, since the parse points into it. This
+    // pins that no copy of it reaches a block the parse gives back.
+    try expectSessionParseWiped(quoted_session_token, quoted_session_token);
+}
+
+test "a saved Google session with JSON-escaped tokens parses and gives back no block that still holds them" {
+    try expectSessionParseWiped(escaped_session_token, decoded_session_token);
+}
+
+test "a saved Google session that fails its parse after a token gives back no block that still holds it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
+    const cut = comptime testSecretRecord(escaped_session_token);
+    const end = comptime std.mem.find(u8, cut, "\"refresh_token_expires_at_s\"").?;
+    try testing.expectError(error.InvalidGoogleSession, parse(scan.allocator(), cut[0..end]));
+    try scan.expectWiped();
 }
 
 /// The most bytes of an input that `fuzzRecord` reads. A saved input past it

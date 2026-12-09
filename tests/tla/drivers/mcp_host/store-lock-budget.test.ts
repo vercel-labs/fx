@@ -15,7 +15,7 @@
 // written; the logouts write only that account's item.
 //
 // FX_TLA_REPEAT repeats the turns schedule with fresh seeds.
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -61,7 +61,12 @@ function executable(pid: number): string | null {
   return n > 0 ? new TextDecoder().decode(pathBytes.subarray(0, n)) : null;
 }
 
-interface Scene { f: Fixture; account: string; lock: string; t0: number; records: TraceRecord[]; procs: Proc[]; paused: Set<number>; timers: ReturnType<typeof setTimeout>[]; seeded?: boolean }
+/**
+ * `paused` holds each Keychain call the harness stopped and has not let go:
+ * a stopped process cannot exit, so each pid there is still that call.
+ * `halts` stops the scene's slowReads loops.
+ */
+interface Scene { f: Fixture; account: string; lock: string; t0: number; records: TraceRecord[]; procs: Proc[]; paused: Set<number>; timers: ReturnType<typeof setTimeout>[]; halts: Array<() => void>; seeded?: boolean; cleaned?: boolean }
 interface Proc { label: string; child: ReturnType<typeof Bun.spawn>; started: number; trace: string; done: Promise<{ code: number; out: string; err: string; ended: number }> }
 
 function scene(name: string): Scene {
@@ -70,8 +75,21 @@ function scene(name: string): Scene {
   mkdirSync(join(f.home, "Library"), { recursive: true });
   symlinkSync(join(homedir(), "Library", "Keychains"), join(f.home, "Library", "Keychains"), "dir");
   const account = `${ACCOUNT_PREFIX}${process.pid}-${randomUUID()}`;
-  return { f, account, lock: join(f.home, ".fx", "mcp-credentials", "credentials-v3.lock"), t0: awakeMs(), records: [], procs: [], paused: new Set(), timers: [] };
+  const s: Scene = { f, account, lock: join(f.home, ".fx", "mcp-credentials", "credentials-v3.lock"), t0: awakeMs(), records: [], procs: [], paused: new Set(), timers: [], halts: [] };
+  openScenes.add(s);
+  return s;
 }
+
+/**
+ * The scenes that cleanup has not cleaned yet. A test that times out never
+ * reaches its `finally`, so afterEach cleans its scene: no Keychain call is
+ * left stopped, and no slowReads loop runs on (RULES.md R3.9).
+ */
+const openScenes = new Set<Scene>();
+function cleanupOpenScenes() {
+  for (const s of openScenes) cleanup(s);
+}
+afterEach(cleanupOpenScenes);
 
 function note(s: Scene, event: string, data: Record<string, string | number>) {
   s.records.push({ event, data: { ...data, at: (data.at as number | undefined) ?? awakeMs() - s.t0 }, at: (data.at as number | undefined) ?? awakeMs() - s.t0 });
@@ -102,45 +120,75 @@ function start(s: Scene, label: string, args = ["mcp", "list", "--json"]): Proc 
  * lock; other children, such as `security`'s Keychain check, go untouched.
  * Resolves `first` with the first slowed call's pid and its fx parent.
  */
-function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "store") {
+/** How slowReads finds and tells apart the Keychain calls; a test can give its own. */
+interface CallProbes { children(pid: number): number[]; executable(pid: number): string | null; argv(pid: number): string }
+const osProbes: CallProbes = {
+  children,
+  executable,
+  argv: (pid) => answered(spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -ww -o args= -p ${pid}`).stdout,
+};
+
+function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "store", probes: CallProbes = osProbes) {
   const seen = new Set<number>();
   let calls = 0;
   let stopped = false;
+  let failure: unknown;
   let resolveFirst: (v: { pid: number; parent: number }) => void = () => {};
-  const first = new Promise<{ pid: number; parent: number }>((r) => (resolveFirst = r));
-  void (async () => {
-    while (!stopped) {
-      for (const p of s.procs) {
-        for (const pid of children(p.child.pid)) {
-          if (seen.has(pid)) continue;
-          const exe = executable(pid);
-          // Forked but not yet exec'd: still fx; look again next time.
-          if (exe === null || exe === binary || exe.endsWith("/fx")) continue;
-          seen.add(pid);
-          if (exe !== "/usr/bin/osascript") continue;
-          if (only) {
-            // Stopped before it reads its stdin, then told apart by its argv.
-            try { process.kill(pid, "SIGSTOP"); } catch { continue; }
-            const argv = answered(spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -ww -o args= -p ${pid}`).stdout;
-            if (!argv.includes(` ${only} `)) {
-              try { process.kill(pid, "SIGCONT"); } catch {}
-              continue;
+  let rejectFirst: (error: unknown) => void = () => {};
+  const first = new Promise<{ pid: number; parent: number }>((resolve, reject) => { resolveFirst = resolve; rejectFirst = reject; });
+  const halt = () => { stopped = true; };
+  s.halts.push(halt);
+  // Each call this loop stops joins s.paused at once, so cleanup ends it on
+  // every path, also when a later step here throws, such as a ps that did
+  // not answer.
+  const stop = (pid: number) => {
+    process.kill(pid, "SIGSTOP");
+    s.paused.add(pid);
+  };
+  const letGo = (pid: number) => {
+    try { process.kill(pid, "SIGCONT"); } catch {}
+    s.paused.delete(pid);
+  };
+  const ended = (async () => {
+    try {
+      while (!stopped) {
+        for (const p of s.procs) {
+          for (const pid of probes.children(p.child.pid)) {
+            if (seen.has(pid)) continue;
+            const exe = probes.executable(pid);
+            // Forked but not yet exec'd: still fx; look again next time.
+            if (exe === null || exe === binary || exe.endsWith("/fx")) continue;
+            seen.add(pid);
+            if (exe !== "/usr/bin/osascript") continue;
+            if (only) {
+              // Stopped before it reads its stdin, then told apart by its argv.
+              try { stop(pid); } catch { continue; }
+              if (!probes.argv(pid).includes(` ${only} `)) {
+                letGo(pid);
+                continue;
+              }
             }
+            const n = calls++;
+            const ms = pauseFor(n);
+            if (ms > 0) {
+              if (!only) try { stop(pid); } catch { continue; }
+              s.timers.push(setTimeout(() => letGo(pid), ms));
+            } else if (only) letGo(pid);
+            if (n === 0) resolveFirst({ pid, parent: p.child.pid });
           }
-          const n = calls++;
-          const ms = pauseFor(n);
-          if (ms > 0) {
-            if (!only) try { process.kill(pid, "SIGSTOP"); } catch { continue; }
-            s.paused.add(pid);
-            s.timers.push(setTimeout(() => { try { process.kill(pid, "SIGCONT"); } catch {} s.paused.delete(pid); }, ms));
-          } else if (only) try { process.kill(pid, "SIGCONT"); } catch {}
-          if (n === 0) resolveFirst({ pid, parent: p.child.pid });
         }
+        await Bun.sleep(1);
       }
-      await Bun.sleep(1);
+    } catch (error) {
+      // The loop ends; the test sees the error through `first` or `stop`.
+      failure = error;
+      stopped = true;
+      rejectFirst(error);
     }
   })();
-  return { first, stop: () => { stopped = true; } };
+  // A failure after `first` resolved is thrown by `stop`; `ended` settles
+  // when the loop has stopped.
+  return { first, ended, stop: () => { halt(); if (failure !== undefined) throw failure; } };
 }
 
 /** How long a stop the harness sends may take to land. */
@@ -154,7 +202,7 @@ const STOP_LANDS_MS = 2_000;
 function answered<T extends { status: number | null; signal: string | null; error?: Error }>(run: T, label: string): T {
   if (run.error || run.signal || (run.status !== 0 && run.status !== 1)) {
     const code = (run.error as NodeJS.ErrnoException | undefined)?.code;
-    throw new Error(`${label} ${code === "ETIMEDOUT" || run.signal ? "did not answer" : "failed"}: ${code ?? (run.signal ? `ended by ${run.signal}` : `exit status ${run.status}`)}`);
+    throw new Error(`${label} ${code === "ETIMEDOUT" || run.signal ? "did not answer" : "failed"}: ${code ?? (run.signal ? `ended by ${run.signal}` : `exit status ${run.status}`)}`, { cause: run.error });
   }
   return run;
 }
@@ -368,9 +416,16 @@ async function finish(s: Scene): Promise<{ verdict: Verdict; seen: Seen[]; resul
 }
 
 function cleanup(s: Scene) {
+  if (s.cleaned) return;
+  s.cleaned = true;
+  openScenes.delete(s);
+  for (const halt of s.halts) halt();
   if (s.seeded) try { keychainItem(s, "delete"); } catch (err) { console.log(String(err)); }
   for (const t of s.timers) clearTimeout(t);
-  for (const pid of s.paused) try { process.kill(pid, "SIGCONT"); } catch {}
+  // Each call still in `paused` is still stopped, so its pid is still that
+  // call: SIGKILL ends it at once, also while it is stopped.
+  for (const pid of s.paused) try { process.kill(pid, "SIGKILL"); } catch {}
+  s.paused.clear();
   for (const p of s.procs) try { process.kill(p.child.pid, "SIGCONT"); p.child.kill("SIGKILL"); } catch {}
   try { unlinkSync(join(s.f.home, "Library", "Keychains")); } catch {}
 }
@@ -646,3 +701,65 @@ test.skipIf(!darwin)("a store write to an osascript that doesn't read its stdin 
     expect(verdict.verdict).toBe("ACCEPTED");
   } finally { cleanup(s); }
 }, 120_000);
+
+// The deep review of #5042, FOLLOW-UP 5: a ps that failed right after the
+// SIGSTOP left the Keychain call stopped, out of `paused`, and the loop's
+// error was an unhandled rejection. Real processes stand in for fx and its
+// osascript child, and the ps probe throws.
+test("a Keychain call stopped before its ps fails is reported, and the cleanup ends it", async () => {
+  const fxStandIn = Bun.spawn(["sleep", "30"]);
+  const call = Bun.spawn(["sleep", "30"]);
+  const s = { procs: [{ child: fxStandIn }], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
+  openScenes.add(s);
+  const failed = new Error(`ps -ww -o args= -p ${call.pid} did not answer: ETIMEDOUT`);
+  try {
+    const slow = slowReads(s, () => 1_000, "load", {
+      children: (pid) => (pid === fxStandIn.pid ? [call.pid] : []),
+      executable: () => "/usr/bin/osascript",
+      argv: () => { throw failed; },
+    });
+    expect(await slow.first.then(() => null, (error) => error)).toBe(failed);
+    expect(() => slow.stop()).toThrow(failed);
+    expect(s.paused.has(call.pid)).toBe(true);
+    expect(processState(call.pid)).toStartWith("T");
+  } finally {
+    cleanupOpenScenes();
+  }
+  expect(openScenes.has(s)).toBe(false);
+  await Promise.all([call.exited, fxStandIn.exited]);
+  expect(call.signalCode).toBe("SIGKILL");
+  expect(fxStandIn.signalCode).toBe("SIGKILL");
+  // A second cleanup, as from afterEach after the test's own, does nothing.
+  cleanup(s);
+});
+
+test("a Keychain call that the loop lets go at once leaves paused, and the loop stops with the scene", async () => {
+  const fxStandIn = Bun.spawn(["sleep", "30"]);
+  const call = Bun.spawn(["sleep", "30"]);
+  const s = { procs: [{ child: fxStandIn }], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
+  openScenes.add(s);
+  let looks = 0;
+  const looked = Promise.withResolvers<void>();
+  let ended: Promise<void> | undefined;
+  try {
+    const slow = slowReads(s, () => 0, "store", {
+      children: (pid) => {
+        looks += 1;
+        if (looks === 5) looked.resolve();
+        return pid === fxStandIn.pid ? [call.pid] : [];
+      },
+      executable: () => "/usr/bin/osascript",
+      argv: () => "osascript -l JavaScript - load ",
+    });
+    ended = slow.ended;
+    await looked.promise;
+    expect(s.paused.size).toBe(0);
+    expect(processState(call.pid)).not.toStartWith("T");
+  } finally {
+    // The cleanup alone stops the loop, as when a test fails before its own stop().
+    cleanup(s);
+  }
+  await ended;
+  call.kill("SIGKILL");
+  await call.exited;
+});
