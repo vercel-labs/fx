@@ -47,6 +47,13 @@ pub const CancelNotice = struct {
     end: enum { waiting, saved, not_saved } = .waiting,
 };
 
+/// Who is told the turn of the next prompt built for an agent's worker
+/// (`Agent.prompt_turn_note`).
+pub const PromptTurnNote = struct {
+    context: *anyopaque,
+    note_fn: *const fn (*anyopaque, u64) void,
+};
+
 pub const Agent = struct {
     /// The app that owns this agent, opaque because this folder never
     /// imports the app. Set when the app creates the agent; null for the
@@ -68,6 +75,15 @@ pub const Agent = struct {
     /// message to a subagent, so its saved turn can be found. Set only
     /// while that prompt is queued. Borrowed.
     prompt_work_id: ?[]const u8 = null,
+    /// The turn of the last prompt the main loop built for this agent's
+    /// worker (`App.snapshotPrompt`), 0 before the first, so a work whose
+    /// prompt it was can name the turn a stop of it stops. Main loop only.
+    last_prompt_turn_id: u64 = 0,
+    /// Told the turn of the next prompt the main loop builds for this
+    /// agent's worker, before the worker can take it, while a hosted work's
+    /// start queues its prompt, so a stop of that work from then on stops
+    /// that turn and no other. Main loop only.
+    prompt_turn_note: ?PromptTurnNote = null,
     /// This agent's own permission mode. An instance's is always set: at
     /// startup or launch, then from its screen. A subagent's is null
     /// until chosen on its screen. Written under the app's permission

@@ -1462,15 +1462,16 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Opens the work in the parent's log for the turn `prepareOwnTurn`
-        /// admitted, once the user's text is queued for it. A submit that
-        /// queues nothing, such as an empty Enter or a refused image, opens
-        /// none, so no work waits for a turn that never comes.
-        pub fn openOwnTurnWork(app: *App) void {
+        /// admitted, once the user's text is queued for it as turn
+        /// `prompt_turn_id`. A submit that queues nothing, such as an empty
+        /// Enter or a refused image, opens none, so no work waits for a turn
+        /// that never comes.
+        pub fn openOwnTurnWork(app: *App, prompt_turn_id: ?u64) void {
             const child = app.agent_on_screen orelse return;
             const run = if (child.agent.child_run) |*value| value else return;
             if (run.inFlight() or run.turn_work_id.len > 0) return;
             const host = hostOf(app, child) orelse return;
-            if (host.beginUserWork(app.alloc, child.id, &child.agent.worker)) |work_id| run.turn_work_id = work_id;
+            if (host.beginUserWork(app.alloc, child.id, &child.agent.worker, prompt_turn_id)) |work_id| run.turn_work_id = work_id;
         }
 
         /// Installs a run admitted for a turn the user starts on `child`'s
@@ -4172,6 +4173,11 @@ pub fn Runtime(comptime App: type) type {
             try installChildRun(app, child, post.run.?);
             post.run = null;
             const start: Start = .{ .post = post, .child = child };
+            // The slot learns the turn of the work's prompt as it is built,
+            // before the child's worker can take it, so a stop of the work
+            // stops that turn and no other (R2.4).
+            child.agent.prompt_turn_note = .{ .context = post.turn, .note_fn = notePromptNamed };
+            defer child.agent.prompt_turn_note = null;
             visit(app, child, start, startInContext) catch |err| {
                 finishRun(&child.agent.child_run.?, .failed);
                 return err;
@@ -4185,6 +4191,11 @@ pub fn Runtime(comptime App: type) type {
         }
 
         const Start = struct { post: *Post, child: *ChildAgent };
+
+        fn notePromptNamed(raw: *anyopaque, prompt_turn_id: u64) void {
+            const turn: *subagent_execution.TurnContext = @ptrCast(@alignCast(raw));
+            turn.hostedPromptNamed(prompt_turn_id);
+        }
 
         /// Opens the child's session, with the same recovery as a run's
         /// open, and attaches it to the child's agent in context, which saves
@@ -4726,7 +4737,8 @@ pub fn Runtime(comptime App: type) type {
         fn endAndFollowUserWork(alloc: std.mem.Allocator, host: *subagent_tool_host.Runtime, run: *agents.ChildRun, worker: *worker_runtime.WorkerRuntime, outcome: subagent_child_state.Outcome, reply: []const u8) void {
             const handed_off = run.handed_off;
             endUserWork(alloc, host, run, outcome, reply);
-            if (handed_off) if (host.beginUserWork(alloc, run.child_id, worker)) |work_id| {
+            const next_turn_id = worker.handOffPromptTurnId();
+            if (handed_off) if (host.beginUserWork(alloc, run.child_id, worker, if (next_turn_id != 0) next_turn_id else null)) |work_id| {
                 run.turn_work_id = work_id;
             };
         }

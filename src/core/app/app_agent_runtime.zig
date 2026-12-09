@@ -1573,7 +1573,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "providerSet")) deps.agent_stream_provider = app.providerSet().select(job.provider).agent_stream_or_unavailable();
             deps.cache_warmer = cacheWarmerFor(app, agent);
             deps.compaction_failure = failure_provenance;
-            watchPersonCancel(agent, &deps);
+            watchPersonCancel(agent, &deps, job.turn_id);
             // Hiding a tool does not stop a call to it: a subagent's calls are
             // decided against its admission, so `subagent` and any tool or
             // integration outside it are refused.
@@ -1648,12 +1648,13 @@ pub fn Runtime(comptime App: type) type {
         /// the worker once it is synced, and gives the turn's request the
         /// same flag, so a close saves no clean record for it (D108). Main's
         /// agent and each subagent's have a worker and a session of their
-        /// own, so a child's mark goes in the child's own log.
-        fn watchPersonCancel(agent: *AppAgent, deps: *runtime_deps.AgentRuntimeDeps) void {
+        /// own, so a child's mark goes in the child's own log. The mark names
+        /// turn `turn_id`, so it settles that turn's cancel and no other.
+        fn watchPersonCancel(agent: *AppAgent, deps: *runtime_deps.AgentRuntimeDeps, turn_id: u64) void {
             if (comptime !agents.hasAgentField(App, "session_persistence") or
                 !@hasField(@TypeOf(agent.worker), "cancel_intent")) return;
             const v2 = agent.session_persistence.v2 orelse return;
-            v2.watchCancelSynced(&agent.worker.cancel_intent, &agent.worker.cancel_mark_synced);
+            v2.watchCancelSynced(&agent.worker.cancel_intent, &agent.worker.cancel_mark_synced, turn_id);
             deps.cancel_intent = &agent.worker.cancel_intent;
         }
 

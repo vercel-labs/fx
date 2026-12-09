@@ -1145,7 +1145,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     display_skill_tokens,
                 );
             if (try composerKeepsPrompt(app, admission)) return;
-            if (own_turn) app.openSubagentTurnWork();
+            if (own_turn) app.openSubagentTurnWork(admittedTurnId(agents.screenAgentOf(app), admission));
             commitStableExtractedImageIds(app, agents.screenAgentOf(app), extracted.images);
             commitRemappedImageIds(app, agents.screenAgentOf(app), visual_text.next_image_id);
             if (visual_text.text.len > 0) {
@@ -1673,6 +1673,18 @@ pub fn SubmitRuntime(comptime App: type) type {
             const body = std.mem.print(&body_buf, "{d} prompts already wait behind one that has not started, so this one {s}", .{ submission_state.held_prompt_cap, outcome }) catch
                 "Too many prompts already wait behind one that has not started.";
             try app.writeDomainNotice(.{ .topic = "prompt", .tone = .neutral, .body = body }, true);
+        }
+
+        /// The turn the prompt that `admission` admitted runs as, so the work
+        /// it opens names the turn a stop of it stops; null when it was refused.
+        fn admittedTurnId(agent: *AppAgent, admission: PromptAdmission) ?u64 {
+            if (comptime !agents.hasAgentField(App, "submission") or !agents.hasAgentField(App, "last_prompt_turn_id")) return null;
+            return switch (admission) {
+                .rejected, .held_list_full => null,
+                .pending => if (agent.submission.pending) |pending| pending.draft.turn_id else null,
+                .held => if (agent.submission.held.items.len > 0) agent.submission.held.items[agent.submission.held.items.len - 1].turn_id else null,
+                .enqueued => agent.last_prompt_turn_id,
+            };
         }
 
         /// Whether Enter keeps the composer's text: the prompt was refused. A full held list says why.

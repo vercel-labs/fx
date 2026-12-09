@@ -336,6 +336,11 @@ pub const TurnContext = struct {
     /// Null where no slot owns the turn.
     begin_context: ?*anyopaque = null,
     begin_fn: ?*const fn (*anyopaque) bool = null,
+    /// Called by that host as it builds the hosted turn's prompt, before
+    /// the child's worker can take it, with the prompt's turn: from then on
+    /// a stop of the work stops that turn alone. Shares `begin_context`;
+    /// null where no slot owns the turn.
+    named_fn: ?*const fn (*anyopaque, u64) void = null,
     /// Called by that host once the child's worker took the hosted turn, and
     /// never for a start that failed: from then on the turn has begun.
     /// Shares `begin_context`; null where no slot owns the turn.
@@ -442,6 +447,13 @@ pub const TurnContext = struct {
     pub fn hostedTurnBegins(self: *TurnContext) bool {
         const begin = self.begin_fn orelse return true;
         return begin(self.begin_context orelse return true);
+    }
+
+    /// The hosted turn's prompt is built as turn `prompt_turn_id`, and the
+    /// child's worker does not have it yet (`named_fn`).
+    pub fn hostedPromptNamed(self: *TurnContext, prompt_turn_id: u64) void {
+        const named = self.named_fn orelse return;
+        named(self.begin_context orelse return, prompt_turn_id);
     }
 
     /// The child's worker took the hosted turn (`taken_fn`).

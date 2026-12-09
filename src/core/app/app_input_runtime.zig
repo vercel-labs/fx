@@ -18678,7 +18678,7 @@ const FakeSubmitApp = struct {
         return self.on_subagent_screen;
     }
 
-    pub fn openSubagentTurnWork(self: *FakeSubmitApp) void {
+    pub fn openSubagentTurnWork(self: *FakeSubmitApp, _: ?u64) void {
         self.opened_turn_works += 1;
     }
 

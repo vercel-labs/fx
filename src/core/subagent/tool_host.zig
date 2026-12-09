@@ -2564,11 +2564,12 @@ pub const Runtime = struct {
         /// The child's own worker, which runs the turn, so the parent's
         /// stop can end it. Borrowed; null when the caller has none.
         worker: ?*worker_runtime.WorkerRuntime,
-        /// How many prompt turns `worker` had begun when the work's prompt
-        /// was queued, so a stop before its turn begins makes that turn begin
-        /// stopped (`WorkerRuntime.stopTurnIfNotBegun`); null for a work
-        /// whose turn had begun when it opened.
-        prompt_turns_before: ?u64,
+        /// The turn of the prompt the work's opener queued, which the
+        /// parent's stop stops, and no other turn of the child's: running,
+        /// or from its take (`WorkerRuntime.stopTurnById`). Null for a work
+        /// whose turn had begun when it opened, whose stop cancels the
+        /// running turn.
+        prompt_turn_id: ?u64,
         /// False while the parent's work the child was finishing still
         /// holds it: this one opens in the log when that one ends.
         opened: bool,
@@ -2577,7 +2578,10 @@ pub const Runtime = struct {
         /// finishes as it opens. Owned reply.
         ended: ?struct { outcome: child_state.Outcome, reply: []u8 } = null,
 
+        /// Frees the work; a stop of its turn that no take read stops no
+        /// later turn.
         fn deinit(self: *TurnWork, alloc: Allocator) void {
+            if (self.worker) |worker| if (self.prompt_turn_id) |turn_id| worker.forgetTurnStop(turn_id);
             alloc.free(self.child_id);
             alloc.free(self.work_id);
             if (self.ended) |ended| alloc.free(ended.reply);
@@ -2589,14 +2593,14 @@ pub const Runtime = struct {
     /// the user's message then joins, or when the child can't take one. Its
     /// end owes the parent a report only under `every_turn`, or when it
     /// fails or is interrupted (`reports.reportable`). `worker` runs the
-    /// turn. The caller owns the id, and ends the work with `endUserWork`.
-    pub fn beginUserWork(self: *Runtime, alloc: Allocator, child_id: []const u8, worker: ?*worker_runtime.WorkerRuntime) ?[]u8 {
+    /// turn, the user's prompt's, or a hand-off's, which was queued as turn
+    /// `prompt_turn_id` (null when the caller cannot name it). The caller
+    /// owns the id, and ends the work with `endUserWork`.
+    pub fn beginUserWork(self: *Runtime, alloc: Allocator, child_id: []const u8, worker: ?*worker_runtime.WorkerRuntime, prompt_turn_id: ?u64) ?[]u8 {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
         if (self.isBusyLocked(child_id) or self.closingIndexLocked(child_id) != null) return null;
-        // Opened once the user's prompt, or a hand-off's, is queued.
-        const prompt_turns_before = if (worker) |value| value.queuedPromptTurnsBegun() else null;
-        return self.openTurnWorkLocked(alloc, child_id, .user, worker, prompt_turns_before, true) catch |err| {
+        return self.openTurnWorkLocked(alloc, child_id, .user, worker, prompt_turn_id, true) catch |err| {
             debug_trace.eventf("mailbox", "user_work_failed", .{}, "child={s} err={s}", .{ child_id, @errorName(err) });
             return null;
         };
@@ -2634,7 +2638,7 @@ pub const Runtime = struct {
         child_id: []const u8,
         started_by: reports.StartedBy,
         worker: ?*worker_runtime.WorkerRuntime,
-        prompt_turns_before: ?u64,
+        prompt_turn_id: ?u64,
         open_now: bool,
     ) ![]u8 {
         const suffix = try session_store.generateSessionId(self.alloc);
@@ -2646,7 +2650,7 @@ pub const Runtime = struct {
             .work_id = undefined,
             .started_by = started_by,
             .worker = worker,
-            .prompt_turns_before = prompt_turns_before,
+            .prompt_turn_id = prompt_turn_id,
             .opened = open_now,
         };
         errdefer self.alloc.free(work.child_id);
@@ -3445,9 +3449,10 @@ pub const Runtime = struct {
         const work = &self.turn_works.items[index];
         work.stopped_by = .parent;
         const worker = work.worker orelse return true;
-        // A turn that has not begun begins stopped. The child's own log
-        // keeps the stop's cancel either way (D108).
-        if (work.prompt_turns_before) |before| if (worker.stopTurnIfNotBegun(before, true)) return true;
+        // The work's own turn, and no other: a turn that has not begun
+        // begins stopped. The child's own log keeps the stop's cancel either
+        // way (D108).
+        if (work.prompt_turn_id) |turn_id| if (worker.stopTurnById(turn_id, .kept_in_log) == .before_start) return true;
         worker.noteDurableCancel();
         worker.requestTurnCancel();
         return true;
@@ -4900,15 +4905,17 @@ const MailboxFixture = struct {
             _ = turn.workerRuntime().waitForPostOrNudgeTimeout(test_hold_limit);
             return error.ProviderFailed;
         }
-        // The worker took the turn, as `startPost` tells the slot once its
-        // start succeeded.
-        if (turn.isHosted()) turn.hostedTurnTaken();
         const worker = turn.workerRuntime();
         // Counted once its turn has begun, so a test that waits for the run
         // can message it. A run that takes no steering is a turn past its
         // last step, as a model turn's final answer is: it processes with
         // steering closed, so a message waits for the next turn.
         const turn_id = self.runs.load(.seq_cst) + 1;
+        // The turn is named and taken, as `startPost` tells the slot.
+        if (turn.isHosted()) {
+            turn.hostedPromptNamed(turn_id);
+            turn.hostedTurnTaken();
+        }
         const processing = worker.beginDirectProcessing(turn_id);
         defer if (processing) worker.finishProcessing();
         if (processing) {
@@ -5387,7 +5394,7 @@ test "a message that could not be saved is logged when only the notice of a user
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     const queued = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "after the user" } }, "call-2", null);
     try expectBodyHas(queued, "is busy");
@@ -6435,7 +6442,7 @@ test "a turn the user starts on an idle subagent is a work, and reports its repl
     const child_id = try reviewerId(runtime, arena);
 
     try std.testing.expectEqual(@as(?reports.StartedBy, null), runtime.turnStartedBy(child_id));
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     // A message the child sends now comes from the user's turn.
     try std.testing.expectEqual(@as(?reports.StartedBy, .user), runtime.turnStartedBy(child_id));
@@ -6448,7 +6455,7 @@ test "a turn the user starts on an idle subagent is a work, and reports its repl
         try std.testing.expectEqualStrings(work_id, child.active.?.id);
     }
     // A second turn can't open while this one is open.
-    try std.testing.expect(runtime.beginUserWork(alloc, child_id, null) == null);
+    try std.testing.expect(runtime.beginUserWork(alloc, child_id, null, null) == null);
     runtime.endUserWork(child_id, work_id, .completed, "USER_TURN_REPLY");
     try std.testing.expectEqual(@as(?reports.StartedBy, null), runtime.turnStartedBy(child_id));
     try std.testing.expectEqual(@as(usize, 2), fixture.reportCount());
@@ -6931,7 +6938,7 @@ test "the parent's stop ends a turn the user started on the child's screen, whic
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
     try std.testing.expect(worker.beginDirectProcessing(5));
-    const work_id = runtime.beginUserWork(alloc, child_id, &worker).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, &worker, null).?;
     defer alloc.free(work_id);
 
     const stopped = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-2", null);
@@ -6941,6 +6948,66 @@ test "the parent's stop ends a turn the user started on the child's screen, whic
     // Under every_turn the user's turn would report, but the parent's own stop answers it.
     try std.testing.expectEqual(@as(usize, 1), fixture.reportCount());
     try std.testing.expect(!runtime.anyWorking());
+}
+
+test "the parent's stop of a running turn the user typed, while another prompt waits behind it, stops the running turn and not the waiting one (R2.4, D108)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    try worker.admitInteractivePrompt(alloc, .{
+        .author = .user,
+        .prompt = try alloc.dupe(u8, "typed on the child's screen"),
+        .images = &.{},
+        .model = try alloc.dupe(u8, "model"),
+        .api_key = try alloc.dupe(u8, "key"),
+        .permission_mode = .auto,
+        .history = try alloc.alloc(types.HistoryTurn, 0),
+        .grants = try alloc.alloc(types.PermissionGrant, 0),
+        .turn_id = 21,
+    });
+    // The child's worker took the person's prompt, and the child's own
+    // child's report waits behind it.
+    const taken = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer worker_runtime.freeWorkItem(alloc, taken);
+    try worker.postMail(alloc, .{
+        .author = .child,
+        .prompt = try alloc.dupe(u8, "a report"),
+        .images = &.{},
+        .model = try alloc.dupe(u8, "model"),
+        .api_key = try alloc.dupe(u8, "key"),
+        .permission_mode = .auto,
+        .history = try alloc.alloc(types.HistoryTurn, 0),
+        .grants = try alloc.alloc(types.PermissionGrant, 0),
+        .turn_id = 22,
+    });
+    const work_id = runtime.beginUserWork(alloc, child_id, &worker, 21).?;
+    defer alloc.free(work_id);
+
+    _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-2", null);
+    // The running turn is the one stopped.
+    try std.testing.expect(worker.isCancelRequested());
+    try std.testing.expect(worker.cancel_intent.load(.seq_cst));
+    worker.finishProcessing();
+    runtime.endUserWork(child_id, work_id, .cancelled, "");
+    // The report's turn is not the stopped work's.
+    const report = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer worker_runtime.freeWorkItem(alloc, report);
+    try std.testing.expect(!worker.isCancelRequested());
+    worker.finishProcessing();
 }
 
 test "the parent's stop of a turn the user typed on the child's screen, before the child's worker takes it, stops that turn from its start (R2.4, D108)" {
@@ -6972,8 +7039,9 @@ test "the parent's stop of a turn the user typed on the child's screen, before t
         .permission_mode = .auto,
         .history = try alloc.alloc(types.HistoryTurn, 0),
         .grants = try alloc.alloc(types.PermissionGrant, 0),
+        .turn_id = 31,
     });
-    const work_id = runtime.beginUserWork(alloc, child_id, &worker).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, &worker, 31).?;
     defer alloc.free(work_id);
 
     const stopped = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-2", null);
@@ -7064,11 +7132,11 @@ test "a user's turn under the final rule reports only when it fails" {
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const done = runtime.beginUserWork(alloc, child_id, null).?;
+    const done = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(done);
     runtime.endUserWork(child_id, done, .completed, "fine");
     try std.testing.expectEqual(@as(usize, 1), fixture.reportCount());
-    const failed = runtime.beginUserWork(alloc, child_id, null).?;
+    const failed = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(failed);
     runtime.endUserWork(child_id, failed, .failed, "");
     try std.testing.expectEqual(@as(usize, 2), fixture.reportCount());
@@ -7091,7 +7159,7 @@ test "a parent's message while the user's turn runs waits for it, then starts" {
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     const queued = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "after the user" } }, "call-2", null);
     try std.testing.expect(std.mem.find(u8, queued, "is busy") != null);
@@ -7874,7 +7942,7 @@ test "a user's close that lands after a user's turn's report still tells main wh
     const child_id = try gap.finishFirstWork();
     // The user's turn ends failed, which owes a report, so the report is out
     // before the hold.
-    const work_id = gap.runtime.beginUserWork(std.testing.allocator, child_id, null).?;
+    const work_id = gap.runtime.beginUserWork(std.testing.allocator, child_id, null, null).?;
     defer std.testing.allocator.free(work_id);
     const queued = try gap.call(.{ .message = .{ .agent = "reviewer", .message = "after the user" } }, "call-2");
     try std.testing.expect(std.mem.find(u8, queued, "is busy") != null);
@@ -8032,7 +8100,7 @@ test "a notice at the end of a user's turn wakes main's wait without a nudge" {
     defer gap.deinit();
 
     const child_id = try gap.finishFirstWork();
-    const work_id = gap.runtime.beginUserWork(std.testing.allocator, child_id, null).?;
+    const work_id = gap.runtime.beginUserWork(std.testing.allocator, child_id, null, null).?;
     defer std.testing.allocator.free(work_id);
     const queued = try gap.call(.{ .message = .{ .agent = "reviewer", .message = "after the user" } }, "call-2");
     try std.testing.expect(std.mem.find(u8, queued, "is busy") != null);
@@ -8167,7 +8235,7 @@ test "a message that waited for the user's turn and could not start is reported 
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     const queued = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "after the user" } }, "call-2", null);
     try expectBodyHas(queued, "is busy");
@@ -8209,7 +8277,7 @@ fn expectJoinedMessagesReportedTogether(count: usize) !void {
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     const texts = [_][]const u8{ "first waiting", "second waiting", "third waiting" };
     const calls = [_][]const u8{ "call-2", "call-3", "call-4" };
@@ -8254,7 +8322,7 @@ test "a stop or close after a failed start of a work of joined messages counts n
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     for ([_][]const u8{ "first waiting", "second waiting" }, [_][]const u8{ "call-2", "call-3" }) |text, call| {
         const queued = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = text } }, call, null);
@@ -8314,7 +8382,7 @@ test "each report of a waiting message that could not start says its subagent is
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     // Two messages wait for the user's turn. They would start as one work, so
     // the allocation that joins them fails, which leaves the second waiting
@@ -8383,7 +8451,7 @@ test "a message sent after a waiting message's failed start was ended waits for 
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     const queued = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "after the user" } }, "call-2", null);
     try expectBodyHas(queued, "is busy");
@@ -8452,7 +8520,7 @@ fn expectCloseInReportWindow(by: Runtime.CloseBy) !void {
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     const queued = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "after the user" } }, "call-2", null);
     try expectBodyHas(queued, "is busy");
@@ -8557,7 +8625,7 @@ test "a subagent whose waiting message could not start after the user's turn tak
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "after the user" } }, "call-2", null);
     start_test_controls.test_fail_spawn = true;
@@ -8876,7 +8944,7 @@ fn sweepUserTurnEnd(fail_at: usize, fail_save: bool, sent: *usize, refused: *usi
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "first" } }, "call-0", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     const queued = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "waiting" } }, "call-1", null);
     try expectBodyHas(queued, "is busy");
@@ -9204,7 +9272,7 @@ test "a stop right after a subagent's work ended stops the turn the user began o
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
     try std.testing.expect(worker.beginDirectProcessing(5));
-    const work_id = ended.runtime.beginUserWork(alloc, ended.child_id, &worker).?;
+    const work_id = ended.runtime.beginUserWork(alloc, ended.child_id, &worker, null).?;
     defer alloc.free(work_id);
 
     const answer = try callTool(ended.runtime, ended.arena_state.allocator(), .{ .stop = .{ .agent = "reviewer" } }, "call-3", null);
@@ -10155,7 +10223,7 @@ test "a wait that starts as the user's turn on a subagent ends with nothing to r
 
     const child_id = try gap.finishFirstWork();
     // The final rule reports only a user's turn that fails.
-    const work_id = gap.runtime.beginUserWork(std.testing.allocator, child_id, null).?;
+    const work_id = gap.runtime.beginUserWork(std.testing.allocator, child_id, null, null).?;
     defer std.testing.allocator.free(work_id);
     gap.arm();
     var ender = try TestThread.start(.event(&SettleGap.go), endUserWorkOnThread, .{ gap.runtime, child_id, work_id, child_state.Outcome.completed });
@@ -10180,7 +10248,7 @@ test "a wait that starts before and after the user's turn on a closing subagent 
     defer gap.deinit();
 
     const child_id = try gap.finishFirstWork();
-    const work_id = gap.runtime.beginUserWork(std.testing.allocator, child_id, null).?;
+    const work_id = gap.runtime.beginUserWork(std.testing.allocator, child_id, null, null).?;
     defer std.testing.allocator.free(work_id);
     // The user's turn keeps the subagent working, so this wait blocks.
     var waiting = GapWait{ .runtime = gap.runtime, .worker = &gap.worker, .child_id = child_id };
@@ -10215,7 +10283,7 @@ test "a user's turn on a closing subagent writes the close before it nudges main
     defer gap.deinit();
 
     const child_id = try gap.finishFirstWork();
-    const work_id = gap.runtime.beginUserWork(std.testing.allocator, child_id, null).?;
+    const work_id = gap.runtime.beginUserWork(std.testing.allocator, child_id, null, null).?;
     defer std.testing.allocator.free(work_id);
     _ = (try gap.runtime.closeChild(child_id, .parent)).?;
     // Main's wait is registered, as `waitForMail` registers it first, so a
@@ -10267,7 +10335,7 @@ test "a close that lands as a user's turn ends is written before main's wait is 
     defer gap.deinit();
 
     const child_id = try gap.finishFirstWork();
-    const work_id = gap.runtime.beginUserWork(std.testing.allocator, child_id, null).?;
+    const work_id = gap.runtime.beginUserWork(std.testing.allocator, child_id, null, null).?;
     defer std.testing.allocator.free(work_id);
     // Main's wait is registered, as `waitForMail` registers it first, so a
     // nudge sets the worker's flag and stays set.
@@ -11075,7 +11143,7 @@ test "a turn the user typed on a hosted subagent's screen shows its wait too" {
 
     // The user types on the child's screen, and its tool call asks.
     try std.testing.expect(hosted.beginDirectProcessing(9));
-    const work_id = runtime.beginUserWork(alloc, child_id, hosted).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, hosted, null).?;
     defer alloc.free(work_id);
     var returned: std.Io.Event = .unset;
     // A wait that does not end is stopped, so the test fails instead of hanging.
@@ -11264,7 +11332,7 @@ test "the parent's stop ends a question that waits in a turn the user typed on a
 
     // The user types on the child's screen, and its tool call asks.
     try std.testing.expect(hosted.beginDirectProcessing(9));
-    const work_id = runtime.beginUserWork(alloc, child_id, &hosted).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, &hosted, null).?;
     defer alloc.free(work_id);
     var returned: std.Io.Event = .unset;
     // A wait that stays open is stopped, so the test fails instead of hanging.
@@ -12863,7 +12931,7 @@ test "a stop that lands as the user's turn ends and the waiting message starts d
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     const queued = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "after the user" } }, "call-2", null);
     try std.testing.expect(std.mem.find(u8, queued, "is busy") != null);
@@ -13103,7 +13171,7 @@ fn heldChosenWork(t: *StopFixture, child_id: *[]const u8, work_id: *[]u8) !void 
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     child_id.* = try reviewerId(runtime, arena);
-    work_id.* = runtime.beginUserWork(alloc, child_id.*, null).?;
+    work_id.* = runtime.beginUserWork(alloc, child_id.*, null, null).?;
     const queued = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "after the user" } }, "call-2", null);
     try std.testing.expect(std.mem.find(u8, queued, "is busy") != null);
     AttachInStop.arm();
@@ -13600,7 +13668,7 @@ test "the user's stop that lands as the user's turn ends and the waiting message
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     const queued = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "after the user" } }, "call-2", null);
     try std.testing.expect(std.mem.find(u8, queued, "is busy") != null);
@@ -13659,7 +13727,7 @@ fn expectCloseWhereWaitingMessageStarts(by: Runtime.CloseBy) !void {
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const work_id = runtime.beginUserWork(alloc, child_id, null).?;
+    const work_id = runtime.beginUserWork(alloc, child_id, null, null).?;
     defer alloc.free(work_id);
     const queued = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "after the user" } }, "call-2", null);
     try std.testing.expect(std.mem.find(u8, queued, "is busy") != null);
@@ -14356,7 +14424,7 @@ const AccountCell = struct {
                 _ = try self.say("first", "call-1");
                 try waitUntilQuiet(self.runtime);
                 const child_id = try self.childId();
-                const work_id = self.runtime.beginUserWork(self.alloc, child_id, null).?;
+                const work_id = self.runtime.beginUserWork(self.alloc, child_id, null, null).?;
                 self.user_work = work_id;
                 try self.sayWaiting("second", "call-2");
                 if (self.scenario == .starting_two) try self.sayWaiting("third", "call-3");

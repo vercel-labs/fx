@@ -2355,10 +2355,18 @@ pub const Session = struct {
     /// turn. Atomic, because the cancel marker reads it before it takes this
     /// session's lock.
     cancel_intent: std.atomic.Value(?*const std.atomic.Value(bool)) = .init(null),
-    /// The host's flag that this session sets once the open turn's cancel
-    /// mark is synced, so the host may say "Cancelled"
-    /// (`watchCancelSynced`). Atomic, as `cancel_intent` is.
-    cancel_synced: std.atomic.Value(?*std.atomic.Value(bool)) = .init(null),
+    /// The host's value that this session sets to the open turn's host turn
+    /// once that turn's cancel mark is synced, so the host may say
+    /// "Cancelled" for that turn (`watchCancelSynced`). Atomic, as
+    /// `cancel_intent` is.
+    cancel_synced: std.atomic.Value(?*std.atomic.Value(u64)) = .init(null),
+    /// The host turn the host watches for now (`watchCancelSynced`); the
+    /// next turn this session opens is that host turn's. Atomic, because the
+    /// host sets it before it takes this session's lock.
+    watched_host_turn: std.atomic.Value(u64) = .init(0),
+    /// The host turn whose first write opened the open turn, which a cancel
+    /// mark in it names to the host. Guarded by `mutex`.
+    open_host_turn: u64 = 0,
     /// This session holds the cancel marker (`watchCancel`) until it ends.
     watches_cancel: bool = false,
     /// The open turn carries its `turn_cancelling` mark, or the mark's
@@ -3648,11 +3656,15 @@ pub const Session = struct {
         }
     }
 
-    /// `watchCancel`, and the session sets `synced` once the cancel's mark
-    /// is synced, for a host that shows "Cancelling" until then
-    /// (`tests/tla/recovery/Resume.tla` ShownCancelKept). `synced` outlives
-    /// the session, and the host clears it before it opens the next turn.
-    pub fn watchCancelSynced(self: *Session, flag: *const std.atomic.Value(bool), synced: *std.atomic.Value(bool)) void {
+    /// `watchCancel` for host turn `host_turn`, which the next turn this
+    /// session opens belongs to, and the session sets `synced` to the host
+    /// turn whose log turn got a synced cancel mark, for a host that shows
+    /// "Cancelling" until then (`tests/tla/recovery/Resume.tla`
+    /// ShownCancelKept). A mark names only its own turn, so a later turn's
+    /// mark never settles an earlier turn's cancel. `synced` outlives the
+    /// session.
+    pub fn watchCancelSynced(self: *Session, flag: *const std.atomic.Value(bool), synced: *std.atomic.Value(u64), host_turn: u64) void {
+        self.watched_host_turn.store(host_turn, .seq_cst);
         self.cancel_synced.store(synced, .release);
         self.watchCancel(flag);
     }
@@ -3721,7 +3733,7 @@ pub const Session = struct {
             return;
         };
         debug_trace.logf("session", "event=sessions_v2_cancel_marked session={s} turn={d}", .{ self.id(), self.last_turn });
-        if (self.cancel_synced.load(.acquire)) |synced| synced.store(true, .seq_cst);
+        if (self.cancel_synced.load(.acquire)) |synced| synced.store(self.open_host_turn, .seq_cst);
         write_test_controls.noteCancelMarkSynced();
     }
 
@@ -4608,6 +4620,7 @@ pub const Session = struct {
         self.turn_open = true;
         self.turn_closing_marked = false;
         self.turn_cancel_marked = false;
+        self.open_host_turn = self.watched_host_turn.load(.seq_cst);
         registerOpenTurn(self);
         // A cancel that came while the turn's first write ran found no open
         // turn to mark, and the marker went back to its wait: wake it now.
@@ -11910,10 +11923,14 @@ test "a subagent's cancelled turn gets its mark in the child's own log, and the 
     try parent.appendChildLines(&.{.{ .spawned = .{ .child = child_id, .work_id = "w1", .data = "{\"kind\":\"persistent\"}" } }});
     const child = try Session.openChild(alloc, &t.store, parent.id(), child_id, "/w", testSeed(&model));
     defer child.close();
-    try child.appendProgress(.{ .text = @constCast("child work") }, .{}, .{});
     var cancelled = std.atomic.Value(bool).init(false);
-    var synced = std.atomic.Value(bool).init(false);
-    child.watchCancelSynced(&cancelled, &synced);
+    var synced = std.atomic.Value(u64).init(0);
+    // The host watches before its turn's first write, which opens the
+    // child's turn for host turn 7.
+    child.watchCancelSynced(&cancelled, &synced, 7);
+    try child.appendProgress(.{ .text = @constCast("child work") }, .{}, .{});
+    // The host's next turn is watched, but the open turn is still turn 7's.
+    child.watchCancelSynced(&cancelled, &synced, 8);
     // A parent's stop of the child's work, or the person's Esc on its screen.
     cancelled.store(true, .seq_cst);
     wakeCancelMarker();
@@ -11921,8 +11938,9 @@ test "a subagent's cancelled turn gets its mark in the child's own log, and the 
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, child_id, .turn_cancelling));
     try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, parent.id(), .turn_cancelling));
     // `tests/tla/recovery/Resume.tla` ShownCancelKept: the host may say
-    // "Cancelled" now.
-    try testing.expect(synced.load(.seq_cst));
+    // "Cancelled" now, for the turn that was open when the mark was written,
+    // and for no other.
+    try testing.expectEqual(@as(u64, 7), synced.load(.seq_cst));
 }
 
 test "one close marks the cancelled turns of every session, and only those, in its one wait (D108)" {

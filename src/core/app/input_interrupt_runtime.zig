@@ -192,7 +192,7 @@ pub fn InterruptRuntime(comptime App: type) type {
         pub fn cancelMarkDue(agent: *AppAgent) bool {
             if (comptime !agents.hasAgentField(App, "session_persistence") or
                 !@hasField(AppAgent, "cancel_notice") or
-                !@hasDecl(@TypeOf(agent.worker), "cancelMarkSynced")) return false;
+                !@hasDecl(@TypeOf(agent.worker), "cancelMarkSyncedFor")) return false;
             return agent.session_persistence.v2 != null;
         }
 
