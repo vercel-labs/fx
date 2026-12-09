@@ -1716,12 +1716,13 @@ test "anthropic messages structured output is a forced tool whose input is the r
 
 test "anthropic messages error events fail the reply and a stream must reach message_stop" {
     const alloc = std.testing.allocator;
-    for ([_]struct { event: []const u8, kind: stream_provider.FailureKind }{
-        .{ .event = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", .kind = .server_error },
-        .{ .event = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Slow down\"}}", .kind = .rate_limited },
-        .{ .event = capture_unknown_model, .kind = .provider_error },
-        .{ .event = "{\"type\":\"error\"}", .kind = .provider_error },
+    for ([_]struct { name: []const u8, event: []const u8, kind: stream_provider.FailureKind }{
+        .{ .name = "an overloaded error", .event = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", .kind = .server_error },
+        .{ .name = "a rate limit error", .event = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Slow down\"}}", .kind = .rate_limited },
+        .{ .name = "an unknown model error", .event = capture_unknown_model, .kind = .provider_error },
+        .{ .name = "an error with no detail", .event = "{\"type\":\"error\"}", .kind = .provider_error },
     }) |case| for ([_]bool{ false, true }) |started| {
+        errdefer std.debug.print("failed case: {s}, started: {}\n", .{ case.name, started });
         const wire = try test_wire(alloc, if (started) &.{ test_start, test_text_start, test_text_delta, case.event, test_message_stop } else &.{case.event});
         defer alloc.free(wire);
         var result = try test_consume(alloc, wire, test_request(), null);
@@ -1729,12 +1730,13 @@ test "anthropic messages error events fail the reply and a stream must reach mes
         try std.testing.expectEqual(case.kind, result.failed.kind);
         try std.testing.expectEqualStrings(case.event, result.failed.detail.?);
     };
-    for ([_][]const []const u8{
-        &.{},
-        &.{test_start},
-        &.{ test_start, test_text_start, test_text_delta, test_stop_0, test_end_turn },
-    }) |events| {
-        const wire = try test_wire(alloc, events);
+    for ([_]struct { name: []const u8, events: []const []const u8 }{
+        .{ .name = "no events", .events = &.{} },
+        .{ .name = "only message_start", .events = &.{test_start} },
+        .{ .name = "a stop reason with no message_stop", .events = &.{ test_start, test_text_start, test_text_delta, test_stop_0, test_end_turn } },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const wire = try test_wire(alloc, case.events);
         defer alloc.free(wire);
         try std.testing.expectError(error.IncompleteStream, test_consume(alloc, wire, test_request(), null));
     }

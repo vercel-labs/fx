@@ -6778,17 +6778,18 @@ test "httpFailureKind ends the turn only for a 429 that names a used-up quota" {
     const alloc = std.testing.allocator;
     const Kind = agent_stream_provider.FailureKind;
     const quota_body = "{\"error\":{\"message\":\"You exceeded your current quota\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}";
-    const cases = [_]struct { kind: Kind, body: ?[]const u8, expected: Kind }{
-        .{ .kind = .rate_limited, .body = quota_body, .expected = .quota_exhausted },
-        .{ .kind = .rate_limited, .body = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}", .expected = .rate_limited },
-        .{ .kind = .rate_limited, .body = "Too Many Requests", .expected = .rate_limited },
-        .{ .kind = .rate_limited, .body = null, .expected = .rate_limited },
+    const cases = [_]struct { name: []const u8, kind: Kind, body: ?[]const u8, expected: Kind }{
+        .{ .name = "a 429 that names a used-up quota", .kind = .rate_limited, .body = quota_body, .expected = .quota_exhausted },
+        .{ .name = "a 429 with a rate limit code", .kind = .rate_limited, .body = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}", .expected = .rate_limited },
+        .{ .name = "a 429 with a plain text body", .kind = .rate_limited, .body = "Too Many Requests", .expected = .rate_limited },
+        .{ .name = "a 429 with no body", .kind = .rate_limited, .body = null, .expected = .rate_limited },
         // Only a 429 changes kind.
-        .{ .kind = .forbidden, .body = quota_body, .expected = .forbidden },
-        .{ .kind = .server_error, .body = quota_body, .expected = .server_error },
-        .{ .kind = .invalid_request, .body = quota_body, .expected = .invalid_request },
+        .{ .name = "a 403 that names a quota", .kind = .forbidden, .body = quota_body, .expected = .forbidden },
+        .{ .name = "a server error that names a quota", .kind = .server_error, .body = quota_body, .expected = .server_error },
+        .{ .name = "a bad request that names a quota", .kind = .invalid_request, .body = quota_body, .expected = .invalid_request },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         try std.testing.expectEqual(case.expected, httpFailureKind(alloc, case.kind, case.body));
     }
 }
@@ -6864,6 +6865,7 @@ test "errorEventClass retries only server errors, overload, and upstream timeout
         .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"something_new\",\"message\":\"odd\",\"status\":503}}", .class = .non_retryable },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.event});
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.event, .{});
         defer parsed.deinit();
         std.testing.expectEqual(case.class, errorEventClass(parsed.value)) catch |err| {
@@ -7740,37 +7742,38 @@ test "Gateway separates provider message items in assistant text" {
         .{ .id = "A", .item = .{ .phase = "commentary" }, .fragments = &.{ "Hi! What would ", "you like help with?" } },
         .{ .id = "B", .item = .{ .phase = "final_answer" }, .fragments = &.{ "Hi! What can ", "I help you with?" } },
     };
-    const cases = [_]struct { messages: []const Message, expected: []const u8, separators: usize }{
-        .{ .messages = &captured, .expected = "Hi! What would you like help with?\n\nHi! What can I help you with?", .separators = 1 },
-        .{ .messages = &.{
+    const cases = [_]struct { name: []const u8, messages: []const Message, expected: []const u8, separators: usize }{
+        .{ .name = "captured items with phases", .messages = &captured, .expected = "Hi! What would you like help with?\n\nHi! What can I help you with?", .separators = 1 },
+        .{ .name = "two items with no phase", .messages = &.{
             .{ .id = "A", .fragments = &.{"First."} },
             .{ .id = "B", .fragments = &.{"Second."} },
         }, .expected = "First.\n\nSecond.", .separators = 1 },
-        .{ .messages = &.{
+        .{ .name = "three final answers", .messages = &.{
             .{ .id = "A", .item = .{ .phase = "final_answer" }, .fragments = &.{"One."} },
             .{ .id = "B", .item = .{ .phase = "final_answer" }, .fragments = &.{"Two."} },
             .{ .id = "C", .item = .{ .phase = "final_answer" }, .fragments = &.{"Three."} },
         }, .expected = "One.\n\nTwo.\n\nThree.", .separators = 2 },
-        .{ .messages = &.{
+        .{ .name = "an empty commentary item between", .messages = &.{
             .{ .id = "A", .item = .{ .phase = "commentary" }, .fragments = &.{"Checking."} },
             .{ .id = "E", .item = .{ .phase = "commentary" }, .fragments = &.{} },
             .{ .id = "B", .item = .{ .phase = "final_answer" }, .fragments = &.{"Done."} },
         }, .expected = "Checking.\n\nDone.", .separators = 1 },
-        .{ .messages = &.{
+        .{ .name = "two parts with no item", .messages = &.{
             .{ .id = "0", .item = null, .fragments = &.{"Paris is "} },
             .{ .id = "1", .item = null, .fragments = &.{"the capital."} },
         }, .expected = "Paris is the capital.", .separators = 0 },
         // Both neighbors must be message items before they are separated.
-        .{ .messages = &.{
+        .{ .name = "a message item, then a part with no item", .messages = &.{
             .{ .id = "A", .item = .{ .phase = "final_answer" }, .fragments = &.{"Paris is "} },
             .{ .id = "1", .item = null, .fragments = &.{"the capital."} },
         }, .expected = "Paris is the capital.", .separators = 0 },
-        .{ .messages = &.{
+        .{ .name = "a part with no item, then a message item", .messages = &.{
             .{ .id = "0", .item = null, .fragments = &.{"Paris is "} },
             .{ .id = "B", .item = .{ .phase = "final_answer" }, .fragments = &.{"the capital."} },
         }, .expected = "Paris is the capital.", .separators = 0 },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var payload: std.Io.Writer.Allocating = .init(alloc);
         defer payload.deinit();
         for (case.messages) |message| try Fixture.message(&payload.writer, message);
@@ -8328,17 +8331,19 @@ test "consumeSseStream preserves valid serialized scalar roots" {
 
 test "consumeSseStream replaces malformed trailing or duplicate-key serialized final input with safe JSON" {
     const Case = struct {
+        name: []const u8,
         input: []const u8,
         failure: types.ToolArgumentDiagnostic.Failure,
     };
     const cases = [_]Case{
-        .{ .input = "{]FX_FINAL_MALFORMED_SENTINEL", .failure = .syntax_error },
-        .{ .input = "{} FX_FINAL_TRAILING_SENTINEL", .failure = .syntax_error },
-        .{ .input = "{\"depth\":1,\"depth\":2}", .failure = .rejected_value },
-        .{ .input = "{\"request\":{\"task\":\"FX_FINAL_TRUNCATED_SENTINEL", .failure = .truncated },
+        .{ .name = "a closing bracket with no opening", .input = "{]FX_FINAL_MALFORMED_SENTINEL", .failure = .syntax_error },
+        .{ .name = "trailing text", .input = "{} FX_FINAL_TRAILING_SENTINEL", .failure = .syntax_error },
+        .{ .name = "a key given twice", .input = "{\"depth\":1,\"depth\":2}", .failure = .rejected_value },
+        .{ .name = "input cut short", .input = "{\"request\":{\"task\":\"FX_FINAL_TRUNCATED_SENTINEL", .failure = .truncated },
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var event: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer event.deinit();
         try event.writer.writeAll("{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"ask_user_question\",\"input\":");
@@ -8457,23 +8462,27 @@ test "consumeSseStream present unsupported final input does not use streamed fal
 
 test "consumeSseStream rejects absent outer input without exact ended fallback" {
     const Case = struct {
+        name: []const u8,
         streamed_events: []const u8,
         call_id: []const u8,
         expected: types.ProviderResultIdentityFailure,
     };
     const cases = [_]Case{
         .{
+            .name = "no events",
             .streamed_events = "",
             .call_id = "c1",
             .expected = .invalid_tool_input,
         },
         .{
+            .name = "a streamed input cut short",
             .streamed_events = "data: {\"type\":\"tool-input-start\",\"id\":\"c1\",\"toolName\":\"read_file\"}\n\n" ++
                 "data: {\"type\":\"tool-input-delta\",\"id\":\"c1\",\"delta\":\"{\\\"path\\\":\\\"partial\"}\n\n",
             .call_id = "c1",
             .expected = .incomplete_streamed_input,
         },
         .{
+            .name = "a streamed input for another call",
             .streamed_events = "data: {\"type\":\"tool-input-start\",\"id\":\"other\",\"toolName\":\"read_file\"}\n\n" ++
                 "data: {\"type\":\"tool-input-delta\",\"id\":\"other\",\"delta\":\"{\\\"path\\\":\\\"README.md\\\"}\"}\n\n" ++
                 "data: {\"type\":\"tool-input-end\",\"id\":\"other\"}\n\n",
@@ -8483,6 +8492,7 @@ test "consumeSseStream rejects absent outer input without exact ended fallback" 
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const payload = try std.testing.allocator.print(
             "{s}data: {{\"type\":\"tool-call\",\"toolCallId\":\"{s}\"}}\n\n" ++
                 "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"tool-calls\"}}}}\n\n",
@@ -8648,19 +8658,21 @@ test "consumeSseStream malformed final identity borrows no streamed state" {
 
 test "consumeSseStream preserves final identity states without recency aliases" {
     const Case = struct {
+        name: []const u8,
         final_field: []const u8,
         expected: types.FinalToolIdentity,
         expected_id: []const u8,
     };
     const cases = [_]Case{
         // A missing or empty id gets an fx id; one of the wrong type stays refused.
-        .{ .final_field = "", .expected = .valid, .expected_id = "fx_call_1" },
-        .{ .final_field = ",\"toolCallId\":\"\"", .expected = .valid, .expected_id = "fx_call_1" },
-        .{ .final_field = ",\"toolCallId\":7", .expected = .wrong_type, .expected_id = "" },
-        .{ .final_field = ",\"toolCallId\":\"final_1\"", .expected = .valid, .expected_id = "final_1" },
+        .{ .name = "no id", .final_field = "", .expected = .valid, .expected_id = "fx_call_1" },
+        .{ .name = "an empty id", .final_field = ",\"toolCallId\":\"\"", .expected = .valid, .expected_id = "fx_call_1" },
+        .{ .name = "an id of the wrong type", .final_field = ",\"toolCallId\":7", .expected = .wrong_type, .expected_id = "" },
+        .{ .name = "its own id", .final_field = ",\"toolCallId\":\"final_1\"", .expected = .valid, .expected_id = "final_1" },
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const payload = try std.testing.allocator.print(
             "data: {{\"type\":\"tool-input-start\",\"id\":\"provisional_1\",\"toolName\":\"read_file\"}}\n\n" ++
                 "data: {{\"type\":\"tool-call\",\"toolName\":\"read_file\",\"input\":{{\"path\":\"README.md\"}}{s}}}\n\n" ++
@@ -9551,24 +9563,29 @@ test "consumeSseStream preliminary-only results do not satisfy admission" {
 
 test "consumeSseStream rejects malformed and late provider result events" {
     const Case = struct {
+        name: []const u8,
         result_events: []const u8,
         expected: types.ProviderResultIdentityFailure,
     };
     const cases = [_]Case{
         .{
+            .name = "a preliminary flag that is not a bool",
             .result_events = "data: {\"type\":\"tool-result\",\"toolCallId\":\"call_1\",\"preliminary\":\"yes\",\"result\":{\"bad\":true}}\n\n",
             .expected = .malformed_preliminary,
         },
         .{
+            .name = "a null result",
             .result_events = "data: {\"type\":\"tool-result\",\"toolCallId\":\"call_1\",\"result\":null}\n\n",
             .expected = .missing_result,
         },
         .{
+            .name = "a preliminary result after the final one",
             .result_events = "data: {\"type\":\"tool-result\",\"toolCallId\":\"call_1\",\"result\":{\"final\":1}}\n\n" ++
                 "data: {\"type\":\"tool-result\",\"toolCallId\":\"call_1\",\"preliminary\":true,\"result\":{\"late\":2}}\n\n",
             .expected = .duplicate_result,
         },
         .{
+            .name = "a second final result",
             .result_events = "data: {\"type\":\"tool-result\",\"toolCallId\":\"call_1\",\"result\":{\"final\":1}}\n\n" ++
                 "data: {\"type\":\"tool-result\",\"toolCallId\":\"call_1\",\"result\":{\"late\":2}}\n\n",
             .expected = .duplicate_result,
@@ -9576,6 +9593,7 @@ test "consumeSseStream rejects malformed and late provider result events" {
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const payload = try std.testing.allocator.print(
             "data: {{\"type\":\"tool-call\",\"toolCallId\":\"call_1\",\"toolName\":\"parallel_search\",\"input\":{{}},\"providerExecuted\":true}}\n\n" ++
                 "{s}" ++
