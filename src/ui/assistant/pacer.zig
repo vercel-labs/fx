@@ -143,6 +143,24 @@ fn revealSteps(
 /// and a value too large for a parameter read as the largest, which no code
 /// uses. A parameter with colon subparameters reads whole
 /// (`SgrState.applySubparameters`).
+/// Whether `bytes` shows anything other than blanks and line breaks,
+/// skipping escape sequences.
+fn holdsVisibleText(bytes: []const u8) bool {
+    var index: usize = 0;
+    while (index < bytes.len) {
+        if (bytes[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(bytes, index);
+            index = if (end > index) end else index + 1;
+            continue;
+        }
+        switch (bytes[index]) {
+            ' ', '\t', '\r', '\n' => index += 1,
+            else => return true,
+        }
+    }
+    return false;
+}
+
 fn sgrParameterValue(param: []const u8) u16 {
     if (param.len == 0) return 0;
     return std.fmt.parseUnsigned(u16, param, 10) catch std.math.maxInt(u16);
@@ -680,15 +698,22 @@ pub const AssistantPacer = struct {
     /// Whether a boundary, such as a tool row, waits for the reveal. It waits
     /// only while the newest step arrived less than one reveal window ago;
     /// older steps may all show at once (`tests/tla/assistant_stream/StreamTail.tla`
-    /// `SmoothReveal`, `BoundedStall`). Text with no step has no arrival
-    /// time, so it is waited for.
+    /// `SmoothReveal`, `BoundedStall`). Text after the newest step has no
+    /// arrival time of its own, so a word in it is waited for; a line break
+    /// or a style change has nothing to reveal.
     pub fn boundaryWaits(self: *const AssistantPacer, now_ns: i128) bool {
         const newest = if (self.tail_slots.items.len > 0)
             self.tail_slots.items[self.tail_slots.items.len - 1]
         else
             return self.pending.items.len > 0;
+        if (holdsVisibleText(self.textAfterNewestStep(newest))) return true;
         const arrived_ns = newest.arrived_ns orelse return true;
         return now_ns - arrived_ns < reveal_drain_window_ns;
+    }
+
+    fn textAfterNewestStep(self: *const AssistantPacer, newest: TailSlot) []const u8 {
+        const after_bytes: usize = @intCast(self.enqueued_bytes -| newest.released_target);
+        return self.pending.items[self.pending.items.len -| after_bytes..];
     }
 
     /// Holds a call's Ctrl+O line while the text before it is still pending,
@@ -1503,7 +1528,13 @@ test "a boundary waits only for a step that arrived within the reveal window" {
 
     try pacer.setTailAt(alloc, 1, now_ns - reveal_drain_window_ns);
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
-    try pacer.setTailAt(alloc, 2, now_ns - reveal_drain_window_ns + 1);
+    try pacer.enqueue(alloc, "\x1b[0m\n\n");
+    try std.testing.expect(!pacer.boundaryWaits(now_ns));
+    try pacer.enqueue(alloc, "text after the step ");
+    try std.testing.expect(pacer.boundaryWaits(now_ns));
+    try pacer.setTailAt(alloc, 2, now_ns - reveal_drain_window_ns);
+    try std.testing.expect(!pacer.boundaryWaits(now_ns));
+    try pacer.setTailAt(alloc, 3, now_ns - reveal_drain_window_ns + 1);
     try std.testing.expect(pacer.boundaryWaits(now_ns));
 }
 

@@ -4246,9 +4246,11 @@ test "word steps the worker queued within the reveal window keep the tool row af
     var tail_text = "open line".*;
     var tail = [_]assistant_presentation.Event{.{ .text = &tail_text }};
     try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .text = @constCast("word ") } });
+    // Queued a minute ahead, so the step stays inside the window however
+    // slowly the test reaches the drain.
     try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .assistant_tail = .{
         .events = &tail,
-        .queued_ns = io_mod.nanoTimestamp(),
+        .queued_ns = io_mod.nanoTimestamp() + 60 * std.time.ns_per_s,
     } } });
     try agent.worker.pushEvent(worker_alloc, .{ .tool_lifecycle = &.{ .provisional = .{
         .id = .{ .turn_id = 2, .call_id = "call_after_words" },
