@@ -646,6 +646,7 @@ fn sendChunk(repo: Repo, session: *sandbox.Session, batch: []const Candidate, me
     var reader = file.reader(io, &buffer);
     reader.seekTo(0) catch |err| return sandbox.refuseError(ctx, "push", err);
     const response = try sandbox.writeArchive(ctx, session, length, &reader.interface);
+    defer response.deinit(ctx.alloc);
     if (response.status >= 200 and response.status < 300) return .ok;
     if (sandbox.cannotOpen(ctx.alloc, response)) return .cannot_open;
     switch (attempt.statusOutcome(response.status)) {
@@ -1485,6 +1486,49 @@ test "a fs/write answer of Cannot open repairs the root once and sends the push 
     try testing.expectEqual(@as(usize, 5), server.servedCount());
     const entries = try archiveEntries(arena, server.kept[0..server.kept_len]);
     try testing.expectEqualStrings("hello", findEntry(entries, "a.txt").?.content);
+}
+
+test "a 400 Cannot open answer and a refused push that quote the token plain leave no copy in the arena (V5, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var seed_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer seed_state.deinit();
+    const seed = seed_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), repo_name);
+    try writeRepoFile(&tmp, "repo/a.txt", "hello");
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    try seedSandbox(&state_dir);
+    try seedManifest(seed, &state_dir, old_generation, &.{});
+    const repo_root = try io_mod.dirRealpathAlloc(seed, tmp.dir, repo_name);
+
+    const quoted_plain = "invalid token " ++ transport.test_token;
+    var server: test_server.Server = .{ .replies = &.{
+        .{ .status = "400 Bad Request", .body = "{\"error\":{\"message\":\"" ++ quoted_plain ++ "\",\"stderr\":\"tar: /x: Cannot open: No such file or directory\\n\"}}" },
+        .{ .mode = .lines_then_close, .body = user_out },
+        .{ .mode = .lines_then_close, .body = exit_zero },
+        .{ .mode = .lines_then_close, .body = exit_zero },
+        .{ .status = "403 Forbidden", .body = "{\"error\":{\"code\":\"forbidden\",\"message\":\"" ++ quoted_plain ++ "\"}}" },
+    } };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    var ctx = contextFor(arena_state.allocator(), &cancel, base, &capture, &state_dir, repo_root);
+    const outcome = push(&ctx, .{ .run_id = "run1" });
+    const refused = outcome == .failed and outcome.failed.status == 403 and std.mem.find(u8, outcome.failed.detail, transport.test_token) == null;
+    arena_state.deinit();
+
+    server.close();
+    try testing.expectEqual(@as(usize, 5), server.servedCount());
+    try testing.expect(refused);
+    try scan.expectWiped();
 }
 
 test "a push answered 410 marks the record at once, even when the resume after it fails (V3)" {

@@ -6,6 +6,7 @@
 const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const io_mod = @import("../../shared/io.zig");
+const secret = @import("../../auth/secret.zig");
 const api = @import("api.zig");
 const credentials = @import("credentials.zig");
 const reply = @import("reply.zig");
@@ -571,7 +572,10 @@ fn waitForExit(ctx: *sandbox.Context, shared: *Shared, seen: *Seen, id: []const 
     defer wait.close();
     if (wait.status == 404 or wait.status == 410) return .failed;
     if (wait.status != 200) return .failed;
-    var answer: std.Io.Writer.Allocating = .init(ctx.alloc);
+    // An answer can quote the token the request sent, so it is read and freed wiped.
+    var wiping: secret.Wiping = .init(ctx.alloc);
+    var answer: std.Io.Writer.Allocating = .init(wiping.allocator());
+    defer answer.deinit();
     var chunk: [4096]u8 = undefined;
     while (true) {
         const count = wait.read(&chunk) catch return .failed;
@@ -1371,6 +1375,46 @@ test "exec, logs and wait answers that quote the token leave no decoded copy in 
         .{ .mode = .lines_then_close, .body = started },
         .{ .mode = .lines_then_close, .body = logs },
         .{ .body = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":0,\"note\":\"" ++ quoted_escaped ++ "\"}}" },
+    } };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    const arena = arena_state.allocator();
+    var ctx = execContext(arena, &cancel, base, &capture, &state_dir);
+    var out_stdout: std.Io.Writer.Allocating = .init(arena);
+    var out_stderr: std.Io.Writer.Allocating = .init(arena);
+    const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };
+    const outcome = run(&ctx, "sess_1", testRequest(&.{}), sinks, test_limits);
+    const exited_zero = outcome == .exited and outcome.exited == 0;
+    const kept_output = std.mem.eql(u8, "ab", out_stdout.written());
+    arena_state.deinit();
+
+    try testing.expect(exited_zero);
+    try testing.expect(kept_output);
+    try scan.expectWiped();
+}
+
+test "a wait answer that quotes the token plain leaves no copy in the arena (V8, R4.8)" {
+    // Only the wait answer quotes the token, and it is read whole, not through the line buffer.
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    const quoted_plain = "invalid token " ++ transport.test_token;
+    const started = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":null}}\n{\"stream\":\"stdout\",\"data\":\"a\"}\n";
+    const logs = "{\"stream\":\"stdout\",\"data\":\"a\"}\n{\"stream\":\"stdout\",\"data\":\"b\"}\n";
+    var server: test_server.Server = .{ .replies = &.{
+        .{ .mode = .lines_then_close, .body = started },
+        .{ .mode = .lines_then_close, .body = logs },
+        .{ .body = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":0,\"note\":\"" ++ quoted_plain ++ "\"}}" },
     } };
     try server.listen();
     try server.start();

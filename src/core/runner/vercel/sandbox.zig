@@ -708,8 +708,9 @@ const Answer = struct {
     expires_at_ms: ?i64,
 };
 
-/// A sandbox answer. A non-2xx status is a refusal, with the message from its body.
+/// A sandbox answer. A non-2xx status is a refusal, with the message from its body. It frees the body.
 fn answerOf(ctx: *Context, step: []const u8, response: transport.Response) Error!Answer {
+    defer response.deinit(ctx.alloc);
     if (response.status < 200 or response.status > 299) return refuseStatus(ctx, step, response);
     var problem: reply.Problem = .{};
     var answer = parseSandbox(ctx.alloc, response.body, &problem) catch |err| switch (err) {
@@ -927,6 +928,7 @@ pub fn deleteSandboxNamed(ctx: *Context, name: []const u8) Error!void {
         try escaped(ctx, ctx.team_id),
     });
     const response = try callJson(ctx, "delete", .DELETE, path, null);
+    defer response.deinit(ctx.alloc);
     if (response.status < 200 or response.status > 299) return refuseStatus(ctx, "delete", response);
 }
 
@@ -3067,6 +3069,8 @@ test "a user name must be plain text, and an empty or odd one is refused (V4)" {
 
 const escaped_token = "\\u0066" ++ transport.test_token[1..];
 const quoted_escaped = "invalid token " ++ escaped_token;
+/// Quoted plain, so the reply's own bytes hold the token: these pin that each body and line buffer is freed wiped.
+const quoted_plain = "invalid token " ++ transport.test_token;
 
 test "create and resume answers that quote the token leave no decoded copy in the arena (V3, R4.8)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -3100,6 +3104,70 @@ test "create and resume answers that quote the token leave no decoded copy in th
     try scan.expectWiped();
 }
 
+test "create, resume and size answers that quote the token plain leave no copy in the arena (V3, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    var server: test_server.Server = .{ .replies = &.{
+        .{ .body = "{\"sandbox\":{\"name\":\"fx-test\",\"vcpus\":4,\"note\":\"" ++ quoted_plain ++ "\"},\"session\":{\"id\":\"sess_1\",\"startedAt\":1000,\"timeout\":2700000}}" },
+        .{ .body = "{\"sandbox\":{\"vcpus\":4},\"session\":{\"id\":{\"error\":\"" ++ quoted_plain ++ "\"},\"startedAt\":1,\"timeout\":1}}" },
+        .{ .status = "403 Forbidden", .body = "{\"error\":{\"code\":\"forbidden\",\"message\":\"" ++ quoted_plain ++ "\"}}" },
+    } };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    var ctx = contextFor(arena_state.allocator(), &cancel, base, &capture, &state_dir);
+    const created = try createSandbox(&ctx);
+    const kept_session = std.mem.eql(u8, "sess_1", created.session_id);
+    const refused_resume = resumeSandbox(&ctx);
+    const refused_size = patchSize(&ctx, 2);
+    const masked = std.mem.eql(u8, "invalid token " ++ text_utils.repeat("*", transport.test_token.len), ctx.failure.detail);
+    arena_state.deinit();
+
+    try std.testing.expect(kept_session);
+    try std.testing.expectError(error.Refused, refused_resume);
+    try std.testing.expectError(error.Refused, refused_size);
+    try std.testing.expect(masked);
+    try scan.expectWiped();
+}
+
+test "a delete answer or refusal that quotes the token plain leaves no copy in the arena (I1, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    var server: test_server.Server = .{ .replies = &.{
+        .{ .body = "{\"note\":\"" ++ quoted_plain ++ "\"}" },
+        .{ .status = "403 Forbidden", .body = "{\"error\":{\"code\":\"forbidden\",\"message\":\"" ++ quoted_plain ++ "\"}}" },
+    } };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    var ctx = contextFor(arena_state.allocator(), &cancel, base, &capture, &state_dir);
+    const deleted = deleteSandboxNamed(&ctx, "fx-a");
+    const refused = deleteSandboxNamed(&ctx, "fx-b");
+    arena_state.deinit();
+
+    try deleted;
+    try std.testing.expectError(error.Refused, refused);
+    try scan.expectWiped();
+}
+
 test "a setup command's lines that quote the token leave no decoded copy in the arena (V4, R4.8)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -3110,6 +3178,36 @@ test "a setup command's lines that quote the token leave no decoded copy in the 
         "{\"stream\":\"stdout\",\"data\":\"fx\\n\",\"note\":\"" ++ quoted_escaped ++ "\"}\n" ++
         "{\"stream\":\"stderr\",\"data\":\"\",\"note\":\"" ++ quoted_escaped ++ "\"}\n" ++
         "{\"command\":{\"id\":\"cmd_1\",\"exitCode\":0,\"note\":\"" ++ quoted_escaped ++ "\"}}\n";
+    var server: test_server.Server = .{ .replies = &.{.{ .mode = .lines_then_close, .body = lines }} };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    var ctx = contextFor(arena_state.allocator(), &cancel, base, &capture, &state_dir);
+    const output = try execCommand(&ctx, "sess_1", .{ .step = "probe", .command = "true", .args = &.{} });
+    const kept_output = output.exit_code == 0 and std.mem.eql(u8, "fx\n", output.stdout);
+    arena_state.deinit();
+
+    try std.testing.expect(kept_output);
+    try scan.expectWiped();
+}
+
+test "a setup command's lines that quote the token plain leave no copy of the line in the arena (V4, R4.8)" {
+    // Safe build modes overwrite every block `free` gives back, so the wipe of the line buffer
+    // shows only in ReleaseFast and ReleaseSmall builds.
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    const lines =
+        "{\"stream\":\"stdout\",\"data\":\"fx\\n\",\"note\":\"" ++ quoted_plain ++ "\"}\n" ++
+        "{\"command\":{\"id\":\"cmd_1\",\"exitCode\":0,\"note\":\"" ++ quoted_plain ++ "\"}}\n";
     var server: test_server.Server = .{ .replies = &.{.{ .mode = .lines_then_close, .body = lines }} };
     try server.listen();
     try server.start();

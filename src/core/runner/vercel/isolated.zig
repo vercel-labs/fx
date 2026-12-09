@@ -213,6 +213,7 @@ pub fn sweep(arena: Allocator, ctx: *sandbox.Context, prefix: []const u8, now_ms
             debug_trace.logf("remote run", "event=sweep_skipped what=isolated reason=list_failed err={s}", .{@errorName(err)});
             return;
         };
+        defer response.deinit(ctx.alloc);
         if (response.status != 200) {
             debug_trace.logf("remote run", "event=sweep_skipped what=isolated reason=list_refused status={d}", .{response.status});
             return;
@@ -514,6 +515,51 @@ test "a list page that quotes the token leaves no decoded copy in the arena (I1,
 
     server.close();
     try testing.expectEqual(@as(usize, 1), server.servedCount());
+    try scan.expectWiped();
+}
+
+test "a list page or a list refusal that quotes the token plain leaves no copy in the arena (I1, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    const quoted_plain = "invalid token " ++ transport.test_token;
+    const page = "{\"pagination\":{\"count\":1,\"next\":null,\"note\":\"" ++ quoted_plain ++ "\"},\"sandboxes\":[" ++
+        "{\"name\":\"fx-a\",\"createdAt\":0,\"status\":\"running\",\"note\":\"" ++ quoted_plain ++ "\"}]}";
+    var server: test_server.Server = .{ .replies = &.{
+        .{ .body = page },
+        .{ .status = "403 Forbidden", .body = "{\"error\":{\"code\":\"forbidden\",\"message\":\"" ++ quoted_plain ++ "\"}}" },
+    } };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const origin = try std.mem.print(&buffer, "http://127.0.0.1:{d}", .{server.port()});
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    const arena = arena_state.allocator();
+    var ctx: sandbox.Context = .{
+        .alloc = arena,
+        .cancel = &cancel,
+        .base = transport.resolveBaseUrl(origin),
+        .token = .{ .value = "vca_iso_fake" },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .project_id = "prj_1",
+        .name = "fx-test",
+        .repo_root = "/w/repo",
+        .state_dir = &state_dir,
+    };
+    sweep(arena, &ctx, "fx-", 0);
+    sweep(arena, &ctx, "fx-", 0);
+    arena_state.deinit();
+
+    server.close();
+    try testing.expectEqual(@as(usize, 2), server.servedCount());
     try scan.expectWiped();
 }
 
