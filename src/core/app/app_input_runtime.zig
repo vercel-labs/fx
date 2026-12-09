@@ -404,6 +404,14 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("input", "fork question ignored shortcut reason=not_an_answer", .{});
                 return;
             }
+            // An edit would change the search, and with it the list, behind
+            // the question, as typed text would (`routeFolderQuestionByte`).
+            // An arrow goes back to the list, as Esc and Tab do
+            // (`SessionOpen.tla` AnswerBack), so it passes.
+            if (folderQuestionShows(agent) and action != .redraw and !movesThroughList(action)) {
+                debug_trace.logf("input", "folder question ignored shortcut reason=not_an_answer", .{});
+                return;
+            }
             if (waitCardHoldsKeys(app, agent) and action != .redraw) {
                 debug_trace.logf("input", "wait card dropped shortcut reason=card_holds_keys", .{});
                 return;
@@ -991,7 +999,10 @@ pub fn Runtime(comptime App: type) type {
                     app.terminal_input_runtime.allowCurrentDeferredSessionInputForReplay();
                 }
                 _ = try flushDeferredSessionInput(app, input_limits, max_prompt_history);
-                if (app.should_exit) return;
+                if (app.should_exit) {
+                    debug_trace.logf("input", "terminal input dropped bytes=1 reason=quit", .{});
+                    return;
+                }
                 if (agents.screenAgentOf(app).session_persistence.pending_live_session_policy == null and
                     !app.terminal_input_runtime.hasDeferredSessionInput()) break;
             }
@@ -1098,13 +1109,17 @@ pub fn Runtime(comptime App: type) type {
             };
 
             if (app.input_runtime.paste.active()) {
+                const revision = app.input_runtime.edit_state.text_revision;
                 const settled = try paste_rt.settlePasteDeliveryEpoch(
                     app,
                     agent,
                     input_limits.forOwner(app.input_runtime.paste.owner),
                 );
                 if (settled and !app.input_runtime.paste.active()) {
-                    syncCatalogMenus(app, agent);
+                    // Only a paste that changed the composer gives a menu new
+                    // text to filter with. A dropped one, such as a paste the
+                    // folder question takes, leaves the list as it is.
+                    if (app.input_runtime.edit_state.text_revision != revision) syncCatalogMenus(app, agent);
                     settleModelPickerDraft(app);
                 }
             }
@@ -1406,6 +1421,9 @@ pub fn Runtime(comptime App: type) type {
                 }
                 if (forkMenuAsking(screen_agent)) {
                     debug_trace.logf("input", "fork question ignored action=paste_start reason=not_an_answer", .{});
+                } else if (folderQuestionShows(screen_agent)) {
+                    // The paste goes to the question, which drops it, as Ctrl+V.
+                    debug_trace.logf("input", "folder question ignored action=paste_start reason=not_an_answer", .{});
                 } else if (waitCardHoldsKeys(app, screen_agent)) {
                     // The paste goes to the card's prompt owner, which drops it.
                     debug_trace.logf("input", "wait card dropped paste reason=card_holds_keys", .{});
@@ -2785,6 +2803,25 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             return agent.session_persistence.fork_menu.asking();
+        }
+
+        /// Whether `action` moves through the picker's rows (Up, Down, a page,
+        /// or a paragraph), which leaves the search as it is.
+        fn movesThroughList(action: input_action.ShortcutAction) bool {
+            return switch (action) {
+                .move => |intent| switch (intent.kind) {
+                    .visual_up, .visual_down, .paragraph_up, .paragraph_down, .page_up, .page_down => true,
+                    else => false,
+                },
+                else => false,
+            };
+        }
+
+        /// Whether the session picker asks where the session it opens works (D112).
+        fn folderQuestionShows(agent: *AppAgent) bool {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            return app_session_runtime.Runtime(App).sessionPickerAsks(agent);
         }
 
         fn settingsMenuActive(app: *App) bool {
@@ -5174,7 +5211,7 @@ const RoutingFakeApp = struct {
         self.usage_reload_count += 1;
     }
 
-    pub fn isCurrentFileCompletion(self: *RoutingFakeApp, _: []const u8, _: []const u8, kind: file_index.CandidateKind) bool {
+    pub fn isCurrentFileCompletion(self: *RoutingFakeApp, _: bool, _: []const u8, kind: file_index.CandidateKind) bool {
         self.validated_file_completion_kind = kind;
         return self.file_completion_current and
             (self.expected_file_completion_kind == null or self.expected_file_completion_kind.? == kind);
@@ -8395,8 +8432,10 @@ test "app_input_runtime routes focused editor aliases into approval amendment on
     try feedRoutingBytes(&app, "alpha beta");
     try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1bd");
-    try std.testing.expectEqualStrings("beta", app.agent().approval_prompt.decision.selectedDraft());
+    try std.testing.expectEqualStrings(" beta", app.agent().approval_prompt.decision.selectedDraft());
     try Runtime(RoutingFakeApp).handleByte(&app, 5, RoutingFakeApp.input_byte_limit, 100);
+    try feedRoutingBytes(&app, "\x1b\x7f");
+    try std.testing.expectEqualStrings(" ", app.agent().approval_prompt.decision.selectedDraft());
     try feedRoutingBytes(&app, "\x1b\x7f");
     try std.testing.expectEqualStrings("", app.agent().approval_prompt.decision.selectedDraft());
 
@@ -10232,8 +10271,10 @@ test "app_input_runtime routes focused editor aliases into question freeform onl
     try feedRoutingBytes(&app, "alpha beta");
     try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1bd");
-    try std.testing.expectEqualStrings("beta", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings(" beta", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
     try Runtime(RoutingFakeApp).handleByte(&app, 5, RoutingFakeApp.input_byte_limit, 100);
+    try feedRoutingBytes(&app, "\x1b\x7f");
+    try std.testing.expectEqualStrings(" ", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
     try feedRoutingBytes(&app, "\x1b\x7f");
     try std.testing.expectEqualStrings("", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
 
@@ -15264,7 +15305,7 @@ test "app_input_runtime alt+d deletes the next composer word" {
 
     try feedRoutingBytes(&app, "\x1bd");
 
-    try std.testing.expectEqualStrings("beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(" beta", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.cursor);
 }
 
