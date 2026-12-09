@@ -86,6 +86,7 @@ pub const SecretStoreLoadError = std.mem.Allocator.Error || error{
 
 pub const SecretStoreWriteError = std.mem.Allocator.Error || error{
     StoredKeyWriteFailed,
+    StoredKeyUnsupportedForKeychain,
 };
 
 pub const SecretStorePresence = enum {

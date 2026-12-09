@@ -296,6 +296,13 @@ pub fn unreadableStoreMessage() []const u8 {
         "fx could not read the stored API key from " ++ profile_file_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.";
 }
 
+const keychain_prompt_limit_text = std.fmt.comptimePrint("{d}", .{native_keychain.max_prompt_value_bytes});
+
+pub const keychain_gateway_key_unsupported_message =
+    "That API key can't be saved in the " ++ keychain_backend_label ++ " this way: it takes at most " ++ keychain_prompt_limit_text ++ " bytes on one line. Set AI_GATEWAY_API_KEY, or set FX_DISABLE_KEYCHAIN=1 to keep it in ~/.fx/. Nothing was stored.";
+pub const keychain_gemini_key_unsupported_message =
+    "That Gemini API key can't be saved in the " ++ keychain_backend_label ++ " this way: it takes at most " ++ keychain_prompt_limit_text ++ " bytes on one line. Set GEMINI_API_KEY, or set FX_DISABLE_KEYCHAIN=1 to keep it in ~/.fx/. Nothing was stored.";
+
 /// Both modes resolve the same source set; the mode selects only whether an expired
 /// fx login session is refreshed first.
 pub const LoadMode = enum { stored, refresh_if_needed };
@@ -327,6 +334,12 @@ test "public credential guidance spells fx lowercase" {
     try std.testing.expect(std.mem.startsWith(u8, missing_interactive_credential_message, "fx needs"));
     try std.testing.expect(std.mem.startsWith(u8, missing_google_credential_message, "fx needs"));
     try std.testing.expect(std.mem.startsWith(u8, unreadableStoreMessage(), "fx could"));
+    try std.testing.expect(std.mem.find(u8, keychain_gateway_key_unsupported_message, "macOS Keychain") != null);
+    try std.testing.expect(std.mem.find(u8, keychain_gateway_key_unsupported_message, "AI_GATEWAY_API_KEY") != null);
+    try std.testing.expect(std.mem.find(u8, keychain_gateway_key_unsupported_message, "FX_DISABLE_KEYCHAIN=1") != null);
+    try std.testing.expect(std.mem.find(u8, keychain_gemini_key_unsupported_message, "macOS Keychain") != null);
+    try std.testing.expect(std.mem.find(u8, keychain_gemini_key_unsupported_message, "GEMINI_API_KEY") != null);
+    try std.testing.expect(std.mem.find(u8, keychain_gemini_key_unsupported_message, "FX_DISABLE_KEYCHAIN=1") != null);
 }
 
 test "auth mode accepts only local and host-managed process values" {

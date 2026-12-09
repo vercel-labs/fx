@@ -1693,6 +1693,11 @@ pub fn Runtime(comptime App: type) type {
                     .tone = .@"error",
                     .body = "Could not verify that API key with AI Gateway. Nothing was stored.",
                 }, true),
+                .store_unsupported_for_keychain => try app.writeDomainNotice(.{
+                    .topic = "auth",
+                    .tone = .@"error",
+                    .body = credentials.keychain_gateway_key_unsupported_message,
+                }, true),
                 .store_failed => {
                     const body = try app.alloc.print(
                         "Could not save the API key to {s}. Nothing was stored.",
@@ -1734,6 +1739,11 @@ pub fn Runtime(comptime App: type) type {
                         applyCredentialChange(app, changed);
                     }
                 },
+                .gemini_store_unsupported_for_keychain => try app.writeDomainNotice(.{
+                    .topic = "auth",
+                    .tone = .@"error",
+                    .body = credentials.keychain_gemini_key_unsupported_message,
+                }, true),
                 .gemini_store_failed => {
                     const body = try app.alloc.print(
                         "Could not save the Gemini API key to {s}. Nothing was stored.",
@@ -5073,6 +5083,12 @@ test "gemini API key save writes notice, remembers gemini_api_key preference, an
 
     try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .gemini_store_failed);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not save the Gemini API key") != null);
+
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .store_unsupported_for_keychain);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, credentials.keychain_gateway_key_unsupported_message) != null);
+
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .gemini_store_unsupported_for_keychain);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, credentials.keychain_gemini_key_unsupported_message) != null);
 }
 
 test "logout google removes the stored Gemini key and prints a one-line notice" {
