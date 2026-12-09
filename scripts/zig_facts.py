@@ -4,7 +4,8 @@ Every repository script that reads Zig source gets its facts here, so it
 reads the source the way Zig does: scripts/zig_facts.zig parses each file
 with std.zig.Ast and reports its imports, top-level tests, container-level
 variables, std.mem.eql calls, the calls that start a process, top-level
-declarations and the references to their names, and, when asked, every
+declarations and the references to their names, each @field call and the
+name it reads, each switch and the name its operand ends in, and, when asked, every
 call, the file with its comments and strings blanked, and the file with all
 but its strings blanked (see that file for the exact facts). The first use builds the tool
 once, in ReleaseSafe for the baseline CPU, into fx-zig-facts/ in Zig's
@@ -101,6 +102,12 @@ class Facts:
     # line and the name; a field's name or a name after a dot is not one.
     uses: tuple[tuple[int, str], ...] = ()
     starts: tuple[StartCall, ...] = ()
+    # Each @field call: its line, and the field name its second argument
+    # gives as Zig decodes it, through a constant too, or None.
+    fields: tuple[tuple[int, str | None], ...] = ()
+    # Each switch: its line, and the name its operand ends in without `.*`,
+    # `.?`, and parentheses, a field's or a plain one, or None.
+    switches: tuple[tuple[int, str | None], ...] = ()
     calls: tuple[Call, ...] | None = None
     code: str | None = None
     strings: str | None = None
@@ -263,6 +270,8 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
                 StartCall(number, bool(in_test), None if function is None else text(function), bool(testing), tuple(text(part) for part in parts))
                 for number, in_test, function, testing, parts in entry["starts"]
             ),
+            fields=tuple((number, None if name is None else text(name)) for number, name in entry["fields"]),
+            switches=tuple((number, None if name is None else text(name)) for number, name in entry["switches"]),
             calls=tuple(
                 Call(number, text(function), text(callee), tuple(text(arg) for arg in args))
                 for number, function, callee, args in entry["calls"]

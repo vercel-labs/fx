@@ -797,6 +797,36 @@ class ScanTests(unittest.TestCase):
                     "fn other(app: *App) void {\n"
                     '    _ = @field(app, "foo"); const s = "agent_turn_settings";\n'
                     "}\n"
+                    # Zig's parser reads each call whole (the deep review of
+                    # #5055): split over lines by zig fmt, with a space before
+                    # its parenthesis, or in a labeled block, and not a name
+                    # beside the call.
+                    "fn wrapped(app: *App) bool {\n"
+                    "    return @field(\n"
+                    "        app.agent().worker,\n"
+                    '        "agent_turn_settings",\n'
+                    "    ).fast_mode;\n"
+                    "}\n"
+                    "fn spaced(app: *App) bool {\n"
+                    '    return @field (app.agent().worker, "agent_turn_settings").fast_mode;\n'
+                    "}\n"
+                    "fn tuple(other: anytype) void {\n"
+                    '    _ = .{ @field(other, "foo"), "agent_turn_settings" };\n'
+                    "}\n"
+                    "fn labeled(app: *App) bool {\n"
+                    "    return blk: {\n"
+                    '        const s = @field(app.agent().worker, "agent_turn_settings");\n'
+                    "        break :blk s.fast_mode;\n"
+                    "    };\n"
+                    "}\n"
+                    'test "u" {\n'
+                    '    _ = @field(worker, "agent_turn_settings");\n'
+                    "}\n"
+                    # The name through a constant, as Zig reads it.
+                    "fn byConstant(app: *App) bool {\n"
+                    '    const name = "agent_turn_settings";\n'
+                    "    return @field(app.agent().worker, name).fast_mode;\n"
+                    "}\n"
                 ),
             }
         )
@@ -806,7 +836,11 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b"src/core/session/speed.zig:8:     return agent.worker.agent_turn_settings.fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:16:     return @field(agent.worker, "agent_turn_settings").fast_mode;\n', result.stderr)
         self.assertIn(b'src/core/session/speed.zig:21:     return @field(app.agent().worker, "agent_turn_settings").fast_mode;\n', result.stderr)
-        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"worker_runtime.zig"):
+        self.assertIn(b"src/core/session/speed.zig:27:     return @field(\n", result.stderr)
+        self.assertIn(b'src/core/session/speed.zig:33:     return @field (app.agent().worker, "agent_turn_settings").fast_mode;\n', result.stderr)
+        self.assertIn(b'src/core/session/speed.zig:40:         const s = @field(app.agent().worker, "agent_turn_settings");\n', result.stderr)
+        self.assertIn(b"src/core/session/speed.zig:49:     return @field(app.agent().worker, name).fast_mode;\n", result.stderr)
+        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
 
     def test_only_the_capability_resolver_reads_its_catalog_state(self) -> None:
@@ -1033,6 +1067,45 @@ class SessionStoreTests(unittest.TestCase):
                     '    _ = @field(getSink(a, b), "v2");\n'
                     "    switch (kind) { .a => keep(sink) }\n"
                     "}\n"
+                    # Zig's parser reads each call and operand whole (the deep
+                    # review of #5055): split over lines by zig fmt, with a
+                    # comment in it, a struct literal in its operand, a deref,
+                    # or a name escaped in its string. A "v2" beside a call, a
+                    # switch in a string, or a sink past the operand is not.
+                    "fn wrapped(app: anytype, other: anytype, ptr: anytype) void {\n"
+                    "    _ = @field(\n"
+                    "        session.sink,\n"
+                    '        "v2",\n'
+                    "    );\n"
+                    "    _ = @field(\n"
+                    "        getSink(a, b),\n"
+                    '        "v2",\n'
+                    "    );\n"
+                    "    switch (\n"
+                    "        session.sink\n"
+                    "    ) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "    switch (app\n"
+                    "        .session() // the open session\n"
+                    "        .sink) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "    switch (app.session().sink) // the open session\n"
+                    "    {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "    switch (pick(.{ .a = 1 }).sink) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "    switch (ptr.sink.*) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    '    _ = @field (session.sink, "\\x762");\n'
+                    '    _ = keep(@field(other, "id"), "v2");\n'
+                    '    if (ok("switch (a)") or sink) {}\n'
+                    '    _ = .{ @field(other, "foo"), "v2" };\n'
+                    "}\n"
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1051,14 +1124,14 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
-        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27):
+        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
         # A comment, an outbound request's kind, a test, the fact a snapshot
         # keeps, and the sink itself are not. Nor is a reach into the
         # journal's or the snapshot store's case: those cases are opaque, so
         # the build refuses it.
-        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"new.zig:28:", b"snapshot.zig:3:", b"session_sink.zig:"):
+        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"new.zig:28:", b"new.zig:60:", b"new.zig:61:", b"new.zig:62:", b"snapshot.zig:3:", b"session_sink.zig:"):
             self.assertNotIn(line, result.stderr)
 
 

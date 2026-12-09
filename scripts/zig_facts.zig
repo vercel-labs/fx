@@ -19,6 +19,8 @@
 //!      "decls": [[FIRST, LAST, TEST, PUB, HEX or null], ...],
 //!      "uses": [[LINE, HEX], ...],
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
+//!      "fields": [[LINE, NAME], ...],      each @field call
+//!      "switches": [[LINE, NAME], ...],    each switch
 //!      "calls": [[LINE, FN, CALLEE, [ARG, ...]], ...],   only with --calls
 //!      "code": HEX,                        only with --code
 //!      "strings": HEX}                     only with --strings
@@ -55,6 +57,16 @@
 //! spawn, run, exec, or fork, named through any constants as `eql` reads
 //! them, with the name of the innermost function it is in (null when none),
 //! whether an argument names something in std.testing, and the call's path.
+//!
+//! `fields` holds each @field call, in source order: the line of its first
+//! token, and the field name its second argument gives, read as `eql` reads
+//! a value: a string with its escapes decoded, or a constant bound to one,
+//! as HEX, or null for any other argument. `switches` holds each switch, in
+//! source order: the line of its first token, and the name its operand ends
+//! in once its `.*`, `.?`, and parentheses are taken off, a field's name,
+//! such as `sink` in `app.session().sink`, or a plain name, as HEX, or null
+//! for any other operand, such as a call. A call or an operand that zig fmt
+//! splits over lines, or that holds a comment, is one.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -562,6 +574,8 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     }
     try out.writeByte(']');
     try writeStarts(gpa, out, &source);
+    try writeFields(gpa, out, &source);
+    try writeSwitches(gpa, out, &source);
     if (wanted.calls) try writeCalls(gpa, out, &source);
     if (wanted.code) {
         try out.writeAll(",\"code\":");
@@ -716,6 +730,84 @@ fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
         try out.writeAll("]]");
     }
     try out.writeByte(']');
+}
+
+/// Writes `,"fields":[...]`: each @field call and the field name it reads,
+/// as the file's comment says.
+fn writeFields(gpa: Allocator, out: *Writer, source: *const Source) !void {
+    const tree = &source.tree;
+    var fields: std.ArrayList(struct { u32, Ast.Node.Index }) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node = nodeAt(i);
+        if (!isBuiltinCall(tree.nodeTag(node))) continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@field")) continue;
+        try fields.append(gpa, .{ source.line(tree.firstToken(node)), node });
+    }
+    sortByLine(fields.items);
+    try out.writeAll(",\"fields\":[");
+    for (fields.items, 0..) |entry, n| {
+        if (n > 0) try out.writeByte(',');
+        var buffer: [2]Ast.Node.Index = undefined;
+        const params = tree.builtinCallParams(&buffer, entry[1]).?;
+        const name: ?[]const u8 = if (params.len != 2) null else switch (try source.resolve(params[1], 0)) {
+            .str => |text| text,
+            else => null,
+        };
+        try out.print("[{d},", .{entry[0]});
+        if (name) |text| try writeHex(out, text) else try out.writeAll("null");
+        try out.writeByte(']');
+    }
+    try out.writeByte(']');
+}
+
+/// Writes `,"switches":[...]`: each switch and the name its operand ends
+/// in, as the file's comment says.
+fn writeSwitches(gpa: Allocator, out: *Writer, source: *const Source) !void {
+    const tree = &source.tree;
+    var switches: std.ArrayList(struct { u32, Ast.Node.Index }) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node = nodeAt(i);
+        if (tree.fullSwitch(node) == null) continue;
+        try switches.append(gpa, .{ source.line(tree.firstToken(node)), node });
+    }
+    sortByLine(switches.items);
+    try out.writeAll(",\"switches\":[");
+    for (switches.items, 0..) |entry, n| {
+        if (n > 0) try out.writeByte(',');
+        try out.print("[{d},", .{entry[0]});
+        if (try operandName(source, tree.fullSwitch(entry[1]).?.ast.condition)) |name| try writeHex(out, name) else try out.writeAll("null");
+        try out.writeByte(']');
+    }
+    try out.writeByte(']');
+}
+
+/// The name a switch's operand ends in, without its `.*`, `.?`, and
+/// parentheses: a field's name or a plain name, or null for any other
+/// operand.
+fn operandName(source: *const Source, operand: Ast.Node.Index) Allocator.Error!?[]const u8 {
+    const tree = &source.tree;
+    var node = ungrouped(tree, operand);
+    while (true) : (node = ungrouped(tree, node)) {
+        switch (tree.nodeTag(node)) {
+            .deref => node = tree.nodeData(node).node,
+            .unwrap_optional => node = tree.nodeData(node).node_and_token[0],
+            else => break,
+        }
+    }
+    return switch (tree.nodeTag(node)) {
+        .identifier => try source.name(tree.nodeMainToken(node)),
+        .field_access => try source.name(tree.nodeData(node).node_and_token[1]),
+        else => null,
+    };
+}
+
+/// Sorts `items` by line, then by node, so the output is in source order.
+fn sortByLine(items: []struct { u32, Ast.Node.Index }) void {
+    std.mem.sort(struct { u32, Ast.Node.Index }, items, {}, struct {
+        fn lessThan(_: void, a: struct { u32, Ast.Node.Index }, b: struct { u32, Ast.Node.Index }) bool {
+            return a[0] < b[0] or (a[0] == b[0] and @backingInt(a[1]) < @backingInt(b[1]));
+        }
+    }.lessThan);
 }
 
 /// The tokens of `node` joined, without the spaces and comments between
