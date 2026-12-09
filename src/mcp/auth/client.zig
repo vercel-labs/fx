@@ -211,6 +211,10 @@ pub const Auth = struct {
     next_key: u64 = fetch_base,
     actions: std.ArrayList(Action) = .empty,
 
+    /// `client` must outlive the `Auth`. The arenas hold token answers,
+    /// refusals that quote a token, registrations, and the client secret, so
+    /// they sit on `client`'s wiping allocator, which stays put while the
+    /// returned `Auth` may move.
     pub fn init(io: std.Io, gpa: Allocator, client: *http.Client, server_url: []const u8, options: Options, tracer: ?*trace.Writer) Auth {
         return .{
             .gpa = gpa,
@@ -220,9 +224,9 @@ pub const Auth = struct {
             .server_url = server_url,
             .trace = tracer,
             .flow = .{ .config = options.flow },
-            .keep = .init(gpa),
-            .flow_arena = .init(gpa),
-            .cred_arena = .init(gpa),
+            .keep = .init(client.wipingAllocator()),
+            .flow_arena = .init(client.wipingAllocator()),
+            .cred_arena = .init(client.wipingAllocator()),
         };
     }
 
@@ -399,7 +403,7 @@ pub const Auth = struct {
     fn sendRefresh(a: *Auth) Error!void {
         const cred = a.cred orelse return a.refreshEnded(.failed);
         const token = a.refresh_token orelse return a.refreshEnded(.failed);
-        var body: std.Io.Writer.Allocating = .init(a.gpa);
+        var body: std.Io.Writer.Allocating = .init(a.client.wipingAllocator());
         defer body.deinit();
         try oauth.writeTokenRequest(&body.writer, .{ .refresh = token }, cred.resource, cred.client);
         a.refresh_key = a.newKey();
@@ -478,7 +482,7 @@ pub const Auth = struct {
     /// waits for the answer.
     pub fn signOut(a: *Auth) Error!void {
         if (a.cred) |cred| if (cred.revocation_endpoint) |endpoint| if (a.refresh_token orelse a.access) |token| {
-            var body: std.Io.Writer.Allocating = .init(a.gpa);
+            var body: std.Io.Writer.Allocating = .init(a.client.wipingAllocator());
             defer body.deinit();
             const hint = if (a.refresh_token != null) "refresh_token" else "access_token";
             try oauth.writeTokenRequest(&body.writer, .{ .revoke = .{ .token = token, .hint = hint } }, "", cred.client);
@@ -543,7 +547,7 @@ pub const Auth = struct {
         wire.objectFields(saved, &names, &raw) catch return false;
         // Checked before the credential in use is replaced, so an ignored one
         // leaves it whole.
-        var scratch: std.heap.ArenaAllocator = .init(a.gpa);
+        var scratch: std.heap.ArenaAllocator = .init(a.client.wipingAllocator());
         defer scratch.deinit();
         var text: [names.len]?[]const u8 = undefined;
         for (raw, &text) |r, *t| t.* = if (r) |v| try wire.decodeString(scratch.allocator(), v) else null;
@@ -710,7 +714,7 @@ pub const Auth = struct {
         const meta = a.meta.?;
         const reg = a.registrations[a.flow.flow_issuer - 1].?;
         const client: oauth.Client = .{ .id = reg.client_id, .secret = reg.client_secret, .method = oauth.chooseMethod(reg.method, reg.client_secret != null, meta.auth_methods) };
-        var body: std.Io.Writer.Allocating = .init(a.gpa);
+        var body: std.Io.Writer.Allocating = .init(a.client.wipingAllocator());
         defer body.deinit();
         try oauth.writeTokenRequest(&body.writer, .{ .code = .{ .code = a.pending_code.?, .verifier = &a.pkce.verifier, .redirect_uri = a.redirect_uri } }, a.tokenResource(), client);
         a.stage = .token;
@@ -964,6 +968,90 @@ fn free(gpa: Allocator, slot: *?[]u8) void {
 
 test {
     std.testing.refAllDecls(Auth);
+}
+
+// Safe build modes overwrite every block `free` gives back, so the tests of
+// `expectRefusalWiped` and `expectRefreshWiped` tell a wipe from that
+// overwrite only in ReleaseFast and ReleaseSmall builds.
+
+const refused_token = "SECRET_MARK-oauth-code";
+
+/// A sign-in's token endpoint refuses its code with `answer`, which names
+/// `refused_token`; every block the sign-in gave back must be wiped of it.
+fn expectRefusalWiped(answer: []const u8) !void {
+    const testing = std.testing;
+    var scan: http.ReleaseScan = .{ .needle = refused_token };
+    {
+        var client: http.Client = undefined;
+        try client.init(testing.io, scan.allocator(), .{ .url = "http://127.0.0.1:9/mcp" });
+        defer client.deinit();
+        var a: Auth = .init(testing.io, scan.allocator(), &client, "http://127.0.0.1:9/mcp", .{}, null);
+        defer a.deinit();
+        // The sign-in's redemption is on its way.
+        a.flow.phase = .redeeming;
+        a.stage = .token;
+        a.flow_key = a.newKey();
+        try testing.expect(try a.fetched(a.flow_key, 400, "application/json", null, answer));
+        try testing.expectEqual(@as(usize, 1), a.actions.items.len);
+        const failed = a.actions.items[0].sign_in_failed;
+        try testing.expectEqual(Failure.redemption, failed.why);
+        try testing.expectEqualStrings("invalid_grant: " ++ refused_token ++ " was refused", failed.message.?);
+    }
+    try scan.expectWiped();
+}
+
+test "a token endpoint's refusal that quotes the token gives back wiped every block that held it" {
+    try expectRefusalWiped("{\"error\":\"invalid_grant\",\"error_description\":\"" ++ refused_token ++ " was refused\"}");
+}
+
+test "a token endpoint's refusal that quotes the token as escapes gives back wiped every block that held its decoded copy" {
+    // Only the copy `tokenFailure` decodes holds the token's bytes.
+    try expectRefusalWiped("{\"error\":\"invalid_grant\",\"error_description\":\"\\u0053ECRET_MARK-oauth-code was refused\"}");
+}
+
+const saved_secret = "SECRET_MARK-client-secret";
+const saved_refresh = "SECRET_MARK-refresh-token";
+
+/// Restores a credential that holds `secret` and `refresh` as written, sends
+/// its refresh, and frees it all; every block given back must be wiped of
+/// `needle`.
+fn expectRefreshWiped(needle: []const u8, secret: []const u8, refresh: []const u8) !void {
+    const testing = std.testing;
+    var saved: [512]u8 = undefined;
+    const text = try std.mem.print(&saved, "{{\"access\":\"at\",\"refresh\":\"{s}\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000," ++
+        "\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\"," ++
+        "\"client_id\":\"c1\",\"client_secret\":\"{s}\",\"method\":\"client_secret_basic\"}}", .{ refresh, secret });
+    var scan: http.ReleaseScan = .{ .needle = needle };
+    {
+        var client: http.Client = undefined;
+        // No request may start, so the refresh waits for a slot and nothing
+        // reaches the network.
+        try client.init(testing.io, scan.allocator(), .{ .url = "http://127.0.0.1:9/mcp", .max_in_flight = 0 });
+        defer client.deinit();
+        var a: Auth = .init(testing.io, scan.allocator(), &client, "http://127.0.0.1:9/mcp", .{}, null);
+        defer a.deinit();
+        try testing.expect(try a.restore(text));
+        try a.sendRefresh();
+        try testing.expect(a.refresh_key != 0);
+    }
+    try scan.expectWiped();
+}
+
+test "a refresh gives back wiped every block that held the saved client secret" {
+    try expectRefreshWiped(saved_secret, saved_secret, "rt");
+}
+
+test "a refresh gives back wiped every block that held the saved client secret, saved as escapes" {
+    // Only the copies `restore` decodes hold the secret's bytes.
+    try expectRefreshWiped(saved_secret, "\\u0053ECRET_MARK-client-secret", "rt");
+}
+
+test "a refresh gives back wiped every block that held the saved refresh token" {
+    try expectRefreshWiped(saved_refresh, "s", saved_refresh);
+}
+
+test "a refresh gives back wiped every block that held the saved refresh token, saved as escapes" {
+    try expectRefreshWiped(saved_refresh, "s", "\\u0053ECRET_MARK-refresh-token");
 }
 
 test "a saved credential comes back whole: requests carry its token, and it saves the same" {

@@ -162,7 +162,7 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "workspace_root", .reason = "where the session works; the host's tool context and Config carry it" },
     .{ .field = "workspace_access", .reason = "the folders the session may reach; the host's tool context carries them" },
     .{ .field = "credential", .reason = "sign-in; each turn takes the host's current sign-in" },
-    .{ .field = "deferred_credential", .reason = "sign-in the terminal resolves after its first frame" },
+    .{ .field = "deferred_credential", .reason = "sign-in a run reads beside its start" },
     .{ .field = "credential_load_failure", .reason = "a sign-in load result, not a setting" },
     .{ .field = "credential_read", .reason = "what the startup sign-in read was for, not a setting" },
     .{ .field = "auth_mode", .reason = "how the host signs in" },
@@ -1070,6 +1070,9 @@ pub const WorkerRuntime = struct {
     /// The active turn whose text steering admission owns the cancel flag.
     /// Guarded by `worker_mutex`; explicit cancellation clears this ownership.
     steering_cancel_turn_id: ?u64 = null,
+    /// The turn the TUI's cancel decided asks nothing (`types.CancelQuestion`),
+    /// so its saved end says so. Guarded by `worker_mutex`.
+    cancel_asks_nothing_turn_id: ?u64 = null,
     /// Set while steering waits for the active turn behind a running tool.
     /// A shell call that sees it stops waiting for its command and returns
     /// the command running, under the same `session_id`, so the turn reaches
@@ -1595,6 +1598,22 @@ pub const WorkerRuntime = struct {
     /// Whether the running turn `turn_id` ends because it was explicitly
     /// cancelled, as by Escape, rather than because steering ended it to
     /// hand off to an image or `$skill`.
+    /// The person's cancel of turn `turn_id` decided `question`, which the
+    /// turn's end saves (`cancelQuestion`). Called before the cancel itself.
+    pub fn noteCancelQuestion(self: *WorkerRuntime, turn_id: u64, question: types.CancelQuestion) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.cancel_asks_nothing_turn_id = if (question == .none) turn_id else null;
+    }
+
+    /// What the person's cancel of turn `turn_id` decided; `ask` when no
+    /// cancel of it said otherwise.
+    pub fn cancelQuestion(self: *WorkerRuntime, turn_id: u64) types.CancelQuestion {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return if (turn_id != 0 and self.cancel_asks_nothing_turn_id == turn_id) .none else .ask;
+    }
+
     pub fn turnEndsByExplicitCancel(self: *WorkerRuntime, turn_id: u64) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());

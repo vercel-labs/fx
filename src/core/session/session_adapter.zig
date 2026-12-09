@@ -201,6 +201,16 @@ pub const ReportLine = union(enum) {
     taken: struct { child: []const u8, work_id: []const u8 },
 };
 
+/// Report lines and where each sits in the log, so the host can name where
+/// a later read may start (`Session.keepReportsFrom`, D115).
+pub const ReportLog = struct {
+    lines: []ReportLine,
+    /// Each line's own place.
+    at: []sm.Cursor,
+    /// The place of the log line after each, or null for the log's last line.
+    after: []?sm.Cursor,
+};
+
 /// A line about a child, appended through its parent.
 pub const ChildLine = union(enum) {
     spawned: struct { child: []const u8, work_id: []const u8, data: ?[]const u8 = null },
@@ -2183,22 +2193,21 @@ fn movedFolder(kind: session_child_store.ManagedChildKind) ?[]const u8 {
 /// A moved name's key: a folder of a few bytes and a handle of at most 160.
 const movedKeyMax = 256;
 
-/// Whether the session `fx -c` opens in `workspace` left its newest turn
-/// unfinished: still open, or ended by a crash or a closed window. A session
-/// another fx has open is working, not interrupted. Reads the index, the
-/// session's lock, and its log tail, and writes nothing.
+/// Whether the session `fx -c` opens in `workspace` left a request that a
+/// crash, a closed window, or an upgrade's restart stopped, the one its
+/// resume finds (`readStoppedTurn`, as `Session.interruptedRequest` reads
+/// it). A session another fx has open is working, not interrupted. Reads the
+/// index, the session's lock, and its log tail, and writes nothing. A log it
+/// cannot read points at nothing.
 pub fn hasInterruptedTurn(store: *Store, alloc: Allocator, workspace: []const u8) bool {
     const id = (store.manager.lastOpened(alloc, workspace, .app) catch return false) orelse return false;
     defer alloc.free(id);
     if (store.manager.isBusy(id) catch true) return false;
-    var peeked = store.manager.peek(alloc, id) catch return false;
-    defer peeked.deinit(alloc);
-    const state = peeked.state;
-    // A turn the person cancelled is not one to continue, even before a
-    // reopen ends it (D108).
-    if (state.open_turn != null) return !state.open_turn_cancelling;
-    const last = state.last_interrupted orelse return false;
-    return last.turn == state.last_turn and (last.reason == .crash or last.reason == .closed);
+    const found = readStoppedTurn(.{ .store = store, .id = id }, alloc) catch |err| {
+        debug_trace.logf("session", "event=interrupted_turn_unread session={s} err={s}", .{ id, @errorName(err) });
+        return false;
+    };
+    return found != null;
 }
 
 /// The sessions with an open v2 turn in this process, for the closer. Each
@@ -4486,6 +4495,9 @@ pub const Session = struct {
             if (try encodeCancelledWait(a, event)) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, cancelled_wait_type, data) });
             }
+            if (cancelAskedNothing(event)) {
+                try batch.append(a, .{ .item = try self.itemAs(a, cancel_question_type, try a.dupe(u8, cancel_asked_nothing_data)) });
+            }
             try batch.append(a, .{ .item = try self.item(a, std.meta.activeTag(event), bytes) });
             if (comptime durable_sessions_enabled) {
                 switch (event) {
@@ -5366,14 +5378,25 @@ pub const Session = struct {
 
     /// This open's report lines, the first time it is asked, so the reports
     /// a restart left owed are posted once however often its subagent host
-    /// is enabled again. Null after that, and when the session has no
+    /// is enabled again, read from where an earlier open said nothing before
+    /// is open or owed (D115). Null after that, and when the session has no
     /// subagents. Strings live in `arena`.
-    pub fn pendingReportLines(self: *Session, arena: Allocator) !?[]ReportLine {
+    pub fn pendingReportLines(self: *Session, arena: Allocator) !?ReportLog {
         if (self.reports_handed_out) return null;
         self.reports_handed_out = true;
-        const folded = try self.children(arena);
-        if (folded.len == 0) return null;
-        return try self.reportLines(arena);
+        const start = self.handle.reportsStart();
+        if (!start.has_children) return null;
+        return try self.reportLog(arena, start.from);
+    }
+
+    /// Keeps `from`, a line before which no work this fx started is open
+    /// and no report is owed, as where the next open reads the report lines
+    /// from (D115). A snapshot holds it.
+    pub fn keepReportsFrom(self: *Session, from: sm.Cursor) !void {
+        if (comptime !durable_sessions_enabled) return;
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        try self.handle.keepReportsFrom(from);
     }
 
     /// What this session's log says about its subagents' reports, oldest
@@ -5384,21 +5407,54 @@ pub const Session = struct {
     /// reports they name, so they are left out, as the session manager does
     /// (`Identity.forkSeq`). Strings live in `arena`.
     pub fn reportLines(self: *Session, arena: Allocator) ![]ReportLine {
+        return (try self.reportLogFrom(arena, null, .lines_only)).?.lines;
+    }
+
+    /// `reportLines`, with where each line sits, read from line 1 or from
+    /// `kept`, where an earlier open kept (D115). A kept place that no longer
+    /// reads as that line reads from line 1.
+    fn reportLog(self: *Session, arena: Allocator, kept: ?sm.Cursor) !ReportLog {
+        if (kept) |from| {
+            if (try self.reportLogFrom(arena, from, .with_places)) |log| return log;
+            debug_trace.logf("session", "event=sessions_v2_reports_from_unread session={s} seq={d} offset={d} fallback=line_one", .{ self.id(), from.seq, from.offset });
+        }
+        return (try self.reportLogFrom(arena, null, .with_places)).?;
+    }
+
+    /// The report lines from `kept`, or from line 1 when null, and with
+    /// `.with_places` where each sits. Null when `kept` does not start a line
+    /// of the log.
+    fn reportLogFrom(self: *Session, arena: Allocator, kept: ?sm.Cursor, places: enum { lines_only, with_places }) !?ReportLog {
         const src = self.source();
         var lines: std.ArrayList(ReportLine) = .empty;
-        var from: sm.From = .start;
+        var at: std.ArrayList(sm.Cursor) = .empty;
+        var after: std.ArrayList(?sm.Cursor) = .empty;
+        var from: sm.From = if (kept) |cursor| .{ .at = cursor } else .start;
         // Set from line 1, the session's `session_created`, as `stateAt` reads it: a later one does not move it.
+        // A kept place lies past the fork point: the open that kept it read
+        // only lines past it (D115).
         var fork_seq: u64 = 0;
         // Each page is read into its own arena, so a long log costs one page
         // at a time and only the report lines stay in `arena`.
         var page_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer page_arena.deinit();
+        var first_page = true;
         while (true) {
             _ = page_arena.reset(.retain_capacity);
             const pa = page_arena.allocator();
-            var page = try src.read(pa, from, replay_page_lines);
+            var page = src.read(pa, from, replay_page_lines) catch |err| {
+                if (first_page and kept != null and err != error.OutOfMemory) return null;
+                return err;
+            };
             defer page.deinit();
+            if (first_page) if (kept) |cursor| {
+                if (page.entries.len == 0 or page.entries[0].seq != cursor.seq or page.entries[0].offset != cursor.offset) return null;
+            };
+            first_page = false;
             for (page.entries) |entry| {
+                // The line after the last report line, where a read past it starts.
+                if (after.items.len > 0 and after.items[after.items.len - 1] == null) after.items[after.items.len - 1] = .{ .offset = entry.offset, .seq = entry.seq };
+                const lines_before = lines.items.len;
                 const body = entry.body orelse continue;
                 if (entry.seq == 1 and body == .session_created) {
                     if (body.session_created.forked_from) |origin| fork_seq = origin.seq;
@@ -5430,10 +5486,14 @@ pub const Session = struct {
                     },
                     else => {},
                 }
+                if (places == .with_places and lines.items.len > lines_before) {
+                    try at.append(arena, .{ .offset = entry.offset, .seq = entry.seq });
+                    try after.append(arena, null);
+                }
             }
             from = .{ .at = page.next orelse break };
         }
-        return lines.toOwnedSlice(arena);
+        return .{ .lines = try lines.toOwnedSlice(arena), .at = try at.toOwnedSlice(arena), .after = try after.toOwnedSlice(arena) };
     }
 
     /// A prompt a fork can start before: the turn it opened and its text.
@@ -7989,6 +8049,7 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
                 .cancelled_wait = value.cancelled_wait,
                 .terminal_reason = value.terminal_reason,
                 .cancellation_origin = value.cancellation_origin,
+                .cancel_question = value.cancel_question,
                 .stopped_by_exit = value.stopped_by_exit,
                 .yielded = value.yielded,
             } };
@@ -8191,6 +8252,10 @@ noinline fn replay(
                     }
                     if (std.mem.eql(u8, piece.type, cancelled_wait_type)) {
                         try noteCancelledWait(src, pa, &builder, piece);
+                        continue;
+                    }
+                    if (std.mem.eql(u8, piece.type, cancel_question_type)) {
+                        builder.noteCancelAskedNothing();
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, subagent_started_type)) {
@@ -8727,115 +8792,167 @@ fn endsTurnUnfinished(events: []const sm.Event) bool {
 
 /// The request of a log's newest turn when a crash, a closed window, or an
 /// upgrade's restart stopped it, read back from its end: what
-/// `Session.interruptedRequest` resumes in an open session, and what
+/// `Session.interruptedRequest` resumes in an open session, what
 /// `Store.childTurnStoppedByFx` reads of a child's log before anything opens
-/// it. A newest turn still open reads as the open's repair ends it (D1):
+/// it, and what plain fx's hint points at (`hasInterruptedTurn`). A newest turn still open reads as the open's repair ends it (D1):
 /// cancelled when it carries the cancel's mark, which nothing resumes, and
 /// crashed otherwise (`session_manager` `endReason`). Turns closed as
 /// superseded after it, such as a continuation that failed
 /// (`endFailedContinuation`), are passed over, since readers drop them
 /// whole. Null when the newest turn did not stop that way, completed, or has
-/// no prompt. Each page goes back to `alloc` before the next.
+/// no prompt, and `error.InvalidSessionFormat` when a damaged line hides
+/// part of the turn. Each page goes back to `alloc` before the next.
 fn readStoppedTurn(src: Source, alloc: Allocator) !?Session.InterruptedRequest {
-    var found: Session.InterruptedRequest = .{ .record = null, .saved_ms = 0 };
-    var record_seen = false;
-    var has_prompt = false;
-    var marked_closed = false;
-    var yield_scan: YieldScan = .{};
-    // The newest end read, until the line before it shows whether its
-    // turn was superseded; the superseded turn passed over; the turn read.
-    var newest_end: ?sm.Body.Interrupted = null;
-    var passing: ?u64 = null;
-    var stopped: ?sm.Body.Interrupted = null;
-    var stale: Session.StaleRecord = .{};
+    var scan: StoppedTurnScan = .{};
     var from: sm.From = .end;
-    scan: while (true) {
+    while (true) {
         var page = try src.readTo(alloc, from, .backward, replay_page_lines);
         defer page.deinit();
         for (page.entries) |entry| {
             const body = entry.body orelse continue;
-            if (stale.ended != null) {
-                if (try stale.read(src, page.arena.allocator(), body)) break :scan;
-                continue;
+            switch (try scan.line(src, page.arena.allocator(), body, entry.ts_ms)) {
+                .more => {},
+                .read => return scan.result(src.id),
+                .none => return null,
             }
-            if (stopped == null) {
-                if (passing) |turn| {
-                    if (body == .turn_started and body.turn_started.turn == turn) passing = null;
-                    continue;
-                }
-                if (newest_end) |ended| {
-                    newest_end = null;
-                    if (body == .item and std.mem.eql(u8, body.item.type, superseded_type)) {
-                        passing = ended.turn;
-                        continue;
-                    }
-                    switch (ended.reason) {
-                        .crash, .closed => {},
-                        .cancel, .failed => {
-                            stale.ended = ended;
-                            if (try stale.read(src, page.arena.allocator(), body)) break :scan;
-                            continue;
-                        },
-                    }
-                    stopped = ended;
-                } else switch (body) {
-                    .turn_interrupted => |ended| {
-                        newest_end = ended;
-                        continue;
-                    },
-                    .turn_committed, .turn_started => return null,
-                    // The newest turn is still open, and the open's repair
-                    // ends it as a crash; its cancel's mark, read below,
-                    // would end it cancelled.
-                    .item => |piece| stopped = .{ .turn = piece.turn, .reason = .crash },
-                    .turn_cancelling => return null,
-                    else => continue,
-                }
-            }
-            switch (body) {
-                .turn_started => |started| if (started.turn == stopped.?.turn) break :scan,
-                // A turn the person cancelled ends cancelled, and nothing
-                // resumes it (D108).
-                .turn_cancelling => return null,
-                .item => |piece| {
-                    yield_scan.item(piece.type);
-                    if (found.saved_ms == 0) found.saved_ms = entry.ts_ms;
-                    if (std.mem.eql(u8, piece.type, itemType(.turn_completed).?)) return null;
-                    if (std.mem.eql(u8, piece.type, itemType(.user).?)) has_prompt = true;
-                    if (std.mem.eql(u8, piece.type, closing_type)) marked_closed = true;
-                    if (std.mem.eql(u8, piece.type, continued_type)) {
-                        found.crashes = continuedCrashes(page.arena.allocator(), try src.pieceData(page.arena.allocator(), piece));
-                    }
-                    if (record_seen or !std.mem.eql(u8, piece.type, recovery_type)) continue;
-                    record_seen = true;
-                    found.saved_ms = entry.ts_ms;
-                    found.record = parseRecoveryRecord(try src.pieceData(page.arena.allocator(), piece));
-                },
-                else => {},
-            }
+        }
+        // A damaged line hides the rest of the turn, such as its cancel's
+        // mark: the session is damaged, which a resume refuses (D39).
+        if (page.damaged) {
+            debug_trace.logf("session", "event=sessions_v2_stopped_turn_unreadable session={s} reason=damaged_line", .{src.id});
+            return error.InvalidSessionFormat;
         }
         from = .{ .at = page.next orelse break };
     }
-    if (stale.ended) |ended| {
-        // The turn's end wins over a record saved in it: an end that took
-        // the session's lock between a close's save and its mark is a real
-        // end, so the record that save left clean is stale. Nothing
-        // resumes the turn, and no crash is counted
-        // (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
-        if (stale.record) |record| debug_trace.logf("session", "event=sessions_v2_stale_record_ignored session={s} turn={d} end={t} clean={}", .{ src.id, ended.turn, ended.reason, recovery_rules.closedCleanly(record) });
-        return null;
-    }
-    if (stopped == null or !has_prompt) return null;
-    found.yielded = yield_scan.yielded();
-    // A close marks the turn, or saves its request clean; a closed
-    // window ends it as closed.
-    const clean_close = if (found.record) |record| recovery_rules.closedCleanly(record) else false;
-    const closed = stopped.?.reason == .closed or marked_closed or clean_close;
-    found.closed = closed;
-    const stop: recovery_rules.Stop = if (found.yielded) .yield else if (closed) .close else .crash;
-    found.crashes = recovery_rules.crashesAfter(found.crashes, stop);
-    return found;
+    return scan.result(src.id);
 }
+
+/// What `readStoppedTurn` has read of a log, newest line first.
+const StoppedTurnScan = struct {
+    found: Session.InterruptedRequest = .{ .record = null, .saved_ms = 0 },
+    record_seen: bool = false,
+    has_prompt: bool = false,
+    marked_closed: bool = false,
+    yield_scan: YieldScan = .{},
+    /// The newest end read, until the line before it shows whether its
+    /// turn was superseded.
+    newest_end: ?sm.Body.Interrupted = null,
+    /// The superseded turn passed over.
+    passing: ?u64 = null,
+    /// The end of the turn read.
+    stopped: ?sm.Body.Interrupted = null,
+    stale: Session.StaleRecord = .{},
+
+    /// `more` reads on, `read` has the whole turn, and `none` knows that
+    /// nothing resumes it.
+    const Next = enum { more, read, none };
+
+    fn line(scan: *StoppedTurnScan, src: Source, a: Allocator, body: sm.Body, ts_ms: u64) !Next {
+        if (scan.stale.ended != null) return if (try scan.stale.read(src, a, body)) .read else .more;
+        if (scan.stopped == null) {
+            if (try scan.seek(src, a, body)) |next| return next;
+        }
+        return switch (body) {
+            .turn_started => |started| if (started.turn == scan.stopped.?.turn) .read else .more,
+            // A turn the person cancelled ends cancelled, and nothing
+            // resumes it (D108).
+            .turn_cancelling => .none,
+            .item => |piece| scan.item(src, a, piece, ts_ms),
+            else => .more,
+        };
+    }
+
+    /// Reads a line before the turn to read: a superseded turn's, or the
+    /// newest end. Null once `body` is a line of the turn to read.
+    fn seek(scan: *StoppedTurnScan, src: Source, a: Allocator, body: sm.Body) !?Next {
+        if (scan.passing) |turn| {
+            if (body == .turn_started and body.turn_started.turn == turn) scan.passing = null;
+            return .more;
+        }
+        if (scan.newest_end) |ended| return scan.beforeEnd(src, a, ended, body);
+        switch (body) {
+            .turn_interrupted => |ended| {
+                scan.newest_end = ended;
+                return .more;
+            },
+            .turn_committed, .turn_started, .turn_cancelling => return .none,
+            // The newest turn is still open, and the open's repair ends it
+            // as a crash; its cancel's mark, read later, would end it
+            // cancelled. A failed continuation's mark passes it over, as
+            // once the repair ended it (`beforeEnd`).
+            .item => |piece| {
+                if (std.mem.eql(u8, piece.type, superseded_type)) {
+                    scan.passing = piece.turn;
+                    return .more;
+                }
+                scan.stopped = .{ .turn = piece.turn, .reason = .crash };
+                return null;
+            },
+            else => return .more,
+        }
+    }
+
+    /// Reads the line before the newest end `ended`: a superseded turn's
+    /// mark passes the turn over, an end by a cancel or a failure leaves
+    /// nothing to resume, and any other end is the turn's to read.
+    fn beforeEnd(scan: *StoppedTurnScan, src: Source, a: Allocator, ended: sm.Body.Interrupted, body: sm.Body) !?Next {
+        scan.newest_end = null;
+        if (body == .item and std.mem.eql(u8, body.item.type, superseded_type)) {
+            scan.passing = ended.turn;
+            return .more;
+        }
+        switch (ended.reason) {
+            .crash, .closed => {
+                scan.stopped = ended;
+                return null;
+            },
+            .cancel, .failed => {
+                scan.stale.ended = ended;
+                return if (try scan.stale.read(src, a, body)) .read else .more;
+            },
+        }
+    }
+
+    fn item(scan: *StoppedTurnScan, src: Source, a: Allocator, piece: sm.Body.Piece, ts_ms: u64) !Next {
+        scan.yield_scan.item(piece.type);
+        if (scan.found.saved_ms == 0) scan.found.saved_ms = ts_ms;
+        if (std.mem.eql(u8, piece.type, itemType(.turn_completed).?)) return .none;
+        if (std.mem.eql(u8, piece.type, itemType(.user).?)) scan.has_prompt = true;
+        if (std.mem.eql(u8, piece.type, closing_type)) scan.marked_closed = true;
+        if (std.mem.eql(u8, piece.type, continued_type)) {
+            scan.found.crashes = continuedCrashes(a, try src.pieceData(a, piece));
+        }
+        if (scan.record_seen or !std.mem.eql(u8, piece.type, recovery_type)) return .more;
+        scan.record_seen = true;
+        scan.found.saved_ms = ts_ms;
+        scan.found.record = parseRecoveryRecord(try src.pieceData(a, piece));
+        return .more;
+    }
+
+    /// The request the scan found in session `id`'s log.
+    fn result(scan: *StoppedTurnScan, id: []const u8) ?Session.InterruptedRequest {
+        if (scan.stale.ended) |ended| {
+            // The turn's end wins over a record saved in it: an end that
+            // took the session's lock between a close's save and its mark is
+            // a real end, so the record that save left clean is stale.
+            // Nothing resumes the turn, and no crash is counted
+            // (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
+            if (scan.stale.record) |record| debug_trace.logf("session", "event=sessions_v2_stale_record_ignored session={s} turn={d} end={t} clean={}", .{ id, ended.turn, ended.reason, recovery_rules.closedCleanly(record) });
+            return null;
+        }
+        const stopped = scan.stopped orelse return null;
+        if (!scan.has_prompt) return null;
+        var found = scan.found;
+        found.yielded = scan.yield_scan.yielded();
+        // A close marks the turn, or saves its request clean; a closed
+        // window ends it as closed.
+        const clean_close = if (found.record) |record| recovery_rules.closedCleanly(record) else false;
+        found.closed = stopped.reason == .closed or scan.marked_closed or clean_close;
+        const stop: recovery_rules.Stop = if (found.yielded) .yield else if (found.closed) .close else .crash;
+        found.crashes = recovery_rules.crashesAfter(found.crashes, stop);
+        return found;
+    }
+};
 
 /// Whether a turn ends in the yield marker. Feed its log entries newest
 /// first: the newest item decides, except a model-recovery status or the mark
@@ -9208,6 +9325,20 @@ fn decodeCancelledCommand(a: Allocator, data: []const u8) Allocator.Error!?[]con
     };
     if (value.call_id.len == 0 or value.call_id.len > session_event.max_conversation_identity_bytes) return null;
     return value.call_id;
+}
+
+/// The item right before an `interruption` piece when the turn's "Cancelled"
+/// line asked nothing (`types.CancelQuestion`), so a resume shows the line the
+/// screen showed. A turn without one asks. Older fx versions skip the unknown
+/// item and ask, as they did.
+const cancel_question_type = "cancel_question";
+const cancel_asked_nothing_data = "{\"asks\":false}";
+
+fn cancelAskedNothing(event: Event) bool {
+    return switch (event) {
+        .interrupted => |value| value.cancel_question == .none,
+        else => false,
+    };
 }
 
 /// The item right before an `interruption` piece when the turn cancelled a
@@ -11564,6 +11695,104 @@ test "an unfinished newest turn is interrupted unless another fx has the session
     try testing.expect(!hasInterruptedTurn(&t.store, testing.allocator, "/w"));
 }
 
+/// Flips one byte inside the first log line of session `id` that holds
+/// `marker`, so the line no longer matches its checksum.
+fn damageLineWith(t: *TestHome, id: []const u8, marker: []const u8) !void {
+    const io = io_mod.getIo();
+    const path = try testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{id});
+    defer testing.allocator.free(path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, path, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(bytes);
+    const at = std.mem.find(u8, bytes, marker) orelse return error.TestUnexpectedResult;
+    bytes[at] ^= 0x01;
+    try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+}
+
+test "a line damaged inside the newest turn points plain fx at nothing and continues no subagent" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/damaged", .app, testSeed(&model));
+    // The cancel's mark sits behind the damaged line, so the lines after it
+    // alone would read as a turn that a close stopped.
+    const hidden: sm.Event = .{ .item = .{ .type = model_recovery_type, .data = "{\"x\":\"DAMAGE_ME\"}" } };
+    const closing: sm.Event = .{ .item = .{ .type = closing_type, .data = "{}" } };
+    _ = try s.handle.append(&.{ .turn_started, .turn_cancelling, hidden, try userItem(arena.allocator()), closing });
+    const id = try crashForId(s);
+    defer testing.allocator.free(id);
+    try damageLineWith(&t, id, "DAMAGE_ME");
+    try testing.expect(!hasInterruptedTurn(&t.store, testing.allocator, "/damaged"));
+    try testing.expectError(error.InvalidSessionFormat, t.store.childTurnStoppedByFx(testing.allocator, id));
+}
+
+test "a turn longer than a page of the log reads as stopped by fx as a short one does" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var events: std.ArrayList(sm.Event) = .empty;
+    try events.appendSlice(a, &.{ .turn_started, try userItem(a), .{ .item = .{ .type = closing_type, .data = "{}" } } });
+    // Statuses the scan reads past, more than one page of them.
+    for (0..replay_page_lines + 10) |_| try events.append(a, .{ .item = .{ .type = model_recovery_type, .data = "{}" } });
+    const id = "1786460757753-long-closed-turn";
+    try importOpenTurn(&t, id, events.items);
+    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(try resumeFindsFxStop(&t, id));
+}
+
+test "plain fx points at an interrupted turn exactly when a resume finds its request" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const closing: sm.Event = .{ .item = .{ .type = closing_type, .data = "{}" } };
+    const completed: sm.Event = .{ .item = .{ .type = itemType(.turn_completed).?, .data = "{}" } };
+    const superseded: sm.Event = .{ .item = .{ .type = superseded_type, .data = "{}" } };
+    const Case = struct {
+        workspace: []const u8,
+        /// The turn's prompt landed before fx died.
+        prompt: bool = true,
+        /// What the turn wrote after its start, or its prompt.
+        then: []const sm.Event = &.{},
+        /// A later launch tried to continue the turn and gave up.
+        superseded: bool = false,
+        interrupted: bool,
+    };
+    const cases = [_]Case{
+        .{ .workspace = "/crashed", .interrupted = true },
+        .{ .workspace = "/closed", .then = &.{closing}, .interrupted = true },
+        .{ .workspace = "/cancelled", .then = &.{.turn_cancelling}, .interrupted = false },
+        // A resume has no request to send again for these two.
+        .{ .workspace = "/no-prompt", .prompt = false, .then = &.{closing}, .interrupted = false },
+        .{ .workspace = "/completed", .then = &.{ closing, completed }, .interrupted = false },
+        // A failed continuation's turn is passed over, and the turn it
+        // tried to continue is still the one a resume finds.
+        .{ .workspace = "/superseded", .then = &.{closing}, .superseded = true, .interrupted = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.workspace});
+        const s = try Session.create(testing.allocator, &t.store, case.workspace, .app, testSeed(&model));
+        if (case.prompt) try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{}) else _ = try s.handle.append(&.{.turn_started});
+        if (case.then.len > 0) _ = try s.handle.append(case.then);
+        const id = try crashForId(s);
+        defer testing.allocator.free(id);
+        if (case.superseded) {
+            const again = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, case.workspace, .app);
+            defer again.close();
+            _ = try again.handle.append(&.{ .turn_started, superseded, .{ .turn_interrupted = .failed } });
+        }
+        try testing.expectEqual(case.interrupted, hasInterruptedTurn(&t.store, testing.allocator, case.workspace));
+        const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, case.workspace, .app);
+        defer r.close();
+        try testing.expectEqual(case.interrupted, (try r.interruptedRequest()) != null);
+    }
+}
+
 test "a cleared record leaves the turn resumable without one" {
     var t: TestHome = undefined;
     try t.init();
@@ -11857,6 +12086,8 @@ test "a child's turn reads as stopped by fx exactly when its resume finds the re
         // (`session_manager` `endReason`), and nothing resumes it.
         .{ .id = "1786460757753-cancel-after-clean-record", .events = &.{ .turn_started, user, try recordItem(a, true), .turn_cancelling }, .stopped = false },
         .{ .id = "1786460757753-cancel-after-yield", .events = &.{ .turn_started, user, yielded, .turn_cancelling }, .stopped = false },
+        // The cancel's mark still decides when a later item follows it.
+        .{ .id = "1786460757753-closing-after-cancel", .events = &.{ .turn_started, user, .turn_cancelling, closing }, .stopped = false },
         // A turn whose prompt never landed has no request to send again.
         .{ .id = "1786460757753-closing-no-prompt", .events = &.{ .turn_started, closing }, .stopped = false },
         // A turn that completed has nothing left to continue.
@@ -11865,6 +12096,9 @@ test "a child's turn reads as stopped by fx exactly when its resume finds the re
         .{ .id = "1786460757753-ended-closed", .events = &.{ .turn_started, user, try recordItem(a, false), .{ .turn_interrupted = .closed } }, .stopped = true },
         // A failed continuation's turn is passed over, as readers drop it.
         .{ .id = "1786460757753-superseded-after-close", .events = &.{ .turn_started, user, closing, .{ .turn_interrupted = .crash }, .turn_started, superseded, .{ .turn_interrupted = .failed } }, .stopped = true },
+        // The same, with fx dead before the failed continuation's end
+        // landed: the repair ends it, and it is still passed over.
+        .{ .id = "1786460757753-open-superseded-after-close", .events = &.{ .turn_started, user, closing, .{ .turn_interrupted = .crash }, .turn_started, superseded }, .stopped = true },
     };
     for (cases) |case| {
         errdefer std.debug.print("case {s}\n", .{case.id});
@@ -17415,6 +17649,87 @@ test "history pages from the end back to the start hand on the turns a whole vis
     }
 }
 
+/// The most bytes a reopen's read of the report lines keeps in its caller's
+/// arena (its pages have their own), in a session whose `works` works all
+/// ended owing nothing, after an earlier open kept
+/// where nothing before is open or owed (D115).
+fn reportReadPeak(works: usize) !usize {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try s.commitTurn(assistantTurn("one", "a"), types.ConversationLanguage.default());
+        var name_buffer: [32]u8 = undefined;
+        for (0..works) |index| {
+            const child = try std.mem.print(&name_buffer, "child-{d}", .{index});
+            try s.appendChildLines(&.{
+                .{ .spawned = .{ .child = child, .work_id = "w" } },
+                .{ .finished = .{ .child = child, .work_id = "w", .outcome = .ok } },
+            });
+        }
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    {
+        // The first open reads from line 1 and keeps the place after the
+        // last report line, as the subagent host does.
+        const s = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+        defer s.close();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const log = (try s.pendingReportLines(arena.allocator())).?;
+        try testing.expectEqual(works * 2, log.lines.len);
+        try s.keepReportsFrom(log.after[log.lines.len - 1].?);
+    }
+    var live: testing_allocator.LiveBytes = .{ .child = testing.allocator };
+    const s = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer s.close();
+    var arena = std.heap.ArenaAllocator.init(live.allocator());
+    defer arena.deinit();
+    const log = (try s.pendingReportLines(arena.allocator())).?;
+    try testing.expectEqual(@as(usize, 0), log.lines.len);
+    return live.peak;
+}
+
+test "a reopen reads the report lines from where an earlier open kept, so its memory does not grow with the works that ended before (D115)" {
+    const short = try reportReadPeak(300);
+    const long = try reportReadPeak(1200);
+    if (long > short * 2) {
+        std.debug.print("report read peak: {d} bytes after 300 works, {d} after 1200\n", .{ short, long });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a kept place for the report lines that no longer starts a line reads them from line 1 (D115)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try s.commitTurn(assistantTurn("one", "a"), types.ConversationLanguage.default());
+    try s.appendChildLines(&.{
+        .{ .spawned = .{ .child = "c", .work_id = "w" } },
+        .{ .finished = .{ .child = "c", .work_id = "w", .outcome = .ok } },
+    });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const whole = try s.reportLog(arena.allocator(), null);
+    try testing.expectEqual(@as(usize, 2), whole.lines.len);
+    // One byte into the spawn line: a place that starts no line.
+    try s.keepReportsFrom(.{ .offset = whole.at[0].offset + 1, .seq = whole.at[0].seq });
+    const read = try s.reportLog(arena.allocator(), s.handle.reportsStart().from);
+    try testing.expectEqual(@as(usize, 2), read.lines.len);
+    // A place that starts the finish line reads from it.
+    try s.keepReportsFrom(whole.at[1]);
+    const from_finish = try s.reportLog(arena.allocator(), s.handle.reportsStart().from);
+    try testing.expectEqual(@as(usize, 1), from_finish.lines.len);
+    try testing.expect(from_finish.lines[0] == .finished);
+}
+
 test "a history page start is a turn whose turn before it ended with its own piece" {
     var t: TestHome = undefined;
     try t.init();
@@ -18820,6 +19135,56 @@ test "a wait cancelled while it waited keeps its row and names on resume and in 
     try testing.expectEqualStrings("lander", forked.history[0].interrupted.cancelled_wait.?.waited_for.?);
     try testing.expect(forked.history[1].interrupted.cancelled_wait.?.waited_for == null);
     try testing.expect(forked.history[2].interrupted.cancelled_wait == null);
+}
+
+test "a cancel's line keeps on resume and in a fork whether it asked, in an item older fx skips" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    const lang = types.ConversationLanguage.default();
+    // A cancel that stopped a request that failed, as during a sign-in
+    // wait's own resend, and one that stopped fx's own work.
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "m", .outcome = .failed, .failure = "sign_in" },
+        .{ .at_ms = 2, .provider = "gateway", .model = "m", .outcome = .cancelled },
+    };
+    try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("poll") }, .execution = .{ .model_calls = &calls }, .terminal_reason = .cancelled, .cancel_question = .none } }, lang);
+    try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("work") }, .execution = .{ .model_calls = &calls }, .terminal_reason = .cancelled } }, lang);
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes);
+    // One item, for the line that asked nothing, right before the
+    // interruption that ends its turn.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\"" ++ cancel_question_type ++ "\""));
+    const item_at = std.mem.find(u8, bytes, "\"type\":\"" ++ cancel_question_type ++ "\",\"data\":{\"asks\":false}") orelse return error.TestExpectedItem;
+    const interruption_at = std.mem.find(u8, bytes, "\"type\":\"interruption\"") orelse return error.TestExpectedInterruption;
+    try testing.expect(item_at < interruption_at);
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    {
+        var restored = try r.restore(testing.allocator);
+        defer restored.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), restored.history.len);
+        try testing.expectEqual(types.CancelQuestion.none, restored.history[0].interrupted.cancel_question);
+        try testing.expectEqual(types.CancelQuestion.ask, restored.history[1].interrupted.cancel_question);
+    }
+    const points = try r.forkPoints(testing.allocator);
+    defer Session.freeForkPoints(testing.allocator, points);
+    const copy = try r.fork(testing.allocator, .{ .before_turn = points[1].turn, .workspace = "/w", .host = .app });
+    defer copy.close();
+    var forked = try copy.restore(testing.allocator);
+    defer forked.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), forked.history.len);
+    try testing.expectEqual(types.CancelQuestion.none, forked.history[0].interrupted.cancel_question);
 }
 
 test "a cancelled wait saves only names a row may show (D102)" {
@@ -23225,7 +23590,7 @@ test "a fork's report lines leave out its source's subagents from before the for
     defer arena.deinit();
     const a = arena.allocator();
     // The fork's log keeps the source's lines about `kept_id`, but only the copy is the fork's.
-    const lines = (try fork.pendingReportLines(a)) orelse return error.TestExpectedReportLines;
+    const lines = ((try fork.pendingReportLines(a)) orelse return error.TestExpectedReportLines).lines;
     try testing.expect(lines.len > 0);
     for (lines) |line| {
         const named = switch (line) {

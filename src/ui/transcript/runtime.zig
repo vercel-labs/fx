@@ -1380,11 +1380,8 @@ fn lifecycleTerminalLineAsking(
     return lifecycleLine(alloc, normalized);
 }
 
-/// Whether a turn's "Cancelled" line asks what fx can do differently. It
-/// asks when the cancel stopped fx's own work. A cancel that stopped a
-/// request fx was sending again, or that waited for the user, asks nothing:
-/// the request failed, and fx did nothing that the person can correct.
-pub const CancelQuestion = enum { ask, none };
+/// Whether a turn's "Cancelled" line asks what fx can do differently.
+pub const CancelQuestion = types.CancelQuestion;
 
 /// The turn's "Cancelled" line, as a resume shows it. The caller owns the
 /// returned line.
@@ -13802,29 +13799,12 @@ pub const TranscriptRuntime = struct {
         };
     }
 
-    pub fn appendReplaceableSemanticNotice(
-        self: *TranscriptRuntime,
-        alloc: Allocator,
-        notice: types.SemanticNotice,
-    ) !u32 {
-        return transcript_store.appendReplaceableSemanticNoticeAtomic(self, alloc, notice);
-    }
-
     pub fn appendSemanticNotice(
         self: *TranscriptRuntime,
         alloc: Allocator,
         notice: types.SemanticNotice,
     ) !u32 {
         return transcript_store.appendSemanticNoticeAtomic(self, alloc, notice);
-    }
-
-    pub fn replaceSemanticNotice(
-        self: *TranscriptRuntime,
-        alloc: Allocator,
-        entry_id: u32,
-        notice: types.SemanticNotice,
-    ) !bool {
-        return transcript_store.replaceSemanticNoticeAtomic(self, alloc, entry_id, notice);
     }
 
     pub fn setCommandOutputRenderPolicy(self: *TranscriptRuntime, styles: Styles) void {

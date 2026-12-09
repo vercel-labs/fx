@@ -33,6 +33,7 @@ const shimmer_runtime = @import("transcript/shimmer_runtime.zig");
 const transcript_painter = @import("transcript/painter.zig");
 const transcript_io = @import("transcript/io.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
+const transcript_store = @import("transcript/store.zig");
 const resume_projection = @import("transcript/resume_projection.zig");
 const source_preparation = @import("transcript/source_preparation.zig");
 const full_transcript_screen = @import("full_transcript_screen.zig");
@@ -11824,6 +11825,13 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
         try fillFrameNotBusy(&h, &screen, &input, &approval, &live);
         try expectFillFrame(&h, &screen, &live, budget, false, false);
     }
+    // A busy terminal can still be owed the tail of the last step's frame,
+    // whose rows already count as written. fx sends that tail as soon as the
+    // terminal takes bytes again (`pollInputOrWritable`, `drainOwedBytes`),
+    // so the screen is read only once nothing is owed.
+    try h.shell.drainOwedBytes(&h.metrics);
+    try capturePhysicalFrameInto(&h, &screen);
+    try std.testing.expect(!h.shell.hasOwedBytes());
     try expectFillScrollbackIsStore(&h, &screen, markers.items);
 }
 
@@ -14295,7 +14303,7 @@ const RewriteShrink = struct {
 fn setUpRewriteShrink(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt, shape: RewriteShrink) !void {
     const alloc = h.alloc;
     try h.shell.initViewport(&h.metrics, 1);
-    const notice = try h.shell.appendReplaceableSemanticNotice(alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc\nd\ne\nf" });
+    const notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc\nd\ne\nf" });
     try fillFrame(h, screen, input, approval);
     for (0..shape.raw_rows) |i| {
         var buf: [32]u8 = undefined;
@@ -14308,8 +14316,7 @@ fn setUpRewriteShrink(h: *Harness, screen: *FillScrollback, input: *InputRuntime
     try std.testing.expectEqual(.stable, h.shell.transcriptCommitDiagnostic().state);
     const before = try alloc.dupe(u8, h.shell.transcript_commit_state.stable.flow);
     defer alloc.free(before);
-    const replaced = try h.shell.replaceSemanticNotice(alloc, notice, .{ .topic = "t", .tone = .information, .body = shape.new_body });
-    try std.testing.expect(replaced);
+    try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, alloc, notice, .{ .topic = "t", .tone = .information, .body = shape.new_body });
     if (shape.footer_growth) for (0..2 * @as(usize, h.shell.layout.cols)) |_| try input.insertionState().insertByte(alloc, 'k');
     var source = try h.shell.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
