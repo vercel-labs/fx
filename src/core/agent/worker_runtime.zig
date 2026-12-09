@@ -830,6 +830,9 @@ pub const WorkerEvent = union(enum) {
     question_requested,
     open_model_picker,
     open_google_api_key_picker,
+    /// The out-of-credits picker's "Switch provider": `/provider` opens while
+    /// the request waits.
+    open_provider_picker,
     semantic_notice: types.SemanticNotice,
     /// A turn checked the launch `--effort` against the model's levels: the
     /// screen shows the effort it runs at as the session's, and the launch
@@ -1064,6 +1067,10 @@ pub const WorkerRuntime = struct {
     /// a new login; the request's recovery reads and clears it
     /// (`RequestRecovery.sign_in_closed_flag`).
     recovery_sign_in_closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set when the person switches provider while a request waits for
+    /// their answer; the request's recovery reads and clears it
+    /// (`RequestRecovery.end_flag`).
+    recovery_end_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set while the request waits for a follow-up the parent may give
     /// (`noteChildWaiting`); the parent's next message takes it.
     parent_may_continue: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1577,6 +1584,14 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
         self.recovery_sign_in_closed.store(true, .seq_cst);
+    }
+
+    /// The person switched provider while a request waits for their answer:
+    /// the request ends on its failure and hands its prompt back, since it
+    /// was built for the old provider and never resends there. A request
+    /// that is not waiting ignores it.
+    pub fn requestRecoveryEnd(self: *WorkerRuntime) void {
+        self.recovery_end_requested.store(true, .seq_cst);
     }
 
     /// A request that waited for the user goes on without a call above, as
@@ -6812,6 +6827,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .question_requested => .question_requested,
         .open_model_picker => .open_model_picker,
         .open_google_api_key_picker => .open_google_api_key_picker,
+        .open_provider_picker => .open_provider_picker,
         .semantic_notice => |notice| .{ .semantic_notice = try types.dupeSemanticNotice(alloc, notice) },
         .launch_effort_settled => |settled| .{ .launch_effort_settled = settled },
         .model_call => |record| .{ .model_call = try types.dupeModelCallRecord(alloc, record) },
@@ -6908,7 +6924,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
             owned.deinit(alloc);
         },
         .notification => {},
-        .open_model_picker, .open_google_api_key_picker => {},
+        .open_model_picker, .open_google_api_key_picker, .open_provider_picker => {},
         .semantic_notice => |notice| types.freeSemanticNotice(alloc, notice),
         .launch_effort_settled => {},
         .model_call => |record| types.freeModelCallRecordStrings(alloc, record),

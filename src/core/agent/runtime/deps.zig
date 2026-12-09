@@ -167,6 +167,9 @@ pub const OutOfCreditsChoice = enum {
     /// "Switch to another model": end the turn with the prompt back in the
     /// composer and the model picker open.
     switch_model,
+    /// "Switch provider": open the provider picker while the request waits.
+    /// A switch ends the turn with the prompt back in the composer.
+    switch_provider,
     /// "Cancel this turn", or Esc.
     cancel,
 };

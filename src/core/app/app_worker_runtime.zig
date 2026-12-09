@@ -106,6 +106,7 @@ pub const WorkerEventHandlers = struct {
     hold_model_call: *const fn (*anyopaque, types.ModelCallRecord) anyerror!bool = holdNoModelCall,
     open_model_picker: *const fn (*anyopaque) anyerror!void,
     open_google_api_key_picker: *const fn (*anyopaque) anyerror!void = discardPicker,
+    open_provider_picker: *const fn (*anyopaque) anyerror!void = discardPicker,
     semantic_notice: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
     credential_refreshed: *const fn (*anyopaque, credentials.Credential) anyerror!void = discardCredentialRefresh,
     command_output: *const fn (*anyopaque, ?types.ToolLifecycleId, command_output_content.Stream, []const u8) anyerror!void,
@@ -527,6 +528,7 @@ pub fn Runtime(comptime App: type) type {
                 .assistant_presentation,
                 .open_model_picker,
                 .open_google_api_key_picker,
+                .open_provider_picker,
                 .semantic_notice,
                 .command_output,
                 .turn_token_update,
@@ -1690,6 +1692,15 @@ pub fn Runtime(comptime App: type) type {
                             break :events;
                         }
                         try handlers.open_google_api_key_picker(handlers.ctx);
+                        app.shell.render_requests.request(.modal);
+                    },
+                    .open_provider_picker => {
+                        if (!try requireAssistantTextDrain(handlers)) {
+                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                            drain_owns_current = false;
+                            break :events;
+                        }
+                        try handlers.open_provider_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },
                     .semantic_notice => |notice| {

@@ -12974,6 +12974,38 @@ test "processQueuedPrompt waits for the user after a rejected request and resend
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
 
+test "processQueuedPrompt ends a rejected request's wait on a provider switch and hands its prompt back" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .status = .bad_request, .err_body = "{\"error\":{\"message\":\"unsupported parameter\"}}" },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var end_flag: std.atomic.Value(bool) = .init(false);
+    // The person switches provider while the request waits for them.
+    hooks.continue_on_need_user = &end_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_end_flag = &end_flag;
+    const job = fixture.job();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // The request was built for the provider the person left: no resend.
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expectEqualStrings("The provider rejected this request · press Esc", needUserText(&hooks).?);
+    var restored_buf: [256]u8 = undefined;
+    const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+    try std.testing.expect(logIndex(&hooks, restored) != null);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
 test "processQueuedPrompt ends a rejected request on Esc like any other interrupt" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
@@ -14211,6 +14243,47 @@ test "processQueuedPrompt hands the prompt back and opens the model picker when 
     try std.testing.expect(restore_index < picker_index);
     // Shown while the picker was up, and not again when the turn ended.
     try expectWaitingReason(&hooks, "quota used up");
+}
+
+test "processQueuedPrompt opens the provider picker for an AI Gateway 402 and ends the wait on a switch" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .payment_required,
+            .err_body = "{\"error\":{\"message\":\"AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at vercel.com.\",\"type\":\"insufficient_funds\"}}",
+        },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const choices = [_]runtime_deps.OutOfCreditsChoice{.switch_provider};
+    hooks.out_of_credits_choices = &choices;
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var end_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &end_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_end_flag = &end_flag;
+    const job = fixture.job();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.out_of_credits_count);
+    try std.testing.expectEqualStrings("Out of credits", needUserText(&hooks).?);
+    try expectWaitingReason(&hooks, "AI Gateway requires a positive credit balance");
+    var restored_buf: [256]u8 = undefined;
+    const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+    // The picker opens while the request waits; the switch then hands the
+    // prompt back.
+    const picker_index = logIndex(&hooks, "event:open_provider_picker").?;
+    const restore_index = logIndex(&hooks, restored).?;
+    try std.testing.expect(picker_index < restore_index);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 
 test "processQueuedPrompt handles Google daily limit on plan and api-key routes without retry" {

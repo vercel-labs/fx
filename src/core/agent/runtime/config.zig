@@ -55,6 +55,10 @@ pub const Config = struct {
     /// waits for one closes without a new login, so the request tries the
     /// saved login once more.
     recovery_sign_in_closed_flag: ?*std.atomic.Value(bool) = null,
+    /// Set by the same host when the person switches provider while a
+    /// request waits for their answer, so the request ends instead of
+    /// resending on the old provider.
+    recovery_end_flag: ?*std.atomic.Value(bool) = null,
     /// Set by a host that restarts between steps, which only the TUI does
     /// for an upgrade (Ctrl+G): the turn stops at its next step boundary
     /// after its first model request (`src/core/quiesce/`).

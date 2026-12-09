@@ -4517,6 +4517,12 @@ const App = struct {
         return AgentsAppRuntime.agentWaitsForSignIn(self, agent);
     }
 
+    /// Whether `agent`'s own wait is for the person's answer to a failure
+    /// other than an expired sign-in, hidden or on screen.
+    pub fn agentWaitsForAnswer(self: *App, agent: *agents.Agent) bool {
+        return AgentsAppRuntime.agentWaitsForAnswer(self, agent);
+    }
+
     /// `agent`'s fast mode, and the setter the model picker uses so a
     /// subagent's choice never changes the screen's mode.
     pub fn fastModeOf(self: *App, agent: *const agents.Agent) bool {

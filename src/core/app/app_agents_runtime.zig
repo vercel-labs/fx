@@ -1789,6 +1789,18 @@ pub fn Runtime(comptime App: type) type {
             return slot.transcript.notebook.worker_status.waitsForSignIn();
         }
 
+        /// Whether `agent`'s own status row waits for the person's answer to
+        /// a failure other than an expired sign-in, read as
+        /// `agentWaitsForSignIn` reads it.
+        pub fn agentWaitsForAnswer(app: *App, agent: *AppAgent) bool {
+            if (agent == agents.screenAgentOf(app)) {
+                if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+                return app.shell.worker_status_state().waitsForAnswer();
+            }
+            const slot = hiddenSlotOf(app, agent) orelse return false;
+            return slot.transcript.notebook.worker_status.waitsForAnswer();
+        }
+
         /// `agent`'s fast mode: the app's for the agent in context, else the
         /// one its slot keeps while it is hidden.
         pub fn fastModeOf(app: *App, agent: *const AppAgent) bool {

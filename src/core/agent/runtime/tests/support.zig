@@ -2137,6 +2137,7 @@ pub const FakeAgentRuntimeDeps = struct {
             },
             .open_model_picker => try self.record("event:open_model_picker", .{}),
             .open_google_api_key_picker => try self.record("event:open_google_api_key_picker", .{}),
+            .open_provider_picker => try self.record("event:open_provider_picker", .{}),
             .clear_route_recovery_status => {
                 self.route_recovery_clear_count += 1;
                 try self.record("event:clear_route_recovery_status", .{});

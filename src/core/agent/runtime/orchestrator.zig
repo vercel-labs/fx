@@ -6673,6 +6673,23 @@ test "signInRepairs enables sign-in repair for Google AI Ultra plan and disables
     );
 }
 
+test "an AI Gateway 402 for a balance that is not positive waits as out of credits" {
+    const body =
+        \\{"error":{"message":"AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at vercel.com.","type":"insufficient_funds"}}
+    ;
+    const failure = agent_stream_provider.Failure{
+        .kind = agent_stream_provider.FailureKind.fromHttpStatus(.payment_required),
+        .http_status = .payment_required,
+        .detail = @constCast(body),
+    };
+    for ([_]types.CredentialSource{ .fx_login, .ai_gateway_api_key }) |source| {
+        try std.testing.expectEqual(
+            @as(?runtime_request_recovery.Failure.Kind, .quota),
+            needsUserFailureKind(std.testing.allocator, failure, source),
+        );
+    }
+}
+
 /// The provider's HTTP error detail, clipped, as fx shows it.
 fn httpFailureDetail(
     arena: Allocator,
@@ -6737,7 +6754,14 @@ fn pushRefusedTeamHint(deps: *const AgentRuntimeDeps, arena: Allocator, job: Que
     try deps.pushWarningNotice(message);
 }
 
-const UserAnswer = enum { resend, cancelled, switch_model, use_gemini_api_key };
+const UserAnswer = enum { resend, cancelled, switch_model, use_gemini_api_key, provider_switched };
+
+/// The person's answer to a wait the status line holds: Enter resends, a
+/// provider switch ends the wait, and Esc cancels.
+fn waitForAnswer(request_recovery: *runtime_request_recovery.RequestRecovery) !UserAnswer {
+    if (try request_recovery.waitForSend() != null) return .resend;
+    return if (request_recovery.endedForSwitch()) .provider_switched else .cancelled;
+}
 
 /// Reads the provider, model and capabilities a subagent's continued request
 /// runs with: the pick its worker holds for this one wait, taken so no later
@@ -6800,6 +6824,12 @@ fn waitForUser(
         return switch (choice) {
             .retry => if (try request_recovery.userContinue() != null) .resend else .cancelled,
             .switch_model => .switch_model,
+            // The request keeps waiting while the provider picker is open:
+            // a switch ends it, and closing the picker leaves Enter and Esc.
+            .switch_provider => {
+                try deps.push_event(deps.ctx, .open_provider_picker);
+                return waitForAnswer(request_recovery);
+            },
             .cancel => .cancelled,
         };
     };
@@ -6812,7 +6842,7 @@ fn waitForUser(
             .cancel => .cancelled,
         };
     };
-    return if (try request_recovery.waitForSend() != null) .resend else .cancelled;
+    return waitForAnswer(request_recovery);
 }
 
 const ContextOverflowRecoveryState = enum {
@@ -10943,6 +10973,7 @@ fn processQueuedPromptLoop(
         var request_recovery = runtime_request_recovery.RequestRecovery.init(deps, config.cancel_flag, step_ctx);
         request_recovery.continue_flag = config.recovery_continue_flag;
         request_recovery.sign_in_closed_flag = config.recovery_sign_in_closed_flag;
+        request_recovery.end_flag = config.recovery_end_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
         request_recovery.failure_noted = call_rows.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
@@ -12550,6 +12581,11 @@ fn processQueuedPromptLoop(
                             restorePromptAfterTerminalFailure(deps, job, config);
                             try deps.push_event(deps.ctx, .open_google_api_key_picker);
                         },
+                        // The request was built for the provider the person
+                        // left, so it ends on its failure and the prompt goes
+                        // back to the composer to send on the new one
+                        // (`tests/tla/recovery/Resume.tla` EndFail).
+                        .provider_switched => restorePromptAfterTerminalFailure(deps, job, config),
                         .cancelled => {},
                     }
                 }
