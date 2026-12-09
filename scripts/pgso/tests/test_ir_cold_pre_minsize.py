@@ -662,6 +662,42 @@ elif cmd == "rename-profile":
         self.assertEqual(["start_a"], summary["optsize_functions"])
         self.assertEqual(0, summary["hash_warnings"])
 
+    def test_non_utf8_no_merge_or_no_outline_list_raises_pgso_error(self) -> None:
+        bad_list = self.root / "bad-utf8.txt"
+        bad_list.write_bytes(b"\xff\xfeinvalid\n")
+        tc = self._fake_toolchain()
+        with self.assertRaisesRegex(PgsoError, "no-merge function list is not UTF-8"):
+            apply_profile(
+                tc,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+                no_merge_functions=bad_list,
+            )
+
+    def test_failed_no_outline_removal_preserves_original_interrupt(self) -> None:
+        from scripts.pgso.tests.test_unreadable_paths import denied
+
+        actions = self.root / "interrupt-actions.log"
+        tc = self._fake_toolchain(actions=actions)
+        staged_list = self.paths.candidate / f"{self.paths.binary_name}.no-outline-functions.txt"
+        orig_run = pipeline.run_checked
+
+        def interrupt_no_outline(argv, **kwargs):
+            if "no-outline" in argv:
+                raise KeyboardInterrupt("user cancelled")
+            return orig_run(argv, **kwargs)
+
+        with (
+            mock.patch.object(pipeline, "run_checked", side_effect=interrupt_no_outline),
+            denied("unlink", staged_list),
+            self.assertRaises(KeyboardInterrupt) as raised,
+        ):
+            apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+        self.assertTrue(
+            any("staged no-outline function list" in note for note in getattr(raised.exception, "__notes__", ())),
+            f"expected cleanup note on KeyboardInterrupt, got {getattr(raised.exception, '__notes__', ())}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

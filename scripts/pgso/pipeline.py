@@ -1906,9 +1906,12 @@ def _read_optional_function_names(path: pathlib.Path | None, label: str) -> set[
     try:
         if not checked_is_file(path):
             raise PgsoError(f"{label} is missing: {display(str(path))}")
+        text = read_text(path, label)
+    except UnicodeDecodeError as error:
+        raise PgsoError(f"{label} is not UTF-8: {display(str(path))}: {error}") from error
     except OSError as error:
         raise PgsoError(f"could not read {label}: {display(str(path))}: {error.strerror or error}") from error
-    return {line.strip() for line in read_text(path, label).splitlines() if line.strip()}
+    return {line.strip() for line in text.splitlines() if line.strip()}
 
 
 def _inspect_bitcode_functions(
@@ -2459,7 +2462,12 @@ def apply_profile(
             # Also on Ctrl+C: no no-outline bitcode is left behind.
             remove_left_file(marked, "no-outline bitcode", error, made=made)
             if staged_no_outline_list is not None:
-                remove_file(staged_no_outline_list, "staged no-outline function list", missing_ok=True)
+                remove_left_file(
+                    staged_no_outline_list,
+                    "staged no-outline function list",
+                    error,
+                    made=True,
+                )
             raise
         if staged_no_outline_list is not None:
             remove_file(staged_no_outline_list, "staged no-outline function list", missing_ok=True)
