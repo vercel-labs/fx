@@ -728,8 +728,9 @@ describe("configured providers", () => {
       expect(review.messages.map((message: any) => message.role)).toEqual(["system", "user"]);
       expect(review.messages.some((message: any) => message.tool_calls !== undefined || message.tool_call_id !== undefined)).toBe(false);
       expect(JSON.stringify(review)).not.toContain(reasoning);
-      expect(review.messages[0].content).toContain('target_tool_call_id: "call-thinking"');
-      expect(review.messages[0].content).toContain("command: python3 -c 'print(42)'");
+      expect(review.messages[0].content).not.toContain("<review_data");
+      expect(review.messages[1].content).toContain('target_tool_call_id: "call-thinking"');
+      expect(review.messages[1].content).toContain("command: python3 -c 'print(42)'");
       // The main loop still replays the reasoning with the call.
       const main = f.requests.at(-1)!;
       expect(main.body.messages.find((message: any) => message.role === "assistant")?.reasoning_content).toBe(reasoning);
