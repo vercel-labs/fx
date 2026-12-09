@@ -34,6 +34,7 @@ export const STATUS_PANEL_LABELS = [
   "Session grants",
   "Step limit",
   "Ultrafast",
+  "Env secrets",
   "Updates",
   "Build",
 ] as const;

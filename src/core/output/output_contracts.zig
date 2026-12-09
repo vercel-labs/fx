@@ -3091,7 +3091,7 @@ pub const StatusSnapshot = struct {
             .value = if (self.agent_step_limit == 0) "unlimited" else try alloc.print("{d}", .{self.agent_step_limit}),
         });
         try rows.append(alloc, .{ .label = "Ultrafast", .value = if (self.ultrafast_requested) "requested" else "not requested" });
-        if (self.env_secrets) |secrets| try rows.append(alloc, .{ .label = "Env secrets", .value = try envSecretsPanelText(alloc, secrets) });
+        if (self.env_secrets) |secrets| if (try envSecretsPanelText(alloc, secrets)) |value| try rows.append(alloc, .{ .label = "Env secrets", .value = value });
         try rows.append(alloc, .{ .label = "Updates", .value = try safeText(alloc, self.update_channel) });
         try rows.append(alloc, .{
             .label = "Build",
@@ -3304,11 +3304,15 @@ pub const StatusSnapshot = struct {
     }
 };
 
-/// The `/status` row for the rule: what it does, in a few words.
-fn envSecretsPanelText(alloc: Allocator, secrets: StatusSnapshot.EnvSecretsStatus) ![]const u8 {
-    if (secrets.problem) |problem| return alloc.print("removed for programs fx starts ({d} removed; {s}: fx doctor config names the fix)", .{ secrets.removed.len, problem });
-    if (!secrets.remove) return alloc.print("passed on to programs fx starts ({s})", .{secrets.origin});
-    return alloc.print("removed for programs fx starts ({d} removed, {d} kept by you)", .{ secrets.removed.len, secrets.kept_by_you.len });
+/// The `/status` row for the rule: what it does, in counts. Null when the
+/// rule is off and every value reads, since programs then get fx's
+/// environment as they always did; `fx status` and `fx doctor config` still
+/// name the rule.
+fn envSecretsPanelText(alloc: Allocator, secrets: StatusSnapshot.EnvSecretsStatus) !?[]const u8 {
+    const what = if (secrets.remove) "removed for programs fx starts" else "passed on to programs fx starts";
+    if (secrets.problem) |problem| return try alloc.print("{s} ({d} removed; {s}: fx doctor config names the fix)", .{ what, secrets.removed.len, problem });
+    if (!secrets.remove) return null;
+    return try alloc.print("{s} ({d} removed, {d} kept by you)", .{ what, secrets.removed.len, secrets.kept_by_you.len });
 }
 
 /// One line of a read-only footer panel, such as `/status` and
@@ -5818,6 +5822,33 @@ test "MCP config diagnostic renders in status text and JSON but not interactive 
         \\Build: stable
         \\
     , shown.written());
+}
+
+test "the /status panel shows the env_secrets row only when removal is on or a value is bad" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const Case = struct { secrets: StatusSnapshot.EnvSecretsStatus, row: ?[]const u8 };
+    const removed = [_][]const u8{ "AI_GATEWAY_API_KEY", "OPENAI_API_KEY" };
+    const kept = [_][]const u8{"STRIPE_SECRET_KEY"};
+    const cases = [_]Case{
+        .{ .secrets = .{ .remove = false, .origin = "default" }, .row = null },
+        .{ .secrets = .{ .remove = false, .origin = "settings" }, .row = null },
+        .{ .secrets = .{ .remove = true, .origin = "settings", .removed = &removed, .kept_by_you = &kept }, .row = "removed for programs fx starts (2 removed, 1 kept by you)" },
+        .{ .secrets = .{ .remove = true, .origin = "settings", .removed = &removed, .problem = "invalid_setting" }, .row = "removed for programs fx starts (2 removed; invalid_setting: fx doctor config names the fix)" },
+        .{ .secrets = .{ .remove = false, .origin = "env:FX_ENV_SECRETS_REMOVE", .problem = "invalid_setting" }, .row = "passed on to programs fx starts (0 removed; invalid_setting: fx doctor config names the fix)" },
+    };
+    for (cases) |case| {
+        const snapshot = StatusSnapshot{ .model = "alpha", .permission_mode = .ask, .workspace_root = "/tmp/fx", .history_turns = 0, .session_permission_grants = 0, .agent_step_limit = 24, .env_secrets = case.secrets };
+        var shown: ?[]const u8 = null;
+        for (try snapshot.panelRows(arena.allocator())) |row| {
+            if (std.mem.eql(u8, row.label, "Env secrets")) shown = row.value;
+        }
+        if (case.row) |want| {
+            try std.testing.expectEqualStrings(want, shown.?);
+        } else {
+            try std.testing.expect(shown == null);
+        }
+    }
 }
 
 test "MCP config warning renders bounded status text and JSON" {
