@@ -2025,7 +2025,10 @@ fn sendExecutionHistory(
 ) !void {
     if (execution.isEmpty()) return;
     const state = out.state;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    // The frames go back to the server's allocator when the turn's steps
+    // are sent, so a page or load that replays many turns in one request
+    // arena keeps none of them.
+    var arena_state = std.heap.ArenaAllocator.init(state.alloc);
     defer mem_utils.deinit_arena(arena_state);
     const frames = try planExecutionReplay(
         arena_state.allocator(),
@@ -3544,6 +3547,51 @@ test "ACP load titles a read with the call from an earlier turn" {
     const captured = try readCaptured(&capture, alloc);
     defer alloc.free(captured);
     try std.testing.expect(std.mem.find(u8, captured, "Searching zig build test output for \\\"error:\\\"") != null);
+}
+
+test "a history page's arena keeps the updates of each turn's steps, not the frames they were built from" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var state_arena = std.heap.ArenaAllocator.init(alloc);
+    defer state_arena.deinit();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "history.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(state_arena.allocator(), workspace, capture);
+    defer state.deinit();
+
+    // Each call's arguments hold 64 fields, which its frame parses whole.
+    var arguments: std.Io.Writer.Allocating = .init(alloc);
+    defer arguments.deinit();
+    try arguments.writer.writeAll("{\"path\":\"src/main.zig\"");
+    for (0..64) |field| try arguments.writer.print(",\"field_{d}\":\"value\"", .{field});
+    try arguments.writer.writeAll("}");
+    var calls = [_]types.ToolCall{.{ .id = "read", .name = "read_file", .arguments_json = arguments.written() }};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = calls[0..] }};
+
+    // The page's own arena, as `history_pages.buildPage` builds a page in.
+    var live: testing_allocator.LiveBytes = .{ .child = alloc };
+    var page_arena = std.heap.ArenaAllocator.init(live.allocator());
+    defer page_arena.deinit();
+    const pa = page_arena.allocator();
+    var updates: history_pages.Updates = .{ .alloc = pa };
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(pa);
+    const turns = 200;
+    for (0..turns) |_| try sendHistoryTurnAsUpdates(.{ .state = &state, .page = &updates }, pa, "session-1", &sources, .{ .assistant = .{
+        .user = .{ .text = @constCast("read it") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = steps[0..] },
+    } });
+    try std.testing.expectEqual(@as(usize, 3 * turns), updates.items.items.len);
+    var sent: usize = 0;
+    for (updates.items.items) |update| sent += update.params.len;
+    // Past the updates, the arena holds each one's write buffer and its
+    // list's earlier copies: about three times what was sent. Each frame's
+    // parsed arguments held there too would be about eighty times.
+    try std.testing.expect(live.peak < 5 * sent);
 }
 
 test "ACP load and resume of a session another open holds are busy at once and name the holder's PID" {
