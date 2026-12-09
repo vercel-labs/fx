@@ -2329,6 +2329,106 @@ describe("mods change a running fx", () => {
       f.close();
     }
   }, 90000);
+
+  // The same hold reaches the MCP config: reading it pins every mod, and waits
+  // up to 2 s on each pin another process holds, so a reload of a changed
+  // config takes about 8 s. It runs off the terminal's thread
+  // (`src/core/app/app_mcp_reload_job.zig`), so keys show at once meanwhile.
+  const MCP_STDIO_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+  const mcpServersJson = (...names: string[]) =>
+    JSON.stringify({ mcpServers: Object.fromEntries(names.map(name => [name, { command: process.execPath, args: [MCP_STDIO_FIXTURE] }])) });
+  const MCP_RELOADING = "loading the changed config…";
+  const reloadsApplied = (tracePath: string) => (readFileSync(tracePath, "utf8").match(/MCP config reload applied outcome=\w+/g) ?? []);
+
+  /** Types `text` and presses Enter, then types `zq`; returns how long the keys after Enter took to show in the composer. */
+  async function msUntilTypingShows(session: TmuxSession, text: string): Promise<number> {
+    await session.sendLiteral(text);
+    await waitForPane(session, p => p.includes(`┃ ${text}`));
+    const pressed = Date.now();
+    await session.sendKeys("Enter");
+    await session.sendLiteral("zq");
+    expect(await waitForPane(session, p => /^┃ zq\s*$/m.test(p), 15_000)).toMatch(/^┃ zq\s*$/m);
+    return Date.now() - pressed;
+  }
+
+  test.skipIf(!tmuxAvailable())("a prompt sent while a changed MCP config waits on mod pin locks keeps typing live, goes with the servers fx has, and the next turn has the change", async () => {
+    let replies = 0;
+    const f = fixture(body => completion(body.model, `mcp reload reply ${++replies}`));
+    const tracePath = join(f.home, "fx-trace.log");
+    const mcpPath = join(f.home, ".fx", "mcp.json");
+    writeFileSync(mcpPath, mcpServersJson("first-srv"));
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const session = held.session;
+      writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
+
+      // Before, the submit read the config on the terminal's thread, and the keys showed about 8 s later.
+      expect(await msUntilTypingShows(session, "prompt under locked pins")).toBeLessThan(3000);
+      expect(reloadsApplied(tracePath)).toEqual([]);
+      await session.sendKeys("BSpace");
+      await session.sendKeys("BSpace");
+      await session.waitForReplyAndTurnEnd("mcp reload reply 1", TIMEOUT_MS);
+
+      expect(await waitForCondition(() => reloadsApplied(tracePath).length === 1, TIMEOUT_MS)).toBe(true);
+      expect(reloadsApplied(tracePath)).toEqual(["MCP config reload applied outcome=loaded"]);
+      await session.sendText("/mcp");
+      const menu = await waitForPane(session, p => p.includes("second-srv"));
+      expect(menu).toContain("first-srv");
+      expect(menu).toContain("second-srv");
+      expect(menu).not.toContain(MCP_RELOADING);
+      await closeMenu(session);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("/mcp opens at once while a changed config waits on mod pin locks, says it loads, then shows the change, and exit stops a waiting reload at once", async () => {
+    const f = fixture(body => completion(body.model, "unused"));
+    const tracePath = join(f.home, "fx-trace.log");
+    const mcpPath = join(f.home, ".fx", "mcp.json");
+    writeFileSync(mcpPath, mcpServersJson("first-srv"));
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const session = held.session;
+      writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
+
+      // Before, the menu opened only after the reload, about 8 s later.
+      await session.sendLiteral("/mcp");
+      await waitForPane(session, p => p.includes("┃ /mcp"));
+      const pressed = Date.now();
+      await session.sendKeys("Enter");
+      const opened = await waitForPane(session, p => /^MCP servers/m.test(p), 15_000);
+      expect(Date.now() - pressed).toBeLessThan(3000);
+      expect(opened).toContain(MCP_RELOADING);
+      expect(opened).toContain("first-srv");
+      expect(opened).not.toContain("second-srv");
+      const landed = await waitForPane(session, p => p.includes("second-srv") && !p.includes(MCP_RELOADING));
+      expect(landed).toContain("second-srv");
+      expect(landed).not.toContain(MCP_RELOADING);
+      await closeMenu(session);
+
+      // A reload that still waits on the pins at exit is cancelled, and its pin wait ends at once.
+      writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv", "third-srv"));
+      await session.sendText("/mcp");
+      expect(await waitForPane(session, p => p.includes(MCP_RELOADING), 15_000)).toContain(MCP_RELOADING);
+      await closeMenu(session);
+      const quit = Date.now();
+      await session.sendText("/quit");
+      expect(await waitForCondition(() => !session.isAlive(), 15_000)).toBe(true);
+      expect(Date.now() - quit).toBeLessThan(3000);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("event=mcp_reload_cancel");
+      expect(reloadsApplied(tracePath)).toEqual(["MCP config reload applied outcome=loaded", "MCP config reload applied outcome=cancelled"]);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
 });
 
 describe("mod threats in the installed store", () => {

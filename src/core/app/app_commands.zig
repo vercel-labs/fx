@@ -4020,6 +4020,8 @@ test "takeStartupTrustNotice emits once on first load and never repeats on reloa
 
     state.host_reload_requested.store(true, .release);
     try std.testing.expect(state.refreshHost(alloc, home, root, registry, .requested));
+    state.host_reload.awaitForTest();
+    try std.testing.expect(state.takeReload());
     try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));
 }
 

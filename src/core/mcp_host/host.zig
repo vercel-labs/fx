@@ -39,6 +39,9 @@ pub const Extras = struct {
     /// The host the config changed under: it takes the new config in place
     /// (`Host.reload`) and is returned, unless no server is left.
     reuse: ?*Host = null,
+    /// Set when the load must stop, as at exit: once it is set, the load
+    /// applies nothing and returns `error.Canceled`.
+    cancel: ?*const std.atomic.Value(bool) = null,
 };
 
 /// Loads the host for a workspace, or null when there is no home folder or no

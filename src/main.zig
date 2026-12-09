@@ -1421,6 +1421,8 @@ const App = struct {
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
         // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_join` awaits it.
         self.trace_job.cancel();
+        // First too, so an MCP reload changes no host from here on; `mcp_children_terminate` awaits it.
+        self.mcp.cancelReload();
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.holdsTerminal();
         // Hand the terminal back first; nothing below renders. Keep close
@@ -1556,6 +1558,8 @@ const App = struct {
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
         // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_join` awaits it.
         self.trace_job.cancel();
+        // First too, so an MCP reload changes no host from here on; the MCP stop awaits it.
+        self.mcp.cancelReload();
         // Only real interactive sessions earn a shutdown report; failed
         // startups (no TTY, too small) reach deinit through errdefer and must
         // not write to the profile directory.
@@ -1704,9 +1708,11 @@ const App = struct {
     /// Ends fx as a closed window while any agent's turn runs: main's,
     /// another instance's, or a subagent's (`app_lifecycle.closeOnHangup`);
     /// returns when no turn is running. A closed window writes no trace: the
-    /// `/trace` job stops before its write, and the shutdown awaits it.
+    /// `/trace` job stops before its write, and the shutdown awaits it. An
+    /// MCP reload stops too and changes no host.
     pub fn closeOnHangup(self: *App) void {
         self.trace_job.cancel();
+        self.mcp.cancelReload();
         app_lifecycle.closeOnHangup(AgentsAppRuntime.anyTurnProcessing(self));
     }
 
@@ -2739,7 +2745,11 @@ const App = struct {
         if (changed) self.shell.render_requests.request(.footer);
     }
 
+    /// Each pass of the loop: applies a reload that ended off this thread,
+    /// then starts the one a `/mcp` command asked for, or the one more that a
+    /// change during the last reload asked for.
     pub fn applyMcpHostReload(self: *App, agent: *agents.Agent) void {
+        if (self.mcp.takeReload()) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         _ = self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .requested);
         self.mcp.signInAfterAdd();
     }

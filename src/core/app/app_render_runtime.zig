@@ -1057,6 +1057,7 @@ pub fn Runtime(comptime App: type) type {
                     .notes = app.mcp.host_menu_notes,
                     .sign_in_url = app.mcp.hostMenuSignInUrl(),
                     .marker_phase = shimmer_pos,
+                    .reloading = app.mcp.reloading(),
                 } else .{},
                 .help_menu = render_input.helpMenuProjection(
                     &app.input_runtime.help_menu,

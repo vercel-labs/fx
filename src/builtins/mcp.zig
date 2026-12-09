@@ -259,6 +259,9 @@ pub fn loadHost(
     // leased calls (`tests/tla/mcp_host/HostSwap.tla` NoUseOfStoppedHost); when it
     // stops after its leases end, `Runtime.shutdown` collects its mod versions
     // (`tests/tla/mods/ModServe.tla` RemovedVersionsGo).
+    // Reading the config can wait on busy mod pins; a load cancelled by then
+    // changes no host and leaves no pin held (`loaded` releases them).
+    if (extras.cancel) |cancel| if (cancel.load(.acquire)) return error.Canceled;
     if (loaded.configs.items.len == 0 and loaded.diagnostics.items.len == 0) return null;
     if (extras.reuse) |h| reuse: {
         // Only the servers whose config changed restart. The host owns the
@@ -286,6 +289,7 @@ pub fn loadHost(
         )) |_| return h else |err| {
             debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={s}", .{@errorName(err)});
         }
+        if (extras.cancel) |cancel| if (cancel.load(.acquire)) return error.Canceled;
     }
     const notes = try renderNotes(alloc, loaded.diagnostics.items);
     errdefer {
@@ -1790,6 +1794,46 @@ test "loadHost reuse when last mod server is removed clears pins so host stop co
         io_mod.sleep(20 * std.time.ns_per_ms);
     }
     try std.testing.expect(collected);
+}
+
+test "a reload cancelled while it read the config fails with error.Canceled and changes no host" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"}}}" });
+    const h = (try loadHost(alloc, workspace, @import("tools.zig").registry, .{})) orelse return error.TestExpectedNonNull;
+    defer {
+        h.retire();
+        h.destroy();
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"},\"b\":{\"command\":\"true\"}}}" });
+
+    // At exit: the cancel came while the load read the config, as while it waits on a busy mod pin.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(error.Canceled, loadHost(alloc, workspace, @import("tools.zig").registry, .{ .reuse = h, .cancel = &cancel }));
+    try std.testing.expectEqual(@as(usize, 1), h.runtime.servers().len);
+
+    // A config with no server left is not taken either.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{}" });
+    try std.testing.expectError(error.Canceled, loadHost(alloc, workspace, @import("tools.zig").registry, .{ .reuse = h, .cancel = &cancel }));
+    try std.testing.expectEqual(@as(usize, 1), h.runtime.servers().len);
+
+    // Without the cancel, the same reload takes the change in place.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"},\"b\":{\"command\":\"true\"}}}" });
+    cancel.store(false, .release);
+    const next = try loadHost(alloc, workspace, @import("tools.zig").registry, .{ .reuse = h, .cancel = &cancel });
+    try std.testing.expect(next == h);
+    try std.testing.expectEqual(@as(usize, 2), h.runtime.servers().len);
 }
 
 test "traceChoiceDiagnostics emits lines only when mcp scope is enabled" {

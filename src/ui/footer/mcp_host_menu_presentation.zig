@@ -75,6 +75,9 @@ pub const Projection = struct {
     /// The phase of fx's animation, which blinks the working marker of a
     /// server that loads.
     marker_phase: i16 = 0,
+    /// A changed config loads in the background: the list shows the servers
+    /// it has, and a row says the change is on its way.
+    reloading: bool = false,
 
     pub fn active(p: Projection) bool {
         return p.state.active;
@@ -88,6 +91,7 @@ pub const Projection = struct {
         if (!p.active()) return false;
         switch (p.state.screen) {
             .list => {
+                if (p.reloading) return true;
                 var buf: [256]menu.Row = undefined;
                 for (menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf).rows) |r| {
                     if (loads(r)) return true;
@@ -163,7 +167,7 @@ pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, budget: u16) !u
             // Every server's lines, filtered or not, so typing never shrinks the list.
             var buf: [256]menu.Row = undefined;
             const shown = @max(listLines(menu.viewOf(&p.state, p.rows, "", p.tools, &buf)), 1);
-            break :blk 1 + (if (p.rows.len == 0) 2 else shown) + @as(usize, @intFromBool(p.notes > 0));
+            break :blk 1 + (if (p.rows.len == 0) 2 else shown) + @as(usize, @intFromBool(p.notes > 0)) + @as(usize, @intFromBool(p.reloading));
         },
         .server => if (p.openRow()) |r| try serverRows(alloc, p, r, width) else 1,
         .confirm => if (p.openRow()) |r| (if (asksInPlace(p))
@@ -385,12 +389,14 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width:
         const note = try arena.print("{d} config note{s}: /mcp list shows {s}", .{ p.notes, if (p.notes == 1) "" else "s", if (p.notes == 1) "it" else "them" });
         return row_text.composeTextRow(alloc, note, width, ui_render.dim_style, 2);
     }
+    const tail = @as(u16, @intFromBool(has_note)) + @intFromBool(p.reloading);
+    if (p.reloading and index == row_count -| (1 + @as(u16, @intFromBool(has_note)))) return reloadingRow(alloc, width, p.marker_phase);
     if (p.rows.len == 0) return menu_frame.composeMessageRow(
         alloc,
         if (index == 1) "no MCP servers." else "add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.",
         width,
     );
-    const body = row_count - 1 - @as(u16, @intFromBool(has_note));
+    const body = row_count -| (1 + tail);
     if (rows.len == 0) return if (index == 1) menu_frame.composeMessageRow(alloc, "no matching servers.", width) else .empty;
     const selected = p.state.selectedIndex(rows) orelse 0;
     // The window keeps the selection in view.
@@ -402,6 +408,24 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width:
         return if (line == 0) listHeading(alloc, "Needs attention", width) else .empty;
     return serverListRow(alloc, arena, rows[i], i == selected, width, try statusWidth(arena, rows, width), p.marker_phase);
 }
+
+/// The row under the servers while a changed config loads: fx's working
+/// marker, then what it waits for, dim like the config note.
+fn reloadingRow(alloc: Allocator, width: u16, marker_phase: i16) !Row {
+    var row: Row = .empty;
+    errdefer row.deinit(alloc);
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row.appendNTimes(alloc, ' ', @min(row_indent, width));
+    const room = @as(usize, width) -| row_indent;
+    const marker_width = try row_text.appendLoadingMarker(alloc, &row, marker_phase, room);
+    // The marker closes its own color, so the text takes the row's again.
+    if (marker_width > 0) try row.appendSlice(alloc, ui_render.dim_style);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, reloading_text, room - marker_width);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
+const reloading_text = "loading the changed config…";
 
 /// The width of a row's name column.
 fn nameWidth(width: u16) usize {
@@ -2599,6 +2623,45 @@ test "no servers points to /mcp add" {
         \\
     , text);
     try testing.expectEqualStrings("esc close", hintVariants(p)[0]);
+}
+
+test "while a changed config loads, the list shows the servers it has and a row with the marker that says so" {
+    var ctx = testStatus("context7", .ready);
+    ctx.tools = 2;
+    const rows = [_]menu.Row{.{ .status = ctx }};
+    var p: Projection = .{ .rows = &rows, .notes = 1 };
+    menu.open(&p.state);
+    try testing.expect(!p.showsLoading());
+    p.reloading = true;
+    try testing.expect(p.showsLoading());
+    const text = try render(p, 80);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\MCP servers
+        \\
+        \\  context7              ready · 2 tools         profile
+        \\  • loading the changed config…
+        \\  1 config note: /mcp list shows it
+        \\
+    , text);
+
+    // With no server yet, as after `fx mcp add` in a shell.
+    p.rows = &.{};
+    p.notes = 0;
+    const empty = try render(p, 80);
+    defer testing.allocator.free(empty);
+    try testing.expectEqualStrings(
+        \\MCP servers
+        \\
+        \\  no MCP servers.
+        \\  add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.
+        \\  • loading the changed config…
+        \\
+    , empty);
+
+    // Every row fits a narrow panel.
+    const narrow = try render(p, 12);
+    testing.allocator.free(narrow);
 }
 
 test "a server that needs a login says so, once" {
