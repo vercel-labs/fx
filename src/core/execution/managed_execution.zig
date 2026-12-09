@@ -123,6 +123,11 @@ pub const StartCapturedInput = struct {
     /// Sent once: when the command this input starts has ended, or before
     /// `startCaptured` returns when the input starts none.
     end_notice: ?EndNotice = null,
+    /// When set, runs this launch string (e.g. `fx sandbox run ...`) instead of
+    /// executing `command` locally (`local_executor.PreparedCommand.approved_shell`).
+    run_command: ?[]const u8 = null,
+    /// Graceful stop budget after SIGTERM for a placed command.
+    termination_grace_ms: ?i64 = null,
 };
 
 /// Tells the caller that a command has ended, so what the caller holds for
@@ -523,10 +528,15 @@ const Entry = struct {
             null;
         const command_ctx = try entryCommandContext(input, command, cwd, environment);
         const authority = rebindAuthority(input.authority, command_ctx);
-        var route = try execution_router.prepareAuthorizedRoute(
+        const launch: ?execution_router.RunnerLaunch = if (input.run_command) |cmd| .{
+            .run_command = cmd,
+            .termination_grace_ms = input.termination_grace_ms,
+        } else null;
+        var route = try execution_router.prepareAuthorizedRouteWithLaunch(
             owned,
             command_ctx,
             authority,
+            launch,
         );
         errdefer route.deinit(owned);
         const replay_capability = try duplicateReplayCapability(

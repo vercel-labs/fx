@@ -1,0 +1,126 @@
+//! Front door for `fx sandbox` (`RULES.md` R1.7).
+//!
+//! Exposes:
+//! - CLI dispatch (`runCli`) for `fx sandbox run ...`
+//! - Linked team/project destination reading (`readLinkDestination`, `readLink`, `unlinkedAgentMessage`)
+//! - Remote launch command construction (`buildRemoteLaunch`) so the agent's
+//!   shell tool runs through `fx sandbox run` (single code path, R1.4)
+//! - Process owner identity (`processOwnerId`) for `FX_SANDBOX_OWNER`
+const std = @import("std");
+const io_mod = @import("../shared/io.zig");
+const self_exe = @import("../shared/self_exe.zig");
+const link_mod = @import("link.zig");
+const markers_mod = @import("markers.zig");
+const run_mod = @import("run.zig");
+const state_mod = @import("state.zig");
+const vercel_mod = @import("vercel.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const IoCallbacks = run_mod.IoCallbacks;
+pub const LinkInfo = link_mod.LinkInfo;
+pub const processOwnerId = state_mod.processOwnerId;
+pub const deleteEnvLocal = link_mod.deleteEnvLocal;
+pub const readLink = link_mod.readLink;
+pub const readLinkDestination = link_mod.destinationKey;
+pub const unlinkedAgentMessage = link_mod.unlinkedAgentMessage;
+
+pub const RemoteLaunchOptions = struct {
+    workspace_root: []const u8,
+    cwd: []const u8,
+    command: []const u8,
+    env_names: []const []const u8 = &.{},
+};
+
+/// Builds the `/bin/sh -c` launch string that runs `command` through
+/// `fx sandbox run`. Uses `self_exe.programPath()` when available, falling back
+/// to `FX_BIN` or `fx` on `PATH` (for libfx Node addon hosts).
+pub fn buildRemoteLaunch(arena: Allocator, opts: RemoteLaunchOptions) Allocator.Error![]u8 {
+    const exe_path = resolveFxExecutable();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    run_mod.writePosixSingleQuoted(w, exe_path) catch return error.OutOfMemory;
+    w.writeAll(" sandbox run --root ") catch return error.OutOfMemory;
+    run_mod.writePosixSingleQuoted(w, opts.workspace_root) catch return error.OutOfMemory;
+    w.writeAll(" --cwd ") catch return error.OutOfMemory;
+    run_mod.writePosixSingleQuoted(w, opts.cwd) catch return error.OutOfMemory;
+    for (opts.env_names) |name| {
+        if (!vercel_mod.isValidEnvName(name)) continue;
+        w.writeAll(" --env ") catch return error.OutOfMemory;
+        run_mod.writePosixSingleQuoted(w, name) catch return error.OutOfMemory;
+    }
+    w.writeAll(" -- ") catch return error.OutOfMemory;
+    run_mod.writePosixSingleQuoted(w, opts.command) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn resolveFxExecutable() []const u8 {
+    if (self_exe.programPath()) |path| {
+        // Under libfx Node addon, executablePath resolves to `node`; fall back to `fx` on PATH.
+        const base = std.Io.Dir.path.basename(path);
+        if (!std.mem.eql(u8, base, "node") and !std.mem.eql(u8, base, "bun")) {
+            return path;
+        }
+    }
+    return "fx";
+}
+
+/// Dispatches `fx sandbox <subcommand> ...`. Returns exit code `0..255`.
+pub fn runCli(
+    alloc: Allocator,
+    fx_home: []const u8,
+    home: []const u8,
+    sandbox_execution_enabled: bool,
+    rest: []const [:0]const u8,
+    cb: IoCallbacks,
+) !u8 {
+    // Every `fx sandbox` command deletes `.env.local` if found.
+    link_mod.deleteEnvLocal(fx_home);
+
+    if (rest.len == 0) {
+        cb.write_stderr(
+            cb.ctx,
+            "fx sandbox: missing subcommand (available in this build: run)\n" ++
+                "usage: fx sandbox run [--force] [--no-copy] -- <command>\n",
+        ) catch {};
+        return 2;
+    }
+
+    const sub: []const u8 = rest[0];
+    if (std.mem.eql(u8, sub, "run")) {
+        return run_mod.execute(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
+
+    var buf: [256]u8 = undefined;
+    const msg = std.mem.print(
+        &buf,
+        "fx sandbox: unknown subcommand '{s}' (available in this build: run)\n" ++
+            "usage: fx sandbox run [--force] [--no-copy] -- <command>\n",
+        .{sub},
+    ) catch "fx sandbox: unknown subcommand\n";
+    cb.write_stderr(cb.ctx, msg) catch {};
+    return 2;
+}
+
+test "buildRemoteLaunch quotes executable, paths, env names, and command safely" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const launch = try buildRemoteLaunch(arena, .{
+        .workspace_root = "/Users/example/my repo",
+        .cwd = "/Users/example/my repo/sub",
+        .command = "echo 'hi' && exit 0",
+        .env_names = &.{ "FOO_KEY", "VERCEL_TOKEN" },
+    });
+    try std.testing.expect(std.mem.find(u8, launch, " sandbox run --root '/Users/example/my repo' --cwd '/Users/example/my repo/sub' --env 'FOO_KEY' -- 'echo '\"'\"'hi'\"'\"' && exit 0'") != null);
+    try std.testing.expect(std.mem.find(u8, launch, "VERCEL_TOKEN") == null);
+}
+
+test {
+    _ = link_mod;
+    _ = markers_mod;
+    _ = run_mod;
+    _ = state_mod;
+    _ = vercel_mod;
+}

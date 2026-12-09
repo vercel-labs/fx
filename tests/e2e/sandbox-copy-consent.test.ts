@@ -26,7 +26,7 @@ import {
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
-const REMOTE_NOT_IN_BUILD = "fx did not run this command: remote runs are not in this build yet.";
+const REMOTE_NOT_IN_BUILD = "fx did not run this command: Vercel team and project are not set for fx sandbox.";
 const DECLINED_TEXT =
   "fx did not run this command: the person declined copying this repository to a Vercel Sandbox. Do not retry in this turn.";
 

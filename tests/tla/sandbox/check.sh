@@ -1,24 +1,17 @@
 #!/bin/sh
-# Model-check one shell call through a sandbox provider with TLC, and
-# require each config's expected verdict.
+# Model-check sandbox placement and `fx sandbox run` over the Vercel Sandbox CLI
+# with TLC, and require each config's expected verdict.
 #
-# sandbox-provider.cfg is the design and must pass. grace-today.cfg is fx's
-# stop today, whose 700 ms grace is shorter than one remote kill, and it must
-# fail. Each mutation-*.cfg plants one defect, and the rule it names must
-# catch it:
-#
-#   local-fallback       a placed call whose provider cannot be used runs here   NoLocalFallback
-#   grant-any-placement  any grant for the command admits any placement          GrantPerPlacement
-#   tty-placed           a terminal call goes to the provider                    TtyNeverPlaced
-#   overwrite-local      a changed file comes back over a local edit             NoLostLocalEdit
-#   trust-missing        a missing report reads as did not run                   HonestResult
-#   no-timeout           the remote command has no timeout                       OrphanBounded
+# SandboxProvider.tla checks placement, grants, tty refusal, and host stop grace.
+# ProviderRun.tla checks `fx sandbox run`: link check before any CLI call,
+# nonce-marker exit truth, remote process-group stop + Dekker cancel/pgid guard
+# against a late exec, and remote lock/generation guard.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
 #   ./check.sh
-#   ./check.sh sandbox-provider mutation-no-timeout
+#   ./check.sh provider-run-design-a provider-run-mutant-late-exec-no-recheck
 set -eu
 
 CDPATH='' cd -- "$(dirname -- "$0")/."
@@ -34,4 +27,16 @@ SandboxProvider mutation-tty-placed TtyNeverPlaced
 SandboxProvider mutation-overwrite-local NoLostLocalEdit
 SandboxProvider mutation-trust-missing HonestResult
 SandboxProvider mutation-no-timeout OrphanBounded
+ProviderRun provider-run-design-a -
+ProviderRun provider-run-two-owners -
+ProviderRun provider-run-unlinked -
+ProviderRun provider-run-mutant-cli-code ExitTruth
+ProviderRun provider-run-mutant-signal-only-stop NoOrphanAfterStop
+ProviderRun provider-run-mutant-no-cancel-mark NoOrphanAfterStop
+ProviderRun provider-run-mutant-late-exec-no-recheck NoOrphanAfterStop
+ProviderRun provider-run-mutant-lost-as-125 ExitTruth
+ProviderRun provider-run-mutant-grace-short NoOrphanAfterStop
+ProviderRun provider-run-mutant-no-remote-lock TreeStableDuringRun
+ProviderRun provider-run-mutant-skip-link-check NoCallWithoutLink
+ProviderRun provider-run-simulate simulate -simulate num=20000 -depth 20 -seed 1
 VERDICTS

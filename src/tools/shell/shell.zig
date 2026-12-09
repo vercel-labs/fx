@@ -39,6 +39,7 @@ const session_child_store = @import("../../core/session/session_child_store.zig"
 const types = @import("../../core/shared/types.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
 const sandbox_runner = @import("../../core/runner/runner.zig");
+const sandbox_mod = if (host_target.is_wasm) struct {} else @import("../../core/sandbox/sandbox.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -890,6 +891,21 @@ fn callRun(
     var execution_id_buffer: [64]u8 = undefined;
     const execution_id = runtime.generatedId(&execution_id_buffer) catch |err|
         return runtimeFailure(ctx, err);
+    const remote_run_command: ?[]const u8 = if (comptime !host_target.is_wasm) blk: {
+        if (placed_ctx.placement != .remote) break :blk null;
+        const policy = ctx.sandbox_policy orelse break :blk null;
+        break :blk try sandbox_mod.buildRemoteLaunch(request_arena, .{
+            .workspace_root = ctx.workspace_root,
+            .cwd = cwd,
+            .command = command,
+            .env_names = policy.envNames(),
+        });
+    } else null;
+    const remote_grace_ms: ?i64 = if (comptime !host_target.is_wasm) blk: {
+        if (placed_ctx.placement != .remote) break :blk null;
+        const policy = ctx.sandbox_policy orelse break :blk null;
+        break :blk @intCast(policy.graceMs());
+    } else null;
     const bridge_registration = registerWithBridge(ctx);
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var prepared = runtime.startCaptured(ctx.allocator, .{
@@ -901,6 +917,8 @@ fn callRun(
         .identity = ctx.program_identity,
         .extra_environment = if (bridge_registration) |registration| registration.environment() else &.{},
         .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,
+        .run_command = remote_run_command,
+        .termination_grace_ms = remote_grace_ms,
         .max_output_bytes = ctx.max_command_output_bytes,
         .timeout_ms = timeout_ms,
         .command_artifact_dir = ctx.command_artifact_dir,
@@ -1822,8 +1840,8 @@ fn placeRunStart(
     };
     if (comptime !host_target.is_wasm) {
         if (placed.ctx.placement == .remote) {
-            if (ctx.sandbox_policy) |sandbox| {
-                const consent = sandbox.ensureCopyConsent(arena, ctx.workspace_root, ctx.copy_consent) catch |err| switch (err) {
+            if (ctx.sandbox_policy) |policy_ptr| {
+                const consent = policy_ptr.ensureCopyConsent(arena, ctx.workspace_root, ctx.copy_consent) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Cancelled, error.TerminalHungUp => return error.Cancelled,
                 };
@@ -1837,8 +1855,14 @@ fn placeRunStart(
                     },
                     .allowed => {},
                 }
+                if ((try sandbox_mod.readLink(arena, policy_ptr.fxHome())) == null) {
+                    const msg = try sandbox_mod.unlinkedAgentMessage(arena, policy_ptr.fxHome());
+                    tool_admission.traceRefusal("sandbox_unlinked", msg);
+                    return .{ .refused = .{ .failure = try ctx.allocator.dupe(u8, msg) } };
+                }
+            } else {
+                return .{ .refused = try placementFailure(ctx, error.RemoteRunnerUnavailable) };
             }
-            return .{ .refused = try placementFailure(ctx, error.RemoteRunnerUnavailable) };
         }
     }
     return .{ .placed = placed };

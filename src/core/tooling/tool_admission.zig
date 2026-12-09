@@ -34,6 +34,7 @@ const tool_dispatch = @import("tool_dispatch.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const sandbox_policy = @import("../runner/runner.zig");
+const sandbox_mod = if (host_target.is_wasm) struct {} else @import("../sandbox/sandbox.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
 else
@@ -3131,7 +3132,7 @@ pub const PlaceError = sandbox_policy.PlaceError;
 /// Every refusal fx gives a shell run before it starts begins with this text.
 pub const refusal_prefix = "fx did not run this command: ";
 /// A remote run needs the sandbox. This build does not have it yet (PR 3 of the series).
-pub const remote_not_in_build_text = refusal_prefix ++ "remote runs are not in this build yet.";
+pub const remote_host_unavailable_text = refusal_prefix ++ "this host does not run remote sandbox commands.";
 const tty_sandbox_reason = "a tty=true command cannot run in a sandbox. Run it without tty, or change the rule in ~/.fx/sandbox/config.json.";
 
 /// The refusal for a placed run whose approved placement changed before it started.
@@ -3213,7 +3214,12 @@ pub fn shellRunRefusalTexts(
     }
     return switch (try active.ensureCopyConsent(arena, workspace_root, consent_ctx)) {
         .refused => |texts| texts,
-        .allowed => .{ .model = try arena.dupe(u8, remote_not_in_build_text) },
+        .allowed => blk: {
+            if ((try sandbox_mod.readLink(arena, active.fxHome())) == null) {
+                break :blk .{ .model = try sandbox_mod.unlinkedAgentMessage(arena, active.fxHome()) };
+            }
+            break :blk null;
+        },
     };
 }
 
@@ -3223,7 +3229,7 @@ pub fn shellRunRefusalTexts(
 /// that cannot be placed gets that reason.
 pub fn placeErrorText(
     arena: Allocator,
-    sandbox: *const sandbox_policy.Policy,
+    sandbox_pol: *const sandbox_policy.Policy,
     err: sandbox_policy.PlaceError,
     tty: bool,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
@@ -3232,11 +3238,11 @@ pub fn placeErrorText(
         error.SandboxConfigInvalid => return try model_context_encoding.formatModelAndDisplay(
             arena,
             "{s}{f}{s}",
-            .{ refusal_prefix, model_context_encoding.scalar(sandbox.message()), invalid_config_suffix },
+            .{ refusal_prefix, model_context_encoding.scalar(sandbox_pol.message()), invalid_config_suffix },
         ),
         error.RemoteRunnerUnavailable => {
             if (tty) return .{ .model = try arena.dupe(u8, refusal_prefix ++ tty_sandbox_reason) };
-            return .{ .model = try arena.dupe(u8, remote_not_in_build_text) };
+            return .{ .model = try arena.dupe(u8, remote_host_unavailable_text) };
         },
     }
 }
@@ -3363,6 +3369,7 @@ fn explicitTtyShell(
 /// match it. The placement is the outermost prefix.
 fn commandStateIdentity(
     arena: Allocator,
+    sandbox_pol: ?*const sandbox_policy.Policy,
     command: command_admission.CommandContext,
 ) ![]const u8 {
     const identity = switch (command.execution_mode) {
@@ -3377,17 +3384,24 @@ fn commandStateIdentity(
     return command_environment.placementPermissionCommandIdentity(
         arena,
         command.placement,
-        placementDestination(command),
+        try placementDestination(arena, sandbox_pol, command),
         identity,
     );
 }
 
-/// The project a placed command's grant names. This build admits no remote run,
-/// so no project exists yet, and the empty project is never shown. PR 3 of the
-/// series names the project here.
-fn placementDestination(command: command_admission.CommandContext) command_environment.Destination {
-    _ = command;
-    return .{ .project = "" };
+/// The team and project (`<orgId>/<projectId>`) a placed command's grant names,
+/// read from `~/.fx/sandbox/vercel/.vercel/project.json`. Changing the linked
+/// team or project changes this destination and resets remote "always" grants.
+fn placementDestination(
+    arena: Allocator,
+    sandbox_pol: ?*const sandbox_policy.Policy,
+    command: command_admission.CommandContext,
+) Allocator.Error!command_environment.Destination {
+    if (comptime host_target.is_wasm) return .{ .project = "" };
+    if (command.placement == .local) return .{ .project = "" };
+    const active = sandbox_pol orelse return .{ .project = "" };
+    const dest = try sandbox_mod.readLinkDestination(arena, active.fxHome());
+    return .{ .project = dest };
 }
 
 pub fn permissionStateKeyForCall(
@@ -3400,7 +3414,7 @@ pub fn permissionStateKeyForCall(
     }
     if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
         const command = try runCommandContext(input, arena, call);
-        const command_identity = try commandStateIdentity(arena, command);
+        const command_identity = try commandStateIdentity(arena, input.sandbox_policy, command);
         return session_permission_state.commandKeyV2(
             arena,
             command_identity,
@@ -3430,6 +3444,7 @@ pub fn permissionStateKeyForCall(
 
 fn commandPermissionIdentityForContext(
     arena: Allocator,
+    sandbox_pol: ?*const sandbox_policy.Policy,
     command: command_admission.CommandContext,
 ) ![]const u8 {
     const identity = switch (command.execution_mode) {
@@ -3450,7 +3465,7 @@ fn commandPermissionIdentityForContext(
     return command_environment.placementPermissionCommandIdentity(
         arena,
         command.placement,
-        placementDestination(command),
+        try placementDestination(arena, sandbox_pol, command),
         identity,
     );
 }
@@ -3872,6 +3887,7 @@ fn commandPermissionTarget(
     const context = try runCommandContext(input, arena, call);
     const identity = try commandPermissionIdentityForContext(
         arena,
+        input.sandbox_policy,
         context,
     );
     return arena.print(
@@ -11155,7 +11171,7 @@ test "copy_consent_admission covered worktree ends in PR 1 refusal without askin
 
     const outcome = try requestPermissionOutcome(input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .ask, &.{});
     const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
-    try std.testing.expectEqualStrings(remote_not_in_build_text, text);
+    try std.testing.expect(std.mem.find(u8, text, "vercel link") != null);
     try std.testing.expectEqual(@as(usize, 0), fake_asker.calls);
 }
 
@@ -11210,15 +11226,69 @@ test "copy_consent_admission full-access still requires copy consent and asks th
     try std.testing.expect(std.mem.find(u8, refused_text, repo) != null);
     try std.testing.expect(std.mem.find(u8, refused_text, "cannot ask here") != null);
 
-    // With asker, full-access asks; Yes writes copy and then hits PR 1 refusal.
+    // With asker, full-access asks; Yes writes copy and then hits unlinked setup refusal.
     var fake_asker: TestCopyAsker = .{ .reply = .yes };
     var ask_input = no_asker_input;
     ask_input.copy_consent = .{ .asker = fake_asker.asker(), .session_key = "s1", .turn_id = 1 };
     const allowed = try requestPermissionOutcome(ask_input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .yolo, &.{});
     const allowed_text = allowed.tool_failure orelse return error.TestExpectedRefusal;
     try std.testing.expectEqual(@as(usize, 1), fake_asker.calls);
-    try std.testing.expectEqualStrings(remote_not_in_build_text, allowed_text);
+    try std.testing.expect(std.mem.find(u8, allowed_text, "vercel link") != null);
     try std.testing.expect((try policy.coversWorktree(arena, repo)).covered);
+}
+
+test "changing linked Vercel team or project changes remote grant identity and resets always grants" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const cfg = try arena.print("{{\"copy\":[\"{s}\"]}}", .{repo});
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, cfg);
+    defer policy.destroy();
+
+    const dot_vercel = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "vercel", ".vercel" });
+    try std.Io.Dir.cwd().createDirPath(zio, dot_vercel);
+    const proj_file = try std.Io.Dir.path.join(arena, &.{ dot_vercel, "project.json" });
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_1\",\"projectId\":\"prj_1\",\"projectName\":\"fx-sandbox\"}");
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = repo;
+    input.sandbox_policy = policy;
+
+    const call = try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\"");
+    const target_team1 = try permissionTargetForCall(input, arena, call);
+    try std.testing.expect(std.mem.find(u8, target_team1, "team_1%2fprj_1") != null);
+
+    // Grant "always" for team_1/prj_1.
+    const grants = [_]PermissionGrant{.{
+        .tool_name = "shell",
+        .target = target_team1,
+    }};
+
+    // Same team+project matches grant -> admitted without prompting.
+    const same = try requestPermissionOutcome(input, arena, call, .ask, &grants);
+    try std.testing.expectEqual(@as(?[]const u8, null), same.tool_failure);
+    try std.testing.expect(same.decision == .allow);
+
+    // Switching team resets the grant -> requires permission again.
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_2\",\"projectId\":\"prj_1\",\"projectName\":\"fx-sandbox\"}");
+    const changed = try requestPermissionOutcome(input, arena, call, .ask, &grants);
+    try std.testing.expectEqual(@as(?[]const u8, null), changed.tool_failure);
+    try std.testing.expect(changed.decision == .permission_required);
+
+    // Switching project also resets the grant.
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_1\",\"projectId\":\"prj_2\",\"projectName\":\"fx-sandbox\"}");
+    const changed_proj = try requestPermissionOutcome(input, arena, call, .ask, &grants);
+    try std.testing.expectEqual(@as(?[]const u8, null), changed_proj.tool_failure);
+    try std.testing.expect(changed_proj.decision == .permission_required);
 }
 
 test "copy_consent_admission subagent refuses E10 and parent_checks prompter is never called" {

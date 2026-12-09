@@ -1,0 +1,993 @@
+//! `fx sandbox run [--force] [--no-copy] [--root <dir>] [--cwd <dir>] [--env <NAME>]... -- <cmd>`
+//!
+//! Single execution path for terminals, scripts, shims, other agents, and the
+//! fx shell tool (R1.4). In PR 3, every run executes on the sandbox as it is
+//! (no file copy yet; `--force` and the changed-copy block come in PR 4).
+const std = @import("std");
+const builtin = @import("builtin");
+const builtin_commands = @import("../../builtins/commands.zig");
+const cli_flags = @import("../cli/cli_flags.zig");
+const cold_blob = @import("../shared/cold_blob.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const copy_consent = @import("../runner/copy_consent.zig");
+const sandbox_policy = @import("../runner/policy.zig");
+const link = @import("link.zig");
+const markers = @import("markers.zig");
+const state = @import("state.zig");
+const vercel = @import("vercel.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Extend the 30-minute sandbox timeout when `used_ms` is older than 10 minutes
+/// (leaving less than 20 minutes remaining) or every 5 minutes during a run.
+const pre_run_extend_age_ms: i64 = 10 * 60 * 1000;
+const heartbeat_extend_interval_ms: i64 = 5 * 60 * 1000;
+const used_ms_refresh_interval_ms: i64 = 60 * 1000;
+const default_grace_ms: i64 = 5000;
+
+pub const IoCallbacks = struct {
+    ctx: ?*anyopaque = null,
+    write_stdout: *const fn (?*anyopaque, []const u8) anyerror!void,
+    write_stderr: *const fn (?*anyopaque, []const u8) anyerror!void,
+};
+
+pub const RunArgs = struct {
+    force: bool = false,
+    no_copy: bool = false,
+    root: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
+    extra_env: []const []const u8 = &.{},
+    command: []const u8,
+};
+
+pub const ParseError = error{
+    MissingCommand,
+    MissingFlagValue,
+    UnknownFlag,
+    InvalidEnvName,
+    OutOfMemory,
+};
+
+const RunFlag = enum { force, no_copy, root, cwd, env };
+const run_flag_ids = cli_flags.idTable(RunFlag, builtin_commands.sandbox_options);
+
+/// Parses arguments after `fx sandbox run` through `cli_flags` against the
+/// single option list in `src/builtins/commands.zig`. Allocated slices live in `arena`.
+pub fn parseRunArgs(arena: Allocator, rest: []const [:0]const u8) ParseError!RunArgs {
+    var sep_index: ?usize = null;
+    for (rest, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--")) {
+            sep_index = i;
+            break;
+        }
+    }
+    const start = (sep_index orelse return error.MissingCommand) + 1;
+    if (start >= rest.len) return error.MissingCommand;
+
+    var force = false;
+    var no_copy = false;
+    var root: ?[]const u8 = null;
+    var cwd: ?[]const u8 = null;
+    var env_list: std.ArrayList([]const u8) = .empty;
+
+    var parser: cli_flags.Parser = .init(builtin_commands.sandbox_options, rest[0..sep_index.?]);
+    while (parser.next() catch return error.UnknownFlag) |item| switch (item) {
+        .positional => return error.UnknownFlag,
+        .option => |match| switch (run_flag_ids[match.index].?) {
+            .force => force = true,
+            .no_copy => no_copy = true,
+            .root => {
+                const val = match.value orelse return error.MissingFlagValue;
+                if (val.len == 0) return error.MissingFlagValue;
+                root = val;
+            },
+            .cwd => {
+                const val = match.value orelse return error.MissingFlagValue;
+                if (val.len == 0) return error.MissingFlagValue;
+                cwd = val;
+            },
+            .env => {
+                const name = match.value orelse return error.MissingFlagValue;
+                if (!vercel.isValidEnvName(name)) return error.InvalidEnvName;
+                try env_list.append(arena, name);
+            },
+        },
+    };
+
+    const cmd_words = rest[start..];
+    const command = try formatCommandWords(arena, cmd_words);
+    if (std.mem.trim(u8, command, " \t\r\n").len == 0) return error.MissingCommand;
+
+    return .{
+        .force = force,
+        .no_copy = no_copy,
+        .root = root,
+        .cwd = cwd,
+        .extra_env = try env_list.toOwnedSlice(arena),
+        .command = command,
+    };
+}
+
+/// Converts argv words after `--` into the shell command string.
+/// A single word is already a shell command string (e.g. `fx sandbox run -- "echo hi; exit 7"`).
+/// Multiple words are POSIX single-quoted so `fx sandbox run -- zig build test` and
+/// `fx sandbox run -- echo "a b"` preserve exact argument boundaries.
+fn formatCommandWords(arena: Allocator, words: []const [:0]const u8) Allocator.Error![]const u8 {
+    if (words.len == 1) return try arena.dupe(u8, words[0]);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    for (words, 0..) |word, idx| {
+        if (idx > 0) w.writeByte(' ') catch return error.OutOfMemory;
+        writePosixSingleQuoted(w, word) catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice();
+}
+
+pub fn writePosixSingleQuoted(w: *std.Io.Writer, text: []const u8) !void {
+    try w.writeByte('\'');
+    for (text) |byte| {
+        if (byte == '\'') {
+            try w.writeAll("'\"'\"'");
+        } else {
+            try w.writeByte(byte);
+        }
+    }
+    try w.writeByte('\'');
+}
+
+/// Self-pipe + atomic flag so SIGTERM/SIGINT wakes `poll(2)` immediately.
+var g_stop_requested: std.atomic.Value(bool) = .init(false);
+var g_signal_pipe_write_fd: std.atomic.Value(std.posix.fd_t) = .init(-1);
+
+fn stopSignalHandler(_: std.posix.SIG) callconv(.c) void {
+    g_stop_requested.store(true, .release);
+    const fd = g_signal_pipe_write_fd.load(.acquire);
+    if (fd >= 0) {
+        const byte = [1]u8{'s'};
+        _ = std.c.write(fd, &byte, 1);
+    }
+}
+
+const SignalGuard = struct {
+    pipe_fds: [2]std.posix.fd_t = .{ -1, -1 },
+    prev_term: std.posix.Sigaction = undefined,
+    prev_int: std.posix.Sigaction = undefined,
+    installed: bool = false,
+
+    fn install() SignalGuard {
+        var guard: SignalGuard = .{};
+        if (comptime builtin.target.os.tag == .wasi or builtin.is_test) return guard;
+        var fds: [2]std.c.fd_t = .{ -1, -1 };
+        if (std.c.pipe(&fds) != 0) return guard;
+        setNonBlocking(fds[0]);
+        setNonBlocking(fds[1]);
+        guard.pipe_fds = fds;
+        g_stop_requested.store(false, .release);
+        g_signal_pipe_write_fd.store(fds[1], .release);
+
+        const act: std.posix.Sigaction = .{
+            .handler = .{ .handler = stopSignalHandler },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(.TERM, &act, &guard.prev_term);
+        std.posix.sigaction(.INT, &act, &guard.prev_int);
+        guard.installed = true;
+        return guard;
+    }
+
+    fn uninstall(self: *SignalGuard) void {
+        if (!self.installed) return;
+        std.posix.sigaction(.TERM, &self.prev_term, null);
+        std.posix.sigaction(.INT, &self.prev_int, null);
+        g_signal_pipe_write_fd.store(-1, .release);
+        if (self.pipe_fds[0] >= 0) _ = std.c.close(self.pipe_fds[0]);
+        if (self.pipe_fds[1] >= 0) _ = std.c.close(self.pipe_fds[1]);
+        self.installed = false;
+    }
+};
+
+fn setNonBlocking(fd: std.posix.fd_t) void {
+    const flags = std.c.fcntl(fd, std.c.F.GETFL);
+    if (flags < 0) return;
+    const nonblock: c_int = @intCast(@as(usize, 1) << @bitOffsetOf(std.posix.O, "NONBLOCK"));
+    _ = std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock);
+}
+
+const ForwardSink = struct {
+    callbacks: IoCallbacks,
+    is_stdout: bool,
+
+    pub fn writeAll(self: *const ForwardSink, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        if (self.is_stdout) {
+            try self.callbacks.write_stdout(self.callbacks.ctx, bytes);
+        } else {
+            try self.callbacks.write_stderr(self.callbacks.ctx, bytes);
+        }
+    }
+
+    pub fn writeByte(self: *const ForwardSink, byte: u8) !void {
+        const buf = [1]u8{byte};
+        try self.writeAll(&buf);
+    }
+};
+
+fn writeErr(cb: IoCallbacks, text: []const u8) void {
+    cb.write_stderr(cb.ctx, text) catch {};
+}
+
+fn writeErrFmt(arena: Allocator, cb: IoCallbacks, comptime fmt: []const u8, args: anytype) void {
+    const text = arena.print(fmt, args) catch return;
+    writeErr(cb, text);
+}
+
+/// Interactive terminal Yes/No asker for `fx sandbox run` when run directly by a
+/// person in a TTY on a folder not yet listed in `~/.fx/sandbox/config.json`.
+const TtyCopyAsker = struct {
+    callbacks: IoCallbacks,
+
+    fn asker(self: *TtyCopyAsker) copy_consent.Asker {
+        return .{ .context = self, .ask_fn = askFn };
+    }
+
+    fn askFn(ctx: *anyopaque, question: copy_consent.Question) copy_consent.Answer {
+        const self: *TtyCopyAsker = @ptrCast(@alignCast(ctx));
+        const zio = io_mod.getIo();
+        const stdin = std.Io.File.stdin();
+        const is_tty = stdin.isTty(zio) catch false;
+        if (!is_tty) return .unavailable;
+
+        var buf: [512]u8 = undefined;
+        const prompt = std.mem.print(
+            &buf,
+            "fx: {s}\n  {s} [y/N]: ",
+            .{ question.prompt, question.explanation },
+        ) catch return .unavailable;
+        self.callbacks.write_stderr(self.callbacks.ctx, prompt) catch return .unavailable;
+
+        var line: [64]u8 = undefined;
+        var pos: usize = 0;
+        while (pos < line.len) {
+            var byte: [1]u8 = undefined;
+            const n = std.c.read(stdin.handle, &byte, 1);
+            if (n <= 0) {
+                if (pos == 0) return .hung_up;
+                break;
+            }
+            if (byte[0] == '\n' or byte[0] == '\r') break;
+            line[pos] = byte[0];
+            pos += 1;
+        }
+        const trimmed = std.mem.trim(u8, line[0..pos], " \t");
+        if (std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes")) {
+            return .yes;
+        }
+        return .no;
+    }
+};
+
+/// Executes `fx sandbox run` end-to-end and returns the process exit code.
+pub fn execute(
+    alloc: Allocator,
+    fx_home: []const u8,
+    home: []const u8,
+    sandbox_execution_enabled: bool,
+    rest: []const [:0]const u8,
+    cb: IoCallbacks,
+) !u8 {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Always delete any leftover `.env.local` on every `fx sandbox` command.
+    link.deleteEnvLocal(fx_home);
+
+    const args = parseRunArgs(arena, rest) catch |err| {
+        const detail = switch (err) {
+            error.MissingCommand => "missing command after --",
+            error.MissingFlagValue => "flag requires a value",
+            error.UnknownFlag => "unknown flag or argument before --",
+            error.InvalidEnvName => "invalid or forbidden --env variable name",
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        writeErrFmt(
+            arena,
+            cb,
+            "fx sandbox run: {s}\nusage: fx sandbox run [--force] [--no-copy] [--root <dir>] [--cwd <dir>] [--env <NAME>]... -- <command>\n",
+            .{detail},
+        );
+        return 2;
+    };
+
+    if (!sandbox_execution_enabled) {
+        writeErr(
+            cb,
+            "fx: sandbox execution is experimental; enable it with: fx config set experimental.sandbox_execution true\n",
+        );
+        return 125;
+    }
+
+    const owner_env = io_mod.getenv("FX_SANDBOX_OWNER");
+    const is_agent = owner_env != null and owner_env.?.len > 0;
+    const owner = state.resolveOwner(owner_env);
+
+    // Link check BEFORE any sandbox CLI call (`ProviderRun.tla` NoCallWithoutLink).
+    const link_info = (try link.readLink(arena, fx_home)) orelse {
+        const msg = if (is_agent)
+            try link.unlinkedAgentMessage(arena, fx_home)
+        else
+            try link.unlinkedTerminalMessage(arena, fx_home);
+        writeErr(cb, msg);
+        if (msg.len == 0 or msg[msg.len - 1] != '\n') writeErr(cb, "\n");
+        return 125;
+    };
+    _ = link_info;
+
+    // Resolve worktree root and working directory.
+    const raw_cwd = args.cwd orelse ".";
+    const real_cwd = io_mod.realpathAlloc(arena, raw_cwd) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not resolve cwd {f}: {s}\n", .{ text_utils.terminalSafe(raw_cwd), @errorName(err) });
+        return 125;
+    };
+    const raw_root = args.root orelse findWorktreeRoot(arena, real_cwd);
+    const real_root = io_mod.realpathAlloc(arena, raw_root) catch real_cwd;
+
+    // Reuse PR 2's `copy` consent check on every run (R1.4).
+    const policy = try sandbox_policy.load(alloc, fx_home, home);
+    defer policy.destroy();
+    if (policy.message().len > 0) {
+        writeErrFmt(
+            arena,
+            cb,
+            "fx: invalid sandbox config: {f}\n",
+            .{text_utils.terminalSafe(policy.message())},
+        );
+        return 125;
+    }
+
+    var tty_asker = TtyCopyAsker{ .callbacks = cb };
+    const stdin_tty = if (!is_agent and !builtin.is_test)
+        (std.Io.File.stdin().isTty(io_mod.getIo()) catch false)
+    else
+        false;
+    const consent_outcome = policy.ensureCopyConsent(arena, real_root, .{
+        .asker = if (stdin_tty) tty_asker.asker() else null,
+        .is_subagent = false,
+        .session_key = owner,
+        .turn_id = 1,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Cancelled, error.TerminalHungUp => return 143,
+    };
+    switch (consent_outcome) {
+        .allowed => {},
+        .refused => |texts| {
+            writeErr(cb, texts.display orelse texts.model);
+            writeErr(cb, "\n");
+            return 125;
+        },
+    }
+
+    if (args.force) {
+        writeErr(
+            cb,
+            "fx: PR 3 runs on the sandbox as it is (no copy yet); --force and the changed-copy block come in PR 4.\n",
+        );
+    }
+
+    // Build combined env var allowlist from config `env` + CLI `--env`.
+    var env_names: std.ArrayList([]const u8) = .empty;
+    for (policy.envNames()) |name| {
+        if (vercel.isValidEnvName(name)) try env_names.append(arena, name);
+    }
+    for (args.extra_env) |name| {
+        if (vercel.isValidEnvName(name)) try env_names.append(arena, name);
+    }
+
+    const grace_ms: i64 = @intCast(policy.graceMs());
+    const vcpus: ?u8 = policy.vcpus();
+    const vercel_dir = try link.vercelDirPath(arena, fx_home);
+
+    const host_id = state.ensureHostId(alloc, fx_home) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not initialize sandbox host-id: {s}\n", .{@errorName(err)});
+        return 125;
+    };
+    const key = state.computeStateKey(&host_id, owner, real_root);
+    const box_name_arr = state.computeBoxName(key);
+    const box_name: []const u8 = &box_name_arr;
+
+    const helper_script = cold_blob.sandbox_helper.slice(0);
+    const helper_sha_arr = state.helperSha12(helper_script);
+    const helper_sha: []const u8 = &helper_sha_arr;
+    const remote_helper_path = try arena.print("/tmp/fx-sandbox/helper-{s}.sh", .{helper_sha});
+
+    var state_dir = state.openStateDir(fx_home, &key) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not open sandbox state directory: {s}\n", .{@errorName(err)});
+        return 125;
+    };
+    defer state_dir.close();
+
+    var sig_guard = SignalGuard.install();
+    defer sig_guard.uninstall();
+
+    // Acquire shared lock first for the fast warm path; upgrade to exclusive only
+    // when creating/recreating the box or uploading the helper.
+    var lock = state.StateLock.acquire(&state_dir, false) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not acquire sandbox lock: {s}\n", .{@errorName(err)});
+        return 125;
+    };
+    defer lock.release();
+
+    if (g_stop_requested.load(.acquire)) return 143;
+
+    var existing_box = try state.readBoxRecord(arena, &state_dir);
+    const needs_create = existing_box == null;
+    const needs_helper = if (existing_box) |b| !std.mem.eql(u8, b.helper_sha, helper_sha) else true;
+
+    if (needs_create or needs_helper) {
+        try lock.switchMode(true);
+        if (g_stop_requested.load(.acquire)) return 143;
+        // Re-read after taking exclusive lock in case a sibling prepared it.
+        existing_box = try state.readBoxRecord(arena, &state_dir);
+        if (existing_box == null) {
+            if (!try prepareFreshBox(alloc, arena, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                return if (g_stop_requested.load(.acquire)) 143 else 125;
+            }
+            existing_box = try state.readBoxRecord(arena, &state_dir);
+        } else if (!std.mem.eql(u8, existing_box.?.helper_sha, helper_sha)) {
+            if (!try uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
+                return if (g_stop_requested.load(.acquire)) 143 else 125;
+            }
+            var updated = existing_box.?;
+            updated.helper_sha = helper_sha;
+            updated.used_ms = io_mod.milliTimestamp();
+            state.writeBoxRecord(alloc, &state_dir, updated) catch {};
+            existing_box = updated;
+        }
+        try lock.switchMode(false);
+    }
+
+    if (g_stop_requested.load(.acquire)) return 143;
+
+    // Extend before run only when less than ~20 minutes remain on the 30-minute timeout.
+    const now_ms = io_mod.milliTimestamp();
+    if (existing_box) |b| {
+        if (now_ms - b.used_ms >= pre_run_extend_age_ms) {
+            extendSandboxBestEffort(alloc, arena, vercel_dir, box_name);
+        }
+    }
+
+    // Attempt warm exec; if sandbox expired/stopped or helper disappeared BEFORE
+    // start marker, recreate once and retry (never after start marker, R3.3).
+    var retried = false;
+    while (true) {
+        if (g_stop_requested.load(.acquire)) return 143;
+
+        const nonce_arr = state.generateNonce();
+        const nonce: []const u8 = &nonce_arr;
+        const exec_res = try runSingleExec(
+            alloc,
+            arena,
+            vercel_dir,
+            box_name,
+            env_names.items,
+            remote_helper_path,
+            nonce,
+            real_cwd,
+            args.command,
+            grace_ms,
+            sig_guard.pipe_fds[0],
+            cb,
+        );
+
+        switch (exec_res) {
+            .exited => |code| {
+                const done_ms = io_mod.milliTimestamp();
+                if (existing_box) |b| {
+                    if (done_ms - b.used_ms >= used_ms_refresh_interval_ms) {
+                        var updated = b;
+                        updated.used_ms = done_ms;
+                        state.writeBoxRecord(alloc, &state_dir, updated) catch {};
+                    }
+                }
+                return code;
+            },
+            .stopped => return 143,
+            .unknown => |reason| {
+                switch (reason) {
+                    .stream_lost => writeErr(
+                        cb,
+                        "fx: the connection to the sandbox ended before the command did, so its exit code is unknown. fx stopped what was left of it.\n",
+                    ),
+                    .kill_failed => writeErr(
+                        cb,
+                        "fx: fx could not stop the command in the sandbox; it may run there until the sandbox ends (at most 60 minutes).\n",
+                    ),
+                }
+                return 255;
+            },
+            .not_run => |info| {
+                if (!retried and (info.cli_kind == .not_found_or_stopped or info.cli_kind == .helper_missing)) {
+                    retried = true;
+                    try lock.switchMode(true);
+                    if (g_stop_requested.load(.acquire)) return 143;
+                    if (info.cli_kind == .not_found_or_stopped) {
+                        removeSandboxBestEffort(alloc, arena, vercel_dir, box_name);
+                        if (!try prepareFreshBox(alloc, arena, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                            return if (g_stop_requested.load(.acquire)) 143 else 125;
+                        }
+                    } else {
+                        if (!try uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
+                            return if (g_stop_requested.load(.acquire)) 143 else 125;
+                        }
+                    }
+                    existing_box = try state.readBoxRecord(arena, &state_dir);
+                    try lock.switchMode(false);
+                    continue;
+                }
+                reportNotRun(arena, cb, info);
+                return 125;
+            },
+        }
+    }
+}
+
+const NotRunInfo = struct {
+    reason: markers.NotRunReason,
+    cli_kind: markers.CliErrorKind,
+    detail: []const u8,
+    vercel_missing: bool = false,
+};
+
+const ExecResult = union(enum) {
+    exited: u8,
+    stopped,
+    unknown: markers.UnknownReason,
+    not_run: NotRunInfo,
+};
+
+fn reportNotRun(arena: Allocator, cb: IoCallbacks, info: NotRunInfo) void {
+    if (info.vercel_missing) {
+        writeErr(
+            cb,
+            "fx: the Vercel CLI (vercel) is not on PATH, so the command did not run. Install it, then sign in with vercel login.\n",
+        );
+        return;
+    }
+    if (info.reason == .stale) {
+        writeErr(
+            cb,
+            "fx: the sandbox copy changed while this run waited, so the command did not run. Run it again.\n",
+        );
+        return;
+    }
+    if (info.detail.len > 0) {
+        writeErrFmt(
+            arena,
+            cb,
+            "fx: sandbox exec failed, so the command did not run: {f}\n",
+            .{text_utils.terminalSafe(info.detail)},
+        );
+    } else {
+        writeErr(cb, "fx: sandbox exec failed, so the command did not run.\n");
+    }
+    if (info.cli_kind == .unauthorized) {
+        writeErr(
+            cb,
+            "fx: sign in with vercel login, or link a team that you can use with vercel link --cwd ~/.fx/sandbox/vercel.\n",
+        );
+    }
+}
+
+fn findWorktreeRoot(arena: Allocator, start: []const u8) []const u8 {
+    const zio = io_mod.getIo();
+    var current = start;
+    while (current.len > 0) {
+        var dir = std.Io.Dir.openDirAbsolute(zio, current, .{}) catch return start;
+        defer dir.close(zio);
+        if (dir.access(zio, ".git", .{})) |_| {
+            return arena.dupe(u8, current) catch start;
+        } else |_| {}
+        const parent = std.Io.Dir.path.dirname(current) orelse return start;
+        if (std.mem.eql(u8, parent, current)) return start;
+        current = parent;
+    }
+    return start;
+}
+
+fn prepareFreshBox(
+    alloc: Allocator,
+    arena: Allocator,
+    state_dir: *io_mod.VerifiedDir,
+    vercel_dir: []const u8,
+    box_name: []const u8,
+    owner: []const u8,
+    real_root: []const u8,
+    vcpus: ?u8,
+    helper_script: []const u8,
+    helper_sha: []const u8,
+    remote_helper_path: []const u8,
+    cb: IoCallbacks,
+) !bool {
+    const create_argv = try vercel.createArgv(arena, vercel_dir, box_name, vcpus);
+    const create_res = vercel.runCaptured(alloc, create_argv, vercel.create_timeout_ms) catch |err| {
+        if (err == error.FileNotFound) {
+            writeErr(
+                cb,
+                "fx: the Vercel CLI (vercel) is not on PATH, so the command did not run. Install it, then sign in with vercel login.\n",
+            );
+        } else {
+            writeErrFmt(arena, cb, "fx: sandbox create failed, so the command did not run: {s}\n", .{@errorName(err)});
+        }
+        return false;
+    };
+    defer alloc.free(create_res.stdout);
+    defer alloc.free(create_res.stderr);
+
+    const exited_ok = switch (create_res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!exited_ok) {
+        const err_kind = markers.classifyCliError(create_res.stderr);
+        if (err_kind != .already_exists) {
+            const detail = firstNonEmptyLine(create_res.stderr);
+            writeErrFmt(
+                arena,
+                cb,
+                "fx: sandbox create failed, so the command did not run: {f}\n",
+                .{text_utils.terminalSafe(detail)},
+            );
+            if (err_kind == .unauthorized) {
+                writeErr(
+                    cb,
+                    "fx: sign in with vercel login, or link a team that you can use with vercel link --cwd ~/.fx/sandbox/vercel.\n",
+                );
+            }
+            return false;
+        }
+    }
+
+    if (!try uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
+        return false;
+    }
+
+    const now_ms = io_mod.milliTimestamp();
+    const kind: []const u8 = if (state.isGitWorktree(real_root)) "git" else "plain";
+    try state.writeBoxRecord(alloc, state_dir, .{
+        .name = box_name,
+        .owner = owner,
+        .root = real_root,
+        .kind = kind,
+        .created_ms = now_ms,
+        .used_ms = now_ms,
+        .helper_sha = helper_sha,
+    });
+    return true;
+}
+
+fn uploadHelper(
+    alloc: Allocator,
+    arena: Allocator,
+    vercel_dir: []const u8,
+    box_name: []const u8,
+    helper_script: []const u8,
+    remote_helper_path: []const u8,
+    cb: IoCallbacks,
+) !bool {
+    const zio = io_mod.getIo();
+    const nonce = state.generateNonce();
+    const tmp_base = io_mod.getenv("TMPDIR") orelse "/tmp";
+    const tmp_path = try arena.print("{s}/fx-sandbox-helper-{s}.sh", .{ std.mem.trimEnd(u8, tmp_base, "/"), nonce });
+
+    {
+        var file = std.Io.Dir.createFileAbsolute(zio, tmp_path, .{
+            .truncate = true,
+            .permissions = .fromMode(0o600),
+        }) catch |err| {
+            writeErrFmt(arena, cb, "fx: could not stage sandbox helper: {s}\n", .{@errorName(err)});
+            return false;
+        };
+        defer file.close(zio);
+        file.writeStreamingAll(zio, helper_script) catch |err| {
+            writeErrFmt(arena, cb, "fx: could not write sandbox helper: {s}\n", .{@errorName(err)});
+            return false;
+        };
+    }
+    defer std.Io.Dir.deleteFileAbsolute(zio, tmp_path) catch {};
+
+    const copy_argv = try vercel.copyArgv(arena, vercel_dir, tmp_path, box_name, remote_helper_path);
+    const copy_res = vercel.runCaptured(alloc, copy_argv, vercel.copy_timeout_ms) catch |err| {
+        writeErrFmt(arena, cb, "fx: sandbox helper upload failed, so the command did not run: {s}\n", .{@errorName(err)});
+        return false;
+    };
+    defer alloc.free(copy_res.stdout);
+    defer alloc.free(copy_res.stderr);
+
+    const ok = switch (copy_res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        const detail = firstNonEmptyLine(copy_res.stderr);
+        writeErrFmt(
+            arena,
+            cb,
+            "fx: sandbox helper upload failed, so the command did not run: {f}\n",
+            .{text_utils.terminalSafe(detail)},
+        );
+        return false;
+    }
+    return true;
+}
+
+fn extendSandboxBestEffort(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) void {
+    const argv = vercel.extendArgv(arena, vercel_dir, box_name) catch return;
+    const res = vercel.runCaptured(alloc, argv, vercel.extend_timeout_ms) catch return;
+    alloc.free(res.stdout);
+    alloc.free(res.stderr);
+}
+
+fn removeSandboxBestEffort(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) void {
+    const argv = vercel.removeArgv(arena, vercel_dir, box_name) catch return;
+    const res = vercel.runCaptured(alloc, argv, vercel.remove_timeout_ms) catch return;
+    alloc.free(res.stdout);
+    alloc.free(res.stderr);
+}
+
+fn runRemoteKill(
+    alloc: Allocator,
+    arena: Allocator,
+    vercel_dir: []const u8,
+    box_name: []const u8,
+    remote_helper_path: []const u8,
+    nonce: []const u8,
+    grace_ms: i64,
+) bool {
+    const kill_timeout_ms = @max(@as(i64, 1500), grace_ms - 1000);
+    const argv = vercel.execKillArgv(arena, vercel_dir, box_name, remote_helper_path, nonce) catch return false;
+    const res = vercel.runCaptured(alloc, argv, kill_timeout_ms) catch return false;
+    defer alloc.free(res.stdout);
+    defer alloc.free(res.stderr);
+    return switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+}
+
+fn runSingleExec(
+    alloc: Allocator,
+    arena: Allocator,
+    vercel_dir: []const u8,
+    box_name: []const u8,
+    env_names: []const []const u8,
+    remote_helper_path: []const u8,
+    nonce: []const u8,
+    remote_cwd: []const u8,
+    command: []const u8,
+    grace_ms: i64,
+    signal_pipe_r: std.posix.fd_t,
+    cb: IoCallbacks,
+) !ExecResult {
+    const zio = io_mod.getIo();
+    const argv = try vercel.execRunArgv(
+        arena,
+        vercel_dir,
+        box_name,
+        env_names,
+        remote_helper_path,
+        nonce,
+        remote_cwd,
+        command,
+    );
+
+    const spawned = process_group.spawn(zio, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    }, .{}) catch |err| {
+        if (err == error.FileNotFound) {
+            return .{ .not_run = .{
+                .reason = .cli_failed,
+                .cli_kind = .other,
+                .detail = "",
+                .vercel_missing = true,
+            } };
+        }
+        return .{ .not_run = .{
+            .reason = .cli_failed,
+            .cli_kind = .other,
+            .detail = @errorName(err),
+        } };
+    };
+
+    var child = spawned.child;
+    const pid = child.id.?;
+    const slot = spawned.slot;
+    var reaped = false;
+    defer if (!reaped) {
+        if (pid > 0) std.posix.kill(-pid, .KILL) catch {};
+        process_group.release(slot);
+        child.kill(zio);
+    };
+
+    var filter = markers.StreamFilter.init(nonce);
+    defer filter.deinit(alloc);
+    const stdout_sink = ForwardSink{ .callbacks = cb, .is_stdout = true };
+    const stderr_sink = ForwardSink{ .callbacks = cb, .is_stdout = false };
+
+    const stdout_fd = child.stdout.?.handle;
+    const stderr_fd = child.stderr.?.handle;
+    var stdout_open = true;
+    var stderr_open = true;
+    var read_buf: [8192]u8 = undefined;
+    var last_extend_ms = io_mod.milliTimestamp();
+
+    while (stdout_open or stderr_open) {
+        if (g_stop_requested.load(.acquire)) break;
+
+        var fds: [3]std.posix.pollfd = undefined;
+        var count: usize = 0;
+        var stdout_idx: ?usize = null;
+        var stderr_idx: ?usize = null;
+        var sig_idx: ?usize = null;
+
+        if (stdout_open) {
+            stdout_idx = count;
+            fds[count] = .{ .fd = stdout_fd, .events = std.posix.POLL.IN, .revents = 0 };
+            count += 1;
+        }
+        if (stderr_open) {
+            stderr_idx = count;
+            fds[count] = .{ .fd = stderr_fd, .events = std.posix.POLL.IN, .revents = 0 };
+            count += 1;
+        }
+        if (signal_pipe_r >= 0) {
+            sig_idx = count;
+            fds[count] = .{ .fd = signal_pipe_r, .events = std.posix.POLL.IN, .revents = 0 };
+            count += 1;
+        }
+
+        const n_ready = std.posix.poll(fds[0..count], 1000) catch break;
+
+        if (n_ready == 0) {
+            const now = io_mod.milliTimestamp();
+            if (filter.saw_start and now - last_extend_ms >= heartbeat_extend_interval_ms) {
+                last_extend_ms = now;
+                extendSandboxBestEffort(alloc, arena, vercel_dir, box_name);
+            }
+            continue;
+        }
+
+        if (sig_idx) |idx| {
+            if ((fds[idx].revents & std.posix.POLL.IN) != 0) {
+                var drain: [16]u8 = undefined;
+                _ = std.c.read(signal_pipe_r, &drain, drain.len);
+                break;
+            }
+        }
+
+        if (stdout_idx) |idx| {
+            const rev = fds[idx].revents;
+            if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                const n = std.c.read(stdout_fd, &read_buf, read_buf.len);
+                if (n > 0) {
+                    try stdout_sink.writeAll(read_buf[0..@intCast(n)]);
+                } else {
+                    stdout_open = false;
+                }
+            }
+        }
+
+        if (stderr_idx) |idx| {
+            const rev = fds[idx].revents;
+            if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                const n = std.c.read(stderr_fd, &read_buf, read_buf.len);
+                if (n > 0) {
+                    try filter.feed(alloc, read_buf[0..@intCast(n)], &stderr_sink);
+                } else {
+                    stderr_open = false;
+                }
+            }
+        }
+    }
+
+    try filter.finish(&stderr_sink);
+
+    const stop_requested = g_stop_requested.load(.acquire);
+    var kill_succeeded = false;
+
+    if (stop_requested) {
+        // Always send the remote kill exec (writes .cancel first, then kills -<pgid>)
+        // so even a late exec that has not printed fxstart yet is prevented from starting.
+        kill_succeeded = runRemoteKill(alloc, arena, vercel_dir, box_name, remote_helper_path, nonce, grace_ms);
+        if (pid > 0) std.posix.kill(-pid, .KILL) catch {};
+        process_group.release(slot);
+        child.kill(zio);
+        reaped = true;
+    } else {
+        _ = child.wait(zio) catch {};
+        if (pid > 0) std.posix.kill(-pid, .KILL) catch {};
+        process_group.release(slot);
+        reaped = true;
+
+        // If stream dropped after start marker and before exit marker, kill remote
+        // process group so nothing is left orphaned (`ProviderRun.tla` StreamLost).
+        if (filter.saw_start and !filter.saw_exit) {
+            _ = runRemoteKill(alloc, arena, vercel_dir, box_name, remote_helper_path, nonce, grace_ms);
+        }
+    }
+
+    const outcome = markers.resolveOutcome(.{
+        .exec_sent = true,
+        .stop_requested = stop_requested,
+        .kill_succeeded = kill_succeeded,
+        .saw_start = filter.saw_start,
+        .saw_exit = filter.saw_exit,
+        .exit_code = filter.exit_code,
+        .saw_cancelled = filter.saw_cancelled,
+        .saw_stale = filter.saw_stale,
+    });
+
+    return switch (outcome) {
+        .exited => |code| .{ .exited = code },
+        .stopped => .stopped,
+        .unknown => |reason| .{ .unknown = reason },
+        .not_run => |reason| .{ .not_run = .{
+            .reason = reason,
+            .cli_kind = filter.cli_error_kind,
+            .detail = try arena.dupe(u8, filter.firstCliError()),
+        } },
+    };
+}
+
+fn firstNonEmptyLine(text: []const u8) []const u8 {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r");
+        if (trimmed.len > 0) return trimmed;
+    }
+    return "";
+}
+
+test "parseRunArgs handles flags, --env validation, and command formatting" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parsed = try parseRunArgs(arena, &.{
+        "--force",
+        "--no-copy",
+        "--root",
+        "/Users/example/repo",
+        "--cwd=/Users/example/repo/sub",
+        "--env",
+        "FOO_BAR",
+        "--",
+        "zig",
+        "build",
+        "test",
+    });
+    try std.testing.expect(parsed.force);
+    try std.testing.expect(parsed.no_copy);
+    try std.testing.expectEqualStrings("/Users/example/repo", parsed.root.?);
+    try std.testing.expectEqualStrings("/Users/example/repo/sub", parsed.cwd.?);
+    try std.testing.expectEqual(@as(usize, 1), parsed.extra_env.len);
+    try std.testing.expectEqualStrings("FOO_BAR", parsed.extra_env[0]);
+    try std.testing.expectEqualStrings("'zig' 'build' 'test'", parsed.command);
+
+    const single = try parseRunArgs(arena, &.{ "--", "echo hi; exit 7" });
+    try std.testing.expectEqualStrings("echo hi; exit 7", single.command);
+
+    try std.testing.expectError(error.MissingCommand, parseRunArgs(arena, &.{}));
+    try std.testing.expectError(error.MissingCommand, parseRunArgs(arena, &.{"--"}));
+    try std.testing.expectError(error.UnknownFlag, parseRunArgs(arena, &.{ "--bogus", "--", "true" }));
+    try std.testing.expectError(error.InvalidEnvName, parseRunArgs(arena, &.{ "--env", "VERCEL_TOKEN", "--", "true" }));
+    try std.testing.expectError(error.InvalidEnvName, parseRunArgs(arena, &.{ "--env", "FOO=bar", "--", "true" }));
+}

@@ -87,6 +87,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const hook_verbs = @import("hook_verbs.zig");
+const sandbox_cli = if (build_options.libfx) struct {} else @import("../sandbox/sandbox.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const workspace_commands = @import("../workspace/workspace_commands.zig");
 const usage = @import("../../usage/usage.zig");
@@ -111,6 +112,7 @@ pub const Command = union(enum) {
     mcp: []const [:0]const u8,
     hook: []const [:0]const u8,
     mod: []const [:0]const u8,
+    sandbox: []const [:0]const u8,
     slack: []const [:0]const u8,
     models: []const [:0]const u8,
     provider: []const [:0]const u8,
@@ -1048,6 +1050,7 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
                 return .{ .session = args[1..] };
             }
             if (command_specs.matchesTopLevel(command_catalog, command, .slack)) return .{ .slack = args[1..] };
+            if (command_specs.matchesTopLevel(command_catalog, command, .sandbox)) return .{ .sandbox = args[1..] };
         },
         't' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .teams)) return .{ .teams = args[1..] };
@@ -2893,6 +2896,10 @@ fn runNonInteractiveWithDeps(
             if (comptime build_options.libfx) return .handled_failure;
             return runModVerbs(alloc, rest, deps);
         },
+        .sandbox => |rest| {
+            if (comptime build_options.libfx) return .handled_failure;
+            return runTopLevelSandbox(alloc, rest, cfg, deps);
+        },
         .models => |rest| {
             const opts = parseLocalSurfaceArgs(modelsListArgs(rest)) catch |err| {
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .models, "models", err, rest);
@@ -4212,6 +4219,70 @@ fn printHookRun(
     };
 }
 
+fn sandboxWriteStdout(ctx: ?*anyopaque, bytes: []const u8) anyerror!void {
+    const deps: *const RunDeps = @ptrCast(@alignCast(ctx.?));
+    try writeStdout(deps.*, bytes);
+}
+
+fn sandboxWriteStderr(ctx: ?*anyopaque, bytes: []const u8) anyerror!void {
+    const deps: *const RunDeps = @ptrCast(@alignCast(ctx.?));
+    try writeStderr(deps.*, bytes);
+}
+
+fn isSandboxHelpRequest(rest: []const [:0]const u8) bool {
+    if (rest.len == 1 and (std.mem.eql(u8, rest[0], "--help") or std.mem.eql(u8, rest[0], "-h"))) return true;
+    if (rest.len == 2 and std.mem.eql(u8, rest[0], "run") and
+        (std.mem.eql(u8, rest[1], "--help") or std.mem.eql(u8, rest[1], "-h")))
+    {
+        return true;
+    }
+    return false;
+}
+
+fn runTopLevelSandbox(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunResult {
+    if (comptime build_options.libfx) return .handled_failure;
+    if (isSandboxHelpRequest(rest)) {
+        const help = try command_specs.renderTopLevelCommandHelp(alloc, cfg.command_catalog, .sandbox);
+        defer alloc.free(help);
+        try writeStdout(deps, help);
+        return .handled_success;
+    }
+
+    const home = io_mod.homeDir() orelse "";
+    const fx_home_opt = try profile_paths.activeRoot(alloc, io_mod.homeDir());
+    defer if (fx_home_opt) |p| alloc.free(p);
+    const fx_home_raw = fx_home_opt orelse "";
+    const fx_home_real = if (fx_home_raw.len > 0)
+        io_mod.realpathAlloc(alloc, fx_home_raw) catch try alloc.dupe(u8, fx_home_raw)
+    else
+        try alloc.dupe(u8, "");
+    defer alloc.free(fx_home_real);
+    const fx_home = fx_home_real;
+
+    const workspace_root = io_mod.realpathAlloc(alloc, ".") catch try alloc.dupe(u8, ".");
+    defer alloc.free(workspace_root);
+    debug_trace.configureFromEnv(alloc, workspace_root);
+
+    var detailed = deps.load_hook_settings(alloc, workspace_root) catch |err| {
+        try writeStderrLine(alloc, deps, "fx sandbox: could not read settings: {s}\n", @errorName(err));
+        return .{ .handled_exit = 125 };
+    };
+    defer detailed.deinit(alloc);
+    try writeConfigDiagnostics(alloc, deps, detailed.diagnostics);
+
+    const enabled = detailed.settings.experimental_sandbox_execution orelse false;
+    var deps_copy = deps;
+    const code = try sandbox_cli.runCli(alloc, fx_home, home, enabled, rest, .{
+        .ctx = @ptrCast(&deps_copy),
+        .write_stdout = sandboxWriteStdout,
+        .write_stderr = sandboxWriteStderr,
+    });
+    return switch (code) {
+        0 => .handled_success,
+        else => .{ .handled_exit = code },
+    };
+}
+
 test "fx hook with a malformed settings file treats hooks as off, names the problem, and still lists" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4917,6 +4988,7 @@ fn parsedOptions(kind: TopLevelKind) ?command_specs.PackedOptionList {
         .usage => builtin_commands.usage_options,
         .upgrade => builtin_commands.upgrade_options,
         .workspace => builtin_commands.workspace_options,
+        .sandbox => builtin_commands.sandbox_options,
         .hook => builtin_commands.hook_parse_options,
         .config => builtin_commands.config_parse_options,
         .session => builtin_commands.session_options,

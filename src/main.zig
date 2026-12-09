@@ -5341,7 +5341,9 @@ fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
         std.mem.eql(u8, command, "usage") or
         // `add` and `update` run git, and starting a program allocates.
         std.mem.eql(u8, command, "mod") or
-        std.mem.eql(u8, command, "mods");
+        std.mem.eql(u8, command, "mods") or
+        // `fx sandbox` starts the Vercel CLI, and starting a program allocates.
+        std.mem.eql(u8, command, "sandbox");
 }
 
 test "auth and upgrade commands use early threaded io without full entry config" {

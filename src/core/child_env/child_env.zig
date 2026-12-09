@@ -32,13 +32,18 @@ pub const Identity = struct {
     /// Null when fx does not know, which leaves a program's inherited
     /// `COLORFGBG` alone.
     terminal_light: ?bool = null,
+    /// Process-stable owner identity (`fx:<pid>@<start_ms>`) exported as
+    /// `FX_SANDBOX_OWNER` so commands started by this fx process share one
+    /// sandbox per worktree.
+    sandbox_owner: ?[]const u8 = null,
 
     pub fn eql(self: Identity, other: Identity) bool {
         return optionalEql(self.session_id, other.session_id) and
             optionalEql(self.agent, other.agent) and
             optionalEql(self.parent_session_id, other.parent_session_id) and
             optionalEql(self.executable, other.executable) and
-            self.terminal_light == other.terminal_light;
+            self.terminal_light == other.terminal_light and
+            optionalEql(self.sandbox_owner, other.sandbox_owner);
     }
 
     /// A copy whose slices `alloc` owns; `free` releases it.
@@ -49,12 +54,15 @@ pub const Identity = struct {
         errdefer if (agent) |names| alloc.free(names);
         const parent_session_id = try dupeOptional(alloc, self.parent_session_id);
         errdefer if (parent_session_id) |id| alloc.free(id);
+        const executable = try dupeOptional(alloc, self.executable);
+        errdefer if (executable) |path| alloc.free(path);
         return .{
             .session_id = session_id,
             .agent = agent,
             .parent_session_id = parent_session_id,
-            .executable = try dupeOptional(alloc, self.executable),
+            .executable = executable,
             .terminal_light = self.terminal_light,
+            .sandbox_owner = try dupeOptional(alloc, self.sandbox_owner),
         };
     }
 
@@ -64,6 +72,7 @@ pub const Identity = struct {
         if (self.agent) |names| alloc.free(names);
         if (self.parent_session_id) |id| alloc.free(id);
         if (self.executable) |path| alloc.free(path);
+        if (self.sandbox_owner) |owner| alloc.free(owner);
     }
 };
 
@@ -89,10 +98,12 @@ pub const executable_name = "FX_BIN";
 /// The variable that holds `Identity.terminal_light`, as "foreground;
 /// background" palette numbers, the form vim, bat, delta, and fx read.
 pub const colorfgbg_name = "COLORFGBG";
+/// The variable that holds `Identity.sandbox_owner`.
+pub const sandbox_owner_name = "FX_SANDBOX_OWNER";
 
 /// Every variable a program of fx's agent gets, in the order a shell sets them.
 /// The values borrow from `identity`.
-pub fn variables(identity: Identity) [6]Variable {
+pub fn variables(identity: Identity) [7]Variable {
     return .{
         // Tells a program that fx's agent started it. fx reads the same name to
         // tell its own agent from another one (`hooks_host/trust.zig` `refusedForAgent`).
@@ -107,6 +118,7 @@ pub fn variables(identity: Identity) [6]Variable {
             .{ .name = colorfgbg_name, .value = if (light) "0;15" else "15;0" }
         else
             .{ .name = colorfgbg_name, .value = null, .keep_inherited = true },
+        .{ .name = sandbox_owner_name, .value = nonEmpty(identity.sandbox_owner) },
     };
 }
 

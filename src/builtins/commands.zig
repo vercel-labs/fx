@@ -501,6 +501,20 @@ const top_level_specs_src = [_]TopLevelSpec{
         .options = &mod_option_docs,
     },
     .{
+        .kind = .sandbox,
+        .token = "sandbox",
+        .usage = "sandbox run [--force] [--no-copy] -- <command>",
+        .summary = "Run commands in a Vercel Sandbox (experimental)",
+        .subcommands = &.{
+            .{ .usage = "run [--force] [--no-copy] -- <command>", .description = "Run a command in this worktree's Vercel Sandbox (no file copy yet; copy and --force arrive in a later build)" },
+        },
+        .options = &sandbox_option_docs,
+        .details = &.{
+            "Sandbox execution is experimental. Enable it with: fx config set experimental.sandbox_execution true.",
+            "Every Vercel step runs through the Vercel Sandbox CLI with --cwd ~/.fx/sandbox/vercel.",
+        },
+    },
+    .{
         .kind = .models,
         .token = "models",
         .usage = "models [ls] [--json]",
@@ -704,6 +718,7 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
         .{ .kind = .mcp, .usage = "mcp <command> ..." },
         .{ .kind = .hook, .usage = "hook <command> ..." },
         .{ .kind = .mod, .usage = "mod|mods <command> ..." },
+        .{ .kind = .sandbox, .usage = "sandbox run -- <command>" },
         .{ .kind = .slack, .usage = "slack <install|status|refresh>" },
         .{ .kind = .permissions, .usage = "permissions" },
         .{ .kind = .workspace, .usage = "workspace" },
@@ -876,6 +891,14 @@ const top_level_resources_src = [_]TopLevelResource{
     .{ .label = "Report a problem:", .value = "run `/feedback` inside fx" },
 };
 
+const sandbox_option_docs = [_]command_specs.OptionDoc{
+    .{ .flag = "--force", .description = "Overwrite a changed sandbox copy (takes effect when copy lands)" },
+    .{ .flag = "--no-copy", .description = "Run on the sandbox as it is without copying files" },
+    .{ .flag = "--root <dir>", .description = "Worktree root directory" },
+    .{ .flag = "--cwd <dir>", .description = "Working directory inside the sandbox" },
+    .{ .flag = "--env <name>", .description = "Forward an environment variable by name" },
+};
+
 const top_level_packed = command_specs.packCatalog(.{
     .specs = top_level_specs_src[0..],
     .description = "Fast, native coding agent for the terminal.",
@@ -914,6 +937,7 @@ const top_level_packed = command_specs.packCatalog(.{
     .mod_list = &mod_list_option_docs,
     .mod_show = &mod_show_option_docs,
     .mod = &mod_option_docs,
+    .sandbox = &sandbox_option_docs,
     .ask = &ask_option_docs,
     .launch_wide = &launch_wide_option_docs,
     .launch = &launch_option_docs,
@@ -949,6 +973,7 @@ pub const mod_add_options = top_level_registry.optionRange(top_level_packed.extr
 pub const mod_list_options = top_level_registry.optionRange(top_level_packed.extra.mod_list);
 pub const mod_show_options = top_level_registry.optionRange(top_level_packed.extra.mod_show);
 pub const mod_options = top_level_registry.optionRange(top_level_packed.extra.mod);
+pub const sandbox_options = top_level_registry.optionRange(top_level_packed.extra.sandbox);
 pub const ask_options = top_level_registry.optionRange(top_level_packed.extra.ask);
 pub const launch_wide_options = top_level_registry.optionRange(top_level_packed.extra.launch_wide);
 pub const launch_options = top_level_registry.optionRange(top_level_packed.extra.launch);

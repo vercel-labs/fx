@@ -21,12 +21,53 @@ pub fn foregroundResultComparisonLimit(
     return local_executor.foregroundResultComparisonLimit(route, approved_shell_limit);
 }
 
+pub const RunnerLaunch = struct {
+    run_command: []const u8,
+    termination_grace_ms: ?i64 = null,
+};
+
 pub fn prepareAuthorizedRoute(
     alloc: std.mem.Allocator,
     command_ctx: command_admission.CommandContext,
     authority: command_admission.CommandExecutionAuthority,
 ) !PreparedCommandRoute {
+    return prepareAuthorizedRouteWithLaunch(alloc, command_ctx, authority, null);
+}
+
+pub fn prepareAuthorizedRouteWithLaunch(
+    alloc: std.mem.Allocator,
+    command_ctx: command_admission.CommandContext,
+    authority: command_admission.CommandExecutionAuthority,
+    launch: ?RunnerLaunch,
+) !PreparedCommandRoute {
     if (command_ctx.target_os != builtin.target.os.tag) return error.CommandTargetMismatch;
+    if (command_ctx.placement != .local) {
+        const runner = launch orelse return error.CommandAdmissionChanged;
+        switch (authority) {
+            .direct_only => |fingerprint| {
+                if (!fingerprint.matches(command_ctx)) return error.CommandAdmissionChanged;
+                return .{ .approved_shell = .{
+                    .command_ctx = command_ctx,
+                    .reason = .dynamic_shell,
+                    .run_command = try alloc.dupe(u8, runner.run_command),
+                    .termination_grace_ms = runner.termination_grace_ms,
+                } };
+            },
+            .shell_allowed => |shell| {
+                if (!shell.fingerprint.matches(command_ctx)) {
+                    return error.CommandAuthorityContextMismatch;
+                }
+                return .{ .approved_shell = .{
+                    .command_ctx = command_ctx,
+                    .reason = .dynamic_shell,
+                    .source = shell.source,
+                    .grant_epoch = shell.grant_epoch,
+                    .run_command = try alloc.dupe(u8, runner.run_command),
+                    .termination_grace_ms = runner.termination_grace_ms,
+                } };
+            },
+        }
+    }
     return switch (authority) {
         .direct_only => |fingerprint| blk: {
             if (!fingerprint.matches(command_ctx)) return error.CommandAdmissionChanged;

@@ -435,6 +435,7 @@ test {
     _ = @import("core/runner/config.zig");
     _ = @import("core/runner/decide.zig");
     _ = @import("core/runner/policy.zig");
+    _ = @import("core/sandbox/sandbox.zig");
     _ = @import("core/session/artifact_digest.zig");
     _ = @import("core/session/cancel_marker.zig");
     _ = @import("core/session/command_replay_store.zig");

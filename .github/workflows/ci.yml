@@ -261,6 +261,9 @@ jobs:
       - name: Model-check the terminal lifecycle
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/terminal/check.sh TerminalLifecycle
 
+      - name: Model-check fx sandbox run and stop protocol
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/sandbox/check.sh
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -382,6 +385,9 @@ jobs:
 
       - name: Walk fx along the CLI hang-up model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/cli_hangup/
+
+      - name: Walk fx along the sandbox provider-run model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/sandbox/
 
   # The SDK jobs are part of this required check because Publish libfx relies
   # on them instead of rerunning the package qualification before publishing.
@@ -1825,6 +1831,7 @@ jobs:
             tests/tla/mcp_call/check.sh
             tests/tla/mods/check.sh
             tests/tla/recovery/check.sh
+            tests/tla/sandbox/check.sh
             tests/tla/sdk/check.sh
             tests/tla/session/check.sh
             tests/tla/session_title/check.sh
