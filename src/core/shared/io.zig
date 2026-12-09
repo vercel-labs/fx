@@ -1557,7 +1557,7 @@ pub fn writeFileAtomicPrivate(alloc: std.mem.Allocator, path: []const u8, text: 
 }
 
 test "a private atomic write is private from its first byte, where a plain one takes the umask's mode" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
