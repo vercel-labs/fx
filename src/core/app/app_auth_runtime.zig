@@ -1792,12 +1792,23 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Reports whether the credential actually switched, so callers that
-        /// chain further work (the inline picker's provider switch) can stop
-        /// when it did not. Failure is already explained to the user here.
-        pub fn applySourceChoice(app: *App, agent: *AppAgent, source: credentials.Source) !bool {
-            if (try rejectCredentialChangeForWaitingPrompt(app, agent)) return false;
-            if (try rejectPendingPreparation(app)) return false;
+        /// How a source choice ended, so callers that chain further work (the
+        /// inline picker's provider switch, or its sign-in for a Google plan)
+        /// go on only when that work fits. Each outcome but `switched` is
+        /// already explained to the user.
+        pub const SourceChoice = enum {
+            switched,
+            /// Waiting work refused it: a prompt that passed its credential
+            /// check, or a provider's preparation. Nothing else may change the
+            /// credential now either, a sign-in included (R4.8).
+            busy,
+            /// The credential is gone; the current one stays.
+            unavailable,
+        };
+
+        pub fn applySourceChoice(app: *App, agent: *AppAgent, source: credentials.Source) !SourceChoice {
+            if (try rejectCredentialChangeForWaitingPrompt(app, agent)) return .busy;
+            if (try rejectPendingPreparation(app)) return .busy;
             const body = try app.alloc.print(
                 "Switched credential to {s}.",
                 .{credentials.sourceLabel(source)},
@@ -1810,7 +1821,7 @@ pub fn Runtime(comptime App: type) type {
                     .tone = .warning,
                     .body = "That credential is no longer available. The current source is unchanged.",
                 }, true);
-                return false;
+                return .unavailable;
             }
 
             rememberCredentialSource(app, source);
@@ -1821,7 +1832,7 @@ pub fn Runtime(comptime App: type) type {
                 .body = body,
             }, true);
             try resumePromptAfterAuth(app, agent);
-            return true;
+            return .switched;
         }
 
         /// An explicit source choice outlives the session. Failing to persist
@@ -1859,7 +1870,9 @@ pub fn Runtime(comptime App: type) type {
                         .target = .codex,
                         .target_credential_ready = false,
                         .intent = .post_oauth,
-                        .stream_active = agent.stream.active,
+                        // A prompt that passed its credential check keeps that credential until it starts, as a
+                        // provider switch waits for it (`startProviderSwitch`).
+                        .stream_active = agent.stream.active or pendingPromptBlocksPreparation(app, agent),
                         .queued_prompts = agent.worker.queuedPromptCount(),
                     });
                     if (decision == .busy) {
@@ -1893,7 +1906,9 @@ pub fn Runtime(comptime App: type) type {
                         .target = .grok,
                         .target_credential_ready = false,
                         .intent = .post_oauth,
-                        .stream_active = agent.stream.active,
+                        // A prompt that passed its credential check keeps that credential until it starts, as a
+                        // provider switch waits for it (`startProviderSwitch`).
+                        .stream_active = agent.stream.active or pendingPromptBlocksPreparation(app, agent),
                         .queued_prompts = agent.worker.queuedPromptCount(),
                     });
                     if (decision == .busy) {
@@ -1955,7 +1970,9 @@ pub fn Runtime(comptime App: type) type {
                         .target = .google,
                         .target_credential_ready = false,
                         .intent = .post_oauth,
-                        .stream_active = agent.stream.active,
+                        // A prompt that passed its credential check keeps that credential until it starts, as a
+                        // provider switch waits for it (`startProviderSwitch`).
+                        .stream_active = agent.stream.active or pendingPromptBlocksPreparation(app, agent),
                         .queued_prompts = agent.worker.queuedPromptCount(),
                     });
                     if (decision == .busy) {
@@ -1989,7 +2006,9 @@ pub fn Runtime(comptime App: type) type {
                         .target = .google,
                         .target_credential_ready = false,
                         .intent = .post_oauth,
-                        .stream_active = agent.stream.active,
+                        // A prompt that passed its credential check keeps that credential until it starts, as a
+                        // provider switch waits for it (`startProviderSwitch`).
+                        .stream_active = agent.stream.active or pendingPromptBlocksPreparation(app, agent),
                         .queued_prompts = agent.worker.queuedPromptCount(),
                     });
                     if (decision == .busy) {
@@ -3863,6 +3882,7 @@ const BusySignInApp = struct {
     selected_model: std.ArrayList(u8) = .empty,
     auth: BusySignInAuth = .{},
     main_agent: struct {
+        submission: @import("input_submit_runtime.zig").State = .{},
         stream: struct { active: bool = false } = .{},
         worker: struct {
             queued_prompts: usize = 0,
@@ -3928,6 +3948,45 @@ test "interactive subscription sign-in rejects active and queued work before OAu
             try std.testing.expectEqual(@as(usize, 0), app.auth.start_count);
             try std.testing.expectEqual(@as(usize, 0), app.flush_count);
             try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+        }
+    }
+}
+
+test "a sign-in waits while a prompt that passed its credential check waits to start, but not for one that waits for the sign-in" {
+    const Start = enum { codex, grok, google, google_picker };
+    const Waiting = enum { admitted, queued, awaiting_auth };
+    for (std.enums.values(Waiting)) |waiting| {
+        for (std.enums.values(Start)) |start| {
+            var app: BusySignInApp = .{};
+            defer app.deinit();
+            app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+            defer app.agent().submission.pending = null;
+            switch (waiting) {
+                .admitted => {
+                    app.agent().submission.pending.?.phase = .adopted;
+                    app.agent().submission.pending.?.credential_admitted = true;
+                },
+                .queued => app.agent().submission.pending.?.phase = .queued,
+                .awaiting_auth => app.agent().submission.pending.?.phase = .awaiting_auth,
+            }
+
+            switch (start) {
+                .codex => try Runtime(BusySignInApp).beginChatGptSignIn(&app, (&app).agent()),
+                .grok => try Runtime(BusySignInApp).beginGrokSignIn(&app, (&app).agent()),
+                .google => try Runtime(BusySignInApp).beginGoogleSignIn(&app, (&app).agent()),
+                .google_picker => try Runtime(BusySignInApp).beginGoogleSignInForProviderPicker(&app, (&app).agent()),
+            }
+
+            if (waiting == .awaiting_auth) {
+                // The prompt waits for this sign-in, so the sign-in starts.
+                try std.testing.expectEqual(@as(usize, 1), app.auth.start_count);
+                try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+            } else {
+                // Its credential stays until it starts: one refusal, and no sign-in.
+                try std.testing.expectEqual(@as(usize, 0), app.auth.start_count);
+                try std.testing.expectEqual(@as(usize, 0), app.flush_count);
+                try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+            }
         }
     }
 }
@@ -4912,7 +4971,7 @@ test "VT-4 unavailable picker source preserves active source and reports unavail
     defer app.deinit();
     app.auth.select_result = null;
 
-    try std.testing.expect(!try Runtime(TestApp).applySourceChoice(&app, (&app).agent(), .stored_key));
+    try std.testing.expectEqual(Runtime(TestApp).SourceChoice.unavailable, try Runtime(TestApp).applySourceChoice(&app, (&app).agent(), .stored_key));
 
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
@@ -4931,7 +4990,7 @@ test "a source choice and /auth Automatic wait while a prompt that passed its cr
     app.agent().submission.pending.?.credential_admitted = true;
     defer app.agent().submission.pending = null;
 
-    try std.testing.expect(!try Runtime(TestApp).applySourceChoice(&app, (&app).agent(), .stored_key));
+    try std.testing.expectEqual(Runtime(TestApp).SourceChoice.busy, try Runtime(TestApp).applySourceChoice(&app, (&app).agent(), .stored_key));
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
     try std.testing.expectEqual(@as(usize, 0), app.preference_write_count);
     try std.testing.expectEqualStrings(credential_busy_message ++ "\n", app.transcript.items);
@@ -4947,7 +5006,7 @@ test "completed credential switch emits exactly one transcript line" {
     defer app.deinit();
     app.auth.select_result = true;
 
-    try std.testing.expect(try Runtime(TestApp).applySourceChoice(&app, (&app).agent(), .stored_key));
+    try std.testing.expectEqual(Runtime(TestApp).SourceChoice.switched, try Runtime(TestApp).applySourceChoice(&app, (&app).agent(), .stored_key));
 
     try std.testing.expectEqual(credentials.Source.stored_key, app.auth.active_source.?);
     try std.testing.expectEqual(@as(usize, 1), app.preference_write_count);
