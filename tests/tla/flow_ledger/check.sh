@@ -56,6 +56,7 @@ FlowLedger mutant-band-whole NoBusyFrames
 FlowLedger mutant-band-whole-stuck temporal
 FlowLedger mutant-resume-at-base ScrollbackOrdered
 FlowLedger mutant-append-past-cut ScrollbackOrdered
+FlowLedger mutant-rewrite-trusted ScrollbackOrdered
 FlowLedger mutant-distrust-written NoBusyFrames
 FlowLedger mutant-defer-forever NoBusyFrames
 FlowLedger mutant-defer-forever-cut temporal
