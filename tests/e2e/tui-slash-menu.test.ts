@@ -4880,7 +4880,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(menu.some((line) => /^\s*Token Pass\s*$/.test(line))).toBe(true);
       expect(menu.some((line) => /^\s*All Models\s*$/.test(line))).toBe(true);
       expect(row("zai/glm-5.3")).toContain("200K context");
+      expect(row("zai/glm-5.3")).not.toContain("Fast");
       expect(row("zai/glm-5.3")).not.toContain("⚡︎");
+      expect(row("deepseek/deepseek-v4.1-flash")).not.toContain("Fast");
       expect(row("deepseek/deepseek-v4.1-flash")).not.toContain("⚡︎");
       expect(row("provider/fast-model")).toContain("128K context   ⚡︎");
       expect(row("zai/glm-5.3").indexOf(" context")).toBe(row("provider/plain-model").indexOf(" context"));
@@ -5483,6 +5485,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // Fast mode.
       expect(index("deepseek/deepseek-v4.1-flash")).toBeGreaterThan(allModelsHeading);
       expect(menu[index("deepseek/deepseek-v4.1-flash")]).toContain("⚡︎");
+      expect(menu[index("zai/glm-5.3")]).not.toContain("Fast");
       expect(menu[index("zai/glm-5.3")]).not.toContain("⚡︎");
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
@@ -5825,6 +5828,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(menu.some((line) => /^\s*All Models\s*$/.test(line))).toBe(true);
       // A Token Pass model leaves Fast mode out for a team with Token Pass.
       expect(row(menu, "kimi-k3")).toContain("   1M context   128K output");
+      expect(row(menu, "kimi-k3")).not.toContain("Fast");
       expect(row(menu, "kimi-k3")).not.toContain("⚡︎");
       expect(row(menu, "kimi-k3")).not.toContain("Token Pass");
       expect(row(menu, "gpt-6.1-terra")).toContain("1.05M context   128K output   ⚡︎");
