@@ -827,6 +827,10 @@ class ScanTests(unittest.TestCase):
                     '    const name = "agent_turn_settings";\n'
                     "    return @field(app.agent().worker, name).fast_mode;\n"
                     "}\n"
+                    # A name given at comptime, as the old pattern found it.
+                    "fn byComptime(w: anytype) void {\n"
+                    '    _ = @field(w, comptime "agent_turn_settings");\n'
+                    "}\n"
                 ),
             }
         )
@@ -840,6 +844,7 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b'src/core/session/speed.zig:33:     return @field (app.agent().worker, "agent_turn_settings").fast_mode;\n', result.stderr)
         self.assertIn(b'src/core/session/speed.zig:40:         const s = @field(app.agent().worker, "agent_turn_settings");\n', result.stderr)
         self.assertIn(b"src/core/session/speed.zig:49:     return @field(app.agent().worker, name).fast_mode;\n", result.stderr)
+        self.assertIn(b'src/core/session/speed.zig:52:     _ = @field(w, comptime "agent_turn_settings");\n', result.stderr)
         for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
 
@@ -1106,6 +1111,12 @@ class SessionStoreTests(unittest.TestCase):
                     '    if (ok("switch (a)") or sink) {}\n'
                     '    _ = .{ @field(other, "foo"), "v2" };\n'
                     "}\n"
+                    # An operand behind `try`, as the old pattern found it.
+                    "fn tried(app: anytype) !void {\n"
+                    "    switch (try app.session().sink) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "}\n"
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1124,7 +1135,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
-        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59):
+        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
         # A comment, an outbound request's kind, a test, the fact a snapshot

@@ -60,10 +60,11 @@
 //!
 //! `fields` holds each @field call, in source order: the line of its first
 //! token, and the field name its second argument gives, read as `eql` reads
-//! a value: a string with its escapes decoded, or a constant bound to one,
-//! as HEX, or null for any other argument. `switches` holds each switch, in
-//! source order: the line of its first token, and the name its operand ends
-//! in once its `.*`, `.?`, and parentheses are taken off, a field's name,
+//! a value once a `comptime` before it is taken off: a string with its
+//! escapes decoded, or a constant bound to one, as HEX, or null for any other
+//! argument. `switches` holds each switch, in source order: the line of its
+//! first token, and the name its operand ends in once its `try`, `comptime`,
+//! `.*`, `.?`, and parentheses are taken off, a field's name,
 //! such as `sink` in `app.session().sink`, or a plain name, as HEX, or null
 //! for any other operand, such as a call. A call or an operand that zig fmt
 //! splits over lines, or that holds a comment, is one.
@@ -749,7 +750,7 @@ fn writeFields(gpa: Allocator, out: *Writer, source: *const Source) !void {
         if (n > 0) try out.writeByte(',');
         var buffer: [2]Ast.Node.Index = undefined;
         const params = tree.builtinCallParams(&buffer, entry[1]).?;
-        const name: ?[]const u8 = if (params.len != 2) null else switch (try source.resolve(params[1], 0)) {
+        const name: ?[]const u8 = if (params.len != 2) null else switch (try source.resolve(withoutComptime(tree, params[1]), 0)) {
             .str => |text| text,
             else => null,
         };
@@ -781,15 +782,22 @@ fn writeSwitches(gpa: Allocator, out: *Writer, source: *const Source) !void {
     try out.writeByte(']');
 }
 
-/// The name a switch's operand ends in, without its `.*`, `.?`, and
-/// parentheses: a field's name or a plain name, or null for any other
-/// operand.
+/// `node` without its parentheses and a `comptime` before it.
+fn withoutComptime(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
+    var inner = ungrouped(tree, node);
+    while (tree.nodeTag(inner) == .@"comptime") inner = ungrouped(tree, tree.nodeData(inner).node);
+    return inner;
+}
+
+/// The name a switch's operand ends in, without its `try`, `comptime`, `.*`,
+/// `.?`, and parentheses: a field's name or a plain name, or null for any
+/// other operand.
 fn operandName(source: *const Source, operand: Ast.Node.Index) Allocator.Error!?[]const u8 {
     const tree = &source.tree;
     var node = ungrouped(tree, operand);
     while (true) : (node = ungrouped(tree, node)) {
         switch (tree.nodeTag(node)) {
-            .deref => node = tree.nodeData(node).node,
+            .@"try", .@"comptime", .deref => node = tree.nodeData(node).node,
             .unwrap_optional => node = tree.nodeData(node).node_and_token[0],
             else => break,
         }

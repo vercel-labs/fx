@@ -103,10 +103,10 @@ class Facts:
     uses: tuple[tuple[int, str], ...] = ()
     starts: tuple[StartCall, ...] = ()
     # Each @field call: its line, and the field name its second argument
-    # gives as Zig decodes it, through a constant too, or None.
+    # gives as Zig decodes it, through a constant or `comptime` too, or None.
     fields: tuple[tuple[int, str | None], ...] = ()
-    # Each switch: its line, and the name its operand ends in without `.*`,
-    # `.?`, and parentheses, a field's or a plain one, or None.
+    # Each switch: its line, and the name its operand ends in without `try`,
+    # `comptime`, `.*`, `.?`, and parentheses, a field's or a plain one, or None.
     switches: tuple[tuple[int, str | None], ...] = ()
     calls: tuple[Call, ...] | None = None
     code: str | None = None
