@@ -1547,11 +1547,11 @@ const App = struct {
         // the exit prints next takes fx's own dim style.
         RenderAppRuntime.releaseAppliedThemes(self);
         // The MCP host signals its servers and waits for none
-        // (`tests/tla/mcp_host/HostLifecycle.tla` Quit). They get a moment to
-        // end on their own; the stop below kills any that is left.
+        // (`tests/tla/mcp_host/HostLifecycle.tla` Quit). The save and stop
+        // below gives them a moment to end on their own, then kills any that
+        // is left (`closer.stopEveryChild`).
         shutdown_trace.begin("mcp_servers_signal");
         self.mcp.deinitForProcessExit();
-        closer.letSignalledChildrenEnd();
         // The `/mods` jobs' commands and every other child stop here by how
         // each stops (`process_group.stopEvery`).
         shutdown_trace.begin("save_and_stop");
@@ -5937,6 +5937,8 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // `acp_server.runWithTransport` (napi_core_main.zig) and never reaches this function (R1.4, R3.9).
     // SIGTERM, SIGHUP, and SIGINT close fx: the closer saves every request in flight marked clean, then
     // stops the hook groups and ends fx by the signal (`tests/tla/recovery/HeadlessClose.tla`).
+    // Every close asks the MCP servers to end before it kills them.
+    closer.setSignalChildren(mcp_host.signalServersForExit);
     var close_signals = closer.installAll(hooks_host.exitBySignal);
     defer close_signals.restore();
     // Before the signals go back: a server that ends after fx took a close signal, even before the

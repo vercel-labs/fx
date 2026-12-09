@@ -200,6 +200,8 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             // Without the closer thread, fx still stops the hook groups and
             // ends by the signal, but saves nothing marked clean.
             const finish: closer.Finish = closeFinish;
+            // Every close asks the MCP servers to end before it kills them.
+            closer.setSignalChildren(mcp_host.signalServersForExit);
             const close_action: std.posix.Sigaction = .{
                 .handler = .{ .handler = if (closer.start(finish)) closer.handler else finish },
                 .mask = std.posix.sigemptyset(),

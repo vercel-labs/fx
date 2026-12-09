@@ -348,6 +348,30 @@ pub fn saveAndStop() usize {
 /// to find, and runs on.
 fn stopEveryProcess() void {
     close_latch.stopProcesses();
+    stopEveryChild();
+}
+
+/// The step a host sets that asks the children it owns to end, before the
+/// stop kills what is left: the MCP host's SIGTERM to its servers
+/// (`mcp_host.signalServersForExit`). Safe from any thread.
+pub const SignalChildren = *const fn () void;
+var signal_children: std.atomic.Value(?SignalChildren) = .init(null);
+
+/// Sets the host's `SignalChildren`, once, before a close can run.
+pub fn setSignalChildren(signal: SignalChildren) void {
+    signal_children.store(signal, .release);
+}
+
+/// Stops every child fx started, as every close and every cut does: the
+/// host's own signal first, such as SIGTERM to the MCP servers, a short grace
+/// for them to end, then the kill of what is left, each within the deadline
+/// (`tests/tla/mcp_host/HostLifecycle.tla` Quit, TermExit,
+/// `tests/tla/recovery/HeadlessClose.tla` StopsByKind).
+pub fn stopEveryChild() void {
+    if (signal_children.load(.acquire)) |signal| {
+        signal();
+        letSignalledChildrenEnd();
+    }
     const left = process_group.stopEvery(stopWaitMs());
     // Each command's supervisor stops it once fx is gone.
     if (left != 0) debug_trace.logf("app", "event=close_children_left count={d} reason=stop_wait_ended", .{left});
@@ -526,6 +550,7 @@ pub fn resetForTest() void {
     host_finish.store(null, .seq_cst);
     exit_finish.store(null, .seq_cst);
     exit_began.store(false, .seq_cst);
+    signal_children.store(null, .seq_cst);
     started = false;
     end_claim.store(open, .seq_cst);
     held_claims_for_test.store(0, .seq_cst);
@@ -823,4 +848,23 @@ test "every wait of an exit ends by its handover, before the cut, within the bud
     _ = close_latch.setEndDeadline(io_mod.awakeMilliTimestamp() - 1);
     // Past the deadline, the stop still gives its children their floor.
     try std.testing.expectEqual(stop_floor_ms, stopWaitMs());
+}
+
+test "a close's stop asks the host's children to end, once, before it kills what is left" {
+    resetAll();
+    defer resetAll();
+    const Signal = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        fn signal() void {
+            _ = calls.fetchAdd(1, .seq_cst);
+        }
+    };
+    Signal.calls.store(0, .seq_cst);
+    setSignalChildren(Signal.signal);
+    _ = saveAndStop();
+    try std.testing.expectEqual(@as(u32, 1), Signal.calls.load(.seq_cst));
+    // A host that set none stops its children by the kill alone.
+    resetAll();
+    _ = saveAndStop();
+    try std.testing.expectEqual(@as(u32, 1), Signal.calls.load(.seq_cst));
 }

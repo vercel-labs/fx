@@ -9,6 +9,7 @@ const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
 const closer = @import("../agent/runtime/closer.zig");
+const mcp_host = @import("../mcp_host/host.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const shared_theme = @import("../shared/theme.zig");
@@ -164,7 +165,7 @@ pub fn closeOnHangup(turn_running: bool) void {
         // one stops by how it stops, terminals included
         // (`tests/tla/process_group/ProcessGroup.tla` HangupStop,
         // `tests/tla/recovery/HeadlessClose.tla` StopsByKind).
-        _ = process_group.stopEvery(closer.stopWaitMs());
+        closer.stopEveryChild();
         return;
     }
     // The window's SIGHUP often comes with the hang-up. Only one of the two
@@ -216,6 +217,8 @@ fn installAbnormalExitHandlersWithProgress(
         progress_abnormal_exit_restore
     else
         abnormal_exit_restore;
+    // Every close and cut asks the MCP servers to end before it kills them.
+    closer.setSignalChildren(mcp_host.signalServersForExit);
     const handler: std.posix.Sigaction.handler_fn = if (closer.start(finish)) closer.handler else finish;
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = handler },
