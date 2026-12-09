@@ -146,6 +146,15 @@ pub const State = struct {
         return self.indexed or self.folder_missing;
     }
 
+    /// What the picker says when its lookup is unavailable: the file index
+    /// answers an index search, including one for a missing folder.
+    pub fn unavailableNotice(self: *const State) []const u8 {
+        return if (self.searchesIndex())
+            "Files unavailable. tab to retry; esc to dismiss."
+        else
+            "Directory unavailable. tab to retry; esc to dismiss.";
+    }
+
     /// The pending folder lookup ended with no folder: search the index instead.
     pub fn markFolderMissing(self: *State) void {
         self.directory_request = null;
@@ -330,6 +339,15 @@ test "file completion deinit restores every defined field for reuse" {
         try std.testing.expectEqualDeep(field_attrs.defaultValue(field_type).?, @field(state, field_name));
     }
     state.deinit(std.testing.allocator);
+}
+
+test "an unavailable missing-folder search says the files are unavailable" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    _ = state.reconcile(file_picker_path.query_at("@core/x", "@core/x".len).?, 1, false);
+    try std.testing.expectEqualStrings("Directory unavailable. tab to retry; esc to dismiss.", state.unavailableNotice());
+    state.markFolderMissing();
+    try std.testing.expectEqualStrings("Files unavailable. tab to retry; esc to dismiss.", state.unavailableNotice());
 }
 
 test "file completion searches the index for a missing folder only within that lookup" {
