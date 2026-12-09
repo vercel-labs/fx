@@ -1049,7 +1049,7 @@ fn writePart(r: *Records, taken: *const Snapshot, part: Part, how: Fill) !void {
         .last_shutdown => try writeLastShutdownRead(r, app_lifecycle.readLastShutdownReportIn(r.arena, taken.home)),
         .last_crash => try writeLastCrashRead(r, readLastCrashReportIn(r.arena, taken.home), taken.now_ms),
         .git => try writeGit(r, taken.workspace_root, how),
-        .settings => try writeSettings(r, taken.workspace_root),
+        .settings => try writeSettings(r, taken.home, taken.workspace_root),
         .shell => try writeShell(r, &taken.shell_view, shell_resolver.configuredLoginShellInto(try r.arena.alloc(u8, std.Io.Dir.max_path_bytes))),
         .trace_log => if (taken.trace_log_path) |path| try writeTraceLog(r, path),
     }
@@ -3145,8 +3145,10 @@ noinline fn writeGitLines(r: *Records, name: []const u8, text: ?[]const u8, max_
     }
 }
 
-fn writeSettings(r: *Records, workspace_root: []const u8) !void {
-    var paths = config_runtime.discoverPaths(r.arena, workspace_root) catch |err| {
+/// The settings under `home`, the home the snapshot took on the terminal's thread: the job's thread reads no
+/// environment.
+fn writeSettings(r: *Records, home: ?[]const u8, workspace_root: []const u8) !void {
+    var paths = config_runtime.discoverPathsFromHome(r.arena, home, workspace_root) catch |err| {
         return r.writeRecord("settings", .{ .@"error" = @errorName(err) });
     };
     defer paths.deinit(r.arena);
@@ -9779,4 +9781,26 @@ test "a trace file's delete runs though a cancel is pending, for the failed writ
     var task = try io.concurrent(deleteWhileCancelRequested, .{ io, path });
     try std.testing.expectError(error.Canceled, task.cancel(io));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "fx-trace-x.jsonl.partial", .{}));
+}
+
+test "the trace's settings come from the home its snapshot took, not the one the job's thread reads later" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "home/.fx/settings.json", .data = "{ not json" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    // The snapshot owns both; the process's own HOME is another folder.
+    var taken: Snapshot = .{ .bytes = try alloc.dupe(u8, ""), .workspace_root = workspace, .home = home };
+    defer taken.deinit(alloc);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writePart(&w.records, &taken, .settings, .crash_report);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const settings = try trace.one("settings");
+    try expectEndsWith(try testString(settings, "unreadable"), "settings.json");
 }

@@ -412,7 +412,9 @@ pub fn discoverPaths(alloc: Allocator, workspace_root: []const u8) !Paths {
     return discoverPathsWithOptionalHome(alloc, io_mod.homeDir(), workspace_root);
 }
 
-pub fn discoverPathsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Paths {
+/// `discoverPaths` with the home `home_dir`, as a thread that must not read the
+/// environment takes it; null finds no profile files.
+pub fn discoverPathsFromHome(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8) !Paths {
     return discoverPathsWithOptionalHome(alloc, home_dir, workspace_root);
 }
 
