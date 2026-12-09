@@ -3835,10 +3835,11 @@ fn writeTraceLog(r: *Records, path: []const u8) !void {
     var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch return;
     defer file.close(io_mod.getIo());
     const stat = file.stat(io_mod.getIo()) catch return;
-    const total_size: usize = @intCast(stat.size);
+    // The size is the file system's, so it stays in its own type: a `usize` of 32 bits cannot hold every size.
+    const total_size: u64 = stat.size;
     if (total_size == 0) return;
 
-    const read_size = @min(total_size, trace_tail_bytes);
+    const read_size: usize = @intCast(@min(total_size, trace_tail_bytes));
     const offset: u64 = total_size - read_size;
     const buf = try r.arena.alloc(u8, read_size);
     const n = file.readPositionalAll(io_mod.getIo(), buf, offset) catch return;
@@ -3997,14 +3998,22 @@ fn removeStalePartialTraces(dir_path: []const u8, now_ms: i64) void {
         if (entry.kind != .file) continue;
         if (!std.mem.startsWith(u8, entry.name, "fx-trace-") or !std.mem.endsWith(u8, entry.name, ".jsonl" ++ partial_trace_suffix)) continue;
         const stat = dir.statFile(io_mod.getIo(), entry.name, .{}) catch continue;
-        const modified_ms: i64 = @intCast(@divFloor(stat.mtime.nanoseconds, std.time.ns_per_ms));
-        if (now_ms - modified_ms < stale_partial_trace_age_ms) continue;
+        if (!partialTraceIsStale(stat.mtime.nanoseconds, now_ms)) continue;
         dir.deleteFile(io_mod.getIo(), entry.name) catch |err| {
             debug_trace.logf("core", "stale trace file left err={s}", .{@errorName(err)});
             continue;
         };
         debug_trace.logf("core", "stale trace file removed", .{});
     }
+}
+
+/// Whether a `.partial` trace last changed at `mtime_ns`, the file system's own time, is stale at `now_ms`. The time
+/// comes from outside fx and can be anything its type holds, so the check compares in that type, with no cast or
+/// subtraction that can fail (R3.1). A time before 1970, which no trace fx writes has, or one after the cutoff, also
+/// one in the future, keeps the file.
+fn partialTraceIsStale(mtime_ns: i96, now_ms: i64) bool {
+    const cutoff_ns = @as(i96, now_ms -| stale_partial_trace_age_ms) * std.time.ns_per_ms;
+    return mtime_ns >= 0 and mtime_ns <= cutoff_ns;
 }
 
 /// A saved crash report: its absolute path, which the caller owns and frees with
@@ -9641,4 +9650,68 @@ test "a cancelled /trace job stops while it reads a long saved crash report" {
     var trace = try read.trace();
     defer trace.deinit();
     try std.testing.expectEqualStrings("recorded", try testString(try trace.one("last_crash"), "status"));
+}
+
+test "a partial trace with a far future, far past, or future mtime is left, and an old one is still removed" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // tmpfs keeps a 64-bit tv_sec as it is, where most disk file systems clamp it, so the test runs in /dev/shm
+    // when there is one.
+    var shm = std.Io.Dir.openDirAbsolute(io, "/dev/shm", .{}) catch return error.SkipZigTest;
+    defer shm.close(io);
+    var random_bytes: [6]u8 = undefined;
+    io.random(&random_bytes);
+    const sub = std.fmt.bytesToHex(random_bytes, .lower);
+    var name_buf: [64]u8 = undefined;
+    const sub_name = try std.mem.print(&name_buf, "fx-trace-mtime-test-{s}", .{&sub});
+    shm.createDir(io, sub_name, .default_dir) catch return error.SkipZigTest;
+    defer shm.deleteTree(io, sub_name) catch {};
+    var dir = try shm.openDir(io, sub_name, .{});
+    defer dir.close(io);
+    const dir_path = try std.mem.concat(alloc, u8, &.{ "/dev/shm/", sub_name });
+    defer alloc.free(dir_path);
+
+    const now_ms = io_mod.milliTimestamp();
+    const Case = struct { name: []const u8, mtime_ns: i96, removed: bool };
+    const cases = [_]Case{
+        .{ .name = "fx-trace-far-future.jsonl.partial", .mtime_ns = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s, .removed = false },
+        .{ .name = "fx-trace-far-past.jsonl.partial", .mtime_ns = @as(i96, -10_000_000_000_000_000) * std.time.ns_per_s, .removed = false },
+        .{ .name = "fx-trace-future.jsonl.partial", .mtime_ns = @as(i96, now_ms + std.time.ms_per_day) * std.time.ns_per_ms, .removed = false },
+        .{ .name = "fx-trace-old.jsonl.partial", .mtime_ns = @as(i96, now_ms - stale_partial_trace_age_ms - 60_000) * std.time.ns_per_ms, .removed = true },
+    };
+    for (cases) |case| {
+        try dir.writeFile(io, .{ .sub_path = case.name, .data = "{" });
+        var file = try dir.openFile(io, case.name, .{ .mode = .read_write });
+        defer file.close(io);
+        const at: std.Io.Timestamp = .{ .nanoseconds = case.mtime_ns };
+        try file.setTimestamps(io, .{ .access_timestamp = .{ .new = at }, .modify_timestamp = .{ .new = at } });
+        // A file system that clamps the time does not hold the case.
+        if ((try file.stat(io)).mtime.nanoseconds != case.mtime_ns) return error.SkipZigTest;
+    }
+
+    removeStalePartialTraces(dir_path, now_ms);
+
+    for (cases) |case| {
+        const left = if (dir.access(io, case.name, .{})) |_| true else |_| false;
+        try std.testing.expectEqual(!case.removed, left);
+    }
+}
+
+test "a partial trace is stale only between 1970 and the cutoff, for any time the file system gives" {
+    const now_ms: i64 = 1_800_000_000_000;
+    const cutoff_ns = @as(i96, now_ms - stale_partial_trace_age_ms) * std.time.ns_per_ms;
+    try std.testing.expect(partialTraceIsStale(0, now_ms));
+    try std.testing.expect(partialTraceIsStale(cutoff_ns, now_ms));
+    try std.testing.expect(!partialTraceIsStale(cutoff_ns + 1, now_ms));
+    try std.testing.expect(!partialTraceIsStale(@as(i96, now_ms) * std.time.ns_per_ms, now_ms));
+    try std.testing.expect(!partialTraceIsStale(-1, now_ms));
+    for ([_]i96{ std.math.minInt(i96), @as(i96, -10_000_000_000_000_000) * std.time.ns_per_s }) |far_past| {
+        try std.testing.expect(!partialTraceIsStale(far_past, now_ms));
+    }
+    for ([_]i96{ std.math.maxInt(i96), @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s }) |far_future| {
+        try std.testing.expect(!partialTraceIsStale(far_future, now_ms));
+    }
+    // A clock at either end of its type holds the cutoff instead of overflowing.
+    try std.testing.expect(!partialTraceIsStale(0, std.math.minInt(i64)));
+    try std.testing.expect(partialTraceIsStale(std.math.maxInt(i64), std.math.maxInt(i64)));
 }
