@@ -19,7 +19,6 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const server = @import("server.zig");
 const sessions = @import("sessions.zig");
-const model_capabilities = @import("../core/config/model_capabilities.zig");
 
 const Allocator = std.mem.Allocator;
 const writeJsonStr = jsonrpc.writeJsonStr;
