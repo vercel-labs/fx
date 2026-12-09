@@ -117,8 +117,9 @@ pub const Refusal = union(enum) {
     entry: project_config.EntryProblem,
     /// The profile has a key that looks like a misspelling of its servers key.
     misspelled: project_config.MisspelledKey,
-    /// The file would then be larger than `max_read_bytes`, so fx could no
-    /// longer read it.
+    /// The file, written back, would be larger than `max_read_bytes`, so fx
+    /// could no longer read it. An edit writes the whole file indented, so
+    /// even a remove can make a compact file larger.
     too_large,
 };
 
@@ -168,6 +169,10 @@ pub fn update(alloc: Allocator, profile_path: []const u8, file: File, path: []co
             if (try misspelledIn(alloc, file, text)) |key| {
                 if (removed.url) |u| alloc.free(u);
                 return .{ .refused = .{ .misspelled = key } };
+            }
+            if (removed.text.len > max_read_bytes) {
+                if (removed.url) |u| alloc.free(u);
+                return .{ .refused = .too_large };
             }
             try write(alloc, file, path, removed.text);
             return .{ .removed = removed.url };
@@ -660,7 +665,7 @@ fn refusedEntry(updated: Updated) !project_config.EntryProblem {
     switch (updated) {
         .refused => |refusal| switch (refusal) {
             .entry => |problem| return problem,
-            .misspelled => {},
+            .misspelled, .too_large => {},
         },
         else => {},
     }
@@ -672,7 +677,7 @@ fn refusedKey(updated: Updated) !project_config.MisspelledKey {
     switch (updated) {
         .refused => |refusal| switch (refusal) {
             .misspelled => |key| return key,
-            .entry => {},
+            .entry, .too_large => {},
         },
         else => {},
     }
@@ -709,7 +714,7 @@ test "update writes what the reader loads, and a refused change writes nothing" 
     try testing.expectEqualStrings(before, after);
 }
 
-test "update edits a file of exactly max_read_bytes, and refuses an add that would make it larger" {
+test "update edits a file of exactly max_read_bytes, and refuses an edit that would make it larger" {
     const alloc = testing.allocator;
     const io = io_mod.getIo();
     var tmp = testing.tmpDir(.{});
@@ -741,6 +746,20 @@ test "update edits a file of exactly max_read_bytes, and refuses an add that wou
     const smaller = (try read(alloc, project)).?;
     defer alloc.free(smaller);
     try testing.expect(smaller.len < max_read_bytes);
+
+    // Written back indented, a compact file under the limit grows past it, so
+    // even a remove is refused and writes nothing.
+    var compact: std.ArrayList(u8) = .empty;
+    defer compact.deinit(alloc);
+    try compact.appendSlice(alloc, "{\"mcpServers\":{\"a\":{\"command\":\"x\"},\"b\":{\"command\":\"x\"}},\"pad\":[0");
+    while (compact.items.len < max_read_bytes / 2) try compact.appendSlice(alloc, ",0");
+    try compact.appendSlice(alloc, "]}");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".mcp.json", .data = compact.items });
+    const kept = try update(alloc, profile, .project, project, .{ .remove = "a" });
+    try testing.expect(kept == .refused and kept.refused == .too_large);
+    const unchanged = (try read(alloc, project)).?;
+    defer alloc.free(unchanged);
+    try testing.expectEqualStrings(compact.items, unchanged);
 }
 
 test "update never rewrites a profile whose servers key looks misspelled, and reads every key to find it" {

@@ -13726,7 +13726,7 @@ describe("cli: MCP profile", () => {
     }
   }, 30_000);
 
-  test.skipIf(platform() === "win32")("an MCP config of exactly 1 MiB is read and edited, and an add that would make it larger writes nothing", async () => {
+  test.skipIf(platform() === "win32")("an MCP config of exactly 1 MiB is read and edited, and an edit that would make it larger writes nothing", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-mcp-limit-")));
     const home = join(root, "home");
     const project = join(root, ".mcp.json");
@@ -13750,12 +13750,24 @@ describe("cli: MCP profile", () => {
       expect({ code: add.code, stdout: add.stdout, stderr: add.stderr }).toEqual({
         code: 1,
         stdout: "",
-        stderr: "Couldn't add extra to .mcp.json: it would then be over 1 MB, the most fx reads; make it smaller first.\n",
+        stderr: "Couldn't add extra to .mcp.json: written back, it would be over 1 MB, the most fx reads; make it smaller by hand first.\n",
       });
       expect(readFileSync(project, "utf8")).toBe(before);
 
       const remove = await runFx(["mcp", "remove", "--project", "theirs"], { cwd: root, env });
       expect({ code: remove.code, stdout: remove.stdout, stderr: remove.stderr }).toEqual({ code: 0, stdout: "Removed theirs from .mcp.json.\n", stderr: "" });
+
+      // fx writes an edited file back indented, so a remove can make a compact
+      // file larger; one that would pass the limit is refused, not written.
+      const compact = `{"mcpServers":{"a":{"command":"/bin/true"},"b":{"command":"/bin/true"}},"pad":[${Array(300_000).fill(0).join(",")}]}`;
+      writeFileSync(project, compact);
+      const grows = await runFx(["mcp", "remove", "--project", "a"], { cwd: root, env });
+      expect({ code: grows.code, stdout: grows.stdout, stderr: grows.stderr }).toEqual({
+        code: 1,
+        stdout: "",
+        stderr: "Couldn't remove a from .mcp.json: written back, it would be over 1 MB, the most fx reads; make it smaller by hand first.\n",
+      });
+      expect(readFileSync(project, "utf8")).toBe(compact);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
