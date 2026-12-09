@@ -902,7 +902,30 @@ describe("fx doctor MCP", () => {
     const folder = makeRoot();
     mkdirSync(join(folder.workspace, ".mcp.json"));
     const notFile = await doctor(folder, env(folder, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
-    expect(notFile.stdout).toContain("  ✗ mcp_config .mcp.json was skipped: it isn't a regular file of at most 1 MiB that fx can read, so fx loads none of its servers.\n");
+    expect(notFile.stdout).toContain("  ✗ mcp_config .mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file, so fx loads none of its servers.\n");
+
+    // A link to a good file is refused as a link, not as too big or unreadable.
+    const linked = makeRoot();
+    writeFileSync(join(linked.root, "real.json"), JSON.stringify({ mcpServers: { real: { command: "/bin/true" } } }));
+    symlinkSync(join(linked.root, "real.json"), join(linked.workspace, ".mcp.json"));
+    const link = await doctor(linked, env(linked, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
+    expect(link.stdout).toContain(".mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file, so fx loads none of its servers.\n");
+
+    // A file of exactly 1 MiB is read; one byte more is refused as too big.
+    const mib = 1024 * 1024;
+    const sized = (size: number) => {
+      const head = `{"mcpServers":{"big":{"command":"/bin/true"}},"pad":"`;
+      return head + "x".repeat(size - head.length - 2) + `"}`;
+    };
+    const atLimit = makeRoot();
+    writeFileSync(join(atLimit.workspace, ".mcp.json"), sized(mib));
+    const atLimitJson = JSON.parse((await doctor(atLimit, env(atLimit, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp", "--json"])).stdout);
+    expect(atLimitJson.mcp.servers.map((server: any) => server.name)).toEqual(["big"]);
+    expect(atLimitJson.checks.filter((check: any) => check.name === "mcp_config")).toEqual([]);
+    const overLimit = makeRoot();
+    writeFileSync(join(overLimit.workspace, ".mcp.json"), sized(mib + 1));
+    const tooBig = await doctor(overLimit, env(overLimit, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
+    expect(tooBig.stdout).toContain(".mcp.json was skipped: it is larger than 1 MiB, so fx loads none of its servers.\n");
 
     // A ~/.fx/mcp.json fx can't read stops every MCP server, so the
     // project's server is still listed, and doctor says it was not checked.

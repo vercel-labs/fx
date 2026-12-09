@@ -19,8 +19,9 @@
 \*     reads every key.
 \*   - src/builtins/mcp.zig inspectLocalConfig, which `fx status` and `fx doctor` read the files with: the reader
 \*     `fx mcp list` and the runtime use, so an entry it skips is left out and noted, and never hides another
-\*     entry or the other file's (`InspectShown`, `InspectNoted`). A profile that is not JSON fails the whole inspection,
-\*     as it stops the runtime. The inspection only reads, so it adds no state: its invariants hold in every state.
+\*     entry or the other file's (`InspectShown`, `InspectNoted`). A profile that is not JSON stops the runtime, but
+\*     the inspection still lists the project's servers beside the error, and `fx doctor mcp` says they were not
+\*     checked. The inspection only reads, so it adds no state: its invariants hold in every state.
 \*   - src/builtins/mcp.zig composeHostConfigs, and src/acp/sessions.zig appendMcpConfigs: the terminal app's host and an
 \*     ACP session that sets `_meta.fx.profileMcpServers` read the files with that reader and compose them with this
 \*     one function, so an entry the reader skips never hides a good one from either (`AcpKeepsGood`,
@@ -103,12 +104,13 @@ LoadedNames(f) ==
 SkippedNames(f) ==
     IF st[f] \in {"ok", "deep"} THEN {n \in Names : ent[f][n] # NoEntry /\ ~Loads(f, ent[f][n])} ELSE {}
 
-\* A profile that is not JSON fails the inspection, whole: no server of either file shows.
+\* A profile that is not JSON stops the terminal app's host, whole.
 InspectFailed == st["profile"] = "broken"
 
-\* The servers `fx status` and `fx doctor` list from file f, and the entries they note as skipped.
-InspectShown(f) == IF InspectFailed THEN {} ELSE LoadedNames(f)
-InspectNoted(f) == IF InspectFailed THEN {} ELSE SkippedNames(f)
+\* The servers `fx status` and `fx doctor` list from file f, and the entries they note as skipped: each file the
+\* reader can read, even beside a profile that is not JSON, so a broken profile hides no server of the project.
+InspectShown(f) == LoadedNames(f)
+InspectNoted(f) == SkippedNames(f)
 
 \* The servers a host loads from file f: the reader's, which the terminal app's host (`loadHost`) and an ACP session that
 \* asks for the profile's servers (`_meta.fx.profileMcpServers`, sessions.zig appendMcpConfigs) both read the files with,
@@ -365,14 +367,12 @@ OthersKept == last \in {"added", "removed"} => others
 \* Whatever else a file holds, every entry the reader loads shows in `fx status` and `fx doctor`, and no skipped
 \* entry does: one bad entry of the profile never hides a good one, or a server of the project.
 InspectKeepsGood ==
-    ~InspectFailed =>
-        \A f \in Files, n \in Names :
+    \A f \in Files, n \in Names :
             (st[f] \in {"ok", "deep"} /\ ent[f][n] # NoEntry /\ Loads(f, ent[f][n])) <=> n \in InspectShown(f)
 
 \* Every entry the reader skips is noted, and nothing else is: the note is how a person learns of it.
 InspectNotesSkipped ==
-    ~InspectFailed =>
-        \A f \in Files, n \in Names :
+    \A f \in Files, n \in Names :
             (st[f] \in {"ok", "deep"} /\ ent[f][n] # NoEntry /\ ~Loads(f, ent[f][n])) <=> n \in InspectNoted(f)
 
 \* An entry the reader skips never hides one it loads from an ACP session that asks for the profile's servers.

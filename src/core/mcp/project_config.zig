@@ -87,6 +87,16 @@ pub const WorkspaceDiagnosticCause = enum {
 /// The keys fx reads but doesn't act on.
 pub const IgnoredKey = enum { required, restart_limit };
 
+/// Why fx won't read a whole config file.
+pub const FileProblem = enum {
+    /// A directory, device, FIFO, socket, symbolic link, or hard link.
+    not_regular_file,
+    /// More than 1 MiB.
+    too_large,
+    /// Any other open or read error, such as no permission.
+    unreadable,
+};
+
 pub const WorkspaceEnvironmentField = enum {
     command,
     argument,
@@ -196,6 +206,8 @@ pub const WorkspaceDiagnostic = struct {
     ignored_key: ?IgnoredKey = null,
     /// The key, for `.misspelled_key`.
     misspelled: ?MisspelledKey = null,
+    /// Why fx won't read the whole file, for `.invalid_entry` with no server.
+    file_problem: ?FileProblem = null,
     cause: WorkspaceDiagnosticCause,
 
     pub fn deinit(self: *WorkspaceDiagnostic, alloc: Allocator) void {
@@ -281,7 +293,11 @@ fn wholeFileWords(diagnostic: WorkspaceDiagnostic) ?[]const u8 {
         .invalid_json => "it isn't valid JSON",
         .root_must_be_object => "it isn't a JSON object",
         .servers_must_be_object => if (diagnostic.profile) "its \"mcp\" isn't a JSON object" else "its \"mcpServers\" isn't a JSON object",
-        .invalid_entry => "it isn't a regular file of at most 1 MiB that fx can read",
+        .invalid_entry => switch (diagnostic.file_problem orelse .unreadable) {
+            .not_regular_file => "it is a directory, device, FIFO, socket, or link, not a plain file",
+            .too_large => "it is larger than 1 MiB",
+            .unreadable => "fx can't read it",
+        },
         else => null,
     };
 }
@@ -2698,7 +2714,9 @@ test "a note about a whole MCP config file names the file and why, not a server"
         .{ .diagnostic = .{ .cause = .invalid_json }, .want = ".mcp.json was skipped: it isn't valid JSON, so fx loads none of its servers." },
         .{ .diagnostic = .{ .cause = .root_must_be_object }, .want = ".mcp.json was skipped: it isn't a JSON object, so fx loads none of its servers." },
         .{ .diagnostic = .{ .cause = .servers_must_be_object }, .want = ".mcp.json was skipped: its \"mcpServers\" isn't a JSON object, so fx loads none of its servers." },
-        .{ .diagnostic = .{ .cause = .invalid_entry }, .want = ".mcp.json was skipped: it isn't a regular file of at most 1 MiB that fx can read, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .not_regular_file }, .want = ".mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .too_large }, .want = ".mcp.json was skipped: it is larger than 1 MiB, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .unreadable }, .want = ".mcp.json was skipped: fx can't read it, so fx loads none of its servers." },
     };
     for (cases) |case| {
         const rendered = try renderWorkspaceDiagnostic(alloc, case.diagnostic);

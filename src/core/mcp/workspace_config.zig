@@ -7,9 +7,10 @@ const max_config_bytes: usize = 1024 * 1024;
 
 /// The workspace's `.mcp.json` bytes: a regular file of at most 1 MiB, never
 /// through a symlink or a hard link, so a FIFO or a device in a cloned repo
-/// can't block the read. Null when there is none, and
-/// `error.UnreadableConfig` when it exists but fx won't read it. Caller owns
-/// the bytes.
+/// can't block the read. Null when there is none. When it exists but fx
+/// won't read it, `error.ConfigNotRegularFile` for a file of another kind or a
+/// link, `error.ConfigTooLarge` for more than 1 MiB, and
+/// `error.UnreadableConfig` for any other error. Caller owns the bytes.
 pub fn readFile(alloc: std.mem.Allocator, workspace_root: []const u8) !?[]u8 {
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), workspace_root, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return null,
@@ -18,13 +19,17 @@ pub fn readFile(alloc: std.mem.Allocator, workspace_root: []const u8) !?[]u8 {
     defer dir.close(io_mod.getIo());
     var file = io_mod.openExistingRegularFile(dir, ".mcp.json", .read_only) catch |err| switch (err) {
         error.FileNotFound => return null,
+        error.DurablePathUnsafe, error.IsDir => return error.ConfigNotRegularFile,
         else => return error.UnreadableConfig,
     };
     defer file.close(io_mod.getIo());
     const stat = try file.stat(io_mod.getIo());
-    if (stat.size > max_config_bytes) return error.UnreadableConfig;
-    return io_mod.readFileToEnd(alloc, &file, max_config_bytes) catch |err| switch (err) {
+    if (stat.size > max_config_bytes) return error.ConfigTooLarge;
+    // `readFileToEnd` refuses a file of `max_bytes` or more, so one byte more
+    // lets a file of exactly 1 MiB through.
+    return io_mod.readFileToEnd(alloc, &file, max_config_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return error.ConfigTooLarge,
         else => return error.UnreadableConfig,
     };
 }
@@ -36,7 +41,9 @@ pub fn load(
     choices: project_config.ProjectMcpChoices,
 ) !project_config.WorkspaceParseResult {
     const bytes = (readFile(alloc, workspace_root) catch |err| switch (err) {
-        error.UnreadableConfig => return invalidResult(alloc),
+        error.ConfigNotRegularFile => return invalidResult(alloc, .not_regular_file),
+        error.ConfigTooLarge => return invalidResult(alloc, .too_large),
+        error.UnreadableConfig => return invalidResult(alloc, .unreadable),
         else => |e| return e,
     }) orelse return .{};
     defer alloc.free(bytes);
@@ -64,9 +71,41 @@ pub fn load(
     return result;
 }
 
-fn invalidResult(alloc: std.mem.Allocator) !project_config.WorkspaceParseResult {
+fn invalidResult(alloc: std.mem.Allocator, problem: project_config.FileProblem) !project_config.WorkspaceParseResult {
     var result: project_config.WorkspaceParseResult = .{};
     errdefer result.deinit(alloc);
-    try result.diagnostics.append(alloc, .{ .cause = .invalid_entry });
+    try result.diagnostics.append(alloc, .{ .cause = .invalid_entry, .file_problem = problem });
     return result;
+}
+
+test "load sorts a .mcp.json fx won't read by why, and reads one of exactly 1 MiB" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const io = io_mod.getIo();
+    const head = "{\"mcpServers\":{\"big\":{\"command\":\"/bin/true\"}},\"pad\":\"";
+    const bytes = try alloc.alloc(u8, max_config_bytes + 1);
+    defer alloc.free(bytes);
+    @memcpy(bytes[0..head.len], head);
+    for ([_]usize{ max_config_bytes, max_config_bytes + 1 }) |size| {
+        @memset(bytes[head.len .. size - 2], 'x');
+        @memcpy(bytes[size - 2 .. size], "\"}");
+        try tmp.dir.writeFile(io, .{ .sub_path = ".mcp.json", .data = bytes[0..size] });
+        var result = try load(alloc, root, .workspace, .{});
+        defer result.deinit(alloc);
+        if (size == max_config_bytes) {
+            try std.testing.expectEqual(@as(usize, 1), result.configs.items.len);
+            try std.testing.expectEqual(@as(usize, 0), result.diagnostics.items.len);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), result.configs.items.len);
+            try std.testing.expectEqual(project_config.FileProblem.too_large, result.diagnostics.items[0].file_problem.?);
+        }
+    }
+    try tmp.dir.deleteFile(io, ".mcp.json");
+    try tmp.dir.createDir(io, ".mcp.json", .default_dir);
+    var folder = try load(alloc, root, .workspace, .{});
+    defer folder.deinit(alloc);
+    try std.testing.expectEqual(project_config.FileProblem.not_regular_file, folder.diagnostics.items[0].file_problem.?);
 }
