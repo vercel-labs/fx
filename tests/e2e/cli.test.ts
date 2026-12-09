@@ -15370,6 +15370,131 @@ describe("cli: ask stream events", () => {
     );
   }
 
+  // The ignore is for fx alone: every program fx starts gets the close signals at their default, as it would from
+  // fx's own handlers, since an exec keeps an ignored signal (`src/core/shared/signal_disposition.zig`
+  // `child_default_signals`).
+  describe("fx ask started with a close signal ignored", () => {
+    // A shell that prints, in hex, the mask of the signals it started with ignored, through `ps`, which reads it on
+    // Linux and macOS alike. It runs as a command of its own: an interactive shell's subshell ignores the job-control
+    // signals itself.
+    const MASK_PROBE = `sh -c 'echo "MASK=$(ps -o ignored= -p $$)"'`;
+
+    function ignoredMask(output: string): number {
+      const match = output.match(/MASK=\s*(?:0x)?([0-9a-fA-F]+)/);
+      if (!match) throw new Error(`no ignored-signal mask in: ${JSON.stringify(output)}`);
+      return Number.parseInt(match[1]!, 16);
+    }
+
+    /** What the shell tool returned to the model in the request `body`. */
+    function lastShellAnswer(body: string): { state?: string; session_id?: string; output_delta?: string } {
+      const request = JSON.parse(body);
+      const last = (request.prompt ?? request.messages).at(-1);
+      return JSON.parse(last.content[0].output.value);
+    }
+
+    /** Runs `fx ask` from a shell that ignores `signal`, against `gateway`, and waits for it to end. */
+    async function askIgnoring(signal: string, home: string, gateway: ReturnType<typeof startDynamicFakeGateway>) {
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      const proc = Bun.spawn(
+        [
+          "/bin/sh",
+          "-c",
+          `trap '' ${signal.slice("SIG".length)}; exec "$0" "$@"`,
+          FX_BIN,
+          "ask",
+          "--full-access",
+          "--model",
+          FAKE_GATEWAY_MODEL,
+          "Probe the signals.",
+        ],
+        {
+          cwd: workspace,
+          env: fxChildEnv({
+            AI_GATEWAY_API_KEY: "fake-ask-child-signal-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            HOME: home,
+            FX_MODEL: undefined,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          }),
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      try {
+        const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+        return { exitCode, stderr };
+      } finally {
+        proc.kill("SIGKILL");
+      }
+    }
+
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+      test(
+        `fx ask started with ${signal} ignored runs a shell command with no close signal ignored`,
+        async () => {
+          const home = createIsolatedTestHome();
+          const answers: ReturnType<typeof lastShellAnswer>[] = [];
+          // The request with the tool's answer proves the gateway's address reached fx itself.
+          const gateway = startDynamicFakeGateway(async (body) => {
+            if (answers.length === 0 && !body.includes("probe_signals")) return fakeShellRun("probe_signals", MASK_PROBE);
+            answers.push(lastShellAnswer(body));
+            return fakeGatewayFinalText("PROBED");
+          });
+          try {
+            const { exitCode, stderr } = await askIgnoring(signal, home, gateway);
+            expect(exitCode, stderr).toBe(0);
+            expect(answers.length, stderr).toBe(1);
+            expect(ignoredMask(answers[0]!.output_delta ?? "")).toBe(0);
+          } finally {
+            gateway.stop();
+            cleanupIsolatedTestHome(home);
+          }
+        },
+        TIMEOUT,
+      );
+
+      test(
+        `fx ask started with ${signal} ignored runs a terminal session with no close signal ignored, and Ctrl+C stops its command`,
+        async () => {
+          const home = createIsolatedTestHome();
+          const answers: ReturnType<typeof lastShellAnswer>[] = [];
+          const gateway = startDynamicFakeGateway(async (body) => {
+            if (answers.length === 0 && !body.includes("tty_probe")) {
+              return fakeShellRun("tty_probe", `${MASK_PROBE}; sleep 30; echo SLEPT`, { tty: true, yield_time_ms: 2_000 });
+            }
+            const answer = lastShellAnswer(body);
+            answers.push(answer);
+            if (answers.length === 1) {
+              return fakeGatewayToolCall("tty_interrupt", "shell", {
+                request: { action: "interact", session_id: answer.session_id, chars: "\u0003", yield_time_ms: 5_000 },
+              });
+            }
+            return fakeGatewayFinalText("PROBED");
+          });
+          try {
+            const { exitCode, stderr } = await askIgnoring(signal, home, gateway);
+            expect(exitCode, stderr).toBe(0);
+            expect(answers.length, stderr).toBe(2);
+            const [started, interrupted] = answers;
+            expect(started!.state).toBe("running");
+            expect(ignoredMask(started!.output_delta ?? "")).toBe(0);
+            // Ctrl+C reached `sleep` as SIGINT at its default, so the command ended before its 30 seconds.
+            expect(interrupted!.state).toBe("completed");
+            expect(interrupted!.output_delta ?? "").not.toContain("SLEPT");
+          } finally {
+            gateway.stop();
+            cleanupIsolatedTestHome(home);
+          }
+        },
+        TIMEOUT,
+      );
+    }
+  });
+
   test(
     "fx ask --stream-events emits result line on error exits with diagnostics on stderr",
     async () => {

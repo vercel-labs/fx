@@ -5,8 +5,32 @@
 //! not to take the signal. The kernel discards an ignored signal when it is
 //! sent, so the signal never ends fx, and the terminal is given back by the
 //! end that does come.
+//!
+//! The ignore is for fx alone. An exec keeps an ignored signal, so every
+//! child fx starts gets `child_default_signals` at their default instead, as
+//! it would from fx's own handlers: Ctrl+C still stops a command in fx's
+//! terminal session (`process_group.zig`, `darwin_process_spawn.zig`).
 
 const std = @import("std");
+
+/// The signals that close, cancel, or suspend a program, which every child
+/// fx starts gets at their default.
+pub const child_default_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP, .QUIT, .TSTP };
+
+/// Puts each of `child_default_signals` at its default. A forked child runs
+/// it before its exec, so it calls only sigaction(2), which is
+/// async-signal-safe.
+pub fn defaultChildSignals() callconv(.c) void {
+    const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    for (child_default_signals) |sig| std.posix.sigaction(sig, &default, null);
+}
+
+/// `child_default_signals` as a set, for `posix_spawnattr_setsigdefault`.
+pub fn childDefaultSignalSet() std.posix.sigset_t {
+    var set = std.posix.sigemptyset();
+    for (child_default_signals) |sig| std.posix.sigaddset(&set, sig);
+    return set;
+}
 
 /// Installs `action` for `sig` unless `sig` is ignored, and returns the
 /// action it replaced, for the caller to put back. Null means `sig` stays

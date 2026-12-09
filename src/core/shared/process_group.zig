@@ -53,6 +53,9 @@
 //! signal context) before it ends fx or puts the signal's default back, and
 //! so does fx's normal exit. A signal fx was started to ignore
 //! stays ignored. `tests/tla/process_group/ProcessGroup.tla` models this.
+//!
+//! Every child the door starts gets the close signals at their default,
+//! whatever fx itself does with them (`setChildDefaults`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -60,6 +63,7 @@ const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
 const close_latch = @import("close_latch.zig");
 const child_wait = @import("child_wait.zig");
+const signal_disposition = @import("signal_disposition.zig");
 
 /// The `std.process.RunOptions` fields that fx's callers set.
 pub const Options = struct {
@@ -232,6 +236,7 @@ fn spawnListed(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnErr
         return error.TooManyChildren;
     };
     if (builtin.is_test) if (test_after_slot) |hook| hook();
+    setChildDefaults(io);
     const child = std.process.spawn(io, options) catch |err| {
         entries[index].store(0, .seq_cst);
         return err;
@@ -281,6 +286,29 @@ pub fn release(slot: Slot) void {
     _ = entries[slot.index].cmpxchgStrong(slot.value, 0, .seq_cst, .seq_cst);
 }
 
+var child_defaults_set = std.atomic.Value(bool).init(false);
+var child_defaults_mutex: std.Io.Mutex = .init;
+
+/// Makes every child forked from here on start with
+/// `signal_disposition.child_default_signals` at their default: an exec keeps
+/// a signal that fx ignores, and the ignore is fx's alone. std's spawn forks
+/// through libc, which runs the handler in the child before its exec; on
+/// macOS fx spawns with posix_spawn, whose attributes set the same signals
+/// (`darwin_process_spawn.zig`).
+fn setChildDefaults(io: std.Io) void {
+    if (comptime !builtin.link_libc) return;
+    if (child_defaults_set.load(.acquire)) return;
+    child_defaults_mutex.lockUncancelable(io);
+    defer child_defaults_mutex.unlock(io);
+    if (child_defaults_set.load(.monotonic)) return;
+    // Only ENOMEM fails it; the next start tries again.
+    if (std.c.pthread_atfork(null, null, signal_disposition.defaultChildSignals) != 0) {
+        debug_trace.logf("process_group", "child signal defaults unavailable; this child keeps the signals fx ignores", .{});
+        return;
+    }
+    child_defaults_set.store(true, .release);
+}
+
 /// Why a child that `spawnOutliving` starts must outlive fx.
 pub const Outlives = enum {
     /// The shared MCP owner serves every fx on the profile; it stops the
@@ -301,6 +329,7 @@ pub fn spawnOutliving(io: std.Io, options: std.process.SpawnOptions, why: Outliv
     try takeStart();
     defer endStart();
     debug_trace.logf("process_group", "start kind=outliving reason={s}", .{@tagName(why)});
+    setChildDefaults(io);
     const child = try std.process.spawn(io, options);
     if (why == .mcp_owner) if (child.id) |pid| keepOutliving(&outliving, pid, why);
     return child;
@@ -1379,5 +1408,33 @@ test "an outliving child is reaped once it exits, and the reap never waits for o
         reapOutliving();
         // A killed child can be waited for a moment after the signal.
         std.Thread.yield() catch {};
+    }
+}
+
+test "every child the door starts gets the close signals at their default, and fx keeps those it ignores" {
+    const alloc = std.testing.allocator;
+    const signals = signal_disposition.child_default_signals;
+    const ignored = actionOf(std.posix.SIG.IGN);
+    var saved: [signals.len]std.posix.Sigaction = undefined;
+    for (signals, &saved) |sig, *old| std.posix.sigaction(sig, &ignored, old);
+    defer for (signals, &saved) |sig, *old| std.posix.sigaction(sig, old, null);
+
+    // The shell prints, in hex, the mask of the signals it started with ignored.
+    const result = try run(alloc, io_mod.getIo(), .{ .argv = &.{ "/bin/sh", "-c", "ps -o ignored= -p $$" } });
+    defer alloc.free(result.stdout);
+    defer alloc.free(result.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    const printed = std.mem.trim(u8, result.stdout, " \t\r\n");
+    const digits = if (std.mem.startsWith(u8, printed, "0x")) printed[2..] else printed;
+    const mask = try std.fmt.parseInt(u64, digits, 16);
+    for (signals) |sig| {
+        const bit = @as(u64, 1) << @intCast(@backingInt(sig) - 1);
+        try std.testing.expectEqual(@as(u64, 0), mask & bit);
+    }
+    for (signals) |sig| {
+        var now: std.posix.Sigaction = undefined;
+        std.posix.sigaction(sig, null, &now);
+        // `handler` is an untagged C union, so compare the handler pointer.
+        try std.testing.expect(now.handler.handler == std.posix.SIG.IGN);
     }
 }
