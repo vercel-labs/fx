@@ -118,6 +118,12 @@ def git(cwd: pathlib.Path, *args: str) -> None:
 LONG_IF_CHAIN = " else ".join(f'if (c{i}) "n{i}"' for i in range(100)) + ' else "agent_turn_settings"'
 LONG_CAT_CHAIN = '"agent_turn_settings"' + ' ++ ""' * 1000
 LONG_ORELSE_CHAIN = " orelse ".join(f"s{i}" for i in range(1000)) + " orelse sink"
+# "agent_turn_settings" split into parts, each `++` inside the parentheses of
+# the one before it, 100 deep.
+RIGHT_NESTED_CAT = "".join(f'"{part}" ++ (' for part in ["agent_", "turn_"] + [""] * 98) + '"settings"' + ")" * 100
+# Two names, one of them the field's, joined with 300 parts that each give
+# the same empty name twice: 2^300 joinings, two of them distinct.
+REPEATED_CAT = '(if (c) "x" else "agent_turn_settings")' + ' ++ (if (c) "" else "")' * 300
 
 class Repo:
     """A repository with the boundary checks and the files a case writes."""
@@ -1087,6 +1093,19 @@ class ScanTests(unittest.TestCase):
                     # in the test is the test's.
                     'test "same line" {} fn sameLine(w: anytype) void { _ = @field(w, "agent_turn_settings"); }\n'
                     'fn before() void {} test "after" { _ = @field(w, "agent_turn_settings"); }\n'
+                    # A constant bound to `++`, `comptime`, or `if`, a `++`
+                    # nested to the right past any limit, and a `++` whose
+                    # repeated names would fill its limit.
+                    'const joined_name = "agent_" ++ "turn_settings";\n'
+                    'const comptime_name = comptime "agent_turn_settings";\n'
+                    'const picked_name = if (flag) "agent_turn_settings" else "x";\n'
+                    "fn throughConstants(w: anytype) void {\n"
+                    "    _ = @field(w, joined_name);\n"
+                    "    _ = @field(w, comptime_name);\n"
+                    "    _ = @field(w, picked_name);\n"
+                    f"    _ = @field(w, {RIGHT_NESTED_CAT});\n"
+                    f"    _ = @field(w, {REPEATED_CAT});\n"
+                    "}\n"
                 ),
             }
         )
@@ -1101,7 +1120,7 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b'src/core/session/speed.zig:40:         const s = @field(app.agent().worker, "agent_turn_settings");\n', result.stderr)
         self.assertIn(b"src/core/session/speed.zig:49:     return @field(app.agent().worker, name).fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:52:     _ = @field(w, comptime "agent_turn_settings");\n', result.stderr)
-        for line in (55, 56, 57, 61, 62, 64):
+        for line in (55, 56, 57, 61, 62, 64, 70, 71, 72, 73, 74):
             self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
         for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"speed.zig:58:", b"speed.zig:65:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
