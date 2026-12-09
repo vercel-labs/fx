@@ -3381,9 +3381,9 @@ class OverlayPointerConstantsTests(LlvmCase):
         # (a) Disjoint sets: cold_via_ptr_a/b were compressed (removed), ptr_table_a/b are overlaid aliases.
         self.assertNotIn("@cold_via_ptr_a = ", ir_text)
         self.assertNotIn("@cold_via_ptr_b = ", ir_text)
-        self.assertIn("@ptr_table_a = private unnamed_addr alias", ir_text)
-        self.assertIn("@ptr_table_b = private unnamed_addr alias", ir_text)
-        self.assertIn("@pgso.overlaid_ptr_constants = private unnamed_addr constant", ir_text)
+        self.assertIn("@ptr_table_a = internal unnamed_addr alias", ir_text)
+        self.assertIn("@ptr_table_b = internal unnamed_addr alias", ir_text)
+        self.assertIn("@pgso.overlaid_ptr_constants = internal unnamed_addr constant", ir_text)
         self.assertIn("@pgso.cold_rodata.0 = internal global", ir_text)
         # (c) Crash and signal handler strings stay plain and unguarded.
         self.assertIn("@crash_str = private unnamed_addr constant", ir_text)
@@ -3403,7 +3403,7 @@ class OverlayPointerConstantsTests(LlvmCase):
         comp_old_sum = json.loads(r_comp_old.stdout)
         self.assertEqual(0, comp_old_sum["items"], comp_old_sum)
         old_ir = self.text(comp_old_bc)
-        self.assertIn("@pgso.overlaid_ptr_constants = private unnamed_addr constant", old_ir)
+        self.assertIn("@pgso.overlaid_ptr_constants = internal unnamed_addr constant", old_ir)
 
 
 class IrSizeJsonOutputTests(unittest.TestCase):
