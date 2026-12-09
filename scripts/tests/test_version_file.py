@@ -18,6 +18,24 @@ MAIN_FILE = REPO_ROOT / "src" / "main.zig"
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
 READER_PATHS = (".github", "scripts", "sdk", "tests", ".fx", "build.zig", "AGENTS.md", "CONTRIBUTING.md")
 STRICT_VERSION_LINE = re.compile(r'^pub const version = "(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)";$', re.M)
+# The only lines that may name src/main.zig beside the version: the readers
+# that can run on a tree from before src/version.zig, such as a libfx publish
+# from the v0.0.19 tag (#5013), try src/version.zig first and fall back to
+# src/main.zig, and the tests that build such old trees.
+FALLBACK_LINES = frozenset({
+    (".github/workflows/publish-libfx.yml",
+     "# A tag from before src/version.zig existed, such as v0.0.19, keeps the version in src/main.zig."),
+    (".github/workflows/publish-libfx.yml",
+     "if [ -f src/version.zig ]; then VERSION_FILE=src/version.zig; else VERSION_FILE=src/main.zig; fi"),
+    (".github/workflows/release.yml",
+     "# A push from before src/version.zig existed kept it in src/main.zig."),
+    (".github/workflows/release.yml",
+     '''PREVIOUS=$({ git show "${BEFORE_SHA}:src/version.zig" 2>/dev/null || git show "${BEFORE_SHA}:src/main.zig" 2>/dev/null; } | grep 'pub const version' | head -1 | sed 's/.*"\\(.*\\)".*/\\1/' || true)'''),
+    ("scripts/tests/test_macos_signing.py",
+     '''f"  'show before:src/main.zig') printf 'pub const version = \\"{previous}\\";\\\\n' ;;\\n"'''),
+    ("scripts/tests/test_publish_libfx.py",
+     '''version in src/main.zig, and a manual stable publish from it still runs."""'''),
+})
 
 
 class VersionFileTests(unittest.TestCase):
@@ -33,10 +51,19 @@ class VersionFileTests(unittest.TestCase):
         self.assertIn('@import("version.zig").version', main)
 
     def test_no_reader_takes_the_version_from_main_zig(self) -> None:
-        # A reader that can run on a tree from before src/version.zig, such as
-        # a publish from an old tag, may fall back to src/main.zig, but only on
-        # the line that tries src/version.zig first. The fixtures under
-        # scripts/tests/ build such old trees on purpose.
+        offenders = []
+        seen = set()
+        for rel, number, line in self.main_zig_version_lines():
+            if (rel, line) in FALLBACK_LINES:
+                seen.add((rel, line))
+            else:
+                offenders.append(f"{rel}:{number}: {line}")
+        self.assertEqual([], offenders, "read fx's version from src/version.zig:\n" + "\n".join(offenders))
+        stale = sorted(FALLBACK_LINES - seen)
+        self.assertEqual([], stale, "FALLBACK_LINES names lines the tree no longer has")
+
+    @staticmethod
+    def main_zig_version_lines() -> list[tuple[str, int, str]]:
         listed = subprocess.run(
             ["git", "ls-files", "-z", "--", *READER_PATHS],
             cwd=REPO_ROOT,
@@ -44,19 +71,18 @@ class VersionFileTests(unittest.TestCase):
             capture_output=True,
         ).stdout.decode().split("\0")
         this_file = pathlib.Path(__file__).resolve().relative_to(REPO_ROOT).as_posix()
-        offenders = []
+        found = []
         for rel in filter(None, listed):
-            if rel == this_file or rel.startswith("scripts/tests/"):
+            if rel == this_file:
                 continue
             try:
                 lines = (REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()
             except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError):
                 continue
             for number, line in enumerate(lines, 1):
-                tries_version_file_first = 0 <= line.find("src/version.zig") < line.find("src/main.zig")
-                if "main.zig" in line and "version" in line.lower() and not tries_version_file_first:
-                    offenders.append(f"{rel}:{number}: {line.strip()}")
-        self.assertEqual([], offenders, "read fx's version from src/version.zig:\n" + "\n".join(offenders))
+                if "main.zig" in line and "version" in line.lower():
+                    found.append((rel, number, line.strip()))
+        return found
 
     def test_release_starts_only_on_pushes_that_change_the_version(self) -> None:
         on = top_level_block(RELEASE_WORKFLOW.read_text(encoding="utf-8"), "on")
