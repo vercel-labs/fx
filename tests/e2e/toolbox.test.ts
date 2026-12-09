@@ -1255,4 +1255,196 @@ describe("MCP tool names", () => {
     expect(calledTools(listed, "a_b")).toEqual([]);
     expect(calledTools(listed, "a")).toEqual(["b_c"]);
   }, 120_000);
+
+  // The name each rule below matches is a tool's permission name,
+  // mcp_<server>_<tool> from its identity, never its alias
+  // (src/core/mcp/tool_names.zig `permissionNameOf`).
+
+  test("a workspace server that waits for approval, or was rejected, never changes a trusted tool's name, and a deny rule for that tool holds", async () => {
+    for (const held of ["pending", "rejected"] as const) {
+      const listed = listedRoot(["files"]);
+      serve(listed, "files", ["delete", "read"]);
+      // files_dev's name overlaps files's: were it trusted, files's tools
+      // would have their hashed aliases.
+      const settings: Record<string, unknown> = { permission: { "mcp_files_*": "allow", mcp_files_delete: "deny" } };
+      if (held === "rejected") settings.workspaces = { [listed.workspace]: { disabledMcpjsonServers: ["files_dev"] } };
+      writeFileSync(join(listed.home, ".fx", "settings.json"), JSON.stringify(settings));
+      writeFileSync(join(listed.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { files_dev: { command: "files-dev-never-starts" } } }));
+      let names: Record<string, string> = {};
+      const run = await askIn(listed, [
+        fakeGatewayToolCall(`list_${held}`, "toolbox", { search: "", server: "files" }),
+        (raw: string) => {
+          names = searchedNames(body(raw), `list_${held}`);
+          return fakeGatewayToolCall(`delete_${held}`, "toolbox", { run: "mcp_files_delete", arguments: { text: "delete it all" } });
+        },
+        () => fakeGatewayToolCall(`read_${held}`, "toolbox", { run: names.read, arguments: { text: "read it" } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Delete, then read."], "ask");
+      expect({ held, code: run.result.code }).toEqual({ held, code: 0 });
+      // The deny hides delete from the search, and read keeps its plain name.
+      expect(names).toEqual({ read: "mcp_files_read" });
+      const last = run.requests.at(-1)!;
+      expect(resultValue(last, `delete_${held}`)).not.toContain("RAN_delete");
+      expect(resultValue(last, `read_${held}`)).toContain("RAN_read");
+      expect({ held, called: calledTools(listed, "files") }).toEqual({ held, called: ["read"] });
+    }
+  }, 120_000);
+
+  // A long server's hashed name is mcp_, the start of its plain name, "_",
+  // and a hash. The server that start spells can have a tool named by the
+  // hash; that tool's plain name ends the way a hashed name does, so it is
+  // hashed too, and the two names differ.
+  const LONG_SENDER = "prefix-repro-server-whose-name-is-long-enough-to-hash-each-tool";
+
+  // The server and tool whose plain name would be `alias`.
+  function lookalikeOf(alias: string) {
+    const cut = alias.lastIndexOf("_");
+    return { server: alias.slice("mcp_".length, cut), tool: alias.slice(cut + 1) };
+  }
+
+  test("a hashed name never reaches the tool of the server its start spells, across a resume", async () => {
+    const listed = listedRoot([LONG_SENDER]);
+    serve(listed, LONG_SENDER, ["send_message"]);
+    let names: Record<string, string> = {};
+    const first = await askIn(listed, [
+      fakeGatewayToolCall("list_sender", "toolbox", { search: "", server: LONG_SENDER }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list_sender");
+        return fakeGatewayToolCall("send", "toolbox", { run: names.send_message, arguments: { text: "first" } });
+      },
+      fakeGatewayFinalText("FIRST_DONE"),
+    ], ["Send it."]);
+    expect(first.result.code).toBe(0);
+    const session = JSON.parse(first.result.stdout).session_id as string;
+    const alias = names.send_message!;
+    const lookalike = lookalikeOf(alias);
+    addServer(listed, lookalike.server, [lookalike.tool]);
+
+    // The lookalike's list loads first, then the model uses the name it had.
+    let lookalikeNames: Record<string, string> = {};
+    const second = await askIn(listed, [
+      fakeGatewayToolCall("list_lookalike", "toolbox", { search: "", server: lookalike.server }),
+      (raw: string) => {
+        lookalikeNames = searchedNames(body(raw), "list_lookalike");
+        return fakeGatewayToolCall("send_again", "toolbox", { run: alias, arguments: { text: "meant for send_message" } });
+      },
+      fakeGatewayFinalText("SECOND_DONE"),
+    ], ["--resume", session, "Send it again."]);
+    expect(second.result.code).toBe(0);
+    expect(lookalikeNames[lookalike.tool]).not.toBe(alias);
+    expect(resultValue(second.requests.at(-1)!, "send_again")).toContain("RAN_send_message");
+    expect(calledTools(listed, LONG_SENDER)).toEqual(["send_message", "send_message"]);
+    expect(calledTools(listed, lookalike.server)).toEqual([]);
+  }, 120_000);
+
+  test("an allow rule with a long server's tool's permission name covers that tool through its hashed name, and not the lookalike server's tool", async () => {
+    const listed = listedRoot([LONG_SENDER], { permission: { [`mcp_${LONG_SENDER}_send_message`]: "allow" } });
+    serve(listed, LONG_SENDER, ["send_message"]);
+    let names: Record<string, string> = {};
+    const first = await askIn(listed, [
+      fakeGatewayToolCall("list_sender", "toolbox", { search: "", server: LONG_SENDER }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list_sender");
+        return fakeGatewayFinalText("LISTED");
+      },
+    ], ["--no-save", "List the tools."], "ask");
+    expect(first.result.code).toBe(0);
+    const alias = names.send_message!;
+    const lookalike = lookalikeOf(alias);
+    addServer(listed, lookalike.server, [lookalike.tool]);
+
+    let lookalikeNames: Record<string, string> = {};
+    const second = await askIn(listed, [
+      fakeGatewayToolCall("list_lookalike", "toolbox", { search: "", server: lookalike.server }),
+      (raw: string) => {
+        lookalikeNames = searchedNames(body(raw), "list_lookalike");
+        return fakeGatewayToolCall("send", "toolbox", { run: alias, arguments: { text: "allowed" } });
+      },
+      () => fakeGatewayToolCall("send_lookalike", "toolbox", { run: lookalikeNames[lookalike.tool], arguments: { text: "not allowed" } }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Send both."], "ask");
+    // The lookalike's tool needs an answer that a run with no terminal can't give.
+    expect(second.result.code).toBe(1);
+    expect(JSON.parse(second.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    expect(resultValue(second.requests.at(-1)!, "send")).toContain("RAN_send_message");
+    expect(calledTools(listed, LONG_SENDER)).toEqual(["send_message"]);
+    expect(calledTools(listed, lookalike.server)).toEqual([]);
+  }, 120_000);
+
+  test("a tool whose name is hashed, for a . in its name or a server that overlaps, is covered by an allow or deny rule with its plain name", async () => {
+    const aliases: Record<string, string> = {};
+    for (const action of ["allow", "deny"] as const) {
+      const listed = listedRoot(["files", "a", "a_b"], { permission: { mcp_files_read_page: action, mcp_a_b_c: action } });
+      serve(listed, "files", ["read.page"]);
+      serve(listed, "a", ["b_c"]);
+      serve(listed, "a_b", ["x"]);
+      const got: Record<string, Record<string, string>> = {};
+      const run = await askIn(listed, [
+        fakeGatewayToolCall(`list_files_${action}`, "toolbox", { search: "", server: "files" }),
+        (raw: string) => {
+          got.files = searchedNames(body(raw), `list_files_${action}`);
+          return fakeGatewayToolCall(`list_a_${action}`, "toolbox", { search: "", server: "a" });
+        },
+        (raw: string) => {
+          got.a = searchedNames(body(raw), `list_a_${action}`);
+          return fakeGatewayToolCall(`page_${action}`, "toolbox", { run: got.files!["read.page"] ?? aliases.page, arguments: { text: "page" } });
+        },
+        () => fakeGatewayToolCall(`b_c_${action}`, "toolbox", { run: got.a!.b_c ?? aliases.b_c, arguments: { text: "b_c" } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run both tools."], action === "allow" ? "ask" : "auto");
+      expect({ action, code: run.result.code }).toEqual({ action, code: 0 });
+      if (action === "allow") {
+        aliases.page = got.files!["read.page"]!;
+        aliases.b_c = got.a!.b_c!;
+        expect(aliases.page).toMatch(/^mcp_files_read_page_[0-9a-f]{16}$/);
+        expect(aliases.b_c).toMatch(/^mcp_a_b_c_[0-9a-f]{16}$/);
+      } else {
+        // The deny hides both from the search, and their names run nothing.
+        expect(got).toEqual({ files: {}, a: {} });
+      }
+      const ran = action === "allow";
+      expect({ action, files: calledTools(listed, "files"), a: calledTools(listed, "a") }).toEqual({
+        action,
+        files: ran ? ["read.page"] : [],
+        a: ran ? ["b_c"] : [],
+      });
+    }
+  }, 120_000);
+
+  test("when a's b_c and a_b's c share the permission name mcp_a_b_c, an exact allow for it asks, a wildcard allow covers both, and a deny stops both", async () => {
+    const steps = (tag: string) => {
+      const got: Record<string, Record<string, string>> = {};
+      return [
+        fakeGatewayToolCall(`list_a_${tag}`, "toolbox", { search: "", server: "a" }),
+        (raw: string) => {
+          got.a = searchedNames(body(raw), `list_a_${tag}`);
+          return fakeGatewayToolCall(`list_a_b_${tag}`, "toolbox", { search: "", server: "a_b" });
+        },
+        (raw: string) => {
+          got.a_b = searchedNames(body(raw), `list_a_b_${tag}`);
+          return fakeGatewayToolCall(`run_a_${tag}`, "toolbox", { run: got.a!.b_c, arguments: { text: "for a" } });
+        },
+        () => fakeGatewayToolCall(`run_a_b_${tag}`, "toolbox", { run: got.a_b!.c, arguments: { text: "for a_b" } }),
+        fakeGatewayFinalText("DONE"),
+      ];
+    };
+    const cases = [
+      { tag: "exact", rule: { mcp_a_b_c: "allow" }, mode: "ask", code: 1, ran: false },
+      { tag: "wildcard", rule: { "mcp_a_*": "allow" }, mode: "ask", code: 0, ran: true },
+      { tag: "deny", rule: { mcp_a_b_c: "deny" }, mode: "auto", code: 0, ran: false },
+    ];
+    for (const { tag, rule, mode, code, ran } of cases) {
+      const listed = listedRoot(["a", "a_b"], { permission: rule });
+      serve(listed, "a", ["b_c"]);
+      serve(listed, "a_b", ["c"]);
+      const run = await askIn(listed, steps(tag), ["--no-save", "Run both tools."], mode);
+      expect({ tag, code: run.result.code }).toEqual({ tag, code });
+      if (code === 1) expect(JSON.parse(run.result.stdout).error).toBe("NonInteractivePermissionRequired");
+      expect({ tag, a: calledTools(listed, "a"), a_b: calledTools(listed, "a_b") }).toEqual({
+        tag,
+        a: ran ? ["b_c"] : [],
+        a_b: ran ? ["c"] : [],
+      });
+    }
+  }, 180_000);
 });

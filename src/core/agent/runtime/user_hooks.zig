@@ -203,13 +203,15 @@ pub const TurnHooks = struct {
         label: []const u8,
     ) ?permission_auto_classifier.PermissionRequestVerdict {
         const self: *TurnHooks = @ptrCast(@alignCast(context));
+        // An MCP tool is matched by its permission name, as the rules match it.
+        const name = if (call.mcp_permission) |permission| permission.name else call.name;
         const fields = [_]hooks_engine.Field{
-            .{ .key = "tool_name", .value = .{ .string = call.name } },
+            .{ .key = "tool_name", .value = .{ .string = name } },
             .{ .key = "tool_input", .value = .{ .json = if (call.arguments_json.len > 0) call.arguments_json else "{}" } },
             .{ .key = "tool_use_id", .value = .{ .string = call.id } },
             .{ .key = "permission_label", .value = .{ .string = label } },
         };
-        const outcome = (self.dispatch(arena, .permission_request, call.name, &fields, self.mode) catch |err| {
+        const outcome = (self.dispatch(arena, .permission_request, name, &fields, self.mode) catch |err| {
             debug_trace.logf("hooks", "dropped PermissionRequest hooks: {s}; fx asks the person", .{@errorName(err)});
             return null;
         }) orelse return null;
@@ -226,25 +228,29 @@ pub const TurnHooks = struct {
 
     /// Runs the user's PermissionDenied hooks after the automatic reviewer denied `call`.
     /// True when a hook allows one retry and the turn still has retries left.
+    /// `permission_name` is an MCP tool's permission name, which the hooks
+    /// match in place of its alias; null for any other call.
     pub fn permissionDenied(
         self: *TurnHooks,
         arena: std.mem.Allocator,
         call: types.ToolCall,
+        permission_name: ?[]const u8,
         reason: []const u8,
     ) bool {
         if (comptime host_target.is_wasm) return false;
         if (!self.active()) return false;
         // Checked before any hook starts, so a capped turn never runs the hooks again.
         if (self.denied_retries >= max_denied_retries) return false;
-        if (!self.wants(.permission_denied, call.name)) return false;
+        const name = permission_name orelse call.name;
+        if (!self.wants(.permission_denied, name)) return false;
 
         const fields = [_]hooks_engine.Field{
-            .{ .key = "tool_name", .value = .{ .string = call.name } },
+            .{ .key = "tool_name", .value = .{ .string = name } },
             .{ .key = "tool_input", .value = .{ .json = if (call.arguments_json.len > 0) call.arguments_json else "{}" } },
             .{ .key = "tool_use_id", .value = .{ .string = call.id } },
             .{ .key = "reason", .value = .{ .string = reason } },
         };
-        const outcome = (self.dispatch(arena, .permission_denied, call.name, &fields, self.mode) catch |err| {
+        const outcome = (self.dispatch(arena, .permission_denied, name, &fields, self.mode) catch |err| {
             debug_trace.logf("hooks", "dropped PermissionDenied hooks: {s}", .{@errorName(err)});
             return false;
         }) orelse return false;
@@ -711,19 +717,22 @@ pub const TurnHooks = struct {
     }
 
     /// Runs PreToolUse for one ready call and applies the answer to `prepared` and `subject`.
+    /// `permission_name` is the permission name of the MCP tool the call
+    /// runs, which the hooks match in place of its alias; null for any other call.
     pub fn preToolUse(
         self: *TurnHooks,
         arena: std.mem.Allocator,
         mode: types.PermissionMode,
         prepared: *runtime_lifecycle.PreparedToolCall,
         subject: *?types.ToolCall,
+        permission_name: ?[]const u8,
     ) std.mem.Allocator.Error!PreToolUseApplied {
         if (comptime host_target.is_wasm) return .{};
         if (!self.active()) return .{};
         if (prepared.* != .ready) return .{};
 
         const call = subject.* orelse prepared.call();
-        const name = call.name;
+        const name = permission_name orelse call.name;
         if (!self.wants(.pre_tool_use, name)) return .{};
 
         const fields = [_]hooks_engine.Field{
@@ -2301,7 +2310,7 @@ test "a hook's too deep updated input for a carried tool use keeps the call's in
     const inner = "{\"path\":\"note.txt\"}";
     var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = .{ .id = "call-1", .name = "toolbox", .arguments_json = outer } };
     var subject: ?types.ToolCall = .{ .id = "call-1", .name = "read_file", .arguments_json = inner, .carried_by = "toolbox" };
-    _ = try turn.preToolUse(arena, .auto, &prepared, &subject);
+    _ = try turn.preToolUse(arena, .auto, &prepared, &subject, null);
 
     try std.testing.expectEqualStrings(outer, prepared.ready.arguments_json);
     try std.testing.expectEqualStrings(inner, subject.?.arguments_json);
@@ -2332,7 +2341,7 @@ test "a block on failure denies a carried tool use whose hook input is too deep"
     const inner = "{\"path\":\"note.txt\"}";
     var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = .{ .id = "call-1", .name = "toolbox", .arguments_json = outer } };
     var subject: ?types.ToolCall = .{ .id = "call-1", .name = "read_file", .arguments_json = inner, .carried_by = "toolbox" };
-    _ = try turn.preToolUse(arena, .auto, &prepared, &subject);
+    _ = try turn.preToolUse(arena, .auto, &prepared, &subject, null);
 
     switch (prepared) {
         .blocked => {},
@@ -2389,7 +2398,7 @@ test "a cancel stops a block-on-failure PreToolUse hook: no notice, and the call
     defer canceller.await(io_mod.getIo());
     var prepared = readyCall();
     var subject: ?types.ToolCall = prepared.call();
-    _ = try turn.preToolUse(arena, .auto, &prepared, &subject);
+    _ = try turn.preToolUse(arena, .auto, &prepared, &subject, null);
 
     try std.testing.expect(prepared == .ready);
     try std.testing.expect(subject != null);
@@ -2470,7 +2479,7 @@ test "PreToolUse applies deny, allow, stop, and context" {
     runtime.refresh();
     var denied_call = readyCall();
     var denied_subject: ?types.ToolCall = null;
-    const denied = try turn.preToolUse(arena, .auto, &denied_call, &denied_subject);
+    const denied = try turn.preToolUse(arena, .auto, &denied_call, &denied_subject, null);
     switch (denied_call) {
         .blocked => |blocked| try std.testing.expectEqual(runtime_lifecycle.PreparedToolBlockKind.lifecycle_block, blocked.kind),
         else => return error.ExpectedBlocked,
@@ -2487,7 +2496,7 @@ test "PreToolUse applies deny, allow, stop, and context" {
     runtime.refresh();
     var allowed_call = readyCall();
     var allowed_subject: ?types.ToolCall = null;
-    const allowed = try turn.preToolUse(arena, .auto, &allowed_call, &allowed_subject);
+    const allowed = try turn.preToolUse(arena, .auto, &allowed_call, &allowed_subject, null);
     try std.testing.expectEqual(PermissionHint.allow, allowed.permission);
     const rewritten = try std.json.parseFromSliceLeaky(std.json.Value, arena, allowed_call.ready.arguments_json, .{});
     try std.testing.expectEqualStrings("pwd", rewritten.object.get("command").?.string);
@@ -2497,7 +2506,7 @@ test "PreToolUse applies deny, allow, stop, and context" {
     runtime.refresh();
     var stopped_call = readyCall();
     var stopped_subject: ?types.ToolCall = null;
-    const stopped = try turn.preToolUse(arena, .auto, &stopped_call, &stopped_subject);
+    const stopped = try turn.preToolUse(arena, .auto, &stopped_call, &stopped_subject, null);
     switch (stopped_call) {
         .blocked => {},
         else => return error.ExpectedBlocked,
@@ -2508,7 +2517,7 @@ test "PreToolUse applies deny, allow, stop, and context" {
     runtime.refresh();
     var context_call = readyCall();
     var context_subject: ?types.ToolCall = null;
-    _ = try turn.preToolUse(arena, .auto, &context_call, &context_subject);
+    _ = try turn.preToolUse(arena, .auto, &context_call, &context_subject, null);
     try std.testing.expectEqual(@as(usize, 1), turn.pending_notes.items.len);
     try std.testing.expectEqualStrings(
         "<hook-context event=\"PreToolUse\" tool=\"shell\">\nuse rg\n</hook-context>",
@@ -2597,7 +2606,7 @@ test "a PermissionDenied hook that answers retry allows one more try" {
     runtime.refresh();
 
     const call = types.ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"command\":\"rm -rf /\"}" };
-    try std.testing.expect(turn.permissionDenied(arena, call, "auto_denied"));
+    try std.testing.expect(turn.permissionDenied(arena, call, null, "auto_denied"));
     try std.testing.expectEqual(@as(u8, 1), turn.denied_retries);
 }
 
@@ -2618,7 +2627,7 @@ test "a PermissionDenied retry stops after the turn's cap" {
     const first_marker = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "first.txt" });
     try writeHookFile(alloc, &fixture, try permissionDeniedMarkerFile(arena, first_marker));
     runtime.refresh();
-    try std.testing.expect(turn.permissionDenied(arena, call, "auto_denied"));
+    try std.testing.expect(turn.permissionDenied(arena, call, null, "auto_denied"));
     var first = try fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/first.txt", .{});
     first.close(io_mod.getIo());
 
@@ -2627,7 +2636,7 @@ test "a PermissionDenied retry stops after the turn's cap" {
     const capped_marker = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "capped.txt" });
     try writeHookFile(alloc, &fixture, try permissionDeniedMarkerFile(arena, capped_marker));
     runtime.refresh();
-    try std.testing.expect(!turn.permissionDenied(arena, call, "auto_denied"));
+    try std.testing.expect(!turn.permissionDenied(arena, call, null, "auto_denied"));
     try std.testing.expectError(
         error.FileNotFound,
         fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/capped.txt", .{}),
@@ -2649,7 +2658,7 @@ test "a turn with no PermissionDenied hook keeps the denial" {
     runtime.refresh();
 
     const call = types.ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"command\":\"rm -rf /\"}" };
-    try std.testing.expect(!turn.permissionDenied(arena, call, "auto_denied"));
+    try std.testing.expect(!turn.permissionDenied(arena, call, null, "auto_denied"));
     try std.testing.expectEqual(@as(u8, 0), turn.denied_retries);
 }
 

@@ -11452,6 +11452,90 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a profile deny of mcp_a_b_c stops a's b_c and a_b's c when an ACP client gives fx both servers",
+    async () => {
+      // a's b_c and a_b's c both have the permission name mcp_a_b_c, which
+      // the deny names, though their names overlap and each has its hashed
+      // alias (src/core/mcp/tool_names.zig `permissionNameOf`).
+      const root = createIsolatedRoot("fx-acp-shared-deny-");
+      const listedFixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+      const files = (name: string) => ({ tools: join(root.root, `${name}-tools.json`), calls: join(root.root, `${name}-calls.jsonl`) });
+      writeFileSync(files("a").tools, JSON.stringify(["b_c"]));
+      writeFileSync(files("a_b").tools, JSON.stringify(["c"]));
+      const servers = ["a", "a_b"].map((name) => ({
+        name,
+        command: process.execPath,
+        args: [listedFixture],
+        env: [{ name: "FX_MCP_TOOLS_FILE", value: files(name).tools }, { name: "FX_MCP_CALL_LOG", value: files(name).calls }],
+      }));
+      const called = (name: string) => existsSync(files(name).calls) ? readFileSync(files(name).calls, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool) : [];
+      // The names fx shows for each server's tools, by the tool's own name.
+      const listedNames = (raw: string, callId: string): Record<string, string> => {
+        for (const message of JSON.parse(raw).prompt) {
+          if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+          for (const part of message.content) {
+            if (part.toolCallId !== callId) continue;
+            const page = JSON.parse(part.output.value) as { mcp_tools: Array<{ name: string; description: string }> };
+            return Object.fromEntries(page.mcp_tools.map((row) => [/^The (.+) tool of the listed-tools fixture$/.exec(row.description)![1]!, row.name]));
+          }
+        }
+        return {};
+      };
+      const session = async (steps: unknown[]) => {
+        const gateway = startFakeGateway(steps as never);
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          const created = await client.request("session/new", { cwd: root.workspace, mcpServers: servers }, 2) as any;
+          expect(created.error).toBeUndefined();
+          await client.readLine();
+          await client.request("session/set_mode", { modeId: "auto" }, 3);
+          const prompt = await runPrompt(client, "Run b_c and c.", TIMEOUT);
+          expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+          expect(client.stderr).toBe("");
+          return prompt;
+        } finally {
+          await client?.close();
+          client = undefined;
+          gateway.stop();
+        }
+      };
+      try {
+        // With no rule yet, a search shows each tool's name.
+        const names: Record<string, Record<string, string>> = {};
+        writeFileSync(join(root.home, ".fx", "settings.json"), "{}");
+        await session([
+          fakeGatewayToolCall("list_a", "toolbox", { search: "", server: "a" }),
+          (raw: string) => {
+            names.a = listedNames(raw, "list_a");
+            return fakeGatewayToolCall("list_a_b", "toolbox", { search: "", server: "a_b" });
+          },
+          (raw: string) => {
+            names.a_b = listedNames(raw, "list_a_b");
+            return finalText("LISTED");
+          },
+        ]);
+        expect(names.a!.b_c).toMatch(/^mcp_a_b_c_[0-9a-f]+$/);
+        expect(names.a_b!.c).toMatch(/^mcp_a_b_c_[0-9a-f]+$/);
+
+        // The deny names neither alias, yet it stops both tools, and no call asks the client.
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { mcp_a_b_c: "deny" } }));
+        const denied = await session([
+          fakeGatewayToolCall("run_a", "toolbox", { run: names.a!.b_c, arguments: { text: "denied" } }),
+          fakeGatewayToolCall("run_a_b", "toolbox", { run: names.a_b!.c, arguments: { text: "denied" } }),
+          fakeGatewayToolCall("run_plain", "toolbox", { run: "mcp_a_b_c", arguments: { text: "denied" } }),
+          finalText("ACP_SHARED_DENY_DONE"),
+        ]);
+        expect(denied.messages.some((message) => message.method === "session/request_permission")).toBe(false);
+        expect({ a: called("a"), a_b: called("a_b") }).toEqual({ a: [], a_b: [] });
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "ACP names a toolbox run of an alias fx never had as an MCP tool, live and on session/load, and keeps a direct call's name as typed",
     async () => {
       // A toolbox run runs an MCP tool, so its card never shows the alias,

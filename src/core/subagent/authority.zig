@@ -602,7 +602,7 @@ pub const Resolver = struct {
         // host's): full access ignores them, as it does on every MCP path.
         const scoped = try cloneIntegrations(alloc, integration_source, current.profile, view_source);
         defer freeStrings(alloc, scoped);
-        const integrations = try cloneWithoutDeniedMcp(alloc, scoped, current.permission_mode, host.rules);
+        const integrations = try cloneWithoutDeniedMcp(alloc, scoped, view_source, current.permission_mode, host.rules);
         errdefer freeStrings(alloc, integrations);
         var rules = try types.dupePermissionRuleSet(alloc, host.rules);
         errdefer rules.deinit(alloc);
@@ -857,12 +857,14 @@ fn cloneIntegrations(
     return cloneStrings(alloc, kept.items);
 }
 
-/// `values`, MCP tool names, without the ones a deny rule names, except for an
-/// agent in full access (`permissions.mcpRules`). The hosts list every loaded
-/// tool, so this is the one place the rules cut a subagent's integrations.
+/// `values`, MCP tool names, without the ones a deny rule names by the
+/// tool's permission name in `view`, except for an agent in full access
+/// (`permissions.mcpRules`). The hosts list every loaded tool, so this is the
+/// one place the rules cut a subagent's integrations.
 fn cloneWithoutDeniedMcp(
     alloc: Allocator,
     values: []const []const u8,
+    view: ?*const mcp_access.View,
     mode: types.PermissionMode,
     rules: types.PermissionRuleSet,
 ) ![][]u8 {
@@ -870,7 +872,8 @@ fn cloneWithoutDeniedMcp(
     var kept: std.ArrayList([]const u8) = .empty;
     defer kept.deinit(alloc);
     for (values) |name| {
-        if (permissions.rulesDenyAllTargetsForPermission(used, name)) continue;
+        const permission_name = if (view) |known| if (known.tool(name)) |tool| tool.permissionName() else name else name;
+        if (permissions.rulesDenyAllTargetsForPermission(used, permission_name)) continue;
         try kept.append(alloc, name);
     }
     return cloneStrings(alloc, kept.items);
@@ -2077,13 +2080,13 @@ test "a subagent's integrations lose the names a deny rule names outside full ac
     const names = [_][]const u8{ "mcp_a_secret", "mcp_a_open", "mcp_b_open" };
 
     for ([_]types.PermissionMode{ .ask, .auto }) |mode| {
-        const kept = try cloneWithoutDeniedMcp(alloc, &names, mode, rules);
+        const kept = try cloneWithoutDeniedMcp(alloc, &names, null, mode, rules);
         defer freeStrings(alloc, kept);
         try std.testing.expectEqual(@as(usize, 2), kept.len);
         try std.testing.expectEqualStrings("mcp_a_open", kept[0]);
         try std.testing.expectEqualStrings("mcp_b_open", kept[1]);
     }
-    const all = try cloneWithoutDeniedMcp(alloc, &names, .yolo, rules);
+    const all = try cloneWithoutDeniedMcp(alloc, &names, null, .yolo, rules);
     defer freeStrings(alloc, all);
     try std.testing.expectEqual(@as(usize, 3), all.len);
     try std.testing.expectEqualStrings("mcp_a_secret", all[0]);

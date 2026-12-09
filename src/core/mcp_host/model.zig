@@ -193,7 +193,7 @@ pub const Catalog = struct {
     /// tool context.
     pub fn runtimeCapabilities(c: *Catalog) tool_mcp_runtime.RuntimeCapabilities {
         const ops = Operations(Catalog);
-        return .{ .context = c, .has_tool = ops.hasTool, .tool_name = ops.toolName, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
+        return .{ .context = c, .has_tool = ops.hasTool, .tool_name = ops.toolName, .permission = ops.permission, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
     }
 
     /// Points a tool context's MCP operations at this catalog. Every surface
@@ -213,6 +213,7 @@ pub const Catalog = struct {
         tc.mcp_ctx = source;
         tc.mcp_has_tool = ops.hasTool;
         tc.mcp_tool_name = ops.toolName;
+        tc.mcp_permission = ops.permission;
         tc.mcp_access_changed = ops.accessChanged;
         tc.mcp_validate_tool = ops.validateTool;
         tc.mcp_call_tool = ops.callTool;
@@ -393,7 +394,7 @@ pub const Catalog = struct {
             return c.whyUnavailableLocked(alloc, name, access);
         };
         if (!c.allowsLocked(access, found.server, name)) return null;
-        if (permissions.rulesDenyAllTargetsForPermission(permission_rules, name)) return null;
+        if (try tool_search.rulesHide(alloc, permission_rules, c.servers[found.server].name, found.tool)) return null;
         const instructions = try c.runtime.instructions(alloc, c.servers[found.server].name);
         defer if (instructions) |text| alloc.free(text);
         var projection = try selected_schema.project(alloc, found.tool.*, instructions, limits);
@@ -424,7 +425,7 @@ pub const Catalog = struct {
             const instructions = try c.runtime.instructions(alloc, s.name);
             defer if (instructions) |text| alloc.free(text);
             for (l.tools) |*tool| {
-                if (permissions.rulesDenyAllTargetsForPermission(permission_rules, tool.prefixed_name)) continue;
+                if (try tool_search.rulesHide(alloc, permission_rules, s.name, tool)) continue;
                 if (!c.allowsLocked(access, i, tool.prefixed_name)) continue;
                 try loaded.add(alloc, tool.*, instructions, c.bindingLocked(i, tool.*), limits);
             }
@@ -447,7 +448,7 @@ pub const Catalog = struct {
         defer c.mutex.unlock(c.io);
         const found = c.findLocked(name) orelse return .unavailable;
         if (!c.allowsLocked(access, found.server, name)) return .unavailable;
-        if (permissions.rulesDenyAllTargetsForPermission(permission_rules, name)) return .unavailable;
+        if (try tool_search.rulesHide(alloc, permission_rules, c.servers[found.server].name, found.tool)) return .unavailable;
         const current = c.bindingLocked(found.server, found.tool.*);
         if (std.meta.eql(known_binding, current)) return .current;
         const instructions = try c.runtime.instructions(alloc, c.servers[found.server].name);
@@ -526,7 +527,9 @@ pub const Catalog = struct {
                 errdefer alloc.free(name);
                 const owner_server = try alloc.dupe(u8, s.name);
                 errdefer alloc.free(owner_server);
-                try tools.append(alloc, .{ .name = name, .server_name = owner_server });
+                const permission_name = try tool_names.permissionNameOf(alloc, s.name, tool.original_name);
+                errdefer alloc.free(permission_name);
+                try tools.append(alloc, .{ .name = name, .server_name = owner_server, .permission_name = permission_name });
             }
         }
         const owner = try alloc.dupe(u8, owner_id);
@@ -727,6 +730,44 @@ pub const Catalog = struct {
         const tool = try alloc.dupe(u8, found.tool.original_name);
         errdefer alloc.free(tool);
         return .{ .server = server, .tool = tool, .title = try catalog_state.displayTitle(alloc, found.tool.*) };
+    }
+
+    /// The permission name of the tool `name` calls (`tool_names.permissionNameOf`), from its server and its own
+    /// name, never from `name`, and whether another tool of a loaded list has the same one. The lists of the other
+    /// servers that could have a tool of that name load first, so the answer does not depend on which lists loaded
+    /// before. Null when no list has `name`. The name is owned by `alloc`.
+    pub fn permissionOf(c: *Catalog, alloc: Allocator, name: []const u8) Allocator.Error!?types.McpPermission {
+        c.ensure(name, null) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        const permission_name = found: {
+            c.mutex.lockUncancelable(c.io);
+            defer c.mutex.unlock(c.io);
+            const found = c.findLocked(name) orelse return null;
+            break :found try tool_names.permissionNameOf(alloc, c.servers[found.server].name, found.tool.original_name);
+        };
+        errdefer alloc.free(permission_name);
+        for (c.currentServers()) |s| {
+            if (s.held != null or !tool_names.matchesServer(permission_name, s.name)) continue;
+            if (c.listLoaded(s.name)) continue;
+            c.refresh(s.name, null) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        }
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        // The tool itself is one; any other makes the name shared.
+        var holders: usize = 0;
+        for (c.lists, c.servers) |l, s| {
+            if (l.state != .loaded) continue;
+            for (l.tools) |tool| {
+                if (tool_names.permissionNameIs(permission_name, s.name, tool.original_name)) holders += 1;
+            }
+        }
+        return .{ .name = permission_name, .shared = holders > 1 };
+    }
+
+    fn listLoaded(c: *Catalog, server: []const u8) bool {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        const i = c.indexLocked(server) orelse return true;
+        return c.lists[i].state == .loaded;
     }
 
     /// `allowsLocked` for a tool in a loaded list; false when none has it.
@@ -1174,6 +1215,13 @@ fn Operations(comptime Source: type) type {
             const identity = try c.toolIdentity(alloc, name) orelse return null;
             if (identity.title) |title| alloc.free(title);
             return .{ .server = identity.server, .tool = identity.tool };
+        }
+
+        fn permission(raw: *anyopaque, alloc: Allocator, name: []const u8) Allocator.Error!?types.McpPermission {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return null;
+            defer source.releaseCatalog(c);
+            return c.permissionOf(alloc, name);
         }
 
         fn accessChanged(raw: *anyopaque, access: Access) bool {

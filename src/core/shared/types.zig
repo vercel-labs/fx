@@ -296,6 +296,17 @@ pub const McpToolName = struct {
     tool: []const u8,
 };
 
+/// The name an MCP tool's permission rules, session grants, hooks, and
+/// safety review match: `mcp_<server>_<tool>` from its identity
+/// (`src/core/mcp/tool_names.zig` `permissionNameOf`), never its alias.
+/// `shared` when another tool the host knows has the same name, as `a`'s
+/// `b_c` and `a_b`'s `c` do: a deny or ask for the name covers both, and an
+/// exact allow or grant covers neither.
+pub const McpPermission = struct {
+    name: []const u8,
+    shared: bool = false,
+};
+
 /// Where an admitted shell command runs: on this machine (`local`), in the
 /// kept remote sandbox (`remote`), or in a fresh isolated sandbox (`isolated`).
 /// Live lifecycle events and in-memory transcript records carry it; saved
@@ -1327,6 +1338,12 @@ pub const ToolCall = struct {
     /// words (`src/core/mcp/tool_words.zig`). Borrowed only for this action.
     /// Copies and durable/provider encodings omit it.
     mcp_tool: ?McpToolName = null,
+    /// The permission name of the MCP tool this call runs or a toolbox open
+    /// opens, set by admission from the catalog's identity of the tool
+    /// (`src/core/tooling/tool_admission.zig` `withMcpPermission`).
+    /// Borrowed only for this action. Copies and durable/provider encodings
+    /// omit it.
+    mcp_permission: ?McpPermission = null,
 
     /// The name the model called, which this call's result goes back under.
     pub fn calledName(self: ToolCall) []const u8 {

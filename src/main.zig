@@ -8671,6 +8671,7 @@ fn catalogWiredContext(tui: tool_runtime.Context, mcp: ?*mcp_host.Host) tool_run
     ctx.mcp_ctx = null;
     ctx.mcp_has_tool = null;
     ctx.mcp_tool_name = null;
+    ctx.mcp_permission = null;
     ctx.mcp_access_changed = null;
     ctx.mcp_validate_tool = null;
     ctx.mcp_call_tool = null;

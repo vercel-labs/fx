@@ -1304,6 +1304,43 @@ pub fn mcpRules(mode: types.PermissionMode, rules: types.PermissionRuleSet) type
     return if (mode == .yolo) .{} else rules;
 }
 
+/// `rules` for an MCP tool whose permission name `name` another known tool
+/// shares (`types.McpPermission.shared`): an allow that names `name` exactly,
+/// as the rule's tool or as an open's target, becomes an ask, since it can't
+/// say which tool it meant. A deny, an ask, and a wildcard keep their meaning.
+/// The rules borrow `rules`' text; the slice lives in `arena`.
+pub fn rulesForSharedMcpName(arena: std.mem.Allocator, rules: types.PermissionRuleSet, name: []const u8) std.mem.Allocator.Error!types.PermissionRuleSet {
+    const copy = try arena.dupe(types.PermissionRule, rules.rules);
+    for (copy) |*rule| {
+        if (rule.action != .allow) continue;
+        const names_tool = std.mem.eql(u8, rule.permission, name);
+        const names_target = std.mem.eql(u8, rule.pattern, name);
+        if (names_tool or names_target) rule.action = .ask;
+    }
+    return .{ .rules = copy };
+}
+
+test "an allow that names a shared MCP permission name exactly asks, and a deny or a wildcard keeps its meaning" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("mcp_a_b_c"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_select_tool"), .pattern = @constCast("mcp_a_b_c"), .action = .allow },
+        .{ .permission = @constCast("mcp_a_*"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_a_b_c"), .pattern = @constCast("*"), .action = .deny },
+    };
+    const shared = try rulesForSharedMcpName(arena, .{ .rules = &rules }, "mcp_a_b_c");
+    try std.testing.expectEqual(types.PermissionAction.ask, shared.rules[0].action);
+    try std.testing.expectEqual(types.PermissionAction.ask, shared.rules[1].action);
+    try std.testing.expectEqual(types.PermissionAction.allow, shared.rules[2].action);
+    try std.testing.expectEqual(types.PermissionAction.deny, shared.rules[3].action);
+    // The caller's rules stay as they were.
+    try std.testing.expectEqual(types.PermissionAction.allow, rules[0].action);
+    const exact_allow = [_]types.PermissionRule{rules[0]};
+    try std.testing.expectEqual(RuleDecision.ask, try ruleDecisionFor(arena, try rulesForSharedMcpName(arena, .{ .rules = @constCast(&exact_allow) }, "mcp_a_b_c"), "/w", "mcp_a_b_c", "mcp_a_b_c", .none));
+}
+
 pub fn rulesDenyAllTargetsForPermission(rules: types.PermissionRuleSet, permission: []const u8) bool {
     return rulesDenyAllTargetsForPermissionAndTool(rules, permission, null);
 }

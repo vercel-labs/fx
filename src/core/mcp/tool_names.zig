@@ -205,7 +205,7 @@ fn splitIdentity(identity: []const u8) struct { server: []const u8, tool: []cons
 }
 
 /// Whether `name` is `permissionNameOf(server, tool)`, without allocating.
-fn permissionNameIs(name: []const u8, server: []const u8, tool: []const u8) bool {
+pub fn permissionNameIs(name: []const u8, server: []const u8, tool: []const u8) bool {
     const server_segment = if (server.len == 0) "server" else server;
     const tool_segment = if (tool.len == 0) "tool" else tool;
     const prefix = core_types.mcp_tool_prefix;

@@ -237,6 +237,7 @@ pub const Context = struct {
     mcp_ctx: ?*anyopaque = null,
     mcp_has_tool: ?tool_mcp_runtime.HasToolFn = null,
     mcp_tool_name: ?tool_mcp_runtime.ToolNameFn = null,
+    mcp_permission: ?tool_mcp_runtime.PermissionFn = null,
     mcp_access_changed: ?tool_mcp_runtime.AccessChangedFn = null,
     mcp_validate_tool: ?tool_mcp_runtime.ValidateToolFn = null,
     mcp_call_tool: ?tool_mcp_runtime.CallToolFn = null,
@@ -1256,9 +1257,12 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
 fn retainNestedAlwaysGrants(
     ctx: Context,
     arena: Allocator,
-    call: ToolCall,
+    asked_call: ToolCall,
     outcome: command_admission.PermissionOutcome,
 ) !void {
+    // The grant names the tool by the permission name admission judged it by.
+    var call = asked_call;
+    if (call.mcp_permission == null) call.mcp_permission = outcome.mcp_permission;
     const prompter = ctx.permission_prompter orelse return;
     if (prompter.retain_grant_fn == null) return;
     const shell_epoch = outcome.human_approval.shell_epoch;
@@ -2806,6 +2810,7 @@ fn mcpRuntimeCapabilities(ctx: Context) tool_mcp_runtime.RuntimeCapabilities {
         .context = ctx.mcp_ctx,
         .has_tool = ctx.mcp_has_tool,
         .tool_name = ctx.mcp_tool_name,
+        .permission = ctx.mcp_permission,
         .validate_tool = ctx.mcp_validate_tool,
         .call_tool = ctx.mcp_call_tool,
         .access = ctx.mcp_access,

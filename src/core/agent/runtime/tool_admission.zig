@@ -1114,10 +1114,15 @@ pub fn applyInitialSessionGrants(
     arena: Allocator,
     local_grants: *std.ArrayList(PermissionGrant),
     workspace_root: []const u8,
-    call: ToolCall,
+    asked_call: ToolCall,
+    mcp_permission: ?types.McpPermission,
     target_path: []const u8,
     shell_epoch: u64,
 ) !void {
+    // The grant names an MCP tool by the permission name admission judged
+    // it by (`PermissionOutcome.mcp_permission`), never its alias.
+    var call = asked_call;
+    if (call.mcp_permission == null) call.mcp_permission = mcp_permission;
     const grants = try tooling_tool_admission.suggestedSessionGrantsForCall(
         workspace_root,
         hooks.tool_registry,

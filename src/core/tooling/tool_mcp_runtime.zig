@@ -10,6 +10,7 @@ const mcp_contract = @import("../mcp/mcp_contract.zig");
 const access_policy = @import("../mcp/access_policy.zig");
 const toolbox = @import("toolbox.zig");
 const mcp_tool_words = @import("../mcp/tool_words.zig");
+const mcp_tool_names = @import("../mcp/tool_names.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -17,6 +18,11 @@ pub const HasToolFn = *const fn (*anyopaque, []const u8, Access) bool;
 /// The server and tool's own name behind alias `name`, for the lines that
 /// name it in words; null when no loaded list has it. Lives in the allocator.
 pub const ToolNameFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpToolName;
+/// The permission name of the MCP tool `name` calls, from the server and the
+/// tool's own name, and whether another known tool has the same one
+/// (`types.McpPermission`); null when no list has the tool. Lives in the
+/// allocator.
+pub const PermissionFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpPermission;
 /// Whether `access` is a subagent's view of servers that have changed since it was given, which allows nothing now.
 pub const AccessChangedFn = *const fn (*anyopaque, Access) bool;
 /// What a search of MCP says when there is no MCP to search.
@@ -359,6 +365,7 @@ pub const RuntimeCapabilities = struct {
     context: ?*anyopaque = null,
     has_tool: ?HasToolFn = null,
     tool_name: ?ToolNameFn = null,
+    permission: ?PermissionFn = null,
     validate_tool: ?ValidateToolFn = null,
     call_tool: ?CallToolFn = null,
     access: Access = .unrestricted,
@@ -374,6 +381,18 @@ pub fn callToolName(runtime: RuntimeCapabilities, arena: Allocator, call: types.
     const context = runtime.context orelse return null;
     const tool_name = runtime.tool_name orelse return null;
     return tool_name(context, arena, alias);
+}
+
+/// The permission name of MCP tool `alias` (`types.McpPermission`): what
+/// `runtime`'s catalog says from the tool's identity; for a host with no
+/// catalog, the name from `named` when the host named the tool, else the
+/// alias. Lives in `arena`.
+pub fn callPermission(runtime: RuntimeCapabilities, arena: Allocator, alias: []const u8, named: ?types.McpToolName) Allocator.Error!types.McpPermission {
+    if (runtime.context) |context| if (runtime.permission) |permission| {
+        if (try permission(context, arena, alias)) |found| return found;
+    };
+    if (named) |tool| return .{ .name = try mcp_tool_names.permissionNameOf(arena, tool.server, tool.tool) };
+    return .{ .name = alias };
 }
 
 /// `call`, named by `callToolName`, for the lines that show it.

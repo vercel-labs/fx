@@ -62,10 +62,19 @@ pub const Candidate = struct {
     binding: tool_mcp_runtime.Binding,
 };
 
+/// Whether a rule denies every target of `tool` of `server_name`, by the
+/// tool's permission name (`tool_names.permissionNameOf`), never its alias.
+pub fn rulesHide(scratch: Allocator, permission_rules: types.PermissionRuleSet, server_name: []const u8, tool: *const McpTool) Allocator.Error!bool {
+    if (permission_rules.rules.len == 0) return false;
+    const permission_name = try tool_names.permissionNameOf(scratch, server_name, tool.original_name);
+    defer scratch.free(permission_name);
+    return permissions.rulesDenyAllTargetsForPermission(permission_rules, permission_name);
+}
+
 /// Whether a tool may appear in a search at all: no rule denies it, and the
 /// model's text projection keeps its names intact.
 pub fn searchable(scratch: Allocator, permission_rules: types.PermissionRuleSet, server_name: []const u8, tool: *const McpTool) !bool {
-    if (permissions.rulesDenyAllTargetsForPermission(permission_rules, tool.prefixed_name)) return false;
+    if (try rulesHide(scratch, permission_rules, server_name, tool)) return false;
     return try tool_result_limits.modelProjectionPreservesText(scratch, server_name) and
         try tool_result_limits.modelProjectionPreservesText(scratch, tool.prefixed_name);
 }
