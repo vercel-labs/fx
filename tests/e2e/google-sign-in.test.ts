@@ -376,7 +376,7 @@ test("fx login google completes via loopback callback, verifies PKCE and code-ha
     models: { google: string };
   };
   expect(settings.provider).toBe("google");
-  expect(settings.models.google).toBe("gemini-4-neon");
+  expect(settings.models.google).toBe("gemini-4-hydrogen");
 }, TIMEOUT);
 
 test("fx login google on access_denied prints Sign-in was canceled. and keeps an earlier account", async () => {
@@ -642,7 +642,7 @@ tmuxTest(
     await session.waitForPane(
       (pane) =>
         pane.includes("Google AI Ultra plan connected (tui-ultra@example.com).") &&
-        pane.includes("Switched to Google with gemini-4-neon."),
+        pane.includes("Switched to Google with gemini-4-hydrogen."),
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);
@@ -1170,7 +1170,7 @@ test("fx login google announces provider switch when changing from gateway and s
   expect(firstResult.stdout).toContain(
     "Google AI Ultra plan connected (ultra@example.com).\n" +
       "Requests follow the Gemini API Unpaid Services Terms: https://ai.google.dev/gemini-api/terms#unpaid-services\n" +
-      "New chats now use Google with gemini-4-neon. To go back, run fx provider gateway.\n",
+      "New chats now use Google with gemini-4-hydrogen. To go back, run fx provider gateway.\n",
   );
 
   // Re-running while settings.provider is already google prints nothing extra.
