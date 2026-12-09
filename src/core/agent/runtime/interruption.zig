@@ -149,6 +149,13 @@ pub fn persistInterruptedWaitTurnOnce(
     );
 }
 
+/// What the person's cancel of this turn decided its "Cancelled" line asks,
+/// so the saved turn shows the same line on resume.
+fn cancelQuestion(hooks: *const AgentRuntimeDeps, finalization: *const TurnFinalizationGuard) types.CancelQuestion {
+    const decided = hooks.cancel_question orelse return .ask;
+    return decided(hooks.ctx, finalization.turn_id);
+}
+
 fn persistInterruptedTurnWithPresentation(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
@@ -204,6 +211,7 @@ fn persistInterruptedTurnWithPresentation(
             .cancelled_command = cancelled_command,
             .cancelled_wait = cancelled_wait,
             .cancellation_origin = cancellation_origin,
+            .cancel_question = cancelQuestion(hooks, finalization),
             .saved_execution = finalization.savedExecution(full_execution),
         } };
         const finished = try types.dupeFinishedPrompt(
@@ -250,6 +258,7 @@ fn persistInterruptedTurnWithPresentation(
         .cancelled_command = cancelled_command,
         .cancelled_wait = cancelled_wait,
         .cancellation_origin = cancellation_origin,
+        .cancel_question = cancelQuestion(hooks, finalization),
         .saved_execution = finalization.savedExecution(full_execution),
     } };
 

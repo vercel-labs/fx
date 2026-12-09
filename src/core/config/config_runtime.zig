@@ -413,7 +413,9 @@ pub fn discoverPaths(alloc: Allocator, workspace_root: []const u8) !Paths {
     return discoverPathsWithOptionalHome(alloc, io_mod.homeDir(), workspace_root);
 }
 
-pub fn discoverPathsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Paths {
+/// `discoverPaths` with the home `home_dir`, as a thread that must not read the
+/// environment takes it; null finds no profile files.
+pub fn discoverPathsFromHome(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8) !Paths {
     return discoverPathsWithOptionalHome(alloc, home_dir, workspace_root);
 }
 
@@ -5922,7 +5924,7 @@ test "selectProviderModel picks the Google default model when none is saved" {
     const missing_google = Settings{ .provider = .google };
     const selection = try selectProviderModel("default/model", &missing_google, null, null);
     try std.testing.expectEqual(model_provider.ProviderId.google, selection.provider);
-    try std.testing.expectEqualStrings("gemini-4-neon", selection.model);
+    try std.testing.expectEqualStrings("gemini-4-hydrogen", selection.model);
 }
 
 test "modelNotSelectedMessage names the provider and both ways to recover" {

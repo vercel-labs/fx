@@ -1659,9 +1659,6 @@ describe("configured provider ACP --provider with no model flag", () => {
 
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
   const fixture = createConfiguredProviderFixture();
-  // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
-  Object.assign(fixture.settings, { experimental: { google: true } });
-  fixture.save();
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
   try {
     const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
@@ -1677,31 +1674,6 @@ test("ACP lists the providers in catalog order, Google second, then configured c
       { value: "local", name: "local" },
       { value: "remote", name: "remote" },
     ]);
-    client.endStdin();
-    expect(await client.waitForExit()).toBe(0);
-    expect(client.stderr).toBe("");
-  } finally {
-    await client.close();
-    fixture.close();
-  }
-});
-
-test("with experimental.google off, ACP offers no Google and refuses it like an unknown provider", async () => {
-  const fixture = createConfiguredProviderFixture();
-  const client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, GEMINI_API_KEY: "gemini-key-that-does-nothing" } });
-  try {
-    const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
-    expect(initialized.error).toBeUndefined();
-    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
-    if (created.error) throw new Error(JSON.stringify(created));
-    const sessionId = created.result.sessionId;
-    const provider = created.result.configOptions.find((option: any) => option.id === "provider");
-    expect(provider.options.map((option: any) => option.value)).toEqual(["gateway", "codex", "grok", "local", "remote"]);
-
-    const google = await client.request("session/set_config_option", { sessionId, configId: "provider", value: "google" }) as any;
-    const unknown = await client.request("session/set_config_option", { sessionId, configId: "provider", value: "zzzprov" }) as any;
-    expect(google.error).toBeDefined();
-    expect(google.error).toEqual(unknown.error);
     client.endStdin();
     expect(await client.waitForExit()).toBe(0);
     expect(client.stderr).toBe("");

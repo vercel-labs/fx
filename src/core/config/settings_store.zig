@@ -161,10 +161,8 @@ pub const UserSettingsPatch = struct {
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, the profile-only switch for the monitor tool.
     experimental_monitor: ?bool = null,
-    /// `experimental.mods` and `experimental.google`, the secret switches in
-    /// `experiments.zig`.
+    /// `experimental.mods`, the secret switch in `experiments.zig`.
     experimental_mods: ?bool = null,
-    experimental_google: ?bool = null,
     /// One `tool_placement.<tool>` entry.
     tool_placement: ?ToolPlacementPatch = null,
     /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
@@ -215,7 +213,6 @@ pub const UserSettingsPatch = struct {
             self.experimental_sandbox_execution == null and
             self.experimental_monitor == null and
             self.experimental_mods == null and
-            self.experimental_google == null and
             self.tool_placement == null and
             self.shortcut == null and
             self.remove == null;
@@ -1553,7 +1550,6 @@ fn applyUserPatchToRoot(
 
     for ([_]struct { name: []const u8, enabled: ?bool }{
         .{ .name = "mods", .enabled = patch.experimental_mods },
-        .{ .name = "google", .enabled = patch.experimental_google },
     }) |secret| {
         const enabled = secret.enabled orelse continue;
         var experimental = if (root.object.getPtr("experimental")) |value| blk: {
@@ -3264,7 +3260,7 @@ test "the secret experiment switches are written and unset in the experimental g
     var store = try Store.initFromHome(alloc, home, .writable);
     defer store.deinit(alloc);
 
-    var outcome = try store.applyUserPatch(alloc, .{ .experimental_mods = true, .experimental_google = true });
+    var outcome = try store.applyUserPatch(alloc, .{ .experimental_mods = true });
     defer outcome.deinit(alloc);
     try std.testing.expect(outcome == .committed);
 
@@ -3274,7 +3270,6 @@ test "the secret experiment switches are written and unset in the experimental g
     defer parsed.deinit();
     const experimental = parsed.value.object.get("experimental").?.object;
     try std.testing.expectEqual(true, experimental.get("mods").?.bool);
-    try std.testing.expectEqual(true, experimental.get("google").?.bool);
     try std.testing.expectEqual(true, experimental.get("hooks").?.bool);
 
     var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.mods" });
@@ -3287,7 +3282,6 @@ test "the secret experiment switches are written and unset in the experimental g
     defer after_parsed.deinit();
     const after_experimental = after_parsed.value.object.get("experimental").?.object;
     try std.testing.expect(after_experimental.get("mods") == null);
-    try std.testing.expectEqual(true, after_experimental.get("google").?.bool);
 }
 
 test "user patch snapshots and removes legacy workspace copies" {

@@ -156,6 +156,7 @@ test {
     _ = @import("core/auth/dpop.zig");
     _ = @import("core/auth/gemini_api_key.zig");
     _ = @import("core/auth/google_oauth.zig");
+    _ = @import("core/auth/google_plan_pause.zig");
     _ = @import("core/auth/google_refresh.zig");
     _ = @import("core/auth/google_session.zig");
     _ = @import("core/auth/grok_oauth.zig");

@@ -194,9 +194,10 @@ pub const TextEmission = union(enum) {
     assistant_rendered: []const u8,
     assistant_restarted: []const u8,
     /// The next assistant text starts a new answer, as after a tool row,
-    /// though no row shows: fx cut a reply at its output limit and asked
-    /// for new work, not for the rest of its text. A host that shows tool
-    /// rows has already ended the answer and can ignore it.
+    /// though no row may show: a reply ended and another may follow, from
+    /// steering, a Stop hook, a later turn, or a cut reply that fx answered
+    /// with new work rather than the rest of its text. A host that draws a
+    /// separator or a tool row has already ended the answer and can ignore it.
     answer_break,
     /// fx's own text about the turn, such as a notice that it resends.
     operational: []const u8,
@@ -321,6 +322,10 @@ pub const AgentRuntimeDeps = struct {
     /// turn is reported, since a prompt typed once it is reported can join
     /// its ending as steering. Hosts without steering leave it unset.
     turn_ends_by_explicit_cancel: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// What the "Cancelled" line of turn `turn_id` asked, which its saved
+    /// end keeps (`types.CancelQuestion`). Hosts that draw no such line
+    /// leave it unset, and the turn asks.
+    cancel_question: ?*const fn (ctx: *anyopaque, turn_id: u64) types.CancelQuestion = null,
     /// Stops the commands that steering moved to the background during turn
     /// `turn_id`, after the user cancelled it (`turn_ends_by_explicit_cancel`).
     /// Called once the turn is reported. It starts the stops and returns
@@ -488,7 +493,7 @@ pub const AgentRuntimeDeps = struct {
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,
     /// Asks the user what to do when a provider's daily limit is reached, and
     /// blocks until they answer. Only the TUI sets it.
-    ask_daily_limit: ?*const fn (ctx: *anyopaque, model: []const u8, offer_api_key: bool) anyerror!DailyLimitChoice = null,
+    ask_daily_limit: ?*const fn (ctx: *anyopaque, model: []const u8, on_google_plan: bool) anyerror!DailyLimitChoice = null,
     /// The provider and model a waiting request continues with, taken once
     /// from the worker's own copy so the worker thread never touches the
     /// view's strings. Null: the request keeps the job's model.
