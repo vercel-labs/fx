@@ -442,7 +442,12 @@ test {
     _ = @import("core/runner/copy_writer.zig");
     _ = @import("core/runner/decide.zig");
     _ = @import("core/runner/policy.zig");
+    _ = @import("core/sandbox/link.zig");
+    _ = @import("core/sandbox/markers.zig");
+    _ = @import("core/sandbox/run.zig");
     _ = @import("core/sandbox/sandbox.zig");
+    _ = @import("core/sandbox/state.zig");
+    _ = @import("core/sandbox/vercel.zig");
     _ = @import("core/session/artifact_digest.zig");
     _ = @import("core/session/cancel_marker.zig");
     _ = @import("core/session/command_replay_store.zig");
