@@ -3030,6 +3030,22 @@ class UnreadablePathTests(unittest.TestCase):
                     model.write_text_replacing(record, "new\n", "the record")
             self.assertRegex(str(raised.exception), rf"^could not write the record: {folder}/\.blocked\.json\.[0-9a-f]+\.tmp: Permission denied$")
             self.assertIsNone(getattr(raised.exception, "__notes__", None))
+        with self.subTest(case="write_text_replacing stopped right after its open made the file"):
+            # The ship gate of #5027: a Ctrl+C after io.open made the file,
+            # while it set up the text wrapper, came before `made` was set,
+            # and the temporary was left.
+            record = folder / "opened.json"
+            real_open = pathlib.Path.open
+
+            def made_then_stopped(path, *args, **kwargs):
+                if path.name.startswith(".opened.json."):
+                    real_open(path, *args, **kwargs).close()
+                    raise KeyboardInterrupt
+                return real_open(path, *args, **kwargs)
+
+            with mock.patch.object(pathlib.Path, "open", made_then_stopped), self.assertRaises(KeyboardInterrupt):
+                model.write_text_replacing(record, "new\n", "the record")
+            self.assertEqual([], [path.name for path in folder.iterdir() if path.name.startswith(".opened.json.")])
         for mode in (0o000, 0o444):
             with self.subTest(case=f"write_text_replacing in a folder at {mode:o}"):
                 locked = self.root / f"locked-{mode:o}"
