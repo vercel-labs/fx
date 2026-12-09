@@ -228,6 +228,10 @@ pub const Session = struct {
     identity: Identity,
     /// Under `mutex`.
     state: fold.State = .{},
+    /// The format version every line this handle frames has: the session's
+    /// own, read from its tail on open, taken from the lines a fork copies,
+    /// or raised by `raiseVersion`. Never lowered. Under `mutex`.
+    write_version: u32 = schema.first_version,
     phase: Phase,
     /// Import only (D8): keep the original timestamp of each event.
     import_ts: ?u64 = null,
@@ -434,6 +438,16 @@ pub const Session = struct {
 
     /// `append`, plus what the catalog needs to know. `ts_ms` stamps the
     /// batch with an original time (import only).
+    /// Writes every later line with format version `v` or newer, from the
+    /// next append on: the host does this before the first line a reader
+    /// of an older version would get wrong (`schema.version`).
+    pub fn raiseVersion(session: *Session, v: u32) void {
+        std.debug.assert(v <= schema.version);
+        session.mutex.lockUncancelable(session.env.s.io);
+        defer session.mutex.unlock(session.env.s.io);
+        session.write_version = @max(session.write_version, v);
+    }
+
     pub fn appendReport(session: *Session, events: []const fold.Event, ts_ms: ?u64) AppendError!Appended {
         const io = session.env.s.io;
         var sync_through: ?u64 = null;
@@ -1004,7 +1018,7 @@ pub const Session = struct {
         var fields: std.ArrayList(u8) = .empty;
         defer fields.deinit(gpa);
         try schema.appendBody(gpa, &fields, body);
-        log_mod.appendLine(gpa, out, seq, ts, std.meta.activeTag(body), fields.items) catch |err| switch (err) {
+        log_mod.appendLine(gpa, out, session.write_version, seq, ts, std.meta.activeTag(body), fields.items) catch |err| switch (err) {
             error.TooLarge => return error.TooLarge,
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -1486,6 +1500,8 @@ pub fn openResume(env: *const Env, options: ResumeOptions) OpenError!*Session {
         .identity = parts.loaded.identity,
         .state = parts.loaded.state,
         .phase = .{ .live = .{ .dir = parts.dir, .log = parts.log, .lock = parts.lock } },
+        // A raised session stays raised (`schema.first_version`).
+        .write_version = parts.log.tail_version,
         .snapshot_base = parts.loaded.snapshot_end,
         .created_ms = parts.loaded.created_ms,
         .updated_ms = parts.loaded.updated_ms,
@@ -2765,6 +2781,8 @@ fn copyFolded(
         _ = arena.reset(.retain_capacity);
         const source_line = copied[at .. nl + 1];
         const source_header = log_mod.checkLine(source_line) catch |io_err| return storage.ioFault(io_err);
+        // The fork keeps the version of every line it copies.
+        session.write_version = @max(session.write_version, source_header.v);
         const start = session.batch.items.len;
         if (source_header.kind == .snapshot) {
             encoded.clearRetainingCapacity();
@@ -3308,6 +3326,73 @@ const session_tests = struct {
     }
 
     const item: fold.Event = .{ .item = .{ .type = "assistant", .data = "{\"text\":\"piece\"}" } };
+
+    /// The format version of each line of session `id`'s log, oldest first.
+    fn lineVersions(t: *TestEnv, id: []const u8) ![]u32 {
+        const dir = try t.env.s.openDir(t.env.root, id);
+        defer t.env.s.closeDir(dir);
+        const file = try t.env.s.openFile(dir, "log.jsonl", .read_only);
+        defer t.env.s.closeFile(file);
+        const bytes = try gpa.alloc(u8, @intCast(try t.env.s.length(file)));
+        defer gpa.free(bytes);
+        _ = try t.env.s.readAt(file, bytes, 0);
+        var versions: std.ArrayList(u32) = .empty;
+        errdefer versions.deinit(gpa);
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, bytes, at, '\n')) |nl| : (at = nl + 1) {
+            try versions.append(gpa, (try log_mod.checkLine(bytes[at .. nl + 1])).v);
+        }
+        return versions.toOwnedSlice(gpa);
+    }
+
+    test "a raised format version holds for every later line, through a resume and a fork (R3.5)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item });
+        s.raiseVersion(schema.open_turn_version);
+        _ = try s.append(&.{item});
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        crash(&t, s);
+        // The resume's repair and every later line keep the raised version.
+        const r = try resumeRoot(&t, id);
+        _ = try r.append(&.{ .turn_started, item, .turn_committed });
+        try closeAndDestroy(r);
+        const versions = try lineVersions(&t, id);
+        defer gpa.free(versions);
+        // Line 1, the turn's start and its first item came before the raise.
+        try testing.expect(versions.len > 6);
+        for (versions[0..3]) |v| try testing.expectEqual(schema.first_version, v);
+        for (versions[3..]) |v| try testing.expectEqual(schema.open_turn_version, v);
+        // A fork that copies a raised line writes its own lines raised too.
+        const f = try session_mod.openFork(&t.env, .{ .source = id, .at = .last_good, .workspace = "/w", .host = .app });
+        _ = try f.append(&.{ .turn_started, item, .turn_committed });
+        const fork_id = try gpa.dupe(u8, f.id());
+        defer gpa.free(fork_id);
+        try closeAndDestroy(f);
+        const forked = try lineVersions(&t, fork_id);
+        defer gpa.free(forked);
+        for (forked[forked.len - 4 ..]) |v| try testing.expectEqual(schema.open_turn_version, v);
+    }
+
+    test "a session that never raises its format version keeps the first one" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        const r = try resumeRoot(&t, id);
+        _ = try r.append(&.{ .turn_started, item, .turn_committed });
+        try closeAndDestroy(r);
+        const versions = try lineVersions(&t, id);
+        defer gpa.free(versions);
+        for (versions) |v| try testing.expectEqual(schema.first_version, v);
+    }
 
     test "a session that never starts a turn leaves nothing on disk" {
         var t: TestEnv = undefined;
@@ -5194,7 +5279,7 @@ const session_tests = struct {
     fn writeRawLog(t: *TestEnv, id: []const u8, lines: []const RawLine) !void {
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(gpa);
-        for (lines, 0..) |line, i| try log_mod.appendLine(gpa, &bytes, i + 1, 1000 + i, line.kind, line.body);
+        for (lines, 0..) |line, i| try log_mod.appendLine(gpa, &bytes, schema.first_version, i + 1, 1000 + i, line.kind, line.body);
         const path = try gpa.print("{s}/log.jsonl", .{id});
         defer gpa.free(path);
         try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes.items });

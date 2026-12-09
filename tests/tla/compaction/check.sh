@@ -77,6 +77,21 @@
 #                                               another compaction after the
 #                                               fault says try again          FaultSaysReopen
 #
+# OpenTurnParts.tla is one long turn that fx compacts many times before it
+# ends, and what each compaction saves on disk. open-turn-parts-design-a
+# (chained part records) and open-turn-parts-design-b (the host reads the
+# turn back from the log) must pass every rule.
+#
+#   open-turn-parts-current-bounded   fx before it: each line holds the turn
+#                                     so far                         BoundedLine
+#   open-turn-parts-current-holds     fx before it keeps the turn exact     -
+#   mutation-a-reuse-name             a part numbered from the line  NoNameReuse
+#   mutation-a-line-first             the line before its part       PartsCited
+#   mutation-b-reader-skips           the reader skips earlier items SavedTurnExact
+#   mutation-a-no-raise, -b-no-raise  no format version raise        SavedTurnExact
+#   mutation-a-not-sticky, -b-not-sticky
+#                                     later lines in the old version SavedTurnExact
+#
 # Usage: ./check.sh [config ...]
 set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/."
@@ -112,4 +127,15 @@ CompactionCancel compaction-cancel-save-fault-today FaultSaysReopen -deadlock
 CompactionCancel compaction-cancel-mutation-fault-writes NoWriteAfterFault -deadlock
 CompactionCancel compaction-cancel-mutation-fault-retry FaultSaysReopen -deadlock
 CompactionCancel compaction-cancel-mutation-fault-again-retry FaultSaysReopen -deadlock
+OpenTurnParts open-turn-parts-current-bounded BoundedLine -deadlock
+OpenTurnParts open-turn-parts-current-holds - -deadlock
+OpenTurnParts open-turn-parts-design-a - -deadlock
+OpenTurnParts open-turn-parts-design-b - -deadlock
+OpenTurnParts open-turn-parts-mutation-a-reuse-name NoNameReuse -deadlock
+OpenTurnParts open-turn-parts-mutation-a-line-first PartsCited -deadlock
+OpenTurnParts open-turn-parts-mutation-b-reader-skips SavedTurnExact -deadlock
+OpenTurnParts open-turn-parts-mutation-a-no-raise SavedTurnExact -deadlock
+OpenTurnParts open-turn-parts-mutation-b-no-raise SavedTurnExact -deadlock
+OpenTurnParts open-turn-parts-mutation-a-not-sticky SavedTurnExact -deadlock
+OpenTurnParts open-turn-parts-mutation-b-not-sticky SavedTurnExact -deadlock
 VERDICTS

@@ -76,7 +76,7 @@ Key rules:
 
 * `src/core/` owns contracts, runtimes, config, sessions, permissions, MCP, skills.
 
-* `src/core/compactor/` owns context compaction. Outside code imports only its front door, `compactor.zig`, and the compactor imports only shared basics and model configuration; its caller hands in the model caller, the record store, and the session's projection of saved turns into chat messages. `scripts/check-compactor-boundary.sh` enforces this in CI.
+* `src/core/compactor/` owns context compaction. Outside code imports only its front door, `compactor.zig`, and the compactor imports only shared basics and model configuration; its caller hands in the model caller, the record store, the session's projection of saved turns into chat messages, and the session's reading of the turn its newest checkpoint left in progress, whole, from the log, which gives that turn's saved record its text once the turn ends, so no checkpoint keeps a copy of it. `scripts/check-compactor-boundary.sh` enforces this in CI.
 
 * `src/core/indexer/` is the native workspace indexer. It reads git's ignore rules, repository layout, and git config as data and never starts a process, so a repository's configuration cannot make it run a program. Outside code imports only its front door, `indexer.zig`, and the indexer imports only the standard library, its own files, `io.zig`, and `debug_trace.zig`. `@`-completion, `glob_files`, and `grep_files` list files only through it and never start a process. `scripts/check-indexer-boundary.sh` enforces this in CI.
 

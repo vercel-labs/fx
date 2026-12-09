@@ -2920,6 +2920,7 @@ pub const Session = struct {
         const terminal_path = try profile_paths.rootPath(self.alloc, self.store.home, &.{ terminal_dir_name, self.id() });
         defer self.alloc.free(terminal_path);
         self.capability = try session_child_store.SessionChildCapability.initBlobs(self.alloc, self.host.blobs(), terminal_path, .writable);
+        self.capability.?.setOpenTurnReader(.{ .context = self, .read_fn = readCutTurnErased });
         return &self.capability.?;
     }
 
@@ -4944,6 +4945,10 @@ pub const Session = struct {
             .keep_tool_steps = trim.tool_steps,
             .keep_steering = trim.steering,
         };
+        // A cut turn's text stays only in the log (`readCutTurn`). An fx
+        // that knows only the first format would save the turn without it,
+        // so from this line on the session opens read-only there (R3.5).
+        if (trim.tool_steps != 0 or trim.steering != 0) self.handle.raiseVersion(sm.open_turn_version);
         _ = self.write(&.{.{ .compacted = try jsonValue(arena.allocator(), data) }}) catch |err| {
             // Some or all of the line may be in the log, and the session
             // refuses every later write (D29, D40): only a reopen reads what
@@ -5207,6 +5212,60 @@ pub const Session = struct {
         }
         return restored;
     }
+
+    fn readCutTurnErased(context: *anyopaque, alloc: Allocator) anyerror!?types.HistoryTurn {
+        const self: *Session = @ptrCast(@alignCast(context));
+        return self.readCutTurn(alloc);
+    }
+
+    /// The turn the newest compaction cut, whole: with the steps that
+    /// compaction and the ones before it covered, which the history leaves
+    /// out (D87). Null when that compaction cut no turn. Built in `alloc`.
+    /// Takes no lock, as `visitHistory`.
+    pub fn readCutTurn(self: *Session, alloc: Allocator) !?types.HistoryTurn {
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        const src = self.source();
+        const state = try self.handle.state(sa);
+        const offset = state.compaction_offset orelse return null;
+        const cursor: sm.Cursor = .{ .offset = offset, .seq = state.last_compaction_seq orelse return error.InvalidSessionFormat };
+        var page = try src.read(sa, .{ .at = cursor }, 1);
+        defer page.deinit();
+        const data = compactedData(&page) orelse return error.InvalidSessionFormat;
+        const compacted = try decodeCompacted(sa, data);
+        var turn = compacted.keep_from_turn orelse return null;
+        var covered: types.ContextHistoryCut = .{ .tool_steps = compacted.keep_tool_steps, .steering = compacted.keep_steering };
+        const line_turn = page.entries[0].body.?.compacted.turn;
+        if (line_turn) |number| if (try src.givenUpStart(sa, cursor, number)) |start| {
+            turn = start.keep_from_turn orelse return null;
+            covered = .{ .tool_steps = start.keep_tool_steps, .steering = start.keep_steering };
+        };
+        if (covered.tool_steps == 0 and covered.steering == 0) return null;
+        const from = try src.findTurnStart(cursor, turn);
+        var sink: WholeTurnSink = .{ .alloc = alloc, .number = turn };
+        errdefer if (sink.found) |found| types.freeHistoryTurn(alloc, found);
+        try replay(src, alloc, sa, .{ .at = from }, offset, ReplaySink.init(&sink));
+        return sink.found;
+    }
+
+    /// Keeps the turn numbered `number` that a replay hands on, and frees
+    /// every other.
+    const WholeTurnSink = struct {
+        alloc: Allocator,
+        number: u64,
+        found: ?types.HistoryTurn = null,
+
+        fn turn(sink: *WholeTurnSink, value: types.HistoryTurn, number: ?u64) !void {
+            if (sink.found == null and number != null and number.? == sink.number) {
+                sink.found = value;
+                return;
+            }
+            types.freeHistoryTurn(sink.alloc, value);
+        }
+
+        fn summary(_: *WholeTurnSink, _: []const u8) !void {}
+    };
 
     /// Hands `visitor.append` every turn in the log, oldest first, as v1's
     /// conversation reader does: a compaction hides no turn from the
@@ -13431,6 +13490,54 @@ test "a cut inside a closed turn, then a continuation, restores the turn from th
     const reference_id = try writeCutReference(&t, a, user);
     defer testing.allocator.free(reference_id);
     try testing.expectEqualStrings(try restoredJson(&t, a, reference_id), try restoredJson(&t, a, id));
+}
+
+test "the turn compactions cut reads back whole from the log, and the first cut raises the session's format version (R3.5)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    var summary = "summary".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    try testing.expect(try s.readCutTurn(a) == null);
+    // Two compactions inside the turn, each covering more of its steps.
+    const steps = try stepsUpTo(a, 4);
+    // As the worker streams it: fx's view after each cut, and the whole turn.
+    try s.appendProgress(user, .{ .tool_steps = steps[0..2] }, .{});
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
+    try s.appendProgressWithRecord(user, .{ .tool_steps = steps[1..3] }, .{ .tool_steps = steps[0..3] }, .{}, .keep);
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 0, .compaction_count = 2 }, true, .{ .turns = 0, .tool_steps = 1 });
+    try s.commitTurn(.{ .assistant = .{
+        .user = user,
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = steps[2..4] },
+        .saved_execution = .{ .tool_steps = steps },
+    } }, types.ConversationLanguage.default());
+    const whole = (try s.readCutTurn(a)).?;
+    try testing.expectEqualStrings("work", whole.assistant.user.text);
+    try testing.expectEqual(@as(usize, 4), whole.assistant.execution.tool_steps.len);
+    for (whole.assistant.execution.tool_steps, steps) |got, want| try testing.expectEqualStrings(want.tool_calls[0].id, got.tool_calls[0].id);
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    // Every line from the first cut on has the raised version, so an fx that
+    // knows only the first one opens the session read-only.
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(a, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+    const bytes = try t.tmp.dir.readFileAlloc(io, log_path, a, .limited(1 << 20));
+    var raised = false;
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, bytes, "\n"), '\n');
+    while (lines.next()) |line| {
+        const is_raised = std.mem.startsWith(u8, line, "{\"v\":2,");
+        if (std.mem.find(u8, line, "\"kind\":\"compacted\"") != null) raised = true;
+        try testing.expectEqual(raised, is_raised);
+    }
+    try testing.expect(raised);
 }
 
 test "a compaction whose write may have landed reports the save as uncertain, and a reopen reads the log as it is" {

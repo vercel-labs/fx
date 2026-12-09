@@ -183,7 +183,40 @@ pub const Request = struct {
     /// Refold). The caller sends no conversation, since the conversation
     /// still holds that reasoning.
     fold_every_turn: bool = false,
+    /// Reads back from the session's log the whole turn the newest
+    /// checkpoint left in progress, called only when this compaction ends
+    /// that turn. Null when the session keeps no log, and so no records.
+    open_turn: ?OpenTurnReader = null,
 };
+
+/// The session's reading of the turn its newest checkpoint left in
+/// progress, with the steps every checkpoint covered: the one source of the
+/// turn's exact text once it ends. The session owns its log, so the caller
+/// hands it in.
+pub const OpenTurnReader = struct {
+    context: *anyopaque,
+    read_fn: *const fn (context: *anyopaque, alloc: Allocator) anyerror!?types.HistoryTurn,
+};
+
+/// The turn `earlier` left in progress, whole, when `turns` ends it.
+fn continuedWhole(arena: Allocator, request: Request, earlier: ?summarize.Compacted, turns: []const summarize.Turn, last_turn_open: bool) !?summarize.Turn {
+    const before = earlier orelse return null;
+    if (before.open == null) return null;
+    if (turns.len == 1 and last_turn_open) return null;
+    const reader = request.open_turn orelse return null;
+    const whole = reader.read_fn(reader.context, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            // A log fx cannot read is reported where fx reads it; the
+            // saved turn keeps the part this compaction has.
+            trace.log(true, "the turn in progress could not be read back from the log err={s}; its saved turn has only its newest part", .{@errorName(err)});
+            return null;
+        },
+    } orelse return null;
+    const projected = try turnsFrom(arena, &.{whole}, request.append_messages);
+    if (projected.len != 1) return null;
+    return projected[0];
+}
 
 /// Owns everything it points to except the turns it shares with
 /// `Request.history`. Call `deinit` when done.
@@ -296,6 +329,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         .earlier = earlier,
         .turns = turns,
         .last_turn_open = chosen_fx.splitsLastTurn(),
+        .continued_whole = try continuedWhole(out, request, earlier, turns, chosen_fx.splitsLastTurn()),
         .kept = try turnsFrom(out, chosen_fx.kept, request.append_messages),
         .max_prompt_tokens = request.size.summaryRequestTokens(),
         .conversation_room = if (caller.sends_after_conversation) request.size.roomAfterConversation() else null,
@@ -416,6 +450,7 @@ fn compactWithProvider(
         .earlier = earlier,
         .turns = turns,
         .last_turn_open = chosen.splitsLastTurn(),
+        .continued_whole = try continuedWhole(out, request, earlier, turns, chosen.splitsLastTurn()),
         .kept = try turnsFrom(out, chosen.kept, request.append_messages),
         .max_text_tokens = request.size.compactedTokens(chosen.kept_used),
         .notes = false,

@@ -755,6 +755,13 @@ fn readStoredTextManaged(
     return file.readToEnd(alloc, stored_text_max_bytes);
 }
 
+/// The session's reading of the turn its newest compaction cut, for the
+/// compactor; null for a capability with no session log behind it.
+pub fn compactorOpenTurn(capability: ?*session_child_store.SessionChildCapability) ?compactor.OpenTurnReader {
+    const reader = (capability orelse return null).openTurnReader() orelse return null;
+    return .{ .context = reader.context, .read_fn = reader.read_fn };
+}
+
 /// This session's tool-results folder as fx-compactor's record store, or on
 /// v2 its records kept as blobs (D50). The store borrows `capability`.
 pub fn compactorStore(capability: *session_child_store.SessionChildCapability) compactor.Store {

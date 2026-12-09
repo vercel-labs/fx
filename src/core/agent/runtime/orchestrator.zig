@@ -11377,6 +11377,7 @@ fn processQueuedPromptLoop(
                             .size = size,
                             .caller = summary_model.caller(),
                             .records = if (config.session_child_capability) |capability| result_store.compactorStore(capability) else null,
+                            .open_turn = result_store.compactorOpenTurn(config.session_child_capability),
                             .cancel_flag = config.cancel_flag,
                             .trace_ctx = step_ctx,
                             .runtime_context = try runtimeContextTexts(arena, runtime_context.messages()),

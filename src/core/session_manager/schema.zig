@@ -10,9 +10,26 @@ const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const testing_corpus = @import("testing_corpus.zig");
 
-/// The format version this manager writes and fully understands. A line
-/// with a newer `v` makes the session read-only.
-pub const version: u32 = 1;
+/// The newest format version this manager writes and fully understands. A
+/// line with a newer `v` makes the session read-only.
+///
+/// 1: the first format.
+/// 2: a `compacted` line may leave a turn in progress without its text; the
+///    turn's saved record is read from the log when it ends
+///    (`compactor.OpenTurnReader`). An fx that knows only 1 would save that
+///    record without the turn's earlier part, so such a session must open
+///    read-only there.
+pub const version: u32 = open_turn_version;
+
+/// The version from which a `compacted` line may leave a turn in progress
+/// without its text.
+pub const open_turn_version: u32 = 2;
+
+/// The version a session's lines have until the session holds a line that
+/// needs a newer one (`Session.raiseVersion`), so an older fx still writes
+/// every session that has none. A raise lasts: each later line has it too,
+/// since an open checks only the last lines (`log.zig` `inspectTail`).
+pub const first_version: u32 = 1;
 
 /// Every kind the manager knows. The manager owns this set; fx content
 /// lives inside `data` and `value` fields and is never interpreted here.
@@ -56,12 +73,14 @@ const max_kind_name_bytes = 32;
 pub fn appendHeader(
     gpa: std.mem.Allocator,
     out: *std.ArrayList(u8),
+    v: u32,
     seq: u64,
     ts_ms: u64,
     kind: Kind,
 ) error{OutOfMemory}!void {
+    std.debug.assert(v >= first_version and v <= version);
     try out.print(gpa, "{{\"v\":{d},\"seq\":{d},\"ts\":{d},\"kind\":\"{s}\"", .{
-        version, seq, ts_ms, @tagName(kind),
+        v, seq, ts_ms, @tagName(kind),
     });
 }
 
@@ -1174,7 +1193,7 @@ const testing = std.testing;
 test "header round trip" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
-    try appendHeader(testing.allocator, &out, 7, 1727400000000, .turn_committed);
+    try appendHeader(testing.allocator, &out, first_version, 7, 1727400000000, .turn_committed);
     try testing.expectEqualStrings(
         "{\"v\":1,\"seq\":7,\"ts\":1727400000000,\"kind\":\"turn_committed\"",
         out.items,

@@ -469,6 +469,15 @@ reused as ideas; no v1 code is shared.
 - **Versioning:** `v` is on every line, and only the manager writes it.
   Readers accept every version up to their own, skip unknown kinds, and open
   newer versions read-only.
+  - A session's lines keep `v` 1 until the host raises it
+    (`Session.raiseVersion`), before the first line an older reader would
+    get wrong. Version 2 is the first `compacted` line that leaves a turn in
+    progress without its text, whose saved record comes from the log
+    (`compactor.OpenTurnReader`, `tests/tla/compaction/OpenTurnParts.tla`).
+  - A raise lasts: a resume writes with the highest `v` of the tail it
+    checked, and a fork with the highest `v` it copied, since an open checks
+    only the last lines. So an older fx refuses to resume a raised session
+    (`UnsupportedVersion`) and never writes it.
 - **Migration (D8, D16):** on every start with v2 as the default, during the
   one-release window, an fx background task converts every v1 session with
   at least one turn that isn't in v2 yet. It runs after startup and never on

@@ -67,8 +67,8 @@ pub const OpenTurn = struct {
     users: []const []const u8 = &.{},
     /// What the assistant has done so far, summarized.
     work: []const u8 = "",
-    /// Its exact text so far, kept so the saved turn is complete once the
-    /// turn ends.
+    /// Its exact text so far, in payloads fx wrote before the session log
+    /// gave the saved turn its text. Empty in new ones.
     text: []const u8 = "",
     first_tool: usize = 0,
     last_tool: usize = 0,

@@ -2,6 +2,7 @@ const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
+const types = @import("../shared/types.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 const artifact_digest = @import("artifact_digest.zig");
 
@@ -235,6 +236,8 @@ const CapabilityImpl = struct {
     /// write. `display_session_path` is its path.
     terminal_dir: ?io_mod.VerifiedDir = null,
     display_session_path: []u8,
+    /// The session's reading of the turn its newest compaction cut, whole.
+    open_turn: ?OpenTurnReader = null,
     legacy_direct_kind: ?ManagedChildKind = null,
     legacy_display_route: ?[]u8 = null,
     replace_ops: io_mod.DurableOps,
@@ -757,8 +760,24 @@ pub const MemoryBlobsForTesting = struct {
     }
 };
 
+/// A v2 session's reading of the turn its newest compaction cut, whole, from
+/// its log (`Session.readCutTurn`). The compactor saves that turn's record
+/// from it, so no checkpoint keeps a copy of the turn's text.
+pub const OpenTurnReader = struct {
+    context: *anyopaque,
+    read_fn: *const fn (context: *anyopaque, alloc: Allocator) anyerror!?types.HistoryTurn,
+};
+
 pub const SessionChildCapability = struct {
     impl: *CapabilityImpl,
+
+    pub fn openTurnReader(self: *const SessionChildCapability) ?OpenTurnReader {
+        return self.impl.open_turn;
+    }
+
+    pub fn setOpenTurnReader(self: *SessionChildCapability, reader: OpenTurnReader) void {
+        self.impl.open_turn = reader;
+    }
 
     pub fn duplicate(
         self: *const SessionChildCapability,

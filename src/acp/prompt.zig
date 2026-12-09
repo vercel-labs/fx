@@ -2146,6 +2146,7 @@ fn handleManualCompact(
             .size = agent_runtime.compactionSize(&session.session_rt.agent, capabilities, session.turn_settings.auto_compact_percent, session.model),
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
+            .open_turn = result_store.compactorOpenTurn(sessionChildCapability(session)),
             .cancel_flag = &session.cancel_flag,
             .trace_ctx = .{ .turn_id = ctx.user_turn_id },
             .toolbox_menu = toolbox_menu,

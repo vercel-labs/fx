@@ -61,6 +61,9 @@ pub const max_blob_bytes = session_mod.max_blob_bytes;
 pub const new_id_len = schema.new_id_len;
 pub const newId = schema.newId;
 pub const validId = schema.validId;
+/// The format version from which a `compacted` line may leave a turn in
+/// progress without its text (`Session.raiseVersion`).
+pub const open_turn_version = schema.open_turn_version;
 /// Largest `data` or `value` accepted in one event; the adapter moves
 /// bodies above its own, smaller threshold into blobs.
 const max_value_bytes: usize = log_mod.max_line_bytes - 64 * 1024;
@@ -576,6 +579,13 @@ pub const Session = struct {
 
     pub fn id(s: Session) []const u8 {
         return s.inner.id();
+    }
+
+    /// Writes this and every later line of the session with format version
+    /// `v` or newer, so an fx that knows only an older one opens it
+    /// read-only (`schema.version`). The raise outlives the handle.
+    pub fn raiseVersion(s: Session, v: u32) void {
+        s.inner.raiseVersion(v);
     }
 
     /// Appends a batch and returns the seq of its last line. Returns after
