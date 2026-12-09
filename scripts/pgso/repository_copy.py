@@ -24,13 +24,14 @@ import contextlib
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, copy_file, path_error, remove_file
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, copy_file, path_error, remove_file, resolved
 from scripts.pgso.runner import display_text, emit_progress
 from scripts.zig_imports import display
 
@@ -200,7 +201,14 @@ def _link_outputs(repo_root: pathlib.Path, folder: pathlib.Path, name: str, plac
             if real_folder and (holds_placed or os.path.lexists(target)):
                 walked.append(entry)
             elif not os.path.lexists(target):
-                os.symlink(source / entry, target)
+                try:
+                    os.symlink(source / entry, target)
+                except OSError as error:
+                    # The error's filename is the link's source; the link is
+                    # what could not be made.
+                    raise PgsoError(
+                        f"could not link the snapshot's {(relative / entry).as_posix()}: {display(str(target))}: {error.strerror or error}"
+                    ) from error
         folders[:] = walked
 
 
@@ -209,9 +217,18 @@ def _place(folder: pathlib.Path, parts: tuple[str, ...], source: pathlib.Path) -
     (`_snapshot_folder`), so the file stays inside."""
     name = "/".join(parts)
     destination = _snapshot_folder(folder, parts[:-1], name) / parts[-1]
-    if destination.is_symlink() or destination.is_file():
+    # One lstat in place of is_symlink() and is_file(): on 3.12 and 3.13 they
+    # raise a raw PermissionError in a folder that cannot be searched, and
+    # on 3.14 they say False there.
+    try:
+        mode = destination.lstat().st_mode
+    except FileNotFoundError:
+        mode = None
+    except OSError as error:
+        raise PgsoError(f"could not read the snapshot's {name}: {path_error(destination, error)}") from error
+    if mode is not None and (stat.S_ISLNK(mode) or stat.S_ISREG(mode)):
         remove_file(destination, f"the snapshot's {name}")
-    elif os.path.lexists(destination):
+    elif mode is not None:
         raise PgsoError(f"{name} is a folder in the snapshot")
     # The file was checked before (`repository_copy`), but one that cannot be
     # read, such as one at mode 000, fails only here (`copy_file`).
@@ -226,7 +243,7 @@ def repository_copy(
     path in `placed` holds its own file, and each other entry of a `linked`
     folder, such as `zig-out`, that HEAD does not hold is a link to the
     repository's, at any depth. Removes the snapshot when the block ends."""
-    repo_root = repo_root.resolve()
+    repo_root = resolved(repo_root, "repository root")
     wanted = {}
     for relative, source in placed.items():
         wanted[placed_parts(relative)] = source
