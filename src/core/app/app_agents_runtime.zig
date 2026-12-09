@@ -5219,6 +5219,8 @@ test "a stopped run's wait leaves alone the question of a turn the run does not 
         defer asker.join();
         errdefer worker.requestStop();
         opened = RunQuestionSide.questionOpens(&worker);
+        // The parent stops the run, whose turn 11 has not begun.
+        try std.testing.expectEqual(worker_runtime.TurnStop.before_start, worker.stopTurn(11, .kept_in_log));
         const waiter = try starter.spawn(RunQuestionSide.wait, .{ &completion, &outcome });
         defer waiter.join();
         // A wait that cancels the turn ends the question at once.
