@@ -2607,7 +2607,10 @@ fn appendNoticeRow(
     }
     if (end > label_end) {
         try out.appendSlice(alloc, styles.system_notice_text_style);
-        try appendNoticeText(out, alloc, logical[@max(start, label_end)..end], active_hyperlink.* != null);
+        // The text goes on in the link only when this row opened it again,
+        // so a row that does not, such as a blank line or one that resets
+        // and opens another link first, turns no underline on for it.
+        try appendNoticeText(out, alloc, logical[@max(start, label_end)..end], on_row != null);
         try out.appendSlice(alloc, styles.reset_style);
     }
     if (start == end) try out.appendSlice(alloc, styles.reset_style);
@@ -4631,34 +4634,81 @@ test "a notice row that breaks at a space leaves an opener before it to the next
 
 test "a blank line inside a notice's link opens no link on its row" {
     // From #4786's deep review: the blank row opened the link again with
-    // nothing after it, then closed it, an empty link.
+    // nothing after it, then closed it, an empty link. From #5183's deep
+    // review: the blank row still turned the link's underline on and never
+    // turned it off, so the next row's indent was underlined.
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://a.example\x1b\\";
     const close = "\x1b]8;;\x1b\\";
-    const rendered = try renderSemanticNotice(alloc, .{
-        .topic = "",
-        .tone = .warning,
-        .body = link ++ "abc\n\ndef" ++ close,
-    }, .{}, 20);
-    defer alloc.free(rendered);
-    expectRowsLinkTheirOwnText(rendered) catch |err| {
-        std.debug.print("rows: {any}\n", .{rendered});
-        return err;
-    };
-    // The link's text stays linked on both sides of the blank row.
-    const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
-    defer alloc.free(fed);
-    var grid = try vt_emulator.Grid.init(alloc, 20, 6);
-    defer grid.deinit();
-    try grid.feed(fed);
-    var linked: usize = 0;
-    for (1..7) |row| for (1..21) |col| {
-        const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
-        if (cell.style.hyperlink_id == 0) continue;
-        linked += 1;
-        try std.testing.expect(cell.codepoint >= 'a' and cell.codepoint <= 'f');
-    };
-    try std.testing.expectEqual(@as(usize, 6), linked);
+    const tui: Styles = .{ .system_notice_text_style = "\x1b[38;5;250m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" };
+    for ([_]Styles{ .{}, tui }) |styles| {
+        const rendered = try renderSemanticNotice(alloc, .{
+            .topic = "",
+            .tone = .warning,
+            .body = link ++ "abc\n\ndef" ++ close,
+        }, styles, 20);
+        defer alloc.free(rendered);
+        expectRowsLinkTheirOwnText(rendered) catch |err| {
+            std.debug.print("rows: {any}\n", .{rendered});
+            return err;
+        };
+        // Only the two rows with the link's text turn its underline on and off.
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, rendered, notice_link_underline));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, rendered, notice_link_underline_off));
+        // The link's text stays linked on both sides of the blank row, and
+        // only linked cells are underlined.
+        const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
+        defer alloc.free(fed);
+        var grid = try vt_emulator.Grid.init(alloc, 20, 6);
+        defer grid.deinit();
+        try grid.feed(fed);
+        var linked: usize = 0;
+        for (1..7) |row| for (1..21) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            if (cell.style.hyperlink_id == 0) continue;
+            linked += 1;
+            try std.testing.expect(cell.codepoint >= 'a' and cell.codepoint <= 'f');
+        };
+        try std.testing.expectEqual(@as(usize, 6), linked);
+        try expectUnderlinedExactlyWhereLinked(&grid);
+    }
+}
+
+test "a notice row that resets and opens another link underlines that link's text" {
+    // From #5183's deep review: the row turned the first link's underline
+    // on before its own reset, so the second link's text was linked but not
+    // underlined.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const other = "\x1b]8;;https://b.example\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const tui: Styles = .{ .system_notice_text_style = "\x1b[38;5;250m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" };
+    for ([_]Styles{ .{}, tui }) |styles| {
+        const rendered = try renderSemanticNotice(alloc, .{
+            .topic = "",
+            .tone = .warning,
+            .body = link ++ "abc\n\x1b[0m" ++ other ++ "def" ++ close,
+        }, styles, 20);
+        defer alloc.free(rendered);
+        expectRowsLinkTheirOwnText(rendered) catch |err| {
+            std.debug.print("rows: {any}\n", .{rendered});
+            return err;
+        };
+        const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
+        defer alloc.free(fed);
+        var grid = try vt_emulator.Grid.init(alloc, 20, 6);
+        defer grid.deinit();
+        try grid.feed(fed);
+        var linked: usize = 0;
+        for (1..7) |row| for (1..21) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            if (cell.style.hyperlink_id == 0) continue;
+            linked += 1;
+            try std.testing.expect(cell.codepoint >= 'a' and cell.codepoint <= 'f');
+        };
+        try std.testing.expectEqual(@as(usize, 6), linked);
+        try expectUnderlinedExactlyWhereLinked(&grid);
+    }
 }
 
 test "a notice row cut inside a word leaves the sequences before the cut to the next row" {

@@ -11824,6 +11824,13 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
         try fillFrameNotBusy(&h, &screen, &input, &approval, &live);
         try expectFillFrame(&h, &screen, &live, budget, false, false);
     }
+    // A busy terminal can still be owed the tail of the last step's frame,
+    // whose rows already count as written. fx sends that tail as soon as the
+    // terminal takes bytes again (`pollInputOrWritable`, `drainOwedBytes`),
+    // so the screen is read only once nothing is owed.
+    try h.shell.drainOwedBytes(&h.metrics);
+    try capturePhysicalFrameInto(&h, &screen);
+    try std.testing.expect(!h.shell.hasOwedBytes());
     try expectFillScrollbackIsStore(&h, &screen, markers.items);
 }
 
