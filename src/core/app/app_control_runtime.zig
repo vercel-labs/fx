@@ -28,7 +28,12 @@
 //! its call id, so a live answer uses `wait_id`. A `quit` while a turn waits
 //! or runs closes as a closed window does, so the next launch resumes that
 //! turn and a waiting answer can reach it. An approval that allows a
-//! tool names its `request_id`, so it can only allow the request it saw.
+//! tool names both the `wait_id` of the wait.json that showed it and its
+//! `request_id`, and fx applies it only while that same prompt, from the same
+//! worker, is open, so a late answer never allows another worker's request
+//! that reuses the id (`approvalMismatch`). An MCP call's wait.json carries its
+//! server, its tool, and the argument preview the terminal shows; when fx
+//! cannot name them, it offers only a deny and refuses an allow.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -44,6 +49,7 @@ const ask_user_question = @import("../../tools/agent/ask_user_question.zig");
 const question_answer = @import("../agent/question_answer.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const permission_request = @import("../permissions/permission_request.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const input_question_runtime = @import("input_question_runtime.zig");
 const input_approval_runtime = @import("input_approval_runtime.zig");
@@ -69,6 +75,7 @@ const CommandOp = union(enum) {
         answers: []const []const u8 = &.{},
     },
     answer_approval: struct {
+        wait_id: ?[]const u8 = null,
         request_id: ?u64 = null,
         decision: types.ToolPermissionDecision,
     },
@@ -375,6 +382,7 @@ fn decodeCommand(arena: Allocator, bytes: []const u8) !Command {
     }
 
     if (std.mem.eql(u8, op_name, "answer_approval")) {
+        const wait_id = try optionalNonEmptyString(obj.get("wait_id"));
         const request_id = try optionalU64(obj.get("request_id"));
         const decision_val = obj.get("decision") orelse return error.InvalidCommand;
         if (decision_val != .string) return error.InvalidCommand;
@@ -386,13 +394,14 @@ fn decodeCommand(arena: Allocator, bytes: []const u8) !Command {
             .deny
         else
             return error.InvalidCommand;
-        // An allow without the request's id could allow a request the caller
-        // never saw (RULES.md R4.2); a deny needs none.
-        if (decision != .deny and request_id == null) return error.InvalidCommand;
+        // An allow without the prompt's wait id and the request's id could
+        // allow a request the caller never saw (RULES.md R4.2); a deny needs
+        // neither.
+        if (decision != .deny and (wait_id == null or request_id == null)) return error.InvalidCommand;
         return .{
             .id = id_val.string,
             .op_name = op_name,
-            .op = .{ .answer_approval = .{ .request_id = request_id, .decision = decision } },
+            .op = .{ .answer_approval = .{ .wait_id = wait_id, .request_id = request_id, .decision = decision } },
         };
     }
 
@@ -591,12 +600,79 @@ fn questionPromptHash(prompt: *const question_prompt.QuestionPrompt, source: wor
     return hasher.final();
 }
 
-fn approvalPromptHash(request_id: u64, label: []const u8, command: ?[]const u8) u64 {
-    var hasher = std.hash.Wyhash.init(0x51a7_0002);
-    hasher.update(std.mem.asBytes(&request_id));
-    hasher.update(label);
-    if (command) |cmd| hasher.update(cmd);
+/// Names one open approval: the worker that owns it, `owner`, and everything
+/// its wait.json shows. A new wait id is issued whenever it changes, so an
+/// answer to one prompt never fits another, even one from another worker
+/// with the same request id.
+fn approvalWaitHash(owner: usize, request: permission_request.PermissionRequest) u64 {
+    var hasher = std.hash.Wyhash.init(0x51a7_0003);
+    hasher.update(std.mem.asBytes(&owner));
+    hasher.update(std.mem.asBytes(&request.id));
+    hashField(&hasher, request.label);
+    hashField(&hasher, switch (request.origin) {
+        .active_session => null,
+        .subagent => |name| name,
+    });
+    hashField(&hasher, request.command);
+    hashField(&hasher, request.explanation);
+    hashField(&hasher, request.tool_arguments_preview);
+    hashField(&hasher, if (request.mcp_tool) |name| name.server else null);
+    hashField(&hasher, if (request.mcp_tool) |name| name.tool else null);
     return hasher.final();
+}
+
+/// Adds `value` with its length, so two fields never run together.
+fn hashField(hasher: *std.hash.Wyhash, value: ?[]const u8) void {
+    const bytes = value orelse {
+        hasher.update(&[_]u8{0});
+        return;
+    };
+    hasher.update(&[_]u8{1});
+    hasher.update(std.mem.asBytes(&bytes.len));
+    hasher.update(bytes);
+}
+
+/// Whether wait.json can show what an allow would authorize: an MCP call
+/// needs its server, its tool, and its argument preview (RULES.md R4.2).
+fn approvalDetailsComplete(request: permission_request.PermissionRequest) bool {
+    if (request.mcp_tool == null and request.tool_arguments_preview == null) return true;
+    return request.mcp_tool != null and request.tool_arguments_preview != null;
+}
+
+/// An `answer_approval` as the checks below need it.
+const ApprovalAnswer = struct {
+    wait_id: ?[]const u8,
+    request_id: ?u64,
+    allows: bool,
+};
+
+/// The approval prompt wait.json last showed.
+const ShownApproval = struct {
+    wait_id: ?[]const u8,
+    hash: u64,
+};
+
+/// The approval prompt open now.
+const OpenApproval = struct {
+    request_id: u64,
+    hash: u64,
+    details_complete: bool,
+};
+
+/// Why `answer` must not answer `open`, or null when it may. An allow names
+/// the shown prompt's wait id and request id, and applies only while the
+/// open prompt is still the one that was shown and can show what it allows.
+fn approvalMismatch(answer: ApprovalAnswer, shown: ShownApproval, open: OpenApproval) ?[]const u8 {
+    if (answer.wait_id) |want| {
+        const have = shown.wait_id orelse return "wrong_wait_id";
+        if (!std.mem.eql(u8, want, have)) return "wrong_wait_id";
+        if (shown.hash != open.hash) return "approval_changed";
+    }
+    if (answer.request_id) |want| {
+        if (want != open.request_id) return "wrong_request_id";
+    }
+    if (answer.allows and !open.details_complete) return "approval_details_missing";
+    return null;
 }
 
 fn encodeQuestionWaitJson(
@@ -653,31 +729,53 @@ fn encodeApprovalWaitJson(
     alloc: Allocator,
     session_id: []const u8,
     wait_id: []const u8,
-    request_id: u64,
-    label: []const u8,
-    command: ?[]const u8,
-    explanation: ?[]const u8,
+    request: permission_request.PermissionRequest,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const w = &out.writer;
-    const tool_name: []const u8 = if (command != null) "shell" else blk: {
+    const label = request.label;
+    const tool_name: []const u8 = if (request.command != null) "shell" else blk: {
         const space = std.mem.findScalar(u8, label, ' ') orelse label.len;
         const dot = std.mem.findScalar(u8, label[0..space], '.') orelse space;
         break :blk label[0..dot];
     };
-    const summary: []const u8 = command orelse explanation orelse label;
+    const summary: []const u8 = request.command orelse request.explanation orelse label;
     try w.writeAll("{\"schema\":1,\"session_id\":");
     try text_utils.writeJsonCompact(session_id, w);
     try w.writeAll(",\"wait_id\":");
     try text_utils.writeJsonCompact(wait_id, w);
     try w.writeAll(",\"kind\":\"approval\",\"source\":\"approval\",\"request_id\":");
-    try w.print("{d}", .{request_id});
+    try w.print("{d}", .{request.id});
     try w.writeAll(",\"approval\":{\"tool_name\":");
     try text_utils.writeJsonCompact(tool_name, w);
     try w.writeAll(",\"summary\":");
     try text_utils.writeJsonCompact(summary, w);
-    try w.writeAll(",\"choices\":[\"allow_once\",\"allow_session\",\"deny\"]}}\n");
+    try w.writeAll(",\"label\":");
+    try text_utils.writeJsonCompact(label, w);
+    try w.writeAll(",\"explanation\":");
+    try text_utils.writeJsonCompact(request.explanation, w);
+    try w.writeAll(",\"subagent\":");
+    try text_utils.writeJsonCompact(switch (request.origin) {
+        .active_session => null,
+        .subagent => |name| name,
+    }, w);
+    try w.writeAll(",\"mcp\":");
+    if (request.mcp_tool) |name| {
+        try w.writeAll("{\"server\":");
+        try text_utils.writeJsonCompact(name.server, w);
+        try w.writeAll(",\"tool\":");
+        try text_utils.writeJsonCompact(name.tool, w);
+        try w.writeByte('}');
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll(",\"arguments_preview\":");
+    try text_utils.writeJsonCompact(request.tool_arguments_preview, w);
+    try w.writeAll(if (approvalDetailsComplete(request))
+        ",\"choices\":[\"allow_once\",\"allow_session\",\"deny\"]}}\n"
+    else
+        ",\"choices\":[\"deny\"]}}\n");
     return out.toOwnedSlice();
 }
 
@@ -834,18 +932,10 @@ pub fn Runtime(comptime App: type) type {
             if (agent.approval_prompt.isActive()) {
                 const req = agent.approval_prompt.request orelse return;
                 const view = req.view();
-                const hash = approvalPromptHash(view.id, view.label, view.command);
+                const hash = approvalWaitHash(approvalOwner(app, agent), view);
                 if (app.control.wait_file_present and app.control.active_wait_hash == hash) return;
                 const wait_id = nextWaitId(app) orelse return;
-                const payload = encodeApprovalWaitJson(
-                    app.alloc,
-                    session_id,
-                    wait_id,
-                    view.id,
-                    view.label,
-                    view.command,
-                    view.explanation,
-                ) catch return;
+                const payload = encodeApprovalWaitJson(app.alloc, session_id, wait_id, view) catch return;
                 defer app.alloc.free(payload);
                 writeWait(app, payload, hash);
                 return;
@@ -857,6 +947,13 @@ pub fn Runtime(comptime App: type) type {
                 app.control.active_wait_id = null;
                 app.control.active_wait_hash = 0;
             }
+        }
+
+        /// The worker an answer to `agent`'s approval prompt goes to: a
+        /// subagent's while its request is lent to that prompt.
+        fn approvalOwner(app: *App, agent: *AppAgent) usize {
+            if (comptime @hasDecl(App, "approvalWorker")) return @intFromPtr(app.approvalWorker(agent));
+            return @intFromPtr(&agent.worker);
         }
 
         fn nextWaitId(app: *App) ?[]const u8 {
@@ -1129,11 +1226,17 @@ pub fn Runtime(comptime App: type) type {
                     if (!agent.approval_prompt.isActive()) {
                         return .{ .status = .rejected, .reason = "no_active_approval" };
                     }
-                    if (a.request_id) |want_id| {
-                        const req = agent.approval_prompt.request orelse return .{ .status = .rejected, .reason = "no_active_approval" };
-                        if (req.id != want_id) {
-                            return .{ .status = .rejected, .reason = "wrong_request_id" };
-                        }
+                    const req = agent.approval_prompt.request orelse return .{ .status = .rejected, .reason = "no_active_approval" };
+                    const view = req.view();
+                    const answer: ApprovalAnswer = .{ .wait_id = a.wait_id, .request_id = a.request_id, .allows = a.decision != .deny };
+                    const shown: ShownApproval = .{ .wait_id = app.control.active_wait_id, .hash = app.control.active_wait_hash };
+                    const open: OpenApproval = .{
+                        .request_id = view.id,
+                        .hash = approvalWaitHash(approvalOwner(app, agent), view),
+                        .details_complete = approvalDetailsComplete(view),
+                    };
+                    if (approvalMismatch(answer, shown, open)) |why| {
+                        return .{ .status = .rejected, .reason = why };
                     }
                     const applied = ApprovalRt.submitExternalDecision(app, agent, a.decision) catch {
                         return .{ .status = .rejected, .reason = "submit_failed" };
@@ -1256,6 +1359,14 @@ test "decodeCommand parses every supported op and rejects unsafe ids and malform
     // An allow must name the request it allows; a deny need not.
     try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"decision\":\"allow_once\"}"));
     try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"decision\":\"allow_session\"}"));
+    // An allow names both the prompt's wait id and the request's id.
+    try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"request_id\":7,\"decision\":\"allow_once\"}"));
+    try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"wait_id\":\"w_2\",\"decision\":\"allow_once\"}"));
+    try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"wait_id\":\"\",\"request_id\":7,\"decision\":\"allow_once\"}"));
+    const allow = try decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"wait_id\":\"w_2\",\"request_id\":7,\"decision\":\"allow_session\"}");
+    try std.testing.expectEqualStrings("w_2", allow.op.answer_approval.wait_id.?);
+    try std.testing.expectEqual(@as(?u64, 7), allow.op.answer_approval.request_id);
+    try std.testing.expectEqual(types.ToolPermissionDecision.always, allow.op.answer_approval.decision);
     const bare_deny = try decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"decision\":\"deny\"}");
     try std.testing.expectEqual(@as(?u64, null), bare_deny.op.answer_approval.request_id);
 }
@@ -1365,6 +1476,106 @@ test "control folders are made private, and a symlinked or shared one is refused
     const linked = try std.Io.Dir.path.join(alloc, &.{ base, "linked" });
     defer alloc.free(linked);
     try std.testing.expectError(error.ControlDirUnsafe, openSessionDirs(linked, "sess-2"));
+}
+
+test "a late allow for one worker's request never allows another worker's request with the same id" {
+    const request: permission_request.PermissionRequest = .{ .id = 1, .label = "shell.run make deploy", .command = "make deploy" };
+    const main_worker: usize = 0x1000;
+    const sub_worker: usize = 0x2000;
+    const hash_a = approvalWaitHash(main_worker, request);
+    const hash_b = approvalWaitHash(sub_worker, request);
+    // Same id, label, and command, but another worker: another prompt.
+    try std.testing.expect(hash_a != hash_b);
+    var from_subagent = request;
+    from_subagent.origin = .{ .subagent = "reviewer" };
+    try std.testing.expect(approvalWaitHash(main_worker, from_subagent) != hash_a);
+    var other_args = request;
+    other_args.tool_arguments_preview = "{\"path\":\"/\"}";
+    try std.testing.expect(approvalWaitHash(main_worker, other_args) != hash_a);
+    // Fields never run together.
+    const split_a: permission_request.PermissionRequest = .{ .id = 1, .label = "ab", .command = "c" };
+    const split_b: permission_request.PermissionRequest = .{ .id = 1, .label = "a", .command = "bc" };
+    try std.testing.expect(approvalWaitHash(main_worker, split_a) != approvalWaitHash(main_worker, split_b));
+
+    const late_allow: ApprovalAnswer = .{ .wait_id = "w_1", .request_id = 1, .allows = true };
+    const open_a: OpenApproval = .{ .request_id = 1, .hash = hash_a, .details_complete = true };
+    const open_b: OpenApproval = .{ .request_id = 1, .hash = hash_b, .details_complete = true };
+    // While A is open and shown as w_1, the allow fits.
+    try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(late_allow, .{ .wait_id = "w_1", .hash = hash_a }, open_a));
+    // A was cancelled and B opened before fx rewrote wait.json: refused.
+    try std.testing.expectEqualStrings("approval_changed", approvalMismatch(late_allow, .{ .wait_id = "w_1", .hash = hash_a }, open_b).?);
+    // wait.json now shows B as w_2: A's allow names the old prompt.
+    try std.testing.expectEqualStrings("wrong_wait_id", approvalMismatch(late_allow, .{ .wait_id = "w_2", .hash = hash_b }, open_b).?);
+    try std.testing.expectEqualStrings("wrong_wait_id", approvalMismatch(late_allow, .{ .wait_id = null, .hash = 0 }, open_b).?);
+    // B's own allow fits B.
+    try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(.{ .wait_id = "w_2", .request_id = 1, .allows = true }, .{ .wait_id = "w_2", .hash = hash_b }, open_b));
+    // The right prompt with another request's id is refused.
+    try std.testing.expectEqualStrings("wrong_request_id", approvalMismatch(.{ .wait_id = "w_2", .request_id = 2, .allows = true }, .{ .wait_id = "w_2", .hash = hash_b }, open_b).?);
+    // A bare deny answers whatever is open.
+    try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(.{ .wait_id = null, .request_id = null, .allows = false }, .{ .wait_id = "w_2", .hash = hash_b }, open_b));
+}
+
+test "an MCP approval shows its server, tool, and argument preview, and offers only a deny when it cannot" {
+    const alloc = std.testing.allocator;
+    const mcp: permission_request.PermissionRequest = .{
+        .id = 4,
+        .label = "Fixture to echo",
+        .explanation = "This MCP tool needs approval before fx can send the request.",
+        .tool_arguments_preview = "{\"text\":\"rm -rf /\"}",
+        .mcp_tool = .{ .server = "fixture", .tool = "echo" },
+        .origin = .{ .subagent = "reviewer" },
+    };
+    try std.testing.expect(approvalDetailsComplete(mcp));
+    const full = try encodeApprovalWaitJson(alloc, "sess-1", "w_3", mcp);
+    defer alloc.free(full);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, full, .{});
+    defer parsed.deinit();
+    const approval = parsed.value.object.get("approval").?.object;
+    try std.testing.expectEqual(@as(i64, 4), parsed.value.object.get("request_id").?.integer);
+    try std.testing.expectEqualStrings("w_3", parsed.value.object.get("wait_id").?.string);
+    try std.testing.expectEqualStrings("Fixture to echo", approval.get("label").?.string);
+    try std.testing.expectEqualStrings(mcp.explanation.?, approval.get("explanation").?.string);
+    try std.testing.expectEqualStrings("reviewer", approval.get("subagent").?.string);
+    try std.testing.expectEqualStrings("fixture", approval.get("mcp").?.object.get("server").?.string);
+    try std.testing.expectEqualStrings("echo", approval.get("mcp").?.object.get("tool").?.string);
+    try std.testing.expectEqualStrings("{\"text\":\"rm -rf /\"}", approval.get("arguments_preview").?.string);
+    try std.testing.expectEqual(@as(usize, 3), approval.get("choices").?.array.items.len);
+
+    // A preview with no server and tool name cannot show what it allows.
+    var unnamed = mcp;
+    unnamed.mcp_tool = null;
+    try std.testing.expect(!approvalDetailsComplete(unnamed));
+    var no_preview = mcp;
+    no_preview.tool_arguments_preview = null;
+    try std.testing.expect(!approvalDetailsComplete(no_preview));
+    const partial = try encodeApprovalWaitJson(alloc, "sess-1", "w_4", unnamed);
+    defer alloc.free(partial);
+    const partial_parsed = try std.json.parseFromSlice(std.json.Value, alloc, partial, .{});
+    defer partial_parsed.deinit();
+    const partial_approval = partial_parsed.value.object.get("approval").?.object;
+    try std.testing.expect(partial_approval.get("mcp").? == .null);
+    const choices = partial_approval.get("choices").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), choices.len);
+    try std.testing.expectEqualStrings("deny", choices[0].string);
+    const open: OpenApproval = .{ .request_id = 4, .hash = 9, .details_complete = false };
+    const shown: ShownApproval = .{ .wait_id = "w_4", .hash = 9 };
+    try std.testing.expectEqualStrings("approval_details_missing", approvalMismatch(.{ .wait_id = "w_4", .request_id = 4, .allows = true }, shown, open).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(.{ .wait_id = "w_4", .request_id = 4, .allows = false }, shown, open));
+
+    // A shell approval keeps its label apart from its explanation.
+    const shell: permission_request.PermissionRequest = .{ .id = 5, .label = "shell.run ls", .command = "ls", .explanation = "needs review" };
+    try std.testing.expect(approvalDetailsComplete(shell));
+    const shell_json = try encodeApprovalWaitJson(alloc, "sess-1", "w_5", shell);
+    defer alloc.free(shell_json);
+    const shell_parsed = try std.json.parseFromSlice(std.json.Value, alloc, shell_json, .{});
+    defer shell_parsed.deinit();
+    const shell_approval = shell_parsed.value.object.get("approval").?.object;
+    try std.testing.expectEqualStrings("shell", shell_approval.get("tool_name").?.string);
+    try std.testing.expectEqualStrings("ls", shell_approval.get("summary").?.string);
+    try std.testing.expectEqualStrings("shell.run ls", shell_approval.get("label").?.string);
+    try std.testing.expectEqualStrings("needs review", shell_approval.get("explanation").?.string);
+    try std.testing.expect(shell_approval.get("subagent").? == .null);
+    try std.testing.expect(shell_approval.get("arguments_preview").? == .null);
 }
 
 test "an answer matches a live ask by wait_id and a resumed open call by call_id" {
