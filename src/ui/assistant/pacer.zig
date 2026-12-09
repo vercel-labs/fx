@@ -139,10 +139,6 @@ fn revealSteps(
     return revealPlan(backlog, rate_steps_per_s, tick_elapsed_ns, finish_remaining_ns, 0).steps;
 }
 
-/// An SGR parameter's value, as a terminal reads it: no digits read as 0,
-/// and a value too large for a parameter read as the largest, which no code
-/// uses. A parameter with colon subparameters reads whole
-/// (`SgrState.applySubparameters`).
 /// Whether `bytes` shows anything other than blanks and line breaks,
 /// skipping escape sequences.
 fn holdsVisibleText(bytes: []const u8) bool {
@@ -161,6 +157,10 @@ fn holdsVisibleText(bytes: []const u8) bool {
     return false;
 }
 
+/// An SGR parameter's value, as a terminal reads it: no digits read as 0,
+/// and a value too large for a parameter read as the largest, which no code
+/// uses. A parameter with colon subparameters reads whole
+/// (`SgrState.applySubparameters`).
 fn sgrParameterValue(param: []const u8) u16 {
     if (param.len == 0) return 0;
     return std.fmt.parseUnsigned(u16, param, 10) catch std.math.maxInt(u16);
