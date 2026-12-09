@@ -50,7 +50,9 @@ pub fn serverWindow(row_budget: u16) usize {
 /// Where a server's facts start: after `http`, `runs`, `file`, `status`,
 /// `protocol`, `error`.
 const fact_col: usize = 12;
-/// The indent of a list row, a choice row, and a tool row, in columns.
+/// The indent, in columns, of the rows below a title: the list's servers,
+/// heading, and note, a server's choices, tools, loading text, and sign-in
+/// link, and a confirmation's question and detail.
 const row_indent: usize = 2;
 /// The most columns a tool's name takes before its description.
 const tool_name_width: usize = 20;
@@ -245,7 +247,7 @@ fn linksAddress(url: []const u8) bool {
 }
 
 /// The indent, the transcript's label, and its period.
-const sign_in_link_width = 2 + menu.sign_in_link_label.len + 1;
+const sign_in_link_width = row_indent + menu.sign_in_link_label.len + 1;
 
 /// Whether the heading links the address in one line, as the transcript
 /// does: the screen links it (`linksAddress`) and the label fits. Otherwise
@@ -264,7 +266,7 @@ fn signInLinkRow(alloc: Allocator, url: []const u8, width: u16) !Row {
     } else "";
     var row: Row = .empty;
     errdefer row.deinit(alloc);
-    try row.appendSlice(alloc, "  ");
+    try row.appendNTimes(alloc, ' ', row_indent);
     try row.appendSlice(alloc, ui_render.dim_style);
     try row.appendSlice(alloc, lead);
     try row.appendSlice(alloc, ui_render.reset_style);
@@ -368,9 +370,9 @@ fn title(alloc: Allocator, text: []const u8, width: u16) !Row {
 fn listHeading(alloc: Allocator, name: []const u8, width: u16) !Row {
     var row: Row = .empty;
     errdefer row.deinit(alloc);
-    if (width > 2) try row.appendSlice(alloc, "  ");
+    if (width > row_indent) try row.appendNTimes(alloc, ' ', row_indent);
     try row.appendSlice(alloc, ui_render.selected_completion_style);
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, name, @as(usize, width) -| 3);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, name, @as(usize, width) -| row_indent -| 1);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -383,7 +385,7 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width:
     const has_note = p.notes > 0;
     if (has_note and index == row_count - 1) {
         const note = try arena.print("{d} config note{s}: /mcp list shows {s}", .{ p.notes, if (p.notes == 1) "" else "s", if (p.notes == 1) "it" else "them" });
-        return row_text.composeTextRow(alloc, note, width, ui_render.dim_style, 2);
+        return row_text.composeTextRow(alloc, note, width, ui_render.dim_style, row_indent);
     }
     if (p.rows.len == 0) return menu_frame.composeMessageRow(
         alloc,
@@ -718,7 +720,7 @@ const Confirm = struct {
         out.* = .{};
         const c = p.state.confirm orelse return;
         out.blank = true;
-        out.question_cols = @max(@as(usize, width) -| 2, 16);
+        out.question_cols = @max(@as(usize, width) -| row_indent, 16);
         out.target_cols = @max(@as(usize, width) -| 4, 16);
         const name = r.status.name;
         var file_buf: [128]u8 = undefined;
@@ -837,8 +839,8 @@ fn confirmRowFrom(alloc: Allocator, arena: Allocator, p: Projection, lines: []co
     if (index > lines.len) return .empty;
     const line = lines[index - 1];
     return switch (line.style) {
-        .question => drawnRow(alloc, line.text, width, ui_render.subtitle_style, 2),
-        .detail => drawnRow(alloc, line.text, width, ui_render.dim_style, 2),
+        .question => drawnRow(alloc, line.text, width, ui_render.subtitle_style, row_indent),
+        .detail => drawnRow(alloc, line.text, width, ui_render.dim_style, row_indent),
         .target => drawnRow(alloc, line.text, width, "", 4),
     };
 }
@@ -1798,6 +1800,65 @@ test "a sign-in that waits links its address in one line, like the transcript" {
         try testing.expect(std.mem.find(u8, row.items, "\x1b]8;id=fx-mcp-sign-in;" ++ url ++ "\x1b\\\x1b[4mOpen the sign-in page\x1b[24m\x1b]8;;\x1b\\") != null);
         try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
     }
+}
+
+fn expectAtRowIndent(line: []const u8) !void {
+    try testing.expect(line.len > row_indent);
+    try testing.expectEqualStrings(text_utils.repeat(" ", row_indent), line[0..row_indent]);
+    try testing.expect(line[row_indent] != ' ');
+}
+
+test "the list's heading and note, the sign-in link, and a confirmation's question start at the rows' indent" {
+    var linear = testStatus("linear", .failed);
+    linear.needs_login = true;
+    var ctx = testStatus("context7", .ready);
+    ctx.tools = 2;
+    var docs = testStatus("docs", .waiting_for_approval);
+    docs.source = .workspace;
+    docs.transport = .stdio;
+    const list_rows = [_]menu.Row{ .{ .status = linear }, .{ .status = ctx }, .{ .status = docs } };
+    var list: Projection = .{ .rows = &list_rows, .notes = 1 };
+    menu.open(&list.state);
+    const list_text = try render(list, 48);
+    defer testing.allocator.free(list_text);
+    var list_lines = std.mem.splitScalar(u8, list_text, '\n');
+    try testing.expectEqualStrings("MCP servers", list_lines.first());
+    var drawn: usize = 0;
+    while (list_lines.next()) |line| {
+        if (line.len == 0) continue;
+        try expectAtRowIndent(line);
+        drawn += 1;
+    }
+    // The heading, three servers, and the note.
+    try testing.expectEqual(@as(usize, 5), drawn);
+
+    var waiting = testStatus("linear", .idle);
+    waiting.needs_login = true;
+    const sign_in_rows = [_]menu.Row{.{ .status = waiting, .target = "https://mcp.linear.app/mcp" }};
+    var sign_in: Projection = .{ .rows = &sign_in_rows, .tools = .needs_login, .sign_in_url = "https://linear.app/oauth/authorize?state=1" };
+    menu.open(&sign_in.state);
+    _ = menu.press(&sign_in.state, .{ .rows = &sign_in_rows }, .enter);
+    const sign_in_text = try render(sign_in, 80);
+    defer testing.allocator.free(sign_in_text);
+    const link_start = std.mem.find(u8, sign_in_text, "Waiting for the browser.").?;
+    const link_line_start = std.mem.findScalarLast(u8, sign_in_text[0..link_start], '\n').? + 1;
+    try expectAtRowIndent(sign_in_text[link_line_start..]);
+    try testing.expectEqual(link_line_start + row_indent, link_start);
+
+    const approval_rows = [_]menu.Row{.{ .status = docs, .target = "node ./scripts/docs-server.js" }};
+    var approval: Projection = .{ .rows = &approval_rows };
+    menu.open(&approval.state);
+    _ = menu.press(&approval.state, .{ .rows = &approval_rows }, .enter);
+    _ = menu.press(&approval.state, .{ .rows = &approval_rows, .open = approval_rows[0], .layout = approval.layout(approval_rows[0]) }, .enter);
+    try testing.expectEqual(menu.Screen.confirm, approval.state.screen);
+    const approval_text = try render(approval, 48);
+    defer testing.allocator.free(approval_text);
+    var approval_lines = std.mem.splitScalar(u8, approval_text, '\n');
+    _ = approval_lines.first();
+    try testing.expectEqualStrings("", approval_lines.next().?);
+    const asked = approval_lines.next().?;
+    try expectAtRowIndent(asked);
+    try testing.expect(std.mem.startsWith(u8, asked[row_indent..], "Approve docs for this project?"));
 }
 
 test "too narrow for the label, the waiting address is one link on every row it wraps to" {

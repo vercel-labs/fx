@@ -2743,14 +2743,10 @@ class UnreadablePathTests(unittest.TestCase):
     # left, each a RuntimeError traceback on Python 3.12 for a symlink loop.
 
     KEPT_RESOLVES = {
-        # model.resolved itself.
+        # model.resolved itself. The deep review of #5043, FOLLOW-UP 3:
+        # repository_copy's root and the linker map's objects now go through
+        # it too.
         ("model.py", "resolved", "path.resolve()"),
-        # The callers pass REPO_ROOT, which comes from __file__.
-        ("repository_copy.py", "repository_copy", "repo_root.resolve()"),
-        # Objects the linker read in a link that passed: PGSO built them, or
-        # the link would have failed on a loop.
-        ("macos.py", "validate_temporal_link_map", "pathlib.Path(path).resolve()"),
-        ("macos.py", "validate_temporal_link_map", "object_path.resolve()"),
     }
 
     @staticmethod
@@ -2782,7 +2778,7 @@ class UnreadablePathTests(unittest.TestCase):
     def test_a_symlink_loop_at_each_entry_point_is_a_named_error(self) -> None:
         import shutil
 
-        from scripts.pgso import addon, model
+        from scripts.pgso import addon, macos, model
 
         loop = self.root / "loop"
         loop.symlink_to(loop)
@@ -2795,6 +2791,9 @@ class UnreadablePathTests(unittest.TestCase):
                 return real_resolve(path, *args, **kwargs)
 
             return resolve
+
+        def link_map(listed: pathlib.Path) -> str:
+            return f"# Object files:\n[  0] {listed}\n# Sections:\n0x100 0x10 __TEXT __text\n# Symbols:\n"
 
         looping = looping_at(loop)
         manifest = self.corpus_repo()
@@ -2810,6 +2809,9 @@ class UnreadablePathTests(unittest.TestCase):
             ("pipeline output directory", lambda: pipeline.PipelinePaths.open(loop)),
             ("pipeline output directory", lambda: pipeline.PipelinePaths.create(loop)),
             ("LLVM bin folder", lambda: addon.Tools.discover("zig", str(loop))),
+            ("repository root", lambda: repository_copy.repository_copy(loop, "test", {}).__enter__()),
+            ("candidate object", lambda: macos.validate_temporal_link_map(link_map(binary), loop, ())),
+            ("linker map object", lambda: macos.validate_temporal_link_map(link_map(loop), binary, ())),
         )
         for what, run in cases:
             with self.subTest(what=what, case="3.12"):
@@ -2834,6 +2836,12 @@ class UnreadablePathTests(unittest.TestCase):
                     run()
                 self.assertTrue(str(raised.exception).startswith("could not read "), str(raised.exception))
                 self.assertIn(str(loop), str(raised.exception))
+        with self.subTest(what="repository root", case="a real loop"):
+            # 3.12 names the loop at the resolve; 3.13 and later at the
+            # status read that follows.
+            with self.assertRaises(PgsoError) as raised:
+                repository_copy.repository_copy(loop, "test", {}).__enter__()
+            self.assertTrue(str(raised.exception).startswith("could not read "), str(raised.exception))
         shutil.rmtree(self.root / "zig-out", ignore_errors=True)
 
     # The deep review of #4971, FOLLOW-UP 2: the adjacent folders, removals,
@@ -2895,13 +2903,16 @@ class UnreadablePathTests(unittest.TestCase):
     @staticmethod
     def bare_file_calls_in(source: str) -> list[str]:
         """Each Path mkdir, unlink, read_text, read_bytes, write_text,
-        write_bytes, open and rename, each Path.replace(target), each open(),
-        os.replace() and os.rename(), each sha256_file and each
-        stat().st_size anywhere in `source` that no handler of OSError
-        around it in its own function guards, as `<function>: <call>`.
-        PipelinePaths.open opens no file. A replace with one positional
-        argument and no keywords is Path.replace: str.replace takes two or
-        three, and dataclasses.replace takes keywords."""
+        write_bytes, open and rename, each Path.replace(target), each
+        Path.resolve(), each open(), os.replace(), os.rename() and
+        os.symlink(), each sha256_file and each stat().st_size anywhere in
+        `source` that no handler of OSError around it in its own function
+        guards, as `<function>: <call>`. A `with contextlib.suppress(OSError)`
+        block counts as such a handler. PipelinePaths.open opens no file. A
+        replace with one positional argument and no keywords is
+        Path.replace: str.replace takes two or three, and dataclasses.replace
+        takes keywords. `pathlib.Path(__file__).resolve()` names the
+        module's own file, which Python has just read."""
         import ast
 
         methods = ("mkdir", "unlink", "read_text", "read_bytes", "write_text", "write_bytes", "open", "rename")
@@ -2914,18 +2925,33 @@ class UnreadablePathTests(unittest.TestCase):
                 return False
             receiver = function.value
             if isinstance(receiver, ast.Name) and receiver.id == "os":
-                return function.attr in ("replace", "rename")
+                return function.attr in ("replace", "rename", "symlink")
             if isinstance(receiver, ast.Name) and receiver.id in ("PipelinePaths", "dataclasses"):
                 return False
             if function.attr == "replace":
                 return len(call.args) == 1 and not call.keywords
+            if function.attr == "resolve":
+                return not call.args and ast.unparse(receiver) != "pathlib.Path(__file__)"
             return function.attr in methods
+
+        catching = ("OSError", "PermissionError", "Exception", "BaseException")
 
         def catches_os_error(handler: ast.ExceptHandler) -> bool:
             if handler.type is None:
                 return True
             kinds = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
-            return any(isinstance(kind, ast.Name) and kind.id in ("OSError", "PermissionError", "Exception", "BaseException") for kind in kinds)
+            return any(isinstance(kind, ast.Name) and kind.id in catching for kind in kinds)
+
+        def suppresses_os_error(item: ast.withitem) -> bool:
+            call = item.context_expr
+            if not isinstance(call, ast.Call):
+                return False
+            function = call.func
+            named = (
+                isinstance(function, ast.Attribute) and function.attr == "suppress"
+                and isinstance(function.value, ast.Name) and function.value.id == "contextlib"
+            ) or (isinstance(function, ast.Name) and function.id == "suppress")
+            return named and any(isinstance(kind, ast.Name) and kind.id in catching for kind in call.args)
 
         found: list[str] = []
 
@@ -2940,6 +2966,10 @@ class UnreadablePathTests(unittest.TestCase):
                     visit(child, guarded or handles, function)
                 for child in (*node.handlers, *node.orelse, *node.finalbody):
                     visit(child, guarded, function)
+                return
+            if isinstance(node, ast.With) and any(suppresses_os_error(item) for item in node.items):
+                for child in node.body:
+                    visit(child, True, function)
                 return
             if not guarded:
                 if isinstance(node, ast.Call) and is_file_call(node):
@@ -2966,21 +2996,36 @@ class UnreadablePathTests(unittest.TestCase):
             "    path.replace(other)",
             "    dataclasses.replace(paths, root=other)",
             "    paths.replace(root=other)",
+            "    os.symlink(path, other)",
+            "    path.resolve()",
+            "    pathlib.Path(__file__).resolve()",
             "    try:",
             "        path.open('rb')",
             "    except OSError:",
             "        pass",
+            "    with contextlib.suppress(OSError):",
+            "        path.unlink()",
+            "    with contextlib.suppress(ValueError):",
+            "        path.read_text()",
         ])
         self.assertEqual(
-            ["f: path.open('rb')", "f: path.rename(other)", "f: os.replace(path, other)", "f: open(path)", "f: path.replace(other)"],
+            [
+                "f: path.open('rb')", "f: path.rename(other)", "f: os.replace(path, other)", "f: open(path)",
+                "f: path.replace(other)", "f: os.symlink(path, other)", "f: path.resolve()", "f: path.read_text()",
+            ],
             self.bare_file_calls_in(source),
         )
 
     def test_no_bare_file_call_is_left_in_the_reviewed_modules(self) -> None:
-        # ir_size.py and ir_merge_similar.py run by their paths; their own
-        # handlers name each file, and main prints one escaped line.
+        # Every PGSO module but model.py, which holds the raw calls that its
+        # named helpers wrap. ir_size.py and ir_merge_similar.py run by their
+        # paths; their own handlers name each file, and main prints one
+        # escaped line.
         folder = pathlib.Path(pgso_main.__file__).parent
-        for module in ("corpus.py", "addon.py", "distributed.py", "pipeline.py", "qualify.py", "linux.py", "macos.py", "ir_size.py", "ir_merge_similar.py", "runner.py", "repository_copy.py"):
+        modules = sorted(path.name for path in folder.glob("*.py") if path.name != "model.py")
+        for expected in ("__main__.py", "toolchain.py", "unit_tests.py", "platforms.py", "profile_supplement.py", "repository_copy.py"):
+            self.assertIn(expected, modules)
+        for module in modules:
             with self.subTest(module=module):
                 self.assertEqual([], self.bare_file_calls_in((folder / module).read_text(encoding="utf-8")))
 
@@ -3254,6 +3299,77 @@ class UnreadablePathTests(unittest.TestCase):
                 self.assertEqual(f"could not remove the snapshot's a.txt: {placed}: Permission denied", str(raised.exception))
                 self.assertEqual("old", placed.read_text(encoding="utf-8"))
 
+    def test_a_snapshot_link_that_cannot_be_made_is_named(self) -> None:
+        # The deep review of #5043, FOLLOW-UP 3: os.symlink in _link_outputs
+        # was a raw OSError.
+        import os
+
+        repo = self.root / "repo"
+        (repo / "zig-out" / "bin").mkdir(parents=True)
+        (repo / "zig-out" / "bin" / "fx-core.wasm").write_bytes(b"wasm")
+        snapshot = self.root / "snapshot"
+        links = snapshot / "zig-out" / "bin"
+        links.mkdir(parents=True)
+        target = links / "fx-core.wasm"
+        message = f"could not link the snapshot's zig-out/bin/fx-core.wasm: {target}: Permission denied"
+        refused = mock.patch.object(os, "symlink", side_effect=PermissionError(13, "Permission denied", str(repo / "zig-out" / "bin" / "fx-core.wasm")))
+        for case, mode in (("a refused link", None), ("a folder at 555", 0o555), ("a folder at 000", 0o000)):
+            if mode is not None:
+                links.chmod(mode)
+                if not mode_holds(lambda: (links / "probe").write_text("x")):
+                    links.chmod(0o755)
+                    continue
+            with self.subTest(case=case):
+                try:
+                    with refused if mode is None else contextlib.nullcontext(), self.assertRaises(PgsoError) as raised:
+                        repository_copy._link_outputs(repo, snapshot, "zig-out", set())
+                finally:
+                    links.chmod(0o755)
+                self.assertEqual(message, str(raised.exception))
+                self.assertFalse(os.path.lexists(target))
+
+    def test_a_file_to_place_in_a_snapshot_folder_that_cannot_be_searched_is_named(self) -> None:
+        # The deep review of #5043, FOLLOW-UP 3: is_symlink() and is_file()
+        # raised a raw PermissionError on Python 3.12 and 3.13 in a folder
+        # without search permission, and on 3.14 said False, so the copy
+        # failed later under another name.
+        snapshot = self.root / "snapshot"
+        snapshot.mkdir()
+        destination = snapshot / "a.txt"
+        source = self.root / "source.txt"
+        source.write_text("new", encoding="utf-8")
+        message = f"could not read the snapshot's a.txt: {destination}: Permission denied"
+        with self.subTest(case="a refused lstat"):
+            with denied("lstat", destination), self.assertRaises(PgsoError) as raised:
+                repository_copy._place(snapshot, ("a.txt",), source)
+            self.assertEqual(message, str(raised.exception))
+        probe = snapshot / "probe"
+        probe.write_text("", encoding="utf-8")
+        for mode in (0o000, 0o444):
+            snapshot.chmod(mode)
+            try:
+                if not mode_holds(lambda: probe.lstat()):
+                    continue
+                with self.subTest(case=f"a folder at {mode:o}"):
+                    with self.assertRaises(PgsoError) as raised:
+                        repository_copy._place(snapshot, ("a.txt",), source)
+                    self.assertEqual(message, str(raised.exception))
+            finally:
+                snapshot.chmod(0o755)
+        probe.unlink()
+        with self.subTest(case="a link, a file and a folder in the way"):
+            repository_copy._place(snapshot, ("a.txt",), source)
+            self.assertEqual("new", destination.read_text(encoding="utf-8"))
+            destination.unlink()
+            destination.symlink_to(source)
+            repository_copy._place(snapshot, ("a.txt",), source)
+            self.assertFalse(destination.is_symlink())
+            destination.unlink()
+            destination.mkdir()
+            with self.assertRaises(PgsoError) as raised:
+                repository_copy._place(snapshot, ("a.txt",), source)
+            self.assertEqual("a.txt is a folder in the snapshot", str(raised.exception))
+
     def test_the_ir_size_writes_name_their_files(self) -> None:
         # The deep review of #5035, FOLLOW-UP 4.
         from scripts.pgso import ir_size
@@ -3447,6 +3563,31 @@ class UnreadablePathTests(unittest.TestCase):
             with mock.patch.object(pathlib.Path, "open", made_then_stopped), self.assertRaises(KeyboardInterrupt):
                 model.write_text_replacing(record, "new\n", "the record")
             self.assertEqual([], [path.name for path in folder.iterdir() if path.name.startswith(".opened.json.")])
+        with self.subTest(case="write_text_replacing stopped right after its open, with a refused removal"):
+            # The deep review of #5043, FOLLOW-UP 2: the hand-made cleanup
+            # noted only a file it knew was made, so this one, made before
+            # `made` was set, stayed with no word. remove_left_file notes a
+            # file that is still to be seen.
+            record = folder / "opened-kept.json"
+            real_open, real_unlink = pathlib.Path.open, pathlib.Path.unlink
+
+            def made_then_stopped_here(path, *args, **kwargs):
+                if path.name.startswith(".opened-kept.json."):
+                    real_open(path, *args, **kwargs).close()
+                    raise KeyboardInterrupt
+                return real_open(path, *args, **kwargs)
+
+            def refused_here(path, *args, **kwargs):
+                if path.name.startswith(".opened-kept.json."):
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_unlink(path, *args, **kwargs)
+
+            with mock.patch.object(pathlib.Path, "open", made_then_stopped_here), mock.patch.object(pathlib.Path, "unlink", refused_here):
+                with self.assertRaises(KeyboardInterrupt) as stopped:
+                    model.write_text_replacing(record, "new\n", "the record")
+            [temporary] = [path for path in folder.iterdir() if path.name.startswith(".opened-kept.json.")]
+            self.assertEqual([f"the temporary the record {temporary} could not be removed"], stopped.exception.__notes__)
+            temporary.unlink()
         for mode in (0o000, 0o444):
             with self.subTest(case=f"write_text_replacing in a folder at {mode:o}"):
                 locked = self.root / f"locked-{mode:o}"

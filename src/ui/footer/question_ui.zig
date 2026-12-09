@@ -12,6 +12,7 @@ const question_resolution = render_engine.question_resolution;
 const markdownStyles = question_resolution.markdownStyles;
 const WrappedTextLine = question_resolution.WrappedTextLine;
 const nextWrappedTextLine = question_resolution.nextWrappedTextLine;
+const writeWithoutLeadingMarks = question_resolution.writeWithoutLeadingMarks;
 
 const Allocator = std.mem.Allocator;
 
@@ -139,29 +140,7 @@ fn withoutMarksBeforeText(alloc: Allocator, rows: []const u8) ![]u8 {
     while (lines.next()) |row| {
         if (!first) try out.writer.writeByte('\n');
         first = false;
-        // The bytes from `kept` on are still to write.
-        var kept: usize = 0;
-        var index: usize = 0;
-        while (index < row.len) {
-            if (row[index] == 0x1b) {
-                const end = display_width.ansiSequenceEnd(row, index);
-                if (end <= index) break;
-                index = end;
-                continue;
-            }
-            const unit = display_width.displayUnitAt(row, index);
-            if (unit.byte_len == 0) break;
-            const blank = row[index] == ' ';
-            if (unit.cell_width > 0 and !blank) break;
-            // A blank keeps its own byte, and a mark alone keeps none.
-            const keep: usize = if (blank) 1 else 0;
-            if (unit.byte_len > keep) {
-                try out.writer.writeAll(row[kept .. index + keep]);
-                kept = index + unit.byte_len;
-            }
-            index += unit.byte_len;
-        }
-        try out.writer.writeAll(row[kept..]);
+        try writeWithoutLeadingMarks(&out.writer, row);
     }
     return out.toOwnedSlice();
 }
@@ -569,7 +548,7 @@ fn writeQuestionPanelOptionLine(
                 try writer.splatByteAll(' ', prefix_width);
                 try writer.writeAll(option_style);
             }
-            if (label_available) try writer.writeAll(label[label_start..label_line.content_end]);
+            if (label_available) try writeWithoutLeadingMarks(writer, label[label_start..label_line.content_end]);
             try writer.writeAll(ui_render.reset_style);
 
             if (description_row) |row| {
@@ -582,7 +561,7 @@ fn writeQuestionPanelOptionLine(
                 } else {
                     try writer.writeByte(' ');
                 }
-                try writer.writeAll(row);
+                try writeWithoutLeadingMarks(writer, row);
                 description_row = descriptions.next();
             }
             try writer.writeByte('\n');
@@ -608,7 +587,7 @@ fn writeQuestionPanelOptionLine(
             try writer.splatByteAll(' ', prefix_width);
             try writer.writeAll(option_style);
         }
-        try writer.writeAll(label[start..line.content_end]);
+        try writeWithoutLeadingMarks(writer, label[start..line.content_end]);
         try writer.writeAll(ui_render.reset_style);
         try writer.writeByte('\n');
         if (label.len == 0) break;
@@ -618,7 +597,7 @@ fn writeQuestionPanelOptionLine(
 
     while (description_row) |row| : (description_row = descriptions.next()) {
         try writer.splatByteAll(' ', prefix_width);
-        try writer.writeAll(row);
+        try writeWithoutLeadingMarks(writer, row);
         try writer.writeByte('\n');
     }
 }
@@ -888,6 +867,67 @@ test "a question panel row draws no mark on the blanks before its text" {
             }
         }
     };
+}
+
+test "a question panel draws no mark on a blank before an option label or its description" {
+    // From #4788's review (FXC-3467): the panel left out the marks before a
+    // row's first character, but an option label after its ordinal and a
+    // description after its padding start past it, so their marks joined the
+    // blank before them. The windowed panel, for a short footer, too.
+    const alloc = std.testing.allocator;
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    // From #4844's ship gate: a label that starts with a space, a no-break
+    // space, or an ideographic space and then a mark kept the mark on it.
+    const options = [_]types.QuestionOption{
+        .{ .label = "\u{0301}Yes", .description = "\u{0301}go ahead" },
+        .{ .label = "\u{0301}No" },
+        .{ .label = "Later" },
+        .{ .label = " \u{0301}Maybe", .description = " \u{0301}not now" },
+        .{ .label = "\u{00A0}\u{0301}Sure", .description = "\u{3000}\u{0301}fine" },
+    };
+    for ([_][]const u8{ "\u{0301}Pick one", "Pick one", " \u{0301}Pick one" }) |question| for ([_]bool{ false, true }) |markdown| for ([_]u16{ unbounded_rows, 4 }) |max_rows| {
+        var prompt = question_prompt.QuestionPrompt{};
+        defer prompt.deinit(alloc);
+        const entries = [_]types.QuestionBatchEntry{.{ .question = question, .markdown = markdown, .options = &options }};
+        try prompt.syncFrom(alloc, &entries);
+        var cols: u16 = 10;
+        while (cols <= 80) : (cols += 1) {
+            const text = try composeQuestionPanelText(alloc, prompt.projection().?, cols, max_rows);
+            defer alloc.free(text);
+            if (max_rows == unbounded_rows and cols == 80) {
+                try std.testing.expect(std.mem.find(u8, text, "Yes") != null);
+                try std.testing.expect(std.mem.find(u8, text, "go ahead") != null);
+            }
+            var rows = std.mem.splitScalar(u8, text, '\n');
+            while (rows.next()) |row| {
+                errdefer std.debug.print("markdown {} rows {d} cols {d}: {s}\n", .{ markdown, max_rows, cols, row });
+                var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+                defer grid.deinit();
+                try grid.feed(row);
+                var col: u16 = 1;
+                while (col <= cols) : (col += 1) {
+                    const cell = grid.cellAt(1, col).?;
+                    const blank = cell.codepoint == ' ' or cell.codepoint == 0 or cell.codepoint == 0x00A0 or cell.codepoint == 0x3000;
+                    if (blank) try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
+                }
+            }
+        }
+    };
+}
+
+test "a question row leaves out raw zero-width controls before its text and keeps everything after it" {
+    // From #4788's review: the row filter's own cases.
+    const alloc = std.testing.allocator;
+    const Case = struct { rows: []const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .rows = "\t\x07 \u{0301}a\u{0301}bc", .want = " a\u{0301}bc" },
+        .{ .rows = "\u{0301}\u{0302}", .want = "" },
+        .{ .rows = "  \x1b[1m\u{0301}x\x1b[0m\n\u{0301} y", .want = "  \x1b[1mx\x1b[0m\n y" },
+    }) |case| {
+        const got = try withoutMarksBeforeText(alloc, case.rows);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(case.want, got);
+    }
 }
 
 test "question footer composes prompt inside decision panel" {
