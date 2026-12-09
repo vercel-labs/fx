@@ -671,6 +671,23 @@ class ProfileSupplementPathTests(unittest.TestCase):
                 self.assertEqual([f"the temporary production text profile {production_text} could not be removed"], raised.exception.__notes__)
                 self.assertFalse(benchmark_text.exists())
             production_text.unlink()
+            with self.subTest(case="a temporary that the failed step never made"):
+                # The deep review of #5027: in a folder that cannot be
+                # searched, the removal of a file that was never made fails
+                # too, and a note said that the file was left.
+                failed = mock.patch.object(profile_supplement, "run_checked", side_effect=PgsoError("llvm-profdata failed: Permission denied"))
+                real_unlink = pathlib.Path.unlink
+
+                def refused(path, *args, **kwargs):
+                    if path.parent == output_text.parent:
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return real_unlink(path, *args, **kwargs)
+
+                with failed, mock.patch.object(pathlib.Path, "unlink", refused), self.assertRaises(PgsoError) as raised:
+                    run()
+                self.assertEqual("llvm-profdata failed: Permission denied", str(raised.exception))
+                self.assertIsNone(getattr(raised.exception, "__notes__", None))
+                self.assertFalse(production_text.exists() or benchmark_text.exists())
             with self.subTest(case="a removal refused after a run that passed"):
                 passed = mock.patch.object(profile_supplement, "extract_compatible_profile", return_value=mock.Mock(text="supplement"))
                 with passed, denied("unlink", benchmark_text), self.assertRaises(PgsoError) as raised:

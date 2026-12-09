@@ -395,14 +395,34 @@ def _dump_profile_text(
         raise PgsoError(f"{label} text profile is missing: {destination}")
 
 
-def _note_temporaries_left(error: BaseException, temporaries: Sequence[tuple[pathlib.Path, str]]) -> None:
-    """Removes each `(path, what)` of `temporaries` after `error`. A file that
-    is left is a note on `error`, so `error` stays the one raised."""
+@dataclasses.dataclass
+class _TemporaryProgress:
+    """Which temporary files a step has started to make, and which ones a
+    step that ended has made. After an error, a temporary that cannot be
+    removed is noted only when it is surely there: in a folder that cannot
+    be searched, the removal of a file that was never made fails too."""
+
+    started: set[pathlib.Path] = dataclasses.field(default_factory=set)
+    made: set[pathlib.Path] = dataclasses.field(default_factory=set)
+
+    def may_be_left(self, path: pathlib.Path) -> bool:
+        return path in self.made or (path in self.started and os.path.lexists(path))
+
+
+def _note_temporaries_left(
+    error: BaseException,
+    temporaries: Sequence[tuple[pathlib.Path, str]],
+    progress: _TemporaryProgress,
+) -> None:
+    """Removes each `(path, what)` of `temporaries` after `error`, all of
+    them. A file that may be left (progress.may_be_left) and cannot be
+    removed is a note on `error`, so `error` stays the one raised."""
     for path, what in temporaries:
         try:
             path.unlink(missing_ok=True)
         except OSError:
-            error.add_note(f"the temporary {what} {display(str(path))} could not be removed")
+            if progress.may_be_left(path):
+                error.add_note(f"the temporary {what} {display(str(path))} could not be removed")
 
 
 def _remove_temporaries(temporaries: Sequence[tuple[pathlib.Path, str]]) -> None:
@@ -427,13 +447,16 @@ def _dump_profile_texts(
     production_text: pathlib.Path,
     benchmark_text: pathlib.Path,
     log_dir: pathlib.Path,
+    progress: _TemporaryProgress,
 ) -> None:
     """Dumps the production and benchmark profiles as text profiles."""
     for profile, destination, label in (
         (production_profile, production_text, "production"),
         (benchmark_profile, benchmark_text, "benchmark"),
     ):
+        progress.started.add(destination)
         _dump_profile_text(toolchain, profile, destination, label=label, log_dir=log_dir)
+        progress.made.add(destination)
 
 
 def _replace(temporary: pathlib.Path, destination: pathlib.Path, what: str) -> None:
@@ -472,6 +495,7 @@ def create_profile_supplement(
     # Each temporary is removed after any failure from here on, a failed
     # dump of the second text profile too.
     temporaries = ((production_text, "production text profile"), (benchmark_text, "benchmark text profile"))
+    progress = _TemporaryProgress()
     try:
         _dump_profile_texts(
             toolchain,
@@ -480,6 +504,7 @@ def create_profile_supplement(
             production_text=production_text,
             benchmark_text=benchmark_text,
             log_dir=log_dir,
+            progress=progress,
         )
         benchmark_profile_text = read_text(benchmark_text, "benchmark text profile")
         speed_functions = speed_shaped_functions(
@@ -498,7 +523,7 @@ def create_profile_supplement(
         )
         write_text(output_text, supplement.text, "profile supplement")
     except BaseException as error:
-        _note_temporaries_left(error, temporaries)
+        _note_temporaries_left(error, temporaries, progress)
         raise
     _remove_temporaries(temporaries)
     return supplement
@@ -534,6 +559,7 @@ def create_mapped_benchmark_profile(
         (production_text, "production text profile"),
         (benchmark_text, "benchmark text profile"),
     )
+    progress = _TemporaryProgress()
     try:
         _dump_profile_texts(
             toolchain,
@@ -542,6 +568,7 @@ def create_mapped_benchmark_profile(
             production_text=production_text,
             benchmark_text=benchmark_text,
             log_dir=log_dir,
+            progress=progress,
         )
         mapped = map_production_profile(
             read_text(production_text, "production text profile"),
@@ -550,6 +577,7 @@ def create_mapped_benchmark_profile(
             destination_module=destination_module,
         )
         write_text(output_text, mapped.text, "mapped benchmark text profile")
+        progress.started.add(temporary)
         run_checked(
             (
                 str(toolchain.llvm_profdata),
@@ -564,13 +592,14 @@ def create_mapped_benchmark_profile(
             log_path=log_dir / "map-profile.json",
             require_empty_stderr=True,
         )
+        progress.made.add(temporary)
         if missing_or_empty(temporary, "mapped benchmark profile"):
             raise PgsoError(
                 f"mapped benchmark profile is missing: {temporary}"
             )
         _replace(temporary, output_profile, "mapped benchmark profile")
     except BaseException as error:
-        _note_temporaries_left(error, temporaries)
+        _note_temporaries_left(error, temporaries, progress)
         raise
     _remove_temporaries(temporaries)
     return mapped
@@ -586,6 +615,7 @@ def merge_profile_supplement(
     temporary = production_profile.with_name(
         f".{production_profile.name}.{uuid.uuid4().hex}.tmp"
     )
+    progress = _TemporaryProgress(started={temporary})
     try:
         run_checked(
             (
@@ -602,9 +632,10 @@ def merge_profile_supplement(
             log_path=log_path,
             require_empty_stderr=True,
         )
+        progress.made.add(temporary)
         if missing_or_empty(temporary, "merged production profile"):
             raise PgsoError(f"merged production profile is missing: {temporary}")
         _replace(temporary, production_profile, "merged production profile")
     except BaseException as error:
-        _note_temporaries_left(error, ((temporary, "merged production profile"),))
+        _note_temporaries_left(error, ((temporary, "merged production profile"),), progress)
         raise
