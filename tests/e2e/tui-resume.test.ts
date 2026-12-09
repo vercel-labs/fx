@@ -9290,6 +9290,84 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// FX_PROVIDER picks the provider and model this run uses, so a later
+// instance keeps running that pair across /new, as the first instance does,
+// whatever model the session it resumed saved.
+for (const saved of ["(no model selected)", "remote-model"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `a later instance under FX_PROVIDER that resumes a session that saved ${saved} keeps the FX_PROVIDER pair on /new`,
+    async () => {
+      const f = createConfiguredProviderFixture();
+      const stderrPath = join(f.home, "stderr.log");
+      let active: TmuxSession | null = null;
+      try {
+        f.settings.provider = "remote";
+        if (saved === "(no model selected)") delete (f.settings.models as Record<string, string>).remote;
+        f.save();
+        const env = saved === "(no model selected)" ? { ...f.env, FX_MODEL: "remote-model" } : f.env;
+        const made = await runFx(["ask", "--auto", "PROVIDER_PAIR_SESSION"], { cwd: f.workspace, env, timeoutMs: 20_000 });
+        expect(made.code).toBe(0);
+        const [target] = rootSessionIds(f.home);
+        const savedPrefs = (id: string) => {
+          try {
+            return endedLogLines(f.home, id).filter((line: any) => line.kind === "set" && line.key === "prefs").map((line: any) => line.value);
+          } catch {
+            return [];
+          }
+        };
+        expect(savedPrefs(target!).at(-1)?.model).toBe(saved);
+        f.settings.provider = "local";
+        f.save();
+        const turn = () => {
+          const request = f.requests.at(-1)!;
+          return { model: request.body.model, authorization: request.authorization };
+        };
+
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "local" }, stderrPath, width: 120, height: 32 });
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("/launch");
+        await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("/resume");
+        await waitForSessionPicker(active);
+        await active.sendLiteralText("PROVIDER_PAIR");
+        await active.waitForPane((pane) => {
+          const plain = stripAnsi(pane);
+          return /Sessions 1\b/.test(plain) && plain.includes("PROVIDER_PAIR_SESSION");
+        }, TIMEOUT);
+        await active.sendKeys("Enter");
+        await waitForSessionPickerClosed(active);
+        await active.sendText("RESUMED_UNDER_FX_PROVIDER");
+        await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+        expect(turn()).toEqual({ model: "local-model", authorization: null });
+
+        const before = new Set(rootSessionIds(f.home));
+        await active.sendText("/new");
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("AFTER_NEW_UNDER_FX_PROVIDER");
+        await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+        expect(turn()).toEqual({ model: "local-model", authorization: null });
+        // The fresh session saves the pair the one before it saved.
+        const fresh = rootSessionIds(f.home).find((id) => !before.has(id))!;
+        const freshSaved = savedPrefs(fresh).at(-1);
+        expect({ provider: freshSaved?.provider?.name ?? freshSaved?.provider, model: freshSaved?.model }).toEqual({ provider: "remote", model: saved });
+        expect(f.requests.filter((request) => request.body?.model === "(no model selected)")).toEqual([]);
+
+        await active.sendText("/quit");
+        expect(await active.waitForSessionEnd()).toBe(true);
+        await active.kill();
+        active = null;
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (active) await active.kill();
+        f.close();
+      }
+    },
+    TIMEOUT * 3,
+  );
+}
+
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g waits while a subagent works, then upgrades once it is done",
   async () => {
