@@ -390,12 +390,9 @@ pub fn Commands(comptime App: type) type {
             var arena = std.heap.ArenaAllocator.init(app.alloc);
             errdefer arena.deinit();
             const alloc = arena.allocator();
-            var mcp_servers: []const []const u8 = &.{};
-            var mcp_renamed: []const @import("../mcp/tool_names.zig").RenamedTool = &.{};
+            var mcp_permission_names: []const []const u8 = &.{};
             if (comptime @hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "permissionNames")) {
-                const names = try app.mcp.permissionNames(alloc);
-                mcp_servers = names.servers;
-                mcp_renamed = names.renamed;
+                mcp_permission_names = try app.mcp.permissionNames(alloc);
             }
             const snapshot: output_contracts.PermissionsSnapshot = .{
                 .workspace_root = app.workspace_root,
@@ -403,8 +400,7 @@ pub fn Commands(comptime App: type) type {
                 .grants = try app_permission_runtime.Runtime(App).liveGrants(app, agent, alloc),
                 .rules = app.permission_engine.rules,
                 .saved_rules = try savedPermissionRules(app, agent, alloc),
-                .mcp_servers = mcp_servers,
-                .mcp_renamed = mcp_renamed,
+                .mcp_permission_names = mcp_permission_names,
             };
             const rows = try snapshot.panelRows(alloc);
             return .{ .arena = arena, .rows = rows, .facts = permissionsFacts(app, agent), .inputs = .permissions };

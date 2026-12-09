@@ -1161,7 +1161,7 @@ describe("MCP tool names", () => {
     expect(shown.code).toBe(0);
     expect(shown.stdout).toContain(` - allow ${OLDER_FIRST} -> *\n`);
     expect(shown.stdout).toContain(
-      `[permissions] warning: the rule allow ${OLDER_FIRST} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, the tool has another name now and this rule no longer covers it. Add the rule again with the tool's new name.\n`,
+      `[permissions] warning: the rule allow ${OLDER_FIRST} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule covers no tool now: a rule names an MCP tool by mcp_, its server, _, and its own name, in full. Add the rule again with that name.\n`,
     );
   }, 120_000);
 

@@ -81,11 +81,12 @@ scenario("the panel shows the mode, each configured rule, and how to change them
   expect(second!.items["Configured rules"]).toEqual(first!.items["Configured rules"]);
 });
 
-// fx names an MCP tool another way now when an older fx cut its name, or
-// when its server's name overlaps another configured server's, so a rule that
-// names a tool the older way may cover it no more. The panel says so under
-// the rules, and a rule fx's names still match gets no warning.
-scenario("rules that name an MCP tool by a name that may cover no tool now show a warning each under the configured rules", async (profile) => {
+// A rule names an MCP tool by its permission name, mcp_<server>_<tool> in
+// full, whatever the tool's alias is. An older fx cut a long name short or
+// ended one with a number, so a rule that names a tool that way may cover it
+// no more. The panel says so under the rules, and a rule for a plain name
+// gets no warning, though a_b overlaps a and a's tools have hashed aliases.
+scenario("only a rule that names an MCP tool the way an older fx did shows a warning under the configured rules", async (profile) => {
   const older = "mcp_alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-";
   const fixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
   const server = (index: number) => {
@@ -102,13 +103,11 @@ scenario("rules that name an MCP tool by a name that may cover no tool now show 
 
   const [report] = shell.reports("Permissions");
   expectPanel(report!, "auto");
-  expect(report!.labels).toEqual(["Mode", "Configured rules", PERMISSIONS_WARNING_LABEL, PERMISSIONS_WARNING_LABEL, ...PERMISSIONS_PANEL_LABELS.slice(2)]);
+  expect(report!.labels).toEqual(["Mode", "Configured rules", PERMISSIONS_WARNING_LABEL, ...PERMISSIONS_PANEL_LABELS.slice(2)]);
   expect(report!.items["Configured rules"]).toEqual([`deny ${older} → *`, "deny mcp_a_b_c → *", "deny mcp_fixture_echo → *"]);
-  // A label shown twice keeps its last value: the overlap's.
   expect(report!.fields[PERMISSIONS_WARNING_LABEL]).toBe(
-    "The rule deny mcp_a_b_c names a tool of the MCP server a by its plain name, but that server's name overlaps a_b's, so fx gives its tools other names now and this rule no longer covers them. Add the rule again with the tool's new name.",
+    `The rule deny ${older} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule covers no tool now: a rule names an MCP tool by mcp_, its server, _, and its own name, in full. Add the rule again with that name.`,
   );
-  expect(report!.rows.join("\n")).toContain(`The rule deny ${older} names an MCP tool the way an older fx did.`);
 });
 
 scenario("a remembered rule shows with the id /permissions revoke takes, and is gone once revoked", async (profile) => {

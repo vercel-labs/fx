@@ -313,46 +313,16 @@ pub fn permissionNameOf(alloc: Allocator, server: []const u8, tool: []const u8) 
 /// `permissionNameOf`.
 pub const plainAliasOf = permissionNameOf;
 
-/// A loaded tool whose plain alias it no longer has: its name or its
-/// server's needs a change to fit, so it has its hashed alias. All borrowed.
-pub const RenamedTool = struct {
-    plain: []const u8,
-    server: []const u8,
-    tool: []const u8,
-    alias: []const u8,
-};
-
-/// Why a rule that names one MCP tool by `name` may cover no tool now.
-pub const RuleRename = union(enum) {
-    /// The name has a shape only an older fx gave (`hasOlderFxAliasShape`).
-    older_shape,
-    /// The name is the plain alias of a tool of `server`, whose name overlaps
-    /// `other`'s, so every tool of `server` has its hashed alias.
-    server_overlaps: struct { server: []const u8, other: []const u8 },
-    /// The name is the plain alias of a tool of `server`, whose name needs a
-    /// change to fit, so every tool of it has its hashed alias.
-    server_changed: []const u8,
-    /// The name is the plain alias of this loaded tool, whose name needs a
-    /// change to fit.
-    tool_changed: RenamedTool,
-};
-
-/// Whether a rule naming `name` may no longer cover the tool it meant, given
-/// the configured `servers` and the loaded tools fx `renamed`; null when
-/// fx still gives that name or has no reason to think it changed.
-pub fn ruleRename(name: []const u8, servers: []const []const u8, renamed: []const RenamedTool) ?RuleRename {
-    if (!core_types.isMcpToolName(name) or isHashedAlias(name)) return null;
-    for (renamed) |tool| if (std.mem.eql(u8, tool.plain, name)) return .{ .tool_changed = tool };
-    for (servers) |server| {
-        if (!matchesServer(name, server)) continue;
-        if (server.len == 0) return .{ .server_changed = server };
-        for (server) |byte| if (!isIdentifierByte(byte)) return .{ .server_changed = server };
-        for (servers) |other| {
-            if (std.mem.eql(u8, other, server)) continue;
-            if (serversOverlap(server, other)) return .{ .server_overlaps = .{ .server = server, .other = other } };
-        }
-    }
-    return if (hasOlderFxAliasShape(name)) .older_shape else null;
+/// Whether a rule that names `name` names an MCP tool the way only an older
+/// fx did (`hasOlderFxAliasShape`), so it may cover no tool now: rules match
+/// a tool's whole permission name (`permissionNameOf`), never a name cut
+/// short or numbered. False when a tool in `known`, the permission names of
+/// the tools fx has listed, has that name. A tool fx has not listed yet may
+/// have it too, so a caller says "if".
+pub fn ruleNamesOlderAlias(name: []const u8, known: []const []const u8) bool {
+    if (!hasOlderFxAliasShape(name)) return false;
+    for (known) |permission_name| if (std.mem.eql(u8, permission_name, name)) return false;
+    return true;
 }
 
 /// Whether `name` has a shape that an fx before hashed aliases gave a tool and
@@ -706,19 +676,17 @@ test "a name only an older fx gave has that shape, and a name fx gives now does 
     try std.testing.expect(!hasOlderFxAliasShape("mcp_2"));
 }
 
-test "a rule's name is known to name a tool fx names another way now, for each reason, and not otherwise" {
-    const servers = [_][]const u8{ "a", "a_b", "Team notes", "fixture" };
-    const renamed = [_]RenamedTool{.{ .plain = "mcp_fixture_get_item", .server = "fixture", .tool = "get.item", .alias = "mcp_fixture_get_item_8010c6f790f03b57" }};
-    try std.testing.expectEqualStrings("get.item", ruleRename("mcp_fixture_get_item", &servers, &renamed).?.tool_changed.tool);
-    const overlap = ruleRename("mcp_a_b_c", &servers, &renamed).?.server_overlaps;
-    try std.testing.expectEqualStrings("a", overlap.server);
-    try std.testing.expectEqualStrings("a_b", overlap.other);
-    try std.testing.expectEqualStrings("Team notes", ruleRename("mcp_Team_notes_echo", &servers, &renamed).?.server_changed);
-    try std.testing.expect(ruleRename("mcp_alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-", &servers, &renamed).? == .older_shape);
-    try std.testing.expect(ruleRename("mcp_fixture_get_item_2", &servers, &renamed).? == .older_shape);
-    try std.testing.expect(ruleRename("mcp_fixture_echo", &servers, &renamed) == null);
-    try std.testing.expect(ruleRename("mcp_fixture_get_item_8010c6f790f03b57", &servers, &renamed) == null);
-    try std.testing.expect(ruleRename("shell", &servers, &renamed) == null);
+test "a rule is known to name a tool the way only an older fx did, unless a listed tool has that permission name" {
+    const cut = "mcp_alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-";
+    try std.testing.expect(ruleNamesOlderAlias(cut, &.{}));
+    try std.testing.expect(ruleNamesOlderAlias("mcp_fixture_get_item_2", &.{"mcp_fixture_get_item"}));
+    // A tool whose own name ends in a number has that permission name.
+    try std.testing.expect(!ruleNamesOlderAlias("mcp_my-srv_step_2", &.{"mcp_my-srv_step_2"}));
+    try std.testing.expect(!ruleNamesOlderAlias(cut, &.{cut}));
+    // A plain name, a hashed alias, and a built-in's name are no older fx's.
+    try std.testing.expect(!ruleNamesOlderAlias("mcp_a_b_c", &.{}));
+    try std.testing.expect(!ruleNamesOlderAlias("mcp_fixture_get_item_8010c6f790f03b57", &.{}));
+    try std.testing.expect(!ruleNamesOlderAlias("shell", &.{}));
 }
 
 test "an alias stays within 64 bytes of a function name's bytes, the same for the same identity, on fuzzed server and tool bytes" {

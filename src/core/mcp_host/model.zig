@@ -697,24 +697,15 @@ pub const Catalog = struct {
         };
     }
 
-    /// The tools of the loaded lists whose plain alias (`tool_names.plainAliasOf`) fits in 64 bytes but is not
-    /// their alias, so a rule that names one by it learns its new name. All in `alloc`.
-    pub fn renamedTools(c: *Catalog, alloc: Allocator) Allocator.Error![]tool_names.RenamedTool {
+    /// The permission names (`tool_names.permissionNameOf`) of the tools of the loaded lists, so a rule that names
+    /// one of them is never taken for an older fx's name of a tool. All in `alloc`.
+    pub fn permissionNames(c: *Catalog, alloc: Allocator) Allocator.Error![]const []const u8 {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        var out: collections.List(tool_names.RenamedTool) = .empty;
+        var out: collections.List([]const u8) = .empty;
         for (c.servers, c.lists) |s, l| {
             if (l.state != .loaded) continue;
-            for (l.tools) |tool| {
-                const plain = try tool_names.plainAliasOf(alloc, s.name, tool.original_name);
-                if (plain.len > tool_names.max_alias_bytes or std.mem.eql(u8, plain, tool.prefixed_name)) continue;
-                try out.append(alloc, .{
-                    .plain = plain,
-                    .server = try alloc.dupe(u8, s.name),
-                    .tool = try alloc.dupe(u8, tool.original_name),
-                    .alias = try alloc.dupe(u8, tool.prefixed_name),
-                });
-            }
+            for (l.tools) |tool| try out.append(alloc, try tool_names.permissionNameOf(alloc, s.name, tool.original_name));
         }
         return out.toOwnedSlice(alloc);
     }

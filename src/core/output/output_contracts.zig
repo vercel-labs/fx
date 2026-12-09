@@ -3277,11 +3277,10 @@ pub const PermissionsSnapshot = struct {
     /// The open saved session's remembered rules, which only the
     /// `/permissions` panel shows. `fx permissions` leaves it null.
     saved_rules: ?[]const SavedRule = null,
-    /// The configured MCP servers, and the loaded tools whose plain alias fx
-    /// no longer gives, so a rule that names an MCP tool by a name that may
-    /// cover no tool now gets a warning (`tool_names.ruleRename`).
-    mcp_servers: []const []const u8 = &.{},
-    mcp_renamed: []const tool_names.RenamedTool = &.{},
+    /// The permission names of the MCP tools fx has listed, so a rule that
+    /// names one is never taken for an older fx's name of a tool
+    /// (`tool_names.ruleNamesOlderAlias`).
+    mcp_permission_names: []const []const u8 = &.{},
 
     pub const SavedRule = struct {
         /// What `/permissions revoke` takes.
@@ -3308,9 +3307,9 @@ pub const PermissionsSnapshot = struct {
         try w.writeByte('\n');
         try writePermissionRulesText(w, self.rules);
         for (self.rules.rules) |rule| {
-            const rename = self.ruleRename(rule) orelse continue;
+            if (!self.namesOlderAlias(rule)) continue;
             try w.writeAll("[permissions] warning: ");
-            try writeRuleRenameWarning(w, "the", rule, rename);
+            try writeOlderAliasWarning(w, "the", rule);
             try w.writeByte('\n');
         }
         if (self.grants.len == 0) {
@@ -3345,9 +3344,9 @@ pub const PermissionsSnapshot = struct {
             .{ @tagName(rule.action), rule.permission, rule.pattern },
         )) });
         for (self.rules.rules) |rule| {
-            const rename = self.ruleRename(rule) orelse continue;
+            if (!self.namesOlderAlias(rule)) continue;
             var warning: std.Io.Writer.Allocating = .init(alloc);
-            try writeRuleRenameWarning(&warning.writer, "The", rule, rename);
+            try writeOlderAliasWarning(&warning.writer, "The", rule);
             try rows.append(alloc, .{ .label = "Warning", .value = warning.written() });
         }
         try rows.append(alloc, .{ .label = "Session grants", .value = try countText(alloc, self.grants.len) });
@@ -3368,11 +3367,12 @@ pub const PermissionsSnapshot = struct {
         return rows.toOwnedSlice(alloc);
     }
 
-    /// Why a configured rule that names one MCP tool may cover no tool now;
-    /// null for a rule with a pattern in its name or one fx still matches.
-    fn ruleRename(self: PermissionsSnapshot, rule: types.PermissionRule) ?tool_names.RuleRename {
-        if (std.mem.findScalar(u8, rule.permission, '*') != null) return null;
-        return tool_names.ruleRename(rule.permission, self.mcp_servers, self.mcp_renamed);
+    /// Whether a configured rule names one MCP tool the way only an older fx
+    /// did, so it may cover no tool now; false for a rule with a pattern in
+    /// its name.
+    fn namesOlderAlias(self: PermissionsSnapshot, rule: types.PermissionRule) bool {
+        if (std.mem.findScalar(u8, rule.permission, '*') != null) return false;
+        return tool_names.ruleNamesOlderAlias(rule.permission, self.mcp_permission_names);
     }
 
     pub fn renderJson(self: PermissionsSnapshot, alloc: Allocator) ![]u8 {
@@ -4965,17 +4965,10 @@ fn displayGrantTarget(alloc: Allocator, workspace_root: []const u8, grant: types
 }
 
 /// What `/permissions` and `fx permissions` say of a rule that names an MCP
-/// tool by a name that may cover no tool now, for each reason. `article` is
-/// "the" or "The". Terminal-safe.
-fn writeRuleRenameWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule, rename: tool_names.RuleRename) std.Io.Writer.Error!void {
-    const safe = text_utils.terminalSafe;
-    try writer.print("{s} rule {s} {f} ", .{ article, @tagName(rule.action), safe(rule.permission) });
-    switch (rename) {
-        .older_shape => try writer.writeAll("names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, the tool has another name now and this rule no longer covers it. Add the rule again with the tool's new name."),
-        .server_overlaps => |o| try writer.print("names a tool of the MCP server {f} by its plain name, but that server's name overlaps {f}'s, so fx gives its tools other names now and this rule no longer covers them. Add the rule again with the tool's new name.", .{ safe(o.server), safe(o.other) }),
-        .server_changed => |server| try writer.print("names a tool of the MCP server {f} by its plain name, but fx has to change that server's name to fit, so fx gives its tools other names now and this rule no longer covers them. Add the rule again with the tool's new name.", .{safe(server)}),
-        .tool_changed => |tool| try writer.print("names the MCP tool {f} of {f} by its plain name, but fx has to change that tool's name to fit, so it is {f} now and this rule no longer covers it. Add the rule again for {f}.", .{ safe(tool.tool), safe(tool.server), safe(tool.alias), safe(tool.alias) }),
-    }
+/// tool the way only an older fx did. `article` is "the" or "The".
+/// Terminal-safe.
+fn writeOlderAliasWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
+    try writer.print("{s} rule {s} {f} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule covers no tool now: a rule names an MCP tool by mcp_, its server, _, and its own name, in full. Add the rule again with that name.", .{ article, @tagName(rule.action), text_utils.terminalSafe(rule.permission) });
 }
 
 fn writePermissionRulesText(writer: *std.Io.Writer, rules: types.PermissionRuleSet) !void {
@@ -5955,18 +5948,22 @@ test "core permissions snapshot text and json stay stable" {
     );
 }
 
-test "a rule that names an MCP tool by a name that may cover no tool now is warned about in text and the panel, for each reason, and JSON keeps its fields" {
+test "only a rule that names an MCP tool the way an older fx did is warned about, in text and the panel, and JSON keeps its fields" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const cut = "mcp_alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-";
+    // A rule for a plain name covers its tool whatever its alias, so only
+    // the cut and the numbered names are warned about, and a listed tool
+    // whose own name ends in a number is not.
     const rules = [_]types.PermissionRule{
         .{ .permission = @constCast(cut), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_a_b_c_2"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_my-srv_step_2"), .pattern = @constCast("*"), .action = .deny },
         .{ .permission = @constCast("mcp_a_b_c"), .pattern = @constCast("*"), .action = .deny },
         .{ .permission = @constCast("mcp_Team_notes_echo"), .pattern = @constCast("*"), .action = .deny },
         .{ .permission = @constCast("mcp_fixture_get_item"), .pattern = @constCast("*"), .action = .allow },
-        .{ .permission = @constCast("mcp_fixture_echo"), .pattern = @constCast("*"), .action = .deny },
         .{ .permission = @constCast("mcp_fixture_get_item_8010c6f790f03b57"), .pattern = @constCast("*"), .action = .allow },
         .{ .permission = @constCast("mcp_a_*"), .pattern = @constCast("*"), .action = .deny },
     };
@@ -5975,22 +5972,20 @@ test "a rule that names an MCP tool by a name that may cover no tool now is warn
         .mode = .auto,
         .grants = &.{},
         .rules = .{ .rules = @constCast(&rules) },
-        .mcp_servers = &.{ "a", "a_b", "Team notes", "fixture" },
-        .mcp_renamed = &.{.{ .plain = "mcp_fixture_get_item", .server = "fixture", .tool = "get.item", .alias = "mcp_fixture_get_item_8010c6f790f03b57" }},
+        .mcp_permission_names = &.{ "mcp_my-srv_step_2", "mcp_a_b_c", "mcp_fixture_get_item" },
     };
     const text = try snapshot.renderText(arena);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow " ++ cut ++ " names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, the tool has another name now and this rule no longer covers it. Add the rule again with the tool's new name.\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny mcp_a_b_c names a tool of the MCP server a by its plain name, but that server's name overlaps a_b's, so fx gives its tools other names now and this rule no longer covers them. Add the rule again with the tool's new name.\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny mcp_Team_notes_echo names a tool of the MCP server Team notes by its plain name, but fx has to change that server's name to fit, so fx gives its tools other names now and this rule no longer covers them. Add the rule again with the tool's new name.\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names the MCP tool get.item of fixture by its plain name, but fx has to change that tool's name to fit, so it is mcp_fixture_get_item_8010c6f790f03b57 now and this rule no longer covers it. Add the rule again for mcp_fixture_get_item_8010c6f790f03b57.\n") != null);
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, text, "[permissions] warning:"));
+    const words = " names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule covers no tool now: a rule names an MCP tool by mcp_, its server, _, and its own name, in full. Add the rule again with that name.\n";
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow " ++ cut ++ words) != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny mcp_a_b_c_2" ++ words) != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "[permissions] warning:"));
     const rows = try snapshot.panelRows(arena);
     var warned: usize = 0;
     for (rows) |row| if (std.mem.eql(u8, row.label, "Warning")) {
         warned += 1;
         try std.testing.expect(std.mem.startsWith(u8, row.value, "The rule "));
     };
-    try std.testing.expectEqual(@as(usize, 4), warned);
+    try std.testing.expectEqual(@as(usize, 2), warned);
     try std.testing.expect(std.mem.find(u8, try snapshot.renderJson(arena), "arning") == null);
 }
 

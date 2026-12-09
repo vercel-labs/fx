@@ -334,16 +334,14 @@ pub const State = struct {
         return .{ .state = self, .host = h };
     }
 
-    /// The configured servers and the loaded tools fx names another way now,
-    /// for the warnings `/permissions` gives about rules that name MCP tools.
-    /// In `alloc`, which should be an arena; empty when there is no host.
-    pub fn permissionNames(self: *State, alloc: Allocator) Allocator.Error!struct { servers: []const []const u8, renamed: []const tool_names.RenamedTool } {
-        const lease = self.leaseHost() orelse return .{ .servers = &.{}, .renamed = &.{} };
+    /// The permission names of the tools the catalog has listed, for the
+    /// warnings `/permissions` gives about rules that name an MCP tool the way
+    /// an older fx did. In `alloc`, which should be an arena; empty when there
+    /// is no host.
+    pub fn permissionNames(self: *State, alloc: Allocator) Allocator.Error![]const []const u8 {
+        const lease = self.leaseHost() orelse return &.{};
         defer lease.deinit();
-        const configured = lease.host.runtime.servers();
-        const servers = try alloc.alloc([]const u8, configured.len);
-        for (configured, servers) |s, *name| name.* = try alloc.dupe(u8, s.name);
-        return .{ .servers = servers, .renamed = try lease.host.catalog.renamedTools(alloc) };
+        return lease.host.catalog.permissionNames(alloc);
     }
 
     /// Who serves the MCP tool `name` (`Catalog.toolIdentity`), copied into
