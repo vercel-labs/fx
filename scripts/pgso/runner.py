@@ -17,7 +17,7 @@ from typing import Any, TextIO
 
 from scripts import child_process
 from scripts.zig_imports import display
-from scripts.pgso.model import PgsoError, require_empty_stderr as ensure_empty_stderr
+from scripts.pgso.model import PgsoError, make_folder, write_text, require_empty_stderr as ensure_empty_stderr
 
 
 COMMAND_HEARTBEAT_SECONDS = 30.0
@@ -285,11 +285,8 @@ def _write_log(
         ),
         "stdout_truncated": stdout_truncated,
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    make_folder(path.parent, "command log folder")
+    write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n", "command log")
 
 
 class _Shown:

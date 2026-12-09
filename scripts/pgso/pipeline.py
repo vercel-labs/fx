@@ -763,22 +763,37 @@ def emit_bitcode(
     if not kept_found:
         make_folder(kept.parent, "unoptimized bitcode cache")
         staged = kept.with_name(kept.name + ".staged")
-        copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
-        move_file(staged, kept, "kept unoptimized bitcode")
+        made = False
+        try:
+            copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
+            made = True
+            move_file(staged, kept, "kept unoptimized bitcode")
+        except BaseException as error:
+            # copy_file removes a part it wrote; a whole copy whose move
+            # failed, or one an interrupt stopped at, is removed here.
+            remove_left_file(staged, "staged unoptimized bitcode", error, made=made)
+            raise
     # Every job derives instrumentation and profile use from this file, so
     # the helper attributes are part of the recorded bitcode identity.
     staged = paths.bitcode.with_name(paths.bitcode.name + ".staged")
-    run_checked(
-        ir_size_argv(toolchain, "outline-helpers", paths.bitcode, staged),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=300,
-        log_path=paths.logs / "outline-helpers.json",
-        require_empty_stderr=True,
-    )
-    _require_nonempty_file(staged, "outlined-helper bitcode")
-    _require_bitcode_header(staged)
-    move_file(staged, paths.bitcode, "ReleaseSafe LLVM bitcode")
+    made = False
+    try:
+        run_checked(
+            ir_size_argv(toolchain, "outline-helpers", paths.bitcode, staged),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "outline-helpers.json",
+            require_empty_stderr=True,
+        )
+        made = True
+        _require_nonempty_file(staged, "outlined-helper bitcode")
+        _require_bitcode_header(staged)
+        move_file(staged, paths.bitcode, "ReleaseSafe LLVM bitcode")
+    except BaseException as error:
+        # Also on Ctrl+C: no outlined-helper bitcode is left behind.
+        remove_left_file(staged, "outlined-helper bitcode", error, made=made)
+        raise
     digest = read_sha256(paths.bitcode, "ReleaseSafe LLVM bitcode")
     if expected_sha256 is not None:
         validate_bitcode_hash(paths.bitcode, expected_sha256)
@@ -1311,6 +1326,7 @@ def _merge_profiles(
 ) -> None:
     make_folder(output.parent, "merged profile folder")
     temporary = output.with_name(f".{output.name}.{uuid.uuid4().hex}.tmp")
+    made = False
     try:
         run_checked(
             (
@@ -1326,11 +1342,14 @@ def _merge_profiles(
             log_path=log_path,
             require_empty_stderr=True,
         )
+        # llvm-profdata ended well, so the profile is there, even when its
+        # folder can no longer be searched.
+        made = True
         _require_nonempty_file(temporary, "temporary merged profile")
         move_file(temporary, output, "merged profile")
     except BaseException as error:
         # Also on Ctrl+C: llvm-profdata may have made the temporary profile.
-        remove_left_file(temporary, "merged profile", error)
+        remove_left_file(temporary, "merged profile", error, made=made)
         raise
 
 
@@ -1897,10 +1916,7 @@ def apply_profile(
             error.add_note(f"the staged opt-size bitcode {display(str(staged_opt_size))} could not be removed")
         raise
     if staged_opt_size is not None:
-        try:
-            staged_opt_size.unlink(missing_ok=True)
-        except OSError as error:
-            raise PgsoError(f"could not remove staged opt-size bitcode: {path_error(staged_opt_size, error)}") from error
+        remove_file(staged_opt_size, "staged opt-size bitcode", missing_ok=True)
     _require_nonempty_file(
         paths.profile_use_base_bitcode,
         "whole-program profile-use bitcode",
@@ -1910,22 +1926,29 @@ def apply_profile(
         marked = paths.profile_use_base_bitcode.with_name(
             paths.profile_use_base_bitcode.name + ".no-outline.bc"
         )
-        run_checked(
-            ir_size_argv(
-                toolchain,
-                "no-outline",
-                paths.profile_use_base_bitcode,
-                marked,
-                ("--functions", str(no_outline_functions)),
-            ),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=900,
-            log_path=paths.logs / "no-outline.json",
-            require_empty_stderr=True,
-        )
-        _require_bitcode_header(marked)
-        move_file(marked, paths.profile_use_base_bitcode, "profile-use base bitcode")
+        made = False
+        try:
+            run_checked(
+                ir_size_argv(
+                    toolchain,
+                    "no-outline",
+                    paths.profile_use_base_bitcode,
+                    marked,
+                    ("--functions", str(no_outline_functions)),
+                ),
+                cwd=paths.root,
+                env=os.environ.copy(),
+                timeout_s=900,
+                log_path=paths.logs / "no-outline.json",
+                require_empty_stderr=True,
+            )
+            made = True
+            _require_bitcode_header(marked)
+            move_file(marked, paths.profile_use_base_bitcode, "profile-use base bitcode")
+        except BaseException as error:
+            # Also on Ctrl+C: no no-outline bitcode is left behind.
+            remove_left_file(marked, "no-outline bitcode", error, made=made)
+            raise
     if paths.selector != "fx":
         _outline_without_folded_constants(
             toolchain,
