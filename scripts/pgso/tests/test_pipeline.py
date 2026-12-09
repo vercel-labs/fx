@@ -2507,10 +2507,13 @@ print('{{"pass": "merge-similar-cold"}}')""",
         )
         fake_bin.chmod(0o755)
 
+        tui_invocations_log = self.root / "tui-invocations.txt"
         fake_repo = self.root / "fake-repo"
         (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
         (fake_repo / "benchmarks" / "first_frame.py").write_text(
             "import os, pathlib, sys\n"
+            f"with pathlib.Path({str(tui_invocations_log)!r}).open('a', encoding='utf-8') as f:\n"
+            "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
             "for i, a in enumerate(sys.argv):\n"
             "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
             "        pat = sys.argv[i+1].split('=', 1)[1]\n"
@@ -2542,6 +2545,10 @@ print('{{"pass": "merge-similar-cold"}}')""",
             "        '    Hash: 0x2\\n'\n"
             "        '    Counters: 1\\n'\n"
             "        '    Block counts: [1]\\n'\n"
+            "        '  fx;record_tape.configureWithOptions:\\n'\n"
+            "        '    Hash: 0x4\\n'\n"
+            "        '    Counters: 1\\n'\n"
+            "        '    Block counts: [1]\\n'\n"
             "        '  fx;cold.never_ran:\\n'\n"
             "        '    Hash: 0x3\\n'\n"
             "        '    Counters: 1\\n'\n"
@@ -2561,13 +2568,60 @@ print('{{"pass": "merge-similar-cold"}}')""",
         )
         self.assertEqual(self.paths.logs / "cold-rodata-exclude.txt", out_path)
         self.assertEqual(
-            "bench.executed\ncli.completion_zsh\ntui.first_frame\n",
+            "bench.executed\ncli.completion_zsh\nrecord_tape.configureWithOptions\ntui.first_frame\n",
             out_path.read_text(encoding="utf-8"),
         )
         merged_inputs = merged_inputs_log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(4, len(merged_inputs))
-        for tag in ("completion-zsh-", "mcp-help-", "config-help-", "tui-first-frame-"):
+        self.assertEqual(5, len(merged_inputs))
+        for tag in ("completion-zsh-", "mcp-help-", "config-help-", "tui-first-frame-", "tui-debug-record-"):
             self.assertTrue(any(tag in item for item in merged_inputs), merged_inputs)
+        tui_invocations = tui_invocations_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(2, len(tui_invocations), tui_invocations)
+        self.assertNotIn("FX_DEBUG_RECORD=1", tui_invocations[0])
+        self.assertIn("--env FX_DEBUG_RECORD=1", tui_invocations[1])
+        summary = json.loads((self.paths.logs / "cold-rodata-probes-summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(5, summary["raw_profiles"])
+
+    def test_cold_rodata_exclude_fails_closed_when_debug_record_probe_writes_no_profile(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        fake_bin = self.root / "fake-ok-cli-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-silent-debug-record"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "first_frame.py").write_text(
+            "import os, pathlib, sys\n"
+            "if 'FX_DEBUG_RECORD=1' in sys.argv:\n"
+            "    sys.exit(0)\n"
+            "for i, a in enumerate(sys.argv):\n"
+            "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
+            "        pat = sys.argv[i+1].split('=', 1)[1]\n"
+            "        if '%m-%p-%c.profraw' in pat:\n"
+            "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "            out.write_bytes(b'tui-raw')\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(PgsoError, "tui-debug-record.*raw profile"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=fake_repo,
+            )
 
     def test_cold_rodata_exclude_fails_closed_when_probe_writes_no_profile(self) -> None:
         from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
