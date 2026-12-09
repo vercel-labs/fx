@@ -15466,7 +15466,7 @@ describe("cli: ask stream events", () => {
           const answers: ReturnType<typeof lastShellAnswer>[] = [];
           const gateway = startDynamicFakeGateway(async (body) => {
             if (answers.length === 0 && !body.includes("tty_probe")) {
-              return fakeShellRun("tty_probe", `${IGNORED_PROBE}; sleep 30; echo SLEPT`, { tty: true, yield_time_ms: 2_000 });
+              return fakeShellRun("tty_probe", `${IGNORED_PROBE}; sleep 30 && echo SLEPT`, { tty: true, yield_time_ms: 2_000 });
             }
             const answer = lastShellAnswer(body);
             answers.push(answer);
@@ -15484,7 +15484,8 @@ describe("cli: ask stream events", () => {
             const [started, interrupted] = answers;
             expect(started!.state).toBe("running");
             expect(ignoredCloseSignals(started!.output_delta ?? "")).toBe("");
-            // Ctrl+C reached `sleep` as SIGINT at its default, so the command ended before its 30 seconds.
+            // Ctrl+C reached `sleep` as SIGINT at its default, so the command ended before its 30 seconds. `&&` prints
+            // SLEPT only after a sleep that ran out; a macOS shell goes on with the rest of a `;` list after Ctrl+C.
             expect(interrupted!.state).toBe("completed");
             expect(interrupted!.output_delta ?? "").not.toContain("SLEPT");
           } finally {
