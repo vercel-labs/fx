@@ -9,6 +9,7 @@ const cli_flags = @import("../../cli/cli_flags.zig");
 const flags = @import("../flags.zig");
 const command_specs = @import("../../slash_commands/command_specs.zig");
 const io_mod = @import("../../shared/io.zig");
+const api = @import("api.zig");
 const reply = @import("reply.zig");
 const sandbox = @import("sandbox.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -156,7 +157,7 @@ pub fn parseListPage(arena: Allocator, bytes: []const u8) reply.ParseError!ListP
     return reply.parseWiped(ListPage, arena, bytes, listPageOf);
 }
 
-fn listPageOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!ListPage {
+fn listPageOf(scratch: Allocator, bytes: []const u8) reply.ParseError!ListPage {
     const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     const array = switch (object.get("sandboxes") orelse return error.BadReply) {
         .array => |items| items,
@@ -165,27 +166,29 @@ fn listPageOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.Par
     var items: std.ArrayList(Listed) = .empty;
     for (array.items) |value| {
         const entry = try reply.objectOf(value);
-        const name = try reply.requiredText(arena, entry.get("name"), max_name_bytes);
+        const name = try reply.requiredText(scratch, entry.get("name"), max_name_bytes);
         const created_ms = switch (entry.get("createdAt") orelse return error.BadReply) {
             .integer => |ms| ms,
             else => return error.BadReply,
         };
         const status: ?[]const u8 = switch (entry.get("status") orelse .null) {
             .null => null,
-            else => try reply.requiredText(arena, entry.get("status"), max_name_bytes),
+            else => try reply.requiredText(scratch, entry.get("status"), max_name_bytes),
         };
-        try items.append(arena, .{ .name = name, .created_ms = created_ms, .status = status });
+        try items.append(scratch, .{ .name = name, .created_ms = created_ms, .status = status });
     }
-    return .{ .items = items.items, .next = try cursorOf(arena, object.get("pagination")) };
+    return .{ .items = items.items, .next = try cursorOf(scratch, object.get("pagination")) };
 }
 
-/// The `next` cursor of a page. An empty string is no cursor: a page that names no next page ends the list.
-fn cursorOf(arena: Allocator, pagination: ?std.json.Value) reply.ParseError!?[]const u8 {
+/// The `next` cursor of a page, at most `api.max_cursor_bytes` (R3.7). An empty string is no cursor: a
+/// page that names no next page ends the list.
+fn cursorOf(scratch: Allocator, pagination: ?std.json.Value) reply.ParseError!?[]const u8 {
     const object = try reply.objectOf(pagination orelse return null);
-    return switch (object.get("next") orelse return null) {
+    const next = object.get("next") orelse return null;
+    return switch (next) {
         .null => null,
-        .integer => |number| try fmt_rt.allocPrint(arena, "{d}", .{number}),
-        .string => |text| if (text.len == 0) null else try arena.dupe(u8, text),
+        .integer => |number| try fmt_rt.allocPrint(scratch, "{d}", .{number}),
+        .string => |text| if (text.len == 0) null else try reply.requiredText(scratch, next, api.max_cursor_bytes),
         else => return error.BadReply,
     };
 }
@@ -382,7 +385,7 @@ fn fuzzListPage(_: void, smith: *std.testing.Smith) !void {
         try testing.expect(item.name.len > 0 and item.name.len <= max_name_bytes);
         if (item.status) |status| try testing.expect(status.len > 0 and status.len <= max_name_bytes);
     }
-    if (page.next) |next| try testing.expect(next.len > 0);
+    if (page.next) |next| try testing.expect(next.len > 0 and next.len <= api.max_cursor_bytes);
 }
 
 test "a sandbox list page parses or is refused, and a parsed page has bounded names and a non-empty cursor, on fuzzed bytes" {
@@ -512,6 +515,50 @@ test "a list page that quotes the token leaves no decoded copy in the arena (I1,
     server.close();
     try testing.expectEqual(@as(usize, 1), server.servedCount());
     try scan.expectWiped();
+}
+
+test "a list page refused for a later field leaves no copy of an earlier name or status in the arena (I1, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    inline for (.{ transport.test_token, escaped_token }) |token| {
+        const entry = "{\"name\":\"invalid token " ++ token ++ "\",\"createdAt\":1,\"status\":\"invalid token " ++ token ++ "\"}";
+        const pages = [_][]const u8{
+            "{\"sandboxes\":[{\"name\":\"invalid token " ++ token ++ "\",\"createdAt\":\"1\"}]}",
+            "{\"sandboxes\":[{\"name\":\"fx-a\",\"createdAt\":1,\"status\":\"invalid token " ++ token ++ "\",\"note\":1},{\"name\":\"fx-b\"}]}",
+            "{\"sandboxes\":[" ++ entry ++ ",{\"name\":\"fx-b\",\"createdAt\":1,\"status\":7}]}",
+            "{\"sandboxes\":[" ++ entry ++ "],\"pagination\":{\"next\":true}}",
+            "{\"sandboxes\":[" ++ entry ++ "],\"pagination\":\"next\"}",
+        };
+        for (pages) |page| {
+            var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+            var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+            const parsed = parseListPage(arena_state.allocator(), page);
+            const refused = if (parsed) |_| false else |err| err == error.BadReply;
+            arena_state.deinit();
+
+            try scan.expectWiped();
+            try testing.expect(refused);
+        }
+    }
+}
+
+test "a list page's string cursor is at most max_cursor_bytes, and a longer one is refused and leaves no copy in the arena (I1, R3.7, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    const filler: [api.max_cursor_bytes]u8 = @splat('x');
+    inline for (.{ transport.test_token, escaped_token }) |token| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+        var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+        const parsed = parseListPage(arena_state.allocator(), "{\"sandboxes\":[],\"pagination\":{\"next\":\"invalid token " ++ token ++ filler ++ "\"}}");
+        const refused = if (parsed) |_| false else |err| err == error.BadReply;
+        arena_state.deinit();
+
+        try scan.expectWiped();
+        try testing.expect(refused);
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const longest = try parseListPage(arena_state.allocator(), "{\"sandboxes\":[],\"pagination\":{\"next\":\"" ++ filler ++ "\"}}");
+    try testing.expectEqualStrings(&filler, longest.next orelse return error.TestUnexpectedResult);
 }
 
 test "every field a list page gives stays readable after its parse is wiped (I1, R4.8)" {

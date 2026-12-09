@@ -1312,7 +1312,7 @@ pub fn wrapFullToolStatus(
             if (styled) try out.appendSlice(alloc, "\x1b[0m");
             try out.appendSlice(alloc, prefix);
             if (style.isActive()) {
-                var reopen: [64]u8 = undefined;
+                var reopen: [assistant_pacer.SgrState.max_opens_bytes]u8 = undefined;
                 try out.appendSlice(alloc, reopen[0..style.writeOpens(reopen[0..])]);
             }
             if (link) |opener| try out.appendSlice(alloc, opener);
@@ -2033,7 +2033,7 @@ fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyp
 
 fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCellLine, header: bool) !void {
     if (line.style.isActive()) {
-        var reopen: [64]u8 = undefined;
+        var reopen: [assistant_pacer.SgrState.max_opens_bytes]u8 = undefined;
         const len = line.style.writeOpens(reopen[0..]);
         try out.appendSlice(alloc, reopen[0..len]);
     }
@@ -2503,12 +2503,7 @@ fn noticeContinuationIndent(text: []const u8, cursor: usize, cols: u16) usize {
     // A row can start with the sequences before its first character, which
     // `scanNoticeLine` leaves to the next row, so the indent is measured on
     // that character.
-    var at = cursor;
-    while (at < text.len and text[at] == 0x1b) {
-        const sequence_end = display_width.ansiSequenceEnd(text, at);
-        if (sequence_end <= at) break;
-        at = sequence_end;
-    }
+    const at = leadingSequencesEnd(text, cursor, text.len);
     if (at >= text.len or text[at] == '\n' or text[at] == '\r') return 2;
     const unit = display_width.displayUnitAt(text, at);
     return if (unit.cell_width <= cols - 2) 2 else 0;
@@ -2527,14 +2522,22 @@ fn appendNoticeRow(
     active_hyperlink: *?[]const u8,
 ) !void {
     try out.appendNTimes(alloc, ' ', indent);
+    // The link the terminal holds on this row: the one the row opens again,
+    // then the ones its own sequences open or close.
+    var on_row: ?[]const u8 = null;
     if (active_hyperlink.*) |opener| {
-        // The link opens again only when the sequences at the row's start,
-        // which the cut above left to it, keep it: ones that close it or
-        // open another write that themselves, so the row holds no link with
-        // no text.
+        // The link opens again only when the row has text after the
+        // sequences at its start, which the cut above left to it, and those
+        // keep it: ones that close it or open another write that themselves,
+        // so the row holds no link with no text. A blank line inside the link
+        // opens nothing.
+        const lead_end = leadingSequencesEnd(logical, start, end);
         var after_lead: ?[]const u8 = opener;
-        updateNoticeHyperlinkState(logical[start..leadingSequencesEnd(logical, start, end)], &after_lead);
-        if (after_lead != null and after_lead.?.ptr == opener.ptr) try out.appendSlice(alloc, opener);
+        updateNoticeHyperlinkState(logical[start..lead_end], &after_lead);
+        if (lead_end < end and after_lead != null and after_lead.?.ptr == opener.ptr) {
+            try out.appendSlice(alloc, opener);
+            on_row = opener;
+        }
     }
     if (start < @min(end, label_end)) {
         try out.appendSlice(alloc, noticeLabelStyle(styles, tone));
@@ -2548,7 +2551,8 @@ fn appendNoticeRow(
     }
     if (start == end) try out.appendSlice(alloc, styles.reset_style);
     updateNoticeHyperlinkState(logical[start..end], active_hyperlink);
-    if (active_hyperlink.* != null) {
+    updateNoticeHyperlinkState(logical[start..end], &on_row);
+    if (on_row != null) {
         try out.appendSlice(alloc, notice_link_underline_off);
         try out.appendSlice(alloc, notice_osc8_close);
     }
@@ -4564,6 +4568,38 @@ test "a notice row that breaks at a space leaves an opener before it to the next
     try std.testing.expectEqual(@as(usize, 4), linked);
 }
 
+test "a blank line inside a notice's link opens no link on its row" {
+    // From #4786's deep review: the blank row opened the link again with
+    // nothing after it, then closed it, an empty link.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = link ++ "abc\n\ndef" ++ close,
+    }, .{}, 20);
+    defer alloc.free(rendered);
+    expectRowsLinkTheirOwnText(rendered) catch |err| {
+        std.debug.print("rows: {any}\n", .{rendered});
+        return err;
+    };
+    // The link's text stays linked on both sides of the blank row.
+    const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
+    defer alloc.free(fed);
+    var grid = try vt_emulator.Grid.init(alloc, 20, 6);
+    defer grid.deinit();
+    try grid.feed(fed);
+    var linked: usize = 0;
+    for (1..7) |row| for (1..21) |col| {
+        const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+        if (cell.style.hyperlink_id == 0) continue;
+        linked += 1;
+        try std.testing.expect(cell.codepoint >= 'a' and cell.codepoint <= 'f');
+    };
+    try std.testing.expectEqual(@as(usize, 6), linked);
+}
+
 test "a notice row cut inside a word leaves the sequences before the cut to the next row" {
     // From #4663's deep review: the scan kept a link opener right before a
     // character that did not fit on the row, which then opened and closed an
@@ -5356,6 +5392,62 @@ test "a wrapped tool status row does not open again a style its text ended befor
             }
         }
         try std.testing.expectEqual(@as(usize, 4), plain);
+    }
+}
+
+test "a wrapped tool status row draws each character in the style an unwrapped row gives it" {
+    // From #4802's review: the row's reopen kept a foreground SGR whole, so
+    // after an off code that stayed on the row above, `ESC[1;31m` turned
+    // bold on again; and it read `48;0` and `58;0` as colors, where a
+    // terminal reads the 0 as a reset. (`SgrState`'s own tests cover the
+    // bytes that make no SGR.)
+    const alloc = std.testing.allocator;
+    const Case = struct { open: []const u8, end: []const u8 };
+    for ([_]Case{
+        .{ .open = "\x1b[1;31m", .end = "\x1b[22m" },
+        .{ .open = "\x1b[1;38;5;245m", .end = "\x1b[22m" },
+        .{ .open = "\x1b[2;31m", .end = "\x1b[22m" },
+        .{ .open = "\x1b[3;31m", .end = "\x1b[23m" },
+        .{ .open = "\x1b[4;31m", .end = "\x1b[24m" },
+        .{ .open = "\x1b[9;31m", .end = "\x1b[29m" },
+        .{ .open = "\x1b[1m", .end = "\x1b[48;0m" },
+        .{ .open = "\x1b[1m", .end = "\x1b[58;0m" },
+        .{ .open = "\x1b[31m", .end = "\x1b[038;5;1m" },
+        .{ .open = "\x1b[31m", .end = "\x1b[38;02;1;2;3m" },
+        .{ .open = "\x1b[1;38;2;1;2;3m", .end = "\x1b[22m" },
+        // From #4835's review: the reopen dropped the background, and a
+        // colon color form that the terminal ignores replaced the red.
+        .{ .open = "\x1b[1;38;5;255;48;5;24m", .end = "\x1b[22m" },
+        .{ .open = "\x1b[44m", .end = "\x1b[1m" },
+        .{ .open = "\x1b[31m\x1b[38:5m", .end = "\x1b[1m" },
+    }) |case| {
+        errdefer std.debug.print("open {s} end {s}\n", .{ case.open[1..], case.end[1..] });
+        const text = try std.mem.concat(alloc, u8, &.{ "abcd", case.open, "efgh", case.end, "ijkl" });
+        defer alloc.free(text);
+        var wide = try vt_emulator.Grid.init(alloc, 40, 1);
+        defer wide.deinit();
+        try wide.feed(text);
+        const wrapped = try wrapFullToolStatus(alloc, text, 8, "");
+        defer alloc.free(wrapped);
+        const fed = try std.mem.replaceOwned(u8, alloc, wrapped, "\n", "\r\n");
+        defer alloc.free(fed);
+        var narrow = try vt_emulator.Grid.init(alloc, 8, 4);
+        defer narrow.deinit();
+        try narrow.feed(fed);
+        var seen: usize = 0;
+        var row: u16 = 1;
+        while (row <= 4) : (row += 1) {
+            var col: u16 = 1;
+            while (col <= 8) : (col += 1) {
+                const cell = narrow.cellAt(row, col).?;
+                if (cell.codepoint < 'a' or cell.codepoint > 'l') continue;
+                const want = wide.cellAt(1, @intCast(cell.codepoint - 'a' + 1)).?;
+                try std.testing.expectEqual(want.codepoint, cell.codepoint);
+                try std.testing.expect(want.style.eql(cell.style));
+                seen += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 12), seen);
     }
 }
 
@@ -7615,9 +7707,18 @@ test "wrapTableCell resets a style it cannot restore before the padding" {
     var lines: std.ArrayList(TableCellLine) = .empty;
     defer lines.deinit(alloc);
 
-    try wrapTableCell(alloc, "\x1b[48;5;236mfoo bar\x1b[49m", 3, &lines);
+    // The tracker keeps no overline.
+    try wrapTableCell(alloc, "\x1b[53mfoo bar\x1b[55m", 3, &lines);
     try std.testing.expectEqual(@as(usize, 2), lines.items.len);
     try std.testing.expect(!lines.items[1].style.isActive());
+    try std.testing.expect(lines.items[0].close_style);
+
+    // It keeps a background since #4835's review, and the next line opens
+    // it again.
+    try wrapTableCell(alloc, "\x1b[48;5;236mfoo bar\x1b[49m", 3, &lines);
+    try std.testing.expectEqual(@as(usize, 2), lines.items.len);
+    var reopen: [assistant_pacer.SgrState.max_opens_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b[48;5;236m", reopen[0..lines.items[1].style.writeOpens(&reopen)]);
     try std.testing.expect(lines.items[0].close_style);
 }
 

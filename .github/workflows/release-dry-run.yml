@@ -1,0 +1,225 @@
+name: Release dry run
+
+# Every night, builds and qualifies main's head the way Release does, so a PGSO,
+# verify, size, or startup break shows up the next morning instead of on
+# release day. It runs the three PGSO workflows, the Linux packaging checks,
+# the arm64 release eligibility check, and the unsigned macOS Intel build. The
+# PGSO workflows have no schedule of their own; this is their nightly run.
+#
+# Like every run but a release, it builds without fx's Google OAuth client
+# secret, so a nightly artifact never holds it.
+#
+# It never publishes and never waits for a person: no job names an
+# environment, so the apple-signing and release approvals never hold it, and
+# it leaves out signing, notarization, the tag, the GitHub release, and the
+# CDN. Its own concurrency group keeps it out of Release's stable-release
+# queue, and the PGSO workflows it calls take their groups from this
+# workflow's name, so it never cancels a release's PGSO run.
+#
+# A run on main opens or updates the issue "Nightly release dry run failed"
+# when a job fails or does not finish in time, and closes it when a later
+# run passes.
+# scripts/release_dry_run.py does that work. A dispatch on a branch reports
+# nothing.
+
+on:
+  schedule:
+    - cron: "7 8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A run waits for the one before it instead of cancelling it, so a dispatch on
+# main never turns a running night into a cancelled one.
+concurrency:
+  group: release-dry-run-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux-aarch64:
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/pgso-linux-arm64.yml
+
+  build-linux-x86_64:
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/pgso-linux-x86_64.yml
+
+  build-macos-arm64:
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/pgso-macos-arm64.yml
+
+  # The same job as Release's package-linux, without the version check.
+  # scripts/tests/test_release_dry_run.py keeps the two the same.
+  package-linux:
+    needs: [build-linux-aarch64, build-linux-x86_64]
+    name: Package ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
+            arch: aarch64
+            artifact-id: ${{ needs.build-linux-aarch64.outputs.artifact-id }}
+          - name: linux-x86_64
+            runner: ubuntu-24.04
+            arch: x86_64
+            artifact-id: ${{ needs.build-linux-x86_64.outputs.artifact-id }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      ARCHIVE: fx-${{ matrix.name }}.tar.gz
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Require native host
+        run: test "$(uname -m)" = "$ARCH"
+
+      - name: Download eligible candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ matrix.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fx-pgso
+
+      - name: Restore executable mode
+        run: chmod +x "$RUNNER_TEMP/fx-pgso/candidate/fx"
+
+      - name: Confirm release eligibility
+        run: python3 -m scripts.pgso report --output-dir "$RUNNER_TEMP/fx-pgso" >/dev/null
+
+      - name: Confirm the candidate is the qualified binary
+        run: |
+          python3 - "$RUNNER_TEMP/fx-pgso" <<'EOF'
+          import hashlib, json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+          expected = manifest["evidence"]["artifacts"]["candidate"]["sha256"]
+          actual = hashlib.sha256((root / "candidate/fx").read_bytes()).hexdigest()
+          if actual != expected:
+              sys.exit(f"candidate SHA-256 {actual} is not the qualified {expected}")
+          EOF
+
+      - name: Smoke-test the candidate
+        run: |
+          "$RUNNER_TEMP/fx-pgso/candidate/fx" --version
+          "$RUNNER_TEMP/fx-pgso/candidate/fx" help >/dev/null
+
+      - name: Package stable release candidate
+        run: |
+          python3 -c 'import pathlib, sys; n = pathlib.Path(sys.argv[1]).stat().st_size; print(f"linux PGSO executable: {n:,} bytes ({n / 1048576:.6f} MiB)")' "$RUNNER_TEMP/fx-pgso/candidate/fx" >> "$GITHUB_STEP_SUMMARY"
+          package_dir="$RUNNER_TEMP/fx-release-package"
+          mkdir -p "$package_dir"
+          cp "$RUNNER_TEMP/fx-pgso/candidate/fx" LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
+          tar -czf "$RUNNER_TEMP/$ARCHIVE" -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
+          cd "$RUNNER_TEMP"
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+
+      - name: Upload stable release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fx-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/${{ env.ARCHIVE }}
+            ${{ runner.temp }}/${{ env.ARCHIVE }}.sha256
+          if-no-files-found: error
+
+  # Release's sign-macos-arm64 checks the candidate before it signs it. This
+  # job runs those checks and stops before signing, which needs the
+  # apple-signing approval.
+  check-macos-arm64:
+    needs: build-macos-arm64
+    name: Check macos-arm64 eligibility
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = arm64
+
+      - name: Download eligible candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build-macos-arm64.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fx-pgso-aggregate
+
+      - name: Restore executable mode
+        run: chmod +x "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+
+      - name: Confirm release eligibility
+        run: python3 -m scripts.pgso report --output-dir "$RUNNER_TEMP/fx-pgso-aggregate" >/dev/null
+
+      - name: Smoke-test the unsigned candidate
+        run: |
+          "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" --version
+          "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" help >/dev/null
+
+  # Release's build-macos-x86_64 without its signing and notarization, which
+  # need the apple-signing approval.
+  build-macos-x86_64:
+    name: Build macos-x86_64 (unsigned)
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: "0.17.1"
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos
+
+      - name: Smoke-test the unsigned Intel binary
+        run: |
+          ./zig-out/bin/fx --version
+          ./zig-out/bin/fx help >/dev/null
+          python3 -c 'import pathlib; n = pathlib.Path("zig-out/bin/fx").stat().st_size; print(f"macOS Intel unsigned executable: {n:,} bytes ({n / 1048576:.6f} MiB)")' >> "$GITHUB_STEP_SUMMARY"
+
+  report:
+    needs:
+      - build-linux-aarch64
+      - build-linux-x86_64
+      - build-macos-arm64
+      - package-linux
+      - check-macos-arm64
+      - build-macos-x86_64
+    name: Report the result
+    # Only a run on main reports, so a dispatch on a branch cannot open or
+    # close the issue.
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Open, update, or close the dry run issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          python3 -m scripts.release_dry_run report
+          --repo "$GITHUB_REPOSITORY"
+          --run-url "$RUN_URL"
+          --commit "$GITHUB_SHA"

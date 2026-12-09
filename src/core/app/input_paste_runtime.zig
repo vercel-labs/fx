@@ -170,6 +170,14 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return agent.session_persistence.fork_menu.asking();
         }
 
+        /// The session picker's folder question (D112) takes no text, so a
+        /// paste never reaches the search behind it.
+        fn folderQuestionShows(agent: *const AppAgent) bool {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            return agent.session_persistence.session_picker_open.question != null;
+        }
+
         fn captureTargetForOwner(
             app: *App,
             agent: *AppAgent,
@@ -201,7 +209,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .approval_amendment
             else if (agent.approval_prompt.isActive())
                 .decision_prompt
-            else if (forkMenuAsking(agent))
+            else if (forkMenuAsking(agent) or folderQuestionShows(agent))
                 .decision_prompt
             else if (authCodeEntryActive(app))
                 .auth_code
