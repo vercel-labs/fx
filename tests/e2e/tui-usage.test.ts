@@ -2,7 +2,7 @@
 // and the Grok CLI proxy. The clock is pinned so day ranges are exact.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
@@ -162,6 +162,39 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
   );
 
   test(
+    "Ctrl+O over /usage gives the frame back to the menu, and Esc then closes the menu",
+    async () => {
+      const { env } = start("fx-tui-usage-ctrl-o-", { report: (from) => rows(from) });
+      const tracePath = join(env.HOME, "trace.log");
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "full_transcript" },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+
+      await session.sendKeys("C-o");
+      // Ctrl+O opens the full transcript, and the next frame closes it again for the menu.
+      const back = await session.waitForPane(
+        (pane) =>
+          trace().includes("depth_transition from=inline to=full") &&
+          trace().includes("close_full_transcript") &&
+          pane.includes("Usage 2  today  7d  [month]") &&
+          !pane.includes("pgup/pgdn scroll"),
+        TIMEOUT,
+      );
+      expect(back).toContain("tab period");
+
+      // The transcript is gone, so Esc closes the menu itself.
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab period") && !pane.includes("pgup/pgdn scroll"), TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "an fx login's /usage refused for a token another fx replaced reads again with the newer stored login",
     async () => {
       const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
@@ -195,6 +228,35 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         "Bearer rotated-token",
         "Bearer rotated-token",
       ]);
+      expect(issuer.refreshes).toHaveLength(0);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "an fx login whose team's plan cannot read usage reports says so, not that the sign-in was refused",
+    async () => {
+      const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+      // AI Gateway's answer to a Hobby or Pro trial team, whose sign-in still runs models.
+      const { home, fake, env } = start("fx-tui-usage-plan-", {
+        report: () => Response.json({ error: { message: "Custom reporting requires a paid plan" } }, { status: 403 }),
+      });
+      const stopGateway = stop;
+      stop = () => {
+        stopGateway?.();
+        issuer.stop();
+      };
+      writeFxLogin(home, issuer.issuerUrl, "launch-token");
+      session = await TmuxSession.create({
+        env: { ...env, FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl, FX_OAUTH_CLIENT_ID: "test-client", FX_NO_OPEN_BROWSER: "1" },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      const pane = await session.waitForText("usage reports aren't available for this team", TIMEOUT);
+      expect(pane).toContain("(fx login)");
+      expect(pane).not.toContain("refused this sign-in");
+      // A newer token cannot change what the plan allows, so fx asks once.
+      expect(fake.requests.filter((request) => request.path === "/v1/report")).toHaveLength(1);
       expect(issuer.refreshes).toHaveLength(0);
     },
     TIMEOUT * 2,

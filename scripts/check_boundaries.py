@@ -163,6 +163,24 @@ class CallScan:
     allowed_in: tuple[tuple[str, str], ...] = ()
 
 
+@dataclass(frozen=True)
+class FieldSwitchScan:
+    """No @field call that can read a field `fields` names, and no switch
+    whose operand can end in a name `switch_on` names, in the files of
+    `sources` outside their top-level tests. Zig's own parser reads both
+    (zig_facts' `fields` and `switches`), so a call or an operand that zig
+    fmt splits over lines, or that holds a comment, is one; a field name is
+    read as Zig decodes it, through a constant, a branch, or `++` too; and
+    text in a string or a comment is neither. The files and folders `allowed`, each of which must be in
+    the tree, may hold them."""
+
+    sources: str | tuple[str, ...]
+    message: str
+    fields: tuple[str, ...] = ()
+    switch_on: tuple[str, ...] = ()
+    allowed: tuple[str, ...] = ()
+
+
 TMUX_DOOR_MESSAGE = (
     "Every tmux command goes through src/ui/tmux_command.zig, which in a test build reaches only a server of "
     "the test's own, by a socket in the test's tmp folder, and never the default server or the one TMUX names, "
@@ -306,19 +324,16 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
 
 
 # The session log's case of the sink, a plain `*Session` that src/acp could
-# use: its name as a string, which `@field` takes, and a switch over the sink
-# itself, whose `inline else` takes any case. session_sink.zig's test finds a
-# `.v2` field. The journal's and the snapshot store's cases are opaque handles
-# that only session_sink.zig opens, so the build refuses every reach into
-# them, and the rule checks only that src/acp imports no file that holds a
-# store: the journal's, the snapshot store's, and session_persistence.zig,
-# whose JsHostSessionStore also loads and commits the host's snapshots.
+# use, is reached by its name as a string, which `@field` takes, or by a
+# switch over the sink itself, whose `inline else` takes any case; the
+# session-store rule's FieldSwitchScan reads both with Zig's parser.
+# session_sink.zig's test finds a `.v2` field. The journal's and the snapshot
+# store's cases are opaque handles that only session_sink.zig opens, so the
+# build refuses every reach into them, and the rule checks only that src/acp
+# imports no file that holds a store: the journal's, the snapshot store's,
+# and session_persistence.zig, whose JsHostSessionStore also loads and
+# commits the host's snapshots.
 SESSION_LOG_NAMES = (
-    # Both read to the end of the statement or the line, so a call in the
-    # first argument, such as `app.session().sink`, does not end the match.
-    # A switch's operand ends at its `) {`, so a `sink)` in a prong is not it.
-    r"@field\s*\([^;\n]*,\s*\"v2\"",
-    r"\bswitch\s*\([^{;\n]*\bsink\s*\)\s*\{",
     # A host import declared here, such as the snapshot store's own
     # `fx_session_load`, reaches a store with no import of its file at all.
     # Any `extern`, since a string escape can spell the library's name
@@ -656,6 +671,13 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             outside_tests=True,
             multiline=True,
         ),
+        FieldSwitchScan(
+            "src/acp",
+            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no switch "
+            "over the sink and no @field of its session log's case, `v2` (RULES.md R6.6). Call the sink:",
+            fields=("v2",),
+            switch_on=("sink",),
+        ),
     ),
     "team-readiness": (
         FrontDoor("src/core/team_readiness", "team_readiness.zig", "Only src/core/team_readiness/team_readiness.zig may be imported from outside the team readiness module:"),
@@ -674,15 +696,13 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             outside_tests=True,
             allowed=("src/core/agent/worker_runtime.zig",),
         ),
-        Scan(
+        # The same field named by a string: @field(worker, "agent_turn_settings").
+        FieldSwitchScan(
             "src",
-            # The same field named by a string: @field(worker, "agent_turn_settings").
-            (r"@field\([^;\n]*\bagent_turn_settings\b",),
             "Only WorkerRuntime reads or writes its agent_turn_settings, and only under worker_mutex, because its worker "
             "thread reads and changes them while a turn runs. Use its locked methods, such as fastMode, ultrafastMode, "
             "turnSettingsCopy, or a syncQueuedPrompt setter:",
-            outside_tests=True,
-            view="code_and_strings",
+            fields=("agent_turn_settings",),
             allowed=("src/core/agent/worker_runtime.zig",),
         ),
     ),
@@ -1019,6 +1039,23 @@ def call_scan(tree: Tree, rule: CallScan) -> list[str]:
     return found
 
 
+def field_switch_scan(tree: Tree, rule: FieldSwitchScan) -> list[str]:
+    found = []
+    for place in rule.allowed:
+        tree.need(place, folder=not place.endswith(".zig"))
+    sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
+    tree.load(sources)
+    for source in sources:
+        facts = tree.facts_of(source)
+        hits = {line for line, names in facts.fields if any(name in rule.fields for name in names)}
+        hits |= {line for line, names in facts.switches if any(name in rule.switch_on for name in names)}
+        hits = {number for number in hits if not any(first <= number <= last for first, last, _ in facts.tests)}
+        if hits:
+            lines = zig_text.lines(tree.text(source))
+            found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
+    return found
+
+
 def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFrontDoor) -> bool:
     """Whether `value`, one value an argument of a std.mem.eql call in
     `source` names, is the module's constant or its text."""
@@ -1087,6 +1124,8 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
             broken.append((rule.message, call_scan(tree, rule)))
         elif isinstance(rule, StartDoor):
             broken.append((rule.message, start_door(tree, rule)))
+        elif isinstance(rule, FieldSwitchScan):
+            broken.append((rule.message, field_switch_scan(tree, rule)))
         else:
             broken.append((rule.message, scan(tree, rule)))
     return [(message, found) for message, found in broken if found]

@@ -9,6 +9,7 @@ import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewaySse,
+  fakeShellRun,
   heldFakeGatewayFinalText,
   startDynamicFakeGateway,
   TmuxSession,
@@ -1012,6 +1013,147 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         expect(refused).not.toContain("ProfileNotFound");
         expect(refused).toContain("fx 2/2");
       });
+    },
+    TIMEOUT,
+  );
+
+  // A prompt that holds INST_TOUCH asks to run `touch`; the rest answer by letter.
+  function touchOrLetter(body: string): Response {
+    if (body.includes("inst_touch_1")) return text("touch_done", "INST_TOUCH_DONE");
+    if ((userTexts(body).at(-1) ?? "").includes("INST_TOUCH")) return fakeShellRun("inst_touch_1", "touch inst-touch-marker.txt");
+    return answerByLetter(body);
+  }
+
+  // The footer once it names the instance's permission mode.
+  const MODE_LABEL = /(?:\bask|full access) · /;
+
+  // Asks the instance on screen to run `touch`, and holds that it asked first.
+  async function expectCommandAsks(session: TmuxSession, workspace: string) {
+    await session.waitForComposer(15_000);
+    await session.sendText("INST_TOUCH make the marker");
+    const answered = await session.waitForPane((pane) => pane.includes(COMMAND_APPROVAL_PROMPT) || pane.includes("INST_TOUCH_DONE"), 30_000);
+    expect(answered).toContain(COMMAND_APPROVAL_PROMPT);
+    expect(existsSync(join(workspace, "inst-touch-marker.txt"))).toBe(false);
+  }
+
+  test(
+    "--ask wins over a full-access --profile for every instance --instances starts, so a command in the second still asks",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-launch-mode-")));
+      try {
+        writeProfile(home, "wide", { description: "Full access", permission_mode: "full-access" });
+        await withHost(touchOrLetter, { args: "--profile wide --ask --instances 2", reuse: { home, workspace } }, async ({ session }) => {
+          const first = await session.waitForPane((pane) => pane.includes("fx 1/2") && MODE_LABEL.test(pane), 15_000);
+          expect(first).toMatch(/\bask · /);
+          await switchAgent(session, 2);
+          const second = await session.waitForPane((pane) => pane.includes("fx 2/2") && MODE_LABEL.test(pane), 15_000);
+          expect(second).toMatch(/\bask · /);
+          await expectCommandAsks(session, workspace);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a group resumed with --ask comes back in ask, its instances' full-access profile narrowed",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-restore-mode-")));
+      try {
+        writeProfile(home, "wide", { description: "Full access", permission_mode: "full-access" });
+        await withHost(touchOrLetter, { args: "--profile wide --instances 2", remainOnExit: true, reuse: { home, workspace } }, async ({ session }) => {
+          await session.sendText("HOST_A first run");
+          await session.waitForText("HOST_ANSWER_A", 30_000);
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B first run");
+          await session.waitForText("HOST_ANSWER_B", 30_000);
+          await quitWith(session, "/exit");
+        });
+        const [a, b] = ["A", "B"].map((letter) => sessionHolding(home, `HOST_ANSWER_${letter}`)!);
+        expect(hostRecords(home)).toEqual([[a, b]]);
+
+        await withHost(touchOrLetter, { args: `--resume ${a} --ask`, reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes("HOST_ANSWER_A"), 30_000);
+          await switchAgent(session, 2);
+          const second = await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes("HOST_ANSWER_B") && MODE_LABEL.test(pane), 15_000);
+          expect(second).toMatch(/\bask · /);
+          await expectCommandAsks(session, workspace);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/launch with no profile name under a full-access --profile and --ask starts the launch's own profile in ask, so its command asks",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unnamed-launch-mode-")));
+      try {
+        writeProfile(home, "wide", { description: "Full access", permission_mode: "full-access" });
+        await withHost(touchOrLetter, { args: "--profile wide --ask", reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForPane((pane) => /\bask · /.test(pane), 15_000);
+          await session.sendText("/launch");
+          const launched = await session.waitForPane((pane) => pane.includes("fx 2/2") && MODE_LABEL.test(pane), 15_000);
+          expect(launched).toMatch(/\bask · /);
+          await expectCommandAsks(session, workspace);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/launch that names the launch profile under a full-access --profile and --ask starts in that profile's own mode",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-named-launch-mode-")));
+      try {
+        writeProfile(home, "wide", { description: "Full access", permission_mode: "full-access" });
+        await withHost(answerByLetter, { args: "--profile wide --ask", reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForPane((pane) => /\bask · /.test(pane), 15_000);
+          await session.sendText("/launch wide");
+          const launched = await session.waitForPane((pane) => pane.includes("fx 2/2") && MODE_LABEL.test(pane), 15_000);
+          expect(launched).toContain("full access · ");
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/launch of another profile later starts in that profile's mode, as before, whatever mode the launch named",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-later-mode-")));
+      try {
+        writeProfile(home, "wide", { description: "Full access", permission_mode: "full-access" });
+        await withHost(answerByLetter, { args: "--ask", reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForPane((pane) => /\bask · /.test(pane), 15_000);
+          await session.sendText("/launch wide");
+          const launched = await session.waitForPane((pane) => pane.includes("fx 2/2") && MODE_LABEL.test(pane), 15_000);
+          expect(launched).toContain("full access · ");
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
     },
     TIMEOUT,
   );
@@ -2945,6 +3087,46 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       });
       expect(preferencesOf(requests, "UNLISTED_FIRST")?.model).toBe("openai/unlisted");
       expect(preferencesOf(requests, "UNLISTED_SECOND")?.model).toBe("openai/unlisted");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "FX_MODEL runs in every instance of an --instances 2 --provider launch, while each session keeps the provider's settings model",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-env-model-")));
+      try {
+        const requests: Array<{ body: string; headers: Headers }> = [];
+        const settings = { model: "openai/gpt-5" };
+        await withHost(echoMarker, {
+          args: "--instances 2 --provider gateway",
+          env: { FX_MODEL: "other/model" },
+          models: PREFERENCE_MODELS,
+          requests,
+          reuse: { home, workspace },
+          settings,
+        }, async ({ session }) => {
+          await promptMarker(session, "ENV_FIRST");
+          await switchAgent(session, "next");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "ENV_SECOND");
+        });
+        expect(preferencesOf(requests, "ENV_FIRST")?.model).toBe("other/model");
+        expect(preferencesOf(requests, "ENV_SECOND")?.model).toBe("other/model");
+        const second = sessionHolding(home, "DONE_ENV_SECOND")!;
+        const after: Array<{ body: string; headers: Headers }> = [];
+        await withHost(echoMarker, { args: `--resume ${second}`, env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: after, reuse: { home, workspace }, settings }, async ({ session }) => {
+          await session.waitForPane((pane) => pane.includes("DONE_ENV_SECOND"), 30_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "ENV_RESUMED");
+        });
+        expect(preferencesOf(after, "ENV_RESUMED")?.model).toBe("openai/gpt-5");
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
     },
     TIMEOUT * 2,
   );
