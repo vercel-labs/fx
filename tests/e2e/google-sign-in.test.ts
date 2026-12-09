@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync
 import { join } from "node:path";
 import {
   cleanupIsolatedTestHome,
-  createIsolatedTestHome as createBareTestHome,
+  createIsolatedTestHome,
   FX_BIN,
   fxChildEnv,
   REPO_ROOT,
@@ -22,20 +22,6 @@ import {
 import { startFakeGateway, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { endedLogLines } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
-
-/**
- * The Google provider ships dark: fx offers it only when the profile sets
- * `experimental.google` (`src/core/config/experiments.zig`), so each test home
- * here turns it on.
- */
-const GOOGLE_ON = { experimental: { google: true } };
-
-function createIsolatedTestHome(_prefix?: string): string {
-  const home = createBareTestHome();
-  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(GOOGLE_ON) + "\n", { mode: 0o600 });
-  return home;
-}
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -1045,7 +1031,7 @@ test("fx login google announces provider switch when changing from gateway and s
   cleanups.push(() => google.stop());
 
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ ...GOOGLE_ON, provider: "gateway" }) + "\n", {
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "gateway" }) + "\n", {
     mode: 0o600,
   });
 
@@ -1236,7 +1222,7 @@ for (const scenario of accountErrorCases) {
         expect((await login.closePromise).code).toBe(0);
       } else {
         mkdirSync(join(home, ".fx"), { recursive: true });
-        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ ...GOOGLE_ON, provider: "google", model: "gemini-4-hydrogen" }));
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "google", model: "gemini-4-hydrogen" }));
       }
 
       const launch = async (fxHome: string, args: string, label: string) => {
