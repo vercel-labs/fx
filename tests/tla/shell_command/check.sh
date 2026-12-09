@@ -44,6 +44,7 @@ ShellContract current-history HistoryFidelity
 ShellContract current-zsh ZshForgiving
 ShellContract mutant-admission-raw AdmissionConsistency
 ShellContract mutant-guess Exactness
+ShellContract mutant-repair-word Exactness
 FailureStreak failure-streak - -deadlock
 FailureStreak failure-streak-current EditedRetryContinues -deadlock
 FailureStreak failure-streak-mutant-any-write BlindLoopBounded -deadlock
