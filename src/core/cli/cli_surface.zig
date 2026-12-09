@@ -11206,10 +11206,6 @@ fn openTestPtyPair() !struct { master: std.posix.fd_t, slave: std.posix.fd_t } {
 
 fn ignoreMask(_: ?*anyopaque, _: []const u8) !void {}
 
-fn sameMode(a: std.posix.termios, b: std.posix.termios) bool {
-    return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
-}
-
 fn typeIntoPty(master: std.posix.fd_t, bytes: []const u8) !void {
     try std.testing.expectEqual(@as(isize, @intCast(bytes.len)), std.c.write(master, bytes.ptr, bytes.len));
 }
@@ -11233,7 +11229,7 @@ test "the key mode turns echo, line input, and the terminal's signal keys off in
     try std.testing.expect(term_during.handler.handler != term_before.handler.handler);
     mode.leave();
 
-    try std.testing.expect(sameMode(found, try io_mod.tcgetattr(pty.slave)));
+    try @import("../shared/test_pty.zig").expectSameMode(found, try io_mod.tcgetattr(pty.slave));
     var term_after: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.TERM, null, &term_after);
     try std.testing.expectEqual(term_before.handler.handler, term_after.handler.handler);

@@ -379,6 +379,5 @@ test "leaving the key mode never waits for output a stalled terminal has not rea
 
     // TCSAFLUSH waited here until something read all of it.
     mode.leave();
-    const after = try io_mod.tcgetattr(pty.slave);
-    try std.testing.expect(std.mem.eql(u8, std.mem.asBytes(&found), std.mem.asBytes(&after)));
+    try test_pty.expectSameMode(found, try io_mod.tcgetattr(pty.slave));
 }

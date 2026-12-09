@@ -7969,8 +7969,12 @@ describe("cli: setup", () => {
   // point it acts as the case says (types the key, Ctrl+C, or a signal),
   // starts the output again, and reads the screen until fx ends, killing fx
   // after 8 s. It reports fx's status (128 + the signal when a signal ended
-  // it), the mode before the prompt, and whether the mode after fx ended is
-  // the one fx found. Cases that type after the prompt wait for its text.
+  // it), the mode before the prompt, and each field of the mode after fx
+  // ended that differs from the one fx found, as `expectSameMode` in
+  // `src/core/shared/test_pty.zig` compares it: on darwin and the BSDs the
+  // kernel sets PENDIN when ICANON comes back on and clears it at the next
+  // read (`ttsetattr` in `bsd/kern/tty.c`), so only that bit is left out
+  // there. Cases that type after the prompt wait for its text.
   // `sigterm_stalled` never starts the output again: the terminal reads
   // nothing, as a stalled window does.
   const KEY_PROMPT_HELPER = [
@@ -7984,6 +7988,16 @@ describe("cli: setup", () => {
     "    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)",
     "    for fd in (0, 1, 2): os.dup2(slave, fd)",
     "proc = subprocess.Popen([fx_bin] + sys.argv[5:], cwd=cwd, preexec_fn=preexec, pass_fds=(slave,))",
+    "kernel_pendin = termios.PENDIN if sys.platform == 'darwin' or 'bsd' in sys.platform else 0",
+    "def mode_diff(before, after):",
+    "    diffs = []",
+    "    for index, name in enumerate(['iflag', 'oflag', 'cflag', 'lflag', 'ispeed', 'ospeed']):",
+    "        was, now = before[index], after[index]",
+    "        if name == 'lflag': was, now = was & ~kernel_pendin, now & ~kernel_pendin",
+    "        if was != now: diffs.append(f'{name}: before {was:#x}, after {now:#x}')",
+    "    for slot, (was, now) in enumerate(zip(before[6], after[6])):",
+    "        if was != now: diffs.append(f'cc[{slot}]: before {was!r}, after {now!r}')",
+    "    return diffs",
     "mode = None",
     "deadline = time.monotonic() + 3.0",
     "while time.monotonic() < deadline and proc.poll() is None:",
@@ -8016,16 +8030,16 @@ describe("cli: setup", () => {
     "    proc.kill()",
     "    proc.wait()",
     "elif status < 0: status = 128 - status",
-    "restored = termios.tcgetattr(slave) == found",
+    "diff = mode_diff(found, termios.tcgetattr(slave))",
     "termios.tcflow(slave, termios.TCOON)",
-    "print(json.dumps({'mode_before_prompt': mode, 'status': status, 'ended_after_ms': ended_after_ms, 'mode_restored': restored, 'screen': screen.decode('utf-8', 'replace')}))",
+    "print(json.dumps({'mode_before_prompt': mode, 'status': status, 'ended_after_ms': ended_after_ms, 'mode_diff': diff, 'screen': screen.decode('utf-8', 'replace')}))",
   ].join("\n");
 
   type KeyPromptRun = {
     mode_before_prompt: { echo: boolean; line_input: boolean; signal_keys: boolean } | null;
     status: number | null;
     ended_after_ms: number | null;
-    mode_restored: boolean;
+    mode_diff: string[];
     screen: string;
     saved: string | null;
   };
@@ -8077,7 +8091,7 @@ describe("cli: setup", () => {
         expect(run.screen).toContain(saved);
         expect(run.status).toBe(0);
         expect(run.saved).toBe(key);
-        expect(run.mode_restored).toBe(true);
+        expect(run.mode_diff).toEqual([]);
       },
       TIMEOUT,
     );
@@ -8089,7 +8103,7 @@ describe("cli: setup", () => {
         expect(run.status).toBe(1);
         expect(run.screen).toContain("API key was not saved");
         expect(run.saved).toBeNull();
-        expect(run.mode_restored).toBe(true);
+        expect(run.mode_diff).toEqual([]);
       },
       TIMEOUT,
     );
@@ -8101,7 +8115,7 @@ describe("cli: setup", () => {
           const run = await driveKeyPrompt(provider, signal, key);
           expect(run.status).toBe(status);
           expect(run.saved).toBeNull();
-          expect(run.mode_restored).toBe(true);
+          expect(run.mode_diff).toEqual([]);
         },
         TIMEOUT,
       );
@@ -8119,7 +8133,7 @@ describe("cli: setup", () => {
         expect(run.ended_after_ms).not.toBeNull();
         expect(run.ended_after_ms!).toBeLessThan(2_000);
         expect(run.saved).toBeNull();
-        expect(run.mode_restored).toBe(true);
+        expect(run.mode_diff).toEqual([]);
       },
       TIMEOUT,
     );
@@ -8133,12 +8147,12 @@ describe("cli: setup", () => {
       expect(esc.status).toBe(1);
       expect(esc.screen).toContain("fx login: API key was not saved");
       expect(esc.saved).toBeNull();
-      expect(esc.mode_restored).toBe(true);
+      expect(esc.mode_diff).toEqual([]);
 
       const arrows = await driveKeyPrompt("vercel", "arrows", key);
       expect(arrows.status).toBe(0);
       expect(arrows.saved).toBe(key);
-      expect(arrows.mode_restored).toBe(true);
+      expect(arrows.mode_diff).toEqual([]);
     },
     TIMEOUT,
   );
@@ -8153,7 +8167,7 @@ describe("cli: setup", () => {
       expect(run.screen).not.toContain(key.slice(0, 8));
       expect(run.screen).not.toContain(key.slice(8));
       expect(run.saved).toBeNull();
-      expect(run.mode_restored).toBe(true);
+      expect(run.mode_diff).toEqual([]);
     },
     TIMEOUT,
   );
