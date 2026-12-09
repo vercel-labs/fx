@@ -1,15 +1,18 @@
 ---------------------------- MODULE ChildResume ----------------------------
 (***************************************************************************)
-(* How a subagent's work continues across a Ctrl+G restart. One parent and *)
-(* one child run one task of N steps. A restart asked while the child runs *)
-(* makes its turn yield at a step boundary after the first step: the turn  *)
-(* writes the yield marker and holds. The restart's exit leaves the held   *)
-(* turn open in the child's log and finishes the parent's open work        *)
-(* cancelled, which owes a report. A later launch repairs what the exit or *)
-(* a crash left open (the open's repair, D1: each open work becomes        *)
-(* interrupted and owes a report), saves one continuation work for a       *)
-(* yielded turn, and then delivers the owed reports that no later work     *)
-(* replaces. The continuation work continues the yielded turn and runs the *)
+(* How a subagent's work continues across a Ctrl+G restart or a close,    *)
+(* such as a closed window (SIGHUP). One parent and one child run one task *)
+(* of N steps. A restart asked while the child runs makes its turn yield   *)
+(* at a step boundary after the first step: the turn writes the yield      *)
+(* marker and holds. The restart's exit leaves the held turn open in the   *)
+(* child's log and finishes the parent's open work cancelled, which owes a *)
+(* report. A close can come at any time: it marks the child's running turn *)
+(* (turn_closing) and leaves it and the parent's open work open. A later   *)
+(* launch repairs what the exit, a close, or a crash left open (the open's *)
+(* repair, D1: each open work becomes interrupted and owes a report),      *)
+(* saves one continuation work for a turn that fx's restart or close       *)
+(* stopped, and then delivers the owed reports that no later work          *)
+(* replaces. The continuation work continues the stopped turn and runs the *)
 (* rest of the task, so the parent gets one report, from its last work.    *)
 (*                                                                         *)
 (* The model mirrors the continuation contract the build follows: the exit *)
@@ -25,9 +28,11 @@
 (* and the main loop, which runs only at the app's place, starts it.       *)
 (* The code that builds the contract today: the crash repair in            *)
 (* src/core/session_manager/session.zig (repair, D1), the continuation in  *)
-(* src/core/subagent/tool_host.zig (continueYieldedWorks and               *)
+(* src/core/subagent/tool_host.zig (continueStoppedWorks and               *)
 (* yieldedContinuationCandidate), its child-turn question in               *)
-(* src/core/session/session_adapter.zig (Store.childTurnYielded), and      *)
+(* src/core/session/session_adapter.zig (Store.childTurnStoppedByFx), the  *)
+(* child's continue in src/core/app/app_agents_runtime.zig                 *)
+(* (continueChildStoppedTurn), and                                         *)
 (* src/core/subagent/reports.zig (pendingReports, the fold), the host      *)
 (* in src/core/app/app_session_runtime.zig (enableSubagentHostV2), the     *)
 (* held start in src/core/subagent/tool_host.zig (startHeldContinues) and  *)
@@ -35,15 +40,18 @@
 (* in src/core/app/app_agents_runtime.zig (startInContext).                *)
 (*                                                                         *)
 (* The child's log: its steps done, whether its newest turn ends in the    *)
-(* yield marker, and whether a later turn continued that turn. The         *)
+(* yield marker or carries a close's mark, and whether a later turn        *)
+(* continued that turn. The                                                *)
 (* parent's log: a sequence of works. A work's id is its position, and its *)
 (* replaces link names the work it continues (0 for none). A report is     *)
 (* delivered at most once per work. Ghost counters record how often each   *)
 (* step ran.                                                               *)
 (*                                                                         *)
 (* Processes: fx runs or is dead. Ctrl+G asks the restart; Yield, Release, *)
-(* and Exit make the restart's exit; Crash kills fx at any time, and the   *)
-(* open work stays open. Open is a new launch. Continue resumes the held   *)
+(* and Exit make the restart's exit; Close ends fx by a close signal and   *)
+(* Crash kills fx, each at any time, and the open work stays open. A crash *)
+(* writes no mark, so its turn is not continued. Open is a new launch.     *)
+(* Continue resumes the held                                               *)
 (* turn from a continuation work. Place copies the app to its place,       *)
 (* StartHeld starts a held slot from the main loop, and Bind hands the     *)
 (* slot's turn to the app it reaches: the placed app, or the local that no *)
@@ -60,7 +68,8 @@
 (* child and one task; steering and mail; the parent's wait tool; nested   *)
 (* children; ACP and fx ask subagents; the saved admission fields, which   *)
 (* a continuation copies. A continuation owes its report by the same rule  *)
-(* as any work. Bounds: MaxRestarts Ctrl+G presses and MaxCrashes crashes. *)
+(* as any work. Bounds: MaxRestarts Ctrl+G presses, MaxCloses closes, and  *)
+(* MaxCrashes crashes.                                                     *)
 (* Bug plants one defect; each config names the rule that must catch it.   *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
@@ -68,20 +77,22 @@ EXTENDS Naturals, Sequences
 CONSTANTS
     N,            \* the steps in the task, such as 3
     MaxRestarts,  \* the Ctrl+G presses the run may take, such as 2
+    MaxCloses,    \* the closes the run may take, such as 1
     MaxCrashes,   \* the crashes the run may take, such as 0 or 1
     Bug           \* "none", or the name of one planted defect
 
 Bugs == {"none", "no_continuation", "no_replaces_link",
          "reports_before_continuation", "double_continuation",
-         "start_in_open"}
+         "start_in_open", "no_close_continuation"}
 
 ASSUME /\ N \in Nat /\ N >= 2
-       /\ MaxRestarts \in Nat /\ MaxCrashes \in Nat
+       /\ MaxRestarts \in Nat /\ MaxCloses \in Nat /\ MaxCrashes \in Nat
        /\ Bug \in Bugs
 
 \* The most works a run keeps: one for the task, and up to two for each
-\* restart or crash, because a planted defect can save two at one open.
-WorkCap == 1 + 2 * (MaxRestarts + MaxCrashes)
+\* restart, close, or crash, because a planted defect can save two at one
+\* open.
+WorkCap == 1 + 2 * (MaxRestarts + MaxCloses + MaxCrashes)
 
 WorkStates == {"open", "completed", "cancelled", "interrupted"}
 
@@ -92,16 +103,18 @@ VARIABLES
     asked,      \* Ctrl+G asked the restart in this launch
     released,   \* the restart released the held turns
     restarts,   \* Ctrl+G presses so far
+    closes,     \* closes so far
     crashes,    \* crashes so far
     steps,      \* the child's steps done
     ran,        \* ghost: how many times each step ran
     yielded,    \* the child's newest turn ends in the yield marker
+    closed,     \* the child's newest turn carries a close's mark
     continued,  \* a later turn continued that turn
     works,      \* the parent's log: a sequence of works
     placed,     \* the app is at its place, where the main loop runs
     slot        \* the continuation's slot: none, held, started, bound, or local
 
-vars == <<proc, asked, released, restarts, crashes, steps, ran, yielded, continued, works, placed, slot>>
+vars == <<proc, asked, released, restarts, closes, crashes, steps, ran, yielded, closed, continued, works, placed, slot>>
 
 Slots == {"none", "held", "started", "bound", "local"}
 
@@ -128,16 +141,23 @@ EndOpen(ws, outcome) ==
 
 LastOpen == works[Len(works)].state = "open"
 
+\* fx itself stopped the child's newest turn, by its restart or a close, and
+\* the turn holds until a continuation resumes it. Planted defect
+\* no_close_continuation, fx before the close was continued, reads only the
+\* yield marker at the open.
+Held == yielded \/ closed
+OpenSeesHeld == IF Bug = "no_close_continuation" THEN yielded ELSE Held
+
 \* The child's turn is in a step, so the restart waits for it.
-Busy == ~yielded /\ \E i \in 1..Len(works) : works[i].state = "open"
+Busy == ~Held /\ \E i \in 1..Len(works) : works[i].state = "open"
 
 \* The open's question (contract step 3), about the last work: it ended
-\* cancelled or interrupted, nothing replaces it, the child's log ends in
-\* the marker, and no later turn continued it.
+\* cancelled or interrupted, nothing replaces it, fx's restart or close
+\* stopped the child's newest turn, and no later turn continued it.
 ContinuationOwed(ws) ==
     /\ ws[Len(ws)].state \in {"cancelled", "interrupted"}
     /\ ~Replaced(ws, Len(ws))
-    /\ yielded /\ ~continued
+    /\ OpenSeesHeld /\ ~continued
     /\ Len(ws) < WorkCap
 
 \* Planted defect double_continuation: the open saves a continuation for
@@ -146,26 +166,26 @@ RECURSIVE AddEach(_, _, _)
 AddEach(acc, base, i) ==
     IF i > Len(base) THEN acc
     ELSE AddEach(IF (base[i].state \in {"cancelled", "interrupted"})
-                    /\ yielded /\ (Len(acc) < WorkCap)
+                    /\ OpenSeesHeld /\ (Len(acc) < WorkCap)
                  THEN Append(acc, NewWork(i))
                  ELSE acc,
                  base, i + 1)
 
 TypeOK ==
     /\ proc \in BOOLEAN /\ asked \in BOOLEAN /\ released \in BOOLEAN
-    /\ restarts \in 0..MaxRestarts /\ crashes \in 0..MaxCrashes
+    /\ restarts \in 0..MaxRestarts /\ closes \in 0..MaxCloses /\ crashes \in 0..MaxCrashes
     /\ steps \in 0..N
     /\ ran \in [1..N -> Nat]
-    /\ yielded \in BOOLEAN /\ continued \in BOOLEAN
+    /\ yielded \in BOOLEAN /\ closed \in BOOLEAN /\ continued \in BOOLEAN
     /\ Len(works) \in 1..WorkCap
     /\ \A i \in 1..Len(works) : works[i] \in WorkRec
     /\ placed \in BOOLEAN /\ slot \in Slots
 
 Init ==
     /\ proc = TRUE /\ asked = FALSE /\ released = FALSE
-    /\ restarts = 0 /\ crashes = 0
+    /\ restarts = 0 /\ closes = 0 /\ crashes = 0
     /\ steps = 0 /\ ran = [k \in 1..N |-> 0]
-    /\ yielded = FALSE /\ continued = FALSE
+    /\ yielded = FALSE /\ closed = FALSE /\ continued = FALSE
     /\ works = << NewWork(0) >>
     /\ placed = TRUE /\ slot = "none"
 
@@ -177,21 +197,21 @@ CtrlG ==
     /\ proc /\ ~asked /\ ~released /\ restarts < MaxRestarts
     /\ asked' = TRUE
     /\ restarts' = restarts + 1
-    /\ UNCHANGED <<proc, released, crashes, steps, ran, yielded, continued, works, placed, slot>>
+    /\ UNCHANGED <<proc, released, closes, crashes, steps, ran, yielded, closed, continued, works, placed, slot>>
 
 \* The child's turn reaches a step boundary after its first step, while the
 \* restart is asked: it writes the marker and holds.
 Yield ==
-    /\ proc /\ asked /\ LastOpen /\ ~yielded
+    /\ proc /\ asked /\ LastOpen /\ ~Held
     /\ steps >= 1 /\ steps < N
     /\ yielded' = TRUE /\ continued' = FALSE
-    /\ UNCHANGED <<proc, asked, released, restarts, crashes, steps, ran, works, placed, slot>>
+    /\ UNCHANGED <<proc, asked, released, restarts, closes, crashes, steps, ran, closed, works, placed, slot>>
 
 \* Once nothing runs, the held turns are released.
 Release ==
     /\ proc /\ asked /\ ~released /\ ~Busy
     /\ released' = TRUE
-    /\ UNCHANGED <<proc, asked, restarts, crashes, steps, ran, yielded, continued, works, placed, slot>>
+    /\ UNCHANGED <<proc, asked, restarts, closes, crashes, steps, ran, yielded, closed, continued, works, placed, slot>>
 
 \* The restart's exit (contract step 1): the held turn stays open in the
 \* child's log, and each open work finishes cancelled and owes a report.
@@ -200,15 +220,30 @@ Exit ==
     /\ proc' = FALSE /\ asked' = FALSE /\ released' = FALSE
     /\ works' = EndOpen(works, "cancelled")
     /\ slot' = "none"
-    /\ UNCHANGED <<restarts, crashes, steps, ran, yielded, continued, placed>>
+    /\ UNCHANGED <<restarts, closes, crashes, steps, ran, yielded, closed, continued, placed>>
 
-\* A crash at any time: the open work stays open.
+\* A close at any time, such as SIGHUP from a closed window: the closer
+\* marks the child's running turn, which a later turn has not continued
+\* yet, and fx ends. The open work stays open, as a crash leaves it. A turn
+\* that already holds keeps its yield marker or its mark.
+Close ==
+    /\ proc /\ closes < MaxCloses
+    /\ proc' = FALSE /\ asked' = FALSE /\ released' = FALSE
+    /\ closes' = closes + 1
+    /\ IF LastOpen /\ ~Held
+       THEN closed' = TRUE /\ continued' = FALSE
+       ELSE UNCHANGED <<closed, continued>>
+    /\ slot' = "none"
+    /\ UNCHANGED <<restarts, crashes, steps, ran, yielded, works, placed>>
+
+\* A crash at any time: the open work stays open, and the child's turn gets
+\* no mark.
 Crash ==
     /\ proc /\ crashes < MaxCrashes
     /\ proc' = FALSE /\ asked' = FALSE /\ released' = FALSE
     /\ crashes' = crashes + 1
     /\ slot' = "none"
-    /\ UNCHANGED <<restarts, steps, ran, yielded, continued, works, placed>>
+    /\ UNCHANGED <<restarts, closes, steps, ran, yielded, closed, continued, works, placed>>
 
 -----------------------------------------------------------------------------
 (* The launch.                                                             *)
@@ -243,39 +278,40 @@ Open ==
           /\ slot' = IF Len(withCont) = Len(rep) THEN "none"
                      ELSE IF Bug = "start_in_open" THEN "started"
                      ELSE "held"
-    /\ UNCHANGED <<asked, released, restarts, crashes, steps, ran, yielded, continued>>
+    /\ UNCHANGED <<asked, released, restarts, closes, crashes, steps, ran, yielded, closed, continued>>
 
 \* App.init returns, and the app is copied to its place, where the main loop
 \* runs.
 Place ==
     /\ proc /\ ~placed
     /\ placed' = TRUE
-    /\ UNCHANGED <<proc, asked, released, restarts, crashes, steps, ran, yielded, continued, works, slot>>
+    /\ UNCHANGED <<proc, asked, released, restarts, closes, crashes, steps, ran, yielded, closed, continued, works, slot>>
 
 \* The main loop starts a held slot. It runs only at the app's place.
 StartHeld ==
     /\ proc /\ placed /\ slot = "held"
     /\ slot' = "started"
-    /\ UNCHANGED <<proc, asked, released, restarts, crashes, steps, ran, yielded, continued, works, placed>>
+    /\ UNCHANGED <<proc, asked, released, restarts, closes, crashes, steps, ran, yielded, closed, continued, works, placed>>
 
 \* The slot hands its turn to the app it reaches. Before the copy that is the
 \* local, whose hand-offs no loop reads.
 Bind ==
     /\ proc /\ slot = "started"
     /\ slot' = IF placed THEN "bound" ELSE "local"
-    /\ UNCHANGED <<proc, asked, released, restarts, crashes, steps, ran, yielded, continued, works, placed>>
+    /\ UNCHANGED <<proc, asked, released, restarts, closes, crashes, steps, ran, yielded, closed, continued, works, placed>>
 
 \* A continuation work resumes the held turn (contract step 6): the marker
-\* clears, the turn is marked continued, and the child goes on. Continue
+\* or the close's mark clears, the turn is marked continued, and the child
+\* goes on from its saved steps. Continue
 \* does not run while the restart is asked, and runs once the main loop has
 \* taken the slot's turn.
 Continue ==
     /\ proc /\ ~asked /\ LastOpen
     /\ works[Len(works)].replaces # 0
-    /\ yielded /\ ~continued
+    /\ Held /\ ~continued
     /\ slot = "bound"
-    /\ yielded' = FALSE /\ continued' = TRUE
-    /\ UNCHANGED <<proc, asked, released, restarts, crashes, steps, ran, works, placed, slot>>
+    /\ yielded' = FALSE /\ closed' = FALSE /\ continued' = TRUE
+    /\ UNCHANGED <<proc, asked, released, restarts, closes, crashes, steps, ran, works, placed, slot>>
 
 -----------------------------------------------------------------------------
 (* The child's steps and the parent's reports.                             *)
@@ -283,24 +319,24 @@ Continue ==
 \* The child runs its next step: a model request, then its tool. Once a
 \* restart is asked, a step past the first waits for the yield.
 Step ==
-    /\ proc /\ LastOpen /\ ~yielded /\ steps < N
+    /\ proc /\ LastOpen /\ ~Held /\ steps < N
     /\ (~asked \/ steps = 0)
     /\ steps' = steps + 1
     /\ ran' = [ran EXCEPT ![steps + 1] = @ + 1]
-    /\ UNCHANGED <<proc, asked, released, restarts, crashes, yielded, continued, works, placed, slot>>
+    /\ UNCHANGED <<proc, asked, released, restarts, closes, crashes, yielded, closed, continued, works, placed, slot>>
 
 \* After the last step, the open work finishes completed and owes a report.
 Finish ==
-    /\ proc /\ LastOpen /\ steps = N /\ ~yielded
+    /\ proc /\ LastOpen /\ steps = N /\ ~Held
     /\ works' = [works EXCEPT ![Len(works)].state = "completed",
                               ![Len(works)].owes = TRUE]
-    /\ UNCHANGED <<proc, asked, released, restarts, crashes, steps, ran, yielded, continued, placed, slot>>
+    /\ UNCHANGED <<proc, asked, released, restarts, closes, crashes, steps, ran, yielded, closed, continued, placed, slot>>
 
 \* An owed, untaken report reaches the parent, once per work.
 Deliver(i) ==
     /\ proc /\ i \in 1..Len(works) /\ Eligible(works, i)
     /\ works' = [works EXCEPT ![i].taken = TRUE]
-    /\ UNCHANGED <<proc, asked, released, restarts, crashes, steps, ran, yielded, continued, placed, slot>>
+    /\ UNCHANGED <<proc, asked, released, restarts, closes, crashes, steps, ran, yielded, closed, continued, placed, slot>>
 
 \* Nothing else is left to do once a report has been delivered.
 Done ==
@@ -308,12 +344,12 @@ Done ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ CtrlG \/ Yield \/ Release \/ Exit \/ Crash \/ Open \/ Continue
+    \/ CtrlG \/ Yield \/ Release \/ Exit \/ Close \/ Crash \/ Open \/ Continue
     \/ Place \/ StartHeld \/ Bind
     \/ Step \/ Finish \/ Done
     \/ \E i \in 1..WorkCap : Deliver(i)
 
-\* fx's own steps happen; the person's Ctrl+G and a crash may not.
+\* fx's own steps happen; the person's Ctrl+G, a close, and a crash may not.
 Fairness ==
     /\ WF_vars(Open) /\ WF_vars(Release) /\ WF_vars(Exit)
     /\ WF_vars(Place) /\ WF_vars(StartHeld) /\ WF_vars(Bind)
@@ -348,9 +384,10 @@ OneContinuation ==
 \* main loop takes it. Planted defect start_in_open breaks this.
 BindReachesLoop == slot # "local"
 
-\* While fx runs, a yielded turn's work stays open, so a continuation can
-\* still resume it. Planted defect no_continuation breaks this at the open.
-YieldedTurnKeptOpen == (proc /\ yielded) => LastOpen
+\* While fx runs, a turn that fx's restart or close stopped keeps its work
+\* open, so a continuation can still resume it. Planted defects
+\* no_continuation and no_close_continuation break this at the open.
+StoppedTurnKeptOpen == (proc /\ Held) => LastOpen
 
 \* The task's report is delivered: a work that completed the task is
 \* taken. Checked without crashes (MaxCrashes = 0): a crash that is not

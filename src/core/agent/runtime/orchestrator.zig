@@ -914,6 +914,11 @@ const StepCancel = struct {
     /// `partial_assistant.*` is empty. The turn is saved with the message at
     /// once, so a crash during the wait keeps it (`RULES.md` R3.4). As for
     /// every steer, the resend the step planned is dropped (`joinSteering`).
+    ///
+    /// A request that waits for the person, such as for a sign-in or past a
+    /// content filter's resends, takes no message in place: the message is
+    /// the person's answer, so it ends the wait (`stopped`) and takes the
+    /// request's place.
     fn waitForResend(
         self: *const StepCancel,
         request_recovery: *runtime_request_recovery.RequestRecovery,
@@ -924,7 +929,7 @@ const StepCancel = struct {
         var steered = false;
         while (true) {
             if (try request_recovery.waitForSend() != null) return if (steered) .steered_resend else .resend;
-            if (request_recovery.budgetExhausted()) return .stopped;
+            if (request_recovery.budgetExhausted() or request_recovery.waitsForUser()) return .stopped;
             runtime_telemetry.traceCancelObserved(self.step_ctx, false);
             try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
             try runtime_assistant_stream.flushAssistantStream(stream_ctx);
@@ -993,11 +998,11 @@ const SteeredWaitCheckpoint = struct {
     requested_fast_mode: bool,
     fast_mode: bool,
 
-    /// Saves the turn with the steering, as each gateway attempt saves it
-    /// before its send. The module's record stays as it is: the request
-    /// still waits.
+    /// Saves the turn with the steering, on every provider: the message was
+    /// taken from the queue, so only this save keeps it if fx dies before
+    /// the resend. The module's record stays as it is: the request still
+    /// waits.
     fn save(self: SteeredWaitCheckpoint, cancel: *const StepCancel, request_recovery: *runtime_request_recovery.RequestRecovery) !void {
-        if (cancel.job.provider != .gateway) return;
         try persistRecoveryCheckpoint(
             cancel.deps,
             cancel.finalization,
@@ -4443,7 +4448,9 @@ fn appendProviderExecutedToolResult(
         status_started: bool,
     };
     var provider_visible_lifecycle: ?ProviderVisibleLifecycle = null;
-    if (visible_id) |id| {
+    if (stream_ctx.provisional_statuses.hasTerminal(call.id)) {
+        // Its row ended when its result streamed in (`finishStreamedProviderCall`).
+    } else if (visible_id) |id| {
         var visible_call = call;
         visible_call.id = id;
         provider_visible_lifecycle = .{
@@ -7298,7 +7305,43 @@ const ProviderEventContext = struct {
     stream: *runtime_assistant_stream.StreamChunkContext,
     recovery: *runtime_request_recovery.RequestRecovery,
     required_vision: bool,
+    config: *const Config,
+    max_tool_result_bytes: usize,
+    advertised_dynamic_tool_names: []const []const u8,
 };
+
+/// A call the provider ran streamed its final result, so its row ends now,
+/// as it would when the reply ends. Until a row ends, the rows after it stay
+/// out of terminal history, and the reply often streams its whole answer
+/// after its searches (FXC-3544). The step's end skips a row ended here.
+fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
+    const stream = ctx.stream;
+    if (stream.provisional_statuses.visibleId(call) == null) return;
+    const execution = providerExecutedResult(call) orelse return;
+    var scratch = std.heap.ArenaAllocator.init(stream.alloc);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const prepared = runtime_execution_memory.prepareToolExecutionOutput(arena, ctx.config.*, ctx.max_tool_result_bytes, call, execution, null) catch |err| {
+        debug_trace.logf("tool", "streamed provider result kept for the reply's end call_id={s} reason={s}", .{ call.id, @errorName(err) });
+        return;
+    };
+    _ = stream.provisional_statuses.finishExecutedCall(
+        stream.hooks,
+        stream.alloc,
+        arena,
+        stream.turn_id,
+        call,
+        false,
+        null,
+        execution,
+        prepared.model_output,
+        prepared.memory,
+        null,
+        ctx.advertised_dynamic_tool_names,
+    ) catch |err| {
+        debug_trace.logf("tool", "streamed provider result kept for the reply's end call_id={s} reason={s}", .{ call.id, @errorName(err) });
+    };
+}
 
 fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
     const ctx: *ProviderEventContext = @ptrCast(@alignCast(raw));
@@ -7314,6 +7357,7 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
             onRequiredVisionStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json)
         else
             runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json),
+        .provider_tool_result => |call| finishStreamedProviderCall(ctx, call),
     }
 }
 
@@ -11657,6 +11701,9 @@ fn processQueuedPromptLoop(
                 .stream = &stream_ctx,
                 .recovery = &request_recovery,
                 .required_vision = vision_mode == .required,
+                .config = &config,
+                .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes,
+                .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
             };
             var provider_admission = ProviderAdmission{
                 .stream = &stream_ctx,
@@ -12305,7 +12352,13 @@ fn processQueuedPromptLoop(
                     auth_reason_shown = true;
                 }
                 _ = try request_recovery.failed(.{ .kind = .refused });
-                if (try request_recovery.waitForSend() != null) {
+                var partial_assistant = stream_ctx.interruption_source_or("");
+                const wait = try step_cancel.waitForResend(&request_recovery, &stream_ctx, &partial_assistant, .{
+                    .route_model = gateway_model,
+                    .requested_fast_mode = selected_fast_mode,
+                    .fast_mode = attempt_fast_mode,
+                });
+                if (wait != .stopped) {
                     stream_result.deinit(arena);
                     stream_result_set = false;
                     // Another fx process may have saved a newer login.
@@ -12314,9 +12367,11 @@ fn processQueuedPromptLoop(
                     // login whose refresh stops working waits for a sign-in
                     // instead of retrying here forever.
                     auth_retry_used = false;
-                    // A refused request reached no model.
-                    recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
-                    recovery_cause = .authentication;
+                    if (wait == .resend) {
+                        // A refused request reached no model.
+                        recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
+                        recovery_cause = .authentication;
+                    }
                     reset_stream_for_next_attempt = true;
                     continue;
                 }
@@ -12716,13 +12771,8 @@ fn processQueuedPromptLoop(
                     // joins the wait takes it into the turn.
                     var unjoined_partial = partial_assistant;
                     if (!request_recovery.budgetExhausted()) {
-                        // A content filter past its resends waits for the
-                        // person's answer, not for time, so a message then
-                        // takes the request's place as before.
                         const wait: StepCancel.ResendWait = if (resend_now)
                             .resend
-                        else if (content_filtered)
-                            (if (try request_recovery.waitForSend() != null) .resend else .stopped)
                         else
                             try step_cancel.waitForResend(&request_recovery, &stream_ctx, &unjoined_partial, .{
                                 .route_model = gateway_model,
@@ -13428,6 +13478,7 @@ fn processQueuedPromptLoop(
                 try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, assistant_text, provider_replay, .finalizing))
             {
                 try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                try deps.push_text(deps.ctx, .answer_break);
                 continue :agent_steps_loop;
             }
             if (stop_state.retained_candidate != null) {
@@ -13534,6 +13585,7 @@ fn processQueuedPromptLoop(
                 try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
                 try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                try deps.push_text(deps.ctx, .answer_break);
                 continue;
             }
 
@@ -13630,6 +13682,10 @@ fn processQueuedPromptLoop(
                 try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
             }
             try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+            // A Stop hook or steering may ask for another reply; it starts a
+            // new answer. With none, no answer text follows and the host
+            // shows nothing for it.
+            try deps.push_text(deps.ctx, .answer_break);
 
             // fx's own Stop runs only when a Stop hook exists and has not run for this turn.
             var stop_outcome: hooks.StopOutcome = .allow;

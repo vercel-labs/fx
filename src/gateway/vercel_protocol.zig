@@ -1103,7 +1103,10 @@ test "only one provider compaction block counts as a block" {
         "[{\"type\":\"reasoning\",\"text\":\"r\",\"providerOptions\":{\"anthropic\":{\"signature\":\"s\"}}}]",
         "[{\"type\":\"custom\",\"kind\":\"openai.other\",\"providerOptions\":{\"openai\":{\"itemId\":\"x\"}}}]",
         "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"a\"}}},{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"b\"}}}]",
-    }) |parts| try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, parts));
+    }) |parts| {
+        errdefer std.debug.print("failed case: {s}\n", .{parts});
+        try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, parts));
+    }
 }
 
 test "a provider compaction block fx accepts goes back whole on fuzzed parts" {

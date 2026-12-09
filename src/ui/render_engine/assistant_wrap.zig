@@ -473,7 +473,7 @@ fn appendAssistantRowStart(
         try out.appendNTimes(alloc, ' ', base_gutter);
     }
     if (sgr.isActive()) {
-        var reopen: [64]u8 = undefined;
+        var reopen: [assistant_pacer.SgrState.max_opens_bytes]u8 = undefined;
         const n = sgr.writeOpens(reopen[0..]);
         try out.appendSlice(alloc, reopen[0..n]);
     }
@@ -843,7 +843,7 @@ fn openAssistantContinuationRow(
         }
     }
     if (sgr.isActive()) {
-        var reopen: [64]u8 = undefined;
+        var reopen: [assistant_pacer.SgrState.max_opens_bytes]u8 = undefined;
         const n = sgr.writeOpens(reopen[0..]);
         try out.appendSlice(alloc, reopen[0..n]);
     }
@@ -1585,6 +1585,32 @@ test "wrapAssistantText preserves inline code foreground across wrap boundary" {
         const out = try wrapAssistantText(alloc, case.input, 3);
         defer alloc.free(out);
         try std.testing.expectEqualStrings(case.expected, out);
+    }
+}
+
+test "wrapAssistantText keeps a theme's inline code and link background across a wrap" {
+    // From #4835's review: the reopen wrote only the slot's attributes and
+    // foreground, so a user theme's `{ "fg": ..., "bg": ... }` inline code
+    // or link lost its background on every wrapped row.
+    const alloc = std.testing.allocator;
+    var theme = shared_theme.fx_dark;
+    theme.inline_code_open = "\x1b[38;2;255;255;255;48;2;51;68;85m";
+    theme.link_style = "\x1b[38;5;75;48;5;236m";
+    shared_theme.activate(theme);
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const Case = struct { open: []const u8, reopen: []const u8 };
+    for ([_]Case{
+        .{ .open = theme.inline_code_open, .reopen = "\x1b[38;2;255;255;255m\x1b[48;2;51;68;85m" },
+        .{ .open = theme.link_style, .reopen = "\x1b[38;5;75m\x1b[48;5;236m" },
+    }) |case| {
+        const close = shared_theme.closingFor(case.open);
+        const input = try std.mem.concat(alloc, u8, &.{ case.open, "abcdef", close });
+        defer alloc.free(input);
+        const expected = try std.mem.concat(alloc, u8, &.{ case.open, "abc\x1b[0m\n", case.reopen, "def", close });
+        defer alloc.free(expected);
+        const out = try wrapAssistantText(alloc, input, 3);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(expected, out);
     }
 }
 
