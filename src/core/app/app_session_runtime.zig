@@ -14133,7 +14133,7 @@ test "an app agent's captures stop for its cancel, not for a steer that interrup
     try std.testing.expect(worker.isCancelRequested());
     try std.testing.expect(!flag.load(.seq_cst));
     // The user's Ctrl+C stops it.
-    worker.requestInteractiveCancel();
+    worker.requestInteractiveCancel(.ask);
     try std.testing.expect(flag.load(.seq_cst));
     worker.finishProcessing();
 }
