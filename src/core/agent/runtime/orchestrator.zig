@@ -11776,6 +11776,7 @@ fn processQueuedPromptLoop(
                 }
                 if (reconciliation_tool_violation) {
                     try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+                    try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
                     try finishUncertainToolReview(
                         deps,
                         &request_recovery,
@@ -11797,6 +11798,7 @@ fn processQueuedPromptLoop(
                     restorePromptAfterTerminalFailure(deps, job, config);
                 }
                 try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+                try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
                 const failed_assistant_source = stream_ctx.interruption_source_or("");
                 if (stop_state.retained_candidate != null) {
                     try copyLatestStopPartial(
@@ -11969,6 +11971,7 @@ fn processQueuedPromptLoop(
                     .keep,
                 );
                 try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+                try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
                 try finishUncertainToolReview(
                     deps,
                     &request_recovery,
@@ -16567,8 +16570,8 @@ fn breakOpenStreamLine(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assis
 const ultrafast_unconfirmed_notice = "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n";
 
 /// Shows the notice that Gateway did not confirm Ultrafast once the reply it
-/// is about has shown: after the stream's flush, and not while the reply's
-/// text is still held for the language check.
+/// is about has shown: after each flush of the stream, and not while the
+/// reply's text is still held for the language check.
 fn showPendingUltrafastNotice(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assistant_stream.StreamChunkContext, pending: *bool) !void {
     if (!pending.* or stream_ctx.response_language_staging()) return;
     pending.* = false;

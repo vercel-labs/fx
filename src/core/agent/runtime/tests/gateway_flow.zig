@@ -9692,6 +9692,45 @@ test "processQueuedPrompt breaks an open line once before the Ultrafast notice a
     }
 }
 
+test "processQueuedPrompt shows the unconfirmed Ultrafast notice when a reconciliation reply with text stops for review" {
+    const alloc = std.testing.allocator;
+    const starts = [_]ToolCall{toolCall("provider_publish_1", "provider_publish", "{}")};
+    const repeated = [_]ToolCall{toolCall("provider_publish_repeat", "provider_publish", "{}")};
+    const completions = [_]FakeCompletion{
+        .{
+            .streamed_tool_starts = &starts,
+            .stream_error_after_tool_starts = error.ReadFailed,
+        },
+        .{
+            .chunks = &.{"Reply sentinel."},
+            .content = "Reply sentinel.",
+            .tool_calls = &repeated,
+            .finish_reason = .provider_error,
+        },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.tool_registry = provider_publish_registry;
+    hooks.enable_recovery_checkpoint = true;
+    defer hooks.deinit();
+    const ultrafast_capabilities = [_]ModelCapabilityOverride{.{
+        .model = "openai/gpt-6-astra",
+        .capabilities = model_capabilities.resolveCapabilities("openai/gpt-6-astra", .{ .supports_ultrafast_mode = true }),
+    }};
+    hooks.capability_overrides = &ultrafast_capabilities;
+    var fixture = PromptFixture{};
+    // A fake reply names no service tier, so Gateway never confirms Ultrafast.
+    fixture.settings.ultrafast_mode = true;
+    var job = fixture.job();
+    job.model = @constCast("openai/gpt-6-astra");
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try expectShownText(&hooks, "Reply sentinel.");
+    try expectShownText(&hooks, "Ultrafast was requested");
+}
+
 test "processQueuedPrompt answers a malformed tool call at once with feedback and tools, then runs the next call" {
     const alloc = std.testing.allocator;
     const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};
