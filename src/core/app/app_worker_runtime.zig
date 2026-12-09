@@ -1250,7 +1250,8 @@ pub fn Runtime(comptime App: type) type {
                     _ = try app.shell.presentActiveToolCancellation(app.alloc);
                 },
                 .line => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "finishTurnCancelling")) {
-                    try app.shell.finishTurnCancelling(app.alloc, &app.metrics);
+                    const question: transcript_runtime.CancelQuestion = if (notice.asks) .ask else .none;
+                    try app.shell.finishTurnCancelling(app.alloc, &app.metrics, question);
                 },
                 .question => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "replaceTrailingTranscriptLine") and
                     @hasDecl(App, "appendReplaceableTranscriptLineClassified"))
@@ -6816,7 +6817,7 @@ const NoticeApp = struct {
             fn request(_: *@This(), _: anytype) void {}
         } = .{},
 
-        pub fn finishTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype) !void {
+        pub fn finishTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype, _: anytype) !void {
             self.cancelled_lines += 1;
         }
     } = .{},

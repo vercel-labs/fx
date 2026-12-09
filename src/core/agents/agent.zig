@@ -41,6 +41,9 @@ pub const CancelNotice = struct {
         /// The question the turn waited on, as its resolution.
         question,
     },
+    /// The line asks what fx can do differently. A cancel that stopped a
+    /// request fx was retrying asks nothing.
+    asks: bool = true,
     /// What the main loop did with the turn's finish: saved its end in the
     /// session's log, or did not, as after a failed write or a finish it
     /// dropped. Only a saved end keeps the cancel without its mark.

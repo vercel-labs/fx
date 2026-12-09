@@ -430,13 +430,19 @@ describe("Ctrl+O full detail", () => {
       await session.sendText("Wait, then stop");
       await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
+      // The person stopped a wait for the gateway, not fx's work, so the
+      // turn's end asks nothing.
+      const screen = await session.captureFullScrollback();
+      expect(screen).not.toContain("What can fx do differently?");
       const live = await fullDetail(session);
       expectInOrder(live, [["┃ Wait, then stop"], ["Error ·", "unavailable"], ["▪ Cancelled"]]);
       expect(live.some((row) => row.includes("retrying (try"))).toBe(false);
       await session.kill();
       session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
+      expect(await session.captureFullScrollback()).not.toContain("What can fx do differently?");
       expect(turnEndRows(await fullDetail(session))).toEqual(turnEndRows(live));
     } finally {
       await session?.kill();
@@ -458,7 +464,7 @@ describe("Ctrl+O full detail", () => {
       await session.waitForText("press Esc and rephrase", TIMEOUT);
       // At fx's question, one Esc ends the turn.
       await session.sendKeys("Escape");
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       const live = await fullDetail(session);
       expectInOrder(live, [
@@ -494,7 +500,7 @@ describe("Ctrl+O full detail", () => {
       await session.sendText("Wait, then stop");
       await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");
       await session.waitForText(/^skills\s/m, TIMEOUT);
