@@ -17,6 +17,7 @@ import { waitForCondition } from "./fixtures/shared-helpers";
 import { stdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
+  composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -844,6 +845,83 @@ test.skipIf(!tmuxAvailable())(
       await active.kill();
       active = null;
       expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.other]]);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "while the folder question shows, an edit or a paste leaves the search and its list as they were, so the answer acts on the row shown (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      // A second session, in this folder, that the search hides.
+      const saved = bunSpawnFx(["ask", "--json", "OTHER_ROW_START"], {
+        cwd: fixture.other,
+        env: fxChildEnv(fixture.env),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const savedErr = await new Response(saved.stderr).text();
+      expect(await saved.exited, savedErr).toBe(0);
+      const otherId: string = JSON.parse(await new Response(saved.stdout).text()).session_id;
+
+      active = await openPickerOnAllFolders(fixture);
+      await active.waitForPane((pane) => stripAnsi(pane).includes("OTHER_ROW_START"), TIMEOUT);
+      const search = "FOLDER_START";
+      await active.sendLiteral(search);
+      await active.waitForPane((pane) => !stripAnsi(pane).includes("OTHER_ROW_START"), TIMEOUT);
+      // The cursor sits inside the search, so Delete has text to take too.
+      for (let step = 0; step < 3; step++) await active.sendKeys("Left");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+
+      // Ctrl+U, Ctrl+W, Ctrl+H, Delete, Alt+Backspace, and a paste.
+      for (const key of ["C-u", "C-w", "C-h", "DC", "M-BSpace"]) await active.sendKeys(key);
+      await active.pasteText("zzzz_nomatch");
+      // Esc goes back to the list once every key before it was read.
+      await active.sendKeys("Escape");
+      const back = await active.waitForPane((pane) => !stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      expect(composerContains(stripAnsi(back), search)).toBe(true);
+      expect(stripAnsi(back)).toContain("FOLDER_START");
+      expect(stripAnsi(back)).not.toContain("OTHER_ROW_START");
+      expect(stripAnsi(back)).not.toContain("zzzz_nomatch");
+
+      // An arrow goes back to the list too, as Esc does, and keeps the search.
+      for (const key of ["Down", "Up"]) {
+        await active.sendKeys("Enter");
+        await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+        await active.sendKeys(key);
+        const listed = await active.waitForPane((pane) => {
+          const text = stripAnsi(pane);
+          return !text.includes(folderQuestion(fixture.first)) && text.includes("enter resume");
+        }, TIMEOUT);
+        expect(composerContains(stripAnsi(listed), search)).toBe(true);
+      }
+
+      // The same row asks again, and its answer opens that session.
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendLiteral("n");
+      await active.waitForPane((pane) => {
+        const joined = stripAnsi(pane).replace(/\n +/g, "");
+        return joined.includes(`this session worked in ${fixture.first} · it now works in ${fixture.other}`);
+      }, TIMEOUT);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect((await sessionFolders(fixture)).sort()).toEqual([[fixture.id, fixture.other], [otherId, fixture.other]].sort());
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       passed = true;
     } finally {
