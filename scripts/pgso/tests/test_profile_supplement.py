@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import os
 import pathlib
+import re
 import shutil
 import tempfile
 import unittest
@@ -745,6 +746,108 @@ class ProfileSupplementPathTests(unittest.TestCase):
                 self.assertEqual(f"could not remove temporary benchmark text profile: {benchmark_text}: Permission denied", str(raised.exception))
                 self.assertEqual("supplement", output_text.read_text(encoding="utf-8"))
                 self.assertFalse(production_text.exists())
+
+    def temporary_steps(self):
+        """Each step that makes a temporary, as (name, run, temporary, the
+        patches it needs): create_profile_supplement's first text dump,
+        create_mapped_benchmark_profile's mapped profile and
+        merge_profile_supplement's merged profile."""
+        paths = {name: self.root / name for name in ("production.profdata", "benchmark.profdata", "benchmark.ll", "supplement.txt")}
+        for path in paths.values():
+            path.write_text("x", encoding="utf-8")
+        output_text = self.root / "out" / "supplement.txt"
+        profiles = self.root / "profiles"
+        mapped_run, _, _ = self.mapped_run(profiles)
+
+        def supplement():
+            return profile_supplement.create_profile_supplement(
+                self.toolchain,
+                production_profile=paths["production.profdata"],
+                benchmark_profile=paths["benchmark.profdata"],
+                benchmark_ir=paths["benchmark.ll"],
+                output_text=output_text,
+                source_module="fx",
+                destination_module="bench",
+                allowed_prefixes=("core.",),
+                log_dir=self.root / "logs",
+            )
+
+        def merge():
+            profile_supplement.merge_profile_supplement(
+                self.toolchain,
+                production_profile=paths["production.profdata"],
+                supplement_text=paths["supplement.txt"],
+                log_path=self.root / "logs" / "merge.json",
+            )
+
+        fixed = mock.patch.object(profile_supplement.uuid, "uuid4", return_value=mock.Mock(hex="fixed"))
+        return (
+            ("create_profile_supplement", supplement, output_text.with_suffix(".production.txt"),
+             (mock.patch.object(profile_supplement, "speed_shaped_functions", return_value=()),)),
+            ("create_mapped_benchmark_profile", mapped_run, profiles / ".mapped.profdata.fixed.tmp",
+             (fixed, mock.patch.object(profile_supplement, "map_production_profile", return_value=mock.Mock(text="mapped")))),
+            ("merge_profile_supplement", merge, self.root / ".production.profdata.fixed.tmp", (fixed,)),
+        )
+
+    def test_a_started_temporary_that_a_failed_step_wrote_in_part_is_noted(self) -> None:
+        # The deep review of #5039, FOLLOW-UP 3: the started-and-still-visible
+        # branch of _note_temporaries_left had no test. The step starts its
+        # temporary, writes part of it and fails, and its removal is refused.
+        from scripts.pgso.tests.test_unreadable_paths import denied
+
+        (self.root / "logs").mkdir(exist_ok=True)
+        for name, run, temporary, needs in self.temporary_steps():
+
+            def part_then_fail(argv, **kwargs):
+                output = pathlib.Path(argv[argv.index("-o") + 1])
+                if output == temporary:
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    output.write_text("part", encoding="utf-8")
+                    raise PgsoError("llvm-profdata failed")
+                return self.profdata(argv, **kwargs)
+
+            with self.subTest(step=name), contextlib.ExitStack() as patches:
+                for patch in needs:
+                    patches.enter_context(patch)
+                patches.enter_context(mock.patch.object(profile_supplement, "run_checked", part_then_fail))
+                patches.enter_context(denied("unlink", temporary))
+                with self.assertRaises(PgsoError) as raised:
+                    run()
+                self.assertEqual("llvm-profdata failed", str(raised.exception))
+                notes = raised.exception.__notes__
+                self.assertEqual(1, len(notes), notes)
+                self.assertRegex(notes[0], rf"^the temporary [a-z ]+ profile {re.escape(str(temporary))} could not be removed$")
+                self.assertEqual("part", temporary.read_text(encoding="utf-8"))
+            temporary.unlink()
+
+    def test_a_temporary_that_a_failed_step_never_made_gets_no_note_in_each_step(self) -> None:
+        # The deep review of #5039, FOLLOW-UP 3: only create_profile_supplement
+        # had this test. In a folder that cannot be searched, the removal of
+        # a file never made fails too; that is no file left.
+        (self.root / "logs").mkdir(exist_ok=True)
+        real_unlink = pathlib.Path.unlink
+        for name, run, temporary, needs in self.temporary_steps():
+
+            def fail_before_writing(argv, **kwargs):
+                if pathlib.Path(argv[argv.index("-o") + 1]) == temporary:
+                    raise PgsoError("llvm-profdata failed: Permission denied")
+                return self.profdata(argv, **kwargs)
+
+            def refused(path, *args, **kwargs):
+                if path == temporary:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_unlink(path, *args, **kwargs)
+
+            with self.subTest(step=name), contextlib.ExitStack() as patches:
+                for patch in needs:
+                    patches.enter_context(patch)
+                patches.enter_context(mock.patch.object(profile_supplement, "run_checked", fail_before_writing))
+                patches.enter_context(mock.patch.object(pathlib.Path, "unlink", refused))
+                with self.assertRaises(PgsoError) as raised:
+                    run()
+                self.assertEqual("llvm-profdata failed: Permission denied", str(raised.exception))
+                self.assertIsNone(getattr(raised.exception, "__notes__", None))
+                self.assertFalse(os.path.lexists(temporary))
 
     # The #4958 gate, A, B and C: a failed dump left the first text profile
     # with no note, a failed move of the mapped profile was raw, and a text

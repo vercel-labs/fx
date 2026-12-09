@@ -5,6 +5,10 @@
 //! typed-result path, including final match-span reconstruction.
 //!
 //!     zig build run-bench-file-index -Doptimize=ReleaseFast -- 100000 500
+//!     zig build run-bench-file-index -Doptimize=ReleaseFast -- 100000 500 non-ascii
+//!
+//! The third argument picks the inventory (`Inventory`); `mixed` is the
+//! default and the one PGSO trains on.
 
 const std = @import("std");
 const file_index = @import("file_index");
@@ -29,8 +33,32 @@ const query_cases = [_]QueryCase{
     .{ .name = "punctuation", .query = "api-route" },
     .{ .name = "unicode", .query = "ärf" },
     .{ .name = "unicode-fold", .query = "Klv" },
+    .{ .name = "vowels", .query = "aeiou" },
     .{ .name = "empty", .query = "" },
 };
+
+/// The workspace the benchmark generates. The others hold costs that the
+/// mixed inventory hides.
+const Inventory = enum {
+    mixed,
+    /// Every path holds a non-ASCII folder name, as in a repository with
+    /// accented or CJK folders.
+    @"non-ascii",
+    /// Paths of about 100 bytes, as in a deep Java-style tree.
+    @"long-paths",
+
+    /// Only `mixed` must meet the budget. The others print their numbers
+    /// and pass: their remaining cost, a query that most non-ASCII paths
+    /// match (`ae`) and long ASCII paths, lies outside the check that skips
+    /// non-ASCII paths early, so they would fail on every build until that
+    /// cost has its own fix.
+    fn gated(self: Inventory) bool {
+        return self == .mixed;
+    }
+};
+
+/// Folder levels a `long-paths` inventory adds under each area.
+const long_path_extra_levels: usize = 9;
 
 /// The picker's recent paths: the last indexed paths, so the lookup walks the
 /// whole index, and one path the index lacks, so it never stops early.
@@ -93,7 +121,7 @@ fn candidateKind(candidate_index: usize) file_index.CandidateKind {
     return if (candidate_index % 2 == 0) .file else .directory;
 }
 
-fn generateInventory(alloc: std.mem.Allocator, path_count: usize) !GeneratedInventory {
+fn generateInventory(alloc: std.mem.Allocator, path_count: usize, inventory: Inventory) !GeneratedInventory {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
 
@@ -110,9 +138,16 @@ fn generateInventory(alloc: std.mem.Allocator, path_count: usize) !GeneratedInve
                 const name = names[(candidate_index / 31) % names.len];
 
                 try out.writer.writeAll(subsystem);
+                if (inventory == .@"non-ascii") try out.writer.writeAll("-\u{E9}");
                 try out.writer.writeByte('/');
                 try out.writer.writeAll(area);
                 try out.writer.writeByte('/');
+                if (inventory == .@"long-paths") {
+                    for (0..long_path_extra_levels) |level| {
+                        try out.writer.writeAll(subareas[(candidate_index / (29 + 7 * level)) % subareas.len]);
+                        try out.writer.writeByte('/');
+                    }
+                }
                 if (depth_roll >= 1) {
                     try out.writer.writeAll(subareas[(candidate_index / 17) % subareas.len]);
                     try out.writer.writeByte('/');
@@ -183,6 +218,10 @@ pub fn main(init: std.process.Init) !void {
         try std.fmt.parseInt(usize, std.mem.sliceTo(args[2], 0), 10)
     else
         default_iters_per_query;
+    const inventory: Inventory = if (args.len >= 4)
+        std.meta.stringToEnum(Inventory, std.mem.sliceTo(args[3], 0)) orelse return error.UnknownInventory
+    else
+        .mixed;
     if (path_count > file_index.max_indexed_files) return error.CandidateCountExceedsProductionCap;
     if (iters_per_query == 0 or iters_per_query > max_iters_per_query) return error.InvalidIterationCount;
 
@@ -193,6 +232,7 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_writer.interface;
 
     try out.print("=== typed file index fuzzy-search benchmark ===\n", .{});
+    try out.print("inventory:        {t}\n", .{inventory});
     try out.print("candidates:       {d}\n", .{path_count});
     try out.print("result cap:       {d}\n", .{picker_cap});
     try out.print("iters per query:  {d}\n", .{iters_per_query});
@@ -201,24 +241,29 @@ pub fn main(init: std.process.Init) !void {
     try out.flush();
 
     const generation_start = nowNs(init.io);
-    const inventory = try generateInventory(alloc, path_count);
-    defer inventory.deinit(alloc);
+    const generated = try generateInventory(alloc, path_count, inventory);
+    defer generated.deinit(alloc);
     const generation_ns: u64 = @intCast(nowNs(init.io) - generation_start);
 
     var index = file_index.FileIndex{};
     defer index.deinit(alloc);
     const build_start = nowNs(init.io);
-    try index.buildFromCandidates(alloc, inventory.candidates);
+    try index.buildFromCandidates(alloc, generated.candidates);
     const build_ns: u64 = @intCast(nowNs(init.io) - build_start);
 
     var time_buf: [32]u8 = undefined;
-    try out.print("generated:        {d} mixed candidates in {s}\n", .{ path_count, formatNs(generation_ns, &time_buf) });
+    try out.print("generated:        {d} {t} candidates, {d} path bytes on average, in {s}\n", .{
+        path_count,
+        inventory,
+        (generated.storage.len - path_count) / path_count,
+        formatNs(generation_ns, &time_buf),
+    });
     try out.print("indexed:          {d} candidates in {s}\n", .{ index.count(), formatNs(build_ns, &time_buf) });
     try out.flush();
     if (index.count() != path_count) return error.GeneratedCandidateCountMismatch;
 
     var recent_storage: [file_index.max_recent_paths][]const u8 = undefined;
-    const recent = recentPaths(inventory.candidates, &recent_storage);
+    const recent = recentPaths(generated.candidates, &recent_storage);
     try out.print("recent paths:     {d}\n", .{recent.len});
 
     const span_capacity = try std.math.mul(usize, picker_cap, file_index.max_path_len);
@@ -302,6 +347,14 @@ pub fn main(init: std.process.Init) !void {
 
     var gate_p95_buf: [32]u8 = undefined;
     const gate_passed = overall_p95 < latency_budget_ns;
+    if (!inventory.gated()) {
+        try out.print("\nlatency gate: REPORT ONLY ({t}) p95={s} budget=<16.00ms, not enforced\n", .{
+            inventory,
+            formatNs(overall_p95, &gate_p95_buf),
+        });
+        try out.flush();
+        return;
+    }
     try out.print("\nlatency gate: {s} p95={s} budget=<16.00ms\n", .{
         if (gate_passed) "PASS" else "FAIL",
         formatNs(overall_p95, &gate_p95_buf),
