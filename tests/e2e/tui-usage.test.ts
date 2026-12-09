@@ -251,12 +251,16 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         env: { ...env, FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl, FX_OAUTH_CLIENT_ID: "test-client", FX_NO_OPEN_BROWSER: "1" },
       });
       await session.waitForComposer(TIMEOUT);
+      // Another fx renews the shared login, so a retry would have a newer token to send.
+      rotateFxLogin(home, "rotated-token");
       await session.sendText("/usage");
       const pane = await session.waitForText("usage reports aren't available for this team", TIMEOUT);
       expect(pane).toContain("(fx login)");
       expect(pane).not.toContain("refused this sign-in");
       // A newer token cannot change what the plan allows, so fx asks once.
-      expect(fake.requests.filter((request) => request.path === "/v1/report")).toHaveLength(1);
+      expect(fake.requests.filter((request) => request.path === "/v1/report").map((request) => request.authorization)).toEqual([
+        "Bearer launch-token",
+      ]);
       expect(issuer.refreshes).toHaveLength(0);
     },
     TIMEOUT * 2,
