@@ -279,10 +279,15 @@ const FOREGROUND_RESET = "\x1b]110\x1b\\";
 /// An interactive shell in a tmux server of the test's own, whose raw output
 /// goes to a file, with a theme that sets the text color and the background
 /// in an isolated HOME. The shell exports `env`, so the fx it starts gets it.
-async function themedAskShell(gateway: ReturnType<typeof startDynamicFakeGateway>) {
+/// `settings` adds to the profile's settings, and `env` to the shell's
+/// environment. `ask` runs `prelude` in the shell that then execs fx.
+async function themedAskShell(
+  gateway: ReturnType<typeof startDynamicFakeGateway>,
+  options: { settings?: Record<string, unknown>; env?: Record<string, string | undefined>; prelude?: string } = {},
+) {
   const root = createShortRoot();
   mkdirSync(join(root.home, ".fx", "themes"), { recursive: true });
-  writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ theme: "holly" }));
+  writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ theme: "holly", ...options.settings }));
   writeFileSync(
     join(root.home, ".fx", "themes", "holly.json"),
     JSON.stringify({ type: "dark", background: "#0b3d0b", colors: { foreground: "#f4f0e0" } }),
@@ -293,7 +298,7 @@ async function themedAskShell(gateway: ReturnType<typeof startDynamicFakeGateway
     isolated: true,
     cmd: "bash --norc --noprofile -i",
     cwd: root.workspace,
-    env: { ...gatewayEnv(root.home, gateway), COLORFGBG: "15;0", NO_COLOR: undefined, PS1: "ready$ " },
+    env: { ...gatewayEnv(root.home, gateway), COLORFGBG: "15;0", NO_COLOR: undefined, PS1: "ready$ ", ...options.env },
     width: 100,
     height: 30,
   });
@@ -302,7 +307,7 @@ async function themedAskShell(gateway: ReturnType<typeof startDynamicFakeGateway
   session.startPaneOutputCapture(wire);
   const pidFile = join(root.root, "fx.pid");
   // `exec` makes the pid the shell writes fx's own.
-  const ask = `/bin/sh -c ${shellQuote(`echo $$ > ${shellQuote(pidFile)}; exec ${shellQuote(FX_BIN)} ask --no-save 'deck the halls'`)}`;
+  const ask = `/bin/sh -c ${shellQuote(`${options.prelude ?? ""}echo $$ > ${shellQuote(pidFile)}; exec ${shellQuote(FX_BIN)} ask --no-save 'deck the halls'`)}`;
   // tmux copies the pane's output to the file through `cat`, so a test reads
   // the file once it holds the text the pane shows, not when the pane does.
   const wireHas = async (text: string) => {
@@ -368,6 +373,76 @@ describe("fx ask gives back the colors its theme set", () => {
       expect(setAgain).toBeGreaterThanOrEqual(0);
       expect(afterFg.indexOf(THEME_FOREGROUND)).toBeGreaterThanOrEqual(0);
       expect(afterFg.lastIndexOf(BACKGROUND_RESET)).toBeGreaterThan(setAgain);
+    },
+    TIMEOUT,
+  );
+
+  // After the prompt fx draws nothing until the held reply comes, so only
+  // what the presentation recorded at the prompt's end gives the colors back.
+  for (const stop of ["SIGTERM", "Ctrl+Z"] as const) test.skipIf(!tmuxAvailable())(
+    `${stop} after an approval prompt gives the terminal its own text color and background back`,
+    async () => {
+      let replies = 0;
+      const gateway = startDynamicFakeGateway(() =>
+        ++replies === 1 ? fakeShellRun("deny_shell", "echo hi") : new Promise<Response>(() => {})
+      );
+      gateways.push(gateway);
+      const { session, wireHas, pidFile, ask } = await themedAskShell(gateway, {
+        settings: { permission_mode: "ask", sandbox: "none" },
+        env: { FX_PERMISSION_MODE: undefined },
+      });
+      await session.sendText(`${ask}; echo "__FX_EXIT_$?__"`);
+      await session.waitForText("Approve? [y/N]", TIMEOUT);
+      await session.sendText("n");
+      // The request after the answer proves the prompt ended in fx itself.
+      expect(await waitForCondition(() => gateway.requests.length === 2, TIMEOUT)).toBe(true);
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      let end: string;
+      if (stop === "SIGTERM") {
+        process.kill(pid, "SIGTERM");
+        end = "__FX_EXIT_143__";
+      } else {
+        await session.sendKeys("C-z");
+        end = "Stopped";
+      }
+      const written = await wireHas(end);
+      const before = written.slice(0, written.lastIndexOf(end));
+      const prompt = before.lastIndexOf("Approve?");
+      expect(prompt).toBeGreaterThan(before.indexOf(THEME_BACKGROUND));
+      expect(before.lastIndexOf(BACKGROUND_RESET)).toBeGreaterThan(prompt);
+      expect(before.lastIndexOf(FOREGROUND_RESET)).toBeGreaterThan(prompt);
+      if (stop === "Ctrl+Z") process.kill(pid, "SIGKILL");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a SIGTSTP that the parent shell ignores does not stop fx ask",
+    async () => {
+      let release: (() => void) | undefined;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const gateway = startDynamicFakeGateway(async () => {
+        await released;
+        return fakeGatewayFinalText("HOLLY_KEPT_RUNNING");
+      });
+      gateways.push(gateway);
+      const { session, wire, wireHas, pidFile, ask } = await themedAskShell(gateway, { prelude: "trap '' TSTP; " });
+      await session.sendText(`${ask}; echo "__FX_EXIT_$?__"`);
+      expect(await waitForCondition(() => gateway.requests.length > 0 && existsSync(pidFile), TIMEOUT)).toBe(true);
+      await wireHas(THEME_BACKGROUND);
+      await session.sendKeys("C-z");
+      // kill(2) makes the signal pending before it returns, so fx takes it
+      // before it can read the reply.
+      process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGTSTP");
+      release!();
+      const exited = () => /__FX_EXIT_\d+__/.test(readFileSync(wire, "latin1"));
+      expect(await waitForCondition(exited, TIMEOUT)).toBe(true);
+      const written = readFileSync(wire, "latin1");
+      expect(written).toContain("HOLLY_KEPT_RUNNING");
+      expect(written).toContain("__FX_EXIT_0__");
+      expect(written).not.toContain("Stopped");
     },
     TIMEOUT,
   );

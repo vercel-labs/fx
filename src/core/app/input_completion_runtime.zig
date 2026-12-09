@@ -6,6 +6,8 @@ const file_picker_path = @import("../input/file_picker_path.zig");
 const file_completion_state = @import("../input/file_completion_state.zig");
 const horizontal_navigation = @import("../input/horizontal_navigation.zig");
 const picker_state = @import("../input/picker_state.zig");
+const recent_files = @import("../input/recent_files.zig");
+const change_tracker = @import("../workspace/change_tracker.zig");
 const picker_columns = @import("../input/picker_columns.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -1086,6 +1088,8 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (state.refresh_requested) {
                 state.refresh_requested = false;
                 if (state.indexed) {
+                    const recent = recentFiles(app, agent);
+                    picker.setRecentFiles(app.alloc, &recent);
                     var refresh = true;
                     if (!picker.file_picker_episode_seen) {
                         picker.file_picker_episode_seen = true;
@@ -1149,6 +1153,29 @@ pub fn CompletionRuntime(comptime App: type) type {
             state.stage(app.alloc, source, status, rows);
             debug_trace.logf("input", "file picker prepared revision={d} count={d} indexed={}", .{ state.next_revision -% 1, count, state.indexed });
             app.shell.render_requests.request(.footer);
+        }
+
+        /// The files fx edited in this chat and the ones the latest prompts
+        /// mention, which the picker lists first until it closes.
+        fn recentFiles(app: *App, agent: *AppAgent) recent_files.RecentFiles {
+            if (comptime !@hasField(App, "workspace_root")) return .{};
+            var prompt_storage: [recent_files.max_recent_prompts][]const u8 = undefined;
+            const prompts = recentPrompts(app, &prompt_storage);
+            if (comptime !agents.hasAgentField(App, "change_tracker")) return recent_files.collect(app.workspace_root, prompts, &.{});
+            var edit_storage: [change_tracker.ChangeTracker.max_listed_paths][]const u8 = undefined;
+            const edits = agent.change_tracker.lockPaths(&edit_storage);
+            defer agent.change_tracker.unlockPaths();
+            return recent_files.collect(app.workspace_root, prompts, edits);
+        }
+
+        /// The newest prompts in the composer history, oldest first.
+        fn recentPrompts(app: *App, storage: *[recent_files.max_recent_prompts][]const u8) []const []const u8 {
+            if (comptime !@hasField(@TypeOf(app.input_runtime), "composer_history")) return &.{};
+            const history = &app.input_runtime.composer_history;
+            const count = history.count();
+            const first = count -| storage.len;
+            for (first..count, storage[0 .. count - first]) |entry_index, *prompt| prompt.* = history.entryText(entry_index) orelse "";
+            return storage[0 .. count - first];
         }
 
         pub fn filePickerView(app: *App) file_completion_state.View {
@@ -2233,6 +2260,7 @@ const FilesystemFilePickerTestApp = struct {
     input_runtime: core_input_runtime.Runtime = .{},
     main_agent: struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+        change_tracker: change_tracker.ChangeTracker = .{},
     } = .{},
 
     pub fn reconcileDirectoryCompletion(self: *FilesystemFilePickerTestApp, eligible: bool) void {
@@ -2252,6 +2280,7 @@ const FilesystemFilePickerTestApp = struct {
         self.file_index.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.agent().pending_images.deinit(self.alloc);
+        self.agent().change_tracker.deinit(self.alloc);
     }
 
     pub fn fileCompletions(
@@ -3217,6 +3246,30 @@ test "filesystem file picker pipeline drills into a directory and selects a file
         app.input_runtime.edit_state.input.items,
     );
     try std.testing.expect(app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) == null);
+}
+
+test "an opened @ picker lists mentioned and edited files first and keeps them while typing" {
+    const alloc = std.testing.allocator;
+    var app = FilesystemFilePickerTestApp{ .alloc = alloc, .workspace_root = "/w" };
+    defer app.deinit();
+    try app.file_index.buildFromRaw(alloc, "AGENTS.md\na.txt\nb.txt\nc.txt\nd.txt\nsrc/data.txt\n");
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{ "old @b.txt", "see @c.txt" });
+    try app.agent().change_tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, "/w/d.txt"), .previous_content = null, .timestamp_ms = 1 });
+
+    try app.input_runtime.textReplacementState().replace(alloc, "fix @");
+    try presentFilePickerForTest(&app);
+    const view = CompletionRuntime(FilesystemFilePickerTestApp).filePickerView(&app);
+    const expected = [_][]const u8{ "c.txt", "d.txt", "b.txt", "AGENTS.md", "a.txt", "src/data.txt" };
+    try std.testing.expectEqual(expected.len, view.items.len);
+    for (expected, view.items) |want, got| try std.testing.expectEqualStrings(want, got.path);
+
+    try app.agent().change_tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, "/w/a.txt"), .previous_content = null, .timestamp_ms = 2 });
+    try app.input_runtime.edit_state.insertSlice(alloc, "txt");
+    try presentFilePickerForTest(&app);
+    const typed = CompletionRuntime(FilesystemFilePickerTestApp).filePickerView(&app);
+    const expected_typed = [_][]const u8{ "b.txt", "c.txt", "d.txt", "a.txt", "src/data.txt" };
+    try std.testing.expectEqual(expected_typed.len, typed.items.len);
+    for (expected_typed, typed.items) |want, got| try std.testing.expectEqualStrings(want, got.path);
 }
 
 test "filesystem file picker lists an opened folder first and Enter selects it" {
