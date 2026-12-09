@@ -2820,15 +2820,19 @@ not drop the cached prompt):
     after the crash repair, under the flock and before any other thread has
     the session. A snapshot is a cache, so it takes no sync of its own; the
     close's covers it. A crash before that leaves a cut line, which the next
-    open cuts and counts again. A second fx waits on the flock (D38).
+    open cuts and counts again. A write that fails (a full disk, a quota, an
+    I/O error) is cut back to the log's end, which stays open, and reported
+    (`snapshot_write_failed`); the open goes on with what it counted, and
+    the next open writes it. Only a cut that fails too fails the open. A
+    second fx waits on the flock (D38).
   - **Gave up:** a fold that gives up on the inputs (past the cap, or a
     settle of an id no line accepted) writes `open_inputs_unknown: true`, so
     an open does not count them again for nothing. An older fx ignores the
     field.
   - **History:** the snapshot line sends nothing and starts no page, as a
     `closed` line, so pages, cursors and the newest-end marker are as before.
-  - **Model:** `ResumeSnapshot.tla` `OpenEqualsFullReplay` and
-    `UpgradesOnce`.
+  - **Model:** `ResumeSnapshot.tla` `OpenEqualsFullReplay`,
+    `UpgradesOnce`, `FailedWriteKeepsOpen` and `NoTornLineBeforeAnother`.
 
   **Why:** a long chat opened with three reads of its whole log, two of
   them for fields its snapshot lacked, on every open. **Alternative:** count
