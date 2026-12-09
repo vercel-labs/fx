@@ -406,7 +406,9 @@ pub fn Runtime(comptime App: type) type {
             }
             // An edit would change the search, and with it the list, behind
             // the question, as typed text would (`routeFolderQuestionByte`).
-            if (folderQuestionShows(agent) and action != .redraw) {
+            // An arrow goes back to the list, as Esc and Tab do
+            // (`SessionOpen.tla` AnswerBack), so it passes.
+            if (folderQuestionShows(agent) and action != .redraw and !movesThroughList(action)) {
                 debug_trace.logf("input", "folder question ignored shortcut reason=not_an_answer", .{});
                 return;
             }
@@ -2798,6 +2800,18 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             return agent.session_persistence.fork_menu.asking();
+        }
+
+        /// Whether `action` moves through the picker's rows (Up, Down, a page,
+        /// or a paragraph), which leaves the search as it is.
+        fn movesThroughList(action: input_action.ShortcutAction) bool {
+            return switch (action) {
+                .move => |intent| switch (intent.kind) {
+                    .visual_up, .visual_down, .paragraph_up, .paragraph_down, .page_up, .page_down => true,
+                    else => false,
+                },
+                else => false,
+            };
         }
 
         /// Whether the session picker asks where the session it opens works (D112).

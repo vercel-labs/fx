@@ -894,6 +894,18 @@ test.skipIf(!tmuxAvailable())(
       expect(stripAnsi(back)).not.toContain("OTHER_ROW_START");
       expect(stripAnsi(back)).not.toContain("zzzz_nomatch");
 
+      // An arrow goes back to the list too, as Esc does, and keeps the search.
+      for (const key of ["Down", "Up"]) {
+        await active.sendKeys("Enter");
+        await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+        await active.sendKeys(key);
+        const listed = await active.waitForPane((pane) => {
+          const text = stripAnsi(pane);
+          return !text.includes(folderQuestion(fixture.first)) && text.includes("enter resume");
+        }, TIMEOUT);
+        expect(composerContains(stripAnsi(listed), search)).toBe(true);
+      }
+
       // The same row asks again, and its answer opens that session.
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
