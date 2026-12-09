@@ -1419,18 +1419,13 @@ test "every child the door starts gets the close signals at their default, and f
     for (signals, &saved) |sig, *old| std.posix.sigaction(sig, &ignored, old);
     defer for (signals, &saved) |sig, *old| std.posix.sigaction(sig, old, null);
 
-    // The shell prints, in hex, the mask of the signals it started with ignored.
-    const result = try run(alloc, io_mod.getIo(), .{ .argv = &.{ "/bin/sh", "-c", "ps -o ignored= -p $$" } });
+    // perl's %SIG reads a signal the process started with ignored as IGNORE, on Linux and macOS alike.
+    const probe = "print join(\",\", grep { ($SIG{$_} // \"\") eq \"IGNORE\" } qw(INT TERM HUP QUIT TSTP))";
+    const result = try run(alloc, io_mod.getIo(), .{ .argv = &.{ "perl", "-e", probe } });
     defer alloc.free(result.stdout);
     defer alloc.free(result.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-    const printed = std.mem.trim(u8, result.stdout, " \t\r\n");
-    const digits = if (std.mem.startsWith(u8, printed, "0x")) printed[2..] else printed;
-    const mask = try std.fmt.parseInt(u64, digits, 16);
-    for (signals) |sig| {
-        const bit = @as(u64, 1) << @intCast(@backingInt(sig) - 1);
-        try std.testing.expectEqual(@as(u64, 0), mask & bit);
-    }
+    try std.testing.expectEqualStrings("", result.stdout);
     for (signals) |sig| {
         var now: std.posix.Sigaction = undefined;
         std.posix.sigaction(sig, null, &now);

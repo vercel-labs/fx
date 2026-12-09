@@ -15374,15 +15374,17 @@ describe("cli: ask stream events", () => {
   // fx's own handlers, since an exec keeps an ignored signal (`src/core/shared/signal_disposition.zig`
   // `child_default_signals`).
   describe("fx ask started with a close signal ignored", () => {
-    // A shell that prints, in hex, the mask of the signals it started with ignored, through `ps`, which reads it on
-    // Linux and macOS alike. It runs as a command of its own: an interactive shell's subshell ignores the job-control
-    // signals itself.
-    const MASK_PROBE = `sh -c 'echo "MASK=$(ps -o ignored= -p $$)"'`;
+    // A program that prints which close signals it started with ignored: perl's %SIG reads each one as IGNORE, on
+    // Linux and macOS alike, and reading it changes nothing. It runs as a command of its own, since an interactive
+    // shell's subshell ignores the job-control signals itself. The marker is printed in two parts, so the echo of the
+    // command in a terminal session cannot match it.
+    const IGNORED_PROBE =
+      `perl -e 'print "IGN", "ORED=", join(",", grep { ($SIG{$_} // "") eq "IGNORE" } qw(INT TERM HUP QUIT TSTP)), "\n"'`;
 
-    function ignoredMask(output: string): number {
-      const match = output.match(/MASK=\s*(?:0x)?([0-9a-fA-F]+)/);
-      if (!match) throw new Error(`no ignored-signal mask in: ${JSON.stringify(output)}`);
-      return Number.parseInt(match[1]!, 16);
+    function ignoredCloseSignals(output: string): string {
+      const match = output.match(/IGNORED=([A-Z,]*)/);
+      if (!match) throw new Error(`no ignored-signal report in: ${JSON.stringify(output)}`);
+      return match[1]!;
     }
 
     /** What the shell tool returned to the model in the request `body`. */
@@ -15440,7 +15442,7 @@ describe("cli: ask stream events", () => {
           const answers: ReturnType<typeof lastShellAnswer>[] = [];
           // The request with the tool's answer proves the gateway's address reached fx itself.
           const gateway = startDynamicFakeGateway(async (body) => {
-            if (answers.length === 0 && !body.includes("probe_signals")) return fakeShellRun("probe_signals", MASK_PROBE);
+            if (answers.length === 0 && !body.includes("probe_signals")) return fakeShellRun("probe_signals", IGNORED_PROBE);
             answers.push(lastShellAnswer(body));
             return fakeGatewayFinalText("PROBED");
           });
@@ -15448,7 +15450,7 @@ describe("cli: ask stream events", () => {
             const { exitCode, stderr } = await askIgnoring(signal, home, gateway);
             expect(exitCode, stderr).toBe(0);
             expect(answers.length, stderr).toBe(1);
-            expect(ignoredMask(answers[0]!.output_delta ?? "")).toBe(0);
+            expect(ignoredCloseSignals(answers[0]!.output_delta ?? "")).toBe("");
           } finally {
             gateway.stop();
             cleanupIsolatedTestHome(home);
@@ -15464,7 +15466,7 @@ describe("cli: ask stream events", () => {
           const answers: ReturnType<typeof lastShellAnswer>[] = [];
           const gateway = startDynamicFakeGateway(async (body) => {
             if (answers.length === 0 && !body.includes("tty_probe")) {
-              return fakeShellRun("tty_probe", `${MASK_PROBE}; sleep 30; echo SLEPT`, { tty: true, yield_time_ms: 2_000 });
+              return fakeShellRun("tty_probe", `${IGNORED_PROBE}; sleep 30; echo SLEPT`, { tty: true, yield_time_ms: 2_000 });
             }
             const answer = lastShellAnswer(body);
             answers.push(answer);
@@ -15481,7 +15483,7 @@ describe("cli: ask stream events", () => {
             expect(answers.length, stderr).toBe(2);
             const [started, interrupted] = answers;
             expect(started!.state).toBe("running");
-            expect(ignoredMask(started!.output_delta ?? "")).toBe(0);
+            expect(ignoredCloseSignals(started!.output_delta ?? "")).toBe("");
             // Ctrl+C reached `sleep` as SIGINT at its default, so the command ended before its 30 seconds.
             expect(interrupted!.state).toBe("completed");
             expect(interrupted!.output_delta ?? "").not.toContain("SLEPT");
