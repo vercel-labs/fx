@@ -10,6 +10,7 @@ const google_oauth = @import("google_oauth.zig");
 const grok_oauth = @import("grok_oauth.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
+const native_keychain = @import("../hosts/native_keychain.zig");
 const login_flow = @import("login_flow.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
 const team_readiness = @import("../team_readiness/team_readiness.zig");
@@ -1629,6 +1630,8 @@ const StartupCredentialTask = struct {
     }
 };
 
+pub const ProviderPreparationKind = std.meta.Tag(ProviderPreparationIntent);
+
 pub const ProviderPreparationIntent = union(enum) {
     provider: struct {
         target: model_provider.ProviderId,
@@ -2688,10 +2691,16 @@ pub const StatusSnapshot = struct {
         if (self.active_source != null) return null;
         if (self.stored_key_status == .unavailable) {
             if (self.required_source == .stored_key) return switch (surface) {
-                .cli => "The selected stored API key could not be read from " ++ credentials.stored_key_backend_label ++ ". Start fx and open /provider to choose an available credential; no other credential was selected.",
-                .interactive => "The selected stored API key could not be read from " ++ credentials.stored_key_backend_label ++ ". Run /provider to choose an available credential; no other credential was selected.",
+                .cli => if (native_keychain.mayUseKeychain())
+                    "The selected stored API key could not be read from " ++ credentials.keychain_backend_label ++ ". Start fx and open /provider to choose an available credential; no other credential was selected."
+                else
+                    "The selected stored API key could not be read from " ++ credentials.profile_file_backend_label ++ ". Start fx and open /provider to choose an available credential; no other credential was selected.",
+                .interactive => if (native_keychain.mayUseKeychain())
+                    "The selected stored API key could not be read from " ++ credentials.keychain_backend_label ++ ". Run /provider to choose an available credential; no other credential was selected."
+                else
+                    "The selected stored API key could not be read from " ++ credentials.profile_file_backend_label ++ ". Run /provider to choose an available credential; no other credential was selected.",
             };
-            return credentials.unreadable_store_message;
+            return credentials.unreadableStoreMessage();
         }
         if (self.failure) |failure| {
             if (failure.source == .google_subscription and failure.reason == .invalid_credential) {
@@ -3375,6 +3384,13 @@ pub const Runtime = struct {
         return self.provider_preparation != null;
     }
 
+    /// Whether the preparation that runs switches the provider or the
+    /// team, or null with none.
+    pub fn providerPreparationKind(self: *const Self) ?ProviderPreparationKind {
+        const task = self.provider_preparation orelse return null;
+        return std.meta.activeTag(task.input.intent);
+    }
+
     pub fn cancelProviderPreparation(self: *Self) bool {
         const task = self.provider_preparation orelse return false;
         task.requestCancel();
@@ -3686,7 +3702,7 @@ pub const Runtime = struct {
             .api_key_backend_label = if (self.api_key_target == .google)
                 gemini_api_key.backendLabel()
             else
-                credentials.stored_key_backend_label,
+                credentials.storedKeyBackendLabel(),
             .google_plan_label = self.google_plan_label_buf[0..self.google_plan_label_len],
             .google_plan_current_label = self.google_plan_current_label_buf[0..self.google_plan_current_label_len],
         };
@@ -5069,15 +5085,10 @@ const ApiKeySaveFixture = struct {
         return .{
             .context = self,
             .backend_label = "test credential store",
-            .is_disabled_fn = secretStoreIsDisabled,
             .load_fn = secretStoreLoad,
             .store_fn = secretStoreWrite,
             .store_interactive_fn = secretStoreInteractiveWrite,
         };
-    }
-
-    fn secretStoreIsDisabled(_: ?*anyopaque) bool {
-        return false;
     }
 
     fn secretStoreLoad(
@@ -5728,7 +5739,7 @@ test "provider status snapshot preserves loaded and host-managed authority" {
 test "startup credential failures reach only the matching provider status" {
     for ([_]credentials.Source{ .stored_key, .fx_login, .chatgpt_subscription, .grok_subscription }) |source| {
         const help = if (source == .stored_key)
-            credentials.unreadable_store_message
+            credentials.unreadableStoreMessage()
         else
             preparationFailureNotice(error.CredentialStorageUnavailable).?;
         var runtime: Runtime = .{};
@@ -5954,12 +5965,12 @@ test "auth status snapshot distinguishes an absent store from an unreadable one"
         .stored_key_status = .unavailable,
         .failure = .{ .source = .stored_key, .reason = .invalid_storage },
     };
-    try std.testing.expectEqualStrings(credentials.unreadable_store_message, unreadable.missingHelp(.cli).?);
-    try std.testing.expectEqualStrings(credentials.unreadable_store_message, unreadable.missingHelp(.interactive).?);
+    try std.testing.expectEqualStrings(credentials.unreadableStoreMessage(), unreadable.missingHelp(.cli).?);
+    try std.testing.expectEqualStrings(credentials.unreadableStoreMessage(), unreadable.missingHelp(.interactive).?);
 
     const detail = try unreadable.formatDoctorDetail(alloc);
     defer alloc.free(detail);
-    try std.testing.expectEqualStrings(credentials.unreadable_store_message, detail);
+    try std.testing.expectEqualStrings(credentials.unreadableStoreMessage(), detail);
 
     const resolved = StatusSnapshot{ .active_source = .fx_login, .stored_key_status = .unavailable };
     try std.testing.expect(resolved.missingHelp(.cli) == null);
@@ -5997,12 +6008,12 @@ test "auth status preserves selected stored-key read failure without suggesting 
     for ([_]MissingHelpSurface{ .cli, .interactive }) |surface| {
         const help = status.missingHelp(surface).?;
         try std.testing.expect(std.mem.find(u8, help, "could not be read") != null);
-        try std.testing.expect(std.mem.find(u8, help, credentials.stored_key_backend_label) != null);
+        try std.testing.expect(std.mem.find(u8, help, credentials.storedKeyBackendLabel()) != null);
         try std.testing.expect(std.mem.find(u8, help, "/provider") != null);
         try std.testing.expect(std.mem.find(u8, help, "AI_GATEWAY_API_KEY") == null);
     }
     status.required_source = null;
-    try std.testing.expectEqualStrings(credentials.unreadable_store_message, status.missingHelp(.cli).?);
+    try std.testing.expectEqualStrings(credentials.unreadableStoreMessage(), status.missingHelp(.cli).?);
     status.active_source = .ai_gateway_api_key;
     try std.testing.expect(status.missingHelp(.cli) == null);
 }
@@ -7899,4 +7910,45 @@ test "the start retry hands its dropped sign-out count to the main thread once" 
     task.dropped.store(3, .release);
     try std.testing.expectEqual(@as(u32, 3), task.takeDropped());
     try std.testing.expectEqual(@as(u32, 0), task.takeDropped());
+}
+
+test "performApiKeySave for gateway stores and reloads .stored_key when FX_DISABLE_KEYCHAIN=1" {
+    const native_secret_store = @import("../hosts/native_secret_store.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var runtime: Runtime = .{ .secret_store = native_secret_store.provider };
+    defer runtime.deinit(alloc);
+    var fixture: ApiKeySaveFixture = .{ .validation = .accepted };
+    const sentinel = "fxsentinel-k1-tui-save";
+
+    var outcome = performApiKeySave(alloc, sentinel, .{
+        .ctx = @ptrCast(&runtime),
+        .target = .gateway,
+        .validator = fixture.validator(),
+        .store = storeRuntimeSecret,
+        .loader = loadRuntimeCredentialSource,
+    });
+    defer outcome.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), fixture.validate_calls);
+    switch (outcome) {
+        .loaded => |credential| {
+            try std.testing.expectEqual(credentials.Source.stored_key, credential.source);
+            try std.testing.expectEqualStrings(sentinel, credential.token);
+        },
+        else => return error.TestExpectedLoadedStoredKey,
+    }
+    const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
+    try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
 }

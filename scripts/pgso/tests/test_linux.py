@@ -129,7 +129,7 @@ class LinuxPlatformTests(unittest.TestCase):
     def test_every_platform_provides_what_the_pipeline_reads(self) -> None:
         names = (
             "TARGET", "DISPLAY_NAME", "HOST_ARCH", "LIBLLVM_NAME", "SIZE_CEILING_MIB", "CONTROL_BUILD_FLAGS",
-            "STARTUP_SCENARIOS", "ZIG_CC_LINK_FLAGS", "check_host", "discover_tools",
+            "STARTUP_SCENARIOS", "STARTUP_EXCLUDE_SCENARIOS", "ZIG_CC_LINK_FLAGS", "check_host", "discover_tools",
             "os_versions", "record_control_build", "external_control_strip_argv",
             "read_control_identity", "control_identity_from_evidence", "link_instrumented",
             "public_api_flags", "prepare_candidate_bitcode", "candidate_object_flags", "link_candidate_binary",
@@ -311,6 +311,32 @@ class LinuxPlatformTests(unittest.TestCase):
                     self.assertNotIn(raw, message)
         argv = linux.relink_argv(self.toolchain(), self.paths, self.root / "o", self.root / "b")
         self.assertIn(str(libc), argv)
+
+    # The deep review of #4825: the missing-record and changed-input messages
+    # printed their paths raw, beside a line that escapes them.
+    ODD_NAME = "\n\x1b[2J\u202e"
+
+    def test_a_missing_control_link_record_is_named_escaped(self) -> None:
+        unrecorded = PipelinePaths.create(self.root / f"run{self.ODD_NAME}")
+        with self.assertRaises(PgsoError) as caught:
+            linux.relink_argv(self.toolchain(), unrecorded, self.root / "o", self.root / "b")
+        record = unrecorded.logs / "control-link.json"
+        self.assertEqual("missing or invalid control link record: " + display(str(record)), str(caught.exception))
+        for raw in ("\n", "\x1b", "\u202e"):
+            self.assertNotIn(raw, str(caught.exception))
+
+    def test_a_changed_control_link_input_is_named_escaped(self) -> None:
+        libc = self.root / f"libc{self.ODD_NAME}.a"
+        libc.write_bytes(b"libc")
+        (self.paths.logs / "control-link.json").write_text(
+            json.dumps({"argv": ["ld.lld", str(libc), "/cache/fx_zcu.o"], "zig_object": "/cache/fx_zcu.o", "inputs": {str(libc): "0" * 64}}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(PgsoError) as caught:
+            linux.relink_argv(self.toolchain(), self.paths, self.root / "o", self.root / "b")
+        self.assertEqual("control link input changed: " + display(str(libc)), str(caught.exception))
+        for raw in ("\n", "\x1b", "\u202e"):
+            self.assertNotIn(raw, str(caught.exception))
 
     def test_function_symbols_keep_names_with_spaces_and_skip_undefined(self) -> None:
         text = (

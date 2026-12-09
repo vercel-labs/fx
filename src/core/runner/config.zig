@@ -3,9 +3,7 @@
 //! the home folder. Parsing and deciding are pure: no I/O and no clock.
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
-const text_utils = @import("../shared/text_utils.zig");
 const command_environment = @import("../execution/command_environment.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
 const pathing = @import("../workspace/pathing.zig");
 
 /// Where a command runs.

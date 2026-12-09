@@ -184,6 +184,7 @@ jobs:
             ${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/manifest.json
             ${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/failure.json
             ${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/profile.profdata
+            ${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/profiles/startup
             ${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/logs
             ${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/crash-reports
           if-no-files-found: error

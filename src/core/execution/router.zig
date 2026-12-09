@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const host_target = @import("../hosts/target.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const command_environment = @import("command_environment.zig");
 const command_effect = @import("../shell_command/command_effect.zig");

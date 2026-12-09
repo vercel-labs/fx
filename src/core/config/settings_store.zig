@@ -1359,6 +1359,9 @@ fn applyMutationToRoot(
     root: *std.json.Value,
     mutation: SettingsMutation,
 ) !PatchApplication {
+    // Renamed first, so the mutation sees each value where fx reads it. The
+    // rename alone is not a change: a save that changes nothing writes nothing.
+    try renameOlderSettings(arena, &root.object);
     const retired_settings_removed = removeRetiredPresentationSettings(&root.object);
     var application = try switch (mutation) {
         .user => |patch| applyUserPatchToRoot(arena, root, patch),
@@ -1512,6 +1515,64 @@ fn applyUserPatchToRoot(
     if (patch.remove) |path| application.changed = removePath(&root.object, path) or application.changed;
     try cleanupLegacyWorkspacePreferences(arena, root, patch, &application);
     return application;
+}
+
+/// Moves each setting saved under an older name, such as `statusLine`, to its
+/// current name, at the top level and in each workspace entry, so the file
+/// ends up as fx read it: a value the current group sets wins, and the older
+/// group fills the rest, except a bad switch, which fx ignored and drops here
+/// (`mergeOlderGroup`). A current value that isn't an object was ignored, so
+/// an older group replaces it.
+fn renameOlderSettings(arena: Allocator, root: *std.json.ObjectMap) !void {
+    try renameOlderSettingsIn(arena, root);
+    const workspaces = root.getPtr("workspaces") orelse return;
+    if (workspaces.* != .object) return;
+    for (workspaces.object.values()) |*entry| {
+        if (entry.* == .object) try renameOlderSettingsIn(arena, &entry.object);
+    }
+}
+
+fn renameOlderSettingsIn(arena: Allocator, object: *std.json.ObjectMap) !void {
+    for (settings_keys.keys) |key| {
+        const current = key.renamedTo() orelse continue;
+        const older = (object.fetchOrderedRemove(key.name) orelse continue).value;
+        const kept = object.getPtr(current);
+        if (older != .object) {
+            if (kept == null) try object.put(arena, current, older);
+            continue;
+        }
+        if (kept) |value| {
+            if (value.* == .object) {
+                try mergeOlderGroup(arena, key, older.object, &value.object);
+                continue;
+            }
+        }
+        var group: std.json.ObjectMap = .empty;
+        try mergeOlderGroup(arena, key, older.object, &group);
+        // A group left with nothing is not written.
+        if (group.count() == 0) continue;
+        if (kept) |value| {
+            value.* = .{ .object = group };
+        } else {
+            try object.put(arena, current, .{ .object = group });
+        }
+    }
+}
+
+/// Copies each child of the older group that `group` lacks into `group`. A bad
+/// switch (`settings_keys.badOlderSwitch`) is left out: fx ignored it under
+/// the older name, and under the current name it would make fx refuse the
+/// whole file. The backup the save writes keeps it.
+fn mergeOlderGroup(arena: Allocator, key: settings_keys.Key, older: std.json.ObjectMap, group: *std.json.ObjectMap) !void {
+    var children = older.iterator();
+    while (children.next()) |child| {
+        if (group.contains(child.key_ptr.*)) continue;
+        if (settings_keys.badOlderSwitch(key, child.key_ptr.*, child.value_ptr.*)) {
+            debug_trace.logf("config", "dropping {s}.{s} while renaming {s}: not true or false", .{ key.name, child.key_ptr.*, key.name });
+            continue;
+        }
+        try group.put(arena, child.key_ptr.*, child.value_ptr.*);
+    }
 }
 
 fn removeRetiredPresentationSettings(root: *std.json.ObjectMap) bool {
@@ -2751,7 +2812,7 @@ test "workspace statusline patch writes globally and preserves nested leaf" {
     try std.testing.expectEqual(@as(i64, 8), nested_statusline.get("future").?.integer);
 }
 
-test "saving replaces a stray status_line value and leaves an old notifications group alone" {
+test "saving a renamed group replaces a stray value fx ignored under its current name" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2773,10 +2834,111 @@ test "saving replaces a stray status_line value and leaves an old notifications 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     const sound = parsed.value.object.get("sound").?.object;
-    try std.testing.expect(sound.get("max") == null);
+    try std.testing.expect(sound.get("max").?.bool);
     try std.testing.expect(!sound.get("turn_end").?.bool);
     try std.testing.expect(parsed.value.object.get("status_line").?.object.get("context").?.bool);
-    try std.testing.expect(parsed.value.object.get("notifications") != null);
+    try std.testing.expect(parsed.value.object.get("notifications") == null);
+}
+
+test "a save drops an older group's bad switch, so the renamed file still loads" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"statusLine\":{\"context\":\"yes\",\"session\":true,\"future\":1},\"notifications\":{\"max\":1}," ++
+            "\"workspaces\":{\"/w\":{\"status_line\":{\"session\":false},\"statusLine\":{\"session\":7,\"context\":[]}}}}",
+        .{},
+    );
+    const application = try applyMutationToRoot(arena.allocator(), &root, .{ .user = .{ .fast_mode = true } });
+    try std.testing.expect(application.changed);
+    try std.testing.expect(!root.object.contains("statusLine") and !root.object.contains("notifications"));
+    // The bad switch is dropped; a good one and a child fx doesn't know stay.
+    const status = root.object.get("status_line").?.object;
+    try std.testing.expect(!status.contains("context"));
+    try std.testing.expect(status.get("session").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), status.get("future").?.integer);
+    // A group left with nothing is not written.
+    try std.testing.expect(!root.object.contains("sound"));
+    // In a workspace entry, the current value wins and the bad one is dropped.
+    const workspace = root.object.get("workspaces").?.object.get("/w").?.object;
+    try std.testing.expect(!workspace.contains("statusLine"));
+    try std.testing.expectEqual(@as(usize, 1), workspace.get("status_line").?.object.count());
+    try std.testing.expect(!workspace.get("status_line").?.object.get("session").?.bool);
+}
+
+test "every save writes renamed settings under their current names, and the current value wins" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const original =
+        "{\"statusLine\":{\"context\":false,\"session\":true,\"future\":1},\"status_line\":{\"context\":true}," ++
+        "\"notifications\":{\"max\":true},\"workspaces\":{\"/w\":{\"notifications\":{\"turn_end\":true},\"sound\":{\"max\":false}}}}\n";
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", original);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    // A save that changes nothing else writes nothing, so reading never
+    // rewrites the file.
+    var unchanged = try store.applyUserPatch(alloc, .{ .remove = "theme" });
+    defer unchanged.deinit(alloc);
+    try std.testing.expect(unchanged == .unchanged);
+    const untouched = try store.readPrimaryForTest(alloc);
+    defer alloc.free(untouched);
+    try std.testing.expectEqualStrings(original, untouched);
+
+    // A save that touches neither group still renames both.
+    var outcome = try store.applyUserPatch(alloc, .{ .fast_mode = true });
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+    const bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expect(root.get("statusLine") == null and root.get("notifications") == null);
+    const status = root.get("status_line").?.object;
+    try std.testing.expect(status.get("context").?.bool);
+    try std.testing.expect(status.get("session").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), status.get("future").?.integer);
+    try std.testing.expect(root.get("sound").?.object.get("max").?.bool);
+    const workspace = root.get("workspaces").?.object.get("/w").?.object;
+    try std.testing.expect(workspace.get("notifications") == null);
+    try std.testing.expect(workspace.get("sound").?.object.get("turn_end").?.bool);
+    try std.testing.expect(!workspace.get("sound").?.object.get("max").?.bool);
+
+    // The backup holds the file as it was, old names and all.
+    const backup_path = (try store.newestValidBackupPath(alloc)).?;
+    defer alloc.free(backup_path);
+    var backup_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), backup_path, .{});
+    defer backup_file.close(io_mod.getIo());
+    const backup = try io_mod.readFileToEnd(alloc, &backup_file, 1 << 20);
+    defer alloc.free(backup);
+    try std.testing.expectEqualStrings(original, backup);
+}
+
+test "removing a renamed setting's value also clears it from the older group" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"statusLine\":{\"context\":true,\"session\":true},\"notifications\":7}",
+        .{},
+    );
+    const application = try applyMutationToRoot(arena.allocator(), &root, .{ .user = .{ .remove = "status_line.context" } });
+    try std.testing.expect(application.changed);
+    try std.testing.expect(!root.object.contains("statusLine") and !root.object.contains("notifications"));
+    const status = root.object.get("status_line").?.object;
+    try std.testing.expect(!status.contains("context") and status.get("session").?.bool);
+    // A stray older value that fx ignored keeps being ignored under the
+    // current name.
+    try std.testing.expectEqual(@as(i64, 7), root.object.get("sound").?.integer);
 }
 
 test "durable validation rejects malformed workspace statusline" {

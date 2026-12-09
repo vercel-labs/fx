@@ -1,5 +1,4 @@
 const std = @import("std");
-const self_exe = @import("../shared/self_exe.zig");
 
 const command_admission = @import("../permissions/command_admission.zig");
 const direct_command = @import("../permissions/direct_command.zig");

@@ -2323,7 +2323,8 @@ fn fetchTeams(
         const url = if (until) |cursor| try alloc.print("{s}?until={d}", .{ endpoint, cursor }) else try alloc.dupe(u8, endpoint);
         defer alloc.free(url);
         const body = try fetchTeamsPage(alloc, transport, access_token, url);
-        defer alloc.free(body);
+        // The page can quote the access token (R4.8).
+        defer secret.zeroAndFree(alloc, body);
         const next = try parseTeamsPage(alloc, body, &teams);
         pages = page + 1;
         // A cursor that does not move back in time would repeat a page.
@@ -2341,7 +2342,8 @@ fn fetchTeams(
     return teams;
 }
 
-/// One page of `/v2/teams`. The caller owns the returned body.
+/// One page of `/v2/teams`. The caller owns the returned body and frees it
+/// with `secret.zeroAndFree`.
 fn fetchTeamsPage(
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -2352,9 +2354,9 @@ fn fetchTeamsPage(
         var response = try js_host_auth.executeBearerGet(alloc, url, access_token);
         defer response.deinit(alloc);
         if (response.disposition != .accepted) return error.TeamRequestFailed;
-        return alloc.dupe(u8, response.body);
+        return response.takeBody();
     }
-    const auth_header = try alloc.print("Bearer {s}", .{access_token});
+    const auth_header = try secret.allocPrint(alloc, "Bearer {s}", .{access_token});
     defer secret.zeroAndFree(alloc, auth_header);
 
     const request: oauth_transport.Request = .{
@@ -2372,17 +2374,23 @@ fn fetchTeamsPage(
     };
     defer response.deinit(alloc);
     if (response.disposition != .accepted) return error.TeamRequestFailed;
-    return alloc.dupe(u8, response.body);
+    return response.takeBody();
 }
 
 /// Adds the teams of one `/v2/teams` page to `teams` and returns the
 /// page's `pagination.next` cursor, or null on the last page.
 fn parseTeamsPage(alloc: Allocator, bytes: []const u8, teams: *std.ArrayList(Team)) !?i64 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
-    defer parsed.deinit();
+    // The page can quote the access token, and a JSON escape decodes it
+    // only in the parse, so the parse lives on a scratch arena that is wiped
+    // before it gives its blocks back (R4.8). `dupeTeam` copies every field
+    // a team keeps onto `alloc`, so no team points into the scratch arena.
+    var wiping: secret.Wiping = .init(alloc);
+    var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer scratch.deinit();
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), bytes, .{});
 
-    if (parsed.value != .object) return error.InvalidTeamsResponse;
-    const teams_value = parsed.value.object.get("teams") orelse return error.InvalidTeamsResponse;
+    if (root != .object) return error.InvalidTeamsResponse;
+    const teams_value = root.object.get("teams") orelse return error.InvalidTeamsResponse;
     if (teams_value != .array) return error.InvalidTeamsResponse;
 
     for (teams_value.array.items) |entry| {
@@ -2410,7 +2418,7 @@ fn parseTeamsPage(alloc: Allocator, bytes: []const u8, teams: *std.ArrayList(Tea
             return err;
         };
     }
-    return nextPageCursor(parsed.value.object);
+    return nextPageCursor(root.object);
 }
 
 /// The teams of one page, as a list the caller owns.
@@ -3917,6 +3925,77 @@ test "a team page over the first cap is asked for again with the full cap, and o
     defer huge.caps.deinit(alloc);
     try std.testing.expectError(error.OAuthResponseTooLarge, fetchTeams(alloc, huge.provider(), "token", "https://vercel.test"));
     try std.testing.expectEqual(@as(usize, 2), huge.caps.items.len);
+}
+
+const quoted_team_token = "vca_TEAM_PAGE_TOKEN_MARK";
+
+/// Serves one team page, `body`, to a request that sends `quoted_team_token`.
+const QuotingTeamPageTransport = struct {
+    body: []const u8,
+    served: usize = 0,
+
+    fn provider(self: *QuotingTeamPageTransport) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *QuotingTeamPageTransport = @ptrCast(@alignCast(raw.?));
+        try std.testing.expectEqualStrings("Bearer " ++ quoted_team_token, request.authorization.?);
+        self.served += 1;
+        return .{ .disposition = .accepted, .body = try alloc.dupe(u8, self.body) };
+    }
+};
+
+test "a team page that quotes the access token plain gives back no block that still holds it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_team_token };
+    const alloc = scan.allocator();
+    var transport: QuotingTeamPageTransport = .{ .body = "{\"teams\":[{\"id\":\"team_1\",\"slug\":\"one\",\"name\":\"One\",\"echo\":\"" ++ quoted_team_token ++ "\"}],\"pagination\":{\"next\":null,\"token\":\"" ++ quoted_team_token ++ "\"}}" };
+    var teams = try fetchTeams(alloc, transport.provider(), quoted_team_token, "https://vercel.test");
+    try std.testing.expectEqual(@as(usize, 1), teams.items.len);
+    freeTeams(alloc, &teams);
+    try std.testing.expectEqual(@as(usize, 1), transport.served);
+    try scan.expectWiped();
+}
+
+test "a team page that quotes the access token as a JSON escape gives back no block that still holds it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_team_token };
+    const alloc = scan.allocator();
+    const escaped = "\\u0076" ++ quoted_team_token[1..];
+    var transport: QuotingTeamPageTransport = .{ .body = "{\"teams\":[{\"id\":\"team_1\",\"slug\":\"one\",\"name\":\"One\",\"echo\":\"" ++ escaped ++ "\"},{\"id\":\"" ++ escaped ++ "!\",\"slug\":\"two\"}],\"pagination\":{\"next\":null,\"token\":\"" ++ escaped ++ "\"}}" };
+    var teams = try fetchTeams(alloc, transport.provider(), quoted_team_token, "https://vercel.test");
+    try std.testing.expectEqual(@as(usize, 1), teams.items.len);
+    freeTeams(alloc, &teams);
+    try scan.expectWiped();
+}
+
+test "a team page that fails its parse gives back no block that still holds the access token" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_team_token };
+    const alloc = scan.allocator();
+    const escaped = "\\u0076" ++ quoted_team_token[1..];
+    var transport: QuotingTeamPageTransport = .{ .body = "{\"error\":\"" ++ escaped ++ "\",\"teams\":[{\"id\":\"team_1\"," };
+    try std.testing.expectError(error.UnexpectedEndOfInput, fetchTeams(alloc, transport.provider(), quoted_team_token, "https://vercel.test"));
+    try scan.expectWiped();
+}
+
+test "a team page's kept fields stay readable after the page and its parse are wiped, escaped or plain" {
+    const alloc = std.testing.allocator;
+    var transport: QuotingTeamPageTransport = .{ .body =
+        \\{"teams":[
+        \\{"id":"team_plain","slug":"plain","name":"Plain Team","limited":true,"limitedBy":["scope"]},
+        \\{"id":"team_\u0045sc","slug":"\u0065sc-slug","name":"Caf\u00e9 \u0054eam","saml":{"enforced":true}}
+        \\],"pagination":{"next":null}}
+    };
+    var teams = try fetchTeams(alloc, transport.provider(), quoted_team_token, "https://vercel.test");
+    defer freeTeams(alloc, &teams);
+    try std.testing.expectEqual(@as(usize, 2), teams.items.len);
+    try std.testing.expectEqualStrings("team_plain", teams.items[0].id);
+    try std.testing.expectEqualStrings("plain", teams.items[0].slug);
+    try std.testing.expectEqualStrings("Plain Team", teams.items[0].name);
+    try std.testing.expectEqualDeep(team_readiness.Listed{ .limited = true, .limited_by = .{ .scope = true } }, teams.items[0].listed);
+    try std.testing.expectEqualStrings("team_Esc", teams.items[1].id);
+    try std.testing.expectEqualStrings("esc-slug", teams.items[1].slug);
+    try std.testing.expectEqualStrings("Café Team", teams.items[1].name);
+    try std.testing.expectEqualDeep(team_readiness.Listed{ .saml_enforced = true }, teams.items[1].listed);
 }
 
 /// Serves a team sign-in's requests: the team list, the issuer metadata,

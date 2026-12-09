@@ -17,6 +17,8 @@
 \*     removed and the saved login is still its own.
 \*   - PickUp: a process that needs a login takes the saved one, unless it
 \*     already had or tried it.
+\*     One that still holds its own (a step-up) and finds no saved login
+\*     at all signs out, as a refresh does (PickUpGone).
 \*   - Logout: a sign-out on purpose removes the saved login, whoever saved
 \*     it. Where the server takes revocations (Revocation) it revokes what the
 \*     process holds, and the saved login too when another process saved a
@@ -32,11 +34,12 @@
 \*     logged out: it signs out too, rather than saving its refresh back.
 \*     With SaveFaults the save of what it got may fail: it keeps using it,
 \*     and the saved login it had stays its own.
-\*   - The record of a dropped login (`dropped`): a drop that leaves no login
-\*     saved records why, in the same step, under the store's lock; a save
-\*     (sign-in or refresh) and a logout clear it in theirs. Other processes
-\*     and the next run read it to say why the server needs a login, so it
-\*     must never outlive a login saved since (DroppedOnlyWhileNoLogin).
+\*   - The record of a dropped login (`dropped`): a drop that removes the
+\*     process's own saved login records why, in the same step, under the
+\*     store's lock; a save (sign-in or refresh) and a logout clear it in
+\*     theirs. Other processes and the next run read it to say why the server
+\*     needs a login, so it must never outlive a login saved since
+\*     (DroppedOnlyWhileNoLogin), nor follow a logout (LogoutLeavesNoRecord).
 EXTENDS Naturals
 
 CONSTANTS
@@ -118,8 +121,9 @@ Drop(p) ==
     /\ needs' = [needs EXCEPT ![p] = TRUE]
     /\ unsaved' = [unsaved EXCEPT ![p] = FALSE]
     /\ store' = IF store = tried[p] THEN 0 ELSE store
-    \* removeIfSame records why when no login is saved after it.
-    /\ dropped' = (dropped \/ store' = 0)
+    \* removeIfSame records why only when it removed p's own saved login; a
+    \* login gone already, as after a logout, records nothing.
+    /\ dropped' = (dropped \/ (store # 0 /\ store = tried[p]))
     /\ erased' = (erased \/ (store > tried[p] /\ store' = 0))
     /\ stale' = (stale \/ (store' # 0 /\ store' < held[p] /\ store' \in dead /\ chain[store'] = chain[held[p]]))
 
@@ -213,6 +217,15 @@ SignOutToo(p) ==
     /\ UNCHANGED <<store, next, chain, out, dropped>>
     /\ UNCHANGED ghosts
 
+\* p needs a login but still holds its own, after a step-up, and no login is
+\* saved where it had one: another process logged out of it or dropped it. p
+\* signs out too, as Refresh does (`pickUpLogin`, `lostHeldLogin`).
+PickUpGone(p) ==
+    /\ needs[p]
+    /\ held[p] # 0
+    /\ EndedElsewhere(p)
+    /\ SignOutToo(p)
+
 \* Under the login's refresh lock: a newer saved login if there is one; none
 \* where p had one, and p signs out; else a refresh.
 Refresh(p) ==
@@ -226,7 +239,7 @@ Idle == UNCHANGED vars
 
 Next ==
     \/ \E p \in Procs :
-        SignIn(p) \/ Refused(p) \/ NeedsScope(p) \/ PickUp(p) \/ Logout(p) \/ Refresh(p)
+        SignIn(p) \/ Refused(p) \/ NeedsScope(p) \/ PickUp(p) \/ PickUpGone(p) \/ Logout(p) \/ Refresh(p)
     \/ Idle
 
 Spec == Init /\ [][Next]_vars
@@ -260,4 +273,8 @@ LogoutRevokesSaved == ~leftValid
 \* The record of why a login was dropped exists only while no login is saved,
 \* so no surface says a saved login is gone.
 DroppedOnlyWhileNoLogin == dropped => store = 0
+
+\* A logout is a logout: no refused refresh of a login it removed records a
+\* drop, until someone signs in again (`credentials.zig` removeIfSame).
+LogoutLeavesNoRecord == out => ~dropped
 ====

@@ -1,5 +1,5 @@
-//! Messages about settings keys fx doesn't know, shared by `fx doctor` and
-//! `fx config`.
+//! Messages about settings keys fx doesn't know or reads under an older name,
+//! shared by `fx doctor` and `fx config`.
 
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
@@ -29,6 +29,45 @@ pub fn formatUnknownSetting(alloc: Allocator, key: settings_keys.UnknownKey, dis
     try writeWorkspace(writer, key.workspace);
     try writeSuggestion(writer, key.parent, closest(key.name, key.known));
     return out.toOwnedSlice();
+}
+
+/// `fx reads statusLine in ~/.fx/settings.json as status_line and renames it
+/// at its next save`, with `; status_line wins where both set a value` when
+/// the current name is set too. Caller owns the result.
+pub fn formatOlderName(alloc: Allocator, older: settings_keys.OlderName, display_path: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const writer = &out.writer;
+    try fmt_rt.print(writer, "fx reads {s} in {s}", .{ older.older, display_path });
+    try writeWorkspace(writer, older.workspace);
+    try fmt_rt.print(writer, " as {s} and renames it at its next save", .{older.current});
+    if (older.both()) try fmt_rt.print(writer, "; {s} wins where both set a value", .{older.current});
+    return out.toOwnedSlice();
+}
+
+/// `statusLine.context in ~/.fx/settings.json is text, not true or false; fx
+/// ignores it and drops it at its next save`, for a bad switch in a group
+/// saved under its older name. Caller owns the result.
+pub fn formatBadOlderSwitch(alloc: Allocator, older: settings_keys.OlderName, child: []const u8, value: std.json.Value, display_path: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const writer = &out.writer;
+    try writeDotted(writer, older.older, child);
+    try fmt_rt.print(writer, " in {s}", .{display_path});
+    try writeWorkspace(writer, older.workspace);
+    try fmt_rt.print(writer, " is {s}, not true or false; fx ignores it and drops it at its next save", .{jsonKindText(value)});
+    return out.toOwnedSlice();
+}
+
+fn jsonKindText(value: std.json.Value) []const u8 {
+    return switch (value) {
+        .null => "null",
+        .bool => "true or false",
+        .integer, .float, .number_string => "a number",
+        .string => "text",
+        .array => "a list",
+        .object => "an object",
+    };
 }
 
 /// `permission_mode yolo in ~/.fx/settings.json is an older name for
@@ -104,12 +143,32 @@ test "a saved yolo names full-access as its current name, with no release" {
     try std.testing.expectEqualStrings("permission_mode yolo in ~/.fx/settings.json for workspace /w is an older name for full-access; set permission_mode to full-access", yolo);
 }
 
+test "a setting under its older name says fx reads it as the current one and renames it" {
+    const alloc = std.testing.allocator;
+    const alone = try formatOlderName(alloc, .{ .older = "statusLine", .current = "status_line" }, "~/.fx/settings.json");
+    defer alloc.free(alone);
+    try std.testing.expectEqualStrings("fx reads statusLine in ~/.fx/settings.json as status_line and renames it at its next save", alone);
+    const both = try formatOlderName(alloc, .{ .older = "notifications", .current = "sound", .shadow = .empty, .workspace = "/w" }, "~/.fx/settings.json");
+    defer alloc.free(both);
+    try std.testing.expectEqualStrings("fx reads notifications in ~/.fx/settings.json for workspace /w as sound and renames it at its next save; sound wins where both set a value", both);
+}
+
+test "a bad switch under an older name names its path, its type, and what fx does" {
+    const alloc = std.testing.allocator;
+    const top = try formatBadOlderSwitch(alloc, .{ .older = "statusLine", .current = "status_line" }, "context", .{ .integer = 1 }, "~/.fx/settings.json");
+    defer alloc.free(top);
+    try std.testing.expectEqualStrings("statusLine.context in ~/.fx/settings.json is a number, not true or false; fx ignores it and drops it at its next save", top);
+    const workspace = try formatBadOlderSwitch(alloc, .{ .older = "notifications", .current = "sound", .workspace = "/w" }, "max", .{ .string = "yes" }, "~/.fx/settings.json");
+    defer alloc.free(workspace);
+    try std.testing.expectEqualStrings("notifications.max in ~/.fx/settings.json for workspace /w is text, not true or false; fx ignores it and drops it at its next save", workspace);
+}
+
 test "a mistyped key on the command line gets the closest known key" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { path: []const u8, expected: []const u8 }{
         .{ .path = "fast_mdoe", .expected = "unknown setting fast_mdoe (did you mean fast_mode?)" },
         .{ .path = "status_line.sesion", .expected = "unknown setting status_line.sesion (did you mean status_line.session?)" },
-        .{ .path = "statusLine.sesion", .expected = "unknown setting statusLine (did you mean status_line?)" },
+        .{ .path = "statusLine.sesion", .expected = "unknown setting status_line.sesion (did you mean status_line.session?)" },
         .{ .path = "fast_mode.on", .expected = "unknown setting fast_mode.on" },
     };
     for (cases) |case| {

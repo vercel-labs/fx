@@ -2560,7 +2560,7 @@ tmuxTest(
         const status = await runFx(["status", "--json"], { env });
         expect(status.code).toBe(0);
         expect(JSON.parse(status.stdout).auth_help).toContain("Saved credential storage is unavailable");
-        const doctor = await runFx(["doctor", "--json"], { env });
+        const doctor = await runFx(["doctor", "auth", "--json"], { env });
         expect(doctor.timedOut).toBe(false);
         expect(doctor.stdout).toContain("Saved credential storage is unavailable");
         const ask = await runFx(["ask", "--json", "--no-save", "do not use another account"], { env });
@@ -6265,6 +6265,50 @@ profileStoredKeyTmuxTest(
 );
 
 tmuxTest(
+  "stored-key setup saves to profile file and persists when FX_DISABLE_KEYCHAIN=1",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-stored-key-disable-kc-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const sentinel = "fxsentinel-k1-tui-e2e-key";
+    gateway = startFakeGateway([fakeGatewayFinalText(STORED_RESPONSE)]);
+
+    session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+      FX_DISABLE_KEYCHAIN: "1",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
+
+    await session.sendText("/provider vercel api-key new");
+    await session.waitForText("Paste or type a key", TIMEOUT);
+    await session.sendLiteralText(sentinel);
+    await session.sendKeys("Enter");
+    await session.waitForText("Saved the API key to profile file and made it active", TIMEOUT);
+    await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "stored API key (profile file)");
+    expect(savedCredentialSource(home)).toBe("stored_key");
+
+    const keyPath = join(home, ".fx", "api-key");
+    expect(readFileSync(keyPath, "utf8")).toBe(sentinel);
+    expect(statSync(keyPath).mode & 0o777).toBe(0o600);
+
+    await session.kill();
+    session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+      FX_DISABLE_KEYCHAIN: "1",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "stored API key (profile file)");
+    await session.sendText("use the stored key with keychain disabled");
+    await session.waitForText(STORED_RESPONSE, TIMEOUT);
+    expect(gateway.requests[0].headers.get("authorization")).toBe(`Bearer ${sentinel}`);
+
+    const output = await session.captureFullScrollback();
+    expect(output).not.toContain(sentinel);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "direct login persists ahead of the environment until the env key is selected",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-direct-login-preference-"));
@@ -6388,6 +6432,68 @@ tmuxTest(
     expect(gateway.requests[0].headers.get("authorization")).toBe(`Bearer ${LOGIN_TOKEN}`);
 
     expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
+  "a prompt sent while a team switch prepares says it waits for the team switch, then goes on the new team",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-team-switch-wait-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    // The launch's model list and the team pick's check come at once; the
+    // list the team switch prepares waits, so its preparation is still
+    // running when the prompt is sent.
+    let modelCalls = 0;
+    let holdFromCall = Number.POSITIVE_INFINITY;
+    let releaseTeamModels!: () => void;
+    const teamModels = new Promise<void>((resolve) => { releaseTeamModels = resolve; });
+    gateway = startFakeGateway([fakeGatewayFinalText(LOGIN_RESPONSE)], {
+      models: async () => {
+        modelCalls += 1;
+        if (modelCalls >= holdFromCall) await teamModels;
+        return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+      },
+    });
+    oauth = startFakeOAuth(
+      ACQUIRED_LOGIN_TOKEN,
+      undefined,
+      3600,
+      Number.POSITIVE_INFINITY,
+      { teams: [{ id: "team_123", slug: "vercel-labs", name: "Vercel Labs" }] },
+    );
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl);
+    try {
+      session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+      await session.waitForComposer(TIMEOUT);
+      await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
+      // The next call is the team pick's check, and the one after it the
+      // preparation's.
+      holdFromCall = modelCalls + 2;
+
+      await openProviderPicker(session);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText("vercel-labs", TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForPane(() => modelCalls >= holdFromCall, TIMEOUT);
+
+      await session.sendText("send this on the new team");
+      const waiting = await session.waitForPane((pane) => /Switching team \(\d+s\)/.test(pane), TIMEOUT);
+      expect(waiting).not.toContain("Switching provider");
+      expect(gateway.requests).toHaveLength(0);
+
+      releaseTeamModels();
+      await session.waitForText("Changed Vercel team to Vercel Labs", TIMEOUT);
+      await session.waitForText(LOGIN_RESPONSE, TIMEOUT);
+      expect(gateway.requests).toHaveLength(1);
+      expect(gateway.requests[0].headers.get("authorization")).toBe(`Bearer ${LOGIN_TOKEN}`);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      releaseTeamModels();
+    }
   },
   60_000,
 );

@@ -9552,7 +9552,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           expect(approval).toContain("Allow once");
           expect(approval).toContain("Allow this MCP tool for this session");
           expect(approval).toContain("Deny");
-          expect(approval).toContain(dynamicToolName);
+          // The approval names the tool by its server and name, not its alias.
+          expect(approval).toContain("Fixture to echo · Arguments for this request");
+          expect(approval).not.toContain(dynamicToolName);
           expect(approval).toContain(`{"text":"${argumentSentinel}"}`);
           expect(existsSync(fixture.callStartedPath)).toBe(false);
 
@@ -9655,7 +9657,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         "Allow this MCP tool call?",
         TIMEOUT,
       );
-      expect(approval).toContain(dynamicToolName);
+      expect(approval).toContain("Fixture to echo · ");
+      expect(approval).not.toContain(dynamicToolName);
       expect(approval).toContain("FXC194_OVER");
       expect(approval).toContain("…");
       expect(approval).not.toContain(argumentTail);

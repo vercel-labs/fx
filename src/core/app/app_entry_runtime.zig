@@ -1,5 +1,6 @@
 const std = @import("std");
 const profile_paths = @import("../shared/profile_paths.zig");
+const doctor_areas = @import("../cli/doctor_areas.zig");
 const agents = @import("../agents/agents.zig");
 const builtin = @import("builtin");
 const app_process_runtime = @import("app_process_runtime.zig");
@@ -18,6 +19,7 @@ const provider_set = @import("../gateway/provider_set.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const crash_panic = @import("crash_panic.zig");
 const trace_report = @import("trace_report.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
@@ -263,6 +265,18 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             writeStderr(deps, recordingStartMessage(err));
             return .{ .exit = 1 };
         },
+        error.ControlKeyUnreadable, error.ControlKeyInvalid => {
+            writeStderr(deps, "fx: --control-key-fd must give 64 hex digits and then end; fx reads it once at startup\n");
+            return .{ .exit = 2 };
+        },
+        error.ControlProtectFailed => {
+            writeStderr(deps, "fx: --control-dir could not stop other processes from reading fx's memory, so control is not started\n");
+            return .{ .exit = 1 };
+        },
+        error.ControlDirUnsafe => {
+            writeStderr(deps, "fx: --control-dir needs a folder path other than /\n");
+            return .{ .exit = 2 };
+        },
         error.NoRememberedSession => {
             writeStderr(deps, "fx: no remembered session for this workspace; choose one with fx -r or fx --resume <id>\n");
             return .{ .exit = 1 };
@@ -278,7 +292,7 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
         error.NoReadableSessions => {
             // The unreadable sessions can belong to any workspace, so only
             // the absence of a readable one is tied to this workspace.
-            writeStderr(deps, "fx: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `fx doctor` for recovery guidance.\n");
+            writeStderr(deps, "fx: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance.\n");
             return .{ .exit = 1 };
         },
         error.SessionNotFound => {
@@ -296,7 +310,7 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
         error.SessionAuthorityBoundaryUnavailable,
         error.SessionCommitBoundaryUnavailable,
         => {
-            writeStderr(deps, "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor` to identify the affected session\n");
+            writeStderr(deps, "fx: a saved session has an unfinished update that could not be recovered; run `" ++ doctor_areas.Area.command(.sessions) ++ "` to identify the affected session\n");
             return .{ .exit = 1 };
         },
         error.OneOffSessionNotResumable => {
@@ -308,7 +322,7 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
                 const message = alloc.print("fx: this session can't be converted (InvalidSessionFormat): {s}\n", .{reason}) catch null;
                 defer if (message) |text| alloc.free(text);
                 writeStderr(deps, message orelse "fx: this session can't be converted (InvalidSessionFormat)\n");
-            } else writeStderr(deps, "fx: saved session is unreadable. Run `fx doctor`; if it is recoverable, use `fx session recover <id>`.\n");
+            } else writeStderr(deps, "fx: saved session is unreadable. Run `" ++ doctor_areas.Area.command(.sessions) ++ "`; if it is recoverable, use `fx session recover <id>`.\n");
             return .{ .exit = 1 };
         },
         error.UnsupportedSessionSchema => {
@@ -426,18 +440,30 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.takeUpgradeRelaunchRequest()
     else
         null;
-    // A quit the user chose removes the terminal's resume record. An upgrade
-    // relaunch keeps it, since the process and its pid continue. A hang-up or a
-    // signal never reaches this line.
+    var folder_relaunch: ?app_session_runtime.FolderRelaunch = if (comptime cooperative)
+        null
+    else if (comptime @hasDecl(App, "takeSessionFolderRelaunch"))
+        app.takeSessionFolderRelaunch()
+    else
+        null;
+    defer if (folder_relaunch) |*relaunch| relaunch.deinit(alloc);
+    const relaunches = relaunch_request != null or folder_relaunch != null;
+    // A quit the user chose removes the terminal's resume record. A relaunch
+    // keeps it, since the process and its pid continue. A hang-up or a signal
+    // never reaches this line.
     if (!cooperative and relaunch_request == null) {
         debug_trace.logf("shutdown", "stage_begin name=exit_records_clear", .{});
-        if (comptime @hasDecl(App, "clearProgramResume")) app.clearProgramResume();
-        // The same quit leaves no monitors to restart. An upgrade relaunch and a
-        // crash keep the record, so the resumed session can tell the agent.
+        if (comptime @hasDecl(App, "clearProgramResume")) {
+            if (folder_relaunch == null) app.clearProgramResume();
+        }
+        // The same quit leaves no monitors to restart, and so does a restart
+        // into another session's folder, which leaves this session as a quit
+        // does. An upgrade relaunch and a crash keep the record, so the
+        // resumed session can tell the agent.
         if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
     }
     var graceful_exit_sigint_guard = GracefulExitSigintGuard.install(
-        !cooperative and relaunch_request == null,
+        !cooperative and !relaunches,
     );
     defer graceful_exit_sigint_guard.deinit();
     app_needs_deinit = false;
@@ -489,9 +515,19 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         } else {
             writeStderr(
                 deps,
-                "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `fx doctor`.\n",
+                "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `" ++ doctor_areas.Area.command(.sessions) ++ "`.\n",
             );
         }
+        return .{ .exit = 1 };
+    }
+    if (folder_relaunch) |*relaunch| {
+        // The restart opens another session, so the resume command for this
+        // one is not shown; it is saved, and the picker lists it.
+        if (handoff_value) |value| {
+            var handoff = value;
+            handoff.deinit(alloc);
+        }
+        relaunchInSessionFolder(App, alloc, deps, relaunch);
         return .{ .exit = 1 };
     }
     if (handoff_value) |value| {
@@ -573,6 +609,49 @@ fn replaceProcessDefault(
     return std.process.replace(zio, options);
 }
 
+/// Starts fx again as `fx <launch flags> --resume <id>` in the session's
+/// folder, which the picker's folder question chose (D112). The launch then
+/// reads that folder's settings, instructions, skills, hooks, and MCP
+/// servers, as any launch there does, but keeps this launch's flags and the
+/// permission mode in use (`FolderRelaunch.restartArgs`). Returns only when
+/// the start failed, after it says how to resume by hand.
+fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
+    const zio = io_mod.getIo();
+    var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const exe_len = std.process.executablePath(zio, &exe_buf) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    // `std.process.replace` keeps the process folder on Linux whatever its
+    // `cwd` says, so the folder changes here.
+    std.process.setCurrentPath(zio, relaunch.folder()) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    const argv = relaunch.argv(alloc, exe_buf[0..exe_len]) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    defer alloc.free(argv);
+    var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
+        relaunchEnvironWithResumeToken(App, alloc)
+    else
+        null;
+    defer if (relaunch_environ) |*environ| environ.deinit();
+    const err = deps.replace_process(deps.replace_ctx, zio, .{
+        .argv = argv,
+        .environ_map = if (relaunch_environ) |*environ| environ else null,
+    });
+    writeFolderRelaunchFailure(deps, err, relaunch);
+}
+
+fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app_session_runtime.FolderRelaunch) void {
+    debug_trace.logf("session", "event=folder_relaunch_failed err={s}", .{@errorName(err)});
+    var buffer: [std.Io.Dir.max_path_bytes + 512]u8 = undefined;
+    var words: [128]u8 = undefined;
+    const message = std.mem.print(
+        &buffer,
+        "fx: couldn't start again in {f}: {s}\nResume the session from that folder with:\nfx --resume {s}\n",
+        .{
+            text_utils.terminalSafe(relaunch.folder()),
+            types.plainErrorText(@errorName(err), &words),
+            relaunch.sessionId(),
+        },
+    ) catch "fx: couldn't start again in the session's folder; run `fx --resume` there.\n";
+    writeStderr(deps, message);
+}
+
 fn writeUpgradeRelaunchFailure(
     deps: RunDeps,
     err: std.process.ReplaceError,
@@ -585,7 +664,7 @@ fn writeUpgradeRelaunchFailure(
         &buffer,
         "fx: update installed, but relaunch failed: {s}\nResume this session with:\nfx --resume {s}\n",
         .{ types.plainErrorText(@errorName(err), &words), session_id },
-    ) catch "fx: update installed, but relaunch failed; run `fx doctor`.\n";
+    ) catch "fx: update installed, but relaunch failed; run `" ++ doctor_areas.Area.command(.install) ++ "`.\n";
     writeStderr(deps, message);
 }
 
@@ -1236,6 +1315,8 @@ const TestApp = struct {
         if (self.terminal_released) return;
         self.terminal_released = true;
         appendTestEvent("terminal-release");
+        // A test that traces the shutdown reads where in the trace the release ran (`expectReleaseNamedFirst`).
+        debug_trace.logf("shutdown", "{s}", .{test_terminal_released_marker});
     }
 
     fn startResumedSessionWarmup(_: *TestApp) void {
@@ -1508,7 +1589,7 @@ test "app entry falls back to doctor hint when relaunch failure message overflow
     writeUpgradeRelaunchFailure(capture.deps(), error.InvalidExe, &long_id);
 
     try std.testing.expectEqualStrings(
-        "fx: update installed, but relaunch failed; run `fx doctor`.\n",
+        "fx: update installed, but relaunch failed; run `fx doctor install`.\n",
         capture.stderr.written(),
     );
 }
@@ -1699,7 +1780,7 @@ test "app entry never relaunches without a validated handoff" {
         "no validated resume handoff",
     ) != null);
     try std.testing.expectEqualStrings(
-        "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `fx doctor`.\n",
+        "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `fx doctor sessions`.\n",
         capture.stderr.written(),
     );
 }
@@ -1841,6 +1922,16 @@ test "app entry releases terminal before reporting worker start errors" {
 }
 
 const terminal_release_line = "[shutdown] stage_begin name=terminal_release";
+const test_terminal_released_marker = "test_terminal_released";
+
+/// Checks that `text`, a shutdown trace, names the terminal release once, and before the release ran.
+fn expectReleaseNamedFirst(text: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, terminal_release_line));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, test_terminal_released_marker));
+    const begin = std.mem.find(u8, text, terminal_release_line).?;
+    const released = std.mem.find(u8, text, test_terminal_released_marker).?;
+    try std.testing.expect(begin < released);
+}
 
 test "a worker start failure names the terminal release before it gives the terminal back" {
     const alloc = std.testing.allocator;
@@ -1854,7 +1945,7 @@ test "a worker start failure names the terminal release before it gives the term
 
     const text = try trace.read(alloc);
     defer alloc.free(text);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, terminal_release_line));
+    try expectReleaseNamedFirst(text);
 }
 
 test "a run error and a hang-up name the terminal release before they give the terminal back" {
@@ -1866,13 +1957,16 @@ test "a run error and a hang-up name the terminal release before they give the t
         defer capture.deinit();
         capture.run_error = run_error;
 
-        _ = runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()) catch |err| {
-            try std.testing.expectEqual(error.TestRunFailed, err);
-        };
+        if (run_error == error.TestRunFailed) {
+            try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+        } else {
+            // A hang-up ends the run as a normal return.
+            try std.testing.expectEqual(RunOutcome.returned, try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+        }
 
         const text = try trace.read(alloc);
         defer alloc.free(text);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, terminal_release_line));
+        try expectReleaseNamedFirst(text);
     }
 }
 
@@ -2282,7 +2376,7 @@ test "app entry maps missing saved sessions to exit one" {
         .{ .err = error.SessionNotFound, .stderr = "fx: saved session not found.\n" },
         .{
             .err = error.NoReadableSessions,
-            .stderr = "fx: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `fx doctor` for recovery guidance.\n",
+            .stderr = "fx: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `fx doctor sessions` for recovery guidance.\n",
         },
     }) |case| {
         var capture = TestCapture.init(.{ .interactive = .{} });
@@ -2311,11 +2405,11 @@ test "app entry maps unavailable session state to one expected startup failure" 
         },
         .{
             .init_error = error.SessionAuthorityBoundaryUnavailable,
-            .message = "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor` to identify the affected session\n",
+            .message = "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor sessions` to identify the affected session\n",
         },
         .{
             .init_error = error.SessionCommitBoundaryUnavailable,
-            .message = "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor` to identify the affected session\n",
+            .message = "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor sessions` to identify the affected session\n",
         },
         .{
             .init_error = error.OneOffSessionNotResumable,

@@ -291,8 +291,8 @@ pub const ActiveSessionState = struct {
     account_id: ?[]const u8 = null,
     agent_step_limit: usize,
     /// The settings this session's turns run with: the server's, with the
-    /// session's own speeds, effort, and folder limits. Its lists borrow the
-    /// server's, which outlive every session.
+    /// session's own speeds and effort. Its lists borrow the server's, which
+    /// outlive every session.
     turn_settings: AgentTurnSettings,
     permission_mode: types.PermissionMode,
     permission_rules: types.PermissionRuleSet,
@@ -422,10 +422,6 @@ pub const ServerState = struct {
     selected_model: []u8 = &.{},
     provider: model_provider.ProviderId = .gateway,
     configured_model: []u8 = &.{},
-    /// Startup's choice of a model for each provider, for a session that
-    /// saved no model (`settingsModelFor`). Owns its lists.
-    settings_models: @import("../core/config/model_preferences.zig").Preferences = .{},
-    settings_default_model: []const u8 = "",
     process_model_override: bool = false,
     /// The provider and model a new session keeps, from the settings and
     /// fx's default alone, never the environment's (`StartupState.seed_model`).
@@ -591,7 +587,6 @@ pub const ServerState = struct {
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
         if (self.seed_model.len > 0) self.alloc.free(self.seed_model);
-        self.settings_models.deinit(self.alloc);
         self.turn_settings.deinit(self.alloc);
         self.permission_rules.deinit(self.alloc);
         if (!self.cfg.minimalKernel()) self.skills.deinit(self.alloc);
@@ -3123,6 +3118,19 @@ fn handleKernelSteer(
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
+/// Records that the input a prompt carried never ran, for a prompt that ends
+/// before its turn starts.
+fn withdrawUnstartedInput(state: *ServerState, input_id: ?u64) void {
+    const id = input_id orelse return;
+    const active_session = if (state.active_session) |*session| session else return;
+    if (!active_session.sink.keeps(.inputs)) return;
+    active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer active_session.session_write_mutex.unlock(io_mod.getIo());
+    active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
+        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
+    };
+}
+
 fn startPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
     return startPromptWithInputId(state, alloc, msg, null);
 }
@@ -3134,22 +3142,27 @@ fn startPromptWithInputId(
     v2_input_id: ?u64,
 ) !void {
     var unused_v2_input_id = v2_input_id;
-    errdefer if (unused_v2_input_id) |id| {
-        if (state.active_session) |*active_session| {
-            if (active_session.sink.keeps(.inputs)) {
-                active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
-                defer active_session.session_write_mutex.unlock(io_mod.getIo());
-                active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
-                };
-            }
-        }
-    };
+    errdefer withdrawUnstartedInput(state, unused_v2_input_id);
     if (!try requireActiveSessionTarget(state, alloc, msg)) return;
     try awaitSkills(state);
     // The turn reads the server's catalog, which the setup reply did not
     // wait for. Once the turn runs, the reader leaves the catalog alone.
-    catalog_update.beforePrompt(state, alloc);
+    catalog_update.beforePrompt(state, alloc) catch |err| switch (err) {
+        // EOF, a `session/cancel` of the session or a `$/cancel_request` of
+        // the prompt ended the wait (`input_watch`). The turn never starts,
+        // so no model request goes out after the cancel, and EOF finds no
+        // turn running. The prompt ends cancelled, as a cancelled turn does.
+        error.Cancelled => {
+            debug_trace.logf("acp", "event=prompt_cancelled_before_turn reason=catalog_wait_ended", .{});
+            withdrawUnstartedInput(state, unused_v2_input_id);
+            // A failed write below must not withdraw it a second time.
+            unused_v2_input_id = null;
+            var response: std.Io.Writer.Allocating = .init(alloc);
+            defer response.deinit();
+            try acp_types.writePromptResponseWithUsage(&response.writer, .cancelled, .{}, .of(state.cfg.minimalKernel()));
+            return state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
+        },
+    };
     const session = if (state.active_session) |*active| active else unreachable;
     const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
     const active = try alloc.create(ActivePrompt);
@@ -4223,10 +4236,6 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.seed_model = &.{};
     state.seed_model = try alloc.dupe(u8, startup.seed_model);
     state.seed_provider = startup.seed_provider;
-    state.settings_models.deinit(state.alloc);
-    state.settings_models = startup.settings_models;
-    startup.settings_models = .{};
-    state.settings_default_model = startup.default_model;
 
     if (state.cfg.auth_mode == .host_managed or hostManagesRoute(state.cfg, state.provider)) {
         // No session exists before `initialize` succeeds, so nothing borrows
@@ -4490,10 +4499,33 @@ fn inputWatch(state: *const ServerState) input_watch.Watch {
     return .{ .alloc = state.alloc, .reader = state.input_reader, .request = state.handled_request };
 }
 
+/// The person's settings files as they are now, with the workspace's. Caller
+/// owns them.
+fn loadMergedSettings(state: *const ServerState, alloc: Allocator) !config_runtime.Settings {
+    if (state.cfg.home_override) |home| return config_runtime.loadMergedSettingsFromHome(alloc, home, state.workspace_root);
+    return config_runtime.loadMergedSettings(alloc, state.workspace_root);
+}
+
 /// The model a session on `provider` takes when no flag or environment value
-/// names one, as a new session does (`config_runtime.settingsModelFor`).
-pub fn settingsModelFor(state: *const ServerState, provider: model_provider.ProviderId) config_runtime.ModelSelectionError![]const u8 {
-    return config_runtime.settingsModelFor(state.settings_default_model, &state.settings_models, provider, null);
+/// names one, as a new session does (`config_runtime.settingsModelFor`). It
+/// reads the settings now, not at `initialize`, so a load refused for want of
+/// a model works once the person saves one, as the refusal says. A libfx host
+/// reads no settings files and takes fx's own models. Caller owns it.
+pub fn settingsModelFor(state: *const ServerState, alloc: Allocator, provider: model_provider.ProviderId) ![]u8 {
+    var settings: config_runtime.Settings = if (state.cfg.minimalKernel()) .{} else try loadMergedSettings(state, alloc);
+    defer settings.deinit(alloc);
+    return alloc.dupe(u8, try config_runtime.settingsModelFor(state.cfg.default_model, &settings.models, provider, null));
+}
+
+/// The model a loaded session runs in place of the no model it saved
+/// (`session_codec.no_model`): its provider's model from `settingsModelFor`,
+/// or the not-selected error. Null when the session saved a model, or when
+/// the run's `--model`, `--provider`, FX_MODEL or FX_PROVIDER decides, as each
+/// does for any session. Caller owns it.
+pub fn resumeModel(state: *const ServerState, alloc: Allocator, preferences: session_codec.DurableSessionPreferences) !?[]u8 {
+    if (state.process_model_override or state.process_provider_override) return null;
+    if (!session_codec.isNoModel(preferences.model)) return null;
+    return try settingsModelFor(state, alloc, preferences.provider);
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
@@ -5222,10 +5254,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .message = "Provider returned no supported models",
                 });
             }
-            var settings = if (state.cfg.home_override) |home|
-                try config_runtime.loadMergedSettingsFromHome(alloc, home, state.workspace_root)
-            else
-                try config_runtime.loadMergedSettings(alloc, state.workspace_root);
+            var settings = try loadMergedSettings(state, alloc);
             defer settings.deinit(alloc);
             const saved_model = settings.models.get(target);
             var selected_model = if (target == .configured)
@@ -5370,7 +5399,7 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
 /// yet, such as a `session/set_config_option` that checks its change against
 /// the catalog: EOF or a cancel of the request returns `error.Cancelled`, and
 /// the request is answered as cancelled.
-fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void {
+pub fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     if (state.cfg.minimalKernel()) return;
     // Not the session's own cancel flag: restoring the same session can leave
@@ -5398,6 +5427,16 @@ fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void
             return error.Cancelled;
         },
     };
+    // The load can end just after the watch saw EOF or a cancel of the
+    // request, and then the wait ends as if the load ended first. The catalog
+    // is kept, but the request is still cancelled. The watch stops before the
+    // check, so a cancel it reads up to then is not missed
+    // (`tests/tla/acp_eof/CatalogUpdate.tla` `NoTurnAfterWaitEnded`).
+    watch.stop();
+    if (watch.cancelled.load(.seq_cst)) {
+        debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s} after=load_ended", .{request.session_id});
+        return error.Cancelled;
+    }
 }
 
 /// The active session's catalog request: its provider's catalog and its

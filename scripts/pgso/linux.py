@@ -24,7 +24,17 @@ import shlex
 from collections.abc import Mapping, Sequence
 from typing import ClassVar
 
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import (
+    PgsoError,
+    checked_is_file,
+    path_error,
+    read_sha256,
+    read_text,
+    resolved,
+    sha256_file,
+    text_lines,
+    write_text,
+)
 from scripts.pgso.pipeline import (
     _OUTLINED_IR_CALL,
     PipelinePaths,
@@ -34,7 +44,7 @@ from scripts.pgso.pipeline import (
     ir_size_argv,
 )
 from scripts.pgso.runner import CommandResult, run_checked
-from scripts.pgso.toolchain import Toolchain, _capture, llvm_profile_runtime
+from scripts.pgso.toolchain import Toolchain, llvm_profile_runtime
 from scripts.zig_imports import display
 
 LIBLLVM_NAME = "libLLVM.so"
@@ -108,15 +118,21 @@ def discover_tools(
     profile_runtime_triple: str,
 ) -> tuple[Tools, pathlib.Path]:
     """LLVM's linker and ELF reader from the configured root, and the profile runtime."""
-    llvm_root = clang.resolve().parent
+    llvm_root = resolved(clang, "LLVM tool").parent
     found: dict[str, pathlib.Path] = {}
     for name in ("ld.lld", "llvm-readelf"):
         candidate = llvm_root / name
-        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+        try:
+            usable = checked_is_file(candidate) and os.access(candidate, os.X_OK)
+        except OSError as error:
+            # A tool that is there and cannot be checked is not a missing one,
+            # as in Toolchain.discover.
+            raise PgsoError(f"could not read LLVM tool: {path_error(candidate, error)}") from error
+        if not usable:
             raise PgsoError(f"missing executable: {name}")
-        resolved = candidate.resolve()
-        if resolved.parent != llvm_root:
-            raise PgsoError(f"LLVM tool escapes configured root: {name}: {resolved}")
+        tool = resolved(candidate, "LLVM tool")
+        if tool.parent != llvm_root:
+            raise PgsoError(f"LLVM tool escapes configured root: {name}: {tool}")
         # Keep the name: `ld.lld` links to `lld`, which picks its linker
         # flavor from the name it was run as.
         found[name] = candidate
@@ -164,15 +180,15 @@ def record_control_build(toolchain: Toolchain, result: CommandResult, paths: Pip
     if argv.count("-o") != 1:
         raise PgsoError("control link must name one output")
     inputs = sorted({item for item in argv[1:] if item.endswith((".o", ".a")) and item != objects[0]})
-    record = {
-        "argv": argv,
-        "zig_object": objects[0],
-        "inputs": {item: sha256_file(pathlib.Path(item)) for item in inputs},
-    }
-    (paths.logs / "control-link.json").write_text(
-        json.dumps(record, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    hashes: dict[str, str] = {}
+    for item in inputs:
+        try:
+            hashes[item] = sha256_file(pathlib.Path(item))
+        except OSError as error:
+            # The same error _control_link gives when it checks the input.
+            raise PgsoError(f"could not read control link input: {display(item)}: {error.strerror or error}") from error
+    record = {"argv": argv, "zig_object": objects[0], "inputs": hashes}
+    write_text(paths.logs / "control-link.json", json.dumps(record, indent=2, sort_keys=True) + "\n", "control link record")
 
 
 def _control_link(paths: PipelinePaths) -> tuple[list[str], str]:
@@ -181,18 +197,17 @@ def _control_link(paths: PipelinePaths) -> tuple[list[str], str]:
         record = json.loads(path.read_text(encoding="utf-8"))
         argv, zig_object, inputs = record["argv"], record["zig_object"], record["inputs"]
     except (OSError, ValueError, KeyError, TypeError) as error:
-        raise PgsoError(f"missing or invalid control link record: {path}") from error
+        raise PgsoError(f"missing or invalid control link record: {display(str(path))}") from error
     for item, digest in inputs.items():
         input_path = pathlib.Path(item)
         try:
-            # Before Python 3.14, is_file() raises PermissionError for a file
-            # in a folder without search permission, and the hash read can
-            # fail too: an error that names the input, not a traceback.
-            changed = not input_path.is_file() or sha256_file(input_path) != digest
+            # An input in a folder without search permission, or one the hash
+            # read fails on, is an error that names it, not a changed input.
+            changed = not checked_is_file(input_path) or sha256_file(input_path) != digest
         except OSError as error:
             raise PgsoError(f"could not read control link input: {display(str(item))}: {error.strerror or error}") from error
         if changed:
-            raise PgsoError(f"control link input changed: {item}")
+            raise PgsoError(f"control link input changed: {display(str(item))}")
     return argv, zig_object
 
 
@@ -383,7 +398,7 @@ def public_api_flags(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, .
         paths.logs / "public-api-symbols.json",
     )
     api = paths.logs / "public-api.txt"
-    api.write_text("".join(f"{name}\n" for name, _ in public), encoding="utf-8")
+    write_text(api, "".join(f"{name}\n" for name, _ in public), "public API list")
     return (f"-internalize-public-api-file={api}",)
 
 
@@ -457,22 +472,21 @@ def append_outlined_helpers(
     helpers = {name for name in functions if _OUTLINED_IR_HELPER.fullmatch(name)}
     calls: dict[str, list[str]] = {}
     current = None
-    with profile_use_ir.open("r", encoding="utf-8") as stream:
-        for line in stream:
-            if line.startswith("define "):
-                name = parse_llvm_function_name(line)
-                current = name if name in functions else None
-                continue
-            if line.rstrip("\n") == "}":
-                current = None
-                continue
-            if current is None:
-                continue
-            for helper in _OUTLINED_IR_CALL.findall(line):
-                if helper in helpers:
-                    targets = calls.setdefault(current, [])
-                    if helper not in targets:
-                        targets.append(helper)
+    for line in text_lines(profile_use_ir, "profile-use IR"):
+        if line.startswith("define "):
+            name = parse_llvm_function_name(line)
+            current = name if name in functions else None
+            continue
+        if line.rstrip("\n") == "}":
+            current = None
+            continue
+        if current is None:
+            continue
+        for helper in _OUTLINED_IR_CALL.findall(line):
+            if helper in helpers:
+                targets = calls.setdefault(current, [])
+                if helper not in targets:
+                    targets.append(helper)
     ranks: dict[str, int] = {}
     for rank, symbol in enumerate(ordered):
         pending = [symbol]
@@ -590,7 +604,7 @@ def link_order_text(paths: PipelinePaths, profile_order: pathlib.Path) -> str:
     profile order leaves them out.
     """
     _require_nonempty_file(paths.startup_order, "startup function order")
-    return paths.startup_order.read_text(encoding="utf-8") + profile_order.read_text(encoding="utf-8")
+    return read_text(paths.startup_order, "startup function order") + read_text(profile_order, "candidate profile order")
 
 
 def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
@@ -618,7 +632,7 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
     ordered, mapping, seen = order_symbols(link_order_text(paths, order_path), functions)
     ordered, helpers = append_outlined_helpers(ordered, functions, paths.profile_use_ir, seen)
     order_file = paths.logs / "candidate-order.txt"
-    order_file.write_text("".join(f"{name}\n" for name in ordered), encoding="utf-8")
+    write_text(order_file, "".join(f"{name}\n" for name in ordered), "candidate order")
 
     link_map = paths.logs / "candidate-link.map"
     argv = relink_argv(
@@ -651,7 +665,7 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
     if result.stdout_truncated:
         raise PgsoError("candidate linker output exceeded the capture limit")
     removed = removed_sections(result.stdout, paths.profile_use_object)
-    map_text = link_map.read_text(encoding="utf-8", errors="replace")
+    map_text = read_text(link_map, "candidate link map", errors="replace")
     unnamed = unnamed_function_sections(map_text, paths.profile_use_object)
     if unnamed:
         raise PgsoError(
@@ -668,13 +682,10 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
         "ordered_in_map": len(ordered) - len(linker_removed),
         "linker_removed_symbols": linker_removed,
         "removed_sections": len(removed),
-        "order_sha256": sha256_file(order_file),
-        "link_map_sha256": sha256_file(link_map),
+        "order_sha256": read_sha256(order_file, "candidate order"),
+        "link_map_sha256": read_sha256(link_map, "candidate link map"),
     }
-    (paths.logs / "candidate-layout.json").write_text(
-        json.dumps(layout, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_text(paths.logs / "candidate-layout.json", json.dumps(layout, indent=2, sort_keys=True) + "\n", "candidate layout")
 
 
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:
@@ -735,6 +746,7 @@ class Platform:
     LIBLLVM_NAME: ClassVar[str] = LIBLLVM_NAME
     CONTROL_BUILD_FLAGS: ClassVar[tuple[str, ...]] = CONTROL_BUILD_FLAGS
     STARTUP_SCENARIOS: ClassVar[tuple[str, ...]] = STARTUP_SCENARIOS
+    STARTUP_EXCLUDE_SCENARIOS: ClassVar[tuple[str, ...]] = STARTUP_SCENARIOS
     ZIG_CC_LINK_FLAGS: ClassVar[tuple[str, ...]] = ZIG_CC_LINK_FLAGS
 
     os_versions = staticmethod(os_versions)

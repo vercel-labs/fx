@@ -42,7 +42,7 @@ const NO_AUTH = {
 
 const serialTest = test.serial;
 
-/** The names of the checks `fx doctor --json` failed, in order. */
+/** The names of the checks `fx doctor --all --json` failed, in order. */
 function failedDoctorChecks(stdout: string): string[] {
   return JSON.parse(stdout).checks
     .filter((check: { status: string }) => check.status === "fail")
@@ -1765,7 +1765,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       expect(inertStatus.code).toBe(0);
       expect(inertStatus.stderr).not.toContain("legacy_workspace_preferences");
       // No credential here, so doctor's auth check fails and nothing else does.
-      const inertDoctor = await runFx(["doctor", "--json"], {
+      const inertDoctor = await runFx(["doctor", "--all", "--json"], {
         cwd: workspaceRoot,
         env: { ...NO_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" },
       });
@@ -1788,7 +1788,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
 
       const oversized = JSON.stringify({ padding: "x".repeat(65 * 1024) }) + "\n";
       writeFileSync(settingsPath, oversized, { mode: 0o600 });
-      const oversizedDoctor = await runFx(["doctor", "--json"], {
+      const oversizedDoctor = await runFx(["doctor", "--all", "--json"], {
         cwd: workspaceRoot,
         env: { ...NO_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" },
       });

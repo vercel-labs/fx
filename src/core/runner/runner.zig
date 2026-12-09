@@ -1,7 +1,6 @@
 //! The sandbox front door: the policy for shell commands, and the reason lines
 //! that say why a run went where it went. Every app imports this file. A remote
 //! run is refused until this build has the sandbox.
-const std = @import("std");
 const policy = @import("policy.zig");
 const decide_module = @import("decide.zig");
 

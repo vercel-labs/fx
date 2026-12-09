@@ -479,6 +479,8 @@ pub fn buildBootstrap(
     // The shell's startup files run before this text, so each value here
     // wins over one they set, and a value fx has none for is unset.
     for (child_env.variables(identity)) |variable| {
+        // fx has no value of its own, so the shell's own stands.
+        if (variable.keep_inherited) continue;
         if (variable.value) |value| {
             try appendExport(&output, alloc, variable.name, value);
         } else {
