@@ -449,6 +449,8 @@ test.skipIf(!tmuxAvailable())("a launch --effort waits for a catalog that is sti
   // The turn waits for the catalog, so no request has gone out.
   await session.waitForPane(() => existsSync(current.trace) && readFileSync(current.trace, "utf8").includes("launch effort catalog wait begin"), 10_000);
   expect(requestEffort(current, "first question")).toEqual([]);
+  // The turn's row says what it waits for.
+  await session.waitForPane((pane) => /^\s*\u2022? ?Loading models \(\d+s\)/m.test(pane), 10_000);
   release();
   await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
   await session.waitForText(unlistedNotice, 5_000);

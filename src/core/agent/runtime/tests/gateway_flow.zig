@@ -15619,6 +15619,46 @@ test "processQueuedPrompt adds no line before the notice when the reply's text e
     }
 }
 
+test "processQueuedPrompt tells the host a cut reply's next answer is new, but not continued text" {
+    const alloc = std.testing.allocator;
+    const dropped_call: FakeCompletion = .{
+        .chunks = &.{"I'll write numbers.txt in a single write_file call."},
+        .content = "I'll write numbers.txt in a single write_file call.",
+        .finish_reason = .length,
+        .usage = .{ .output_tokens = 32_768, .reasoning_tokens = 8_636 },
+    };
+    const cut_text: FakeCompletion = .{
+        .chunks = &.{"The first half of the answer"},
+        .content = "The first half of the answer",
+        .finish_reason = .length,
+    };
+    // A cut reply with nothing to show or run: fx asks the model to act now,
+    // and the answer it was continuing stays open (`tests/tla/agent_runtime/OutputLimit.tla` PartsAfter).
+    const cut_empty: FakeCompletion = .{
+        .finish_reason = .length,
+        .usage = .{ .output_tokens = 32_768, .reasoning_tokens = 32_768 },
+    };
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, answer_break: bool };
+    const cases = [_]Case{
+        .{ .name = "dropped tool call", .answer_break = true, .replies = &.{ dropped_call, .{ .content = "Wrote it in smaller steps." } } },
+        .{ .name = "cut text", .answer_break = false, .replies = &.{ cut_text, .{ .content = ", and the second half." } } },
+        .{ .name = "cut text, then an empty cut", .answer_break = false, .replies = &.{ cut_text, cut_empty, .{ .content = ", and the second half." } } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var gateway = FakeGateway.init(alloc, case.replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(case.replies.len, gateway.request_bodies.items.len);
+        try std.testing.expectEqual(case.answer_break, logIndex(&hooks, "text:answer_break") != null);
+    }
+}
+
 test "processQueuedPrompt starts the notice on a line of its own after text and a cut start of a tool it does not know" {
     const alloc = std.testing.allocator;
     // A name outside the registry, as an MCP tool called by its own name: its

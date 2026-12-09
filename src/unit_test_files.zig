@@ -18,6 +18,7 @@ test {
     _ = @import("acp/sessions.zig");
     _ = @import("acp/tool_call_presentation.zig");
     _ = @import("acp/types.zig");
+    _ = @import("acp/workspace_binding.zig");
     _ = @import("builtins/browser_workspace_tools.zig");
     _ = @import("builtins/commands.zig");
     _ = @import("builtins/context.zig");
@@ -34,6 +35,7 @@ test {
     _ = @import("builtins/skills.zig");
     _ = @import("builtins/tools.zig");
     _ = @import("core/agent/assistant_presentation.zig");
+    _ = @import("core/agent/event_queue.zig");
     _ = @import("core/agent/execution_memory.zig");
     _ = @import("core/agent/presentation/block_render.zig");
     _ = @import("core/agent/presentation/code_highlight.zig");
@@ -116,12 +118,14 @@ test {
     _ = @import("core/app/app_render_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/app/app_theme_runtime.zig");
+    _ = @import("core/app/app_trace_job_runtime.zig");
     _ = @import("core/app/app_upgrade_runtime.zig");
     _ = @import("core/app/app_worker_runtime.zig");
     _ = @import("core/app/app_workspace_runtime.zig");
     _ = @import("core/app/copy_targets.zig");
     _ = @import("core/app/crash_panic.zig");
     _ = @import("core/app/host_record.zig");
+    _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/app/input_approval_runtime.zig");
     _ = @import("core/app/input_completion_runtime.zig");
     _ = @import("core/app/input_interrupt_runtime.zig");
@@ -173,10 +177,10 @@ test {
     _ = @import("core/cli/agent_run_flags.zig");
     _ = @import("core/cli/cli_ask.zig");
     _ = @import("core/cli/cli_config.zig");
-    _ = @import("core/cli/cli_theme.zig");
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/cli/cli_surface.zig");
+    _ = @import("core/cli/cli_theme.zig");
     _ = @import("core/cli/completion.zig");
     _ = @import("core/cli/doctor_areas.zig");
     _ = @import("core/cli/doctor_child_status.zig");
@@ -345,6 +349,7 @@ test {
     _ = @import("core/mcp/tool_names.zig");
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
+    _ = @import("core/mcp/tool_words.zig");
     _ = @import("core/mcp_host/config.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/mcp_host/credentials.zig");
@@ -361,6 +366,7 @@ test {
     _ = @import("core/mcp_host/owner.zig");
     _ = @import("core/mcp_host/owner_client.zig");
     _ = @import("core/mcp_host/owner_core.zig");
+    _ = @import("core/mcp_host/owner_heal.zig");
     _ = @import("core/mcp_host/owner_test_controls.zig");
     _ = @import("core/mcp_host/owner_wire.zig");
     _ = @import("core/mcp_host/runtime.zig");
@@ -609,6 +615,7 @@ test {
     _ = @import("core/terminal/store.zig");
     _ = @import("core/terminal/ui_projection.zig");
     _ = @import("core/themes/catalog.zig");
+    _ = @import("core/themes/schema.zig");
     _ = @import("core/themes/source.zig");
     _ = @import("core/themes/themes.zig");
     _ = @import("core/tool_bridge/bridge.zig");

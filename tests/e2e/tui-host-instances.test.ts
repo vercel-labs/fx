@@ -1017,6 +1017,41 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
+    "/close on an instance whose prompt waits behind its running turn says the queued prompt was not sent",
+    async () => {
+      // The launched instance's turn runs a command that waits until the test ends, so the next prompt waits
+      // behind the turn in its worker, as a prompt sent while a tool runs does.
+      const respond = (body: string) => {
+        const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+        if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+        return answerByLetter(body);
+      };
+      await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access" } }, async ({ session }) => {
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_B held");
+        await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+        session.sendLiteralImmediate("HOST_C behind the turn");
+        session.sendKeysImmediate(["Enter"]);
+        await session.waitForPane(
+          (pane) => pane.split("\n").some((line) => line.includes("HOST_C behind the turn") && line.trimStart().startsWith("┋")),
+          15_000,
+        );
+
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 queued prompt was not sent."), 15_000);
+        const scrollback = await session.captureFullScrollback();
+        expect(scrollback.split("1 queued prompt was not sent.").length - 1).toBe(1);
+        // A closed instance's prompts are not promised back.
+        expect(scrollback).not.toContain("comes back when you reopen");
+        expect(scrollback).not.toContain("had not started");
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a launched instance takes its own copy of the provider order, so closing it leaves the first one's",
     async () => {
       const order = ["openai", "anthropic"];

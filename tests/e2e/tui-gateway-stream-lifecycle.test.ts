@@ -55,6 +55,7 @@ import {
   tmuxAvailable,
   turnSettled,
   shellQuote,
+  rethrowUnlessNothingFound,
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
@@ -1542,8 +1543,12 @@ async function waitForOnlyChildPid(
     try {
       output = execFileSync("pgrep", ["-P", String(parentPid)], {
         encoding: "utf8",
+        timeout: 10_000,
       }).trim();
-    } catch {}
+    } catch (error) {
+      // pgrep exits 1 for no child; any other failure throws.
+      rethrowUnlessNothingFound(error, `pgrep -P ${parentPid}`);
+    }
     const pids = output
       .split(/\s+/)
       .filter(Boolean)
@@ -9552,7 +9557,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           expect(approval).toContain("Allow once");
           expect(approval).toContain("Allow this MCP tool for this session");
           expect(approval).toContain("Deny");
-          expect(approval).toContain(dynamicToolName);
+          // The approval names the tool by its server and name, not its alias.
+          expect(approval).toContain("Fixture to echo · Arguments for this request");
+          expect(approval).not.toContain(dynamicToolName);
           expect(approval).toContain(`{"text":"${argumentSentinel}"}`);
           expect(existsSync(fixture.callStartedPath)).toBe(false);
 
@@ -9655,7 +9662,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         "Allow this MCP tool call?",
         TIMEOUT,
       );
-      expect(approval).toContain(dynamicToolName);
+      expect(approval).toContain("Fixture to echo · ");
+      expect(approval).not.toContain(dynamicToolName);
       expect(approval).toContain("FXC194_OVER");
       expect(approval).toContain("…");
       expect(approval).not.toContain(argumentTail);
