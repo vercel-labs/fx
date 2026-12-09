@@ -86,8 +86,9 @@ const Extra = struct {
     children: []const []const u8 = &.{},
     /// What each of `children` does, in the same order.
     child_descriptions: []const []const u8 = &.{},
-    /// Child keys fx reads but no list, schema, or completion shows: the
-    /// features that ship dark in `experiments.zig`.
+    /// Child keys fx accepts but no list, schema, or completion shows: the
+    /// features that ship dark in `experiments.zig`, and a retired switch that
+    /// profiles may still set.
     secret_children: []const []const u8 = &.{},
     /// The strings fx accepts for a string key, or for each value of a string
     /// map, with a fixed set.
@@ -210,6 +211,8 @@ pub const keys = [_]Key{
     .{ .name = "effort", .where = .profile, .kind = .string_or_null, .description = "Reasoning effort: auto or a name the model supports; null means auto" },
     .{ .name = "enableAllProjectMcpServers", .where = .profile, .kind = .boolean, .workspace_only = true, .description = "Approve every server in this workspace's .mcp.json, also ones added later; set it with /trust, and keep one server off with fx mcp reject" },
     .{ .name = "enabledMcpjsonServers", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Project MCP servers approved in this workspace; manage them with fx mcp approve and reject" },
+    // `experimental.google` turned the Google provider on before it shipped.
+    // fx ignores it now; listing it keeps profiles that set it quiet.
     .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .secret_children = &.{ "google", "mods" } }, .description = "Unfinished features, off by default" },
     .{ .name = "fast_mode", .where = .profile, .kind = .boolean, .description = "Use faster inference when the model supports it" },
     .{ .name = "fast_mode_model_bound", .where = .profile, .kind = .boolean, .description = "Managed by fx alongside fast_mode" },

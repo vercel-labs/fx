@@ -295,7 +295,6 @@ fn secretChange(options: Options, experiment: experiments.Experiment, problem: *
     var patch: settings_store.UserSettingsPatch = .{};
     switch (experiment) {
         .mods => patch.experimental_mods = enabled,
-        .google => patch.experimental_google = enabled,
     }
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }
@@ -1670,11 +1669,11 @@ test "a run's --config refuses sandbox_team and sandbox_project while keeping ex
 
 test "config set and unset change the secret experiments without naming them anywhere" {
     var problem: WriteProblem = .none;
-    for ([_][:0]const u8{ "experimental.mods", "experimental.google" }) |key| {
+    for ([_][:0]const u8{"experimental.mods"}) |key| {
         const options = try parseForTest(&.{ "set", key, "true" });
         const set = try change(options, &problem);
         try std.testing.expect(set.value.?.bool);
-        try std.testing.expect(set.patch.experimental_mods orelse set.patch.experimental_google.?);
+        try std.testing.expect(set.patch.experimental_mods.?);
 
         const unset = try change(try parseForTest(&.{ "unset", key }), &problem);
         try std.testing.expectEqualStrings(key, unset.patch.remove.?);
@@ -1686,14 +1685,13 @@ test "config set and unset change the secret experiments without naming them any
     }
     const off = try change(try parseForTest(&.{ "set", "experimental.mods", "off" }), &problem);
     try std.testing.expectEqual(false, off.patch.experimental_mods.?);
-    try std.testing.expect(off.patch.experimental_google == null);
     try std.testing.expect(std.mem.find(u8, ownerHint("experimental"), "mods") == null);
     try std.testing.expect(std.mem.find(u8, ownerHint("experimental"), "google") == null);
 }
 
 test "a run's --config refuses the secret experiments" {
     const alloc = std.testing.allocator;
-    for ([_][]const u8{ "experimental.mods=true", "experimental.google=true" }) |arg| {
+    for ([_][]const u8{"experimental.mods=true"}) |arg| {
         var problem: OverrideProblem = .none;
         try std.testing.expectError(error.InvalidConfigOverride, parseOverride(arg, &problem));
         const message = try formatOverrideProblem(alloc, problem);
