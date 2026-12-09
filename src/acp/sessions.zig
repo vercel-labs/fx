@@ -513,14 +513,19 @@ fn startV2Session(
     // its log keeps the settings' pair with `fx acp`'s flags over it
     // (`nativeRunSources`).
     const run_sources = nativeRunSources(state);
-    // A `--provider` the settings name no model for is not kept in the log
+    const run_pair = (try runPairOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
+    defer alloc.free(run_pair.model);
+    // A `--provider` session keeps the settings' model it runs. Under
+    // FX_MODEL it keeps the settings' model for that provider, as no run
+    // keeps the environment's, or nothing when they name none
     // (`session_codec.runChoices`).
-    const durable_provider_model: ?[]u8 = if (state.cfg.provider_override) |provider|
-        server.settingsModelFor(state, alloc, workspace_root, provider) catch |err|
+    const settings_model: ?[]u8 = if (state.cfg.provider_override != null and state.process_model_override)
+        server.settingsModelFor(state, alloc, workspace_root, run_pair.provider) catch |err|
             if (config_runtime.modelNotSelectedMessage(err) != null) null else return err
     else
         null;
-    defer if (durable_provider_model) |model| alloc.free(model);
+    defer if (settings_model) |model| alloc.free(model);
+    const durable_provider_model: ?[]const u8 = if (state.cfg.provider_override == null) null else if (state.process_model_override) settings_model else run_pair.model;
     const seed_preferences = (session_codec.DurableSessionPreferences{
         .provider = state.seed_provider,
         .model = state.seed_model,
@@ -529,7 +534,7 @@ fn startV2Session(
         .ultrafast_mode = state.configured_ultrafast_mode,
     }).withRunChoices(session_codec.runChoices(.{
         .provider = .{ .value = state.provider, .source = run_sources.provider },
-        .model = .{ .value = state.selected_model, .source = run_sources.model },
+        .model = .{ .value = run_pair.model, .source = run_sources.model },
         .durable_provider_model = durable_provider_model,
     }));
     const sink = session_sink.SessionSink.createLog(alloc, v2_store, workspace_root, .acp, .{
@@ -552,7 +557,7 @@ fn startV2Session(
     const session_id = try alloc.dupe(u8, sink.id().?);
     var session_id_owned = true;
     defer if (session_id_owned) alloc.free(session_id);
-    const model_copy = try alloc.dupe(u8, state.selected_model);
+    const model_copy = try alloc.dupe(u8, run_pair.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
     var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
@@ -564,7 +569,7 @@ fn startV2Session(
         .sink = sink,
         .run_sources = run_sources,
         .model = model_copy,
-        .provider = state.provider,
+        .provider = run_pair.provider,
         .fast_mode = state.turn_settings.fast_mode,
         .ultrafast_mode = state.turn_settings.ultrafast_mode,
         .effort = state.turn_settings.effort,
@@ -584,6 +589,22 @@ fn startV2Session(
     session_rt_owned = false;
     session_host_owned = false;
     try writeNewSessionResponse(state, alloc, msg, session_id, start.observer_hooks);
+}
+
+/// `server.sessionRunPair`, or null once it answered `msg` with the
+/// not-selected refusal, which starts or loads nothing. Caller owns the model.
+fn runPairOrRefuse(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    workspace_root: []const u8,
+    saved: ?session_codec.ProviderModel,
+) !?session_codec.ProviderModel {
+    return server.sessionRunPair(state, alloc, workspace_root, saved) catch |err| {
+        const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
+        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
+        return null;
+    };
 }
 
 fn writeNewSessionResponse(
@@ -675,17 +696,8 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
             .message = "Subscription models are unavailable in this WASM runtime",
         });
     }
-    const resume_model = server.resumeModel(state, alloc, state.workspace_root, saved.preferences) catch |err| {
-        const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
-    };
-    defer if (resume_model) |model| alloc.free(model);
-    // The process's provider and model apply to the run, over the pair the
-    // session saved, as on every host.
-    const run_pair = session_codec.resumedRunPair(.{ .provider = saved.preferences.provider, .model = resume_model orelse saved.preferences.model }, .{
-        .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
-        .model = if (state.process_model_override) state.selected_model else null,
-    });
+    const run_pair = (try runPairOrRefuse(state, alloc, msg, state.workspace_root, .{ .provider = saved.preferences.provider, .model = saved.preferences.model })) orelse return;
+    defer alloc.free(run_pair.model);
     const model_copy = try alloc.dupe(u8, run_pair.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
@@ -946,20 +958,9 @@ fn handleRestoreSession(
     const sid_copy = try alloc.dupe(u8, durable.id);
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
-    // A session saved with no model keeps its provider and takes the model a
-    // new session takes for it, else the not-selected refusal, before the
-    // session loads.
-    const resume_model = server.resumeModel(state, alloc, workspace_root, durable.preferences) catch |err| {
-        const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
-    };
-    defer if (resume_model) |model| alloc.free(model);
-    // The process's provider and model apply to the run, over the pair the
-    // session saved, as on every host.
-    const run_pair = session_codec.resumedRunPair(.{ .provider = durable.preferences.provider, .model = resume_model orelse durable.preferences.model }, .{
-        .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
-        .model = if (state.process_model_override) state.selected_model else null,
-    });
+    // The refusal comes before the session loads.
+    const run_pair = (try runPairOrRefuse(state, alloc, msg, workspace_root, .{ .provider = durable.preferences.provider, .model = durable.preferences.model })) orelse return;
+    defer alloc.free(run_pair.model);
     const effective_provider = run_pair.provider;
     const effective_model = run_pair.model;
     var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {

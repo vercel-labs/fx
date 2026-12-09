@@ -4107,6 +4107,7 @@ fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !star
                 workspace_root,
                 state.cfg.default_model,
                 state.cfg.default_agent_step_limit,
+                state.cfg.provider_override,
                 state.cfg.model_override,
             );
             startup.auth_mode = state.cfg.auth_mode;
@@ -4120,7 +4121,7 @@ fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !star
         state.cfg.default_model,
         state.cfg.default_agent_step_limit,
         state.cfg.auth_mode,
-        null,
+        state.cfg.provider_override,
         state.cfg.model_override,
     );
 }
@@ -4152,6 +4153,9 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     defer request.deinit(alloc);
 
     var startup = loadConfiguredStartupState(state, alloc) catch |err| {
+        if (err == error.UnknownConfiguredProvider) if (state.cfg.provider_override) |override| {
+            return writeUnknownProvider(state, alloc, msg, override);
+        };
         // The same words fx ask and the terminal say for an FX_* value startup refuses.
         const refusal_message = if (types.RefusedEnvOverride.fromErrorName(@errorName(err))) |override| override.rule() else null;
         const static_message = refusal_message orelse config_runtime.modelNotSelectedMessage(err);
@@ -4231,27 +4235,20 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         state.selected_model = startup.takeSelectedModel();
         state.process_model_override = startup.model_source == .process_override;
     }
-    if (state.cfg.provider_override) |override| {
-        state.provider = override;
-        state.process_provider_override = true;
-    } else {
-        state.provider = startup.provider;
-        state.process_provider_override = config_runtime.providerEnvOverride() != null;
-    }
+    // Startup picks `--provider`'s pair, bound to its connection, as it does
+    // for `fx ask`; a libfx host reads no settings, so its startup keeps
+    // AI Gateway and the name binds to the host's connections below.
+    state.provider = startup.provider;
+    state.process_provider_override = state.cfg.provider_override != null or config_runtime.providerEnvOverride() != null;
     state.configured_providers.deinit(alloc);
     state.configured_providers = startup.configured_providers;
     startup.configured_providers = .{};
     state.cfg.provider_set.definitions = state.configured_providers.definitions;
-    if (state.cfg.provider_override) |override| {
-        // A custom connection's name binds to its definition, as a launch
-        // `--provider` does (`startup_state`), so a session it starts can
-        // save it (`session_codec.validateSessionMetadata`).
-        state.provider = override.bind(state.configured_providers) catch {
-            const message = try config_runtime.unknownProviderMessage(alloc, override.label());
-            defer alloc.free(message);
-            return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
-        };
-    }
+    if (state.cfg.minimalKernel()) if (state.cfg.provider_override) |override| {
+        // A session saves only a bound connection (`session_codec.validateSessionMetadata`).
+        state.provider = override.bind(state.configured_providers) catch
+            return writeUnknownProvider(state, alloc, msg, override);
+    };
     state.gateway_source_preference = startup.credential_source_preference;
     if (state.configured_model.len > 0) state.alloc.free(state.configured_model);
     state.configured_model = &.{};
@@ -4536,6 +4533,14 @@ fn inputWatch(state: *const ServerState) input_watch.Watch {
     return .{ .alloc = state.alloc, .reader = state.input_reader, .request = state.handled_request };
 }
 
+/// Refuses `initialize` for a `--provider` that no connection or built-in
+/// provider answers to.
+fn writeUnknownProvider(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, provider: model_provider.ProviderId) !void {
+    const message = try config_runtime.unknownProviderMessage(alloc, provider.label());
+    defer alloc.free(message);
+    return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
+}
+
 /// The person's settings files as they are now, with the overrides for
 /// `workspace_root`, the workspace a session runs in. A session's own
 /// workspace comes from its request's `cwd` before the server adopts it
@@ -4557,15 +4562,29 @@ pub fn settingsModelFor(state: *const ServerState, alloc: Allocator, workspace_r
     return alloc.dupe(u8, try config_runtime.settingsModelFor(state.cfg.default_model, &settings.models, provider, null));
 }
 
-/// The model a session loaded in `workspace_root` runs in place of the no
-/// model it saved (`session_codec.no_model`): its provider's model from
-/// `settingsModelFor`, or the not-selected error. Null when the session saved
-/// a model, or when the run's `--model`, `--provider`, FX_MODEL or
-/// FX_PROVIDER decides, as each does for any session. Caller owns it.
-pub fn resumeModel(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, preferences: session_codec.DurableSessionPreferences) !?[]u8 {
-    if (state.process_model_override or state.process_provider_override) return null;
-    if (!session_codec.isNoModel(preferences.model)) return null;
-    return try settingsModelFor(state, alloc, workspace_root, preferences.provider);
+/// The provider and model a session in `workspace_root` runs, for
+/// `session/new`, `session/load` and `session/resume` alike, so the model
+/// the client sees, the requests, and the pair the session saves agree.
+/// `saved` is a loaded session's own pair, null for a new session.
+/// `--provider` or FX_PROVIDER picks the provider, else the saved one, else
+/// the one `initialize` picked. `--model` or FX_MODEL picks the model; else a
+/// loaded session keeps the model it saved; else the provider takes its model
+/// from the settings of the session's workspace (`settingsModelFor`). In the
+/// workspace fx acp started in, that is the model `initialize` picked
+/// (`selected_model`, which Token Pass may set). A session that saved no
+/// model (`session_codec.no_model`) reads the settings now, and a provider
+/// they name no model for gets the not-selected error. Caller owns the model.
+pub fn sessionRunPair(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, saved: ?session_codec.ProviderModel) !session_codec.ProviderModel {
+    const process_provider = state.process_provider_override;
+    const provider = if (process_provider) state.provider else if (saved) |pair| pair.provider else state.provider;
+    if (state.process_model_override) return .{ .provider = provider, .model = try alloc.dupe(u8, state.selected_model) };
+    if (!process_provider) if (saved) |pair| {
+        if (!session_codec.isNoModel(pair.model)) return .{ .provider = provider, .model = try alloc.dupe(u8, pair.model) };
+        return .{ .provider = provider, .model = try settingsModelFor(state, alloc, workspace_root, provider) };
+    };
+    const picked_by_initialize = !process_provider or std.mem.eql(u8, workspace_root, state.launch_workspace_root);
+    if (picked_by_initialize) return .{ .provider = provider, .model = try alloc.dupe(u8, state.selected_model) };
+    return .{ .provider = provider, .model = try settingsModelFor(state, alloc, workspace_root, provider) };
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
