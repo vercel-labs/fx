@@ -650,11 +650,7 @@ fn scanToolStatusLine(text: []const u8, start: usize, max_width: usize) ToolStat
         const cut = sequences_start orelse index;
         sequences_start = null;
         if (byte == '\n' or byte == '\r') {
-            const next = if (byte == '\r' and index + 1 < text.len and text[index + 1] == '\n')
-                index + 2
-            else
-                index + 1;
-            return .{ .end = index, .next = next, .hard_break = true };
+            return .{ .end = index, .next = lineBreakEnd(text, index), .hard_break = true };
         }
         if (byte == ' ' or byte == '\t') {
             const run: SpaceRun = space_run orelse .{ .start = cut, .width = width };
@@ -694,9 +690,11 @@ fn scanToolStatusLine(text: []const u8, start: usize, max_width: usize) ToolStat
                 return .{ .end = end, .next = last_wrap_next };
             }
             if (width == 0) {
+                const after = omittedUnitRowEnd(text, index + unit.byte_len);
                 return .{
                     .end = index,
-                    .next = index + unit.byte_len,
+                    .next = after.next,
+                    .hard_break = after.hard_break,
                     .omitted_rune = true,
                 };
             }
@@ -707,6 +705,39 @@ fn scanToolStatusLine(text: []const u8, start: usize, max_width: usize) ToolStat
     }
 
     return .{ .end = index, .next = index };
+}
+
+/// Where the row that leaves out the character ending at `unit_end` hands
+/// over to the next row, and whether a line break ends it. The zero-width
+/// marks on the character go out with it, the style and link ends right
+/// after it end what came before it, so the next row takes back the state
+/// after them and does not write them, and a line break right after them
+/// ends this row, so it draws no blank row of its own. `scanNoticeLine`
+/// keeps the same bytes with a character it forces onto a row.
+fn omittedUnitRowEnd(text: []const u8, unit_end: usize) struct { next: usize, hard_break: bool } {
+    var next = unit_end;
+    while (next < text.len) {
+        if (text[next] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(text, next);
+            if (end <= next or !sequenceEndsStyles(text[next..end])) break;
+            next = end;
+            continue;
+        }
+        // A mark is never ASCII; an ASCII byte with no width is a control.
+        if (text[next] < 0x80) break;
+        const mark = display_width.displayUnitAt(text, next);
+        if (mark.byte_len == 0 or mark.cell_width > 0) break;
+        next += mark.byte_len;
+    }
+    if (next < text.len and (text[next] == '\n' or text[next] == '\r')) {
+        return .{ .next = lineBreakEnd(text, next), .hard_break = true };
+    }
+    return .{ .next = next, .hard_break = false };
+}
+
+/// The end of the line break at `text[index]`, a `\n`, a `\r`, or a `\r\n`.
+fn lineBreakEnd(text: []const u8, index: usize) usize {
+    return if (text[index] == '\r' and index + 1 < text.len and text[index + 1] == '\n') index + 2 else index + 1;
 }
 
 fn lineLeavesToolStatusContent(text: []const u8, line: ToolStatusLine) bool {
@@ -1144,6 +1175,15 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
     if (cols == 0 or text.len == 0) return out.toOwnedSlice(alloc);
 
     const first = scanToolStatusLine(text, 0, cols);
+    const marker = toolStatusOmissionMarker(cols);
+    // A first character wider than the row leaves the row no text, so the
+    // preview draws only the marker, as the activity row does. The sequences
+    // before that character are for it, and the cut leaves it out, so they
+    // stay out and the marker draws plain.
+    if (first.omitted_rune) {
+        try out.appendSlice(alloc, marker);
+        return out.toOwnedSlice(alloc);
+    }
     try out.appendSlice(alloc, text[0..first.end]);
     if (!lineLeavesToolStatusContent(text, first)) {
         if (first.hard_break) try out.append(alloc, '\n');
@@ -1153,8 +1193,7 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
     const continuation_indent: usize = if (cols >= 6) 2 else 0;
     const continuation_width = @as(usize, cols) - continuation_indent;
     const full_second = scanToolStatusLine(text, first.next, continuation_width);
-    const second_fits = !first.omitted_rune and !lineLeavesToolStatusContent(text, full_second);
-    const marker = toolStatusOmissionMarker(cols);
+    const second_fits = !lineLeavesToolStatusContent(text, full_second);
     const second = if (second_fits)
         full_second
     else
@@ -2503,12 +2542,7 @@ fn noticeContinuationIndent(text: []const u8, cursor: usize, cols: u16) usize {
     // A row can start with the sequences before its first character, which
     // `scanNoticeLine` leaves to the next row, so the indent is measured on
     // that character.
-    var at = cursor;
-    while (at < text.len and text[at] == 0x1b) {
-        const sequence_end = display_width.ansiSequenceEnd(text, at);
-        if (sequence_end <= at) break;
-        at = sequence_end;
-    }
+    const at = leadingSequencesEnd(text, cursor, text.len);
     if (at >= text.len or text[at] == '\n' or text[at] == '\r') return 2;
     const unit = display_width.displayUnitAt(text, at);
     return if (unit.cell_width <= cols - 2) 2 else 0;
@@ -2527,14 +2561,22 @@ fn appendNoticeRow(
     active_hyperlink: *?[]const u8,
 ) !void {
     try out.appendNTimes(alloc, ' ', indent);
+    // The link the terminal holds on this row: the one the row opens again,
+    // then the ones its own sequences open or close.
+    var on_row: ?[]const u8 = null;
     if (active_hyperlink.*) |opener| {
-        // The link opens again only when the sequences at the row's start,
-        // which the cut above left to it, keep it: ones that close it or
-        // open another write that themselves, so the row holds no link with
-        // no text.
+        // The link opens again only when the row has text after the
+        // sequences at its start, which the cut above left to it, and those
+        // keep it: ones that close it or open another write that themselves,
+        // so the row holds no link with no text. A blank line inside the link
+        // opens nothing.
+        const lead_end = leadingSequencesEnd(logical, start, end);
         var after_lead: ?[]const u8 = opener;
-        updateNoticeHyperlinkState(logical[start..leadingSequencesEnd(logical, start, end)], &after_lead);
-        if (after_lead != null and after_lead.?.ptr == opener.ptr) try out.appendSlice(alloc, opener);
+        updateNoticeHyperlinkState(logical[start..lead_end], &after_lead);
+        if (lead_end < end and after_lead != null and after_lead.?.ptr == opener.ptr) {
+            try out.appendSlice(alloc, opener);
+            on_row = opener;
+        }
     }
     if (start < @min(end, label_end)) {
         try out.appendSlice(alloc, noticeLabelStyle(styles, tone));
@@ -2548,7 +2590,8 @@ fn appendNoticeRow(
     }
     if (start == end) try out.appendSlice(alloc, styles.reset_style);
     updateNoticeHyperlinkState(logical[start..end], active_hyperlink);
-    if (active_hyperlink.* != null) {
+    updateNoticeHyperlinkState(logical[start..end], &on_row);
+    if (on_row != null) {
         try out.appendSlice(alloc, notice_link_underline_off);
         try out.appendSlice(alloc, notice_osc8_close);
     }
@@ -4564,6 +4607,38 @@ test "a notice row that breaks at a space leaves an opener before it to the next
     try std.testing.expectEqual(@as(usize, 4), linked);
 }
 
+test "a blank line inside a notice's link opens no link on its row" {
+    // From #4786's deep review: the blank row opened the link again with
+    // nothing after it, then closed it, an empty link.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = link ++ "abc\n\ndef" ++ close,
+    }, .{}, 20);
+    defer alloc.free(rendered);
+    expectRowsLinkTheirOwnText(rendered) catch |err| {
+        std.debug.print("rows: {any}\n", .{rendered});
+        return err;
+    };
+    // The link's text stays linked on both sides of the blank row.
+    const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
+    defer alloc.free(fed);
+    var grid = try vt_emulator.Grid.init(alloc, 20, 6);
+    defer grid.deinit();
+    try grid.feed(fed);
+    var linked: usize = 0;
+    for (1..7) |row| for (1..21) |col| {
+        const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+        if (cell.style.hyperlink_id == 0) continue;
+        linked += 1;
+        try std.testing.expect(cell.codepoint >= 'a' and cell.codepoint <= 'f');
+    };
+    try std.testing.expectEqual(@as(usize, 6), linked);
+}
+
 test "a notice row cut inside a word leaves the sequences before the cut to the next row" {
     // From #4663's deep review: the scan kept a link opener right before a
     // character that did not fit on the row, which then opened and closed an
@@ -5523,6 +5598,47 @@ fn expectToolStatusRowCells(grid: *vt_emulator.Grid, row: u16, mask: []const u8)
     }
 }
 
+test "a wide character left out of a tool status row takes its marks, its ends, and its line break with it" {
+    // From #4895's deep review: at a width with no room for the character,
+    // the row left it out but not what came right after it, so the next row
+    // started with the character's combining mark, opened a link only to
+    // close it, or drew a blank row for the line break.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://example.com\x1b\\";
+    const texts = [_][]const u8{
+        "\u{6f22}\u{0301}ab",
+        "\u{6f22}\u{0301}\u{0302}\nab",
+        link ++ "\u{6f22}" ++ notice_osc8_close ++ "ab",
+        link ++ "\u{6f22}\u{0301}" ++ notice_osc8_close ++ "\nab",
+        "\u{6f22}\nab",
+        "\u{6f22}\r\nab",
+    };
+    const Form = enum { full, wrap };
+    for (texts) |text| for ([_]Form{ .full, .wrap }) |form| {
+        const out = switch (form) {
+            .full => try formatFullToolStatus(alloc, text, 1),
+            .wrap => try wrapFullToolStatus(alloc, text, 1, ""),
+        };
+        defer alloc.free(out);
+        errdefer std.debug.print("{s} of {any}: {any}\n", .{ @tagName(form), text, out });
+        // The marks go out with the character.
+        try std.testing.expect(std.mem.find(u8, out, "\u{0301}") == null);
+        try std.testing.expect(std.mem.find(u8, out, "\u{0302}") == null);
+        // The first row stands for the character: `?`, or nothing in the
+        // full form. Each row after it draws one character of the text and
+        // opens no link.
+        var rows = std.mem.splitScalar(u8, out, '\n');
+        _ = rows.first();
+        var drawn: usize = 0;
+        while (rows.next()) |row| {
+            try std.testing.expectEqual(@as(usize, 1), display_width.visibleWidthIgnoringAnsi(row));
+            try std.testing.expect(std.mem.find(u8, row, link) == null);
+            drawn += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), drawn);
+    };
+}
+
 test "a wrapped tool status row draws its indent plain and keeps its text's style and link" {
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://example.com\x1b\\";
@@ -6209,6 +6325,39 @@ test "tool status preview uses deterministic narrow markers" {
     const three = try formatToolStatusPreview(alloc, "abcdefg", 3);
     defer alloc.free(three);
     try std.testing.expectEqualStrings("abc\n...", three);
+}
+
+test "a tool status preview whose first character does not fit draws only a plain marker" {
+    // The preview drew a blank first row, or an empty link, and the marker
+    // on the row below it. The activity row draws only the marker there.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://x.example\x1b\\";
+    for ([_][]const u8{
+        "\u{65e5}\u{672c}",
+        "\u{6f22}ab",
+        "\x1b[1m\u{6f22}ab",
+        "\x1b[3;31m\u{6f22}\x1b[0m ab",
+        link ++ "\u{6f22}" ++ notice_osc8_close ++ "ab",
+        "\x1b[1m" ++ link ++ "\u{6f22}\u{0301}b" ++ notice_osc8_close,
+    }) |text| {
+        errdefer std.debug.print("text: {s}\n", .{text});
+        try std.testing.expect(toolStatusNeedsPreview(text, 1));
+        const preview = try formatToolStatusPreview(alloc, text, 1);
+        defer alloc.free(preview);
+        errdefer std.debug.print("preview: {s}\n", .{preview});
+        try expectRowsLinkTheirOwnText(preview);
+        const fed = try std.mem.replaceOwned(u8, alloc, preview, "\n", "\r\n");
+        defer alloc.free(fed);
+        var grid = try vt_emulator.Grid.init(alloc, 1, 2);
+        defer grid.deinit();
+        try grid.feed(fed);
+        const marker = grid.cellAt(1, 1).?;
+        try std.testing.expectEqual(@as(u21, '.'), marker.codepoint);
+        try std.testing.expect(marker.style.eql(.{}));
+        const below = grid.cellAt(2, 1).?;
+        try std.testing.expectEqual(@as(u21, ' '), below.codepoint);
+        try std.testing.expect(below.style.eql(.{}));
+    }
 }
 
 test "tool status preview skips plain status that already fits in two rows" {
