@@ -1247,6 +1247,9 @@ pub const ConversationTurnBuilder = struct {
     cancelled_command_call_id: ?[]u8 = null,
     /// The wait a `cancelled_wait` item names (D102).
     cancelled_wait: ?CancelledWaitNote = null,
+    /// A `cancel_question` item said the turn's "Cancelled" line asked
+    /// nothing.
+    cancel_asks_nothing: bool = false,
 
     const CancelledWaitNote = struct {
         /// Owned.
@@ -1324,6 +1327,20 @@ pub const ConversationTurnBuilder = struct {
         const owned_names = if (waited_for) |names| try self.alloc.dupe(u8, names) else null;
         if (self.cancelled_wait) |previous| previous.deinit(self.alloc);
         self.cancelled_wait = .{ .call_id = owned_id, .waited_for = owned_names };
+    }
+
+    /// Notes that the turn's "Cancelled" line asked nothing
+    /// (`types.CancelQuestion`). One before the turn's user message is left
+    /// out.
+    pub fn noteCancelAskedNothing(self: *ConversationTurnBuilder) void {
+        if (self.user == null) return;
+        self.cancel_asks_nothing = true;
+    }
+
+    /// Takes the noted cancel question.
+    fn takeCancelQuestion(self: *ConversationTurnBuilder) types.CancelQuestion {
+        defer self.cancel_asks_nothing = false;
+        return if (self.cancel_asks_nothing) .none else .ask;
     }
 
     /// Takes the noted cancelled wait; the caller owns it.
@@ -1659,6 +1676,7 @@ pub const ConversationTurnBuilder = struct {
         // Only an interrupted turn keeps a cancelled command's or wait's row.
         if (self.takeCancelledCommandNote()) |id| self.alloc.free(id);
         if (self.takeCancelledWaitNote()) |note| note.deinit(self.alloc);
+        _ = self.takeCancelQuestion();
         const execution = try self.takeExecution(
             completed.files,
             completed.turn_summary,
@@ -1760,6 +1778,7 @@ pub const ConversationTurnBuilder = struct {
             .cancelled_wait = cancelled_wait,
             .terminal_reason = value.reason,
             .cancellation_origin = value.cancellation_origin,
+            .cancel_question = self.takeCancelQuestion(),
         } };
     }
 

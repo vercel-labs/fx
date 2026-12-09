@@ -3877,6 +3877,21 @@ pub fn Runtime(comptime App: type) type {
             app.skills.syncMentionMenu(editor.input.items, editor.cursor);
         }
 
+        /// Another draft is in the composer: the agent's on screen after a
+        /// switch, or the one the agent list gives back. A `$` list open
+        /// for the text before it closes, because its range is in that text,
+        /// and this draft's own `$` word at the cursor opens its list, unless
+        /// Esc or a recall hid it for this draft or a menu searches with the
+        /// composer. A `/skills` list is left to its own close.
+        pub fn syncSkillListToDraft(app: *App) void {
+            if (comptime !@hasField(App, "skills")) return;
+            if (app.skills.menu.active) {
+                if (!app.skills.menu.origin.isMention()) return;
+                app.skills.closeMenu();
+            }
+            _ = openSkillMentionFromText(app);
+        }
+
         /// The `$` word at the cursor shows the skill list, as an `@` path
         /// shows the file list: after any edit that leaves one there,
         /// and not while Esc hid it or a menu searches with the composer. An
@@ -17739,6 +17754,8 @@ test "a cancel that stops a request fx is retrying does not ask what fx can do d
         .{ .status = .{ .kind = .need_user, .attempt = 1, .need = .quota, .failure = .quota, .text = types.testRecoveryText("Out of credits") }, .asks = false },
         // A relaunch sends the request a closed window stopped: fx's own work.
         .{ .status = .{ .kind = .retrying, .attempt = 2, .text = types.testRecoveryText("Resuming the interrupted request (try 2)") }, .asks = true },
+        // A safety review's wait holds an action of fx's own work.
+        .{ .status = .{ .kind = .waiting, .attempt = 1, .safety_review = true, .text = types.testRecoveryText("Waiting for safety review · retrying in 3s (try 2)") }, .asks = true },
     };
     for (cases) |case| {
         var app = try RoutingFakeApp.init(alloc);

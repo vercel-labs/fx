@@ -3099,10 +3099,10 @@ async function holdExclusiveLocks(files: string[]): Promise<{ release: () => voi
 }
 
 describe("mod connections in fx models and fx provider", () => {
-  /** These tests walk the /provider rows, which list Google when it is on, as it was when they were written. */
+  /** These tests walk the /provider rows with mods on. */
   function connectionsFixture(...args: Parameters<typeof createConfiguredProviderFixture>) {
     const f = fixture(...args);
-    Object.assign(f.settings, { experimental: { mods: true, google: true } });
+    Object.assign(f.settings, { experimental: { mods: true } });
     f.save();
     return f;
   }
@@ -3561,7 +3561,7 @@ describe("mod connections in fx models and fx provider", () => {
       await session.sendLiteral("/provider ");
       const list = await waitForPane(session, (text) => text.includes("local") && text.includes("settings"), 10_000);
       // Count the rows above the connection, so a hidden or added built-in
-      // provider, such as Google behind experimental.google, moves no key.
+      // provider moves no key.
       const rows = list.split("\n").map((line) => line.trim()).filter((line) => /^[a-z][\w-]*(\s+·.*)?$/.test(line));
       const localRow = rows.findIndex((line) => /^local\s+·\s+settings/.test(line));
       expect(localRow).toBeGreaterThan(0);
@@ -3792,7 +3792,7 @@ describe("with experimental.mods off", () => {
       const folder = makeModFolder(f, "glm", glmManifest(f.settings.providers.local.base_url, null));
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
       setModsExperiment(f, false);
-      writeFileSync(join(f.workspace, ".fx.json"), JSON.stringify({ experimental: { mods: true, google: true } }));
+      writeFileSync(join(f.workspace, ".fx.json"), JSON.stringify({ experimental: { mods: true } }));
       const before = f.requests.length;
       const listed = await fxMod(f, ["list"]);
       expect(listed.code).not.toBe(0);

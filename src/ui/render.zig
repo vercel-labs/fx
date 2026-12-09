@@ -83,6 +83,14 @@ pub fn truecolorIsEnabled() bool {
     return truecolor_enabled;
 }
 
+/// The mark for Fast mode, in the footer and beside each model in the Models menu.
+pub const fast_marker = "⚡︎";
+
+/// The yellow that turns `fast_marker` into the mark for Ultrafast mode.
+pub fn ultrafastMarkerStyle() []const u8 {
+    return if (truecolor_enabled) "\x1b[38;2;255;204;0m" else "\x1b[38;5;220m";
+}
+
 /// The failure style under `theme`: its own red when it is a named theme
 /// that sets one, and its dim otherwise, since fx's themes have no red.
 fn failureStyle(theme: shared_theme.Theme, named: bool) []const u8 {
@@ -572,12 +580,11 @@ fn appendSessionStatusSegments(
         appendStatusSegment(out, end, effort.displayLabel());
     }
     if (statusline.ultrafast_indicator_active) {
-        const marker_style = if (truecolor_enabled) "\x1b[38;2;255;204;0m" else "\x1b[38;5;220m";
         var marker_buf: [64]u8 = undefined;
-        const marker = std.mem.print(&marker_buf, "{s}⚡︎{s}", .{ marker_style, statusline_style }) catch "⚡︎";
+        const marker = std.mem.print(&marker_buf, "{s}{s}{s}", .{ ultrafastMarkerStyle(), fast_marker, statusline_style }) catch fast_marker;
         appendStatusSegment(out, end, marker);
     } else if (fast_indicator_active) {
-        appendStatusSegment(out, end, "⚡︎");
+        appendStatusSegment(out, end, fast_marker);
     }
     if (statusline.monitor_count > 0) {
         var monitor_buf: [32]u8 = undefined;
