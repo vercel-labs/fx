@@ -6,6 +6,7 @@ const types = @import("../../core/shared/types.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
 const question_freeform_layout = @import("question_freeform_layout.zig");
+const unicode_classes = @import("../../core/agent/presentation/unicode_classes.zig");
 
 const markdown_document = render_engine.markdown_document;
 const question_resolution = render_engine.question_resolution;
@@ -318,8 +319,10 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
         cut = unit_start + unit.byte_len;
         // A zero-width mark before any text has no character of its own to
         // mark, so it makes no text: the row is blank, or it would accent
-        // its indent.
-        if (row[unit_start] != ' ' and (unit.cell_width > 0 or text_end > 0)) text_end = cut;
+        // its indent. Nor does one after a blank that the cut drops: it
+        // would bring the blank back before the ellipsis.
+        const blank = question_resolution.blankLength(row[unit_start..]) > 0;
+        if (!blank and (unit.cell_width > 0 or (text_end > 0 and text_end == unit_start))) text_end = cut;
     }
 
     // Spaces before the cut are dropped, and with them the sequences that go
@@ -884,6 +887,9 @@ test "a question panel draws no mark on a blank before an option label or its de
         .{ .label = "Later" },
         .{ .label = " \u{0301}Maybe", .description = " \u{0301}not now" },
         .{ .label = "\u{00A0}\u{0301}Sure", .description = "\u{3000}\u{0301}fine" },
+        // From #4844's deep review: the other Unicode spaces kept the mark.
+        .{ .label = "\u{202F}\u{0301}Narrow", .description = "\u{2003}\u{0301}em" },
+        .{ .label = "\u{205F}\u{0301}Math", .description = "\u{1680}\u{0301}ogham" },
     };
     for ([_][]const u8{ "\u{0301}Pick one", "Pick one", " \u{0301}Pick one" }) |question| for ([_]bool{ false, true }) |markdown| for ([_]u16{ unbounded_rows, 4 }) |max_rows| {
         var prompt = question_prompt.QuestionPrompt{};
@@ -907,7 +913,7 @@ test "a question panel draws no mark on a blank before an option label or its de
                 var col: u16 = 1;
                 while (col <= cols) : (col += 1) {
                     const cell = grid.cellAt(1, col).?;
-                    const blank = cell.codepoint == ' ' or cell.codepoint == 0 or cell.codepoint == 0x00A0 or cell.codepoint == 0x3000;
+                    const blank = cell.codepoint == ' ' or cell.codepoint == 0 or (cell.codepoint >= 0x80 and unicode_classes.isWhitespace(cell.codepoint));
                     if (blank) try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
                 }
             }
@@ -1405,6 +1411,28 @@ test "a cut question row with only a mark before its cut is blank" {
     out.clearRetainingCapacity();
     try writeRowWithEllipsis(&out.writer, "  a\u{0301}\u{6f22}", 4);
     try std.testing.expectEqualStrings("  a\u{0301}…" ++ ui_render.reset_style, out.written());
+}
+
+test "a cut question row drops the blank before its cut with the mark after it" {
+    // From #4844's deep review: a mark after a blank the cut drops counted as
+    // text, so the blank came back before the ellipsis with the mark on it.
+    // A no-break space and an ideographic space are blanks too.
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    for ([_]struct { row: []const u8, budget: usize }{
+        .{ .row = "  hello \u{0301}world", .budget = 9 },
+        .{ .row = "  hello\u{00A0}\u{0301}world", .budget = 9 },
+        .{ .row = "  hello\u{3000}\u{0301}world", .budget = 10 },
+        .{ .row = "  hello\u{3000}world", .budget = 10 },
+    }) |case| {
+        out.clearRetainingCapacity();
+        try writeRowWithEllipsis(&out.writer, case.row, case.budget);
+        try std.testing.expectEqualStrings("  hello…" ++ ui_render.reset_style, out.written());
+    }
+    // A mark right after drawn text still stays with it.
+    out.clearRetainingCapacity();
+    try writeRowWithEllipsis(&out.writer, "  hello\u{0301} world", 9);
+    try std.testing.expectEqualStrings("  hello\u{0301}…" ++ ui_render.reset_style, out.written());
 }
 
 test "a cut question row writes no sequence of the text it leaves out" {
