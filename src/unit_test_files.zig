@@ -99,6 +99,7 @@ test {
     _ = @import("core/app/app_bootstrap_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");
+    _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_folder_trust_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
@@ -122,7 +123,6 @@ test {
     _ = @import("core/app/copy_targets.zig");
     _ = @import("core/app/crash_panic.zig");
     _ = @import("core/app/host_record.zig");
-    _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/app/input_approval_runtime.zig");
     _ = @import("core/app/input_completion_runtime.zig");
     _ = @import("core/app/input_interrupt_runtime.zig");
@@ -433,6 +433,9 @@ test {
     _ = @import("core/rex_rule/records.zig");
     _ = @import("core/rex_rule/rex_cli.zig");
     _ = @import("core/runner/config.zig");
+    _ = @import("core/runner/copy_consent.zig");
+    _ = @import("core/runner/copy_scope.zig");
+    _ = @import("core/runner/copy_writer.zig");
     _ = @import("core/runner/decide.zig");
     _ = @import("core/runner/policy.zig");
     _ = @import("core/session/artifact_digest.zig");
