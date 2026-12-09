@@ -657,13 +657,18 @@ ContextAnswersOnlyValid ==
 CommandEndRevokes ==
     [][(act'.name = "OwnerRemoved" /\ act'.owner # "main") => ~\E r \in registered' : r.owner = act'.owner]_vars
 
-\* L29: only an answered status sets a status, and it sets its owner's. An
-\* answered hello or info, and every act but a status, a command's end, a
-\* stop, and a crash, leaves every status as it is.
+\* L29: only an answered status sets a status, and it sets its owner's. A
+\* command's end clears only its own status, and a stop or a crash clears
+\* every status. An answered hello or info, and every other act, leaves
+\* every status as it is.
 StatusOnlyFromStatus ==
     [][/\ \A e \in out' : (e.kind = "answer" /\ e.op = "status") => statuses'[e.owner] = 1
        /\ statuses' # statuses =>
-              \/ act'.name \in {"OwnerRemoved", "Stopped", "Crash"}
+              \/ /\ act'.name = "OwnerRemoved"
+                 /\ act'.owner # "main"
+                 /\ statuses' = [statuses EXCEPT ![act'.owner] = 0]
+              \/ /\ act'.name \in {"Stopped", "Crash"}
+                 /\ statuses' = NoStatus
               \/ \E e \in out' : /\ e.kind = "answer"
                                  /\ e.op = "status"
                                  /\ statuses' = [statuses EXCEPT ![e.owner] = 1]]_vars

@@ -314,6 +314,30 @@
       "replace": "statuses' = statuses",
       "expect": "StatusOnlyFromStatus",
       "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S44",
+      "breaks": "A command's end clears every owner's status, not only its own.",
+      "find": "/\\ statuses' = [statuses EXCEPT ![o] = 0]",
+      "replace": "/\\ statuses' = NoStatus",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S45",
+      "breaks": "A command's end sets the bridge's own owner's status.",
+      "find": "/\\ statuses' = [statuses EXCEPT ![o] = 0]",
+      "replace": "/\\ statuses' = [statuses EXCEPT ![o] = 0, ![\"main\"] = 1]",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S46",
+      "breaks": "A removal that removes no command, such as the bridge's own owner's, sets that owner's status.",
+      "find": "       ELSE /\\ out' = {}\n            /\\ UNCHANGED <<registered, entries, statuses>>",
+      "replace": "       ELSE /\\ out' = {}\n            /\\ UNCHANGED <<registered, entries>>\n            /\\ statuses' = [statuses EXCEPT ![o] = 1]",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
     }
   ],
   "code": [

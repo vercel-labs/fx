@@ -84,8 +84,8 @@ L22 to L27 and L29 are laws of context requests, which the model has and the cor
 - **L25 StatusBounded**: each owner holds at most one status, the latest it set, and none once it is not registered: a command's end, a stop, and a new process take it away (bounds, ownership).
 - **L26 RefusedContextChangesNothing**: a refused context request (a closed bridge, a token not in force, another version) changes no status (ownership).
 - **L27 ContextAnswersOnlyValid**: as L1 admits a request, a context request is answered only on an open bridge, with a token in force and the supported version (ownership).
-- **L28 CommandEndRevokes**: a command's end revokes its token at once. The owner holds no registration after `owner_removed`, so a request with its token is refused (ownership). Unlike L22 to L27, it is a law of today's core, so the drivers check it too.
-- **L29 StatusOnlyFromStatus**: only an answered `status` sets a status, and it sets its owner's. An answered `hello` or `info`, and every act but a `status`, a command's end, a stop, and a crash, leaves every status as it is (ownership).
+- **L28 CommandEndRevokes**: a command's end revokes its token at once. The owner holds no registration after `owner_removed`, so a request with its token is refused (ownership). Unlike L22 to L27 and L29, it is a law of today's core, so the drivers check it too.
+- **L29 StatusOnlyFromStatus**: only an answered `status` sets a status, and it sets its owner's. A command's end clears only its own status, and a stop or a crash clears every status. An answered `hello` or `info`, and every other act, leaves every status as it is (ownership).
 
 ## Enforcement
 
@@ -137,7 +137,7 @@ L22 to L27 and L29 are laws of context requests, which the model has and the cor
 | L26 | A refused context request changes nothing | `prop:RefusedContextChangesNothing`, `mutation:S39`, `finish:F2` |
 | L27 | Answer only a valid context request | `prop:ContextAnswersOnlyValid`, `mutation:S40`, `finish:F2` |
 | L28 | A command's end revokes its token | `prop:CommandEndRevokes`, `trace:CommandEndRevokes`, `mutation:S41`, `mutation:C31`, `zig:src/core/tool_bridge/core.zig#a command's requests act for it, and its end lets them go` |
-| L29 | Only a status sets a status | `prop:StatusOnlyFromStatus`, `mutation:S42`, `mutation:S43`, `finish:F2` |
+| L29 | Only a status sets a status | `prop:StatusOnlyFromStatus`, `mutation:S42`, `mutation:S43`, `mutation:S44`, `mutation:S45`, `mutation:S46`, `finish:F2` |
 
 ## Final design
 
@@ -159,7 +159,7 @@ A command may ask about its own session: `hello`, `info`, or `status`. The model
 
 - **Checks**: a request's checks in the same order, closed, token, version, and not load (`ContextRefusal`), since a context request takes no entry. It holds no room, waits for no turn, and never reaches the permission check or a call (L22, L24); one that fails a check gets no answer (L27).
 - **Answer**: one `answer` effect with the op and the session and agent of the token's owner. A registration carries its session, set by `owner_added`, so two sessions in one process, as in ACP, each hear about their own (L23).
-- **Status**: `status` sets the owner's one status; the latest replaces the one before. A command's end, a stop, and a new process take it away, and a refused request changes none (L25, L26).
+- **Status**: `status` sets the owner's one status; the latest replaces the one before. A command's end, a stop, and a new process take it away, and a refused request changes none (L25, L26, L29).
 - **Configs**: `MCContext.cfg` has all three ops and two sessions. The other configs send no context request and run one session, so the drivers walk their graphs against today's core unchanged.
 
 ### The shell (v1, built)
