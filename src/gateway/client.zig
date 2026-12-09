@@ -261,6 +261,7 @@ pub const GatewayJsonResult = union(enum) {
 pub const StreamCallback = agent_stream_provider.StreamCallback;
 pub const ToolStartCallback = agent_stream_provider.ToolStartCallback;
 pub const ToolInputProgressCallback = agent_stream_provider.ToolInputProgressCallback;
+pub const ProviderToolResultCallback = agent_stream_provider.ProviderToolResultCallback;
 
 const gateway_retry_base_delay_ns: u64 = 150 * std.time.ns_per_ms;
 /// Max time the post-stream body drain may take before the pooled connection
@@ -1982,6 +1983,7 @@ pub const StreamRequest = struct {
     on_reasoning_chunk: ?StreamCallback = null,
     on_tool_input_chunk: ?StreamCallback = null,
     on_tool_input_progress: ?ToolInputProgressCallback = null,
+    on_provider_tool_result: ?ProviderToolResultCallback = null,
     provider_attempt_owner: ProviderAttemptOwner = .transport,
     /// The conversation the reply answers, borrowed until the stream returns:
     /// the reply's calls may not take its call ids.
@@ -2521,6 +2523,7 @@ fn streamGatewayCompletionCoreWithOptions(
             request.on_reasoning_chunk,
             request.on_tool_input_chunk,
             request.on_tool_input_progress,
+            request.on_provider_tool_result,
             cancel_flag,
             .{ .requested_model = model, .ctx = trace_ctx },
             expected_provider_tool_name,
@@ -4528,6 +4531,22 @@ const SseToolCallAccumulator = struct {
     final_identity: types.FinalToolIdentity = .valid,
     provenance: types.ToolExecutionProvenance = .fx_local,
 
+    /// The call as the stream has it so far, borrowing this accumulator's
+    /// buffers until they next change.
+    fn borrowedCall(self: *const SseToolCallAccumulator) types.ToolCall {
+        return .{
+            .id = self.id.items,
+            .name = self.name.items,
+            .arguments_json = self.arguments.items,
+            .argument_integrity = self.argument_integrity,
+            .argument_diagnostic = self.argument_diagnostic,
+            .provisional_id = if (self.provisional_id.items.len > 0) self.provisional_id.items else null,
+            .provider_result = if (self.provider_result_state == .final) self.provider_result else null,
+            .final_identity = self.final_identity,
+            .provenance = self.provenance,
+        };
+    }
+
     fn deinit(self: *SseToolCallAccumulator, alloc: std.mem.Allocator) void {
         self.id.deinit(alloc);
         self.name.deinit(alloc);
@@ -5615,7 +5634,7 @@ fn consumeSseStream(
     on_tool_start: ?ToolStartCallback,
     cancel_flag: *std.atomic.Value(bool),
 ) !types.ModelCompletion {
-    return consumeSseStreamTraced(alloc, reader, callback_ctx, on_content_chunk, on_tool_start, null, null, null, cancel_flag, null, null, null, null, .{});
+    return consumeSseStreamTraced(alloc, reader, callback_ctx, on_content_chunk, on_tool_start, null, null, null, null, cancel_flag, null, null, null, null, .{});
 }
 
 /// Decodes an AI Gateway SSE response from a transport-owned reader.
@@ -5630,6 +5649,7 @@ pub fn consumeGatewaySseStream(
     on_content_chunk: StreamCallback,
     on_tool_start: ?ToolStartCallback,
     on_reasoning_chunk: ?StreamCallback,
+    on_provider_tool_result: ?ProviderToolResultCallback,
     cancel_flag: *std.atomic.Value(bool),
     content_capture_limit: ?usize,
     conversation: tool_call_ids.Conversation,
@@ -5643,6 +5663,7 @@ pub fn consumeGatewaySseStream(
         on_reasoning_chunk,
         null,
         null,
+        on_provider_tool_result,
         cancel_flag,
         null,
         null,
@@ -5714,6 +5735,7 @@ fn consumeSseStreamTraced(
     on_reasoning_chunk: ?StreamCallback,
     on_tool_input_chunk: ?StreamCallback,
     on_tool_input_progress: ?ToolInputProgressCallback,
+    on_provider_tool_result: ?ProviderToolResultCallback,
     cancel_flag: *std.atomic.Value(bool),
     resolved_model_trace: ?ResolvedModelTrace,
     expected_provider_tool_name: ?[]const u8,
@@ -6160,6 +6182,9 @@ fn consumeSseStreamTraced(
             if (acc.provider_result) |old_result| alloc.free(old_result);
             acc.provider_result = owned_result;
             acc.provider_result_state = if (preliminary) .preliminary else .final;
+            if (!preliminary) {
+                if (on_provider_tool_result) |callback| callback(callback_ctx, acc.borrowedCall());
+            }
         } else if (std.mem.eql(u8, event_type, "finish")) {
             finish_timeout = providerFailureCause(root) == .gateway_stream_timeout;
             const finish_event = parseSseFinishEvent(wiping_alloc, root, &scope.provider_failure_detail) catch |err| switch (err) {
@@ -6490,7 +6515,7 @@ fn fuzzGatewayChunkedStream(_: void, smith: *std.testing.Smith) !void {
     var source = fixed.limited(.unlimited, read_buffer);
     var deltas: stream_fuzz.Deltas = .{ .alloc = arena };
     var cancelled = std.atomic.Value(bool).init(false);
-    var completion = try consumeSseStreamTraced(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, &cancelled, null, null, null, null, .{});
+    var completion = try consumeSseStreamTraced(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, null, &cancelled, null, null, null, null, .{});
     defer deinitGatewayCompletion(std.testing.allocator, &completion);
 
     try std.testing.expectEqualStrings(content.text.items, completion.content orelse "");
@@ -7937,7 +7962,7 @@ test "Gateway separates provider message items in assistant text" {
         var reader = std.Io.Reader.fixed(payload.written());
         var cancelled = std.atomic.Value(bool).init(false);
         const first_len = "Hi! What would you like help with?".len;
-        var completion = try consumeGatewaySseStream(alloc, &reader, &chunks, Chunks.record, null, null, &cancelled, first_len + 1, .{});
+        var completion = try consumeGatewaySseStream(alloc, &reader, &chunks, Chunks.record, null, null, null, &cancelled, first_len + 1, .{});
         defer deinitGatewayCompletion(alloc, &completion);
         try std.testing.expectEqualStrings("Hi! What would you like help with?\n", completion.content.?);
         try std.testing.expectEqualStrings(cases[0].expected, chunks.text.items);
@@ -9205,7 +9230,7 @@ fn consumeTestReply(alloc: std.mem.Allocator, payload: []const u8, conversation:
     const Noop = struct {
         fn chunk(_: *anyopaque, _: []const u8) void {}
     };
-    return consumeSseStreamTraced(alloc, &reader, undefined, Noop.chunk, null, null, null, null, &cancel_flag, null, null, null, null, conversation);
+    return consumeSseStreamTraced(alloc, &reader, undefined, Noop.chunk, null, null, null, null, null, &cancel_flag, null, null, null, null, conversation);
 }
 
 fn testCallIds(alloc: std.mem.Allocator, completion: types.ModelCompletion) ![]u8 {
@@ -9780,6 +9805,48 @@ test "consumeSseStream replaces preliminary results and preserves the first fina
         types.AuthoritativeToolAdmission.admitted,
         types.authoritativeToolAdmission(completion),
     );
+}
+
+test "consumeSseStream hands over a provider-run call once its final result streams in" {
+    const payload =
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"exa_search\",\"input\":{\"query\":\"q\"},\"providerExecuted\":true}\n\n" ++
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"c1\",\"preliminary\":true,\"result\":{\"partial\":true}}\n\n" ++
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"c1\",\"result\":{\"final\":true}}\n\n" ++
+        "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"after\"}\n\n" ++
+        "data: [DONE]\n\n";
+    const Recorder = struct {
+        log: [4][]const u8 = undefined,
+        len: usize = 0,
+        result_ok: bool = false,
+
+        fn chunk(raw: *anyopaque, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, text, "after")) self.push("text");
+        }
+
+        fn providerResult(raw: *anyopaque, call: types.ToolCall) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result_ok = std.mem.eql(u8, call.id, "c1") and
+                call.provenance == .provider_executed and
+                std.mem.eql(u8, call.provider_result orelse "", "{\"final\":true}");
+            self.push("result");
+        }
+
+        fn push(self: *@This(), entry: []const u8) void {
+            if (self.len < self.log.len) self.log[self.len] = entry;
+            self.len += 1;
+        }
+    };
+    var recorder = Recorder{};
+    var reader = std.Io.Reader.fixed(payload);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var completion = try consumeSseStreamTraced(std.testing.allocator, &reader, &recorder, Recorder.chunk, null, null, null, null, Recorder.providerResult, &cancel_flag, null, null, null, null, .{});
+    defer deinitGatewayCompletion(std.testing.allocator, &completion);
+
+    try std.testing.expectEqual(@as(usize, 2), recorder.len);
+    try std.testing.expectEqualStrings("result", recorder.log[0]);
+    try std.testing.expectEqualStrings("text", recorder.log[1]);
+    try std.testing.expect(recorder.result_ok);
 }
 
 fn checkConsumeSseAllocationFailures(alloc: std.mem.Allocator) !void {
@@ -14462,6 +14529,7 @@ test "consumeSseStreamTraced releases every owned resource cleanly on OOM and er
                 onChunk,
                 onChunk,
                 null,
+                null,
                 &cancel_flag,
                 null,
                 null,
@@ -14498,6 +14566,7 @@ test "consumeSseStreamTraced releases every owned resource cleanly on OOM and er
             Check.onChunk,
             Check.onChunk,
             null,
+            null,
             &cancel_flag,
             null,
             null,
@@ -14530,6 +14599,7 @@ test "consumeSseStreamTraced releases every owned resource cleanly on OOM and er
             Check.onToolStart,
             null,
             Check.onChunk,
+            null,
             null,
             &cancel_flag,
             null,

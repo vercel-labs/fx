@@ -563,7 +563,7 @@ pub const Runtime = struct {
     /// Whether `closed_unseen` holds a child, read without the lock.
     closed_waiting: std.atomic.Value(bool) = .init(false),
     test_batch_roster_error: if (@import("builtin").is_test) ?anyerror else void = if (@import("builtin").is_test) null else {},
-    /// Continuations `continueYieldedWorks` saved whose slots have not
+    /// Continuations `continueStoppedWorks` saved whose slots have not
     /// started yet, until `startHeldContinues`. Guarded by `admission_mutex`.
     held_continues: std.ArrayList(HeldContinue) = .empty,
     /// Whether `held_continues` holds one, read without the lock.
@@ -2049,10 +2049,13 @@ pub const Runtime = struct {
     }
 
     /// Continues each open persistent child whose last work ended `cancelled`
-    /// or `interrupted` while its turn was yielded, saving a continuation work
-    /// that replaces the stopped one. Its slot waits for `startHeldContinues`.
-    /// Call right after `Runtime.create` and before `resumeReports`.
-    pub fn continueYieldedWorks(self: *Runtime) void {
+    /// or `interrupted` while fx itself stopped its turn, by an upgrade's
+    /// restart or a close such as a closed window, saving a continuation work
+    /// that replaces the stopped one (`Store.childTurnStoppedByFx`). A crash
+    /// is no stop of fx's, so its work stays interrupted and owes its report.
+    /// Its slot waits for `startHeldContinues`. Call right after
+    /// `Runtime.create` and before `resumeReports`.
+    pub fn continueStoppedWorks(self: *Runtime) void {
         if (comptime host_target.is_wasm) return;
         var arena_state = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_state.deinit();
@@ -2074,11 +2077,11 @@ pub const Runtime = struct {
         for (initial.children) |child| {
             const candidate = yieldedContinuationCandidate(child, self.closingIndexLocked(child.id) != null);
             if (candidate == .skip) continue;
-            const yielded = self.children.parent.store.childTurnYielded(a, child.id) catch |err| {
+            const stopped = self.children.parent.store.childTurnStoppedByFx(a, child.id) catch |err| {
                 debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=log_read err={s}", .{ child.id, child.last_work_id.?, @errorName(err) });
                 continue;
             };
-            if (!yielded) continue;
+            if (!stopped) continue;
             if (candidate == .no_saved_admission) {
                 debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=no_saved_admission", .{ child.id, child.last_work_id.? });
                 continue;
@@ -2159,7 +2162,7 @@ pub const Runtime = struct {
         self.continues_held.store(true, .release);
     }
 
-    /// Starts the slots of the continuations `continueYieldedWorks` saved, in
+    /// Starts the slots of the continuations `continueStoppedWorks` saved, in
     /// continue mode. The app calls it from its main loop, because a slot
     /// reaches the app through `child_runner.context`: `App.init` opens the
     /// host on a local that it then copies (`rebindHost`), and a slot started
@@ -5872,17 +5875,28 @@ test "a message to a new subagent while fx waits to restart is refused and start
     try waitUntilQuiet(runtime);
 }
 
-fn markChildTurnYielded(alloc: Allocator, parent: *child_state.TestParent, child_id: []const u8) !void {
+/// How fx stopped the child's working turn in `stoppedReviewer`.
+const ChildTurnStop = enum { yield, close };
+
+/// Leaves the child's working turn open in its log as `stop` does: the
+/// yield marker of an upgrade's restart, or the mark a close writes as the
+/// session closes.
+fn markChildTurnStopped(alloc: Allocator, parent: *child_state.TestParent, child_id: []const u8, stop: ChildTurnStop) !void {
     const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), child_id, parent.home, parent.seed(""));
     defer child.close();
     try child.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
-    try std.testing.expectEqual(true, try child.markYielded());
+    if (stop == .yield) try std.testing.expectEqual(true, try child.markYielded());
 }
 
 /// A reviewer whose working turn yielded and whose work a quit then
 /// cancelled, with its admission saved: what a Ctrl+G restart leaves for the
 /// next open. Returns the child's id and the cancelled work's id, in `arena`.
 fn yieldedReviewer(alloc: Allocator, arena: Allocator, parent: *child_state.TestParent) !struct { []const u8, []const u8 } {
+    return stoppedReviewer(alloc, arena, parent, .yield);
+}
+
+/// `yieldedReviewer`, with the child's turn stopped as `stop` says.
+fn stoppedReviewer(alloc: Allocator, arena: Allocator, parent: *child_state.TestParent, stop: ChildTurnStop) !struct { []const u8, []const u8 } {
     const child_id, const work_id = blk: {
         var fixture = MailboxFixture{ .hold = true };
         defer fixture.deinit();
@@ -5912,11 +5926,48 @@ fn yieldedReviewer(alloc: Allocator, arena: Allocator, parent: *child_state.Test
         try waitUntilQuiet(runtime);
         break :blk .{ cid, wid };
     };
-    try markChildTurnYielded(alloc, parent, child_id);
+    try markChildTurnStopped(alloc, parent, child_id, stop);
     return .{ child_id, work_id };
 }
 
-test "continueYieldedWorks continues a cancelled child with yielded turn and saved admission, and suppresses old report" {
+test "continueStoppedWorks continues a child whose turn fx's close stopped, as it does a yielded one" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const child_id, const old_work_id = try stoppedReviewer(alloc, arena, &parent, .close);
+
+    var children2 = child_state.V2Children.init(alloc, parent.parent, parent.home);
+    defer children2.deinit();
+    var fixture2 = MailboxFixture{ .hold = true };
+    defer fixture2.deinit();
+    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
+    defer runtime2.deinit();
+    runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
+
+    runtime2.continueStoppedWorks();
+    runtime2.startHeldContinues();
+    try waitForRuns(&fixture2, 1);
+    {
+        var reg = try runtime2.managed.state_store.load(arena);
+        try std.testing.expectEqualStrings(old_work_id, reg.findById(child_id).?.active.?.replaces.?);
+    }
+    // The stopped work's owed report is skipped: its continuation reports.
+    runtime2.resumeReports(parent.parent);
+    try std.testing.expectEqual(@as(usize, 0), fixture2.reportCount());
+
+    fixture2.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime2);
+    try std.testing.expectEqual(@as(usize, 1), fixture2.runs.load(.seq_cst));
+    try std.testing.expectEqual(true, fixture2.began_continues_yielded.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), fixture2.reportCount());
+    try std.testing.expect(std.mem.find(u8, fixture2.reports.items[0], " completed ") != null);
+}
+
+test "continueStoppedWorks continues a cancelled child with yielded turn and saved admission, and suppresses old report" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -5934,12 +5985,12 @@ test "continueYieldedWorks continues a cancelled child with yielded turn and sav
     defer runtime2.deinit();
     runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
 
-    runtime2.continueYieldedWorks();
+    runtime2.continueStoppedWorks();
     runtime2.startHeldContinues();
     try waitForRuns(&fixture2, 1);
 
     // A second call while the continuation runs saves nothing more.
-    runtime2.continueYieldedWorks();
+    runtime2.continueStoppedWorks();
 
     {
         var reg = try runtime2.managed.state_store.load(alloc);
@@ -5963,8 +6014,8 @@ test "continueYieldedWorks continues a cancelled child with yielded turn and sav
 
     fixture2.release.set(io_mod.getIo());
     try waitUntilQuiet(runtime2);
-    // Calling continueYieldedWorks again after completion saves nothing more.
-    runtime2.continueYieldedWorks();
+    // Calling continueStoppedWorks again after completion saves nothing more.
+    runtime2.continueStoppedWorks();
 
     try std.testing.expectEqual(@as(usize, 1), fixture2.runs.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 1), fixture2.begun.load(.seq_cst));
@@ -5995,7 +6046,7 @@ test "a continuation's slot starts only from startHeldContinues, so it runs thro
     defer runtime2.deinit();
     runtime2.report_sink = .{ .context = &before, .post_fn = MailboxFixture.post };
 
-    runtime2.continueYieldedWorks();
+    runtime2.continueStoppedWorks();
     // The open saved the continuation and started no slot, which would run
     // through the context that is about to move.
     try std.testing.expect(!runtime2.managed.hasRunningChild(child_id));
@@ -6038,7 +6089,7 @@ test "a host closed before it starts its held continuations runs none and leaves
         const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
         defer runtime2.deinit();
         runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
-        runtime2.continueYieldedWorks();
+        runtime2.continueStoppedWorks();
         var reg = try runtime2.managed.state_store.load(arena);
         break :blk try arena.dupe(u8, reg.findById(child_id).?.active.?.id);
     };
@@ -6071,7 +6122,7 @@ test "a held continuation whose slot cannot start reports to its parent at once,
 
     // The open already resumed the owed reports, and skipped the stopped
     // work's: only a post now tells the parent this one failed.
-    runtime2.continueYieldedWorks();
+    runtime2.continueStoppedWorks();
     start_test_controls.test_fail_spawn = true;
     defer start_test_controls.test_fail_spawn = false;
     runtime2.startHeldContinues();
@@ -6081,11 +6132,11 @@ test "a held continuation whose slot cannot start reports to its parent at once,
     try std.testing.expectEqual(@as(usize, 1), fixture2.reportCount());
     const report = fixture2.reports.items[0];
     try std.testing.expect(std.mem.find(u8, report, " failed ") != null);
-    try std.testing.expect(std.mem.find(u8, report, "could not continue the turn that the upgrade restart stopped: fx could not start a thread for it.") != null);
+    try std.testing.expect(std.mem.find(u8, report, "could not continue the turn that fx stopped when it restarted or closed: fx could not start a thread for it.") != null);
     try std.testing.expect(std.mem.find(u8, report, "Send it a message to go on.") != null);
 }
 
-test "continueYieldedWorks skips a cancelled child whose log does not end in a yielded turn" {
+test "continueStoppedWorks skips a cancelled child whose log does not end in a yielded turn" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -6119,7 +6170,7 @@ test "continueYieldedWorks skips a cancelled child whose log does not end in a y
     defer runtime2.deinit();
     runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
 
-    runtime2.continueYieldedWorks();
+    runtime2.continueStoppedWorks();
     try waitUntilQuiet(runtime2);
     try std.testing.expectEqual(@as(usize, 0), fixture2.runs.load(.seq_cst));
     var reg = try runtime2.managed.state_store.load(alloc);
@@ -6131,7 +6182,7 @@ test "continueYieldedWorks skips a cancelled child whose log does not end in a y
     try std.testing.expectEqualStrings(old_work_id, pending[0].work_id);
 }
 
-test "continueYieldedWorks skips a yielded child with no saved admission and leaves report pending" {
+test "continueStoppedWorks skips a yielded child with no saved admission and leaves report pending" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -6148,7 +6199,7 @@ test "continueYieldedWorks skips a yielded child with no saved admission and lea
         .{ .spawned = .{ .child = child_id, .work_id = old_work_id, .data = spawn_data } },
         .{ .finished = .{ .child = child_id, .work_id = old_work_id, .outcome = .cancelled, .data = "{\"report\":true,\"cause\":\"fx_quit\"}" } },
     });
-    try markChildTurnYielded(alloc, &parent, child_id);
+    try markChildTurnStopped(alloc, &parent, child_id, .yield);
 
     var children2 = child_state.V2Children.init(alloc, parent.parent, parent.home);
     defer children2.deinit();
@@ -6158,7 +6209,7 @@ test "continueYieldedWorks skips a yielded child with no saved admission and lea
     defer runtime2.deinit();
     runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
 
-    runtime2.continueYieldedWorks();
+    runtime2.continueStoppedWorks();
     try waitUntilQuiet(runtime2);
     try std.testing.expectEqual(@as(usize, 0), fixture2.runs.load(.seq_cst));
     var reg = try runtime2.managed.state_store.load(alloc);
@@ -6170,7 +6221,7 @@ test "continueYieldedWorks skips a yielded child with no saved admission and lea
     try std.testing.expectEqualStrings(old_work_id, pending[0].work_id);
 }
 
-test "continueYieldedWorks skips a closed child" {
+test "continueStoppedWorks skips a closed child" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -6193,7 +6244,7 @@ test "continueYieldedWorks skips a closed child" {
         try waitUntilQuiet(runtime);
         break :blk cid;
     };
-    try markChildTurnYielded(alloc, &parent, child_id);
+    try markChildTurnStopped(alloc, &parent, child_id, .yield);
     try parent.stateStore().close(child_id, "close-1");
 
     var children2 = child_state.V2Children.init(alloc, parent.parent, parent.home);
@@ -6204,7 +6255,7 @@ test "continueYieldedWorks skips a closed child" {
     defer runtime2.deinit();
     runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
 
-    runtime2.continueYieldedWorks();
+    runtime2.continueStoppedWorks();
     try waitUntilQuiet(runtime2);
     try std.testing.expectEqual(@as(usize, 0), fixture2.runs.load(.seq_cst));
     var reg = try runtime2.managed.state_store.load(alloc);
@@ -11898,11 +11949,11 @@ fn startFailedStuckResult(buf: []u8, agent: []const u8, cause: []const u8) []con
 /// `status` before the message is sent again, because the subagent's record
 /// still holds an earlier work. Allocated in `a`.
 fn startFailedReport(a: Allocator, cause: []const u8, messages: usize, held: bool) ![]const u8 {
-    // A continuation carries no message: the upgrade restart stopped the turn
-    // partway, and nothing resumes it until the owner writes again.
+    // A continuation carries no message: fx's restart or close stopped the
+    // turn partway, and nothing resumes it until the owner writes again.
     if (messages == 0) {
-        if (held) return a.print("The subagent could not continue the turn that the upgrade restart stopped: {s}. Call status before you send it a message to go on.", .{cause});
-        return a.print("The subagent could not continue the turn that the upgrade restart stopped: {s}. Send it a message to go on.", .{cause});
+        if (held) return a.print("The subagent could not continue the turn that fx stopped when it restarted or closed: {s}. Call status before you send it a message to go on.", .{cause});
+        return a.print("The subagent could not continue the turn that fx stopped when it restarted or closed: {s}. Send it a message to go on.", .{cause});
     }
     if (messages > 1) {
         if (held) return a.print("The subagent could not start the work your {d} messages made: {s}. They never ran. Call status before you send them again.", .{ messages, cause });
@@ -11946,7 +11997,7 @@ test "a continuation that cannot start while the subagent's record holds an earl
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const text = try startFailedReport(arena_state.allocator(), "fx could not start a thread for it", 0, true);
-    try std.testing.expectEqualStrings("The subagent could not continue the turn that the upgrade restart stopped: fx could not start a thread for it. Call status before you send it a message to go on.", text);
+    try std.testing.expectEqualStrings("The subagent could not continue the turn that fx stopped when it restarted or closed: fx could not start a thread for it. Call status before you send it a message to go on.", text);
 }
 
 /// What decides whether a child is idle once its work's report goes
@@ -16472,7 +16523,7 @@ test "FXC-2139 T4: Store.load OOM callers keep safe fallbacks and emit trace dia
         try std.testing.expect(std.mem.find(u8, trace, "event=idle_unknown child=") != null);
     }
 
-    // 2. continueYieldedWorks and continueOneYieldedChildLocked
+    // 2. continueStoppedWorks and continueOneYieldedChildLocked
     {
         var parent: child_state.TestParent = undefined;
         try parent.init(alloc);
@@ -16492,9 +16543,9 @@ test "FXC-2139 T4: Store.load OOM callers keep safe fallbacks and emit trace dia
         const runtime2 = try Runtime.create(shot.allocator(), &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
         defer runtime2.deinit();
 
-        // Fail the initial load in continueYieldedWorks.
+        // Fail the initial load in continueStoppedWorks.
         shot.armRange(0, 1);
-        runtime2.continueYieldedWorks();
+        runtime2.continueStoppedWorks();
         shot.disarm();
         {
             var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{ .mode = .read_only });
@@ -16514,7 +16565,7 @@ test "FXC-2139 T4: Store.load OOM callers keep safe fallbacks and emit trace dia
         var fail_idx: usize = 1;
         while (fail_idx < 64) : (fail_idx += 1) {
             shot.armRange(fail_idx, 1);
-            runtime2.continueYieldedWorks();
+            runtime2.continueStoppedWorks();
             shot.disarm();
             var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), inner_trace_path, .{ .mode = .read_only });
             defer trace_file.close(io_mod.getIo());
