@@ -493,7 +493,7 @@ class ProfileSupplementPathTests(unittest.TestCase):
         profile.write_text("x", encoding="utf-8")
         destination = self.root / "production.txt"
         self.assert_messages(
-            lambda: profile_supplement._dump_profile_text(self.toolchain, profile, destination, label="production", log_dir=self.root),
+            lambda: profile_supplement._dump_profile_text(self.toolchain, profile, destination, label="production", log_dir=self.root, progress=profile_supplement._TemporaryProgress()),
             destination,
             f"could not read production text profile: {destination}: Permission denied",
             f"production text profile is missing: {destination}",
@@ -671,6 +671,32 @@ class ProfileSupplementPathTests(unittest.TestCase):
                 self.assertEqual([f"the temporary production text profile {production_text} could not be removed"], raised.exception.__notes__)
                 self.assertFalse(benchmark_text.exists())
             production_text.unlink()
+            with self.subTest(case="a text whose folder loses its search permission after the dump"):
+                # The ship gate of #5039: llvm-profdata wrote the production
+                # text, and then its folder went to 000. The text was left,
+                # and its note was lost.
+                from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+                folder = output_text.parent
+                folder.chmod(0)
+                holds = mode_holds(lambda: folder.joinpath("probe").write_text(""))
+                folder.chmod(0o755)
+                folder.joinpath("probe").unlink(missing_ok=True)
+                if holds:
+                    def locking_profdata(argv, **kwargs):
+                        result = self.profdata(argv, **kwargs)
+                        if str(production_text) in argv:
+                            folder.chmod(0)
+                        return result
+
+                    try:
+                        with mock.patch.object(profile_supplement, "run_checked", locking_profdata), self.assertRaises(PgsoError) as raised:
+                            run()
+                    finally:
+                        folder.chmod(0o755)
+                    self.assertEqual(f"could not read production text profile: {production_text}: Permission denied", str(raised.exception))
+                    self.assertEqual([f"the temporary production text profile {production_text} could not be removed"], raised.exception.__notes__)
+                    production_text.unlink()
             with self.subTest(case="a temporary that the failed step never made"):
                 # The deep review of #5027: in a folder that cannot be
                 # searched, the removal of a file that was never made fails

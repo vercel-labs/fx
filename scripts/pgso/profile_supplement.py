@@ -375,7 +375,9 @@ def _dump_profile_text(
     *,
     label: str,
     log_dir: pathlib.Path,
+    progress: _TemporaryProgress,
 ) -> None:
+    progress.started.add(destination)
     run_checked(
         (
             str(toolchain.llvm_profdata),
@@ -391,6 +393,9 @@ def _dump_profile_text(
         log_path=log_dir / f"{label}-profile-text.json",
         require_empty_stderr=True,
     )
+    # llvm-profdata ended well, so the text is there, even if the check
+    # below cannot read it any more.
+    progress.made.add(destination)
     if missing_or_empty(destination, f"{label} text profile"):
         raise PgsoError(f"{label} text profile is missing: {destination}")
 
@@ -454,9 +459,7 @@ def _dump_profile_texts(
         (production_profile, production_text, "production"),
         (benchmark_profile, benchmark_text, "benchmark"),
     ):
-        progress.started.add(destination)
-        _dump_profile_text(toolchain, profile, destination, label=label, log_dir=log_dir)
-        progress.made.add(destination)
+        _dump_profile_text(toolchain, profile, destination, label=label, log_dir=log_dir, progress=progress)
 
 
 def _replace(temporary: pathlib.Path, destination: pathlib.Path, what: str) -> None:
