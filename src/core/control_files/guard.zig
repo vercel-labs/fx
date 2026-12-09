@@ -288,8 +288,10 @@ pub const Guard = struct {
     profile_real: []u8,
     /// What this run answers a run that starts beside it: the accepted state after the last look.
     published: live_answer.Published = .{},
-    /// The slots' `accepted_changes` when the answer was last published; null before the first.
+    /// The slots' `accepted_changes` and `person_writes` when the answer was last published; null before the first.
     published_changes: ?u64 = null,
+    /// Bumped each time a person's step hands the guard what it wrote, so the answer is published again.
+    person_writes: std.atomic.Value(u64) = .init(0),
     server: ?*live_answer.Server = null,
     /// The start found an older live run of this profile and could not take its answer: every item was compared with
     /// nothing accepted (`tests/tla/control_files/AskLiveRun.tla` ask-mutant-unsure-uses-disk).
@@ -674,12 +676,23 @@ pub const Guard = struct {
     /// guard's lock held, after each look and answer.
     fn publish(self: *Guard) void {
         // A check that changed nothing publishes nothing, so it stays as cheap as before (`RULES.md` R2.2).
-        var changes: u64 = 0;
+        var changes: u64 = self.person_writes.load(.seq_cst);
         for (self.slots) |slot| changes +%= slot.accepted_changes;
         if (self.published_changes) |last| if (last == changes) return;
         var lists: [item_count]?[]const observe.Entry = @splat(null);
-        for (self.slots, 0..) |slot, index| {
+        // A person's step this run took no check for yet counts as accepted, as the next check takes it: it is what
+        // the person wrote, never the disk. An undecided item keeps what both versions allow (finding 14), and a
+        // mods or profiles step names only part of its item, so those wait for the check.
+        self.person_mutex.lockUncancelable(io_mod.getIo());
+        defer self.person_mutex.unlock(io_mod.getIo());
+        for (self.slots, items.all, 0..) |slot, item, index| {
             lists[index] = if (slot.accepted) |accepted| accepted.entries else &.{};
+            const written = slot.person_write orelse continue;
+            if (slot.state != .accepted or slot.uncertain != null) continue;
+            switch (items.spec(item).kind) {
+                .whole_file, .keys => lists[index] = written.observation.entries,
+                .agents, .mods => {},
+            }
         }
         const bytes = record.encodeAccepted(self.gpa, &lists, self.profile_real) catch |err| {
             // The last answer stays; a run that asks it compares the disk with that older state and asks.
@@ -1082,10 +1095,19 @@ pub const Guard = struct {
             },
         }
         const slot = &self.slots[@backingInt(item)];
-        self.person_mutex.lockUncancelable(io_mod.getIo());
-        defer self.person_mutex.unlock(io_mod.getIo());
-        if (slot.person_write) |*old| old.deinit();
-        slot.person_write = .{ .observation = observation, .rels = rels };
+        {
+            self.person_mutex.lockUncancelable(io_mod.getIo());
+            defer self.person_mutex.unlock(io_mod.getIo());
+            if (slot.person_write) |*old| old.deinit();
+            slot.person_write = .{ .observation = observation, .rels = rels };
+        }
+        _ = self.person_writes.fetchAdd(1, .seq_cst);
+        // A run that starts beside this one now must hear what the person just wrote, not only what the last check
+        // took, or it takes the step for a change no one can attribute. A running check publishes at its end.
+        if (self.mutex.tryLock()) {
+            defer self.unlock();
+            if (self.started) self.publish();
+        }
     }
 
     fn personWritePending(self: *Guard, index: usize) bool {
@@ -1698,6 +1720,32 @@ const Collector = struct {
         try self.questions.append(self.arena, .{ .id = id, .item = item, .label = label, .detail = detail, .uncertain = uncertain });
     }
 };
+
+test "a person's step is in this run's answer at once, before a check takes it, so a run beside it does not ask" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data = "{}" });
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const guard = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home, .alone = true });
+    defer guard.deinit();
+    _ = try guard.check(arena);
+
+    // fx's own step writes the person's full-access acknowledgment, as the terminal does at its start.
+    const written = "{\"yolo_acknowledged\":true}";
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data = written });
+    try guard.recordPersonWrite(.settings, .{ .file = written });
+    const answer = (try record.parseAccepted(arena, guard.published.bytes.?)).?;
+    try std.testing.expectEqualStrings(written, answer.accepted[@backingInt(Item.settings)].?[0].bytes);
+    try std.testing.expectEqualStrings(guard.profile_real, answer.profile.?);
+}
 
 test "an agent's change is put back with a held copy, and a person's change between turns is asked or held" {
     const alloc = std.testing.allocator;
