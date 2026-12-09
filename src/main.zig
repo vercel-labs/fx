@@ -9688,7 +9688,7 @@ test "active approval prompt flushes pending reply text before draining queued t
 
     const call_id = try gpa.dupe(u8, "call-approval-flush");
     const tool_name = try gpa.dupe(u8, "shell");
-    try app.main_agent.worker.pushEvent(gpa, .{ .tool_lifecycle = .{ .provisional = .{
+    try app.main_agent.worker.pushEvent(gpa, .{ .tool_lifecycle = &.{ .provisional = .{
         .id = .{ .turn_id = 1, .call_id = call_id },
         .tool_name = tool_name,
         .activity_kind = .command,
@@ -9731,7 +9731,7 @@ test "newly opened approval prompt flushes pending reply text and drains tool_li
 
     const call_id = try gpa.dupe(u8, "call-newly-opened-approval");
     const tool_name = try gpa.dupe(u8, "shell");
-    try app.main_agent.worker.pushEvent(gpa, .{ .tool_lifecycle = .{ .provisional = .{
+    try app.main_agent.worker.pushEvent(gpa, .{ .tool_lifecycle = &.{ .provisional = .{
         .id = .{ .turn_id = 1, .call_id = call_id },
         .tool_name = tool_name,
         .activity_kind = .command,
@@ -9844,7 +9844,7 @@ test "inline file approval flushes turn 1 pending text when begin_prompt boundar
     try std.testing.expect(app.main_agent.approval_prompt.isActive());
 
     try app.main_agent.worker.pushEvent(gpa, .{
-        .begin_prompt = try types.dupeUserTurn(gpa, .{ .text = @constCast("next turn report"), .images = &.{} }),
+        .begin_prompt = &.{ .text = @constCast("next turn report"), .images = &.{} },
     });
 
     try App.tickAgentInContext({}, &app, &app.main_agent);
@@ -10092,7 +10092,7 @@ test "a hidden agent's finished turn is committed at drain once a scrollback han
     worker.active_turn_id = 9;
     worker.direct_steering_closed = true;
     try worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("still showing") } });
-    try worker.pushEvent(gpa, .{ .finish_prompt = .{ .turn = turn } });
+    try worker.pushEvent(gpa, .{ .finish_prompt = &.{ .turn = turn } });
     try worker.postMail(gpa, .{
         .author = .child,
         .prompt = try gpa.dupe(u8, "a report"),
@@ -11167,7 +11167,7 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     const message = try subagent_reports.messageText(alloc, "astra", "astra", "Astra has a note.", 4096, null, &.{});
     defer alloc.free(message);
     try app.main_agent.worker.pushEvent(gpa, .{
-        .begin_prompt = try types.dupeUserTurn(gpa, .{ .text = message, .images = &.{}, .author = .child }),
+        .begin_prompt = &.{ .text = message, .images = &.{}, .author = .child },
     });
     try App.tickAgentInContext({}, &app, &app.main_agent);
     try flushFrameForTest(&app);
@@ -14562,7 +14562,7 @@ fn runReportBetweenFinishAndCommit(
     // The worker streamed turn N and finished it. Its finish waits for the loop.
     try session.appendProgress(user_n, .{}, .{});
     if (spawn_child) try session.appendChildLines(&.{.{ .spawned = .{ .child = "late", .work_id = "w-late", .data = "{\"kind\":\"persistent\"}" } }});
-    try child.agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = turn_n } });
+    try child.agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = turn_n } });
     try postTestReport(&app, &reporter, "SECOND_CHILD_REPORT");
     App.AgentsAppRuntime.takePosts(&app);
     try std.testing.expectEqual(@as(usize, 1), child.agent.worker.queuedPromptCount());
@@ -14845,7 +14845,7 @@ test "a hidden agent's turn that its own tick commits reaches the report queued 
     worker.active_turn_id = 9;
     worker.direct_steering_closed = true;
     try worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("still showing") } });
-    try worker.pushEvent(gpa, .{ .finish_prompt = .{ .turn = turn } });
+    try worker.pushEvent(gpa, .{ .finish_prompt = &.{ .turn = turn } });
     const earlier = try gpa.alloc(types.HistoryTurn, 1);
     earlier[0] = .{ .assistant = .{
         .user = .{ .text = try gpa.dupe(u8, "earlier prompt") },

@@ -677,6 +677,20 @@ pub const AssistantPacer = struct {
         return self.pending.items.len > 0 or self.tail_slots.items.len > 0 or self.deferred_presentation != null or self.held_calls.items.len > 0;
     }
 
+    /// Whether a boundary, such as a tool row, waits for the reveal. It waits
+    /// only while the newest step arrived less than one reveal window ago;
+    /// older steps may all show at once (`tests/tla/assistant_stream/StreamTail.tla`
+    /// `SmoothReveal`, `BoundedStall`). Text with no step has no arrival
+    /// time, so it is waited for.
+    pub fn boundaryWaits(self: *const AssistantPacer, now_ns: i128) bool {
+        const newest = if (self.tail_slots.items.len > 0)
+            self.tail_slots.items[self.tail_slots.items.len - 1]
+        else
+            return self.pending.items.len > 0;
+        const arrived_ns = newest.arrived_ns orelse return true;
+        return now_ns - arrived_ns < reveal_drain_window_ns;
+    }
+
     /// Holds a call's Ctrl+O line while the text before it is still pending,
     /// so writing the line never shows that text early. Returns false when
     /// nothing is pending and the caller writes the line now.
@@ -1475,6 +1489,22 @@ test "presentation boundary emits the queued block before continuing" {
     try pacer.flushPresentationAtBoundary(alloc, 0, cap.callbacks());
     try std.testing.expectEqualStrings(paragraph, cap.emitted.items);
     try std.testing.expect(!pacer.hasPending());
+}
+
+test "a boundary waits only for a step that arrived within the reveal window" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    const now_ns: i128 = 10 * std.time.ns_per_s;
+
+    try std.testing.expect(!pacer.boundaryWaits(now_ns));
+    try pacer.enqueue(alloc, "text with no step ");
+    try std.testing.expect(pacer.boundaryWaits(now_ns));
+
+    try pacer.setTailAt(alloc, 1, now_ns - reveal_drain_window_ns);
+    try std.testing.expect(!pacer.boundaryWaits(now_ns));
+    try pacer.setTailAt(alloc, 2, now_ns - reveal_drain_window_ns + 1);
+    try std.testing.expect(pacer.boundaryWaits(now_ns));
 }
 
 test "tick emits a complete UTF-8 block" {

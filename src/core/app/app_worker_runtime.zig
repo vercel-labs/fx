@@ -74,7 +74,7 @@ fn discardCodeBlock(_: *anyopaque, block: assistant_presentation.CodeBlockPayloa
 
 fn discardThematicRule(_: *anyopaque) !void {}
 fn discardPicker(_: *anyopaque) !void {}
-fn discardAssistantTail(_: *anyopaque, events: []assistant_presentation.Event) !void {
+fn discardAssistantTail(_: *anyopaque, events: []assistant_presentation.Event, _: i128) !void {
     assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
 }
 fn discardContextCompaction(_: *anyopaque, _: worker_runtime.ContextCompaction) !void {}
@@ -99,7 +99,7 @@ pub const WorkerEventHandlers = struct {
     append_table: *const fn (*anyopaque, assistant_presentation.TablePayload) anyerror!void = discardTable,
     append_code_block: *const fn (*anyopaque, assistant_presentation.CodeBlockPayload) anyerror!void = discardCodeBlock,
     append_thematic_rule: *const fn (*anyopaque) anyerror!void = discardThematicRule,
-    append_assistant_tail: *const fn (*anyopaque, []assistant_presentation.Event) anyerror!void = discardAssistantTail,
+    append_assistant_tail: *const fn (*anyopaque, []assistant_presentation.Event, i128) anyerror!void = discardAssistantTail,
     drain_assistant_text: *const fn (*anyopaque) anyerror!AssistantTextDrainResult,
     /// Holds a call's Ctrl+O line until the paced text before it is shown;
     /// false when nothing is pending and the line is written now.
@@ -264,14 +264,14 @@ test "shutdown settles queued finishes once without double-saving a pacer-deferr
             try std.testing.expect(app.pacer.deferFinish(assistant_pacer.DeferredPresentation.fromFinishedPrompt(finished)));
             try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
         } else {
-            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = finished });
+            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &finished });
         }
         // Shutdown drains queued worker finishes without double-saving a turn
         // whose presentation remained deferred in the pacer. Neither a begin nor
         // a presentation event may invoke UI or admit another prompt.
-        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("later prompt") } });
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("later prompt") } });
         try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{ .text = @constCast("do not render") } });
-        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = .{ .assistant = .{
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = .{ .assistant = .{
             .user = .{ .text = @constCast("later prompt") },
             .assistant = @constCast("later answer"),
         } } } });
@@ -385,7 +385,7 @@ fn batchContainsTerminalClosure(
             .tool_lifecycle => |value| value,
             else => continue,
         };
-        switch (lifecycle) {
+        switch (lifecycle.*) {
             .terminal => |terminal| {
                 if (terminal.id.turn_id == id.turn_id and
                     std.mem.eql(u8, terminal.id.call_id, id.call_id)) return true;
@@ -484,7 +484,7 @@ fn scanSegmentEvent(state: HeadSegmentScan, event: WorkerEvent) HeadSegmentScan 
         .begin_presented_prompt => |id| .{ .turn = id },
         .begin_resumed_prompt, .begin_continued_prompt => |started| .{ .turn = started.turn_id },
         .turn_phase_update => |phase| .{ .turn = phase.turn_id },
-        .tool_lifecycle => |lifecycle| switch (lifecycle) {
+        .tool_lifecycle => |lifecycle| switch (lifecycle.*) {
             .turn_finished => |finished| .{ .settled = finished.outcome == .interrupted },
             .provisional => |value| .{ .turn = value.id.turn_id },
             .authoritative_started => |value| .{ .turn = value.id.turn_id },
@@ -543,7 +543,7 @@ pub fn Runtime(comptime App: type) type {
                     .admit
                 else
                     .drop,
-                .tool_lifecycle => |lifecycle| switch (lifecycle) {
+                .tool_lifecycle => |lifecycle| switch (lifecycle.*) {
                     .provisional => |started| cancelledToolStartAdmission(presenter, started.id, batch_events),
                     .authoritative_started => |started| cancelledToolStartAdmission(presenter, started.id, batch_events),
                     .progress => .drop,
@@ -595,7 +595,7 @@ pub fn Runtime(comptime App: type) type {
             while (batch.claim()) |event| {
                 defer worker_runtime.freeWorkerEvent(batch.alloc, event);
                 switch (event) {
-                    .finish_prompt => |finished| try persistFinishedPrompt(app, agent, finished),
+                    .finish_prompt => |finished| try persistFinishedPrompt(app, agent, finished.*),
                     else => debug_trace.logf("worker", "shutdown worker event dropped kind={s}", .{@tagName(event)}),
                 }
             }
@@ -653,12 +653,12 @@ pub fn Runtime(comptime App: type) type {
                 switch (event) {
                     .finish_prompt => |finished| {
                         if (can_persist) {
-                            persistFinishedPrompt(app, agent, finished) catch {
+                            persistFinishedPrompt(app, agent, finished.*) catch {
                                 can_persist = false;
                             };
                         } else {
                             debug_trace.logf("worker", "finished turn not persisted after earlier save failure", .{});
-                            acknowledgeDroppedFinish(agent, finished, "not_persisted");
+                            acknowledgeDroppedFinish(agent, finished.*, "not_persisted");
                         }
                     },
                     else => debug_trace.logf("worker", "presentation failure discarded worker event kind={s}", .{@tagName(event)}),
@@ -809,7 +809,10 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn pushAssistantTail(app: *App, agent: *AppAgent, events: []assistant_presentation.Event) !void {
-            try pushEvent(app, agent, .{ .assistant_presentation = .{ .assistant_tail = events } });
+            try pushEvent(app, agent, .{ .assistant_presentation = .{ .assistant_tail = .{
+                .events = events,
+                .queued_ns = io_mod.nanoTimestamp(),
+            } } });
         }
 
         pub fn pushCommandOutput(
@@ -846,7 +849,8 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
             defer scratch.deinit();
-            try pushEvent(app, agent, .{ .tool_lifecycle = try withMcpToolName(app, agent, scratch.allocator(), event) });
+            const lifecycle = try withMcpToolName(app, agent, scratch.allocator(), event);
+            try pushEvent(app, agent, .{ .tool_lifecycle = &lifecycle });
         }
 
         /// `event`, with the MCP tool a starting call runs
@@ -910,11 +914,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn pushSemanticNotice(app: *App, agent: *AppAgent, notice: types.SemanticNotice) !void {
-            try pushEvent(app, agent, .{ .semantic_notice = notice });
+            try pushEvent(app, agent, .{ .semantic_notice = &notice });
         }
 
         pub fn pushDiffBlock(app: *App, agent: *AppAgent, payload: diff_mod.DiffEntryPayload) !void {
-            try pushOwnedEvent(app, agent, .{ .diff_block = payload });
+            const boxed = try worker_runtime.box(std.heap.c_allocator, payload);
+            errdefer std.heap.c_allocator.destroy(boxed);
+            try pushOwnedEvent(app, agent, .{ .diff_block = boxed });
         }
 
         /// Mirrors the pending request's file review into the approval prompt.
@@ -1499,7 +1505,7 @@ pub fn Runtime(comptime App: type) type {
                         agent.stream.active = true;
                         agent.stream.turn_started_ms = io_mod.milliTimestamp();
                         app.shell.render_requests.request(.footer);
-                        try handlers.write_user_prompt(handlers.ctx, prompt);
+                        try handlers.write_user_prompt(handlers.ctx, prompt.*);
                     },
                     .begin_prompt_with_skill_bindings => |begin| {
                         if (!try requireAssistantTextDrain(handlers)) {
@@ -1597,10 +1603,10 @@ pub fn Runtime(comptime App: type) type {
                                 drain_owns_current = false;
                                 try handlers.append_thematic_rule(handlers.ctx);
                             },
-                            .assistant_tail => |events| {
+                            .assistant_tail => |tail| {
                                 if (!isSubagent(app, agent)) {
                                     drain_owns_current = false;
-                                    try handlers.append_assistant_tail(handlers.ctx, events);
+                                    try handlers.append_assistant_tail(handlers.ctx, tail.events, tail.queued_ns);
                                 }
                             },
                             .attempt_start => {
@@ -1698,10 +1704,10 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
-                        observeTokenPassDenial(app, notice);
-                        try handlers.semantic_notice(handlers.ctx, notice);
+                        observeTokenPassDenial(app, notice.*);
+                        try handlers.semantic_notice(handlers.ctx, notice.*);
                     },
-                    .launch_effort_settled => |settled| applySettledLaunchEffort(app, agent, settled),
+                    .launch_effort_settled => |settled| applySettledLaunchEffort(app, agent, settled.*),
                     .model_call => |record| {
                         if (comptime @hasField(App, "model_cache")) {
                             if (record.outcome == .completed) {
@@ -1712,10 +1718,10 @@ pub fn Runtime(comptime App: type) type {
                         // in Ctrl+O, so it waits for text still being paced
                         // out instead of showing that text early, as in
                         // front of an approval.
-                        if (!try handlers.hold_model_call(handlers.ctx, record)) {
+                        if (!try handlers.hold_model_call(handlers.ctx, record.*)) {
                             // A call of a turn the person stopped can settle
                             // after fx wrote the turn's Cancelled line.
-                            try writeModelCallNotice(handlers.ctx, handlers.semantic_notice, record, interrupted_segment);
+                            try writeModelCallNotice(handlers.ctx, handlers.semantic_notice, record.*, interrupted_segment);
                         }
                     },
                     .route_recovery_status => |status| {
@@ -1732,7 +1738,7 @@ pub fn Runtime(comptime App: type) type {
                         if (status.kind == .recovered or status.kind == .failed) {
                             _ = app.shell.worker_status_state().clear_route_recovery();
                         } else {
-                            app.shell.worker_status_state().set_route_recovery(status);
+                            app.shell.worker_status_state().set_route_recovery(status.*);
                         }
                         // A request that starts waiting for a sign-in opens it,
                         // once; signing in continues the request. Only the
@@ -1744,11 +1750,11 @@ pub fn Runtime(comptime App: type) type {
                             }
                         }
                         app.shell.render_requests.request(.footer);
-                        try recordRouteRecoveryNotice(app, status);
+                        try recordRouteRecoveryNotice(app, status.*);
                         if (comptime agents.hasAgentField(App, "child_run")) {
-                            app_agents_runtime.Runtime(App).noteChildFailure(app, agent, status);
+                            app_agents_runtime.Runtime(App).noteChildFailure(app, agent, status.*);
                             const waiting = app.shell.worker_status_state().waitsForUser();
-                            if (!was_waiting and waiting) app_agents_runtime.Runtime(App).noteChildWaiting(app, agent, status);
+                            if (!was_waiting and waiting) app_agents_runtime.Runtime(App).noteChildWaiting(app, agent, status.*);
                             // A wait the user ended leaves nothing for the parent to answer.
                             if (!waiting) agent.worker.parent_may_continue.store(false, .seq_cst);
                         }
@@ -1774,7 +1780,7 @@ pub fn Runtime(comptime App: type) type {
                         // request now sends instead of this session's own
                         // sign-in.
                         const waited_for_sign_in = app.shell.worker_status_state().waitsForSignIn();
-                        try handlers.credential_refreshed(handlers.ctx, credential);
+                        try handlers.credential_refreshed(handlers.ctx, credential.*);
                         if (waited_for_sign_in) if (comptime @hasDecl(App, "closeRecoverySignInForStoredLogin")) {
                             if (agent == app.screenAgent()) try app.closeRecoverySignInForStoredLogin(credential.source);
                         };
@@ -1792,23 +1798,26 @@ pub fn Runtime(comptime App: type) type {
                         applyTurnPhase(app, agent, update);
                     },
                     .diff_block => |payload| {
+                        // The handler takes the payload; the box is the drain's.
                         drain_owns_current = false;
-                        try handlers.diff_block(handlers.ctx, payload);
+                        const owned_payload = payload.*;
+                        batch.alloc.destroy(payload);
+                        try handlers.diff_block(handlers.ctx, owned_payload);
                     },
                     .context_compaction => |value| {
                         if (comptime @hasDecl(@TypeOf(agent.worker), "resolveContextCompaction")) {
                             agent.worker.resolveContextCompaction(
                                 std.heap.c_allocator,
-                                value,
+                                value.*,
                                 handlers.ctx,
                                 handlers.context_compaction,
                             );
                         } else {
-                            try handlers.context_compaction(handlers.ctx, value);
+                            try handlers.context_compaction(handlers.ctx, value.*);
                         }
                     },
                     .tool_lifecycle => |lifecycle| {
-                        switch (lifecycle) {
+                        switch (lifecycle.*) {
                             .provisional, .authoritative_started => {
                                 if (!try requireAssistantTextDrain(handlers)) {
                                     try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
@@ -1819,27 +1828,27 @@ pub fn Runtime(comptime App: type) type {
                             .progress, .terminal, .turn_finished => {},
                         }
                         if (comptime agents.hasAgentField(App, "child_run")) {
-                            app_agents_runtime.Runtime(App).noteChildToolLifecycle(app, agent, lifecycle);
+                            app_agents_runtime.Runtime(App).noteChildToolLifecycle(app, agent, lifecycle.*);
                         }
-                        try applyToolLifecycle(app, agent, handlers.tool_lifecycle, lifecycle);
+                        try applyToolLifecycle(app, agent, handlers.tool_lifecycle, lifecycle.*);
                     },
                     .finish_prompt => |finished| {
                         var accepted = false;
                         errdefer if (!accepted) {
                             if (can_persist_finished) {
-                                persistFinishedPrompt(app, agent, finished) catch {
+                                persistFinishedPrompt(app, agent, finished.*) catch {
                                     can_persist_finished = false;
                                 };
                             } else {
                                 debug_trace.logf("worker", "finished turn not persisted after earlier save failure", .{});
-                                acknowledgeDroppedFinish(agent, finished, "not_persisted");
+                                acknowledgeDroppedFinish(agent, finished.*, "not_persisted");
                             }
                         };
                         try flushPendingCommandOutputAtTurnBoundary(app, handlers);
                         const stream_before_reset = agent.stream;
                         resetStream(app, agent, false);
                         app.shell.render_requests.request(.footer);
-                        const delivery = try handlers.append_history_turn(handlers.ctx, finished);
+                        const delivery = try handlers.append_history_turn(handlers.ctx, finished.*);
                         accepted = true;
                         switch (delivery) {
                             .retained => {
@@ -1876,9 +1885,9 @@ pub fn Runtime(comptime App: type) type {
                         if (comptime @hasField(App, "program_status")) {
                             if (notice.tone == .@"error" and !offScreen(app, agent)) app.program_status.noteFailure();
                         }
-                        observeTokenPassDenial(app, notice);
+                        observeTokenPassDenial(app, notice.*);
                         app.shell.render_requests.request(.footer);
-                        try handlers.error_text(handlers.ctx, notice);
+                        try handlers.error_text(handlers.ctx, notice.*);
                     },
                     .restore_failed_prompt => |prompt| try restoreFailedPrompt(app, agent, prompt),
                 }
@@ -2905,7 +2914,7 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     try expectProgramStatusReports(&app, "\x1b]7501;state=idle:app=fx\x1b\\");
 
     app.agent().worker.processing = true;
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("push it") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("push it") } });
     try tickNoop(&app);
     try expectProgramStatusReports(&app, "\x1b]7501;state=working:app=fx\x1b\\");
 
@@ -2964,9 +2973,9 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     );
 
     app.agent().worker.processing = true;
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("again") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("again") } });
     try tickNoop(&app);
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
         .topic = "system",
         .tone = .@"error",
         .body = "request failed: ConnectionRefused",
@@ -3002,7 +3011,7 @@ test "core.app_worker_runtime drives OSC 9;4 progress across the turn lifecycle 
     try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
 
     app.agent().worker.processing = true;
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("fix it") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("fix it") } });
     try tickNoop(&app);
     try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
     try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
@@ -3024,7 +3033,7 @@ test "core.app_worker_runtime drives OSC 9;4 progress across the turn lifecycle 
     try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
 
     app.agent().worker.processing = true;
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("try again") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("try again") } });
     try tickNoop(&app);
     try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
 
@@ -3036,7 +3045,7 @@ test "core.app_worker_runtime drives OSC 9;4 progress across the turn lifecycle 
 
     // Starting the next turn clears the error indicator and returns to working.
     app.agent().worker.processing = true;
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("retry") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("retry") } });
     try tickNoop(&app);
     try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
     try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
@@ -3292,7 +3301,7 @@ fn testWaitingStatus(attempt: usize) types.RouteRecoveryStatus {
 }
 
 fn queueLifecycle(app: *FakeApp, event: types.ToolLifecycleEvent) !void {
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .tool_lifecycle = event });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .tool_lifecycle = &event });
 }
 
 fn queueToolStart(
@@ -3352,14 +3361,14 @@ test "detached worker batch frees claimed current and unvisited suffix exactly o
     ));
     try events.append(alloc, try worker_runtime.dupeWorkerEvent(
         alloc,
-        .{ .tool_lifecycle = .{ .progress = .{
+        .{ .tool_lifecycle = &.{ .progress = .{
             .id = .{ .turn_id = 1, .call_id = "suffix-lifecycle" },
             .text = "suffix progress",
         } } },
     ));
     try events.append(alloc, try worker_runtime.dupeWorkerEvent(
         alloc,
-        .{ .diff_block = .{
+        .{ .diff_block = &.{
             .preview = @constCast("preview"),
         } },
     ));
@@ -3837,7 +3846,7 @@ test "core.app_worker_runtime resets turn token counters on begin and finish" {
         .active = true,
         .token_progress = .{ .input_tokens = 10, .output_tokens = 20 },
     };
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = try types.dupeUserTurn(std.heap.c_allocator, .{ .text = @constCast("next"), .images = &.{} }) });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("next"), .images = &.{} } });
     try tickNoop(&app);
     try std.testing.expectEqual(types.TurnTokenProgress{}, app.agent().stream.token_progress);
     try std.testing.expect(!app.shell.render_requests.blocksFrameCommit());
@@ -3846,7 +3855,7 @@ test "core.app_worker_runtime resets turn token counters on begin and finish" {
         .active = true,
         .token_progress = .{ .input_tokens = 30, .output_tokens = 40 },
     };
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = .{ .compacted_summary = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = .{ .compacted_summary = .{
         .summary = try std.heap.c_allocator.dupe(u8, "summary"),
         .removed_turn_count = 1,
         .compaction_count = 1,
@@ -3859,7 +3868,7 @@ test "core.app_worker_runtime projects route recovery status activity and clears
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = testWaitingStatus(1) });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &testWaitingStatus(1) });
     try tickNoop(&app);
 
     switch (app.shell.activityProjection()) {
@@ -3872,7 +3881,7 @@ test "core.app_worker_runtime projects route recovery status activity and clears
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 
     app.shell.render_requests.clearReason(.footer);
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = try types.dupeUserTurn(std.heap.c_allocator, .{ .text = @constCast("next"), .images = &.{} }) });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("next"), .images = &.{} } });
     try tickNoop(&app);
 
     try std.testing.expect(app.shell.activityProjection() == .none);
@@ -3883,7 +3892,7 @@ test "core.app_worker_runtime clears route recovery activity on clear event but 
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = testWaitingStatus(2) });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &testWaitingStatus(2) });
     try tickNoop(&app);
     switch (app.shell.activityProjection()) {
         .turn_thinking => {},
@@ -3894,11 +3903,11 @@ test "core.app_worker_runtime clears route recovery activity on clear event but 
     try tickNoop(&app);
     try std.testing.expect(app.shell.activityProjection() == .none);
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &.{
         .kind = .terminal_provider_error,
         .attempt = 3,
     } });
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
         .topic = "system",
         .tone = .@"error",
         .body = "request failed",
@@ -3914,13 +3923,13 @@ test "core.app_worker_runtime replaces a waiting status with its terminal attemp
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = testWaitingStatus(1) });
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &testWaitingStatus(1) });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &.{
         .kind = .terminal_provider_error,
         .attempt = 1,
         .diagnostic = types.ModelFailureDiagnostic.init("TestProviderSerializationFailed"),
     } });
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
         .topic = "system",
         .tone = .@"error",
         .body = "request failed",
@@ -3941,13 +3950,13 @@ test "core.app_worker_runtime a recovery leaves no status and no recovered summa
     defer app.deinit();
 
     app.agent().stream.active = true;
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = testWaitingStatus(2) });
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &testWaitingStatus(2) });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &.{
         .kind = .recovered,
         .text = testRecoveryText("Connection lost · retrying (try 2) · 5s"),
         .attempt = 2,
     } });
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = .{ .compacted_summary = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = .{ .compacted_summary = .{
         .summary = try std.heap.c_allocator.dupe(u8, "summary"),
         .removed_turn_count = 1,
         .compaction_count = 1,
@@ -3983,7 +3992,7 @@ test "core.app_worker_runtime writes a terminal route recovery where it happened
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &.{
         .kind = .terminal_provider_error,
         .attempt = 2,
         .cause = .rate_limited,
@@ -4019,7 +4028,7 @@ test "core.app_worker_runtime writes a model call as a full-only notice without 
     var handlers = NoopBridge.handlers(&app);
     handlers.drain_assistant_text = Capture.drain;
     handlers.semantic_notice = Capture.write;
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = &.{
         .at_ms = 1_000,
         .elapsed_ms = 2_140,
         .provider = "gateway",
@@ -4083,14 +4092,14 @@ test "a call line of the turn the person stopped is marked for its place above t
     app.agent().worker.processing = true;
     app.agent().worker.active_turn_id = 1;
     app.agent().worker.worker_cancel_requested.store(true, .seq_cst);
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = call });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = &call });
     try queueTurnFinished(&app, 1, .interrupted);
     try Runtime(FakeApp).tick(&app, app.agent(), handlers);
 
     // The next turn's call, with nothing stopped.
     app.agent().worker.worker_cancel_requested.store(false, .seq_cst);
     app.agent().worker.active_turn_id = 2;
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = call });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = &call });
     try Runtime(FakeApp).tick(&app, app.agent(), handlers);
 
     try std.testing.expectEqual(@as(usize, 2), Capture.count);
@@ -4117,7 +4126,7 @@ test "app worker holds a model call's line behind paced text instead of showing 
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{
         .assistant_presentation = .{ .text = @constCast(text) },
     });
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = test_held_call });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = &test_held_call });
     try Runtime(FakeApp).tick(&app, (&app).agent(), bridge.handlers());
 
     // An approval opening now would find the text still unshown.
@@ -4145,7 +4154,7 @@ test "app worker writes a held model call's line before the tool that shows its 
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{
         .assistant_presentation = .{ .text = @constCast(text) },
     });
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = test_held_call });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = &test_held_call });
     try queueToolStart(&app, 1, "read_a", "read_file");
     try Runtime(FakeApp).tick(&app, (&app).agent(), bridge.handlers());
 
@@ -4163,8 +4172,8 @@ test "core.app_worker_runtime keeps recovery module statuses out of the transcri
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = testWaitingStatus(1) });
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &testWaitingStatus(1) });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &.{
         .kind = .recovered,
         .text = testRecoveryText("Connection lost · retrying (try 2) · 5s"),
         .attempt = 2,
@@ -4182,7 +4191,7 @@ test "core.app_worker_runtime skips the recovery record for statuses dropped by 
     app.agent().worker.processing = true;
     app.agent().worker.worker_cancel_requested.store(true, .seq_cst);
     app.agent().stream.active = true;
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &.{
         .kind = .terminal_provider_error,
         .attempt = 1,
     } });
@@ -4222,7 +4231,7 @@ test "core.app_worker_runtime projects API status text as sticky status row" {
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = try types.dupeUserTurn(std.heap.c_allocator, .{ .text = @constCast("next"), .images = &.{} }) });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("next"), .images = &.{} } });
     try tickNoop(&app);
     try std.testing.expect(app.shell.activityProjection() == .none);
 }
@@ -4231,7 +4240,7 @@ test "core.app_worker_runtime suppresses route recovery activity while question 
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &.{
         .kind = .content_filter,
     } });
     try tickNoop(&app);
@@ -4828,7 +4837,7 @@ test "core.app_worker_runtime cancellation suppresses payloads but retains turn 
     } });
     try queueToolTerminal(&app, 1, "call", .cancelled, "Cancelled read");
     try queueTurnFinished(&app, 1, .interrupted);
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = .{ .compacted_summary = .{
             .summary = @constCast("history"),
             .removed_turn_count = 1,
@@ -5097,10 +5106,10 @@ test "core.app_worker_runtime prompt boundary drains paced text before writing t
         .token_progress = .{ .input_tokens = 10, .output_tokens = 20 },
     };
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{
-        .begin_prompt = try types.dupeUserTurn(std.heap.c_allocator, .{
+        .begin_prompt = &.{
             .text = @constCast("next prompt"),
             .images = &.{},
-        }),
+        },
     });
     try Runtime(FakeApp).tick(&app, (&app).agent(), bridge.handlers());
 
@@ -5159,10 +5168,10 @@ test "core.app_worker_runtime blocked prompt drain retains the prompt before res
         .token_progress = .{ .input_tokens = 10, .output_tokens = 20 },
     };
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{
-        .begin_prompt = try types.dupeUserTurn(std.heap.c_allocator, .{
+        .begin_prompt = &.{
             .text = @constCast("next prompt"),
             .images = &.{},
-        }),
+        },
     });
 
     const Capture = struct {
@@ -5242,12 +5251,12 @@ test "core.app_worker_runtime blocked assistant drain retains current event and 
     defer app.deinit();
 
     try queueToolStart(&app, 1, "blocked", "read_file");
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .semantic_notice = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .semantic_notice = &.{
         .topic = "system",
         .tone = .information,
         .body = "notice",
     } });
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .semantic_notice = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .semantic_notice = &.{
         .topic = "context",
         .tone = .warning,
         .body = "context",
@@ -5403,7 +5412,7 @@ test "core.app_worker_runtime semantic notice handler failure returns through dr
     defer app.deinit();
     try app.agent().worker.pushEvent(
         std.heap.c_allocator,
-        .{ .semantic_notice = .{
+        .{ .semantic_notice = &.{
             .topic = "permissions",
             .tone = .success,
             .body = "approval",
@@ -5412,7 +5421,7 @@ test "core.app_worker_runtime semantic notice handler failure returns through dr
     );
     try app.agent().worker.pushEvent(
         std.heap.c_allocator,
-        .{ .semantic_notice = .{
+        .{ .semantic_notice = &.{
             .topic = "system",
             .tone = .information,
             .body = "unvisited suffix",
@@ -5456,7 +5465,7 @@ test "core.app_worker_runtime text turn finishes after its rendered block" {
         .assistant_presentation = .{ .text = @constCast("slow") },
     });
     try queueTurnFinished(&app, 1, .completed);
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = .{ .compacted_summary = .{
             .summary = @constCast("history"),
             .removed_turn_count = 1,
@@ -5495,7 +5504,7 @@ test "core.app_worker_runtime queued begin waits for deferred completed turn sum
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{
         .assistant_presentation = .{ .text = @constCast("prior answer") },
     });
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = .{ .assistant = .{
             .user = .{ .text = @constCast("prior prompt"), .images = &.{} },
             .assistant = @constCast("prior answer"),
@@ -5508,7 +5517,7 @@ test "core.app_worker_runtime queued begin waits for deferred completed turn sum
         .terminal_outcome = .completed,
     } });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{
-        .begin_prompt = .{ .text = @constCast("queued prompt"), .images = &.{} },
+        .begin_prompt = &.{ .text = @constCast("queued prompt"), .images = &.{} },
     });
 
     try Runtime(FakeApp).tick(&app, (&app).agent(), bridge.handlers());
@@ -5534,7 +5543,7 @@ test "core.app_worker_runtime split batches finalize lifecycle before history" {
     try std.testing.expectEqual(@as(usize, 0), app.shell.toolActivityRecordCount());
     try std.testing.expectEqual(@as(usize, 0), app.shell.lifecyclePinCount());
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = .{ .compacted_summary = .{
             .summary = @constCast("history"),
             .removed_turn_count = 1,
@@ -5579,10 +5588,7 @@ test "core.app_worker_runtime reset before drain fences interrupted prefix and k
     } });
     try queueToolTerminal(&app, 1, "cancelled", .cancelled, "Cancelled");
     try queueTurnFinished(&app, 1, .interrupted);
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = try types.dupeUserTurn(
-        std.heap.c_allocator,
-        .{ .text = @constCast("next"), .images = &.{} },
-    ) });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("next"), .images = &.{} } });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{
         .text = @constCast("turn two"),
     } });
@@ -5652,7 +5658,7 @@ test "core.app_worker_runtime cancellation leaves an earlier completed segment d
     try queueToolTerminal(&app, 1, "completed-call", .completed, "Read");
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{ .text = @constCast("earlier completed answer") } });
     try queueTurnFinished(&app, 1, .completed);
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("later request") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("later request") } });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_phase_update = .{ .turn_id = 2, .step_id = 1, .phase = .thinking } });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{ .text = @constCast("cancelled later answer") } });
     try queueTurnFinished(&app, 2, .interrupted);
@@ -5680,7 +5686,7 @@ test "core.app_worker_runtime reducer failure preserves a completed turn in the 
         .id = .{ .turn_id = 1, .call_id = "call" },
         .text = "Reading",
     } });
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = .{ .assistant = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = .{ .assistant = .{
         .user = .{ .text = @constCast("accepted request") },
         .assistant = @constCast("completed answer"),
     } } } });
@@ -5706,7 +5712,7 @@ test "core.app_worker_runtime failed turn terminalizes tool lifecycle before err
     const entry_id = app.shell.focusedToolEntryId().?;
 
     try queueTurnFinished(&app, 1, .failed);
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
         .topic = "system",
         .tone = .@"error",
         .body = "request failed",
@@ -5770,7 +5776,7 @@ test "core.app_worker_runtime error text resets active stream and requests foote
         .phase = .generating,
         .last_activity_kind = .ask,
     };
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
         .topic = "system",
         .tone = .@"error",
         .body = "request failed",
@@ -5827,7 +5833,7 @@ test "core.app_worker_runtime blocked error drain retains the error and suffix i
         .phase = .generating,
         .last_activity_kind = .ask,
     };
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
         .topic = "system",
         .tone = .@"error",
         .body = "request failed",
@@ -6015,7 +6021,7 @@ test "core.app_worker_runtime diff receiver cleans transferred payload on error"
     try Runtime(FakeApp).pushDiffBlock(&app, (&app).agent(), .{
         .preview = try c_alloc.dupe(u8, "diff preview"),
     });
-    try app.agent().worker.pushEvent(c_alloc, .{ .error_text = .{
+    try app.agent().worker.pushEvent(c_alloc, .{ .error_text = &.{
         .topic = "system",
         .tone = .@"error",
         .body = "suffix",
@@ -6164,7 +6170,7 @@ test "core.app_worker_runtime finalizes open command output at the turn boundary
         true,
     );
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = .{ .compacted_summary = .{
             .summary = @constCast("finished"),
             .removed_turn_count = 1,
@@ -6255,7 +6261,7 @@ test "core.app_worker_runtime blocks frame attempts until worker event batch set
     try Runtime(FakeApp).pushCommandOutput(&app, (&app).agent(), lifecycle_id, .stdout, "one\n");
     try Runtime(FakeApp).pushCommandOutputComplete(&app, (&app).agent(), lifecycle_id);
     try queueToolTerminal(&app, lifecycle_id.turn_id, lifecycle_id.call_id, .failed, "failed");
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
         .topic = "system",
         .tone = .@"error",
         .body = "request failed",
@@ -6407,7 +6413,7 @@ test "worker finish delivery separates unaccepted work from committed presentati
         handlers.ctx = &capture;
         handlers.append_history_turn = Capture.history;
         for ([_][]const u8{ "first answer", "second answer" }) |answer| {
-            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = .{ .assistant = .{
+            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = .{ .assistant = .{
                 .user = .{ .text = @constCast("request") },
                 .assistant = @constCast(answer),
             } } } });
@@ -6434,7 +6440,7 @@ test "unaccepted worker finish records save failure, keeps deferred presentation
     var handlers = NoopBridge.handlers(&app);
     handlers.append_history_turn = Capture.history;
     for ([_][]const u8{ "earlier answer", "answer" }) |answer| {
-        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = .{ .assistant = .{
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = .{ .assistant = .{
             .user = .{ .text = @constCast("request") },
             .assistant = @constCast(answer),
         } } } });
@@ -6449,10 +6455,9 @@ test "unaccepted worker finish records save failure, keeps deferred presentation
 }
 
 test "a segment scan carried by any give-back decides like one full scan" {
+    const interrupted_5: types.ToolLifecycleEvent = .{ .turn_finished = .{ .turn_id = 5, .outcome = .interrupted } };
+    const completed_6: types.ToolLifecycleEvent = .{ .turn_finished = .{ .turn_id = 6, .outcome = .completed } };
     const finished = struct {
-        fn event(turn_id: u64, outcome: types.TurnPresentationOutcome) WorkerEvent {
-            return .{ .tool_lifecycle = .{ .turn_finished = .{ .turn_id = turn_id, .outcome = outcome } } };
-        }
         fn phase(turn_id: u64) WorkerEvent {
             return .{ .turn_phase_update = .{ .turn_id = turn_id, .step_id = 1, .phase = .generating } };
         }
@@ -6460,13 +6465,13 @@ test "a segment scan carried by any give-back decides like one full scan" {
     var prompt_text = "p".*;
     const alphabet = [_]WorkerEvent{
         .clear_route_recovery_status,
-        .{ .begin_prompt = .{ .text = &prompt_text } },
+        .{ .begin_prompt = &.{ .text = &prompt_text } },
         .{ .begin_presented_prompt = 5 },
         .{ .begin_resumed_prompt = .{ .turn_id = 6, .author = .user } },
         finished.phase(5),
         finished.phase(6),
-        finished.event(5, .interrupted),
-        finished.event(6, .completed),
+        .{ .tool_lifecycle = &interrupted_5 },
+        .{ .tool_lifecycle = &completed_6 },
     };
     const max_len = 6;
     var events: [max_len]WorkerEvent = undefined;
@@ -6559,7 +6564,7 @@ fn queueBudgetEvents(app: *FakeApp, events: []const BudgetEvent) !void {
         .text => |value| try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{
             .text = @constCast(value),
         } }),
-        .prompt => |value| try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast(value) } }),
+        .prompt => |value| try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast(value) } }),
         .finished => |finished| try queueTurnFinished(app, finished.turn_id, finished.outcome),
     };
 }
@@ -6799,7 +6804,7 @@ const GateApp = struct {
 
     fn pushFinish(self: *GateApp, answer: []const u8) !void {
         const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast(answer) } };
-        try self.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = turn } });
+        try self.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = turn } });
     }
 
     /// What the loop does with the events it took: applies them, here by dropping them.
@@ -6839,7 +6844,7 @@ const NoticeApp = struct {
     fn endCancelledTurn(self: *NoticeApp, turn_id: u64) !void {
         const worker = &self.main_agent.worker;
         const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
-        try worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = turn, .turn_id = turn_id } });
+        try worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = turn, .turn_id = turn_id } });
         worker.finishProcessing();
         try Runtime(NoticeApp).finishCancelNotice(self, self.agent());
         // `tests/tla/recovery/Resume.tla` ShownCancelKept: a kill now lets
@@ -7187,7 +7192,7 @@ test "a cancelled turn's finish the loop drops unsaved keeps its cancel unsaid (
     agent.cancel_notice = .{ .turn_id = 41, .shown_on = .line };
 
     const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = turn, .turn_id = 41 } });
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
     const taken = agent.worker.takeEventBatch();
     var batch = DetachedWorkerEventBatch.fromTake(std.heap.c_allocator, taken);
     defer batch.deinit();
@@ -7366,7 +7371,7 @@ const FlushApp = struct {
         worker.active_turn_id = 9;
         worker.direct_steering_closed = true;
         try worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast(shown) } });
-        try worker.pushEvent(gpa, .{ .finish_prompt = .{ .turn = finished_turn } });
+        try worker.pushEvent(gpa, .{ .finish_prompt = &.{ .turn = finished_turn } });
         try worker.postMail(gpa, try queuedRequest(gpa, "a report"));
         try std.testing.expect(worker.queued_prompts.items[0].delivery.isContinuation());
         worker.finishProcessing();
@@ -7405,7 +7410,7 @@ test "a typed prompt behind a deferred presentation starts immediately once drai
     const agent = app.agent();
     agent.worker.enableCommitGate();
     try agent.worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("still showing") } });
-    try agent.worker.pushEvent(gpa, .{ .finish_prompt = .{ .turn = FlushApp.finished_turn } });
+    try agent.worker.pushEvent(gpa, .{ .finish_prompt = &.{ .turn = FlushApp.finished_turn } });
     try agent.worker.enqueuePrompt(gpa, try FlushApp.queuedRequest(gpa, "typed"));
     try std.testing.expect(agent.worker.commitGateWaitsForCommit());
 
@@ -7432,7 +7437,7 @@ test "a drain commit failure is acknowledged without blocking the next hold" {
     app.fail_commit = false;
     app.pacer.clear(app.alloc);
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{ .text = @constCast("second") } });
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = FlushApp.finished_turn } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = FlushApp.finished_turn } });
     try Runtime(FlushApp).tick(&app, agent, app.handlers());
     try std.testing.expectEqual(@as(usize, 2), app.commits);
     try std.testing.expectEqual(@as(u32, 0), agent.worker.unacknowledged_finishes);
@@ -7449,7 +7454,7 @@ test "typed text that missed a finished turn starts immediately after drain comm
     worker.active_turn_id = 9;
     try worker.admitInteractivePrompt(gpa, try FlushApp.queuedRequest(gpa, "typed while the turn ran"));
     try worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("still showing") } });
-    try worker.pushEvent(gpa, .{ .finish_prompt = .{ .turn = FlushApp.finished_turn } });
+    try worker.pushEvent(gpa, .{ .finish_prompt = &.{ .turn = FlushApp.finished_turn } });
     worker.finishProcessing();
     try std.testing.expect(worker.queued_prompts.items[0].delivery.isContinuation());
 

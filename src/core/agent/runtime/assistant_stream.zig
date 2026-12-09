@@ -939,7 +939,7 @@ fn eventsEqual(a: assistant_presentation.Event, b: assistant_presentation.Event)
             }
             break :blk true;
         },
-        .assistant_tail => |events| eventSlicesEqual(events, b.assistant_tail),
+        .assistant_tail => |tail| eventSlicesEqual(tail.events, b.assistant_tail.events),
     };
 }
 
