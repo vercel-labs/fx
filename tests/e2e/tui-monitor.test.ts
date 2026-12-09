@@ -560,7 +560,7 @@ scenario("events arrive while the agent is busy without being held or joined, an
 });
 
 scenario("babysit with until ends the monitor immediately with the matching line", async (profile) => {
-  const watch = `echo $$ > pid.txt; ${GATE}; echo 'check 1: pending'; sleep 1; echo 'PR #123 merged'; sleep 600`;
+  const watch = `echo $$ > pid.txt; ${GATE}; echo 'check 1: pending'; while [ ! -f go2 ]; do sleep 0.05; done; echo 'PR #123 merged'; sleep 600`;
   profile.script("Babysit PR 123 until merged.", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: watch, label: "PR 123", until: "merged" }),
     () => fakeGatewayFinalText("PR_WATCH_STARTED"),
@@ -572,12 +572,39 @@ scenario("babysit with until ends the monitor immediately with the matching line
   await shell.session.waitForReplyAndTurnEnd("PR_WATCH_STARTED", 30_000);
   const pid = pidOf(profile);
   openGate(profile);
+  await shell.session.waitForText("SAW_PENDING", 30_000);
+  writeFileSync(join(profile.workspace, "go2"), "1");
   await shell.session.waitForText("SAW_MERGED", 30_000);
   await shell.session.waitForPane((pane) => !/\b1 monitor\b/.test(pane), 10_000);
   await waitFor(() => !processAlive(pid), "backing process to stop after until match", 15_000);
   expect(monitorTrace(profile, "event=stop id=mon-1 reason=until")).toHaveLength(1);
   const last = monitorRequests(profile).at(-1)!;
   expect(last).toContain("PR #123 merged");
+  expect(last).toContain("monitor ended: until matched");
+});
+
+scenario("an unsupported until pattern returns rewrite guidance so the model recovers on the next call", async (profile) => {
+  const watch = `echo $$ > pid.txt; ${GATE}; echo 'Error: disk full'; sleep 600`;
+  profile.script("Watch for errors.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: watch, label: "errs", until: "(?i)error" }),
+    () => fakeGatewayToolCall("m2", "monitor", { action: "start", command: watch, label: "errs", until: "[Ee]rror" }),
+    () => fakeGatewayFinalText("ERRS_WATCH_STARTED"),
+    () => fakeGatewayFinalText("SAW_ERROR_END"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  await shell.session.sendText("Watch for errors.");
+  await shell.session.waitForReplyAndTurnEnd("ERRS_WATCH_STARTED", 30_000);
+  const firstResult = (JSON.parse(toolResult(profile, "m1")) as { value: string }).value;
+  expect(firstResult).toContain('"(?i)" at byte 0');
+  expect(firstResult).toContain("[Ee]rror");
+  expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
+  const pid = pidOf(profile);
+  openGate(profile);
+  await shell.session.waitForText("SAW_ERROR_END", 30_000);
+  await waitFor(() => !processAlive(pid), "process to stop after recovered until match", 15_000);
+  expect(monitorTrace(profile, "event=stop id=mon-1 reason=until")).toHaveLength(1);
+  const last = monitorRequests(profile).at(-1)!;
+  expect(last).toContain("Error: disk full");
   expect(last).toContain("monitor ended: until matched");
 });
 

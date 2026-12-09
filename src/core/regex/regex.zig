@@ -27,6 +27,39 @@ pub const max_group_depth: usize = 32;
 /// Errors from compiling a regular expression.
 pub const CompileError = std.mem.Allocator.Error || error{ InvalidPattern, PatternTooLong };
 
+/// Why a pattern was refused by `compile`.
+pub const ProblemKind = enum {
+    inline_flag,
+    word_boundary,
+    counted_repeat,
+    lookaround,
+    backreference,
+    other,
+};
+
+/// The first syntax problem found in a pattern, with its byte offset and length.
+pub const Problem = struct {
+    kind: ProblemKind,
+    offset: usize,
+    len: usize,
+};
+
+/// Returns the first syntax problem in `pattern`, or null when `pattern` is
+/// syntactically valid (ignoring `max_pattern_bytes` and `max_program_insts`).
+/// Allocates nothing and runs in linear time.
+pub fn diagnose(pattern: []const u8) ?Problem {
+    var parser: Parser(false) = .{ .alloc = {}, .pattern = pattern, .classes = {} };
+    parser.parseAlt() catch return parser.problem orelse .{
+        .kind = .other,
+        .offset = parser.index,
+        .len = @min(1, pattern.len - parser.index),
+    };
+    if (parser.index != pattern.len) {
+        return .{ .kind = .other, .offset = parser.index, .len = @min(1, pattern.len - parser.index) };
+    }
+    return null;
+}
+
 const ClassSet = std.bit_set.Static(256);
 const StateSet = std.bit_set.Static(max_program_insts);
 
@@ -161,7 +194,7 @@ fn compileProgram(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Re
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var parser: Parser = .{ .alloc = arena, .pattern = pattern };
+    var parser: Parser(true) = .{ .alloc = arena, .pattern = pattern, .classes = .empty };
     const tree = try parser.parseAlt();
     if (parser.index != pattern.len) return error.InvalidPattern;
 
@@ -194,201 +227,284 @@ const RepeatKind = enum { star, plus, optional };
 
 const ClassItem = union(enum) { byte: u8, set: ClassSet };
 
-const Parser = struct {
-    alloc: std.mem.Allocator,
-    pattern: []const u8,
-    index: usize = 0,
-    depth: usize = 0,
-    classes: std.ArrayList(ClassSet) = .empty,
+fn Parser(comptime build_tree: bool) type {
+    const Out = if (build_tree) *Node else void;
+    const AllocField = if (build_tree) std.mem.Allocator else void;
+    const ClassesField = if (build_tree) std.ArrayList(ClassSet) else void;
 
-    fn peek(self: *const Parser) ?u8 {
-        if (self.index >= self.pattern.len) return null;
-        return self.pattern[self.index];
-    }
+    return struct {
+        const Self = @This();
 
-    fn node(self: *Parser, value: Node) CompileError!*Node {
-        const created = try self.alloc.create(Node);
-        created.* = value;
-        return created;
-    }
+        alloc: AllocField,
+        pattern: []const u8,
+        index: usize = 0,
+        depth: usize = 0,
+        classes: ClassesField,
+        problem: ?Problem = null,
 
-    fn parseAlt(self: *Parser) CompileError!*Node {
-        var branches: std.ArrayList(*Node) = .empty;
-        try branches.append(self.alloc, try self.parseConcat());
-        while (self.peek() == '|') {
-            self.index += 1;
-            try branches.append(self.alloc, try self.parseConcat());
-        }
-        if (branches.items.len == 1) return branches.items[0];
-        return self.node(.{ .alt = try branches.toOwnedSlice(self.alloc) });
-    }
-
-    fn parseConcat(self: *Parser) CompileError!*Node {
-        var items: std.ArrayList(*Node) = .empty;
-        while (self.index < self.pattern.len) {
-            const c = self.pattern[self.index];
-            if (c == '|' or c == ')') break;
-            try items.append(self.alloc, try self.parseRepeat());
-        }
-        if (items.items.len == 0) return self.node(.empty);
-        if (items.items.len == 1) return items.items[0];
-        return self.node(.{ .concat = try items.toOwnedSlice(self.alloc) });
-    }
-
-    fn parseRepeat(self: *Parser) CompileError!*Node {
-        const atom = try self.parseAtom();
-        const kind: RepeatKind = switch (self.peek() orelse return atom) {
-            '*' => .star,
-            '+' => .plus,
-            '?' => .optional,
-            else => return atom,
-        };
-        self.index += 1;
-        if (self.peek()) |lazy| {
-            if (lazy == '?') self.index += 1;
-        }
-        if (self.peek()) |again| {
-            if (again == '*' or again == '+' or again == '?') return error.InvalidPattern;
-        }
-        return self.node(.{ .repeat = .{ .node = atom, .kind = kind } });
-    }
-
-    fn parseAtom(self: *Parser) CompileError!*Node {
-        const c = self.peek() orelse return error.InvalidPattern;
-        switch (c) {
-            '.' => {
-                self.index += 1;
-                return self.node(.any);
-            },
-            '^' => {
-                self.index += 1;
-                return self.node(.assert_start);
-            },
-            '$' => {
-                self.index += 1;
-                return self.node(.assert_end);
-            },
-            '(' => return self.parseGroup(),
-            '[' => return self.parseClass(),
-            '\\' => return self.parseEscape(),
-            '*', '+', '?', '|', ')', '{', '}' => return error.InvalidPattern,
-            else => {
-                const start = self.index;
-                const seq_len = utf8SequenceLen(self.pattern[start..]);
-                self.index += seq_len;
-                if (seq_len == 1) return self.node(.{ .literal = c });
-                return self.node(.{ .bytes = self.pattern[start .. start + seq_len] });
-            },
-        }
-    }
-
-    fn parseGroup(self: *Parser) CompileError!*Node {
-        self.index += 1;
-        if (self.peek() == '?') {
-            if (self.index + 1 >= self.pattern.len or self.pattern[self.index + 1] != ':') return error.InvalidPattern;
-            self.index += 2;
-        }
-        self.depth += 1;
-        defer self.depth -= 1;
-        if (self.depth > max_group_depth) return error.InvalidPattern;
-
-        const inner = try self.parseAlt();
-        const closing = self.peek() orelse return error.InvalidPattern;
-        if (closing != ')') return error.InvalidPattern;
-        self.index += 1;
-        return inner;
-    }
-
-    fn parseEscape(self: *Parser) CompileError!*Node {
-        return switch (try self.readEscape()) {
-            .byte => |b| self.node(.{ .literal = b }),
-            .set => |set| self.classNode(set),
-        };
-    }
-
-    fn classNode(self: *Parser, set: ClassSet) CompileError!*Node {
-        if (self.classes.items.len >= max_program_insts) return error.PatternTooLong;
-        const index: u16 = @intCast(self.classes.items.len);
-        try self.classes.append(self.alloc, set);
-        return self.node(.{ .class = index });
-    }
-
-    // An escaped letter or digit other than the character classes below is invalid,
-    // so `\b`, `\n`, and `\1` never silently match as literal letters.
-    fn readEscape(self: *Parser) CompileError!ClassItem {
-        if (self.index + 1 >= self.pattern.len) return error.InvalidPattern;
-        const c = self.pattern[self.index + 1];
-        self.index += 2;
-        return switch (c) {
-            'd' => .{ .set = digitSet() },
-            'w' => .{ .set = wordSet() },
-            's' => .{ .set = spaceSet() },
-            'D' => .{ .set = complement(digitSet()) },
-            'W' => .{ .set = complement(wordSet()) },
-            'S' => .{ .set = complement(spaceSet()) },
-            else => blk: {
-                if (std.ascii.isAlphanumeric(c)) return error.InvalidPattern;
-                break :blk .{ .byte = c };
-            },
-        };
-    }
-
-    fn parseClass(self: *Parser) CompileError!*Node {
-        self.index += 1;
-        var negated = false;
-        if (self.peek() == '^') {
-            negated = true;
-            self.index += 1;
+        fn peek(self: *const Self) ?u8 {
+            if (self.index >= self.pattern.len) return null;
+            return self.pattern[self.index];
         }
 
-        var set = ClassSet.empty;
-        var first = true;
-        var closed = false;
-        while (self.index < self.pattern.len) {
-            const c = self.pattern[self.index];
-            if (c == ']' and !first) {
-                self.index += 1;
-                closed = true;
-                break;
+        fn fail(self: *Self, kind: ProblemKind, offset: usize, len: usize) CompileError {
+            if (self.problem == null) {
+                self.problem = .{ .kind = kind, .offset = offset, .len = len };
             }
-            first = false;
+            return error.InvalidPattern;
+        }
 
-            switch (try self.classItem()) {
-                .set => |extra| mergeSet(&set, extra),
-                .byte => |low| {
-                    if (self.isRangeStart()) {
-                        self.index += 1;
-                        const high = switch (try self.classItem()) {
-                            .byte => |b| b,
-                            .set => return error.InvalidPattern,
-                        };
-                        if (low > high) return error.InvalidPattern;
-                        addRange(&set, low, high);
-                    } else {
-                        set.set(low);
+        fn node(self: *Self, value: Node) CompileError!Out {
+            if (!build_tree) return {};
+            const created = try self.alloc.create(Node);
+            created.* = value;
+            return created;
+        }
+
+        fn parseAlt(self: *Self) CompileError!Out {
+            if (!build_tree) {
+                try self.parseConcat();
+                while (self.peek() == '|') {
+                    self.index += 1;
+                    try self.parseConcat();
+                }
+                return {};
+            }
+            var branches: std.ArrayList(*Node) = .empty;
+            try branches.append(self.alloc, try self.parseConcat());
+            while (self.peek() == '|') {
+                self.index += 1;
+                try branches.append(self.alloc, try self.parseConcat());
+            }
+            if (branches.items.len == 1) return branches.items[0];
+            return self.node(.{ .alt = try branches.toOwnedSlice(self.alloc) });
+        }
+
+        fn parseConcat(self: *Self) CompileError!Out {
+            if (!build_tree) {
+                while (self.index < self.pattern.len) {
+                    const c = self.pattern[self.index];
+                    if (c == '|' or c == ')') break;
+                    try self.parseRepeat();
+                }
+                return {};
+            }
+            var items: std.ArrayList(*Node) = .empty;
+            while (self.index < self.pattern.len) {
+                const c = self.pattern[self.index];
+                if (c == '|' or c == ')') break;
+                try items.append(self.alloc, try self.parseRepeat());
+            }
+            if (items.items.len == 0) return self.node(.empty);
+            if (items.items.len == 1) return items.items[0];
+            return self.node(.{ .concat = try items.toOwnedSlice(self.alloc) });
+        }
+
+        fn parseRepeat(self: *Self) CompileError!Out {
+            const atom = try self.parseAtom();
+            const kind: RepeatKind = switch (self.peek() orelse return atom) {
+                '*' => .star,
+                '+' => .plus,
+                '?' => .optional,
+                else => return atom,
+            };
+            self.index += 1;
+            if (self.peek()) |lazy| {
+                if (lazy == '?') self.index += 1;
+            }
+            if (self.peek()) |again| {
+                if (again == '*' or again == '+' or again == '?') return self.fail(.other, self.index, 1);
+            }
+            if (!build_tree) return {};
+            return self.node(.{ .repeat = .{ .node = atom, .kind = kind } });
+        }
+
+        fn parseAtom(self: *Self) CompileError!Out {
+            const c = self.peek() orelse return self.fail(.other, self.index, 0);
+            switch (c) {
+                '.' => {
+                    self.index += 1;
+                    return self.node(.any);
+                },
+                '^' => {
+                    self.index += 1;
+                    return self.node(.assert_start);
+                },
+                '$' => {
+                    self.index += 1;
+                    return self.node(.assert_end);
+                },
+                '(' => return self.parseGroup(),
+                '[' => return self.parseClass(),
+                '\\' => return self.parseEscape(),
+                '{' => {
+                    if (countedRepeatLen(self.pattern[self.index..])) |repeat_len| {
+                        return self.fail(.counted_repeat, self.index, repeat_len);
                     }
+                    return self.fail(.other, self.index, 1);
+                },
+                '*', '+', '?', '|', ')', '}' => return self.fail(.other, self.index, 1),
+                else => {
+                    const start = self.index;
+                    const seq_len = utf8SequenceLen(self.pattern[start..]);
+                    self.index += seq_len;
+                    if (!build_tree) return {};
+                    if (seq_len == 1) return self.node(.{ .literal = c });
+                    return self.node(.{ .bytes = self.pattern[start .. start + seq_len] });
                 },
             }
         }
-        if (!closed) return error.InvalidPattern;
-        if (negated) set.toggleAll();
-        return self.classNode(set);
-    }
 
-    // A `-` right before `]` is a literal hyphen, not a range operator.
-    fn isRangeStart(self: *const Parser) bool {
-        if (self.peek() != '-') return false;
-        if (self.index + 1 >= self.pattern.len) return false;
-        return self.pattern[self.index + 1] != ']';
-    }
+        fn parseGroup(self: *Self) CompileError!Out {
+            const start = self.index;
+            self.index += 1;
+            if (self.peek() == '?') {
+                if (self.index + 1 >= self.pattern.len) return self.fail(.other, start, self.pattern.len - start);
+                switch (self.pattern[self.index + 1]) {
+                    ':' => self.index += 2,
+                    '=', '!' => return self.fail(.lookaround, start, 3),
+                    '<' => {
+                        if (self.index + 2 < self.pattern.len and (self.pattern[self.index + 2] == '=' or self.pattern[self.index + 2] == '!')) {
+                            return self.fail(.lookaround, start, 4);
+                        }
+                        return self.fail(.other, start, 3);
+                    },
+                    else => return self.fail(.inline_flag, start, inlineFlagLen(self.pattern[start..])),
+                }
+            }
+            self.depth += 1;
+            defer self.depth -= 1;
+            if (self.depth > max_group_depth) return self.fail(.other, start, 1);
 
-    fn classItem(self: *Parser) CompileError!ClassItem {
-        const c = self.peek() orelse return error.InvalidPattern;
-        if (c == '\\') return self.readEscape();
-        self.index += 1;
-        return .{ .byte = c };
+            const inner = try self.parseAlt();
+            const closing = self.peek() orelse return self.fail(.other, self.index, 0);
+            if (closing != ')') return self.fail(.other, self.index, 1);
+            self.index += 1;
+            return inner;
+        }
+
+        fn parseEscape(self: *Self) CompileError!Out {
+            return switch (try self.readEscape(false)) {
+                .byte => |b| self.node(.{ .literal = b }),
+                .set => |set| self.classNode(set),
+            };
+        }
+
+        fn classNode(self: *Self, set: ClassSet) CompileError!Out {
+            if (!build_tree) return {};
+            if (self.classes.items.len >= max_program_insts) return error.PatternTooLong;
+            const index: u16 = @intCast(self.classes.items.len);
+            try self.classes.append(self.alloc, set);
+            return self.node(.{ .class = index });
+        }
+
+        // An escaped letter or digit other than the character classes below is invalid,
+        // so `\b`, `\n`, and `\1` never silently match as literal letters.
+        fn readEscape(self: *Self, in_class: bool) CompileError!ClassItem {
+            const start = self.index;
+            if (self.index + 1 >= self.pattern.len) return self.fail(.other, start, 1);
+            const c = self.pattern[self.index + 1];
+            self.index += 2;
+            return switch (c) {
+                'd' => .{ .set = digitSet() },
+                'w' => .{ .set = wordSet() },
+                's' => .{ .set = spaceSet() },
+                'D' => .{ .set = complement(digitSet()) },
+                'W' => .{ .set = complement(wordSet()) },
+                'S' => .{ .set = complement(spaceSet()) },
+                'b', 'B' => self.fail(if (in_class) .other else .word_boundary, start, 2),
+                '1'...'9' => self.fail(if (in_class) .other else .backreference, start, 2),
+                else => blk: {
+                    if (std.ascii.isAlphanumeric(c)) return self.fail(.other, start, 2);
+                    break :blk .{ .byte = c };
+                },
+            };
+        }
+
+        fn parseClass(self: *Self) CompileError!Out {
+            const start = self.index;
+            self.index += 1;
+            var negated = false;
+            if (self.peek() == '^') {
+                negated = true;
+                self.index += 1;
+            }
+
+            var set = ClassSet.empty;
+            var first = true;
+            var closed = false;
+            while (self.index < self.pattern.len) {
+                const c = self.pattern[self.index];
+                if (c == ']' and !first) {
+                    self.index += 1;
+                    closed = true;
+                    break;
+                }
+                first = false;
+
+                switch (try self.classItem()) {
+                    .set => |extra| if (build_tree) mergeSet(&set, extra),
+                    .byte => |low| {
+                        if (self.isRangeStart()) {
+                            self.index += 1;
+                            const high = switch (try self.classItem()) {
+                                .byte => |b| b,
+                                .set => return self.fail(.other, start, 1),
+                            };
+                            if (low > high) return self.fail(.other, start, 1);
+                            if (build_tree) addRange(&set, low, high);
+                        } else {
+                            if (build_tree) set.set(low);
+                        }
+                    },
+                }
+            }
+            if (!closed) return self.fail(.other, start, 1);
+            if (!build_tree) return {};
+            if (negated) set.toggleAll();
+            return self.classNode(set);
+        }
+
+        // A `-` right before `]` is a literal hyphen, not a range operator.
+        fn isRangeStart(self: *const Self) bool {
+            if (self.peek() != '-') return false;
+            if (self.index + 1 >= self.pattern.len) return false;
+            return self.pattern[self.index + 1] != ']';
+        }
+
+        fn classItem(self: *Self) CompileError!ClassItem {
+            const c = self.peek() orelse return self.fail(.other, self.index, 0);
+            if (c == '\\') return self.readEscape(true);
+            self.index += 1;
+            return .{ .byte = c };
+        }
+    };
+}
+
+/// Length of a `{n}`, `{n,}`, or `{n,m}` counted repeat at the start of `slice`,
+/// or null if `slice` does not start with one.
+fn countedRepeatLen(slice: []const u8) ?usize {
+    if (slice.len < 3 or slice[0] != '{') return null;
+    var i: usize = 1;
+    while (i < slice.len and std.ascii.isDigit(slice[i])) : (i += 1) {}
+    if (i == 1 or i >= slice.len) return null;
+    if (slice[i] == '}') return i + 1;
+    if (slice[i] != ',') return null;
+    i += 1;
+    while (i < slice.len and std.ascii.isDigit(slice[i])) : (i += 1) {}
+    if (i < slice.len and slice[i] == '}') return i + 1;
+    return null;
+}
+
+/// Length of an unsupported `(?...` inline flag snippet at the start of `slice`.
+fn inlineFlagLen(slice: []const u8) usize {
+    const limit = @min(slice.len, 12);
+    var i: usize = 2;
+    while (i < limit) : (i += 1) {
+        if (slice[i] == ')' or slice[i] == ':') return i + 1;
     }
-};
+    return @min(slice.len, 4);
+}
 
 const Emitter = struct {
     alloc: std.mem.Allocator,
@@ -840,4 +956,43 @@ test "compile frees all memory on allocation failure" {
 
     var no_resize: NoResize = .{ .child = std.testing.allocator };
     try std.testing.checkAllAllocationFailures(no_resize.allocator(), run, .{});
+}
+
+test "diagnose identifies unsupported constructs with exact byte offsets and returns null for valid patterns" {
+    const cases = [_]struct { pattern: []const u8, kind: ProblemKind, offset: usize, snippet: []const u8 }{
+        .{ .pattern = "(?i)error", .kind = .inline_flag, .offset = 0, .snippet = "(?i)" },
+        .{ .pattern = "(?i)\\bfail\\b", .kind = .inline_flag, .offset = 0, .snippet = "(?i)" },
+        .{ .pattern = "(?i).*(error|failed|failure).*", .kind = .inline_flag, .offset = 0, .snippet = "(?i)" },
+        .{ .pattern = "(?i)(migration.*(complete|finished)|\\b(error|fatal)\\b|^done[.!]?$)", .kind = .inline_flag, .offset = 0, .snippet = "(?i)" },
+        .{ .pattern = "foo(?m)bar", .kind = .inline_flag, .offset = 3, .snippet = "(?m)" },
+        .{ .pattern = "(?s)a", .kind = .inline_flag, .offset = 0, .snippet = "(?s)" },
+        .{ .pattern = "(?x)a", .kind = .inline_flag, .offset = 0, .snippet = "(?x)" },
+        .{ .pattern = "^(STATE=(MERGED|CLOSED)\\b|CHECK_FAILED|ERROR:)", .kind = .word_boundary, .offset = 23, .snippet = "\\b" },
+        .{ .pattern = "\\Bfoo", .kind = .word_boundary, .offset = 0, .snippet = "\\B" },
+        .{ .pattern = "^\\s*(10[1-9]|1[1-9][0-9]|[2-9][0-9]{2}|[1-9][0-9]{3,})\\s*$", .kind = .counted_repeat, .offset = 35, .snippet = "{2}" },
+        .{ .pattern = "[1-9][0-9]{3,}", .kind = .counted_repeat, .offset = 10, .snippet = "{3,}" },
+        .{ .pattern = "a{2,4}", .kind = .counted_repeat, .offset = 1, .snippet = "{2,4}" },
+        .{ .pattern = "status=(?!200$)", .kind = .lookaround, .offset = 7, .snippet = "(?!" },
+        .{ .pattern = "^.*status=(?!200$).*$", .kind = .lookaround, .offset = 10, .snippet = "(?!" },
+        .{ .pattern = "(?=foo)bar", .kind = .lookaround, .offset = 0, .snippet = "(?=" },
+        .{ .pattern = "(?<=foo)bar", .kind = .lookaround, .offset = 0, .snippet = "(?<=" },
+        .{ .pattern = "(?<!foo)bar", .kind = .lookaround, .offset = 0, .snippet = "(?<!" },
+        .{ .pattern = "(a)\\1", .kind = .backreference, .offset = 3, .snippet = "\\1" },
+        .{ .pattern = "(a)(b)\\9", .kind = .backreference, .offset = 6, .snippet = "\\9" },
+        .{ .pattern = "a)", .kind = .other, .offset = 1, .snippet = ")" },
+        .{ .pattern = "[z-a]", .kind = .other, .offset = 0, .snippet = "[" },
+        .{ .pattern = "(?<name>a)", .kind = .other, .offset = 0, .snippet = "(?<" },
+        .{ .pattern = "[\\b]", .kind = .other, .offset = 1, .snippet = "\\b" },
+    };
+
+    for (cases) |case| {
+        const problem = diagnose(case.pattern) orelse return error.ExpectedProblem;
+        try std.testing.expectEqual(case.kind, problem.kind);
+        try std.testing.expectEqual(case.offset, problem.offset);
+        try std.testing.expectEqualStrings(case.snippet, case.pattern[problem.offset .. problem.offset + problem.len]);
+    }
+
+    for ([_][]const u8{ "", "(?:foo|bar)", "\\(", "[{]", "a\\{", "[Ee]rror", "^done[.!]?$", "a\\{2\\}" }) |valid| {
+        try std.testing.expect(diagnose(valid) == null);
+    }
 }

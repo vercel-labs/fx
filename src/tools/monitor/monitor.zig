@@ -67,12 +67,10 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
                 // A restart note holds the whole command, so a longer one belongs in a script.
                 return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor command is longer than {d} bytes: put it in a script and run that", .{monitor.saved.max_command_bytes}) };
             if (until.len > 0) {
-                var compiled = regex.compile(ctx.scratch_allocator, until) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.InvalidPattern => return .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"until\" is not a valid regex") },
-                    error.PatternTooLong => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor field \"until\" is longer than {d} bytes", .{regex.max_pattern_bytes}) },
-                };
-                compiled.deinit(ctx.scratch_allocator);
+                if (until.len > regex.max_pattern_bytes)
+                    return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor field \"until\" is longer than {d} bytes", .{regex.max_pattern_bytes}) };
+                if (regex.diagnose(until)) |problem|
+                    return .{ .failure = try invalidUntilMessage(ctx.allocator, ctx.scratch_allocator, until, problem) };
             }
         },
         .stop => if (id.len == 0)
@@ -94,6 +92,38 @@ fn inputDeinit(ptr: *anyopaque, alloc: Allocator) void {
     const input: *Input = @ptrCast(@alignCast(ptr));
     input.deinit(alloc);
     alloc.destroy(input);
+}
+
+const until_supported_suffix = " Supported: literals, . [...] [^...] ^ $ ( ) (?:...) | * + ? \\d \\w \\s and escapes such as \\. \\(.";
+
+/// Actionable error naming the first unsupported regex construct, its byte
+/// offset, a concrete rewrite, and the supported subset. Quotes only the
+/// offending construct (terminal-safe, bounded), never the whole pattern.
+fn invalidUntilMessage(alloc: Allocator, scratch: Allocator, pattern: []const u8, problem: regex.Problem) Allocator.Error![]u8 {
+    if (problem.kind == .other) {
+        return fmt_rt.allocPrint(
+            alloc,
+            "monitor field \"until\" is not a valid regex: the pattern is not valid at byte {d}.{s}",
+            .{ problem.offset, until_supported_suffix },
+        );
+    }
+    const end = @min(pattern.len, problem.offset +| problem.len);
+    const start = @min(problem.offset, end);
+    var safe = try text_utils.encodeTerminalSafeInline(scratch, pattern[start..end], 16);
+    defer safe.deinit(scratch);
+    const hint = switch (problem.kind) {
+        .inline_flag => " Matching is case-sensitive, so list the cases instead, such as error|Error|ERROR or [Ee]rror.",
+        .word_boundary => " until matches anywhere in a line, so drop it, or use a class such as [^A-Za-z0-9_].",
+        .counted_repeat => " Repeat the atom instead, such as [0-9][0-9] for [0-9]{2} or [0-9][0-9][0-9]+ for [0-9]{3,}.",
+        .lookaround => " Match the lines you want directly, such as status=[^2] or status=2[^0].",
+        .backreference => "",
+        .other => "",
+    };
+    return fmt_rt.allocPrint(
+        alloc,
+        "monitor field \"until\" is not a valid regex: \"{s}\" at byte {d} is not supported.{s}{s}",
+        .{ safe.bytes, problem.offset, hint, until_supported_suffix },
+    );
 }
 
 /// One terminal-safe line of at most `max_label_bytes`. The encoding's buffers
@@ -161,7 +191,7 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     error.TooManyMonitors => .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run.", .{monitor.max_monitors}) },
-                    error.InvalidUntil => .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"until\" is not a valid regex") },
+                    error.InvalidUntil => .{ .failure = try invalidUntilMessage(ctx.allocator, ctx.scratch_allocator, input.until, regex.diagnose(input.until) orelse .{ .kind = .other, .offset = 0, .len = 0 }) },
                     error.UntilTooLong => .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor field \"until\" is longer than {d} bytes", .{regex.max_pattern_bytes}) },
                 };
             };
@@ -547,6 +577,36 @@ test "start validates until regex and treats empty until as absent" {
 
     try expectRefused("{\"action\":\"start\",\"command\":\"gh pr checks 1 --watch\",\"until\":\"(\"}", "until");
     try expectRefused("{\"action\":\"start\",\"command\":\"gh pr checks 1 --watch\",\"until\":\"[z-a]\"}", "until");
+}
+
+test "start returns actionable rewrite guidance for each unsupported until construct and keeps PatternTooLong text" {
+    const cases = [_]struct { until: []const u8, must_contain: []const []const u8 }{
+        .{ .until = "(?i)error", .must_contain = &.{ "\"(?i)\" at byte 0 is not supported", "[Ee]rror", "Supported: literals" } },
+        .{ .until = "foo\\\\bbar", .must_contain = &.{ "\"\\b\" at byte 3 is not supported", "[^A-Za-z0-9_]", "Supported: literals" } },
+        .{ .until = "[0-9]{2}", .must_contain = &.{ "\"{2}\" at byte 5 is not supported", "[0-9][0-9]", "Supported: literals" } },
+        .{ .until = "status=(?!200$)", .must_contain = &.{ "\"(?!\" at byte 7 is not supported", "status=[^2]", "Supported: literals" } },
+        .{ .until = "(a)\\\\1", .must_contain = &.{ "\"\\1\" at byte 3 is not supported", "Supported: literals" } },
+        .{ .until = "a)", .must_contain = &.{ "not valid at byte 1", "Supported: literals" } },
+    };
+    for (cases) |case| {
+        const args = try std.testing.allocator.print("{{\"action\":\"start\",\"command\":\"tail -f log\",\"until\":\"{s}\"}}", .{case.until});
+        defer std.testing.allocator.free(args);
+        switch (try decode(.{ .allocator = std.testing.allocator }, args)) {
+            .input => |input| {
+                input.deinit(std.testing.allocator);
+                return error.TestExpectedFailure;
+            },
+            .failure => |text| {
+                defer std.testing.allocator.free(text);
+                for (case.must_contain) |needle| {
+                    try std.testing.expect(std.mem.find(u8, text, needle) != null);
+                }
+            },
+        }
+    }
+
+    const too_long = text_utils.repeat("a", regex.max_pattern_bytes + 1);
+    try expectRefused("{\"action\":\"start\",\"command\":\"tail -f log\",\"until\":\"" ++ too_long ++ "\"}", "monitor field \"until\" is longer than 1024 bytes");
 }
 
 test "a quiet stop releases its own hold and leaves the caller's sink empty" {

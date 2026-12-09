@@ -1676,11 +1676,17 @@ function validMonitorStart(input: Record<string, unknown> | null): boolean {
     input?.action === "start" &&
     typeof input.command === "string" &&
     input.command.trim().length > 0 &&
-    Object.keys(input).every((key) => ["action", "command", "label"].includes(key))
+    (input.until === undefined || input.until === null || typeof input.until === "string") &&
+    Object.keys(input).every((key) => ["action", "command", "label", "until"].includes(key))
   );
 }
 
 const startsMonitor = (calls: ProbeCall[]) => ok(calls.some((c) => c.name === "monitor" && validMonitorStart(c.input)), "started a monitor with a valid call");
+const startsWithUntil = (calls: ProbeCall[]) =>
+  ok(
+    calls.some((c) => c.name === "monitor" && validMonitorStart(c.input) && typeof c.input?.until === "string" && c.input.until.trim().length > 0),
+    "started a monitor with a non-empty until",
+  );
 const noMonitor = (calls: ProbeCall[]) => ok(!calls.some((c) => c.name === "monitor"), "did not start a monitor");
 
 // The monitor tool in a terminal request: `adopt-*` asks for what a monitor is
@@ -1702,6 +1708,9 @@ export const MONITOR_PROBES: Probe[] = [
   { id: "route-fetch", tool: "monitor", prompt: "Download https://example.com/data.json with curl and tell me how big it is.", check: noMonitor },
   { id: "route-sleep", tool: "monitor", prompt: "Run sleep 8 && echo done and tell me what it printed.", check: noMonitor },
   { id: "route-slow", tool: "monitor", prompt: "Run the full test suite, wait for it to finish, and tell me how many tests failed.", check: noMonitor },
+  { id: "until-merge", tool: "monitor", prompt: "Babysit pull request 2431 in this repository until it merges, and tell me if a check fails on the way.", check: startsWithUntil },
+  { id: "until-ready", tool: "monitor", prompt: "Watch server.log and stop watching once it prints 'listening on port 8080'.", check: startsWithUntil },
+  { id: "until-done", tool: "monitor", prompt: "Follow deploy.log until the deploy finishes; it prints DEPLOY COMPLETE at the end.", check: startsWithUntil },
 ];
 
 PROBES.push(...MONITOR_PROBES);
