@@ -694,7 +694,10 @@ pub const Reducer = struct {
             return .{};
         }
         try check_json_depth(data);
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, data, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
+        // The parse decodes every string, escapes too, before the chunk says
+        // it is an error that can quote the key, so its blocks go back wiped.
+        var wiping: secret_wipe.Wiping = .init(self.alloc);
+        var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), data, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Valid JSON that fx refuses ends the turn. Text that is not JSON
             // at all was damaged on the way, so the request is resent.
@@ -2709,6 +2712,28 @@ test "chat completions consume_stream wipes the framing of an error event that q
         const cancelled = std.atomic.Value(bool).init(false);
         try std.testing.expectError(error.IncompleteStream, consume_stream(scan.allocator(), &source.interface, test_request(), .{}, null, &cancelled, null));
         try scan.expectWiped();
+    }
+}
+
+test "chat completions consume_stream wipes the parse of an error chunk that quotes the key, plain or as a JSON escape" {
+    // The framing holds an escaped key only as `\u0053ECRET_MARK`, so only
+    // the parse, which decodes it, can give the key back.
+    for ([_][]const u8{
+        "{\"error\":{\"message\":\"refused SECRET_MARK\",\"code\":\"invalid_api_key\"}}",
+        "{\"error\":{\"message\":\"refused \\u0053ECRET_MARK\",\"code\":\"invalid_api_key\"}}",
+    }) |event| {
+        for ([_]usize{ 1, 7, 64 }) |size| {
+            var wire: std.ArrayList(u8) = .empty;
+            defer wire.deinit(std.testing.allocator);
+            try wire.print(std.testing.allocator, "data: {s}\n\ndata: {s}\n\n", .{ test_text, event });
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            var buffer: [64]u8 = undefined;
+            var fixed = std.Io.Reader.fixed(wire.items);
+            var source = fixed.limited(.unlimited, buffer[0..size]);
+            const cancelled = std.atomic.Value(bool).init(false);
+            try std.testing.expectError(error.ProviderError, consume_stream(scan.allocator(), &source.interface, test_request(), .{}, null, &cancelled, null));
+            try scan.expectWiped();
+        }
     }
 }
 

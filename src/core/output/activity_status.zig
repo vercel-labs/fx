@@ -157,8 +157,9 @@ pub fn buildTurnLabel(buf: []u8, stream: StreamState, now_ms: i64) ?[]const u8 {
 }
 
 /// The activity row for a wait the person can feel, such as
-/// `• Loading skills (2s)`: the wait's fixed words and its seconds, with the
-/// thinking row's bullet and blink. Borrows `buf` or a static label.
+/// `• Loading skills (2s)` or `• Connecting 2 MCP servers (1s)`: the wait's
+/// words (`Wait.writeWords`) and its seconds, with the thinking row's bullet
+/// and blink. Borrows `buf` or a static label.
 pub fn waitProjection(buf: []u8, shown: wait.Wait, now_ms: i64) ActivityProjection {
     const label = writeWaitLabel(buf, shown, now_ms) catch "•";
     return .{ .turn_thinking = .{ .label = label, .tone = .live } };
@@ -166,7 +167,9 @@ pub fn waitProjection(buf: []u8, shown: wait.Wait, now_ms: i64) ActivityProjecti
 
 fn writeWaitLabel(buf: []u8, shown: wait.Wait, now_ms: i64) ![]const u8 {
     var out: std.Io.Writer = .fixed(buf);
-    try out.print("• {s} (", .{shown.name.words()});
+    try out.writeAll("• ");
+    try shown.writeWords(&out);
+    try out.writeAll(" (");
     try writeElapsed(&out, wait.seconds(shown, now_ms));
     try out.writeByte(')');
     return out.buffered();

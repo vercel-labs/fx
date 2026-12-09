@@ -7315,7 +7315,10 @@ test "a settings hook notice reaches an ACP client only when it set notices" {
     var capture: HookNoticeCapture = .{};
     defer capture.bytes.deinit(alloc);
     state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
-    const notices = [_]agent_runtime.HookNotice{.{ .tone = .warning, .text = "Hook guard failed: exited with code 1: oops" }};
+    const notices = [_]agent_runtime.HookNotice{
+        .{ .tone = .warning, .text = "Hook guard failed: exited with code 1: oops" },
+        .{ .tone = .neutral, .text = "Hook lint: checked 3 files" },
+    };
 
     state.client_notices = false;
     sendSettingsHookNotices(&state, alloc, "session_1", &notices);
@@ -7323,8 +7326,53 @@ test "a settings hook notice reaches an ACP client only when it set notices" {
 
     state.client_notices = true;
     sendSettingsHookNotices(&state, alloc, "session_1", &notices);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    // Each notice once, in order, with its own severity.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    try expectInOrder(capture.bytes.items, &.{
+        "\"severity\":\"warning\",\"title\":\"Hook guard failed: exited with code 1: oops\"",
+        "\"severity\":\"info\",\"title\":\"Hook lint: checked 3 files\"",
+    });
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "agent_message_chunk") == null);
+}
+
+/// Fails unless each of `parts` appears in `frames` once, in this order.
+fn expectInOrder(frames: []const u8, parts: []const []const u8) !void {
+    var from: usize = 0;
+    for (parts) |part| {
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frames, part));
+        const at = std.mem.findPos(u8, frames, from, part) orelse return error.TestUnexpectedResult;
+        from = at + part.len;
+    }
+}
+
+test "every startup note is sent once, in order, with its severity, then cleared" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: HookNoticeCapture = .{};
+    defer capture.bytes.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    const notes = [_]server.StartupNote{
+        .{ .text = @constCast("Profile settings.json has an unknown key"), .warning = true },
+        .{ .text = @constCast("Loaded 2 skills"), .warning = false },
+    };
+
+    // A client with no notices gets none, and the notes are cleared.
+    state.client_notices = false;
+    for (notes) |note| try state.startup_notes.append(state.alloc, .{ .text = try state.alloc.dupe(u8, note.text), .warning = note.warning });
+    sendStartupNotes(&state, "session_1");
+    try std.testing.expectEqual(@as(usize, 0), capture.bytes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.startup_notes.items.len);
+
+    state.client_notices = true;
+    for (notes) |note| try state.startup_notes.append(state.alloc, .{ .text = try state.alloc.dupe(u8, note.text), .warning = note.warning });
+    sendStartupNotes(&state, "session_1");
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    try expectInOrder(capture.bytes.items, &.{
+        "\"severity\":\"warning\",\"title\":\"Profile settings.json has an unknown key\"",
+        "\"severity\":\"info\",\"title\":\"Loaded 2 skills\"",
+    });
+    try std.testing.expectEqual(@as(usize, 0), state.startup_notes.items.len);
 }
 
 test "a hook's tone is the ACP notice severity" {

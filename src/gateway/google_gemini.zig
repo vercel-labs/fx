@@ -733,13 +733,7 @@ fn finishConsumedStream(
 ) anyerror!stream_provider.Result {
     var result = consumed;
     if (watch_error) |err| {
-        // The failure is not masked yet and can quote the credential.
-        if (result == .failed and result.failed.ownership == .owned) {
-            if (result.failed.detail) |detail| {
-                result.failed.detail = null;
-                secret.zeroAndFree(alloc, detail);
-            }
-        }
+        // The failure is not masked yet; `deinit` frees its detail wiped.
         result.deinit(alloc);
         return err;
     }
