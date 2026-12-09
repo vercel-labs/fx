@@ -4250,9 +4250,9 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .raw => try writeRawAssistantBytes(ctx, text),
             .json, .stream_events => {
                 ctx.response_restart_pending = true;
-                try ctx.writeStderr(text);
+                try writeSeparateStderr(ctx, text);
             },
-            .quiet => try ctx.writeStderr(text),
+            .quiet => try writeSeparateStderr(ctx, text),
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
         },
         .assistant_source => |text| switch (ctx.output_mode) {
@@ -4271,14 +4271,19 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         .operational, .turn_failure, .saved_reply => |text| switch (ctx.output_mode) {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
             .raw => try ctx.writeStderr(text),
-            // The answer does not share stderr's lines here, so the break
-            // the runtime sends before a notice after open answer text ends
-            // no line; only a break that ends fx's own line is written.
-            .quiet, .json, .stream_events => if (!std.mem.eql(u8, text, "\n") or ctx.stderr_line_open.load(.acquire)) {
-                try ctx.writeStderr(text);
-            },
+            .quiet, .json, .stream_events => try writeSeparateStderr(ctx, text),
         },
     }
+}
+
+/// In `--json`, `--quiet` and `--stream-events` the answer does not share
+/// stderr's lines, so the line breaks the runtime sends before its text to
+/// end open answer text end no line here. A leading run of them is dropped,
+/// and only one is written when it ends fx's own open line on stderr.
+fn writeSeparateStderr(ctx: *AskContext, text: []const u8) !void {
+    const rest = std.mem.trimStart(u8, text, "\n");
+    if (rest.len < text.len and ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
+    if (rest.len > 0) try ctx.writeStderr(rest);
 }
 
 fn discard_restarted_json_preview(ctx: *AskContext) void {
@@ -11511,6 +11516,48 @@ test "fx ask --json, --quiet and --stream-events write no line break of the runt
         try deps.push_text(deps.ctx, .{ .operational = "\n" });
 
         try std.testing.expectEqualStrings(notice ++ "The reply reached the limit.\n", stderr_capture.bytes.items);
+    }
+}
+
+test "fx ask --json, --quiet and --stream-events start stderr text with no blank line of the runtime's" {
+    const alloc = std.testing.allocator;
+    const restarted = "\n\n↻ Restarted the answer\n\n";
+    for ([_]OutputMode{ .json, .quiet, .stream_events }) |mode| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(mode)});
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = "Writing numbers.txt now." });
+        // The blank line before a cut reply's notice ends no stderr line.
+        try deps.push_text(deps.ctx, .{ .saved_reply = "\n\n" });
+        try deps.push_text(deps.ctx, .{ .saved_reply = "The reply reached the limit." });
+        try deps.push_text(deps.ctx, .{ .saved_reply = "\n" });
+        // A restart after fx's own open line ends that line once.
+        try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 2)" });
+        try deps.push_text(deps.ctx, .{ .assistant_restarted = restarted });
+        // A restart after an ended line starts with its own text.
+        try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 3)\n" });
+        try deps.push_text(deps.ctx, .{ .assistant_restarted = restarted });
+
+        try std.testing.expectEqualStrings(
+            "The reply reached the limit.\n" ++
+                "[notice] Unreadable reply · retrying (try 2)\n" ++
+                "↻ Restarted the answer\n\n" ++
+                "[notice] Unreadable reply · retrying (try 3)\n" ++
+                "↻ Restarted the answer\n\n",
+            stderr_capture.bytes.items,
+        );
     }
 }
 
