@@ -29,6 +29,7 @@ from scripts.pgso.model import (
     copy_executable,
     copy_file,
     hash_and_size,
+    is_scenario_name,
     make_folder,
     path_error,
     present,
@@ -463,7 +464,7 @@ def _parse_names(value: str) -> tuple[str, ...]:
     names = tuple(item for item in value.split(",") if item)
     if not names or ",".join(names) != value:
         raise PgsoError("scenario assignment must be comma-separated names")
-    if any(re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) is None for name in names):
+    if not all(is_scenario_name(name) for name in names):
         raise PgsoError("scenario assignment contains an invalid name")
     return names
 

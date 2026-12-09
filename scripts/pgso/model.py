@@ -5,12 +5,24 @@ import fnmatch
 import hashlib
 import os
 import pathlib
+import re
 import shutil
 import stat
 import uuid
 from collections.abc import Iterator
 
 from scripts.zig_imports import display
+
+
+SCENARIO_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+
+def is_scenario_name(name: object) -> bool:
+    """Whether `name` is a scenario name: lower-case letters, digits and
+    hyphens, not starting with a hyphen. Such a name is one plain folder
+    name, so it cannot be `..`, a path, or hold a NUL. Training and shard
+    names follow the same rule."""
+    return isinstance(name, str) and SCENARIO_NAME.fullmatch(name) is not None
 
 
 MIB = 1_048_576
