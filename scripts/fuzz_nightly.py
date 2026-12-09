@@ -204,9 +204,10 @@ def classify(outcome: Outcome, test: str, *, ran: bool) -> str:
 def _local_cache(root: pathlib.Path) -> pathlib.Path:
     """The local cache of `zig build` run in `root`: ZIG_LOCAL_CACHE_DIR,
     read from `root` when it is relative, as the build reads it, or else
-    `root/.zig-cache`."""
+    `root/.zig-cache`. Set but empty, it names `root` itself, as for the
+    build, which uses it whenever it is set."""
     folder = os.environ.get("ZIG_LOCAL_CACHE_DIR")
-    return root / folder if folder else root / ".zig-cache"
+    return root / folder if folder is not None else root / ".zig-cache"
 
 
 def run_counts(cache: pathlib.Path) -> dict[str, int]:

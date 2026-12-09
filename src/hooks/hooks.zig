@@ -1,7 +1,7 @@
 //! The hooks engine. It matches user hooks to fx events, runs them through
 //! its host, and merges their answers into one outcome. Files under
-//! `src/hooks/` import only `std` and each other. Outside code imports only
-//! this file.
+//! `src/hooks/` import only `std`, each other, and the `std`-only regex front
+//! door (`src/core/regex/regex.zig`). Outside code imports only this file.
 
 pub const event = @import("event.zig");
 pub const answer = @import("answer.zig");
@@ -27,7 +27,7 @@ pub const Engine = engine.Engine;
 pub const Builtin = engine.Builtin;
 
 test {
-    // Reference every file so `zig test src/hooks/hooks.zig` runs all their tests.
+    // Reference every file so tests importing `hooks.zig` reach all of them.
     _ = event;
     _ = answer;
     _ = limits;

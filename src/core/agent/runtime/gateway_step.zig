@@ -128,7 +128,7 @@ const ObservedEvents = struct {
     fn isOutput(event: agent_stream_provider.Event) bool {
         return switch (event) {
             .content_delta, .reasoning_delta => |chunk| chunk.len > 0,
-            .tool_started => true,
+            .tool_started, .provider_tool_result => true,
             .tool_input_delta, .tool_input_progress => false,
         };
     }

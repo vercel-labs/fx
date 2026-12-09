@@ -1537,6 +1537,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s} route, {s}, {s}\n", .{ @tagName(case.route), @tagName(case.status), case.body });
         const plan = try classifyHttpFailure(alloc, case.route, case.status, case.body, case.retry_after, case.secret_value);
         defer alloc.free(plan.message);
         defer if (plan.interactive_message) |msg| alloc.free(msg);
@@ -1686,13 +1687,18 @@ test "Google Gemini wipes a refusal's messages when it runs out of memory readin
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // The token is not the marker, so masking keeps the body's text in each
     // message; an allocation that fails partway frees them on error paths.
-    for (
-        [_][]const u8{ daily_limit_quoting_body, zero_quota_quoting_body, plan_link_quoting_body },
-        [_][]const u8{ "429 Too Many Requests", "429 Too Many Requests", "402 Payment Required" },
-    ) |body, status_line| {
+    for ([_]struct { name: []const u8, body: []const u8, status_line: []const u8 }{
+        .{ .name = "an API key's daily limit", .body = daily_limit_quoting_body, .status_line = "429 Too Many Requests" },
+        .{ .name = "an API key with no quota", .body = zero_quota_quoting_body, .status_line = "429 Too Many Requests" },
+        .{ .name = "a subscription's plan link", .body = plan_link_quoting_body, .status_line = "402 Payment Required" },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const body = case.body;
+        const status_line = case.status_line;
         var failed_runs: usize = 0;
         var fail_index: usize = 0;
         while (true) : (fail_index += 1) {
+            errdefer std.debug.print("failing allocation: {d}\n", .{fail_index});
             var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
             var once: testing_allocator.OneShotFailure = .{ .child = scan.allocator(), .fail_index = fail_index };
             const run = try TestServerRun.start(std.testing.allocator, .{ .http_error = .{

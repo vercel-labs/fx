@@ -1583,6 +1583,7 @@ test "Responses typed deltas cannot target a different owned kind" {
 
 test "Responses non-null snapshot shapes remain invalid" {
     for ([_][]const u8{ "{}", "false", "0", "\"invalid\"" }) |snapshot| {
+        errdefer std.debug.print("failed case: output {s}\n", .{snapshot});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         const event = try stream.alloc.print("{{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":{s}}}}}", .{snapshot});
