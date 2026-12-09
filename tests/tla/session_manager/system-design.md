@@ -2763,6 +2763,26 @@ not drop the cached prompt):
   that is not saved, a restore while the folder `fx acp` started in is gone
   too, and `session/new` still refuse it.
 
+  A terminal launch that names a session (`fx --resume <id>`, `fx -r <id>`,
+  `fx session resume <id>`, or `fx -r <folder>` once it names an id) reads
+  the folder the same way, one lockless peek of one session
+  (`resume_folder.planLaunch`). A session of another existing folder that
+  no other fx holds is not resumed at startup: fx opens the picker on every
+  folder's sessions, and the listing that shows its row selects it and
+  starts its open, as Enter does, so the same question shows there. When no
+  listing can show the row, such as when the listing fails, fx opens the
+  session here with the line that says it moved (`SessionOpen.tla`
+  LaunchAsksWhenShown). A session whose folder is gone resumes here at once
+  with the line that says so, and one another fx holds fails busy, as
+  before. The launch's first prompt (`fx -r <id> "<prompt>"`) waits for the
+  answer, and goes only in the launch's own session: `n` sends it there,
+  and the restart passes it on as `fx --resume <id> -- <prompt>`. Another
+  session the person opens gets it in its composer, unsent, as a picker
+  that closes without an open does, and a restart into another session
+  prints it to stderr instead of sending it, so nothing runs that the
+  person did not choose and the prompt is not lost. An update's restart
+  (`--upgrade-relaunch`) never asks: it resumes the session it handed over.
+
   **Why:** a resume from another folder ran the conversation against the
   wrong tree, with that folder's instructions, skills, permission
   overrides, and project MCP servers, and moved the session there with no

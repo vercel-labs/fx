@@ -2227,6 +2227,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(sessionIds).toHaveLength(1);
 
       // A resumed session keeps its title in the tab, even in a new folder.
+      // A resume goes back to the session's own folder while it exists
+      // (D112), so the session works in the new folder once its own is gone.
+      rmSync(workspace, { recursive: true, force: true });
       gateway.stop();
       gateway = startFakeGateway([]);
       session = await TmuxSession.create({
