@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { fakeGatewayFinalText, fakeGatewayToolCall, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
+import { catalogMenuShown } from "./tui-render-assertions";
 
 // Sessions share a stdio MCP server through one owner process: one copy per
 // launch config, one owner per profile, and a project server per repo.
@@ -656,6 +657,56 @@ describe("shared MCP servers", () => {
     expect(serverStarts(root.wire).length).toBeGreaterThan(startsBefore);
     for (const pid of serverPids(root.wire)) cleanupPids.add(pid);
   }, 60_000);
+
+  test.skipIf(!tmuxAvailable())("a session whose reload finds the shared server already ready never counts its restart on the activity row", async () => {
+    const root = createRoot("ready-join");
+    const a = await openMcpList(root, idleGateway());
+    await a.waitForText(/fixture +ready · 1 tool/, 20_000);
+    // The second session links to the owner too, through `fixture`.
+    const b = await openMcpList(root, idleGateway());
+    await b.waitForText(/fixture +ready · 1 tool/, 20_000);
+    await b.sendKeys("Escape");
+    await b.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
+    for (const pid of [...ownerPids(root.fxHome), ...serverPids(root.wire)]) cleanupPids.add(pid);
+
+    // Another server joins the profile. Each of its starts takes 1.5 s, so a restart's connect lasts well past the
+    // row's 300 ms grace. The first session's reload starts it in the owner.
+    const slowWire = join(root.root, "slow-wire.jsonl");
+    const profile = JSON.parse(readFileSync(root.profile, "utf8"));
+    profile.mcp.slow = {
+      command: process.execPath,
+      args: [FIXTURE],
+      enabled: true,
+      environment: { FX_MCP_WIRE_LOG: slowWire, FX_MCP_PID_PATH: join(root.root, "slow.pid"), FX_MCP_DISCOVER_DELAY_MS: "1500" },
+    };
+    writeFileSync(root.profile, JSON.stringify(profile));
+    await a.sendKeys("Escape");
+    await a.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
+    await a.sendText("/mcp");
+    await a.waitForText(/slow +ready · 1 tool/, 20_000);
+    // The second session's reload finds it ready in the owner: it never sees it connect.
+    await b.sendText("/mcp");
+    await b.waitForText(/slow +ready · 1 tool/, 20_000);
+    await b.sendKeys("Escape");
+    await b.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
+    await b.waitForComposer(5_000);
+    for (const pid of serverPids(slowWire)) cleanupPids.add(pid);
+
+    const startsBefore = serverStarts(slowWire).length;
+    process.kill(serverPids(slowWire).at(-1)!, "SIGKILL");
+    // The owner starts it again. Until that start is ready, as the first session's list says, the second session's
+    // screen never shows the row: its first attempt was over when it found the server ready.
+    const shown: string[] = [];
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const pane = await b.capturePane();
+      if (pane.includes("Connecting")) shown.push(pane);
+      if (serverStarts(slowWire).length > startsBefore && /slow +ready · 1 tool/.test(await a.capturePane())) break;
+      if (Date.now() > deadline) throw new Error(`the server's next start was not ready in 30 s\n${await a.capturePane()}`);
+    }
+    for (const pid of serverPids(slowWire)) cleanupPids.add(pid);
+    expect(shown).toEqual([]);
+  }, 90_000);
 
   test.skipIf(!tmuxAvailable())("fx mcp list shows what the owner runs, and starts nothing", async () => {
     const root = createRoot("list-peek");

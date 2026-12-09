@@ -185,8 +185,8 @@ pub const Status = struct {
     /// that runs in this session.
     share_key: ?share_key.Key = null,
     /// fx is making the server's first connect attempt since it loaded the server's config: `state` is
-    /// `connecting`, and no attempt ended before (`FirstConnect`). The activity row counts only these
-    /// (`status_words.connecting`).
+    /// `connecting`, no attempt ended before, and fx has not found the server ready, waiting to retry, or failed
+    /// (`FirstConnect`). The activity row counts only these (`status_words.connecting`).
     first_connect: bool = false,
 };
 
@@ -194,14 +194,20 @@ pub const Status = struct {
 const FirstConnect = enum { not_started, under_way, over };
 
 /// Notes the server's engine phase at a publish, and says whether the server is in its first connect attempt.
-/// The attempt is over once the server leaves `connecting` for any phase: ready, the backoff after a failure,
-/// failed, or idle. A publish sees every phase: each pass of the owner loop publishes, and a backoff lasts at
-/// least a second (`request.reconnectDelay`).
+/// A settled phase (ready, the backoff after a failure, or failed) ends the first attempt, whether or not fx saw the
+/// server connect before: a session that joins the shared owner may find its server already ready, and a later
+/// reconnect is then no first attempt. Idle ends an attempt under way, and before one it leaves the next to be the
+/// first. A publish sees every phase: each pass of the owner loop publishes, and a backoff lasts at least a second
+/// (`request.reconnectDelay`).
 fn noteFirstConnect(first: *FirstConnect, phase: engine.Phase) bool {
-    if (phase == .connecting) {
-        if (first.* == .not_started) first.* = .under_way;
-    } else if (first.* == .under_way) {
-        first.* = .over;
+    switch (phase) {
+        .connecting => if (first.* == .not_started) {
+            first.* = .under_way;
+        },
+        .idle => if (first.* == .under_way) {
+            first.* = .over;
+        },
+        .ready, .backoff, .failed => first.* = .over,
     }
     return phase == .connecting and first.* == .under_way;
 }
@@ -900,9 +906,19 @@ pub const Runtime = struct {
         read_here: dropped_tools.Reading = .{},
         dropped_key: ?u64 = null,
         /// A reload keeps it only for a server whose config did not change, so an added or changed server
-        /// makes a first connect attempt again.
+        /// makes a first connect attempt again. Nothing else starts it again: a sign-in, a sign-out, a refused new
+        /// login, and a login another fx dropped keep it (`replaceFlags`).
         first_connect: FirstConnect = .not_started,
     };
+
+    /// Puts `flags` in place of server `i`'s, keeping the record of its first connect attempt. A sign-in ends after
+    /// the connect it made, and a logout or a dropped login often lands once the server is ready or waits to retry,
+    /// so a record that started again here would count a later reconnect as a first attempt.
+    fn replaceFlags(r: *Runtime, i: usize, flags: Flags) void {
+        var next = flags;
+        next.first_connect = r.flags[i].first_connect;
+        r.flags[i] = next;
+    }
 
     /// A refresh the engine said was due: waiting for its login's refresh lock,
     /// or holding it until the refresh ends.
@@ -1765,7 +1781,7 @@ pub const Runtime = struct {
                     r.endLogin(i);
                     r.signInEnded(.{ .sign_in_failed = .{ .server = s.name, .reason = "signed out before the server answered" } }, .{ .host = .signed_out });
                 }
-                r.flags[i] = .{};
+                r.replaceFlags(i, .{});
                 // A program that exits next would lose a revocation still on
                 // its way, so the logout ends when it's answered. Until then,
                 // whether it worked isn't known.
@@ -1881,7 +1897,7 @@ pub const Runtime = struct {
             .accepted, .unchecked => {
                 if (how == .unchecked) debug_trace.logf("mcp", "MCP login kept server={s} reason=the check request didn't show whether the server takes the token", .{name});
                 try r.saveCredential(i);
-                r.flags[i] = .{ .signed_in = true };
+                r.replaceFlags(i, .{ .signed_in = true });
                 r.endLogin(i);
                 r.signInEnded(if (how == .accepted) .{ .signed_in = name } else .{ .signed_in_unchecked = name }, .none);
             },
@@ -1895,7 +1911,7 @@ pub const Runtime = struct {
                 const text = fmt_rt.bufPrint(&buffer, "{s}", .{words}) catch words[0..@min(words.len, buffer.len)];
                 r.engine.discardLogin(name) catch |err| debug_trace.logf("mcp", "MCP new login not forgotten server={s} err={s}", .{ name, @errorName(err) });
                 // Nothing was saved, so there is nothing to say beyond the sign-in's failure.
-                r.flags[i] = .{ .needs_login = true, .refused_new_ms = r.nowMs() };
+                r.replaceFlags(i, .{ .needs_login = true, .refused_new_ms = r.nowMs() });
                 r.endLogin(i);
                 r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = text } }, .{ .login = reason.kind });
                 r.endToolWaiters(i, .needs_login);
@@ -2258,7 +2274,7 @@ pub const Runtime = struct {
                 // taken them yet: it is asked, and its answer ends the sign-in.
                 const l = r.loginFor(i) orelse {
                     try r.saveCredential(i);
-                    r.flags[i] = .{ .signed_in = true };
+                    r.replaceFlags(i, .{ .signed_in = true });
                     return r.signInEnded(.{ .signed_in = name }, .none);
                 };
                 l.confirming = true;
@@ -3445,7 +3461,7 @@ pub const Runtime = struct {
         } else debug_trace.logf("mcp", "MCP login ended server={s} reason=signed out in another fx", .{s.name});
         try r.engine.signOut(s.name);
         const was_working = !r.flags[i].login.kind.dropped();
-        r.flags[i] = flagsAfterLoginGone(record);
+        r.replaceFlags(i, flagsAfterLoginGone(record));
         if (record) |gone| r.sayDropReason(i, gone.reason());
         const now = r.flags[i].login.view();
         if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });
@@ -3758,6 +3774,68 @@ test "only a server's first connect attempt since fx loaded its config counts, a
     // A reload gives an added or changed server new flags, so its first attempt counts.
     var reloaded = (Runtime.Flags{}).first_connect;
     try std.testing.expect(noteFirstConnect(&reloaded, .connecting));
+}
+
+test "a server first seen ready, waiting to retry, or failed has had its first attempt, so a reconnect after is not counted" {
+    // As a session that joins the shared owner finds its server: it never saw it connect.
+    for ([_]engine.Phase{ .ready, .backoff, .failed }) |settled| {
+        var first: FirstConnect = .not_started;
+        try std.testing.expect(!noteFirstConnect(&first, settled));
+        try std.testing.expectEqual(FirstConnect.over, first);
+        try std.testing.expect(!noteFirstConnect(&first, .connecting));
+    }
+    // Idle before any attempt leaves the next one to be the first.
+    var idle: FirstConnect = .not_started;
+    try std.testing.expect(!noteFirstConnect(&idle, .idle));
+    try std.testing.expectEqual(FirstConnect.not_started, idle);
+}
+
+/// Test only: runs the owner's steps until server `i`'s phase is `phase`, then publishes.
+fn ownerStepsUntil(r: *Runtime, i: usize, phase: engine.Phase) !void {
+    const deadline = io_mod.milliTimestamp() + 10_000;
+    while ((r.statusOf(i) orelse return error.TestUnexpectedResult).phase != phase) {
+        if (io_mod.milliTimestamp() > deadline) return error.Timeout;
+        if (try r.engine.next(100)) |e| try r.onEvent(e);
+    }
+    try r.publish();
+}
+
+test "a sign-in that ends after its server's connect settled keeps the first attempt over, so the next reconnect is not counted" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    try r.engine.needTools("fake");
+    try ownerStepsUntil(&r, 0, .connecting);
+    try testing.expect(r.snapshot[0].first_connect);
+    try ownerStepsUntil(&r, 0, .ready);
+    try testing.expect(!r.snapshot[0].first_connect);
+
+    // The server answered the sign-in's check request: the sign-in ends now, after the connect it made settled.
+    const l = try r.gpa.create(Login);
+    const listener = loopback.Listener.open(r.io, null) catch |err| {
+        r.gpa.destroy(l);
+        return err;
+    };
+    l.* = .{ .runtime = &r, .server = 0, .name = r.resolved.servers[0].name, .listener = listener, .deadline_ms = r.nowMs() + 60_000, .open_browser = false, .confirming = true };
+    r.logins.append(r.gpa, l) catch |err| {
+        l.listener.close(r.io);
+        r.gpa.destroy(l);
+        return err;
+    };
+    try r.concludeSignIn(0, .accepted);
+    try testing.expect(r.flags[0].signed_in);
+
+    // Then the server drops, and fx connects it again before the next publish.
+    try r.reconnectOf("fake");
+    try ownerStepsUntil(&r, 0, .connecting);
+    try testing.expect(!r.snapshot[0].first_connect);
+    try ownerStepsUntil(&r, 0, .ready);
 }
 
 test "a saved login taken back counts as the one from before a refusal only for a moment after it" {

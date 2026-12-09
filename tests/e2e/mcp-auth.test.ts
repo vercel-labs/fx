@@ -4663,7 +4663,7 @@ describe("MCP login", () => {
       await session.waitForText(/ fixture +needs login · renewal refused/, 10_000);
       expect(await session.capturePane()).not.toContain("more access needed");
       await session.sendKeys("C-c");
-      await session.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+      await session.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
       await session.waitForComposer(5_000);
     }, callScript(2), 200);
     expect(toolCalls()).toBe(callsBefore);

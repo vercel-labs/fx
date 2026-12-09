@@ -1157,7 +1157,7 @@ describe("modern MCP stdio compatibility", () => {
 
       // The transcript is gone, so Esc closes the menu itself.
       await tui.sendKeys("Escape");
-      await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("pgup/pgdn scroll"), 5_000);
+      await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("pgup/pgdn scroll"), 5_000);
       await tui.waitForComposer(5_000);
     },
     40_000,
