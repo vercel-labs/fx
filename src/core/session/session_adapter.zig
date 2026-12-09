@@ -5423,7 +5423,8 @@ pub const Session = struct {
 
     /// The report lines from `kept`, or from line 1 when null, and with
     /// `.with_places` where each sits. Null when `kept` does not start a line
-    /// of the log.
+    /// of the log, and `error.InvalidSessionFormat` when a damaged line ends
+    /// the read.
     fn reportLogFrom(self: *Session, arena: Allocator, kept: ?sm.Cursor, places: enum { lines_only, with_places }) !?ReportLog {
         const src = self.source();
         var lines: std.ArrayList(ReportLine) = .empty;
@@ -5490,6 +5491,13 @@ pub const Session = struct {
                     try at.append(arena, .{ .offset = entry.offset, .seq = entry.seq });
                     try after.append(arena, null);
                 }
+            }
+            // Nothing past a damaged line can be trusted, so the reports and
+            // takes after it are unknown: a partial read would post a taken
+            // report again, or miss an owed one (D39).
+            if (page.damaged) {
+                debug_trace.logf("session", "event=sessions_v2_report_lines_unreadable session={s} reason=damaged_line", .{src.id});
+                return error.InvalidSessionFormat;
             }
             from = .{ .at = page.next orelse break };
         }
@@ -6008,9 +6016,11 @@ const Source = struct {
     /// The history start the give-up of the continuation that holds the
     /// compaction line at `line`, in log turn `turn`, wrote
     /// (`Session.givenUpStart`); null for a continuation that ended any other
-    /// way, or whose superseded item an older fx wrote as `{}`. A write that
-    /// read back changed closes the continuation's log turn as superseded and
-    /// writes it again as a copy that opens with the marker (D106), so the
+    /// way, or whose superseded item an older fx wrote as `{}`, and
+    /// `error.InvalidSessionFormat` when a damaged line hides how it ended.
+    /// A write that read back changed closes the continuation's log turn as
+    /// superseded and writes it again as a copy that opens with the marker
+    /// (D106), so the
     /// read follows that copy to the turn that ends the continuation, as
     /// `replay` joins it.
     fn givenUpStart(src: Source, sa: Allocator, line: sm.Cursor, turn: u64) !?HistoryStart {
@@ -6051,6 +6061,12 @@ const Source = struct {
                     .turn_committed => |ended| if (ended.turn == current) return null,
                     else => {},
                 }
+            }
+            // A damaged line hides how the continuation ended, and with it
+            // where the history starts (D39).
+            if (page.damaged) {
+                debug_trace.logf("session", "event=sessions_v2_given_up_start_unreadable session={s} turn={d} reason=damaged_line", .{ src.id, current });
+                return error.InvalidSessionFormat;
             }
             from = .{ .at = page.next orelse return null };
         }
@@ -11706,6 +11722,52 @@ fn damageLineWith(t: *TestHome, id: []const u8, marker: []const u8) !void {
     const at = std.mem.find(u8, bytes, marker) orelse return error.TestUnexpectedResult;
     bytes[at] ^= 0x01;
     try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+}
+
+test "a damaged line before a given-up continuation's superseded item fails the read of its history start" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const step: sm.Event = .{ .item = .{ .type = model_recovery_type, .data = "{\"x\":\"DAMAGE_ME\"}" } };
+    const given_up: sm.Event = .{ .item = .{ .type = superseded_type, .data = "{\"keep_from_turn\":1,\"keep_tool_steps\":0,\"keep_steering\":0}" } };
+    const id = "1786460757753-given-up-damaged";
+    try importTurn(&t, id, &.{ .turn_started, try userItem(a), step, given_up, .{ .turn_interrupted = .failed } });
+    const src: Source = .{ .store = &t.store, .id = id };
+    const line_one: sm.Cursor = .{ .offset = 0, .seq = 1 };
+    // Readable, the superseded item names the start.
+    try testing.expectEqual(@as(?u64, 1), (try src.givenUpStart(a, line_one, 1)).?.keep_from_turn);
+    // A damaged line before it hides it: the history start is unknown.
+    try damageLineWith(&t, id, "DAMAGE_ME");
+    try testing.expectError(error.InvalidSessionFormat, src.givenUpStart(a, line_one, 1));
+}
+
+test "a damaged line behind the snapshot fails the read of the report lines, so no report is posted twice or lost unseen" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const child = "1786460757753-reviewer";
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "DAMAGE_ME first");
+    try s.appendChildLines(&.{
+        .{ .spawned = .{ .child = child, .work_id = "w1", .data = "{\"fingerprint\":\"ab\",\"report\":\"final\"}" } },
+        .{ .finished = .{ .child = child, .work_id = "w1", .outcome = .ok, .data = "{\"report\":true}" } },
+    });
+    // A compaction writes a snapshot, so an open never reads the lines
+    // behind it and opens with the damage there (D37).
+    try s.commitCompaction(.{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+    const id = try closeForId(s);
+    defer testing.allocator.free(id);
+    try damageLineWith(&t, id, "DAMAGE_ME");
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    try testing.expectError(error.InvalidSessionFormat, r.pendingReportLines(a));
 }
 
 test "a line damaged inside the newest turn points plain fx at nothing and continues no subagent" {

@@ -1164,6 +1164,46 @@ fn appendDiffContinuation(
     }
 }
 
+/// `text` with each character wider than `cols` drawn as `?`, in its style and
+/// link, as assistant and tool rows draw one; null when it has none, or at
+/// zero columns, where nothing draws. For rows that reach the terminal
+/// unwrapped: no row holds such a character, so the terminal engine drops it
+/// while the row count gives it a row, and the frame fails (FXC-3620). Its
+/// marks go with it, and escape sequences stay. The caller owns the result.
+pub fn markUnfitCharacters(alloc: Allocator, text: []const u8, cols: u16) Allocator.Error!?[]u8 {
+    if (cols == 0) return null;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var copied: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            index = display_width.ansiSequenceEnd(text, index);
+            continue;
+        }
+        if (text[index] < 0x80) {
+            index += 1;
+            continue;
+        }
+        const unit = display_width.displayUnitAt(text, index);
+        if (unit.byte_len == 0) break;
+        if (unit.cell_width > cols) {
+            try out.appendSlice(alloc, text[copied..index]);
+            try out.append(alloc, '?');
+            // A mark is never ASCII, so a line break or a tab after it stays.
+            const marks_end = display_width.zeroWidthMarksEnd(text, index + unit.byte_len);
+            copied = index + unit.byte_len;
+            while (copied < marks_end and text[copied] >= 0x80) copied += 1;
+            index = copied;
+            continue;
+        }
+        index += unit.byte_len;
+    }
+    if (copied == 0) return null;
+    try out.appendSlice(alloc, text[copied..]);
+    return try out.toOwnedSlice(alloc);
+}
+
 /// Reflows logical diff rows for the current terminal width. The caller owns
 /// the returned bytes.
 pub fn reflowDiffBlock(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
@@ -1189,6 +1229,11 @@ pub fn reflowDiffBlock(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
             try out.append(alloc, '\n');
             start = end + 1;
         } else break;
+    }
+    // A row whose prefix leaves no room goes out as it came.
+    if (try markUnfitCharacters(alloc, out.items, cols)) |marked| {
+        out.deinit(alloc);
+        return marked;
     }
     return out.toOwnedSlice(alloc);
 }
@@ -1248,7 +1293,16 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
         return out.toOwnedSlice(alloc);
     }
 
-    if (has_text) try appendStyleEnds(alloc, &out, second_row[second_text.len..]);
+    // The style ends come from the rest of the line after the row's text,
+    // not only from the row: the scan ends a row before an opener at the
+    // cut, so a style end right after that opener is past the row. The scan
+    // stops at a line break or a tab, whose style ends belong to the text
+    // after them.
+    if (has_text) {
+        const tail_start = first.next + second_text.len;
+        const tail_end = std.mem.findAnyPos(u8, text, tail_start, "\r\n\t") orelse text.len;
+        try appendStyleEnds(alloc, &out, text[tail_start..tail_end]);
+    }
     // A link that the cut leaves open would take in the marker and whatever
     // the terminal draws after it, so it closes first.
     if (has_text) updateNoticeHyperlinkState(second_text, &link);
@@ -2721,6 +2775,12 @@ pub fn renderSemanticNoticeForPresentation(
         std.debug.assert(line.next > cursor);
         cursor = line.next;
     }
+    // A row takes one character when none fits, so at one column a wide
+    // one gets a row of its own.
+    if (try markUnfitCharacters(alloc, out.items, cols)) |marked| {
+        out.deinit(alloc);
+        return marked;
+    }
     return out.toOwnedSlice(alloc);
 }
 
@@ -2784,7 +2844,10 @@ fn renderEntryToBlockForPresentationInterruptible(
         } else if (e.class == .diff_block and presentation == .compact) blk: {
             const compact = try reflowDiffBlock(alloc, e.bytes, cols);
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, compact);
-        } else try normalizeRenderedBlockTail(alloc, kind, e.bytes),
+        } else if (try markUnfitCharacters(alloc, e.bytes, cols)) |marked|
+            try normalizeOwnedRenderedBlock(alloc, kind, marked)
+        else
+            try normalizeRenderedBlockTail(alloc, kind, e.bytes),
         .semantic_notice => |e| blk: {
             const rendered = try renderSemanticNoticeForPresentation(
                 alloc,
@@ -6088,6 +6151,29 @@ test "tool status cuts keep the style ends right before their marker" {
     }
 }
 
+test "a tool status preview keeps the style ends after an opener right before its cut" {
+    // From #5168's deep review: the row's scan ends before an opener at the
+    // cut, so the slice after the row's text was empty, the style end after
+    // the opener was lost, and the marker drew bold.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://fx.sh\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const Case = struct { text: []const u8, plain: bool };
+    for ([_]Case{
+        .{ .text = "first\n\x1b[1maaaaaa\x1b[38;5;75m\x1b[22mbbbbbbbb", .plain = true },
+        .{ .text = "first\n\x1b[1maaaa\x1b[4m\x1b[22m bbbb cccc", .plain = true },
+        .{ .text = "first\n\x1b[1maaaaaa" ++ link ++ "\x1b[22mbbbbbbbb" ++ close, .plain = true },
+        .{ .text = "first\n\x1b[1maaaa\x1b[38;5;75m\x1b[0m bbbb cccc", .plain = true },
+        // A style end on the next line ends nothing on this row.
+        .{ .text = "first\n\x1b[1maaaaaa\x1b[38;5;75m\n\x1b[22mthird", .plain = false },
+    }) |case| {
+        errdefer std.debug.print("preview of {any}\n", .{case.text});
+        const out = try formatToolStatusPreview(alloc, case.text, 11);
+        defer alloc.free(out);
+        try expectToolStatusMarkerPlain(out, 11, 2, case.plain);
+    }
+}
+
 test "tool status preview puts its marker after the last word before a long word" {
     const alloc = std.testing.allocator;
     const out = try formatToolStatusPreview(alloc, "first\naaaa  bbbbbbb", 11);
@@ -6127,6 +6213,11 @@ test "semantic notice wraps words paths UTF-8 and explicit newlines without trun
     defer logical.deinit(alloc);
     try appendWithoutAsciiWhitespace(&logical, alloc, "i system: ");
     try appendWithoutAsciiWhitespace(&logical, alloc, body);
+    // At one column no row holds a wide character, so each draws as `?`: a
+    // row two columns wide there is the one the painter refuses (FXC-3620).
+    var one_column: std.ArrayList(u8) = .empty;
+    defer one_column.deinit(alloc);
+    try appendWithoutAsciiWhitespace(&one_column, alloc, "i system: alpha beta/gamma/delta\n??? final-token");
 
     for ([_]u16{ 0, 1, 2, 3, 6, 12, 18 }) |cols| {
         const rendered = try renderSemanticNotice(alloc, .{
@@ -6140,11 +6231,11 @@ test "semantic notice wraps words paths UTF-8 and explicit newlines without trun
         var normalized: std.ArrayList(u8) = .empty;
         defer normalized.deinit(alloc);
         try appendWithoutAsciiWhitespace(&normalized, alloc, rendered);
-        try std.testing.expectEqualStrings(logical.items, normalized.items);
+        try std.testing.expectEqualStrings(if (cols == 1) one_column.items else logical.items, normalized.items);
 
         var lines = std.mem.splitScalar(u8, rendered, '\n');
         while (lines.next()) |line| {
-            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= @max(cols, 2));
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= (if (cols == 1) 1 else @max(cols, 2)));
         }
     }
 
@@ -8964,6 +9055,94 @@ test "a theme's marker colors never change where wrapped list and quote rows sta
                 };
             }
         }
+    };
+}
+
+/// Each row of `bytes` draws on the terminal engine on as many rows as the
+/// row count gives it, as the transcript painter requires of every row.
+fn expectRowsDrawAsMeasured(bytes: []const u8, cols: u16) !void {
+    var rows = std.mem.splitScalar(u8, bytes, '\n');
+    while (rows.next()) |row| {
+        const measured = transcript_measure.visualRowsForLine(row, cols);
+        var grid = try vt_emulator.Grid.init(std.testing.allocator, cols, measured + 1);
+        defer grid.deinit();
+        grid.over_limit = .drop;
+        var stats: vt_emulator.FeedStats = .{};
+        try grid.feedWithStats(row, &stats);
+        errdefer std.debug.print("row {f} at {d} columns: {d} measured, {d} drawn, cursor on row {d}\n", .{
+            std.zig.fmtString(row), cols, measured, stats.max_row_touched, grid.cursor_row,
+        });
+        try std.testing.expectEqual(measured, @max(stats.max_row_touched, 1));
+        try std.testing.expect(grid.cursor_row <= measured);
+    }
+}
+
+// From #5194's review (FXC-3620): at one column no row holds a wide
+// character, so these rows drew on fewer rows than they measured, and the
+// frame ended fx with AnsiBandOverflow.
+test "rows with a character that no row holds draw on as many rows as they measure" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "日", "a日", "     日", "ab 日本" }) |text| {
+        errdefer std.debug.print("text '{s}'\n", .{text});
+        var entries: std.ArrayList(TranscriptEntry) = .empty;
+        defer deinitTestEntries(&entries, alloc);
+        try appendRawTestEntry(&entries, alloc, 1, text, .unknown_raw);
+        try appendSemanticNoticeTestEntry(&entries, alloc, 2, .{ .topic = "", .tone = .warning, .body = text });
+        for (entries.items) |entry| for ([_]TranscriptPresentation{ .compact, .full }) |presentation| {
+            const block = try renderEntryToBlockForPresentation(alloc, entry, 1, .{}, presentation);
+            defer block.deinit(alloc);
+            try expectRowsDrawAsMeasured(block.bytes, 1);
+        };
+
+        const answers = [_]types.QuestionAnswer{.{ .question = text, .answer = text }};
+        const answered = try question_resolution.compose(alloc, &answers, 1);
+        defer alloc.free(answered);
+        try expectRowsDrawAsMeasured(answered, 1);
+
+        const diff = try std.mem.concat(alloc, u8, &.{ "\x1b[38;5;252m  │ \x1b[38;5;77m1 +\x1b[38;5;252m ", text, "\x1b[0m\n" });
+        defer alloc.free(diff);
+        const reflowed = try reflowDiffBlock(alloc, diff, 1);
+        defer alloc.free(reflowed);
+        try expectRowsDrawAsMeasured(reflowed, 1);
+    }
+}
+
+test "only a character that no row holds draws as ?" {
+    const alloc = std.testing.allocator;
+    const text = "\x1b[1m漢\u{0301}\x1b[0m e\u{0301} 👍🏽 🇯🇵 \x1b]8;;https://x.example\x1b\\日本\x1b]8;;\x1b\\";
+    var raw: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&raw, alloc);
+    try appendRawTestEntry(&raw, alloc, 1, text, .unknown_raw);
+
+    // From two columns on a row holds every character, and nothing draws at
+    // zero, so rows keep their bytes.
+    for ([_]u16{ 0, 2, 3, 8, 80 }) |cols| {
+        try std.testing.expect(try markUnfitCharacters(alloc, text, cols) == null);
+        for ([_]TranscriptPresentation{ .compact, .full }) |presentation| {
+            const block = try renderEntryToBlockForPresentation(alloc, raw.items[0], cols, .{}, presentation);
+            defer block.deinit(alloc);
+            try std.testing.expectEqualStrings(text, block.bytes);
+        }
+    }
+
+    // The character and its marks draw as one `?`, in its style and its link.
+    const marked = (try markUnfitCharacters(alloc, text, 1)).?;
+    defer alloc.free(marked);
+    try std.testing.expectEqualStrings("\x1b[1m?\x1b[0m e\u{0301} ? ? \x1b]8;;https://x.example\x1b\\??\x1b]8;;\x1b\\", marked);
+    // A line break, a carriage return, or a tab after it is not a mark.
+    const rows = (try markUnfitCharacters(alloc, "日\n本\u{0301}\r\nx\t漢\t", 1)).?;
+    defer alloc.free(rows);
+    try std.testing.expectEqualStrings("?\n?\r\nx\t?\t", rows);
+
+    // Rows that draw their own `?` have nothing left for the mark to change.
+    var own: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&own, alloc);
+    try appendAssistantTestEntry(&own, alloc, 1, "Pick 日本\n```\n日本\n```\n| 日本 | b |\n|---|---|\n| 日 | 本 |");
+    try appendRawTestEntry(&own, alloc, 2, "● Ran printf 日本", .tool_status);
+    for (own.items) |entry| for ([_]TranscriptPresentation{ .compact, .full }) |presentation| {
+        const block = try renderEntryToBlockForPresentation(alloc, entry, 1, .{}, presentation);
+        defer block.deinit(alloc);
+        try std.testing.expect(try markUnfitCharacters(alloc, block.bytes, 1) == null);
     };
 }
 

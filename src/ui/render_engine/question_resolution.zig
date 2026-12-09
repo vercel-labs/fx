@@ -77,6 +77,9 @@ pub fn compose(
         try writeQuestionAnswer(alloc, &out.writer, answer.question, answer.answer, index + 1, cols);
     }
 
+    // At one column the ordinal leaves no room, so each row goes out wider
+    // than the terminal for its wrap to break.
+    if (try transcript_blocks.markUnfitCharacters(alloc, out.written(), cols)) |marked| return marked;
     return out.toOwnedSlice();
 }
 
