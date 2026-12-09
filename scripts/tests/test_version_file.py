@@ -9,6 +9,7 @@ import re
 import subprocess
 import unittest
 
+from scripts import zig_text
 from scripts.tests.workflow_text import top_level_block
 
 
@@ -41,12 +42,12 @@ FALLBACK_LINES = frozenset({
 class VersionFileTests(unittest.TestCase):
     def test_version_file_holds_one_strict_semver_version(self) -> None:
         self.assertTrue(VERSION_FILE.is_file(), "src/version.zig is missing")
-        text = VERSION_FILE.read_text(encoding="utf-8")
+        text = zig_text.read(VERSION_FILE)
         self.assertEqual(1, len(STRICT_VERSION_LINE.findall(text)), text)
         self.assertEqual(1, text.count("pub const version"), text)
 
     def test_main_takes_the_version_from_the_version_file(self) -> None:
-        main = MAIN_FILE.read_text(encoding="utf-8")
+        main = zig_text.read(MAIN_FILE)
         self.assertNotRegex(main, r'pub const version = "', "src/main.zig must not hold the version literal")
         self.assertIn('@import("version.zig").version', main)
 
@@ -75,11 +76,10 @@ class VersionFileTests(unittest.TestCase):
         for rel in filter(None, listed):
             if rel == this_file:
                 continue
-            try:
-                lines = (REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()
-            except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError):
+            path = REPO_ROOT / rel
+            if not path.is_file():
                 continue
-            for number, line in enumerate(lines, 1):
+            for number, line in enumerate(zig_text.lines(zig_text.read(path)), 1):
                 if "main.zig" in line and "version" in line.lower():
                     found.append((rel, number, line.strip()))
         return found
