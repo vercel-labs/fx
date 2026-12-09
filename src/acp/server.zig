@@ -5264,14 +5264,28 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     staged_credential.?.gatewayTeam(),
                     staged_credential.?.accountId(),
                 );
-            // Provider selection is independent of earlier prompt cancellation.
-            var catalog_cancel_flag = std.atomic.Value(bool).init(false);
-            const fetched = try catalog_provider.fetch(alloc, .{
+            // The fetch runs on the reader's thread, so the watch reads the
+            // input meanwhile: EOF or a `$/cancel_request` of this request
+            // ends it, and the switch changes nothing. Not the session's own
+            // cancel flag: provider selection is independent of earlier
+            // prompt cancellation.
+            var watch = inputWatch(state);
+            watch.start();
+            defer watch.stop();
+            var fetched = try catalog_provider.fetch(alloc, .{
                 .access = access,
                 .endpoint = state.cfg.gateway_models_path,
-                .cancel_flag = &catalog_cancel_flag,
+                .cancel_flag = &watch.cancelled,
                 .view = .picker,
             });
+            stopWatchAfterWait(&watch) catch |err| {
+                switch (fetched) {
+                    .catalog => |*landed| model_catalog.freeModelCatalog(alloc, landed),
+                    .failure => {},
+                }
+                debug_trace.logf("provider", "acp catalog fetch cancelled provider={t}", .{target});
+                return err;
+            };
             var catalog = switch (fetched) {
                 .catalog => |catalog| catalog,
                 .failure => |failure| {
