@@ -9,6 +9,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_keys = @import("../config/settings_keys.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const settings_messages = @import("settings_messages.zig");
@@ -49,6 +50,7 @@ pub const CheckName = enum {
     config,
     env,
     hooks,
+    env_secrets,
     startup,
     profiles,
     auth,
@@ -67,7 +69,7 @@ pub const CheckName = enum {
     pub fn area(name: CheckName) Area {
         return switch (name) {
             .workspace, .install => .install,
-            .config, .env, .hooks, .startup, .profiles => .config,
+            .config, .env, .hooks, .env_secrets, .startup, .profiles => .config,
             .auth, .provider, .model => .auth,
             .mcp_config, .mcp => .mcp,
             .state, .session, .sessions => .sessions,
@@ -200,6 +202,7 @@ pub fn collect(
                 profile_paths.displayText("fix ~/.fx/settings.json, then " ++ Area.again(.config)),
             );
             try appendConfigLoadFailureCheck(&checks, alloc, .startup, "failed to resolve startup settings", err);
+            try appendEnvSecretsCheck(&checks, alloc);
         }
         try appendWorkspaceChecks(&snapshot, &checks, alloc, paths.home_fx_dir, options);
 
@@ -227,6 +230,7 @@ pub fn collect(
     }
     if (areas.contains(.auth)) try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, if (detailed.settings.providers) |*providers| providers else null);
     if (areas.contains(.config)) try appendHooksCheck(&checks, alloc, detailed.settings.experimental_hooks orelse false, snapshot.workspace_root, options.summarize_hooks);
+    if (areas.contains(.config)) try appendEnvSecretsCheck(&checks, alloc);
     const selection = config_runtime.selectProviderModel(
         default_model,
         &detailed.settings,
@@ -1104,6 +1108,69 @@ const hook_list_hint = "Run fx hook list for details.";
 
 /// The `hooks` check: ok when hooks are off, or when the hook files load with no problem and the
 /// trust file is not refused. Otherwise it warns and names each problem. It never fails doctor.
+/// What `env_secrets` does to the programs fx starts, by name only.
+fn appendEnvSecretsCheck(checks: *std.ArrayList(Check), alloc: Allocator) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const report = env_secrets.currentReport(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return appendCheckOwned(checks, alloc, .env_secrets, .warn, try fmt_rt.allocPrint(alloc, "could not read fx's environment: {s}", .{@errorName(err)})),
+    };
+    const detail = try envSecretsDetail(alloc, report);
+    if (report.resolved.problem) |problem| switch (problem) {
+        // The variable's own check names its fix.
+        .invalid_remove_override, .invalid_keep_override => return appendCheckOwned(checks, alloc, .env_secrets, .fail, detail),
+        .invalid_setting => return appendCheckOwnedStaticFix(checks, alloc, .env_secrets, .fail, detail, profile_paths.displayText(env_secrets_fix_text)),
+    };
+    if (!report.resolved.remove and report.would_remove.len > 0) {
+        return appendCheckOwnedStaticFix(checks, alloc, .env_secrets, .ok, detail, profile_paths.displayText("to remove them, set env_secrets.remove to true in ~/.fx/settings.json"));
+    }
+    return appendCheckOwned(checks, alloc, .env_secrets, .ok, detail);
+}
+
+const env_secrets_fix_text = "fix env_secrets in ~/.fx/settings.json: remove takes true or false, and keep a list of variable names; then " ++ Area.again(.config);
+
+/// The check's text: whether the rule is on, the names it removes or would
+/// remove, and the names it keeps. Never a value. The caller owns it.
+fn envSecretsDetail(alloc: Allocator, report: env_secrets.Report) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    const resolved = report.resolved;
+    if (resolved.problem) |problem| {
+        try w.writeAll(switch (problem) {
+            .invalid_setting => "env_secrets in the settings file is not what fx takes",
+            .invalid_remove_override => env_secrets.remove_variable ++ " is not a value fx takes",
+            .invalid_keep_override => env_secrets.keep_variable ++ " is not a value fx takes",
+        });
+        try w.writeAll(", so fx removes secrets from every program it starts and keeps none of your names");
+    } else if (resolved.remove) {
+        try w.print("on ({s}): programs fx starts lose {d} variable{s}", .{
+            resolved.remove_origin.label(env_secrets.remove_variable),
+            report.removed.len,
+            if (report.removed.len == 1) "" else "s",
+        });
+    } else {
+        try w.print("off ({s}): programs fx starts get fx's environment as it is", .{resolved.remove_origin.label(env_secrets.remove_variable)});
+        if (report.would_remove.len > 0) try w.print("; {d} {s} secret", .{ report.would_remove.len, if (report.would_remove.len == 1) "variable looks" else "variables look" });
+    }
+    try writeNames(w, if (resolved.remove) "removed" else "would remove", if (resolved.remove) report.removed else report.would_remove);
+    try writeNames(w, "kept by fx", report.kept_by_fx);
+    try writeNames(w, "kept by env_secrets.keep", report.kept_by_you);
+    try writeNames(w, "env_secrets.keep names nothing fx removes", report.keep_unneeded);
+    return out.toOwnedSlice();
+}
+
+fn writeNames(w: *std.Io.Writer, label: []const u8, names: []const []const u8) !void {
+    if (names.len == 0) return;
+    try w.print("; {s}: ", .{label});
+    for (names, 0..) |name, index| {
+        if (index > 0) try w.writeAll(", ");
+        try w.writeAll(name);
+    }
+}
+
 fn appendHooksCheck(
     checks: *std.ArrayList(Check),
     alloc: Allocator,

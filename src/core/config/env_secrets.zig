@@ -20,6 +20,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -226,6 +227,71 @@ pub fn settingOf(arena: Allocator, root: std.json.Value) Allocator.Error!Setting
         else => return .invalid,
     };
     return .{ .value = setting };
+}
+
+/// What the rule does to one environment, for `fx status`, `/status`, and
+/// `fx doctor`. Only names, sorted; never a value. Slices live in the arena
+/// `report` took.
+pub const Report = struct {
+    resolved: Resolved,
+    /// The names the rule removes from every program now.
+    removed: []const []const u8 = &.{},
+    /// The names fx always passes on that the environment holds.
+    kept_by_fx: []const []const u8 = &.{},
+    /// The names of `keep` that the environment holds and the rule would
+    /// otherwise remove.
+    kept_by_you: []const []const u8 = &.{},
+    /// With the rule off, the names it would remove: they pass on today.
+    would_remove: []const []const u8 = &.{},
+    /// The names of `keep` the rule would not remove anyway.
+    keep_unneeded: []const []const u8 = &.{},
+};
+
+/// The report of `resolved` over `environment`. Pure.
+pub fn report(arena: Allocator, resolved: Resolved, environment: *const std.process.Environ.Map) Allocator.Error!Report {
+    var removed: std.ArrayList([]const u8) = .empty;
+    var kept_by_fx: std.ArrayList([]const u8) = .empty;
+    var kept_by_you: std.ArrayList([]const u8) = .empty;
+    var would_remove: std.ArrayList([]const u8) = .empty;
+    var on = resolved.secrets();
+    on.remove = true;
+    var bare = on;
+    bare.keep = &.{};
+    for (environment.keys(), environment.values()) |name, value| {
+        const looks = text_utils.hasSecretValue(value);
+        switch (child_env.secretVerdict(on, name, looks)) {
+            .pass => {},
+            .kept_by_fx => try kept_by_fx.append(arena, name),
+            .kept_by_you => if (child_env.secretVerdict(bare, name, looks).removes()) try kept_by_you.append(arena, name),
+            .removed_by_name, .removed_by_value => try (if (resolved.remove) &removed else &would_remove).append(arena, name),
+        }
+    }
+    var keep_unneeded: std.ArrayList([]const u8) = .empty;
+    for (resolved.keep) |name| {
+        const value = environment.get(name);
+        const would = child_env.secretVerdict(bare, name, if (value) |text| text_utils.hasSecretValue(text) else false);
+        if (value == null or !would.removes()) try keep_unneeded.append(arena, name);
+    }
+    const lists = [_]*std.ArrayList([]const u8){ &removed, &kept_by_fx, &kept_by_you, &would_remove, &keep_unneeded };
+    for (lists) |list| sort_utils.sort([]const u8, list.items, {}, lessThan);
+    return .{
+        .resolved = resolved,
+        .removed = removed.items,
+        .kept_by_fx = kept_by_fx.items,
+        .kept_by_you = kept_by_you.items,
+        .would_remove = would_remove.items,
+        .keep_unneeded = keep_unneeded.items,
+    };
+}
+
+fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// `report` of this process's rule over fx's own environment.
+pub fn currentReport(arena: Allocator) !Report {
+    var environment = try io_mod.cloneEnvironMap(arena);
+    return report(arena, currentResolved(), &environment);
 }
 
 /// The rule this process gives every program it starts: `resolve` of the
@@ -461,4 +527,36 @@ test "a test build's process rule is the one the test gave" {
     setForTest(.{ .remove = true });
     try testing.expect(current().remove);
     try testing.expect(current().looks_secret("sk-abcdefghijklmnopqrstuvwxyz"));
+}
+
+test "a report names what the rule removes and keeps, sorted, and never a value" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var environment = std.process.Environ.Map.init(arena);
+    for ([_][2][]const u8{
+        .{ "PATH", "/usr/bin" },
+        .{ "OPENAI_API_KEY", "x" },
+        .{ "DATABASE_URL", "postgres://u:p@h/db" },
+        .{ "GH_TOKEN", "ghp_x" },
+        .{ "STRIPE_SECRET_KEY", "x" },
+        .{ "AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE" },
+    }) |pair| try environment.put(pair[0], pair[1]);
+    const keep = [_][]const u8{ "STRIPE_SECRET_KEY", "PATH", "NOT_SET" };
+
+    const on = try report(arena, .{ .remove = true, .keep = &keep, .remove_origin = .settings, .keep_origin = .settings }, &environment);
+    try expectNames(&.{ "AWS_ACCESS_KEY_ID", "DATABASE_URL", "OPENAI_API_KEY" }, on.removed);
+    try expectNames(&.{"GH_TOKEN"}, on.kept_by_fx);
+    try expectNames(&.{"STRIPE_SECRET_KEY"}, on.kept_by_you);
+    try expectNames(&.{}, on.would_remove);
+    try expectNames(&.{ "NOT_SET", "PATH" }, on.keep_unneeded);
+
+    const off = try report(arena, .{ .keep = &keep }, &environment);
+    try expectNames(&.{}, off.removed);
+    try expectNames(&.{ "AWS_ACCESS_KEY_ID", "DATABASE_URL", "OPENAI_API_KEY" }, off.would_remove);
+}
+
+fn expectNames(want: []const []const u8, got: []const []const u8) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |a, b| try testing.expectEqualStrings(a, b);
 }

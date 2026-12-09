@@ -16,6 +16,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const host = @import("../hosts/host.zig");
 const io_mod = @import("../shared/io.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const model_cache_runtime = @import("../app/model_cache_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -365,7 +366,9 @@ pub fn Commands(comptime App: type) type {
             };
             var arena = std.heap.ArenaAllocator.init(app.alloc);
             errdefer arena.deinit();
-            const rows = try status.panelRows(arena.allocator());
+            var shown = status;
+            shown.env_secrets = output_contracts.StatusSnapshot.EnvSecretsStatus.fromReport(try env_secrets.currentReport(arena.allocator()));
+            const rows = try shown.panelRows(arena.allocator());
             return .{
                 .arena = arena,
                 .rows = rows,

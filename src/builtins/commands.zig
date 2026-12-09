@@ -648,6 +648,7 @@ const top_level_specs_src = [_]TopLevelSpec{
             "Values come from .fx.json, ~/.fx/settings.json, and this workspace's override in it. When a key repeats, the last line is the one fx uses.",
             "Keys are dotted, such as status_line.context. A flag or an FX_* variable can override a value for one run; fx status shows what a run uses.",
             "set and unset change plain preferences for every workspace, such as fast_mode, effort, theme, and status_line.context. Switches take true or false. Permission, model, provider, and account settings keep their own commands.",
+            "env_secrets.remove, off by default, removes the variables whose name or value looks like a secret from every command, terminal, hook, MCP server, and command helper fx starts; GH_TOKEN, GITHUB_TOKEN, and proxy settings stay, and env_secrets.keep names more to pass on. Edit ~/.fx/settings.json, or set FX_ENV_SECRETS_REMOVE and FX_ENV_SECRETS_KEEP for one run. It removes values, not access: a shell's startup files can set them again, and an fx that a command starts has no AI_GATEWAY_API_KEY.",
             "schema prints a JSON Schema that editors use to complete and check ~/.fx/settings.json, and --project prints the one for .fx.json. A file whose \"$schema\" names https://fx.sh/schemas/settings.json or https://fx.sh/schemas/fx.json gets the same check.",
         },
     },

@@ -8,6 +8,7 @@ const cli_flags = @import("cli_flags.zig");
 const startup_state = @import("../config/startup_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const env_settings = @import("../config/env_settings.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const experiments = @import("../config/experiments.zig");
 const model_provider = @import("../config/model_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
@@ -692,30 +693,31 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",           "auto_upgrade",           "cache_warming",
-    "collapse_tool_calls",            "context",                "effort",
-    "experimental.hooks",             "experimental.monitor",   "experimental.sandbox_execution",
-    "experimental.workspace_capture", "fast_mode",              "first_call_tool_choice",
-    "max_agent_steps",                "max_tool_result_bytes",  "message_background",
-    "permission_mode",                "prompt_history.enabled", "provider",
-    "provider_order",                 "provider_strict",        "review_model",
-    "rex_resume_rule",                "rex_session_rename",     "sandbox_project",
-    "sandbox_team",                   "session_titles",         "slash_menu_categories",
-    "sound.attention_required",       "sound.max",              "sound.turn_end",
-    "status_line.context",            "status_line.session",    "status_line.workspace",
-    "theme",                          "ultrafast_mode",         "update_channel",
+    "auto_compact_percent",   "auto_upgrade",                   "cache_warming",
+    "collapse_tool_calls",    "context",                        "effort",
+    "env_secrets.keep",       "env_secrets.remove",             "experimental.hooks",
+    "experimental.monitor",   "experimental.sandbox_execution", "experimental.workspace_capture",
+    "fast_mode",              "first_call_tool_choice",         "max_agent_steps",
+    "max_tool_result_bytes",  "message_background",             "permission_mode",
+    "prompt_history.enabled", "provider",                       "provider_order",
+    "provider_strict",        "review_model",                   "rex_resume_rule",
+    "rex_session_rename",     "sandbox_project",                "sandbox_team",
+    "session_titles",         "slash_menu_categories",          "sound.attention_required",
+    "sound.max",              "sound.turn_end",                 "status_line.context",
+    "status_line.session",    "status_line.workspace",          "theme",
+    "ultrafast_mode",         "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
 /// own rules, model choices, editor hints, and values fx manages itself.
 const files_only_keys = [_][]const u8{
-    "$schema",                    "additional_directories",    "codex_model",
-    "context_limits",             "credential_source",         "disabledMcpjsonServers",
-    "enableAllProjectMcpServers", "enabledMcpjsonServers",     "env_secrets",
-    "fast_mode_model_bound",      "grok_model",                "model",
-    "models",                     "permission",                "providers",
-    "shortcuts",                  "skill_symlink_authorities", "tool_placement",
-    "workspaces",                 "yolo_acknowledged",
+    "$schema",                    "additional_directories", "codex_model",
+    "context_limits",             "credential_source",      "disabledMcpjsonServers",
+    "enableAllProjectMcpServers", "enabledMcpjsonServers",  "fast_mode_model_bound",
+    "grok_model",                 "model",                  "models",
+    "permission",                 "providers",              "shortcuts",
+    "skill_symlink_authorities",  "tool_placement",         "workspaces",
+    "yolo_acknowledged",
 };
 
 /// The value a run uses for `key`, read from a state that
@@ -733,6 +735,13 @@ pub fn effectiveValue(
     if (eql(u8, key, "collapse_tool_calls")) return boolean(state.collapse_tool_calls);
     if (eql(u8, key, "context")) return boolean(state.context_enabled);
     if (eql(u8, key, "effort")) return string(state.effort.label());
+    // The rule every program of this process gets, variables included.
+    if (eql(u8, key, env_secrets.remove_key)) return boolean(env_secrets.currentResolved().remove);
+    if (eql(u8, key, env_secrets.keep_key)) {
+        var array: std.json.Array = .init(arena);
+        for (env_secrets.currentResolved().keep) |name| try array.append(.{ .string = name });
+        return .{ .value = .{ .array = array } };
+    }
     if (eql(u8, key, "experimental.monitor")) return boolean(state.monitor);
     if (eql(u8, key, "experimental.sandbox_execution")) return boolean(state.sandbox_execution);
     if (eql(u8, key, "experimental.workspace_capture")) return boolean(state.workspace_capture);
@@ -1482,7 +1491,7 @@ test "every plain setting is resolved or deliberately shown from the files" {
             else => {},
         }
         if (key.kind == .refused or key.renamedTo() != null) continue;
-        if (key.kind == .switches) {
+        if (key.kind == .switches or key.kind == .env_secrets) {
             for (key.children()) |child| {
                 var buf: [96]u8 = undefined;
                 const path = try std.mem.print(&buf, "{s}.{s}", .{ key.name, child });
