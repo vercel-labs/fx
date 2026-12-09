@@ -6,13 +6,14 @@ that hangs also stops Bun's own test timeout.
 
 This is a text scan of the .ts, .mjs and .js files under benchmarks/ and
 tests/. It checks a call to execFileSync, execSync or spawnSync whose first
-argument is the tool's name in quotes or a shell command that starts with it,
+argument is the tool's name or path (such as /usr/bin/pgrep) in quotes, or a
+shell command that starts with it,
 and Bun.spawnSync whose command array
 starts with it. It reads the call up to its closing parenthesis, also over
 several lines, without // comments and the text of quoted strings, and it
 wants a `timeout:` that is not 0.
-It does not see a command in a variable or a template string, a path such
-as /bin/ps, or an options object in a variable."""
+It does not see a command in a variable or a template string, or an
+options object in a variable."""
 
 import pathlib
 import re
@@ -24,7 +25,7 @@ ROOTS = (BENCHMARKS, BENCHMARKS.parent / "tests")
 SCRIPT_SUFFIXES = (".ts", ".mjs", ".js")
 TOOLS = ("ps", "lsof", "pgrep")
 # The tool's name in quotes, or the start of a shell command (execSync).
-TOOL = r"[\"'](?:" + "|".join(TOOLS) + r")(?=[\"'\s])"
+TOOL = r"[\"'](?:/[\w./-]*/)?(?:" + "|".join(TOOLS) + r")(?=[\"'\s])"
 CALL_START = re.compile(r"\b(?:Bun\.spawnSync\(\s*\[\s*" + TOOL + r"|(?<!Bun\.)(?:execFileSync|execSync|spawnSync)\(\s*" + TOOL + ")")
 # A `timeout` option whose value is not 0 (0 turns the deadline off).
 DEADLINE = re.compile(r"\btimeout\s*:\s*(?!0\b|0[_.]?0*\s*[,}\n])\S")
@@ -104,6 +105,8 @@ class PsDeadlineTests(unittest.TestCase):
             'execSync("ps -p 1", { encoding: "utf8" });',
             'spawnSync("lsof", ["-p", "1"]);',
             'Bun.spawnSync(["pgrep", "-P", "1"]);',
+            'spawnSync("/usr/bin/pgrep", ["-f", marker]);',
+            'execFileSync("/usr/sbin/lsof", ["-p", String(pid)], { encoding: "utf8" });',
             'Bun.spawnSync([ "ps", "-o", "stat=" ], { stdout: "pipe" });',
             'execFileSync("ps", ["-p", pid], { encoding: "utf8", timeout: 0 });',
             'execFileSync("ps", ["-p", pid], { encoding: "utf8", timeout: 0_000 });',
@@ -124,6 +127,8 @@ class PsDeadlineTests(unittest.TestCase):
             'spawnSync("ps", ["-p", "1"], { timeout: PS_TIMEOUT_MS });',
             'execFileSync("ps", ["-p", "1"], { timeout: 100 });',
             'Bun.spawnSync(["git", "status"]);',
+            'spawnSync("/usr/bin/pgrep", ["-f", marker], { timeout: 10_000 });',
+            'spawnSync("/usr/bin/pstree", ["-p", "1"]);',
             # The deep review of #5039: a parenthesis inside a string, of
             # each kind of quote, does not end the call early.
             'execFileSync("pgrep", ["-f", "a)"], { timeout: 1000 });',
