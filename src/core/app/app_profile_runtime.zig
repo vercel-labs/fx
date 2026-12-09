@@ -395,7 +395,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The launch's own permission mode when it named one, else `profile_mode`.
-        fn launchModeOver(app: *App, profile_mode: types.PermissionMode) types.PermissionMode {
+        pub fn launchModeOver(app: *App, profile_mode: types.PermissionMode) types.PermissionMode {
             if (comptime !@hasField(App, "launch_permission_override")) return profile_mode;
             const explicit = app.launch_permission_override orelse return profile_mode;
             if (explicit != profile_mode) debug_trace.eventf("profile", "profile_mode_launch_wins", .{}, "profile={s} launch={s}", .{ @tagName(profile_mode), @tagName(explicit) });

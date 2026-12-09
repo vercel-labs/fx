@@ -505,8 +505,9 @@ ClosePicker ==
 
 (* The folder question: the session last worked in another folder that  *)
 (* still exists. It takes the keys: Enter answers it (AnswerGo) and never *)
-(* starts another open, and Esc drops it, as an arrow key (Move) or a     *)
-(* scope change does: the picker stays, and nothing is locked or moved.  *)
+(* starts another open, and Esc drops it, as an arrow key (Move), a scope *)
+(* change, or a list that loads again does: the picker stays, and nothing *)
+(* is locked or moved. An edit or a paste changes nothing while it shows. *)
 AnswerBack ==
     /\ KeysTaken
     /\ pickerOpen
