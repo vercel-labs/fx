@@ -16258,6 +16258,30 @@ test "google_subscription 401 refreshes once with account id and replays; a seco
     }
 }
 
+test "processQueuedPrompt sends nothing when the step's credential check finds the turn's Google account signed out with none active" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_error = error.GoogleNoActiveAccount;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.provider = .google;
+    job.model = @constCast("gemini-4-hydrogen");
+    job.api_key = @constCast("ya29.signed-out");
+    job.credential_source = .google_subscription;
+    job.account_id = @constCast("sub-google-1");
+
+    try std.testing.expectError(error.GoogleNoActiveAccount, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_models.items.len);
+    try std.testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{.if_needed}, hooks.credential_refresh_modes.items);
+    try std.testing.expectEqualStrings("sub-google-1", hooks.last_credential_refresh_expected_account.?);
+}
+
 test "processQueuedPrompt clears google_sign_in_detail across resend retry so subsequent HTTP error keeps its detail" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{

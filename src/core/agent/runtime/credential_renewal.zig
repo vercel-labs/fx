@@ -52,6 +52,24 @@ pub fn free(alloc: Allocator, credential: RefreshedGatewayCredential) void {
 }
 
 /// The sign-in's credential from the host in `mode`, owned by the caller.
+/// `load` for the step before a model request: `no_active_google_account`
+/// is set when the host found that the Google account this sign-in holds
+/// signed out and no account is active, so the request must not go out with
+/// that account's token.
+pub fn loadBeforeRequest(
+    deps: *const AgentRuntimeDeps,
+    alloc: Allocator,
+    sign_in: SignIn,
+    mode: CredentialRefreshMode,
+    trace_ctx: TraceContext,
+    no_active_google_account: *bool,
+) Allocator.Error!?RefreshedGatewayCredential {
+    var detail: ?[]const u8 = null;
+    const loaded = try loadCheckingSignIn(deps, alloc, sign_in, mode, null, trace_ctx, &detail);
+    no_active_google_account.* = detail != null and detail.?.ptr == credentials.no_active_google_account_message.ptr;
+    return loaded;
+}
+
 /// Null when its source is not refreshable, the host holds none, or the host
 /// refused it, such as a stored sign-in for another account or team.
 /// `rejected_token` is the token the provider refused, for a forced refresh:

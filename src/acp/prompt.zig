@@ -214,8 +214,19 @@ fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
             .code = ErrorCode.internal_error,
             .message = manualCompactFailureMessage(err),
         } },
+        // The turn's Google account signed out and no account is active.
+        error.GoogleNoActiveAccount => .{ .rpc_error = .{
+            .code = ErrorCode.invalid_request,
+            .message = credentials.no_active_google_account_message,
+        } },
         else => err,
     };
+}
+
+test "a turn whose Google account signed out with no account active ends with that message" {
+    const outcome = try promptExecutionFailure(error.GoogleNoActiveAccount);
+    try std.testing.expectEqual(ErrorCode.invalid_request, outcome.rpc_error.code);
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, outcome.rpc_error.message);
 }
 
 /// A yielded turn stays open in the journal for its host to resume; ending

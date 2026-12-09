@@ -5323,6 +5323,10 @@ fn modelRequestHooks(
 }
 
 /// The turn's own model request. Its PreModelRequest and PostModelRequest hooks only observe it.
+fn refusedSignedOutGoogleRequest() error{GoogleNoActiveAccount}!runtime_gateway_step.StreamResult {
+    return error.GoogleNoActiveAccount;
+}
+
 fn streamMainCompletion(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -7271,8 +7275,13 @@ fn refreshGatewayCredentialForJob(
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
     trace_ctx: TraceContext,
+    no_active_google_account: *bool,
 ) !bool {
-    const refreshed = (try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
+    no_active_google_account.* = false;
+    const refreshed = (if (rejected_token == null)
+        try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job.*), mode, trace_ctx, no_active_google_account)
+    else
+        try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
     try adoptJobCredential(alloc, job, job_arena, mode, refreshed, active_api_key, owned_api_key, trace_ctx);
     return true;
 }
@@ -10724,6 +10733,8 @@ fn processQueuedPromptLoop(
         // Malformed tool calls this step has answered with feedback.
         var malformed_tool_call_feedbacks: usize = 0;
         var skip_next_preflight_refresh = false;
+        // The last credential check found no Google account active.
+        var preflight_no_active_google_account = false;
         var context_overflow_recovery: ContextOverflowRecoveryState = .ready;
         var request_size_retries: usize = 0;
         // The images the last request refused for its size carried.
@@ -10825,6 +10836,7 @@ fn processQueuedPromptLoop(
                     &active_api_key,
                     &owned_refreshed_api_key,
                     step_ctx,
+                    &preflight_no_active_google_account,
                 );
                 credential_reload_pending = false;
             }
@@ -11619,7 +11631,13 @@ fn processQueuedPromptLoop(
             };
             request_recovery.beginSend();
             var model_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
-            const streamed = streamMainCompletion(deps, arena, model_request, if (model_hooks) |*turn_hooks| turn_hooks else null);
+            // The step's credential check found that the Google account this
+            // turn holds signed out and no account is active: nothing goes out
+            // with its token, and the turn ends with that error.
+            const streamed = if (preflight_no_active_google_account)
+                refusedSignedOutGoogleRequest()
+            else
+                streamMainCompletion(deps, arena, model_request, if (model_hooks) |*turn_hooks| turn_hooks else null);
             request_recovery.endSend();
             stream_result = streamed catch |err| {
                 runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, summary_accumulator.finishTokenRequestWithoutUsage(gateway_delivery.load() == .possibly_sent)) catch |progress_err| {
