@@ -1240,14 +1240,15 @@ test "a host's Retry-After and status reach the failure, and a host without one 
             self.admitted += 1;
         }
     };
-    const cases = [_]struct { retry_after: i32, callback: bool, expected: ?u64 }{
-        .{ .retry_after = 7, .callback = true, .expected = 7 },
-        .{ .retry_after = 0, .callback = true, .expected = 0 },
-        .{ .retry_after = std.math.maxInt(i32), .callback = true, .expected = std.math.maxInt(i32) },
-        .{ .retry_after = -1, .callback = true, .expected = null },
-        .{ .retry_after = 7, .callback = false, .expected = null },
+    const cases = [_]struct { name: []const u8, retry_after: i32, callback: bool, expected: ?u64 }{
+        .{ .name = "a wait of 7 seconds", .retry_after = 7, .callback = true, .expected = 7 },
+        .{ .name = "a wait of 0 seconds", .retry_after = 0, .callback = true, .expected = 0 },
+        .{ .name = "the largest wait", .retry_after = std.math.maxInt(i32), .callback = true, .expected = std.math.maxInt(i32) },
+        .{ .name = "a negative wait", .retry_after = -1, .callback = true, .expected = null },
+        .{ .name = "a host with no Retry-After callback", .retry_after = 7, .callback = false, .expected = null },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var fake: FakeTransport = .{ .retry_after = case.retry_after };
         var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
             .context = &fake,
