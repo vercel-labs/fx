@@ -77,7 +77,7 @@
   { "file": "tui-mcp-http-many-servers.test.ts", "weight": 3 },
   { "file": "tui-monitor.test.ts", "weight": 150 },
   { "file": "tui-resume.test.ts", "weight": 801 },
-  { "file": "tui-resume-open.test.ts", "weight": 33 },
+  { "file": "tui-resume-open.test.ts", "weight": 44 },
   { "file": "tui-resume-history-fill.test.ts", "weight": 300 },
   { "file": "tui-program-resume.test.ts", "weight": 21 },
   { "file": "tui-rex-resume-rule.test.ts", "weight": 21 },

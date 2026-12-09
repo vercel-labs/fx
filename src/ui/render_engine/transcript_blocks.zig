@@ -1312,7 +1312,7 @@ pub fn wrapFullToolStatus(
             if (styled) try out.appendSlice(alloc, "\x1b[0m");
             try out.appendSlice(alloc, prefix);
             if (style.isActive()) {
-                var reopen: [64]u8 = undefined;
+                var reopen: [assistant_pacer.SgrState.max_opens_bytes]u8 = undefined;
                 try out.appendSlice(alloc, reopen[0..style.writeOpens(reopen[0..])]);
             }
             if (link) |opener| try out.appendSlice(alloc, opener);
@@ -2033,7 +2033,7 @@ fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyp
 
 fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCellLine, header: bool) !void {
     if (line.style.isActive()) {
-        var reopen: [64]u8 = undefined;
+        var reopen: [assistant_pacer.SgrState.max_opens_bytes]u8 = undefined;
         const len = line.style.writeOpens(reopen[0..]);
         try out.appendSlice(alloc, reopen[0..len]);
     }
@@ -5379,6 +5379,11 @@ test "a wrapped tool status row draws each character in the style an unwrapped r
         .{ .open = "\x1b[31m", .end = "\x1b[038;5;1m" },
         .{ .open = "\x1b[31m", .end = "\x1b[38;02;1;2;3m" },
         .{ .open = "\x1b[1;38;2;1;2;3m", .end = "\x1b[22m" },
+        // From #4835's review: the reopen dropped the background, and a
+        // colon color form that the terminal ignores replaced the red.
+        .{ .open = "\x1b[1;38;5;255;48;5;24m", .end = "\x1b[22m" },
+        .{ .open = "\x1b[44m", .end = "\x1b[1m" },
+        .{ .open = "\x1b[31m\x1b[38:5m", .end = "\x1b[1m" },
     }) |case| {
         errdefer std.debug.print("open {s} end {s}\n", .{ case.open[1..], case.end[1..] });
         const text = try std.mem.concat(alloc, u8, &.{ "abcd", case.open, "efgh", case.end, "ijkl" });
@@ -7666,9 +7671,18 @@ test "wrapTableCell resets a style it cannot restore before the padding" {
     var lines: std.ArrayList(TableCellLine) = .empty;
     defer lines.deinit(alloc);
 
-    try wrapTableCell(alloc, "\x1b[48;5;236mfoo bar\x1b[49m", 3, &lines);
+    // The tracker keeps no overline.
+    try wrapTableCell(alloc, "\x1b[53mfoo bar\x1b[55m", 3, &lines);
     try std.testing.expectEqual(@as(usize, 2), lines.items.len);
     try std.testing.expect(!lines.items[1].style.isActive());
+    try std.testing.expect(lines.items[0].close_style);
+
+    // It keeps a background since #4835's review, and the next line opens
+    // it again.
+    try wrapTableCell(alloc, "\x1b[48;5;236mfoo bar\x1b[49m", 3, &lines);
+    try std.testing.expectEqual(@as(usize, 2), lines.items.len);
+    var reopen: [assistant_pacer.SgrState.max_opens_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b[48;5;236m", reopen[0..lines.items[1].style.writeOpens(&reopen)]);
     try std.testing.expect(lines.items[0].close_style);
 }
 

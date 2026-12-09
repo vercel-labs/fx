@@ -3934,14 +3934,14 @@ const MaskedKeyRawMode = struct {
             raw.cc[vmin_idx] = 1;
             raw.cc[vtime_idx] = 0;
         }
-        try terminal_hangup.tcsetattrOrHangUp(stdin_fd, .FLUSH, raw);
+        try terminal_hangup.tcsetattrOrHangUp(stdin_fd, raw);
         self.active = true;
         return self;
     }
 
     fn disable(self: *MaskedKeyRawMode) void {
         if (!self.active) return;
-        io_mod.tcsetattr(self.stdin_fd, .FLUSH, self.original) catch {};
+        io_mod.setTerminalMode(self.stdin_fd, self.original) catch {};
         self.active = false;
     }
 };
@@ -6424,7 +6424,9 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, com
         return usage_failure;
     }
 
-    var outcome = config_runtime.setUserPreferences(alloc, planned.patch) catch |err| {
+    var patch = planned.patch;
+    patch.from_fx_config = true;
+    var outcome = config_runtime.setUserPreferences(alloc, patch) catch |err| {
         const message = try alloc.print("failed to save {s}/settings.json: {s}", .{ profile_paths.displayRoot(), cli_config.saveFailureReason(err) });
         defer alloc.free(message);
         if (opts.format == .json) {

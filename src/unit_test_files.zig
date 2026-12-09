@@ -424,6 +424,8 @@ test {
     _ = @import("core/profiles/started_with.zig");
     _ = @import("core/quiesce/quiesce.zig");
     _ = @import("core/recovery/recovery.zig");
+    _ = @import("core/regex/regex.zig");
+    _ = @import("core/regex/regex_fuzz.zig");
     _ = @import("core/rex_rename/answers.zig");
     _ = @import("core/rex_rename/gate.zig");
     _ = @import("core/rex_rename/plan.zig");

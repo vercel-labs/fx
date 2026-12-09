@@ -8,7 +8,7 @@
 import { describe, expect, test } from "bun:test";
 import { FX_BIN } from "../evals/eval-helpers";
 import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { DONE, FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, paintedRead, resumeWithLiveTurn } from "./resume-fill-harness";
+import { DONE, FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, owedFrameTails, paintedRead, resumeWithLiveTurn } from "./resume-fill-harness";
 import { tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -191,6 +191,44 @@ describe("the harness reads tmux only while fx owes the terminal nothing", () =>
     const after = cutTurnEnd + "3 [terminal] terminal_state owed_bytes=0 blocked=false\n3 [terminal] owed bytes drained\n";
     expect(paintedRead(pane, drained, after, turnEnded)).toBe(false);
     expect(paintedRead(pane, after, after, turnEnded)).toBe(true);
+  });
+});
+
+describe("the harness counts the tails of the frames a busy terminal cut", () => {
+  // A resize's replay that a busy terminal took 37,096 bytes of: fx owes the
+  // rest and plans no frame until all of it went out (FlowLedger.tla
+  // OneFrameOwed). A tail goes out before any other owed byte, so the owed
+  // bytes sent after it add up to its size first.
+  const resetCut =
+    "1 [scroll] transcript_transition_plan source_state=reset target_visual_offset=11993 target_total_visual_rows=12017 planned_rows=0\n" +
+    "1 [terminal] frame owed bytes=729794\n" +
+    "1 [terminal] terminal_state owed_bytes=729794 blocked=true\n" +
+    "1 [frame_commit] wire_frame bytes=766890 accepted_bytes=37096 applied_scroll_rows=11993 cleanup=none err=WouldBlock owed_bytes=729794\n";
+  const sent = (at: string, bytes: number, remaining: number) => `${at} [terminal] owed bytes sent bytes=${bytes} remaining=${remaining}\n`;
+  const plan = (at: string) =>
+    `${at} [scroll] transcript_transition_plan source_state=stable source_start=11993 target_start=11993 source_visual_offset=11993\n`;
+
+  test("a cut replay whose tail went out before the next frame", () => {
+    const trace = resetCut + sent("2", 700000, 29794) + sent("3", 29794, 0) + plan("4");
+    expect(owedFrameTails(trace)).toEqual({ resets_cut: 1, frames_while_owed: 0, tail_left: 0 });
+  });
+
+  test("a frame planned before the tail's last byte went out", () => {
+    const trace = resetCut + sent("2", 700000, 29794) + plan("3") + sent("4", 29794, 0);
+    expect(owedFrameTails(trace)).toEqual({ resets_cut: 1, frames_while_owed: 1, tail_left: 0 });
+  });
+
+  test("control bytes owed after the tail do not hold the next frame", () => {
+    // A progress report written while the tail was owed waits behind it; the
+    // tail is out once its own bytes are, though the report is still owed.
+    const trace = resetCut + "2 [terminal] progress owed bytes=71\n" + sent("3", 729794, 71) + plan("4") + sent("5", 71, 0);
+    expect(owedFrameTails(trace)).toEqual({ resets_cut: 1, frames_while_owed: 0, tail_left: 0 });
+  });
+
+  test("a cut frame that is no reset frame owes a tail too, and one fx ended with stays counted", () => {
+    const trace = plan("1") + "1 [terminal] frame owed bytes=2688\n" + sent("2", 1000, 1688);
+    expect(owedFrameTails(trace)).toEqual({ resets_cut: 0, frames_while_owed: 0, tail_left: 1688 });
+    expect(owedFrameTails(trace + "3 [terminal] owed frame bytes dropped bytes=1688 reason=deinit\n").tail_left).toBe(0);
   });
 });
 
@@ -452,6 +490,21 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     expect(result.prompt_rows).toBe(1);
     expect(result.key_shown).toBe(true);
   }, TIMEOUT * 6);
+
+  test.skipIf(!Bun.which("python3"))("Ctrl+C while a terminal that reads nothing is owed a resize redraw: fx reads both presses and ends at once, cleanly", async () => {
+    // The terminal never reads again. fx still reads keys, so the person's
+    // Ctrl+C pair ends it, without waiting for the redraw it owes: on macOS,
+    // whose pty queues that output, restoring the terminal's mode once
+    // waited for it to drain (FXC-3566).
+    const result = await resumeWithLiveTurn({
+      lines: 3000,
+      send: "launch",
+      busyTerminal: true,
+      heldRedraw: { quit: true },
+    });
+    expect(result.quit).toMatchObject({ ended: true, owed_at_quit: true, status: 0, stderr: "", frames_while_owed: 0 });
+    expect(result.quit!.seconds_to_end).toBeLessThan(2);
+  }, TIMEOUT * 4);
 
   test("a resize during the fill keeps its one-frame replay: every row lands once, in order", async () => {
     const result = await resumeWithLiveTurn({

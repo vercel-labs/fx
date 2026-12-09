@@ -2032,11 +2032,17 @@ pub const WorkerRuntime = struct {
     /// `cond_wait.waitUntil` on `worker_cond`: waits until `ready.done()`,
     /// with the limit counted from the call. False once the limit passes.
     fn waitForChangeUntil(self: *WorkerRuntime, timeout: std.Io.Timeout, ready: anytype) std.Io.Cancelable!bool {
-        const io = io_mod.getIo();
-        if (comptime !builtin.single_threaded) return cond_wait.waitUntil(io, &self.worker_cond, &self.worker_mutex, timeout, ready);
-        const deadline = timeout.toDeadline(io);
+        if (comptime !builtin.single_threaded) return cond_wait.waitUntil(io_mod.getIo(), &self.worker_cond, &self.worker_mutex, timeout, ready);
+        return self.waitThroughPulseUntil(timeout, ready);
+    }
+
+    /// The one-thread form of `waitForChangeUntil`. A pulse can make the
+    /// change and the poll sleep after it still run past the limit, so a
+    /// wait that runs out reads `ready` once more.
+    fn waitThroughPulseUntil(self: *WorkerRuntime, timeout: std.Io.Timeout, ready: anytype) std.Io.Cancelable!bool {
+        const deadline = timeout.toDeadline(io_mod.getIo());
         while (!ready.done()) self.waitThroughPulse(deadline) catch |err| switch (err) {
-            error.Timeout => return false,
+            error.Timeout => return ready.done(),
             error.Canceled => |e| return e,
         };
         return true;
@@ -2163,9 +2169,17 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.joinedMailWakeLocked(turn_id)) |wake| return wake;
         debug_trace.eventf("worker", "handoff_mail_wait", .{ .turn_id = turn_id }, "worker={x} state=begin", .{@intFromPtr(self)});
-        self.waitForChangeTimeout(timeout) catch |err| switch (err) {
-            error.Timeout => return .timed_out,
-            else => return .interrupted,
+        return self.joinedMailWakeAfter(turn_id, self.waitForChangeTimeout(timeout));
+    }
+
+    /// What a wait for mail to join `turn_id` ended on, given how the wait
+    /// returned. A wait that ran out reads the state once more: a one-thread
+    /// wait's pulse can post the mail and its poll sleep still run past the
+    /// limit. The caller holds `worker_mutex`.
+    fn joinedMailWakeAfter(self: *const WorkerRuntime, turn_id: u64, waited: WaitError!void) JoinedMailWake {
+        waited catch |err| switch (err) {
+            error.Timeout => return self.joinedMailWakeLocked(turn_id) orelse .timed_out,
+            error.Canceled => return .interrupted,
         };
         return self.joinedMailWakeLocked(turn_id) orelse .woken;
     }
@@ -14237,8 +14251,8 @@ test "crash snapshot of the worker returns null at once while another thread hol
 }
 
 /// A one-thread host's pulse for the tests of `waitThroughPulse`: it records
-/// whether the worker's lock was free while it ran, and can fail or wait on
-/// the worker again.
+/// whether the worker's lock was free while it ran, and can fail, wait on
+/// the worker again, or make a change on the worker as the host's events do.
 const TestCooperativePulse = struct {
     worker: *WorkerRuntime,
     runs: usize = 0,
@@ -14246,6 +14260,7 @@ const TestCooperativePulse = struct {
     fail: bool = false,
     wait_again: bool = false,
     nested: ?WorkerRuntime.WaitError!void = null,
+    change: ?*const fn (worker: *WorkerRuntime) anyerror!void = null,
 
     fn pulse(self: *TestCooperativePulse) stream_provider.CooperativePulse {
         return .{ .ctx = self, .run = run };
@@ -14264,11 +14279,63 @@ const TestCooperativePulse = struct {
             defer self.worker.worker_mutex.unlock(io_mod.getIo());
             self.nested = self.worker.waitThroughPulse(.none);
         }
+        if (self.change) |change| try change(self.worker);
+    }
+
+    fn nudge(worker: *WorkerRuntime) anyerror!void {
+        worker.nudgeWaiter();
+    }
+
+    fn postJoiningMail(worker: *WorkerRuntime) anyerror!void {
+        try worker.postMail(std.testing.allocator, try makePrompt(std.testing.allocator, "joins", "model"));
     }
 };
 
 fn oneMillisecond() std.Io.Timeout {
     return .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } };
+}
+
+/// One poll interval: the sleep after the pulse runs to the limit, so the
+/// wait runs out with the pulse's change already made.
+fn onePollInterval() std.Io.Timeout {
+    return .{ .duration = .{ .raw = .fromMilliseconds(WorkerRuntime.cooperative_wait_poll_ms), .clock = .awake } };
+}
+
+test "a one-thread wait whose pulse makes the change in its last poll interval reports the change" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    var host: TestCooperativePulse = .{ .worker = &runtime, .change = TestCooperativePulse.nudge };
+    runtime.installCooperativePulse(host.pulse());
+    const Nudged = struct {
+        worker: *const WorkerRuntime,
+        pub fn done(ready: @This()) bool {
+            return ready.worker.mail_nudged;
+        }
+    };
+
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    defer runtime.worker_mutex.unlock(io_mod.getIo());
+    try std.testing.expect(try runtime.waitThroughPulseUntil(onePollInterval(), Nudged{ .worker = &runtime }));
+    try std.testing.expectEqual(@as(usize, 1), host.runs);
+}
+
+test "a one-thread wait for joined mail whose pulse posts the mail in its last poll interval reports it joined" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 9;
+    var host: TestCooperativePulse = .{ .worker = &runtime, .change = TestCooperativePulse.postJoiningMail };
+    runtime.installCooperativePulse(host.pulse());
+
+    // The one-thread `waitForJoinedMail`: its `waitForChangeTimeout` is `waitThroughPulse`.
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    defer runtime.worker_mutex.unlock(io_mod.getIo());
+    try std.testing.expectEqual(@as(?WorkerRuntime.JoinedMailWake, null), runtime.joinedMailWakeLocked(9));
+    const waited = runtime.waitThroughPulse(onePollInterval());
+    try std.testing.expectError(error.Timeout, waited);
+    try std.testing.expectEqual(WorkerRuntime.JoinedMailWake.joined, runtime.joinedMailWakeAfter(9, waited));
+    try std.testing.expectEqual(@as(usize, 1), host.runs);
 }
 
 test "a one-thread wait runs the host's pulse without the worker's lock and takes the lock again" {

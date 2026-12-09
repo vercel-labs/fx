@@ -102,7 +102,9 @@ Key rules:
 
 * `src/core/tool_bridge/` owns the bridge that lets a command run by fx's shell tools call back into its session, now for `fx mcp call`: the core that `tests/tla/mcp_call/spec/McpCall.tla` models (`core.zig`), the wire format (`wire.zig`), the per-session Unix socket server (`bridge.zig`), and the handler interface a session hands in (`capability.zig`). The `fx mcp call` client stays in `src/core/mcp_host/mcp_call_client.zig`. Outside code imports only its front door, `tool_bridge.zig`, and the module imports only the standard library, its own files, shared basics, the JSON depth limits, `command_runner.zig`, the `child_env` front door, whose names its variables use, and the client that `bridge.zig`'s tests drive. `scripts/check-tool-bridge-boundary.sh` enforces this in CI.
 
-* `src/hooks/` is the hooks engine. It parses hook files, matches hooks to fx events, runs them through its host, and merges their answers into one outcome. Its files import only `std` and each other, the host passes in every service through `src/hooks/host.zig`, and outside code imports only its front door, `hooks.zig`. `scripts/check-hooks-boundary.sh` enforces this in CI.
+* `src/core/regex/` owns fx's linear-time regular expression compiler and matcher (`regex.zig`). Its front door imports only `std`, allocates nothing per match, performs no I/O, and keeps no global state.
+
+* `src/hooks/` is the hooks engine. It parses hook files, matches hooks to fx events, runs them through its host, and merges their answers into one outcome. Its files import only `std`, each other, and the `std`-only regex front door (`src/core/regex/regex.zig`), the host passes in every service through `src/hooks/host.zig`, and outside code imports only its front door, `hooks.zig`. `scripts/check-hooks-boundary.sh` enforces this in CI.
 
 * `src/tools/` owns built-in tool implementations. Generic tool contracts and dispatch live in `src/core/tooling/`. Default tool specs are centralized in `src/core/tooling/tool_specs.zig` or `src/builtins/tools.zig`, not in individual tool files.
 
@@ -193,7 +195,7 @@ Config precedence (highest wins):
 
 Project `.fx.json` accepts only repo-safe defaults: `max_agent_steps`, `max_tool_result_bytes`, `context`, `provider_order`, and `provider_strict`, parsed by `parseProjectSafeFields` in `src/core/config/config_runtime.zig`. The project layer never parses profile-owned keys, such as provider and model selection, permissions, and interface preferences.
 
-Runtime state lives under `~/.fx/sessions/<session-id>/` (`session.json`, `background/`, `subagent/`, `logs/`). Sessions are global and portable across workspaces. Each session tracks its `workspace_root`, which updates when resumed in a different workspace. Subagent children are internal sessions registered in their parent's `subagent/children.json`. They stay out of session discovery and cannot be resumed directly.
+Runtime state lives under `~/.fx/sessions/<session-id>/` (`session.json`, `background/`, `subagent/`, `logs/`). Sessions are global and portable across workspaces. Each session tracks its `workspace_root`. A resume goes back to the session's folder while it exists. The session moves to another folder only when the person chooses to open it there, when an ACP client names another folder, or when its own folder is gone (D112). Subagent children are internal sessions registered in their parent's `subagent/children.json`. They stay out of session discovery and cannot be resumed directly.
 
 ## Permissions
 
@@ -520,7 +522,7 @@ To prepare a release:
 
 1. Run the validate-only release on current `main`, the code the release PR will build on: `gh workflow run release.yml --ref main -f validate_only=true`. It takes about as long as a release build and publishes nothing. A failure means a PGSO training, behavior, size, or performance gate failed on code that would ship. Fix it on `main` and run it again, and continue only when it passes.
 2. Create a branch (e.g. `prepare-v0.3.0`)
-3. Bump `pub const version` in `src/main.zig`
+3. Bump `pub const version` in `src/version.zig`
 4. Write the changelog entry in `CHANGELOG.md` at the top, under a new `## <version>` heading, wrapped in `<!-- release:start -->` and `<!-- release:end -->` markers. Remove the markers from the previous release entry so only the new release has them.
 5. Open a PR and merge to `main`
 

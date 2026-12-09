@@ -11,6 +11,7 @@ const types = @import("../../core/shared/types.zig");
 const ui_render = @import("../render.zig");
 const markdown_document = @import("markdown_document.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
+const unicode_classes = @import("../../core/agent/presentation/unicode_classes.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -205,14 +206,15 @@ pub fn writeWithoutLeadingMarks(writer: *std.Io.Writer, text: []const u8) std.Io
     try writer.writeAll(text[kept..]);
 }
 
-/// The bytes of the blank that `text` starts with: a space, a no-break space
-/// (U+00A0), or an ideographic space (U+3000); 0 when it starts with
-/// anything else.
-fn blankLength(text: []const u8) usize {
-    for ([_][]const u8{ " ", "\u{00A0}", "\u{3000}" }) |blank| {
-        if (std.mem.startsWith(u8, text, blank)) return blank.len;
-    }
-    return 0;
+/// The bytes of the blank that `text` starts with: a space separator
+/// (Unicode Zs), such as a space, a no-break space, an em space, or an
+/// ideographic space; 0 when it starts with anything else, a tab too.
+pub fn blankLength(text: []const u8) usize {
+    if (text.len == 0) return 0;
+    if (text[0] == ' ') return 1;
+    if (text[0] < 0x80) return 0;
+    const rune = display_width.decodeNextRune(text, 0);
+    return if (unicode_classes.isWhitespace(rune.codepoint)) rune.len else 0;
 }
 
 pub const WrappedTextLine = struct {
@@ -269,6 +271,10 @@ test "an answered question draws no mark on the blank before its question or its
         .{ .question = "**\u{0301}Bold** question", .answer = "an answer that wraps\n\u{0301}on its own line" },
         .{ .question = " \u{0301}Spaced?", .answer = " \u{0301}a spaced answer" },
         .{ .question = "\u{00A0}\u{0301}No-break?", .answer = "\u{3000}\u{0301}an ideographic one" },
+        // From #4844's deep review: the other Unicode spaces kept the mark.
+        .{ .question = "\u{202F}\u{0301}Narrow?", .answer = "\u{2003}\u{0301}an em one" },
+        .{ .question = "\u{2000}\u{0301}En quad?", .answer = "\u{205F}\u{0301}a math one" },
+        .{ .question = "\u{1680}\u{0301}Ogham?", .answer = "\u{200A}\u{0301}a hair one" },
     };
     var cols: u16 = 10;
     while (cols <= 60) : (cols += 1) {
@@ -283,7 +289,7 @@ test "an answered question draws no mark on the blank before its question or its
             var col: u16 = 1;
             while (col <= cols) : (col += 1) {
                 const cell = grid.cellAt(1, col).?;
-                const blank = cell.codepoint == ' ' or cell.codepoint == 0 or cell.codepoint == 0x00A0 or cell.codepoint == 0x3000;
+                const blank = cell.codepoint == ' ' or cell.codepoint == 0 or (cell.codepoint >= 0x80 and unicode_classes.isWhitespace(cell.codepoint));
                 if (blank) try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
             }
         }

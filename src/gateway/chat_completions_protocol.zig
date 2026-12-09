@@ -188,6 +188,7 @@ test "chat completions error masking survives JSON and recovery decoding" {
         .{ .raw = "rejected alpha/beta", .key = "alpha/beta" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.raw});
         const detail = try redact_error_detail(alloc, case.raw, case.key);
         defer alloc.free(detail);
         const message = try @import("../core/shared/gateway_error_format.zig").formatHttpRecoveryDiagnostic(alloc, .bad_request, detail);
@@ -2620,6 +2621,7 @@ test "chat completions usage trailers preserve observations" {
         "{\"choices\":[],\"usage\":{\"completion_tokens\":1.5}}",
         "{\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":4}}",
     }) |invalid| {
+        errdefer std.debug.print("failed case: {s}\n", .{invalid});
         var bad = try Reducer.init(alloc, test_request(), .{});
         defer bad.deinit();
         try test_accept(&bad, test_stop);
@@ -2859,7 +2861,7 @@ test "chat completions streams that end after the finished choice keep every fin
     for ([_]struct { name: []const u8, wire: []const u8, failure: Error }{
         // A call delivered without its finish never runs.
         .{ .name = "a call with no finish", .wire = "data: " ++ test_call ++ "\n\n", .failure = error.IncompleteStream },
-        .{ .name = "a call whose tools finish has no blank line", .wire = "data: " ++ test_call ++ "\n\ndata: " ++ test_tools_finish, .failure = error.IncompleteStream },
+        .{ .name = "a call whose tools finish has no line end", .wire = "data: " ++ test_call ++ "\n\ndata: " ++ test_tools_finish, .failure = error.IncompleteStream },
         .{ .name = "a content filter finish", .wire = "data: " ++ test_text ++ "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n", .failure = error.ContentFiltered },
         .{ .name = "a call with a stop finish", .wire = "data: " ++ test_call ++ "\n\ndata: " ++ test_stop ++ "\n\n", .failure = error.InconsistentFinishReason },
         .{ .name = "a refusal", .wire = "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"no\"},\"finish_reason\":\"stop\"}]}\n\n", .failure = error.Refused },
