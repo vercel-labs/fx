@@ -1708,13 +1708,28 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'artifact')""",
                     f"""import pathlib,sys
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write(' '.join(sys.argv[1:]) + '\\n')
-pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'artifact')""",
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+out.write_bytes(b'BC\\xc0\\xde' if 'after-prep.bc' in out.name else b'artifact')""",
                 )
                 noop = self.write_executable("noop", "pass")
+                nm = self.write_executable(
+                    f"measured-nm-{production_flags}",
+                    "print('_main T ---------------- 0')",
+                )
+                ir_cold = self.write_executable(
+                    f"measured-ir-cold-{production_flags}",
+                    """import json, pathlib, sys
+payload = {"hot": [], "optsize": [], "minsize": [], "cold": [], "all_defined": [], "callees": {}, "insns": {}}
+if "--output" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload), encoding="utf-8")
+print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
+                )
                 toolchain = self.replace_toolchain(
                     zig=artifact, opt=artifact, llc=artifact,
+                    llvm_nm=nm,
                     strip=noop, codesign=noop,
                     ir_size=self.write_ir_size(actions),
+                    ir_cold_pre_minsize=ir_cold,
                 )
                 paths = PipelinePaths.create(
                     self.root / f"measured-{production_flags}",
@@ -2044,8 +2059,9 @@ print('{{}}')""",
         self.assertIn(str(staged), lines[1].split())
         self.assertFalse(staged.exists())
         self.assertEqual(b"BC\xc0\xdesame bitcode", self.paths.bitcode.read_bytes())
-        self.assertIn("no-outline", lines[2].split())
-        self.assertIn(str(self.paths.startup_order), lines[2].split())
+        no_outline_lines = [line for line in lines if "no-outline" in line.split()]
+        self.assertEqual(1, len(no_outline_lines))
+        self.assertIn(str(self.paths.startup_order), no_outline_lines[0].split())
 
         # macOS sets STARTUP_SCENARIOS = (), passing neither opt_size_functions nor no_outline_functions.
         mac_actions = self.root / "mac-actions.log"
@@ -2376,7 +2392,8 @@ print('{{}}')""",
             f"""import pathlib,sys
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write('opt ' + ' '.join(sys.argv[1:]) + '\\n')
-pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'bitcode')""",
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+out.write_bytes(b'BC\\xc0\\xde' if 'after-prep.bc' in out.name else b'bitcode')""",
         )
         nm = self.write_executable(
             "public-nm",
@@ -2395,12 +2412,21 @@ with pathlib.Path({str(actions)!r}).open('a') as stream:
 pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xde' + b'merged')
 print('{{"pass": "merge-similar-cold"}}')""",
         )
+        ir_cold_pre_minsize = self.write_executable(
+            "fake-ir-cold-pre-minsize",
+            """import json, pathlib, sys
+payload = {"hot": [], "optsize": [], "minsize": [], "cold": [], "all_defined": [], "callees": {}, "insns": {}}
+if "--output" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload), encoding="utf-8")
+print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
+        )
         return dataclasses.replace(
             self.toolchain,
             opt=opt,
             llvm_nm=nm,
             ir_size=ir_size,
             ir_merge_similar=ir_merge_similar,
+            ir_cold_pre_minsize=ir_cold_pre_minsize,
         )
 
     def test_listed_functions_are_marked_nooutline_before_outlining(self) -> None:
@@ -2419,17 +2445,19 @@ print('{{"pass": "merge-similar-cold"}}')""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(21, len(lines))
+        self.assertEqual(23, len(lines))
         self.assertTrue(lines[0].startswith("opt "))
+        self.assertEqual("nm", lines[1])
+        self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[2])
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
         )
         self.assertTrue(
-            lines[1].endswith(
+            lines[3].endswith(
                 f"--functions {functions} no-outline {self.paths.profile_use_base_bitcode} {marked}"
             )
         )
-        self.assertIn(f"expand-constant-exprs {self.paths.profile_use_base_bitcode} ", lines[3])
+        self.assertIn(f"expand-constant-exprs {self.paths.profile_use_base_bitcode} ", lines[5])
         self.assertFalse(marked.exists())
         self.assertTrue(self.paths.profile_use_base_bitcode.read_bytes().startswith(b"BC\xc0\xde"))
 
@@ -2448,21 +2476,23 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(20, len(lines))
+        self.assertEqual(22, len(lines))
         self.assertIn("-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc", lines[0])
         self.assertNotIn("iroutliner", lines[0])
         self.assertEqual("nm", lines[1])
+        self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[2])
+        self.assertEqual("nm", lines[3])
         source = self.paths.profile_use_base_bitcode
         outlined = self.paths.outlined_bitcode
         expanded = source.with_name(source.name + ".expanded.bc")
         swapped = source.with_name(source.name + ".swapped.bc")
         widened = source.with_name(source.name + ".widened.bc")
-        self.assertIn(f"expand-constant-exprs {source} {expanded}", lines[2])
-        self.assertIn(f"swap-compares {expanded} {swapped}", lines[3])
-        self.assertIn(f"widen-constants {swapped} {widened}", lines[4])
-        self.assertIn(f"-passes=iroutliner {widened} -o {outlined}", lines[5])
-        self.assertTrue(lines[6].endswith(f"dropped-outputs {outlined}"))
-        self.assertTrue(lines[7].endswith(f"check-outlined {outlined}"))
+        self.assertIn(f"expand-constant-exprs {source} {expanded}", lines[4])
+        self.assertIn(f"swap-compares {expanded} {swapped}", lines[5])
+        self.assertIn(f"widen-constants {swapped} {widened}", lines[6])
+        self.assertIn(f"-passes=iroutliner {widened} -o {outlined}", lines[7])
+        self.assertTrue(lines[8].endswith(f"dropped-outputs {outlined}"))
+        self.assertTrue(lines[9].endswith(f"check-outlined {outlined}"))
         self.assertTrue((self.paths.logs / "swap-compares-profile-use.json").is_file())
         self.assertTrue((self.paths.logs / "widen-constants-profile-use.json").is_file())
         self.assertTrue((self.paths.logs / "check-outlined-profile-use.json").is_file())
@@ -2470,22 +2500,22 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertEqual({"excluded": [], "rounds": [{"dropped_outputs": [], "excluded": [], "outlined_functions": 0, "round": 1}]}, rounds)
         self.assertIn(
             "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
-            lines[8],
+            lines[10],
         )
-        self.assertIn(f"{outlined} -o {self.paths.profile_use_bitcode}", lines[8])
-        self.assertTrue(lines[9].startswith("ir_size --libllvm "))
-        self.assertIn(f"sparse-constants {self.paths.profile_use_bitcode} ", lines[9])
-        self.assertIn("overlay-constants ", lines[10])
-        self.assertIn("zero-fill-globals ", lines[11])
-        self.assertIn("compact-error-names ", lines[12])
-        self.assertIn("tail-merge-strings ", lines[13])
-        self.assertIn("cold-memops ", lines[14])
-        self.assertTrue(lines[15].startswith("merge-similar-cold --libllvm "))
-        self.assertIn("compress-cold-rodata ", lines[16])
-        self.assertIn("overlay-pointer-constants ", lines[17])
-        self.assertIn("-passes=globaldce,verify", lines[18])
-        self.assertTrue(lines[18].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[19])
+        self.assertIn(f"{outlined} -o {self.paths.profile_use_bitcode}", lines[10])
+        self.assertTrue(lines[11].startswith("ir_size --libllvm "))
+        self.assertIn(f"sparse-constants {self.paths.profile_use_bitcode} ", lines[11])
+        self.assertIn("overlay-constants ", lines[12])
+        self.assertIn("zero-fill-globals ", lines[13])
+        self.assertIn("compact-error-names ", lines[14])
+        self.assertIn("tail-merge-strings ", lines[15])
+        self.assertIn("cold-memops ", lines[16])
+        self.assertTrue(lines[17].startswith("merge-similar-cold --libllvm "))
+        self.assertIn("compress-cold-rodata ", lines[18])
+        self.assertIn("overlay-pointer-constants ", lines[19])
+        self.assertIn("-passes=globaldce,verify", lines[20])
+        self.assertTrue(lines[20].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[21])
         for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
@@ -2679,12 +2709,21 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xde')
 print('{{"pass": "merge-similar-cold"}}')""",
         )
         llvm_nm = self.write_executable("fake-nm", "print('main T 0 1')")
+        ir_cold_pre_minsize = self.write_executable(
+            "fake-ir-cold-pre-minsize",
+            """import json, pathlib, sys
+payload = {"hot": [], "optsize": [], "minsize": [], "cold": [], "all_defined": [], "callees": {}, "insns": {}}
+if "--output" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload), encoding="utf-8")
+print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
+        )
         toolchain = self.make_toolchain(
             opt=opt,
             llvm_nm=llvm_nm,
             llvm_profdata=llvm_profdata,
             ir_size=ir_size,
             ir_merge_similar=ir_merge_similar,
+            ir_cold_pre_minsize=ir_cold_pre_minsize,
         )
         self.paths.bitcode.write_bytes(b"BC\xc0\xde")
         self.paths.merged_profile.write_bytes(b"profile")

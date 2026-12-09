@@ -1,0 +1,667 @@
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from scripts.pgso import pipeline
+from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.pipeline import (
+    PROFILE_PREPARATION_PASSES,
+    PipelinePaths,
+    apply_profile,
+)
+from scripts.pgso.toolchain import Toolchain
+
+
+def _find_llvm_tools() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path] | None:
+    """Locate LLVM 22 `opt`, `llvm-as`, `llvm-profdata`, and `libLLVM` if installed."""
+    candidates: list[pathlib.Path] = []
+    if env_bin := os.environ.get("FX_PGSO_TEST_LLVM_BIN"):
+        candidates.append(pathlib.Path(env_bin))
+    candidates.extend(
+        [
+            pathlib.Path("/tmp/llvm/bin"),
+            pathlib.Path("/opt/homebrew/opt/llvm@22/bin"),
+            pathlib.Path("/usr/local/opt/llvm@22/bin"),
+        ]
+    )
+    if found_opt := shutil.which("opt"):
+        candidates.append(pathlib.Path(found_opt).parent)
+    for bin_dir in candidates:
+        opt = bin_dir / "opt"
+        llvm_as = bin_dir / "llvm-as"
+        profdata = bin_dir / "llvm-profdata"
+        if not (opt.is_file() and llvm_as.is_file() and profdata.is_file()):
+            continue
+        ver = subprocess.run([str(opt), "--version"], capture_output=True, text=True)
+        if ver.returncode != 0 or "version 22." not in ver.stdout:
+            continue
+        lib_dir = bin_dir.parent / "lib"
+        for lib_name in ("libLLVM.so", "libLLVM.dylib"):
+            lib = lib_dir / lib_name
+            if lib.exists():
+                return opt, llvm_as, profdata, lib
+    return None
+
+
+class ColdPreMinsizeUnitTests(unittest.TestCase):
+    def test_rename_profile_text_keeps_counters_and_renames_only_dropped_cold(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        proftext = (
+            ":ir\n"
+            "\n"
+            "fx;hot_fn\n"
+            "# Func Hash:\n"
+            "111\n"
+            "# Num Counters:\n"
+            "2\n"
+            "# Counter Values:\n"
+            "1000\n"
+            "500\n"
+            "\n"
+            "fx;cold_fn\n"
+            "# Func Hash:\n"
+            "222\n"
+            "# Num Counters:\n"
+            "2\n"
+            "# Counter Values:\n"
+            "0\n"
+            "0\n"
+            "\n"
+            "cold_bare\n"
+            "# Func Hash:\n"
+            "333\n"
+            "# Num Counters:\n"
+            "1\n"
+            "# Counter Values:\n"
+            "1\n"
+            "\n"
+        )
+        renamed_text, stats = mod.rename_profile_text(proftext, {"cold_fn", "cold_bare"})
+        self.assertEqual({"kept": 1, "renamed": 2}, stats)
+        self.assertIn("fx;hot_fn\n", renamed_text)
+        self.assertNotIn("fx;cold_fn\n", renamed_text)
+        self.assertNotIn("cold_bare\n", renamed_text)
+        self.assertIn("__pgso_cold_pad_1\n# Func Hash:\n222\n# Num Counters:\n2\n# Counter Values:\n0\n0\n", renamed_text)
+        self.assertIn("__pgso_cold_pad_2\n# Func Hash:\n333\n# Num Counters:\n1\n# Counter Values:\n1\n", renamed_text)
+
+    def test_compute_keep_cone_never_marks_k_or_small_transitive_callees(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        callees = {
+            "hot_root": ["small_hop1", "large_cold"],
+            "small_hop1": ["small_hop2"],
+            "small_hop2": ["cold_leaf_too_big"],
+            "large_cold": ["tiny_cold_only"],
+            "cold_leaf_too_big": [],
+            "tiny_cold_only": [],
+            "unrelated_cold": [],
+        }
+        insns = {
+            "hot_root": 400,
+            "small_hop1": 40,
+            "small_hop2": 150,
+            "large_cold": 151,
+            "cold_leaf_too_big": 200,
+            "tiny_cold_only": 10,
+            "unrelated_cold": 25,
+        }
+        cone = mod.compute_keep_cone({"hot_root"}, callees, insns, max_small_insns=150)
+        self.assertEqual({"hot_root", "small_hop1", "small_hop2"}, cone)
+        cold_mark = set(callees) - cone
+        self.assertEqual({"large_cold", "cold_leaf_too_big", "tiny_cold_only", "unrelated_cold"}, cold_mark)
+        self.assertTrue(cone.isdisjoint(cold_mark))
+
+    def test_check_profile_summary_aborts_on_any_field_change(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        baseline = (
+            "Instrumentation level: IR  entry_first = 0\n"
+            "Total functions: 100\n"
+            "Maximum function count: 50000\n"
+            "Maximum internal block count: 25000\n"
+            "Total number of blocks: 400\n"
+            "Total count: 123456\n"
+            "Detailed summary:\n"
+            "Total number of blocks: 400\n"
+            "Total count: 123456\n"
+            "200 blocks with count >= 100 account for 90 percentage of the total counts.\n"
+        )
+        # Identical passes cleanly
+        mod.check_profile_summary_equal(baseline, baseline)
+
+        # Any mutated field must fail closed
+        for label, mutated in (
+            ("total_count", baseline.replace("Total count: 123456", "Total count: 123455")),
+            ("max_fn", baseline.replace("Maximum function count: 50000", "Maximum function count: 49999")),
+            ("total_fns", baseline.replace("Total functions: 100", "Total functions: 99")),
+            ("cutoff_line", baseline.replace("count >= 100", "count >= 101")),
+            ("extra_line", baseline + "1 blocks with count >= 50000 account for 10 percentage of the total counts.\n"),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(PgsoError, "ProfileSummary"):
+                    mod.check_profile_summary_equal(baseline, mutated)
+
+    def test_extract_and_reject_hash_warnings(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        stderr = (
+            "warning: fx.bc: Function control flow change detected (hash mismatch) main.mainC Hash = 12345 up to 4 count discarded\n"
+            "warning: fx.bc: Function control flow change detected (hash mismatch) core.foo.bar Hash = 999\n"
+        )
+        self.assertEqual({"main.mainC", "core.foo.bar"}, mod.extract_hash_mismatch_functions(stderr))
+        with self.assertRaisesRegex(PgsoError, "hash mismatch"):
+            mod.require_zero_hash_warnings(stderr)
+        mod.require_zero_hash_warnings("")
+
+
+class ColdPreMinsizeLlvmEndToEndTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tools = _find_llvm_tools()
+        if tools is None:
+            self.skipTest("LLVM 22 with libLLVM is not available")
+        self.opt, self.llvm_as, self.profdata, self.libllvm = tools
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        compat = self.libllvm.parent.parent / "compat-lib"
+        if compat.is_dir():
+            env["LD_LIBRARY_PATH"] = f"{self.libllvm.parent}:{compat}:{env.get('LD_LIBRARY_PATH', '')}"
+        else:
+            env["LD_LIBRARY_PATH"] = f"{self.libllvm.parent}:{env.get('LD_LIBRARY_PATH', '')}"
+        return subprocess.run(argv, capture_output=True, text=True, env=env)
+
+    def test_llvm_rename_preserves_summary_and_cold_gets_minsize_cold_before_preinliner(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        # Construct a single-module IR program with:
+        # - hot_fn (hot caller) -> hot_helper (small callee, stays in K cone, inlined cleanly)
+        # - startup_fn (optsize startup function) -> keeps optsize
+        # - cold_caller (cold) -> cold_small_callee (cold, ~12 insns: PreInliner WOULD inline
+        #   it without pre-minsize, but MUST NOT inline it once marked minsize+cold!)
+        ir_text = """
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128"
+target triple = "aarch64-unknown-linux-gnu"
+
+@sink = global i32 0, align 4
+declare void @ext_sink(i32)
+
+define internal i32 @hot_helper(i32 %x) {
+entry:
+  %a = add i32 %x, 3
+  %b = mul i32 %a, 5
+  ret i32 %b
+}
+
+define i32 @hot_fn(i32 %n) {
+entry:
+  %c = icmp sgt i32 %n, 0
+  br i1 %c, label %pos, label %neg
+pos:
+  %v = call i32 @hot_helper(i32 %n)
+  ret i32 %v
+neg:
+  ret i32 0
+}
+
+define i32 @startup_fn(i32 %x) #0 {
+entry:
+  %c = icmp eq i32 %x, 0
+  br i1 %c, label %z, label %nz
+z:
+  ret i32 1
+nz:
+  %r = add i32 %x, 7
+  ret i32 %r
+}
+
+define internal i32 @cold_small_callee(i32 %x, i32 %y) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i32 [ %x, %entry ], [ %acc3, %loop ]
+  %acc1 = mul i32 %acc, 31
+  %acc2 = xor i32 %acc1, %i
+  call void @ext_sink(i32 %acc2)
+  %acc3 = add i32 %acc2, 17
+  call void @ext_sink(i32 %acc3)
+  %next = add i32 %i, 1
+  %done = icmp sge i32 %next, %y
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i32 %acc3
+}
+
+define i32 @cold_caller(i32 %a, i32 %b) {
+entry:
+  %c = icmp sgt i32 %a, 10
+  br i1 %c, label %hi, label %lo
+hi:
+  %r1 = call i32 @cold_small_callee(i32 %a, i32 %b)
+  %r2 = call i32 @cold_small_callee(i32 %b, i32 %a)
+  %sum = add i32 %r1, %r2
+  ret i32 %sum
+lo:
+  %r3 = call i32 @cold_small_callee(i32 %a, i32 %b)
+  ret i32 %r3
+}
+
+define i32 @cold_caller_b(i32 %a, i32 %b) {
+entry:
+  %r1 = call i32 @cold_small_callee(i32 %b, i32 %a)
+  %r2 = call i32 @cold_small_callee(i32 %a, i32 %r1)
+  ret i32 %r2
+}
+
+attributes #0 = { optsize }
+"""
+        ll_path = self.root / "mod.ll"
+        seed_bc = self.root / "seed.bc"
+        ll_path.write_text(ir_text)
+        res = self._run([str(self.llvm_as), str(ll_path), "-o", str(seed_bc)])
+        self.assertEqual(0, res.returncode, res.stderr)
+
+        # Generate real instrumentation bitcode to obtain LLVM's exact CFG hashes
+        gen_bc = self.root / "gen.bc"
+        res = self._run(
+            [
+                str(self.opt),
+                "--disable-vp",
+                "-pgo-kind=pgo-instr-gen-pipeline",
+                f"-passes={PROFILE_PREPARATION_PASSES},default<O2>",
+                str(seed_bc),
+                "-o",
+                str(gen_bc),
+            ]
+        )
+        self.assertEqual(0, res.returncode, res.stderr)
+
+        # Extract exact __profd_ hashes via llvm-dis
+        llvm_dis = self.opt.parent / "llvm-dis"
+        dis = self._run([str(llvm_dis), str(gen_bc), "-o", "-"])
+        self.assertEqual(0, dis.returncode, dis.stderr)
+        import re
+
+        hashes: dict[str, tuple[int, int]] = {}
+        for line in dis.stdout.splitlines():
+            m_name = re.match(r'^@__profd_([A-Za-z0-9_.]+)\s*=\s*', line)
+            if not m_name:
+                continue
+            i64s = re.findall(r'i64\s+(-?\d+)', line)
+            i32s = re.findall(r'i32\s+(\d+)', line)
+            if len(i64s) >= 2 and i32s:
+                hashes[m_name.group(1)] = (int(i64s[1]) & ((1 << 64) - 1), int(i32s[0]))
+        self.assertIn("hot_fn", hashes)
+        self.assertIn("startup_fn", hashes)
+        self.assertIn("cold_caller", hashes)
+
+        # Build a real binary .profdata: hot_fn is hot (100000), startup_fn & cold_caller are cold (0)
+        counts_map = {"hot_fn": 100000, "startup_fn": 0, "cold_caller": 0, "cold_small_callee": 0}
+        pt_lines = [":ir", ""]
+        for fn, (h, nc) in sorted(hashes.items()):
+            cval = counts_map.get(fn, 0)
+            pt_lines.extend([fn, "# Func Hash:", str(h), "# Num Counters:", str(nc), "# Counter Values:"])
+            pt_lines.extend([str(cval)] * nc)
+            pt_lines.append("")
+        orig_pt = self.root / "orig.proftext"
+        orig_prof = self.root / "orig.profdata"
+        orig_pt.write_text("\n".join(pt_lines) + "\n")
+        res = self._run([str(self.profdata), "merge", "--binary", str(orig_pt), "-o", str(orig_prof)])
+        self.assertEqual(0, res.returncode, res.stderr)
+
+        # Baseline profile-use run
+        base_bc = self.root / "base.bc"
+        res = self._run(
+            [
+                str(self.opt),
+                "--disable-vp",
+                "-pgo-kind=pgo-instr-use-pipeline",
+                "-pgo-cold-func-opt=minsize",
+                "-profile-summary-cutoff-cold=600000",
+                f"-passes={PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
+                f"-profile-file={orig_prof}",
+                str(seed_bc),
+                "-o",
+                str(base_bc),
+            ]
+        )
+        self.assertEqual(0, res.returncode, res.stderr)
+        self.assertEqual(set(), mod.extract_hash_mismatch_functions(res.stderr))
+
+        # Inspect baseline & after_prep via ir_cold_pre_minsize CLI
+        after_prep = self.root / "after_prep.bc"
+        res = self._run([str(self.opt), f"-passes={PROFILE_PREPARATION_PASSES}", str(seed_bc), "-o", str(after_prep)])
+        self.assertEqual(0, res.returncode, res.stderr)
+
+        base_info = json.loads(
+            self._run(["python3", str(mod.__file__), "--libllvm", str(self.libllvm), "inspect", str(base_bc)]).stdout
+        )
+        prep_info = json.loads(
+            self._run(["python3", str(mod.__file__), "--libllvm", str(self.libllvm), "inspect", str(after_prep)]).stdout
+        )
+        self.assertEqual(["hot_fn"], base_info["hot"])
+        self.assertEqual(["startup_fn"], base_info["optsize"])
+        self.assertIn("cold_caller", base_info["minsize"])
+
+        k_roots = set(base_info["hot"]) | set(base_info["optsize"])
+        keep_cone = mod.compute_keep_cone(k_roots, prep_info["callees"], prep_info["insns"])
+        self.assertIn("hot_fn", keep_cone)
+        self.assertIn("hot_helper", keep_cone)
+        self.assertIn("startup_fn", keep_cone)
+        self.assertNotIn("cold_caller", keep_cone)
+        self.assertNotIn("cold_small_callee", keep_cone)
+
+        cold_mark = set(prep_info["all_defined"]) - keep_cone
+        mark_file = self.root / "cold_mark.txt"
+        mark_file.write_text("\n".join(sorted(cold_mark)) + "\n")
+        marked_bc = self.root / "marked.bc"
+        res = self._run(
+            [
+                "python3",
+                str(mod.__file__),
+                "--libllvm",
+                str(self.libllvm),
+                "mark-cold",
+                "--functions",
+                str(mark_file),
+                str(after_prep),
+                str(marked_bc),
+            ]
+        )
+        self.assertEqual(0, res.returncode, res.stderr)
+
+        # Verify cold functions got minsize + cold, while K functions got neither
+        marked_dis = self._run([str(llvm_dis), str(marked_bc), "-o", "-"]).stdout
+        marked_info = json.loads(
+            self._run(["python3", str(mod.__file__), "--libllvm", str(self.libllvm), "inspect", str(marked_bc)]).stdout
+        )
+        self.assertEqual({"cold_caller", "cold_caller_b", "cold_small_callee"}, set(marked_info["minsize"]))
+        self.assertEqual({"cold_caller", "cold_caller_b", "cold_small_callee"}, set(marked_info["cold"]))
+        self.assertIn("hot_fn", marked_info["hot"])
+        self.assertIn("hot_helper", marked_info["hot"])
+        self.assertEqual(["startup_fn"], marked_info["optsize"])
+        self.assertNotIn("cold_fn", marked_info["hot"])
+        self.assertIn("define internal i32 @cold_small_callee", marked_dis)
+
+        # Rename dropped cold profile records and prove ProfileSummary is bit-for-bit identical!
+        ren_pt = self.root / "ren.proftext"
+        ren_prof = self.root / "ren.profdata"
+        res = self._run(
+            [
+                "python3",
+                str(mod.__file__),
+                "rename-profile",
+                "--drop-functions",
+                str(mark_file),
+                str(orig_pt),
+                str(ren_pt),
+            ]
+        )
+        self.assertEqual(0, res.returncode, res.stderr)
+        res = self._run([str(self.profdata), "merge", "--binary", str(ren_pt), "-o", str(ren_prof)])
+        self.assertEqual(0, res.returncode, res.stderr)
+        orig_sum = self._run([str(self.profdata), "show", "--detailed-summary", str(orig_prof)]).stdout
+        ren_sum = self._run([str(self.profdata), "show", "--detailed-summary", str(ren_prof)]).stdout
+        mod.check_profile_summary_equal(orig_sum, ren_sum)
+        self.assertEqual(orig_sum, ren_sum)
+
+        # Run single-module profile-use opt on marked.bc + ren.profdata
+        cand_bc = self.root / "cand.bc"
+        res = self._run(
+            [
+                str(self.opt),
+                "--disable-vp",
+                "-pgo-kind=pgo-instr-use-pipeline",
+                "-pgo-cold-func-opt=minsize",
+                "-profile-summary-cutoff-cold=600000",
+                "-passes=default<O2>,mergefunc",
+                f"-profile-file={ren_prof}",
+                str(marked_bc),
+                "-o",
+                str(cand_bc),
+            ]
+        )
+        self.assertEqual(0, res.returncode, res.stderr)
+        mod.require_zero_hash_warnings(res.stderr)
+
+        cand_info = json.loads(
+            self._run(["python3", str(mod.__file__), "--libllvm", str(self.libllvm), "inspect", str(cand_bc)]).stdout
+        )
+        self.assertEqual(base_info["hot"], cand_info["hot"])
+        self.assertEqual(base_info["optsize"], cand_info["optsize"])
+        # Because cold_caller was minsize+cold before PreInliner, cold_small_callee stayed out-of-line
+        self.assertIn("cold_small_callee", cand_info["minsize"])
+        self.assertNotIn("cold_small_callee", base_info["all_defined"])
+        self.assertLess(cand_info["insns"]["cold_caller"], base_info["insns"]["cold_caller"])
+
+
+class PipelineColdPreMinsizeFailClosedTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        self.paths = PipelinePaths.create(self.root / "run")
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdeseed")
+        self.paths.merged_profile.write_bytes(b"prof")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write_exec(self, name: str, body: str) -> pathlib.Path:
+        path = self.root / name
+        path.write_text("#!/usr/bin/env python3\n" + body)
+        path.chmod(0o755)
+        return path
+
+    def _fake_toolchain(
+        self,
+        *,
+        hash_warning: bool = False,
+        mutate_summary: bool = False,
+        cand_hot: list[str] | None = None,
+        cand_opt: list[str] | None = None,
+        cand_callees: dict[str, list[str]] | None = None,
+        mutate_public_symbols: bool = False,
+        actions: pathlib.Path | None = None,
+    ) -> Toolchain:
+        from scripts.pgso import platforms
+
+        cand_hot_list = ["hot_a"] if cand_hot is None else cand_hot
+        cand_opt_list = ["start_a"] if cand_opt is None else cand_opt
+        cand_callees_map = {"hot_a": [], "start_a": [], "cold_a": []} if cand_callees is None else cand_callees
+        actions_repr = repr(str(actions)) if actions is not None else "None"
+
+        opt = self._write_exec(
+            "fake-opt",
+            f"""import pathlib, sys
+actions_path = {actions_repr}
+if actions_path:
+    with pathlib.Path(actions_path).open("a") as f:
+        f.write("opt " + " ".join(sys.argv[1:]) + "\\n")
+out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if {hash_warning!r} and any(a.startswith("-profile-file=") and "cold-pre-minsize" in a for a in sys.argv):
+    sys.stderr.write("warning: mod.bc: Function control flow change detected (hash mismatch) hot_a Hash = 42\\n")
+""",
+        )
+        profdata = self._write_exec(
+            "fake-profdata",
+            f"""import pathlib, sys
+if sys.argv[1] == "merge" and "--text" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_text(":ir\\n\\nhot_a\\n# Func Hash:\\n1\\n# Num Counters:\\n1\\n# Counter Values:\\n1000\\n\\ncold_a\\n# Func Hash:\\n2\\n# Num Counters:\\n1\\n# Counter Values:\\n0\\n\\n")
+elif sys.argv[1] == "merge" and "--binary" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"prof-renamed")
+elif sys.argv[1] == "show":
+    target = sys.argv[-1]
+    if {mutate_summary!r} and "cold-pre-minsize" in target:
+        print("Total functions: 1\\nTotal count: 999")
+    else:
+        print("Total functions: 2\\nTotal count: 1000")
+""",
+        )
+        nm = self._write_exec(
+            "fake-nm",
+            f"""import pathlib, sys
+target = sys.argv[-1]
+if {mutate_public_symbols!r} and "cold-pre-minsize" in target:
+    print("_main T ---------------- 0")
+    print("_leaked_symbol T ---------------- 0")
+else:
+    print("__mh_execute_header W ---------------- 0")
+    print("_main T ---------------- 0")
+""",
+        )
+        ir_size = self._write_exec(
+            "fake-ir-size",
+            f"""import pathlib, sys
+actions_path = {actions_repr}
+if actions_path:
+    with pathlib.Path(actions_path).open("a") as f:
+        f.write("ir_size " + " ".join(sys.argv[1:]) + "\\n")
+if "dropped-outputs" in sys.argv:
+    print('{{"callers": [], "instances": [], "outlined_functions": 0}}')
+    sys.exit(0)
+if "check-outlined" in sys.argv:
+    print('{{"checked": 0}}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
+print("{{}}")
+""",
+        )
+        ir_merge = self._write_exec(
+            "fake-ir-merge",
+            """import pathlib, sys
+pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"merged")
+print('{"pass": "merge-similar-cold"}')
+""",
+        )
+        ir_cold = self._write_exec(
+            "fake-ir-cold",
+            f"""import json, pathlib, sys
+cmd = next(a for a in sys.argv[1:] if a in ("inspect", "mark-cold", "rename-profile"))
+if cmd == "inspect":
+    bc = sys.argv[-1]
+    if "cold-pre-minsize" in bc and "candidate" in bc:
+        payload = {{
+            "hot": {cand_hot_list!r},
+            "optsize": {cand_opt_list!r},
+            "minsize": ["cold_a"],
+            "cold": ["cold_a"],
+            "all_defined": sorted(set({cand_hot_list!r}) | set({cand_opt_list!r}) | {{"cold_a"}}),
+            "callees": {cand_callees_map!r},
+            "insns": {{"hot_a": 50, "start_a": 50, "cold_a": 50}},
+        }}
+    else:
+        payload = {{
+            "hot": ["hot_a"],
+            "optsize": ["start_a"],
+            "minsize": ["cold_a"],
+            "cold": ["cold_a"],
+            "all_defined": ["cold_a", "hot_a", "start_a"],
+            "callees": {{"hot_a": [], "start_a": [], "cold_a": []}},
+            "insns": {{"hot_a": 50, "start_a": 50, "cold_a": 50}},
+        }}
+    if "--output" in sys.argv:
+        out_json = pathlib.Path(sys.argv[sys.argv.index("--output") + 1])
+        out_json.write_text(json.dumps(payload), encoding="utf-8")
+        print(json.dumps({{"defined": len(payload["all_defined"]), "hot": len(payload["hot"])}}))
+    else:
+        print(json.dumps(payload))
+elif cmd == "mark-cold":
+    pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"marked")
+    print(json.dumps({{"marked": 1}}))
+elif cmd == "rename-profile":
+    pathlib.Path(sys.argv[-1]).write_text(":ir\\n")
+    print(json.dumps({{"kept": 1, "renamed": 1}}))
+""",
+        )
+        dummy = self._write_exec("dummy", "import sys; sys.exit(0)\n")
+        return Toolchain(
+            zig=dummy,
+            llvm_bin=self.root,
+            opt=opt,
+            llc=dummy,
+            llvm_profdata=profdata,
+            llvm_ar=dummy,
+            llvm_nm=nm,
+            llvm_link=dummy,
+            llvm_split=dummy,
+            clang=dummy,
+            libllvm=self.root / "libLLVM.so",
+            ir_size=ir_size,
+            platform=platforms.for_target("aarch64-macos"),
+            tools=None,
+            profile_runtime=self.root / "libclang_rt.profile_osx.a",
+            zig_version="0.17.1",
+            llvm_version="22.1.8",
+            target="aarch64-macos",
+            host_arch="arm64",
+            ir_merge_similar=ir_merge,
+            ir_cold_pre_minsize=ir_cold,
+        )
+
+    def test_aborts_on_hash_warning(self) -> None:
+        tc = self._fake_toolchain(hash_warning=True)
+        with self.assertRaisesRegex(PgsoError, "hash mismatch"):
+            apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+
+    def test_aborts_on_profile_summary_change(self) -> None:
+        tc = self._fake_toolchain(mutate_summary=True)
+        with self.assertRaisesRegex(PgsoError, "ProfileSummary"):
+            apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+
+    def test_aborts_on_missing_hot_function(self) -> None:
+        tc = self._fake_toolchain(cand_hot=[])
+        with self.assertRaisesRegex(PgsoError, "hot -O2"):
+            apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+
+    def test_aborts_on_changed_startup_optsize_set(self) -> None:
+        tc = self._fake_toolchain(cand_opt=["start_a", "unexpected_opt"])
+        with self.assertRaisesRegex(PgsoError, "startup optsize"):
+            apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+
+    def test_aborts_on_extra_hot_called_by_hot_or_startup(self) -> None:
+        tc = self._fake_toolchain(
+            cand_hot=["hot_a", "leaked_helper"],
+            cand_callees={"hot_a": ["leaked_helper"], "start_a": [], "cold_a": [], "leaked_helper": []},
+        )
+        with self.assertRaisesRegex(PgsoError, "hot -O2"):
+            apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+
+    def test_aborts_on_public_symbol_change(self) -> None:
+        tc = self._fake_toolchain(mutate_public_symbols=True)
+        with self.assertRaisesRegex(PgsoError, "public symbol"):
+            apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+
+    def test_hot_o2_functions_are_marked_nooutline_even_without_startup_order(self) -> None:
+        actions = self.root / "actions.log"
+        tc = self._fake_toolchain(actions=actions)
+        apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+        log_lines = actions.read_text().splitlines()
+        noout_lines = [line for line in log_lines if " no-outline " in line]
+        self.assertEqual(1, len(noout_lines))
+        # Verify the generated no-outline list contained hot_a
+        self.assertTrue((self.paths.logs / "cold-pre-minsize.json").is_file())
+        summary = json.loads((self.paths.logs / "cold-pre-minsize.json").read_text())
+        self.assertEqual(["hot_a"], summary["hot_functions"])
+        self.assertEqual(["start_a"], summary["optsize_functions"])
+        self.assertEqual(0, summary["hash_warnings"])
+
+
+if __name__ == "__main__":
+    unittest.main()
