@@ -195,6 +195,25 @@ test "host Codex stream masks the token a refusal quotes, plain and JSON-escaped
     }
 }
 
+test "host Codex stream shows no token a refusal quotes, the sent one or another of a known shape" {
+    const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
+    const alloc = std.testing.allocator;
+    const sent = "eyJ.fxsentinel-d7-hostcodex-001.sig";
+    const other = "vck_fxsentinel0d7hostcodex0002";
+    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = sent, .source = .chatgpt_subscription, .account_id = "acct_codex_test" } };
+    var fake = FakeTransport{ .responses = &.{.{ .status = 401, .body = "{\"error\":\"rejected Bearer " ++ sent ++ " and " ++ other ++ "\"}" }} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    var result = try provider(&context).stream(alloc, fake.request(lease));
+    defer result.deinit(alloc);
+    const detail = result.failed.detail.?;
+    const shown = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, .unauthorized, detail);
+    defer alloc.free(shown);
+    try std.testing.expect(std.mem.find(u8, detail, sent) == null);
+    try std.testing.expect(std.mem.find(u8, shown, sent) == null);
+    try std.testing.expect(std.mem.find(u8, shown, other) == null);
+}
+
 test "host Codex stream wipes every block that held a refusal's body" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // The marker is not the token: the token's own header sites are not
