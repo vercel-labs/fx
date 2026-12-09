@@ -18,12 +18,19 @@
 (* fix before the cancel key read its turn before it asked the worker to   *)
 (* cancel: a worker that ended the turn first left the notice naming no    *)
 (* turn (0), which the settle took for a turn whose end was on the screen. *)
+(*                                                                          *)
+(* The worker ends the turn before the screen shows its end: interrupted   *)
+(* when a cancel reached it, completed otherwise. Esc can come in between, *)
+(* while the rows still run on the screen and the worker has no turn; that *)
+(* cancel stops nothing. The cancel key then names no turn. "rows_turn"    *)
+(* names the turn of the rows it marks instead, and so can say Cancelled   *)
+(* for a turn that completed (NoFalseCancel).                               *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Rows, Mode
 
-ASSUME Mode \in {"design", "current", "mutant_no_memory", "mutant_line_now", "race_unknown_turn"}
+ASSUME Mode \in {"design", "current", "mutant_no_memory", "mutant_line_now", "race_unknown_turn", "rows_turn"}
 
 VARIABLES
     phase,      \* each row's call on the screen: "idle", "running", "ended"
@@ -35,9 +42,11 @@ VARIABLES
     ended,      \* the turn's interrupted end reached the screen
     line,       \* how many times the turn's own "Cancelled" line was written
     rowAfterLine, \* a row of the turn started below its line
-    known       \* the notice names its turn
+    known,      \* the notice names its turn
+    workerDone, \* the worker ended the turn; the screen may not show it yet
+    outcome     \* how the worker ended it: "interrupted" or "completed"
 
-vars == <<phase, shown, notice, kept, marked, remembered, ended, line, rowAfterLine, known>>
+vars == <<phase, shown, notice, kept, marked, remembered, ended, line, rowAfterLine, known, workerDone, outcome>>
 
 Running == {r \in Rows : phase[r] = "running"}
 CancelledRows == {r \in Rows : shown[r] = "cancelled"}
@@ -53,14 +62,16 @@ Init ==
     /\ line = 0
     /\ rowAfterLine = FALSE
     /\ known = TRUE
+    /\ workerDone = FALSE
+    /\ outcome = "completed"
 
 \* A row of the turn reaches the screen; the turn's calls go on until its end.
 Start(r) ==
-    /\ ~ended
+    /\ ~workerDone
     /\ phase[r] = "idle"
     /\ phase' = [phase EXCEPT ![r] = "running"]
     /\ rowAfterLine' = (rowAfterLine \/ line > 0)
-    /\ UNCHANGED <<shown, notice, kept, marked, remembered, ended, line, known>>
+    /\ UNCHANGED <<shown, notice, kept, marked, remembered, ended, line, known, workerDone, outcome>>
 
 \* Esc while a row runs: each running row says "Cancelling...".
 Esc ==
@@ -69,37 +80,39 @@ Esc ==
     /\ Running # {}
     /\ notice' = "rows"
     /\ shown' = [r \in Rows |-> IF r \in Running THEN "cancelling" ELSE shown[r]]
-    /\ known' \in IF Mode = "race_unknown_turn" THEN BOOLEAN ELSE {TRUE}
-    /\ UNCHANGED <<phase, kept, marked, remembered, ended, line, rowAfterLine>>
+    /\ known' \in IF workerDone THEN {Mode = "rows_turn"}
+                   ELSE IF Mode = "race_unknown_turn" THEN BOOLEAN ELSE {TRUE}
+    /\ UNCHANGED <<phase, kept, marked, remembered, ended, line, rowAfterLine, workerDone, outcome>>
 
 \* A row's own end. A row that already shows its cancelled end keeps it.
 EndOwn(r) ==
     /\ phase[r] = "running"
     /\ phase' = [phase EXCEPT ![r] = "ended"]
     /\ shown' = [shown EXCEPT ![r] = IF shown[r] = "cancelled" THEN "cancelled" ELSE "ran"]
-    /\ UNCHANGED <<notice, kept, marked, remembered, ended, line, rowAfterLine, known>>
+    /\ UNCHANGED <<notice, kept, marked, remembered, ended, line, rowAfterLine, known, workerDone, outcome>>
 
 \* A row's end that says the cancel stopped it.
 EndCancelled(r) ==
     /\ notice # "none"
+    /\ ~workerDone \/ outcome = "interrupted"
     /\ phase[r] = "running"
     /\ phase' = [phase EXCEPT ![r] = "ended"]
     /\ shown' = [shown EXCEPT ![r] = "cancelled"]
     /\ remembered' = TRUE
-    /\ UNCHANGED <<notice, kept, marked, ended, line, rowAfterLine, known>>
+    /\ UNCHANGED <<notice, kept, marked, ended, line, rowAfterLine, known, workerDone, outcome>>
 
 Keep ==
     /\ notice = "rows"
     /\ ~kept
     /\ kept' = TRUE
-    /\ UNCHANGED <<phase, shown, notice, marked, remembered, ended, line, rowAfterLine, known>>
+    /\ UNCHANGED <<phase, shown, notice, marked, remembered, ended, line, rowAfterLine, known, workerDone, outcome>>
 
 \* The loop settles the kept notice once (finishCancelNotice).
 Settle ==
     /\ notice = "rows"
     /\ kept
     /\ notice' = "settled"
-    /\ UNCHANGED <<phase, kept, ended, rowAfterLine, known>>
+    /\ UNCHANGED <<phase, kept, ended, rowAfterLine, known, workerDone, outcome>>
     /\ IF Running # {}
        THEN \* presentActiveToolCancellation: every running row says Cancelled.
             /\ shown' = [r \in Rows |-> IF r \in Running THEN "cancelled" ELSE shown[r]]
@@ -119,23 +132,36 @@ Settle ==
             /\ remembered' = TRUE
             /\ UNCHANGED <<shown, marked, known>>
 
-\* The turn's interrupted end: rows still running end cancelled, and a turn
-\* marked for its line gets it unless a row shows or waits on the cancel.
+\* The worker ends the turn: interrupted when the cancel reached it first.
+WorkerEnds ==
+    /\ ~workerDone
+    /\ \E r \in Rows : phase[r] # "idle"
+    /\ workerDone' = TRUE
+    /\ outcome' = IF notice # "none" THEN "interrupted" ELSE "completed"
+    /\ UNCHANGED <<phase, shown, notice, kept, marked, remembered, ended, line, rowAfterLine, known>>
+
+\* The turn's end reaches the screen. An interrupted end closes the rows
+\* still running as cancelled, and a turn marked for its line gets it unless
+\* a row shows or waits on the cancel; a completed end closes them as they
+\* ran and writes no line (applyTurnFinishedLifecycle).
 EndTurn ==
-    /\ notice # "none"
+    /\ workerDone
     /\ ~ended
     /\ ended' = TRUE
     /\ phase' = [r \in Rows |-> IF phase[r] = "running" THEN "ended" ELSE phase[r]]
-    /\ shown' = [r \in Rows |-> IF phase[r] = "running" THEN "cancelled" ELSE shown[r]]
-    /\ LET writes == marked /\ CancelledRows = {} /\ Running = {}
-       IN /\ line' = IF writes THEN line + 1 ELSE line
-          /\ marked' = (marked /\ ~writes)
-          /\ remembered' = (remembered \/ writes \/ Running # {})
-    /\ UNCHANGED <<notice, kept, rowAfterLine, known>>
+    /\ IF outcome = "interrupted"
+       THEN /\ shown' = [r \in Rows |-> IF phase[r] = "running" THEN "cancelled" ELSE shown[r]]
+            /\ LET writes == marked /\ CancelledRows = {} /\ Running = {}
+               IN /\ line' = IF writes THEN line + 1 ELSE line
+                  /\ marked' = (marked /\ ~writes)
+                  /\ remembered' = (remembered \/ writes \/ Running # {})
+       ELSE /\ shown' = [r \in Rows |-> IF phase[r] = "running" /\ shown[r] # "cancelled" THEN "ran" ELSE shown[r]]
+            /\ UNCHANGED <<line, marked, remembered>>
+    /\ UNCHANGED <<notice, kept, rowAfterLine, known, workerDone, outcome>>
 
 Next ==
     \/ \E r \in Rows : Start(r) \/ EndOwn(r) \/ EndCancelled(r)
-    \/ Esc \/ Keep \/ Settle \/ EndTurn
+    \/ Esc \/ Keep \/ Settle \/ WorkerEnds \/ EndTurn
 
 Spec == Init /\ [][Next]_vars
 
@@ -145,9 +171,12 @@ TypeOK ==
     /\ notice \in {"none", "rows", "settled"}
     /\ line \in 0..2
 
-\* A settled cancel of a turn that ended shows Cancelled: on a row or on the
-\* turn's own line.
-ShownAfterEnd == (notice = "settled" /\ ended) => (line > 0 \/ CancelledRows # {})
+\* A settled cancel of a turn that ended interrupted shows Cancelled: on a
+\* row or on the turn's own line.
+ShownAfterEnd == (notice = "settled" /\ ended /\ outcome = "interrupted") => (line > 0 \/ CancelledRows # {})
+
+\* A turn that completed gets no "Cancelled" line.
+NoFalseCancel == (ended /\ outcome = "completed") => line = 0
 
 \* The turn says it was cancelled once: never its own line and a cancelled
 \* row, and never two lines.

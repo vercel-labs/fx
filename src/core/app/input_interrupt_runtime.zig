@@ -499,3 +499,61 @@ test "a cancel's notice names the turn it cancelled even when the worker ends th
     try std.testing.expectEqual(@as(u64, 0), agent.worker.activeTurnId());
     try std.testing.expectEqual(@as(u64, 41), agent.cancel_notice.?.turn_id);
 }
+
+test "a cancel pressed after the worker ended its turn on its own names no turn" {
+    // The worker ended the turn before the press, so the cancel stops
+    // nothing; the screen still shows the turn's rows until it drains the
+    // turn's last events. Naming the rows' turn would let the settle say
+    // Cancelled for a turn that completed (`tests/tla/cancel_notice/CancelNotice.tla`
+    // NoFalseCancel, rows-turn.cfg).
+    const alloc = std.testing.allocator;
+    const Prompt = struct {
+        fn isActive(_: *const @This()) bool {
+            return false;
+        }
+    };
+    const saved_session: u8 = 0;
+    const App = struct {
+        alloc: std.mem.Allocator,
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            stream: struct { active: bool = false, chunks: usize = 0, last_activity_kind: ?enum { text } = null } = .{},
+            approval_prompt: Prompt = .{},
+            question_prompt: Prompt = .{},
+            session_persistence: struct { v2: ?*const u8 = &saved_session } = .{},
+            cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+        } = .{},
+        pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
+        shell: struct {
+            cancelling: usize = 0,
+            render_requests: struct {
+                fn request(_: *@This(), _: anytype) void {}
+            } = .{},
+            fn freezeAssistantTail(_: *@This(), _: std.mem.Allocator, _: []const u8) !void {}
+
+            pub fn activeToolActivityCount(_: *const @This()) usize {
+                return 1;
+            }
+
+            pub fn presentActiveToolCancelling(self: *@This(), _: std.mem.Allocator) !bool {
+                self.cancelling += 1;
+                return true;
+            }
+        } = .{},
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    var app: App = .{ .alloc = alloc };
+    defer app.pacer.deinit(alloc);
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(alloc);
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+    agent.worker.finishProcessing();
+    agent.stream.active = true;
+
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+    try std.testing.expectEqual(@as(usize, 1), app.shell.cancelling);
+    try std.testing.expectEqual(@as(u64, 0), agent.cancel_notice.?.turn_id);
+}

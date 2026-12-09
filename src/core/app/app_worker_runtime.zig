@@ -6922,6 +6922,18 @@ test "a second settle after the line the turn's end wrote writes no second line"
     try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
 }
 
+test "a second settle after its row said Cancelled writes no line" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    // The settle says Cancelled on the row that still runs.
+    try app.keepCancel();
+    try app.endTurn();
+    app.main_agent.cancel_notice = .{ .turn_id = RowsNoticeApp.turn_id, .shown_on = .tool_rows };
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
 test "a cancel kept after the turn's end closed its running row says Cancelled once" {
     var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
