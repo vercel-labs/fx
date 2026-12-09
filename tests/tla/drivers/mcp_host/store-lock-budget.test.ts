@@ -812,7 +812,7 @@ test("a Keychain call that has ended but is not reaped yet is not held for the c
   // does `true &` and then `exec sleep` can reap the child before the exec.)
   const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
   openScenes.add(s);
-  const parent = Bun.spawn(["python3", "-c", "import os, time\npid = os.fork()\nif pid == 0:\n    os._exit(0)\nprint(pid, flush=True)\ntime.sleep(30)"], { stdout: "pipe" });
+  const parent = Bun.spawn(["python3", "-c", "import os, signal\npid = os.fork()\nif pid == 0:\n    os._exit(0)\nprint(pid, flush=True)\nsignal.pause()"], { stdout: "pipe" });
   const call = Bun.spawn(["sleep", "30"]);
   try {
     const reader = parent.stdout.getReader();
