@@ -29,7 +29,23 @@ const flash_lite_id = "gemini-3.5-flash-lite";
 const flash_lite_alias = "gemini-flash-lite-latest";
 
 pub const title_model = flash_lite_id;
-pub const default_model = model_catalog.gemini_lineup[0];
+/// Google asks partners to preselect gemini-4-hydrogen. The Google route
+/// lists it first, then `model_catalog.gemini_lineup`; AI Gateway keeps its
+/// own default and order.
+pub const default_model = hydrogen_id;
+
+/// Puts `default_model` first and the rest of the lineup after it, so every
+/// pick of a list's first model on the Google route gets the default.
+fn leadWithDefault(entries: []model_catalog.ModelCatalogEntry) void {
+    model_catalog.leadWithGeminiLineup(entries);
+    for (entries, 0..) |entry, index| {
+        if (!std.mem.eql(u8, entry.id, default_model)) continue;
+        var at = index;
+        while (at > 0) : (at -= 1) entries[at] = entries[at - 1];
+        entries[0] = entry;
+        return;
+    }
+}
 
 /// The auto mode safety reviewer on each route. On the corpus in
 /// `tests/evals/auto-permission-reliability.test.ts`, gemini-3.5-flash-lite
@@ -82,8 +98,8 @@ const Model = struct {
     levels: []const ThinkingLevel,
 };
 
-/// Listed in the order fx shows them; `catalogEntries` and the live list put
-/// `model_catalog.gemini_lineup` first either way.
+/// `catalogEntries` and the live list put `default_model` first, then
+/// `model_catalog.gemini_lineup`, whatever this order.
 const models = [_]Model{
     .{
         .id = neon_id,
@@ -342,7 +358,7 @@ fn catalogFromListed(
         try entries.append(alloc, entry);
     }
     if (entries.items.len == 0) return error.GoogleModelListEmpty;
-    model_catalog.leadWithGeminiLineup(entries.items);
+    leadWithDefault(entries.items);
     return entries;
 }
 
@@ -449,7 +465,7 @@ fn catalogEntries(alloc: Allocator) Allocator.Error!std.ArrayList(model_catalog.
         });
         entries.appendAssumeCapacity(entry);
     }
-    model_catalog.leadWithGeminiLineup(entries.items);
+    leadWithDefault(entries.items);
     return entries;
 }
 
@@ -554,7 +570,7 @@ fn fetchPage(
 
 // Tests.
 
-test "cli catalog lists Neon, Carbon, Hydrogen, then Flash-Lite" {
+test "cli catalog lists Hydrogen, Neon, Carbon, then Flash-Lite" {
     const alloc = std.testing.allocator;
     const result = cli_model_catalog_provider.fetch(alloc, .{ .endpoint = "" });
     var loaded = switch (result) {
@@ -581,8 +597,8 @@ test "each catalog model lists its thinking levels" {
     defer model_catalog.freeModelCatalog(alloc, &loaded.entries);
     const expected_levels = [_][]const []const u8{
         &.{ "low", "medium", "high", "xhigh" },
-        &.{ "low", "medium", "high" },
         &.{ "low", "medium", "high", "xhigh" },
+        &.{ "low", "medium", "high" },
         &.{ "minimal", "low", "medium", "high" },
     };
     try std.testing.expectEqual(expected_levels.len, loaded.entries.items.len);
@@ -637,11 +653,12 @@ test "model catalog fetch returns the fixed list without a transport" {
     };
     defer model_catalog.freeModelCatalog(alloc, &catalog);
     try std.testing.expectEqual(models.len, catalog.items.len);
-    try std.testing.expectEqualStrings(neon_id, catalog.items[0].id);
+    try std.testing.expectEqualStrings(hydrogen_id, catalog.items[0].id);
+    try std.testing.expectEqualStrings(neon_id, catalog.items[1].id);
 }
 
-test "the Google route's default model is Neon, the first of the Gemini lineup" {
-    try std.testing.expectEqualStrings("gemini-4-neon", default_model);
+test "the Google route's default model is Hydrogen, and AI Gateway's lineup still leads with Neon" {
+    try std.testing.expectEqualStrings("gemini-4-hydrogen", default_model);
     try std.testing.expectEqualStrings(neon_id, model_catalog.gemini_lineup[0]);
     try std.testing.expectEqualStrings(carbon_id, model_catalog.gemini_lineup[1]);
     try std.testing.expectEqualStrings(hydrogen_id, model_catalog.gemini_lineup[2]);
@@ -670,7 +687,7 @@ const live_list_fixture =
 ;
 
 /// The fixed table as every list shows it.
-const fixed_table_ids = [_][]const u8{ neon_id, carbon_id, hydrogen_id, flash_lite_id };
+const fixed_table_ids = [_][]const u8{ hydrogen_id, neon_id, carbon_id, flash_lite_id };
 
 fn expectIds(entries: []const model_catalog.ModelCatalogEntry, want: []const []const u8) !void {
     try std.testing.expectEqual(want.len, entries.len);
@@ -698,7 +715,7 @@ test "the live list keeps text chat models and leaves out the rest" {
     try expectIds(catalog.items, &.{ hydrogen_id, "gemini-3.8-flash", flash_lite_alias, "gemma-4-31b-it" });
 }
 
-test "the live list leads with Neon, Carbon, Hydrogen and keeps the rest in Google's order" {
+test "the live list leads with Hydrogen, Neon, Carbon and keeps the rest in Google's order" {
     const alloc = std.testing.allocator;
     var catalog = try catalogFromBody(alloc,
         \\{"models":[
@@ -710,7 +727,7 @@ test "the live list leads with Neon, Carbon, Hydrogen and keeps the rest in Goog
         \\]}
     );
     defer model_catalog.freeModelCatalog(alloc, &catalog);
-    try expectIds(catalog.items, &.{ neon_id, carbon_id, hydrogen_id, "gemini-3.8-flash", "gemma-4-31b-it" });
+    try expectIds(catalog.items, &.{ hydrogen_id, neon_id, carbon_id, "gemini-3.8-flash", "gemma-4-31b-it" });
 }
 
 test "a refused list traces only Google's upper-case error status" {

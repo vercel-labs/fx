@@ -886,7 +886,7 @@ const StepCancel = struct {
         const partial_assistant = stream_ctx.interruption_source_or("");
         if (partial_assistant.len > 0) {
             try self.within_turn_suffix.append(self.arena, .{ .role = .assistant, .content = try self.arena.dupe(u8, partial_assistant) });
-            try self.deps.push_text(self.deps.ctx, .{ .assistant_rendered = "\n" });
+            try endReply(self.deps);
         }
         try append_steering_guidance(self.arena, self.within_turn_suffix, guidance);
         stream_ctx.forgetInterruptedSource();
@@ -1035,7 +1035,7 @@ fn joinSteeringAfter(
     partial_assistant: []const u8,
 ) !bool {
     if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, turn_id, partial_assistant)) return false;
-    if (partial_assistant.len > 0) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+    if (partial_assistant.len > 0) try endReply(deps);
     return true;
 }
 
@@ -1151,7 +1151,7 @@ const EarlierRun = struct {
         const earlier_text = self.text();
         if (earlier_text.len > 0) {
             try within_turn_suffix.append(arena, .{ .role = .assistant, .content = try arena.dupe(u8, earlier_text) });
-            try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+            try endReply(deps);
         }
         try append_steering_guidance(arena, within_turn_suffix, guidance);
         self.steered = true;
@@ -10874,7 +10874,7 @@ fn processQueuedPromptLoop(
                     checkpoint.assistant_source,
                     earlier_run.shown,
                 );
-                if (!job.resumed.source_presented) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                if (!job.resumed.source_presented) try endReply(deps);
                 try finishCommonAssistantTerminal(
                     deps,
                     finalization,
@@ -11455,6 +11455,7 @@ fn processQueuedPromptLoop(
                         .gateway_team = job.gateway_team,
                         .session_id = lifecycle.scope.session_id,
                         .agent_trace = lifecycle.agentTrace(),
+                        .starts_user_turn = step == 0 and config.origin == .root,
                         .retry_count = config.gateway_retry_count,
                         .provider_options = request_data.provider_options,
                         .max_output_tokens = request_data.max_output_tokens,
@@ -11792,6 +11793,7 @@ fn processQueuedPromptLoop(
             };
             var model_request = agent_stream_provider.ModelRequest{
                 .observer = deps.observer,
+                .starts_user_turn = step == 0 and config.origin == .root,
                 .credential = if (job.credential_source == .host_managed)
                     .host_managed
                 else
@@ -12372,6 +12374,7 @@ fn processQueuedPromptLoop(
                         // Both causes above are transient.
                         .kind = runtime_request_recovery.failureKind(cause).?,
                         .retry_after_ms = retryAfterMs(failure.retry_after_seconds),
+                        .resend_waits_ms = failure.resend_waits_ms,
                     });
                     if (!request_recovery.budgetExhausted()) {
                         var partial_assistant = stream_ctx.interruption_source_or("");
@@ -13567,8 +13570,7 @@ fn processQueuedPromptLoop(
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
                 try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, assistant_text, provider_replay, .finalizing))
             {
-                try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
-                try deps.push_text(deps.ctx, .answer_break);
+                try endReply(deps);
                 continue :agent_steps_loop;
             }
             if (stop_state.retained_candidate != null) {
@@ -13674,8 +13676,7 @@ fn processQueuedPromptLoop(
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
                 try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
-                try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
-                try deps.push_text(deps.ctx, .answer_break);
+                try endReply(deps);
                 continue;
             }
 
@@ -13718,7 +13719,7 @@ fn processQueuedPromptLoop(
                 if (!has_content) {
                     try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
                 }
-                try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                try endReply(deps);
 
                 const persisted_text = try runtime_finalization.stopTerminalText(
                     arena,
@@ -13771,11 +13772,8 @@ fn processQueuedPromptLoop(
             if (!has_content) {
                 try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
             }
-            try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
-            // A Stop hook or steering may ask for another reply; it starts a
-            // new answer. With none, no answer text follows and the host
-            // shows nothing for it.
-            try deps.push_text(deps.ctx, .answer_break);
+            // A Stop hook or steering may ask for another reply.
+            try endReply(deps);
 
             // fx's own Stop runs only when a Stop hook exists and has not run for this turn.
             var stop_outcome: hooks.StopOutcome = .allow;
@@ -14271,7 +14269,7 @@ fn processQueuedPromptLoop(
         const step_has_content = !terminal_provider_completion and completion.content != null and completion.content.?.len > 0;
         empty_reply_nudged = false;
         if (step_has_content) {
-            try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+            try endReply(deps);
             silent_tool_steps = 0;
         } else {
             silent_tool_steps += 1;
@@ -16649,12 +16647,12 @@ fn processQueuedPromptLoop(
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
                 try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, raw_final, final_provider_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
-                try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                try endReply(deps);
                 continue;
             }
 
             if (stopGateClosed(lifecycle, stop_state, &user_hooks)) {
-                try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                try endReply(deps);
 
                 const history_text = try arena.dupe(u8, raw_final);
                 const persisted_text = try runtime_finalization.stopTerminalText(
@@ -16703,7 +16701,7 @@ fn processQueuedPromptLoop(
             });
             stop_state.retained_candidate = retained_final;
             stop_state.latest_partial = null;
-            try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+            try endReply(deps);
 
             // fx's own Stop runs only when a Stop hook exists and has not run for this turn.
             var stop_outcome: hooks.StopOutcome = .allow;
@@ -16829,6 +16827,17 @@ fn processQueuedPromptLoop(
         "step_limit",
         .step_limited,
     );
+}
+
+/// Ends a reply that another reply may follow, from steering, a Stop hook,
+/// a later turn, or a tool step: the separator the terminal draws, and
+/// `answer_break`, so a host that writes answers as plain text, such as
+/// piped fx ask and the --json output, starts the next reply's text as a new
+/// answer. With no later reply, no answer text follows and the host shows
+/// nothing for it.
+fn endReply(deps: *const AgentRuntimeDeps) !void {
+    try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+    try deps.push_text(deps.ctx, .answer_break);
 }
 
 /// Ends the line the stream's last shown byte left open, so the notice that
