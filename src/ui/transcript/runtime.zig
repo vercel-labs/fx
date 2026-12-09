@@ -1380,6 +1380,18 @@ fn lifecycleTerminalLineAsking(
     return lifecycleLine(alloc, normalized);
 }
 
+/// Whether a turn's "Cancelled" line asks what fx can do differently. It
+/// asks when the cancel stopped fx's own work. A cancel that stopped a
+/// request fx was sending again, or that waited for the user, asks nothing:
+/// the request failed, and fx did nothing that the person can correct.
+pub const CancelQuestion = enum { ask, none };
+
+/// The turn's "Cancelled" line, as a resume shows it. The caller owns the
+/// returned line.
+pub fn formatHistoricalTurnCancellation(alloc: Allocator, question: CancelQuestion) ![]u8 {
+    return lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", question == .ask);
+}
+
 /// Pure formatter shared by live lifecycle presentation and detached resume
 /// projection. The caller owns the returned line.
 pub fn formatHistoricalToolStatusLine(
@@ -13586,8 +13598,8 @@ pub const TranscriptRuntime = struct {
     /// a turn whose cancel's durable mark is not synced yet;
     /// `finishTurnCancelling` then says "Cancelled"
     /// (`tests/tla/recovery/Resume.tla` ShownCancelKept).
-    pub fn writeTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics) !void {
-        const line = try lifecycleTerminalLine(alloc, .cancelled, cancelling_label);
+    pub fn writeTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, question: CancelQuestion) !void {
+        const line = try lifecycleTerminalLineAsking(alloc, .cancelled, cancelling_label, question == .ask);
         defer alloc.free(line);
         _ = try transcript_store.appendReplaceableTranscriptLineClassified(self, alloc, metrics, line, .turn_cancellation);
     }
@@ -13596,8 +13608,8 @@ pub const TranscriptRuntime = struct {
     /// is still the last line, and writes "Cancelled" below otherwise. One
     /// cancel asks what fx can do differently once: below a later line, the
     /// "Cancelling…" line above already asked.
-    pub fn finishTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics) !void {
-        const line = try lifecycleTerminalLine(alloc, .cancelled, "Cancelled");
+    pub fn finishTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, question: CancelQuestion) !void {
+        const line = try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", question == .ask);
         defer alloc.free(line);
         if (try transcript_store.replaceTrailingTranscriptLine(self, alloc, metrics, line)) {
             try self.syncTranscriptWindow(alloc);
@@ -13632,8 +13644,9 @@ pub const TranscriptRuntime = struct {
         alloc: Allocator,
         metrics: *Metrics,
         record: bool,
+        question: CancelQuestion,
     ) !void {
-        const line = try lifecycleTerminalLine(alloc, .cancelled, "Cancelled");
+        const line = try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", question == .ask);
         defer alloc.free(line);
         try transcript_writer.writeTranscriptClassified(
             self,

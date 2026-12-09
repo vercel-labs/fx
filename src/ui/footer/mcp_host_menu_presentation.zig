@@ -51,13 +51,15 @@ pub fn serverWindow(row_budget: u16) usize {
 /// `protocol`, `error`.
 const fact_col: usize = 12;
 /// The indent, in columns, of the rows below a title: the list's servers,
-/// heading, and note, a server's choices, tools, loading text, and sign-in
-/// link, and a confirmation's question and detail.
+/// heading, and note, a server's facts, choices, tools, loading text, and
+/// sign-in link, a confirmation's question and detail, and every message,
+/// such as `no matching servers.`.
 const row_indent: usize = 2;
 /// The most columns a tool's name takes before its description.
 const tool_name_width: usize = 20;
-/// The column a tool's description starts at, and below which it has no room.
-const tool_description_col: usize = 24;
+/// The column a tool's description starts at, two columns after the widest
+/// name, and below which it has no room.
+const tool_description_col: usize = row_indent + tool_name_width + 2;
 
 pub const Projection = struct {
     state: menu.State = .{},
@@ -387,13 +389,14 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width:
         const note = try arena.print("{d} config note{s}: /mcp list shows {s}", .{ p.notes, if (p.notes == 1) "" else "s", if (p.notes == 1) "it" else "them" });
         return row_text.composeTextRow(alloc, note, width, ui_render.dim_style, row_indent);
     }
-    if (p.rows.len == 0) return menu_frame.composeMessageRow(
+    if (p.rows.len == 0) return menu_frame.composeMessageRowAt(
         alloc,
         if (index == 1) "no MCP servers." else "add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.",
         width,
+        row_indent,
     );
     const body = row_count - 1 - @as(u16, @intFromBool(has_note));
-    if (rows.len == 0) return if (index == 1) menu_frame.composeMessageRow(alloc, "no matching servers.", width) else .empty;
+    if (rows.len == 0) return if (index == 1) menu_frame.composeMessageRowAt(alloc, "no matching servers.", width, row_indent) else .empty;
     const selected = p.state.selectedIndex(rows) orelse 0;
     // The window keeps the selection in view.
     const selected_line = lineOfRow(view, selected);
@@ -486,8 +489,8 @@ fn statusFact(arena: Allocator, s: menu.Row) ![]const u8 {
 
 /// The status fact, behind fx's working marker while the server loads.
 fn statusFactRow(alloc: Allocator, status: []const u8, server_loads: bool, marker_phase: i16, width: u16) !Row {
-    if (!server_loads) return row_text.composeFactRow(alloc, "status", status, width, fact_col, "");
-    var row = try row_text.composeFactRow(alloc, "status", "", width, fact_col, "");
+    if (!server_loads) return row_text.composeFactRow(alloc, "status", status, width, fact_col, "", row_indent);
+    var row = try row_text.composeFactRow(alloc, "status", "", width, fact_col, "", row_indent);
     errdefer row.deinit(alloc);
     const room = @as(usize, width) -| fact_col;
     const marker_width = try row_text.appendLoadingMarker(alloc, &row, marker_phase, room);
@@ -517,23 +520,23 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
     if (line < l.lead) {
         const facts = l.lead - 1;
         if (line >= facts) return .empty;
-        if (line == 0) return row_text.composeFactRow(alloc, if (r.status.transport == .stdio) "runs" else @tagName(r.status.transport), r.target orelse "", width, fact_col, "");
+        if (line == 0) return row_text.composeFactRow(alloc, if (r.status.transport == .stdio) "runs" else @tagName(r.status.transport), r.target orelse "", width, fact_col, "", row_indent);
         if (line == 1) {
             var file_buf: [128]u8 = undefined;
-            return row_text.composeFactRow(alloc, "file", p.fileOf(r, &file_buf), width, fact_col, "");
+            return row_text.composeFactRow(alloc, "file", p.fileOf(r, &file_buf), width, fact_col, "", row_indent);
         }
         if (line == 2) return statusFactRow(alloc, try statusFact(arena, r), loads(r), p.marker_phase, width);
         // Then the facts a server has only sometimes, in the order `fx mcp show` prints them: the tools fx left out, its
         // protocol, its error.
         var later = line - 3;
         if (try verbs.droppedText(arena, r.status)) |left_out| {
-            if (later == 0) return row_text.composeFactRow(alloc, "left out", left_out, width, fact_col, "");
+            if (later == 0) return row_text.composeFactRow(alloc, "left out", left_out, width, fact_col, "", row_indent);
             later -= 1;
         }
         if (r.status.version) |version| {
-            if (later == 0) return row_text.composeFactRow(alloc, "protocol", version, width, fact_col, "");
+            if (later == 0) return row_text.composeFactRow(alloc, "protocol", version, width, fact_col, "", row_indent);
         }
-        return row_text.composeFactRow(alloc, "error", r.status.last_error orelse "", width, fact_col, ui_render.hint_style);
+        return row_text.composeFactRow(alloc, "error", r.status.last_error orelse "", width, fact_col, ui_render.hint_style, row_indent);
     }
     var buf: [menu.max_choices]menu.Choice = undefined;
     const cs = menu.choices(r, &buf);
@@ -567,7 +570,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
     if (after == 1) {
         if (p.waitingAddress(r)) |url| {
             if (headingLinks(url, width)) return signInLinkRow(alloc, url, width);
-            return menu_frame.composeMessageRow(alloc, "Waiting for the browser. Didn't open? Go to:", width);
+            return menu_frame.composeMessageRowAt(alloc, "Waiting for the browser. Didn't open? Go to:", width, row_indent);
         }
     }
     if (after >= 2 and after < 2 + l.waiting) {
@@ -615,7 +618,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
             else
                 return listHeading(alloc, "Tools", width),
         };
-        return menu_frame.composeMessageRow(alloc, message, width);
+        return menu_frame.composeMessageRowAt(alloc, message, width, row_indent);
     }
     const tools = switch (p.tools) {
         .ready => |t| t,
@@ -676,7 +679,7 @@ fn serverRow(alloc: Allocator, arena: Allocator, shown: Projection, s: ServerScr
     const v = scrolled(p.state, l, window);
     const slot: usize = index - 1;
     if (slot < v.lines) return serverLine(alloc, arena, p, s, v.top + slot, width);
-    if (slot == v.lines and v.below > 0) return menu_frame.composeMessageRow(alloc, try arena.print("↓ {d} more", .{v.below}), width);
+    if (slot == v.lines and v.below > 0) return menu_frame.composeMessageRowAt(alloc, try arena.print("↓ {d} more", .{v.below}), width, row_indent);
     return .empty;
 }
 
@@ -832,7 +835,7 @@ fn confirmRowFrom(alloc: Allocator, arena: Allocator, p: Projection, lines: []co
     if (1 + total > row_count and index + 1 == row_count) {
         const shown = row_count -| 2;
         const hidden = total - 1 - (shown -| 1);
-        return menu_frame.composeMessageRow(alloc, try arena.print("⋯ {d} {s} hidden · resize to review", .{ hidden, if (hidden == 1) "line" else "lines" }), width);
+        return menu_frame.composeMessageRowAt(alloc, try arena.print("⋯ {d} {s} hidden · resize to review", .{ hidden, if (hidden == 1) "line" else "lines" }), width, row_indent);
     }
     // The confirmation hides the server's facts, so its title keeps the status.
     if (index == 0) return title(alloc, try arena.print("{s} · {s}", .{ r.status.name, try statusFact(arena, r) }), width);
@@ -1859,6 +1862,88 @@ test "the list's heading and note, the sign-in link, and a confirmation's questi
     const asked = approval_lines.next().?;
     try expectAtRowIndent(asked);
     try testing.expect(std.mem.startsWith(u8, asked[row_indent..], "Approve docs for this project?"));
+}
+
+/// Checks that every drawn line of `text` after its title starts at the
+/// rows' indent, and returns how many it checked.
+fn expectLinesAtRowIndent(text: []const u8) !usize {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    _ = lines.first();
+    var drawn: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        try expectAtRowIndent(line);
+        drawn += 1;
+    }
+    return drawn;
+}
+
+test "a server's facts start at the rows' indent" {
+    var gh = testStatus("github", .ready);
+    gh.tools = 1;
+    gh.version = "2025-11-25";
+    gh.last_error = "connection reset";
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://api.githubcopilot.com/mcp/" }};
+    const tools = [_]menu.Tool{.{ .name = "create_issue", .description = "Create a new issue." }};
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const text = try render(p, 88);
+    defer testing.allocator.free(text);
+    // Five facts, the choices, the tools' heading, and the tool.
+    try testing.expect(std.mem.find(u8, text, "2025-11-25\n") != null);
+    try testing.expect(std.mem.find(u8, text, "connection reset\n") != null);
+    try testing.expect(try expectLinesAtRowIndent(text) >= 8);
+}
+
+test "a tool's description starts two columns after the widest name" {
+    var gh = testStatus("github", .ready);
+    gh.tools = 2;
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://h/mcp" }};
+    const tools = [_]menu.Tool{ .{ .name = "create_issue", .description = "Create a new issue." }, .{ .name = text_utils.repeat("a", tool_name_width), .description = "Search for code." } };
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const text = try render(p, 88);
+    defer testing.allocator.free(text);
+    for ([_][]const u8{ "Create a new issue.", "Search for code." }) |description| {
+        const start = std.mem.find(u8, text, description).?;
+        const line_start = std.mem.findScalarLast(u8, text[0..start], '\n').? + 1;
+        try expectAtRowIndent(text[line_start..]);
+        try testing.expectEqual(line_start + row_indent + tool_name_width + 2, start);
+    }
+}
+
+test "the menu's messages start at the rows' indent" {
+    // An empty list: what it has, and how to add one.
+    var empty: Projection = .{};
+    menu.open(&empty.state);
+    const empty_text = try render(empty, 88);
+    defer testing.allocator.free(empty_text);
+    try testing.expectEqual(@as(usize, 2), try expectLinesAtRowIndent(empty_text));
+
+    // A filter that matches no server.
+    const ctx = testStatus("context7", .ready);
+    const list_rows = [_]menu.Row{.{ .status = ctx }};
+    var filtered: Projection = .{ .rows = &list_rows, .filter = "zzz" };
+    menu.open(&filtered.state);
+    const filtered_text = try render(filtered, 88);
+    defer testing.allocator.free(filtered_text);
+    try testing.expect(std.mem.find(u8, filtered_text, "no matching servers.") != null);
+    try testing.expectEqual(@as(usize, 1), try expectLinesAtRowIndent(filtered_text));
+
+    // A server's screen that says why its tools do not show.
+    var waiting = testStatus("linear", .idle);
+    waiting.needs_login = true;
+    const server_rows = [_]menu.Row{.{ .status = waiting, .target = "https://mcp.linear.app/mcp" }};
+    var server: Projection = .{ .rows = &server_rows, .tools = .needs_login };
+    menu.open(&server.state);
+    _ = menu.press(&server.state, .{ .rows = &server_rows }, .enter);
+    const server_text = try render(server, 88);
+    defer testing.allocator.free(server_text);
+    const message_start = std.mem.find(u8, server_text, "its tools show here once you log in.").?;
+    const message_line_start = std.mem.findScalarLast(u8, server_text[0..message_start], '\n').? + 1;
+    try testing.expectEqual(message_line_start + row_indent, message_start);
 }
 
 test "too narrow for the label, the waiting address is one link on every row it wraps to" {
