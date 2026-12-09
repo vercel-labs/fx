@@ -5,6 +5,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const paste_blocks = @import("pasted_blocks.zig");
 const editor_state = @import("editor_state.zig");
+const text_boundaries = @import("text_boundaries.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 
 const Allocator = std.mem.Allocator;
@@ -681,22 +682,16 @@ fn validSkillToken(input: []const u8, token: SkillTokenSpan) bool {
 
 fn shouldAppendSkillTokenSeparator(input: []const u8, replace_end: usize) bool {
     if (replace_end >= input.len) return true;
-    const rune = display_width.decodeNextRune(input, replace_end);
-    if (isWhitespaceRune(rune.codepoint)) return false;
-    return isWordChar(rune.codepoint);
+    return text_boundaries.isWordCharacter(display_width.decodeNextRune(input, replace_end).codepoint);
 }
 
-fn isWordChar(codepoint: u21) bool {
-    if (codepoint == '_') return true;
-    if (codepoint >= 'a' and codepoint <= 'z') return true;
-    if (codepoint >= 'A' and codepoint <= 'Z') return true;
-    if (codepoint >= '0' and codepoint <= '9') return true;
-    if (codepoint >= 0xC0) return true;
-    return false;
-}
-
-fn isWhitespaceRune(codepoint: u21) bool {
-    return codepoint == ' ' or codepoint == '\t' or codepoint == '\n' or codepoint == '\r';
+test "a skill token gets a separator only before a word character" {
+    for ([_][]const u8{ "", "x", "7", "_", "é", "日", "µ", "½" }) |after| {
+        try std.testing.expect(shouldAppendSkillTokenSeparator(after, 0));
+    }
+    for ([_][]const u8{ " ", "\n", "'", ".", "—", "。", "™", "・", "🙂", "\u{a0}" }) |after| {
+        try std.testing.expect(!shouldAppendSkillTokenSeparator(after, 0));
+    }
 }
 
 test "registered entity lookup accepts only canonical registered bytes" {

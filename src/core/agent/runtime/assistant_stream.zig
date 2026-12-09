@@ -391,10 +391,16 @@ pub const StreamChunkContext = struct {
         };
     }
 
-    /// Text of the reply is held for the language check and has not shown yet.
-    pub fn response_language_staging(self: *const StreamChunkContext) bool {
+    /// The reply's language check has not decided yet. This holds before
+    /// any text arrives too; see `holdsTextForLanguageCheck`.
+    fn response_language_staging(self: *const StreamChunkContext) bool {
         return self.response_language_expected != null and
             !self.response_language_accepted;
+    }
+
+    /// Text of the reply is held for the language check and has not shown yet.
+    pub fn holdsTextForLanguageCheck(self: *const StreamChunkContext) bool {
+        return self.response_language_staging() and self.raw_text.items.len > 0;
     }
 
     /// Restores durable partial source before a restarted turn sends anything.
