@@ -253,6 +253,7 @@ export class ProcessToolDidNotAnswer extends ProcessToolFailed {}
 type ToolRun = {
   exitCode?: number | null;
   signalCode?: string | null;
+  exitedDueToTimeout?: boolean;
   status?: number | null;
   signal?: string | null;
   error?: Error;
@@ -262,29 +263,40 @@ type ToolRun = {
 /// ps's 1 for no such process keep their meaning. Throws
 /// ProcessToolDidNotAnswer, naming `label`, when it timed out or a signal
 /// ended it, and ProcessToolFailed for any other failure, such as a missing
-/// tool or exit status 2, which say nothing about the process either.
+/// tool or exit status 2, which say nothing about the process either. The
+/// timeout is checked first: a tool that its deadline's SIGTERM makes exit
+/// 1 did not answer. Bun.spawnSync then gives exitCode 1 and
+/// exitedDueToTimeout, and node's spawnSync gives status 1 and ETIMEDOUT.
+/// The run's own error, if any, is the cause.
 export function answeredToolRun<T extends ToolRun>(run: T, label: string): T {
   const failure = (run.error as NodeJS.ErrnoException | undefined)?.code;
   const signal = run.signalCode ?? run.signal ?? null;
   const status = "exitCode" in run ? run.exitCode : run.status;
-  if (failure === "ETIMEDOUT" || signal || (!failure && (status === null || status === undefined))) {
-    throw new ProcessToolDidNotAnswer(`${label} did not answer: ${failure ?? (signal ? `ended by ${signal}` : "no exit status")}`);
+  if (failure === "ETIMEDOUT" || run.exitedDueToTimeout) {
+    throw new ProcessToolDidNotAnswer(`${label} did not answer: ETIMEDOUT`, { cause: run.error });
   }
-  if (failure || (status !== 0 && status !== 1)) throw new ProcessToolFailed(`${label} failed: ${failure ?? `exit status ${status}`}`);
+  if (signal || (!failure && (status === null || status === undefined))) {
+    throw new ProcessToolDidNotAnswer(`${label} did not answer: ${signal ? `ended by ${signal}` : "no exit status"}`, { cause: run.error });
+  }
+  if (failure || (status !== 0 && status !== 1)) {
+    throw new ProcessToolFailed(`${label} failed: ${failure ?? `exit status ${status}`}`, { cause: run.error });
+  }
   return run;
 }
 
 /// For an execFileSync whose catch reads a failed run as "nothing found":
 /// returns only for the tool's own "nothing found", exit status 1, so the
 /// catch keeps its meaning. Throws ProcessToolDidNotAnswer when the run
-/// timed out (ETIMEDOUT) or a signal ended it, and ProcessToolFailed for any
-/// other failure, such as a missing tool (ENOENT) or exit status 2.
+/// timed out (ETIMEDOUT) or a signal ended it, also when the tool exited 1
+/// on its deadline's SIGTERM, and ProcessToolFailed for any other failure,
+/// such as a missing tool (ENOENT) or exit status 2. Each keeps `error` as
+/// its cause.
 export function rethrowUnlessNothingFound(error: unknown, label: string): void {
   const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
-  if (status === 1) return;
   if (code === "ETIMEDOUT" || signal) {
-    throw new ProcessToolDidNotAnswer(`${label} did not answer: ${code === "ETIMEDOUT" ? "ETIMEDOUT" : `ended by ${signal}`}`);
+    throw new ProcessToolDidNotAnswer(`${label} did not answer: ${code === "ETIMEDOUT" ? "ETIMEDOUT" : `ended by ${signal}`}`, { cause: error });
   }
+  if (status === 1 && code === undefined) return;
   throw new ProcessToolFailed(`${label} failed: ${code ?? `exit status ${status}`}`, { cause: error });
 }
 

@@ -15708,7 +15708,9 @@ fn screenTopAfter(
                 .at => |row| .{ row, receipt.accepted_visual_offset },
                 .unknown => break :decide .unknown,
             },
-            .stable => |anchor| .{ anchor.visual_offset, anchor.visual_offset },
+            // A rewrite the screen does not show yet leaves no row of the
+            // anchor's flow known on it.
+            .stable => |anchor| if (anchor.flow_materialized) .{ anchor.visual_offset, anchor.visual_offset } else break :decide .unknown,
             .invalid => break :decide .unknown,
         };
         if (accepted_visual_offset < accepted_before +| commit.accepted.semantic_progress_rows) break :decide .unknown;
@@ -15848,15 +15850,26 @@ fn resolveRecoveryMaterializedEndpoint(
     };
     const rows_on_screen = transition.total_visual_rows -| projection_top;
     const cut_index: u32 = cut_row - area.top;
-    if (cut_index >= rows_on_screen) {
-        return if (result.document_append_applied()) planned else transition.materialized_without_append;
-    }
+    // In the paint, and after a band replay's document, the rows from the
+    // area's top down to the cut row equal the frame's view. When the view
+    // ends above the cut row, all of it is on screen, so the endpoint is the
+    // view's end: the frame's own, with or without an append, when it is at
+    // or above the cut row, or else the row under the view. The endpoint
+    // the frame started from describes rows the paint replaced, which after
+    // a source rewrite are not the flow's.
+    if (cut_index >= rows_on_screen) switch (cut.phase) {
+        .before_document_append, .document_clear, .document_append => {
+            return if (result.document_append_applied()) planned else transition.materialized_without_append;
+        },
+        .after_document_append, .paint => if (planned.cursor_row <= cut_row) return planned,
+    };
+    const proven_rows = @min(cut_index, rows_on_screen);
     return .{
         .visual_offset = projection_top,
-        .visual_rows = @intCast(cut_index),
+        .visual_rows = @intCast(proven_rows),
         .flow_len = null,
         .flow_at_visual_row = true,
-        .cursor_row = cut_row,
+        .cursor_row = area.top + @as(u16, @intCast(proven_rows)),
         .cursor_col = 1,
     };
 }

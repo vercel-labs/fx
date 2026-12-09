@@ -281,9 +281,11 @@ function writeLayout(workspace: string, layout: Layout) {
 type Env = Record<string, string>;
 
 // `run` when ps or pgrep answered with 0 or 1 (1 is a process that is
-// gone, or no child). One that timed out, that a signal ended, or that
-// failed any other way throws, so an empty answer never stands for it.
-function answered<T extends { exitCode: number | null; signalCode?: string | null }>(run: T, label: string): T {
+// gone, or no child). One that timed out, also one that exited 1 on its
+// deadline's SIGTERM (Bun sets exitedDueToTimeout), that a signal ended, or
+// that failed any other way throws, so an empty answer never stands for it.
+function answered<T extends { exitCode: number | null; signalCode?: string | null; exitedDueToTimeout?: boolean }>(run: T, label: string): T {
+  if (run.exitedDueToTimeout) throw new Error(`${label} did not answer: ETIMEDOUT`);
   if (run.exitCode === null || run.signalCode) throw new Error(`${label} did not answer: ended by ${run.signalCode ?? "a signal"}`);
   if (run.exitCode !== 0 && run.exitCode !== 1) throw new Error(`${label} failed: exit status ${run.exitCode}`);
   return run;

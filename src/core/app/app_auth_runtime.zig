@@ -2399,6 +2399,7 @@ pub fn Runtime(comptime App: type) type {
             target: model_provider.ProviderId,
             model: []const u8,
         ) !void {
+            if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.personChose(app.alloc, .pair);
             if (comptime provider_runtime.supported(App) and @hasField(App, "screen_owner")) {
                 if (agent.role == .subagent) return provider_runtime.replaceSelectionFor(app, agent, target, model);
             }

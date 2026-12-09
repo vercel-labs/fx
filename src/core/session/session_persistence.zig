@@ -2169,6 +2169,43 @@ pub const Persistence = struct {
         self.deinitWithCatalog(alloc, .free);
     }
 
+    /// What a person chooses in a session: `/model` and `/provider` choose
+    /// the provider and model as one pair, the rest one value each.
+    pub const PersonChoice = enum { pair, effort, fast_mode, ultrafast_mode };
+
+    /// The person chose `choice` in the session. It wins over what the
+    /// launch's flags, its profile, and the environment chose, here and in
+    /// every session this launch opens later. A launch pair that still waits
+    /// for its catalog is dropped too, so it never moves the session back to
+    /// the launch's provider (R4.7).
+    pub fn personChose(self: *Persistence, alloc: Allocator, choice: PersonChoice) void {
+        switch (choice) {
+            .pair => {
+                if (self.launch_pair_choice) |pair| alloc.free(pair.model);
+                self.launch_pair_choice = null;
+                if (self.launch_choices.pair) |pair| alloc.free(pair.model);
+                self.launch_choices.pair = null;
+                self.launch_choices.pair_model_flagged = false;
+                if (self.process_model_override) |model| alloc.free(model);
+                self.process_model_override = null;
+                self.process_provider_override = null;
+            },
+            .effort => {
+                self.process_effort_override = null;
+                self.launch_effort_choice = null;
+                self.launch_choices.effort = null;
+            },
+            .fast_mode => {
+                self.process_fast_override = null;
+                self.launch_choices.fast_mode = null;
+            },
+            .ultrafast_mode => {
+                self.process_ultrafast_override = null;
+                self.launch_choices.ultrafast_mode = null;
+            },
+        }
+    }
+
     /// Copies a fork's workspace captures as a `std.Io` task, so the fork
     /// never waits on git (D98), and frees the copies already done.
     pub fn startForkCaptureCopy(self: *Persistence, alloc: Allocator, home: []const u8, source_id: []const u8, fork: *session_adapter.Session, copies: []const session_adapter.Session.ChildCopy) void {
@@ -2920,4 +2957,45 @@ test "a listing's first part shows from the cache but is never fresh, and the wh
     try cache.install(&whole, null);
     try std.testing.expect(cache.isFresh());
     try std.testing.expectEqual(@as(usize, 2), cache.catalog.summaries.items.len);
+}
+
+test "a person's choice in a session replaces the launch's for it, and leaves the others" {
+    const alloc = std.testing.allocator;
+    var persistence: Persistence = .{};
+    defer persistence.deinit(alloc);
+    persistence.process_provider_override = .gateway;
+    persistence.process_model_override = try alloc.dupe(u8, "flag/model");
+    persistence.process_effort_override = .literal("low");
+    persistence.process_fast_override = true;
+    persistence.process_ultrafast_override = false;
+    persistence.launch_pair_choice = .{ .provider = .gateway, .model = try alloc.dupe(u8, "flag/model") };
+    persistence.launch_choices = .{
+        .pair = .{ .provider = .gateway, .model = try alloc.dupe(u8, "flag/model") },
+        .pair_model_flagged = true,
+        .effort = .literal("low"),
+        .fast_mode = true,
+        .ultrafast_mode = false,
+    };
+    persistence.launch_effort_choice = .literal("low");
+
+    // `/model` or `/provider`: the pair, which no late catalog brings back.
+    persistence.personChose(alloc, .pair);
+    try std.testing.expect(persistence.launch_pair_choice == null and persistence.launch_choices.pair == null);
+    try std.testing.expect(!persistence.launch_choices.pair_model_flagged);
+    try std.testing.expect(persistence.process_model_override == null and persistence.process_provider_override == null);
+    try std.testing.expectEqual(@as(?bool, true), persistence.launch_choices.fast_mode);
+    try std.testing.expectEqual(@as(?bool, true), persistence.process_fast_override);
+
+    persistence.personChose(alloc, .fast_mode);
+    try std.testing.expect(persistence.launch_choices.fast_mode == null and persistence.process_fast_override == null);
+    try std.testing.expectEqual(@as(?bool, false), persistence.launch_choices.ultrafast_mode);
+
+    persistence.personChose(alloc, .ultrafast_mode);
+    try std.testing.expect(persistence.launch_choices.ultrafast_mode == null and persistence.process_ultrafast_override == null);
+    try std.testing.expect(persistence.launch_choices.effort != null);
+
+    persistence.personChose(alloc, .effort);
+    try std.testing.expect(persistence.launch_choices.effort == null and persistence.launch_effort_choice == null);
+    try std.testing.expect(persistence.process_effort_override == null);
+    try std.testing.expect(!persistence.launch_choices.any());
 }
