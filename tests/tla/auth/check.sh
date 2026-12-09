@@ -67,11 +67,15 @@
 # Model-check fx processes that change one shared profile file of the
 # credential store (StoreUpdate.tla, src/core/auth/store.zig) by reading it
 # and replacing it, as token-pass.json saves and sign-outs do, while any of
-# them is killed. StoreUpdate.cfg is the design, where each change holds the
-# file's lock from its read to its rename, and must pass:
+# them is killed, by root and by the user with one home folder.
+# StoreUpdate.cfg is the design, where each change holds the file's lock from
+# its read to its rename and leaves a file it cannot read as it is, and must
+# pass:
 #
-#   mutant-unlocked   changes without the lock, as fx did before,
-#                     undo one another                            NoLostAnswer
+#   mutant-unlocked          changes without the lock, as fx did before,
+#                            undo one another                     NoLostAnswer
+#   mutant-overwrite-unread  a change writes over a file it cannot read
+#                            as if it were empty                  KeptAtStart
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -110,4 +114,5 @@ KeptDropped KeptDropped-mutant-any-hold NeverLost
 KeptDropped KeptDropped-witness-retaken NoRetake
 StoreUpdate StoreUpdate -
 StoreUpdate StoreUpdate-mutant-unlocked NoLostAnswer
+StoreUpdate StoreUpdate-mutant-overwrite-unread KeptAtStart
 VERDICTS
