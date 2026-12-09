@@ -838,7 +838,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             const provider_query = if (model_query == null and copy_query == null)
-                app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state)
+                provider_picker_runtime.Runtime(App).columnQuery(app)
             else
                 null;
             var provider_stage: picker_state.ProviderPickerStage = .provider;

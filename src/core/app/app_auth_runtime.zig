@@ -1193,7 +1193,7 @@ pub fn Runtime(comptime App: type) type {
                     if (action.destination != .auth_picker and try reject_provider_picker_if_busy(app, agent)) {
                         debug_trace.logf("auth", "provider picker publication dropped destination={t} reason=work_in_progress", .{action.destination});
                         if (comptime @hasField(App, "input_runtime")) {
-                            if (app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null) {
+                            if (app.input_runtime.picker.activeProviderCommand(&app.input_runtime.edit_state) != null) {
                                 app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
                             }
                         }
@@ -1217,7 +1217,7 @@ pub fn Runtime(comptime App: type) type {
                 .failed => |action| {
                     if (comptime @hasField(App, "input_runtime")) {
                         if (action.destination != .auth_picker and
-                            app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null)
+                            app.input_runtime.picker.activeProviderCommand(&app.input_runtime.edit_state) != null)
                         {
                             app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
                         }
@@ -1676,7 +1676,7 @@ pub fn Runtime(comptime App: type) type {
                     // way in. The staged hub also reaches this save, and there
                     // adding a key is not a request to switch.
                     if (comptime provider_runtime.supported(App) and provider_picker_runtime.supported(App)) {
-                        if (app.input_runtime.picker.provider_picker_stage == .api_key and
+                        if (app.input_runtime.picker.key_field_open and
                             provider_runtime.providerOf(app, agent) != .gateway)
                         {
                             try switchProvider(app, agent, .gateway, false, .manual);

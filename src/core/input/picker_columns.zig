@@ -1,8 +1,8 @@
-//! Which column of the `/model` picker the composer text is in. The text is
-//! the only record of what was picked: a column follows from the words before
-//! it, so every edit, from any key, shows the column its text names. A column
-//! highlights a value, not a row number, so a filter never moves it to
-//! another value (`highlightRow`).
+//! Which column of the `/model` and `/provider` pickers the composer text is
+//! in. The text is the only record of what was picked: a column follows from
+//! the words before it, so every edit, from any key, shows the column its text
+//! names. A `/model` column highlights a value, not a row number, so a filter
+//! never moves it to another value (`highlightRow`).
 //! Pure: the caller looks each word up in the catalog and passes the facts in.
 
 const std = @import("std");
@@ -11,6 +11,17 @@ pub const ModelPickerStage = enum {
     model,
     effort,
     fast,
+};
+
+/// Columns of the `/provider` picker, left to right.
+pub const ProviderPickerStage = enum {
+    provider,
+    method,
+    team,
+    /// Which detected key to use, or `new` to paste one.
+    key_source,
+    /// Not a list: the column is the masked API key field.
+    api_key,
 };
 
 /// One word of a command's arguments, as byte offsets into the text.
@@ -76,6 +87,46 @@ pub fn modelPlace(args_start: usize, words: []const Word, facts: ModelWordFacts)
         return .{ .stage = .effort, .query_start = effort_word.start };
     }
     return .{ .stage = .fast, .query_start = words[2].start };
+}
+
+/// `/provider` reads its provider and method words. The column after them
+/// takes the rest of the text as its query.
+pub const provider_word_count = 3;
+
+/// What the caller found for the words of a `/provider` command. A word names
+/// an option when it equals the option's label, ignoring case, as Enter reads
+/// it.
+pub const ProviderWordFacts = struct {
+    /// The first word names a provider that has sign-in methods.
+    provider_known: bool = false,
+    /// The second word names one of that provider's methods.
+    method_known: bool = false,
+    /// The column that method opens, or null when it opens none that can
+    /// show now: Enter on it acts, or loads what its column lists.
+    next_stage: ?ProviderPickerStage = null,
+};
+
+pub const ProviderPlace = struct {
+    stage: ProviderPickerStage,
+    /// Where the active column's query starts in the text.
+    query_start: usize,
+};
+
+/// The `/provider` column the words are in, by the rule `modelPlace` follows:
+/// a word counts as picked only when it is closed and names an option of its
+/// column, so erasing into a word makes its own column active with the word
+/// as the query.
+pub fn providerPlace(args_start: usize, words: []const Word, facts: ProviderWordFacts) ProviderPlace {
+    std.debug.assert(words.len > 0);
+    if (!words[0].closed or !facts.provider_known or words.len < 2) {
+        return .{ .stage = .provider, .query_start = args_start };
+    }
+    const method_word = words[1];
+    const next_stage = facts.next_stage orelse return .{ .stage = .method, .query_start = method_word.start };
+    if (!method_word.closed or !facts.method_known or words.len < 3) {
+        return .{ .stage = .method, .query_start = method_word.start };
+    }
+    return .{ .stage = next_stage, .query_start = words[2].start };
 }
 
 /// The row a column highlights. The value the person moved to with the
@@ -171,6 +222,83 @@ test "the highlight follows the person's value, then an exact match, then the va
     // A typed query ranks its rows, so the best match comes first.
     try std.testing.expectEqual(@as(usize, 0), highlightRow(null, null, 1, false));
     try std.testing.expectEqual(@as(usize, 0), highlightRow(null, null, null, true));
+}
+
+fn providerPlaceOf(text: []const u8, facts: ProviderWordFacts) ProviderPlace {
+    var words: [provider_word_count]Word = undefined;
+    const count = leadingWords(text, "/provider ".len, &words);
+    return providerPlace("/provider ".len, words[0..count], facts);
+}
+
+const provider_known_full: ProviderWordFacts = .{ .provider_known = true, .method_known = true, .next_stage = .team };
+
+test "each picked provider word moves the active column one to the right" {
+    const provider = providerPlaceOf("/provider ", provider_known_full);
+    try std.testing.expectEqual(ProviderPickerStage.provider, provider.stage);
+    try std.testing.expectEqual("/provider ".len, provider.query_start);
+    try std.testing.expectEqual(ProviderPickerStage.provider, providerPlaceOf("/provider vercel", provider_known_full).stage);
+
+    const method = providerPlaceOf("/provider vercel ", provider_known_full);
+    try std.testing.expectEqual(ProviderPickerStage.method, method.stage);
+    try std.testing.expectEqual("/provider vercel ".len, method.query_start);
+
+    const team = providerPlaceOf("/provider vercel oauth ", provider_known_full);
+    try std.testing.expectEqual(ProviderPickerStage.team, team.stage);
+    try std.testing.expectEqual("/provider vercel oauth ".len, team.query_start);
+
+    for ([_]ProviderPickerStage{ .key_source, .api_key }) |next_stage| {
+        var facts = provider_known_full;
+        facts.next_stage = next_stage;
+        try std.testing.expectEqual(next_stage, providerPlaceOf("/provider vercel api-key ", facts).stage);
+    }
+}
+
+test "erasing into a picked provider word makes that word the query of its own column" {
+    const method = providerPlaceOf("/provider vercel oaut", provider_known_full);
+    try std.testing.expectEqual(ProviderPickerStage.method, method.stage);
+    try std.testing.expectEqual("/provider vercel ".len, method.query_start);
+
+    try std.testing.expectEqual(ProviderPickerStage.method, providerPlaceOf("/provider vercel oauth", provider_known_full).stage);
+
+    const provider = providerPlaceOf("/provider verce", provider_known_full);
+    try std.testing.expectEqual(ProviderPickerStage.provider, provider.stage);
+    try std.testing.expectEqual("/provider ".len, provider.query_start);
+}
+
+test "a provider word the column does not name keeps its column open with the whole tail as query" {
+    var facts = provider_known_full;
+    facts.provider_known = false;
+    const unknown_provider = providerPlaceOf("/provider nope oauth ", facts);
+    try std.testing.expectEqual(ProviderPickerStage.provider, unknown_provider.stage);
+    try std.testing.expectEqual("/provider ".len, unknown_provider.query_start);
+
+    facts = provider_known_full;
+    facts.method_known = false;
+    const unknown_method = providerPlaceOf("/provider vercel nope acme", facts);
+    try std.testing.expectEqual(ProviderPickerStage.method, unknown_method.stage);
+    try std.testing.expectEqual("/provider vercel ".len, unknown_method.query_start);
+}
+
+test "a method with no column to show keeps the method column open" {
+    var facts = provider_known_full;
+    facts.next_stage = null;
+    const place = providerPlaceOf("/provider vercel oauth ", facts);
+    try std.testing.expectEqual(ProviderPickerStage.method, place.stage);
+    try std.testing.expectEqual("/provider vercel ".len, place.query_start);
+}
+
+test "the last provider column takes the rest of the text, spaces and all" {
+    const team = providerPlaceOf("/provider vercel oauth my team", provider_known_full);
+    try std.testing.expectEqual(ProviderPickerStage.team, team.stage);
+    try std.testing.expectEqual("/provider vercel oauth ".len, team.query_start);
+
+    // A label with a space never reads as a picked word, so its column
+    // stays open with every word of it in the query.
+    var facts = provider_known_full;
+    facts.provider_known = false;
+    const connection = providerPlaceOf("/provider my connection", facts);
+    try std.testing.expectEqual(ProviderPickerStage.provider, connection.stage);
+    try std.testing.expectEqual("/provider ".len, connection.query_start);
 }
 
 test "a model offers only the columns it has" {

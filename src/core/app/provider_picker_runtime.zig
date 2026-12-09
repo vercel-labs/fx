@@ -3,8 +3,9 @@
 //! The picker walks left to right: provider, then the sign-in method for the
 //! gateway (`oauth`/`api-key`), then either the Vercel team (oauth with a live
 //! session), the which-key column (`env`/`saved`/`new`), or the masked key
-//! entry field. Each list column writes its choice into the composer, so the
-//! next column anchors under its own argument the way `/model` does.
+//! entry field. Each list column writes its choice into the composer, and the
+//! text alone says which column shows (`Runtime.columnQuery`), the way
+//! `/model` does, so every edit shows the column its text names.
 //!
 //! Terminal actions are not reimplemented here. Every commit is expressed as an
 //! `auth_runtime.Choice` and handed to the auth runtime, which already owns
@@ -21,6 +22,7 @@ const provider_catalog = @import("../auth/provider_catalog.zig");
 const provider_picker_catalog = @import("../auth/provider_picker_catalog.zig");
 const model_provider = @import("../config/model_provider.zig");
 const picker_state = @import("../input/picker_state.zig");
+const picker_columns = @import("../input/picker_columns.zig");
 const list_window = @import("../shared/list_window.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
@@ -83,9 +85,103 @@ const ColumnStatus = enum {
     }
 };
 
+/// The `/provider` column the composer text is in. Borrows the composer text,
+/// so copy what you need before you replace the text.
+pub const Query = struct {
+    stage: ProviderPickerStage,
+    /// The `/provider ` or `/login ` the person typed.
+    prefix: []const u8,
+    query: []const u8,
+    token_start: usize,
+    /// The provider the text picked, in every column after the first.
+    provider: model_provider.ProviderId = .gateway,
+    /// The method the text picked, in every column after the method column.
+    method: ?provider_picker_catalog.Method = null,
+};
+
+/// The built-in provider `word` names, ignoring case as Enter does, when it
+/// has sign-in methods to show in the next column. A connection has none.
+fn providerWithMethodsNamed(word: []const u8) ?model_provider.ProviderId {
+    for (provider_picker_catalog.offeredProviders()) |id| {
+        if (provider_picker_catalog.providerMethods(id).len == 0) continue;
+        if (typedLabelMatches(word, provider_catalog.find(id).slug)) return id;
+    }
+    return null;
+}
+
+/// The method of `provider` that `word` names, ignoring case as Enter does.
+fn methodNamed(provider: model_provider.ProviderId, word: []const u8) ?provider_picker_catalog.Method {
+    for (provider_picker_catalog.providerMethods(provider)) |method| {
+        if (typedLabelMatches(word, provider_picker_catalog.methodSlug(method))) return method;
+    }
+    return null;
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
+
+        /// The `/provider` column the composer text is in, read from the text
+        /// alone: a provider or method counts as picked when it names an
+        /// option and a space follows it (`picker_columns.providerPlace`).
+        pub fn columnQuery(app: *App) ?Query {
+            const editor = &app.input_runtime.edit_state;
+            const command = app.input_runtime.picker.activeProviderCommand(editor) orelse return null;
+            const text = editor.input.items;
+            var words: [picker_columns.provider_word_count]picker_columns.Word = undefined;
+            const word_count = picker_columns.leadingWords(text, command.args_start, &words);
+            var facts: picker_columns.ProviderWordFacts = .{};
+            var provider: model_provider.ProviderId = .gateway;
+            var method: ?provider_picker_catalog.Method = null;
+            if (comptime supported(App)) {
+                if (words[0].closed) {
+                    if (providerWithMethodsNamed(text[words[0].start..words[0].end])) |id| {
+                        provider = id;
+                        facts.provider_known = true;
+                        if (word_count > 1 and words[1].closed) {
+                            if (methodNamed(id, text[words[1].start..words[1].end])) |named| {
+                                method = named;
+                                facts.method_known = true;
+                                facts.next_stage = columnAfterMethod(app, id, named);
+                            }
+                        }
+                    }
+                }
+            }
+            const place = picker_columns.providerPlace(command.args_start, words[0..word_count], facts);
+            return .{
+                .stage = place.stage,
+                .prefix = command.prefix,
+                .query = text[place.query_start..],
+                .token_start = place.query_start,
+                .provider = provider,
+                .method = switch (place.stage) {
+                    .provider, .method => null,
+                    .team, .key_source, .api_key => method,
+                },
+            };
+        }
+
+        /// The column `method` opens that can show now, or null when Enter on
+        /// it must act first: sign in, load the teams, or open the key field.
+        fn columnAfterMethod(
+            app: *App,
+            provider: model_provider.ProviderId,
+            method: provider_picker_catalog.Method,
+        ) ?ProviderPickerStage {
+            switch (method) {
+                .plan => return null,
+                .oauth => return if (app.auth.loadedTeamSelection() != null) .team else null,
+                .api_key => {
+                    if (app.input_runtime.picker.key_field_open) return .api_key;
+                    if (provider != .gateway) return null;
+                    const view = app.auth.pickerView();
+                    const has_detected_key = view.available_sources.contains(.ai_gateway_api_key) or
+                        view.available_sources.contains(.stored_key);
+                    return if (has_detected_key) .key_source else null;
+                },
+            }
+        }
 
         /// What the column shows in place of its options, or null when it
         /// lists options. `columnOptions` and every key handler read this one
@@ -101,7 +197,7 @@ pub fn Runtime(comptime App: type) type {
         /// then narrows both to what the typed query matches.
         pub fn columnOptions(
             app: *App,
-            query: picker_state.ProviderPickerQuery,
+            query: Query,
             column: *ColumnBuffer,
         ) usize {
             // Emptied up front so early returns leave no stale slice count in
@@ -145,8 +241,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 .method => {
-                    const pending = app.input_runtime.picker.provider_picker_pending_provider.items;
-                    const provider = provider_catalog.parse(pending) orelse return 0;
+                    const provider = query.provider;
                     const active_source = app.auth.credentialSource();
                     const view = app.auth.pickerView();
                     const methods = provider_picker_catalog.providerMethods(provider);
@@ -234,21 +329,19 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn selectedDetailLines(
             app: *App,
-            query: picker_state.ProviderPickerQuery,
+            query: Query,
             column: *const ColumnBuffer,
             selected_index: usize,
         ) []const []const u8 {
             if (comptime !supported(App)) return &.{};
             if (query.stage != .method or column.count == 0) return &.{};
-            const pending = app.input_runtime.picker.provider_picker_pending_provider.items;
-            const provider = provider_catalog.parse(pending) orelse return &.{};
             const selected_label = column.labels[selected_index % column.count];
-            return app.auth.pickerView().methodDetailLines(provider, selected_label);
+            return app.auth.pickerView().methodDetailLines(query.provider, selected_label);
         }
 
         pub fn hasQuery(app: *App) bool {
             if (comptime !supported(App)) return false;
-            return app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null;
+            return columnQuery(app) != null;
         }
 
         /// Moves the selection in the active column, a list `rows` rows tall.
@@ -259,7 +352,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("provider", "provider picker ignored navigate reason={t}", .{status});
                 return;
             }
-            const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return;
+            const query = columnQuery(app) orelse return;
             var column: ColumnBuffer = .{};
             const count = columnOptions(app, query, &column);
             const picker = &app.input_runtime.picker;
@@ -273,8 +366,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Tab: write the highlighted option into the composer without moving
-        /// to the next column. The rewrite clears the picker flow (every full
-        /// composer replacement does), so the stage is re-established after.
+        /// to the next column. No space follows it, so the text still names
+        /// this column.
         pub fn autocomplete(app: *App) !void {
             if (comptime !supported(App)) return;
             if (!hasQuery(app)) return;
@@ -282,7 +375,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("provider", "provider picker ignored tab reason={t}", .{status});
                 return;
             }
-            const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return;
+            const query = columnQuery(app) orelse return;
             const stage = query.stage;
             if (stage == .api_key) return;
             var column: ColumnBuffer = .{};
@@ -290,13 +383,10 @@ pub fn Runtime(comptime App: type) type {
             const picked = selectedIndex(app, query, &column) orelse return;
             const selected = column.labels[picked];
 
-            const picker = &app.input_runtime.picker;
             const prefix = try app.alloc.dupe(u8, query.prefix);
             defer app.alloc.free(prefix);
-            const provider_slug = try app.alloc.dupe(u8, picker.provider_picker_pending_provider.items);
-            defer app.alloc.free(provider_slug);
-            const method_slug = try app.alloc.dupe(u8, picker.provider_picker_pending_method.items);
-            defer app.alloc.free(method_slug);
+            const provider_slug = provider_catalog.find(query.provider).slug;
+            const method_slug = if (query.method) |method| provider_picker_catalog.methodSlug(method) else "";
 
             switch (stage) {
                 .provider => {
@@ -310,14 +400,8 @@ pub fn Runtime(comptime App: type) type {
                         .configured => highlightProviderRow(app, row),
                     }
                 },
-                .method => {
-                    try setComposerText(app, "{s}{s} {s}", .{ prefix, provider_slug, selected });
-                    try picker.beginProviderPickerFlow(app.alloc, provider_slug, "", .method);
-                },
-                .team, .key_source => {
-                    try setComposerText(app, "{s}{s} {s} {s}", .{ prefix, provider_slug, method_slug, selected });
-                    try picker.beginProviderPickerFlow(app.alloc, provider_slug, method_slug, stage);
-                },
+                .method => try setComposerText(app, "{s}{s} {s}", .{ prefix, provider_slug, selected }),
+                .team, .key_source => try setComposerText(app, "{s}{s} {s} {s}", .{ prefix, provider_slug, method_slug, selected }),
                 .api_key => unreachable,
             }
             app.shell.render_requests.request(.footer);
@@ -336,7 +420,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !supported(App)) return .types;
             if (columnStatus(app) != null) return .types;
             if (!hasQuery(app)) return .types;
-            const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return .types;
+            const query = columnQuery(app) orelse return .types;
             if (app.input_runtime.edit_state.cursor != app.input_runtime.edit_state.input.items.len) return .types;
             if (std.mem.trim(u8, query.query, " \t").len == 0) return .types;
 
@@ -376,7 +460,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("provider", "provider picker ignored enter reason={t}", .{status});
                 return true;
             }
-            const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return false;
+            const query = columnQuery(app) orelse return false;
             var column: ColumnBuffer = .{};
             _ = columnOptions(app, query, &column);
             // No matching option: let Enter fall through so the router reports
@@ -395,7 +479,6 @@ pub fn Runtime(comptime App: type) type {
                         // until the method, and then the team, are chosen too.
                         const slug = provider_catalog.find(provider).slug;
                         try setComposerText(app, "{s}{s} ", .{ query.prefix, slug });
-                        try app.input_runtime.picker.beginProviderPickerFlow(app.alloc, slug, "", .method);
                         app.shell.render_requests.request(.footer);
                         return true;
                     },
@@ -407,15 +490,12 @@ pub fn Runtime(comptime App: type) type {
                     // has a credential to switch to; it goes stale the moment
                     // a key lands in the environment or the keychain.
                     try app.auth.refreshSourceInventory(app.alloc);
-                    const provider = provider_catalog.parse(
-                        app.input_runtime.picker.provider_picker_pending_provider.items,
-                    ) orelse .gateway;
+                    const provider = query.provider;
                     if (method == .plan) {
                         const view = app.auth.pickerView();
                         if (view.available_sources.contains(.google_subscription)) {
                             if (try commitGooglePlanSource(app, agents.screenAgentOf(app))) return true;
                         }
-                        app.input_runtime.picker.clearProviderPickerFlow();
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
                         try app_auth_runtime.Runtime(App).beginGoogleSignInForProviderPicker(app, agents.screenAgentOf(app));
                         app.shell.render_requests.request(.footer);
@@ -423,7 +503,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                     if (method == .api_key) {
                         if (provider == .google) {
-                            try openKeyStageForProvider(app, query.prefix, .api_key, .google);
+                            try openKeyStageForProvider(app, query.prefix, provider, .api_key, .google);
                             return true;
                         }
                         // With detected keys the next column asks which to use
@@ -439,6 +519,9 @@ pub fn Runtime(comptime App: type) type {
                         try openKeyStage(app, query.prefix, .api_key);
                         return true;
                     }
+                    // A team list from an earlier visit would show as the team
+                    // column while the new one loads (`columnAfterMethod`).
+                    app.auth.releaseLoadedTeamSelection(app.alloc);
                     // A first sign-in picks the team as part of the OAuth flow,
                     // so the team column only earns a place once a session
                     // exists to list teams for. Listing talks to the network,
@@ -452,11 +535,8 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .key_source => {
                     const key_source = provider_picker_catalog.parseKeySource(selected) orelse return false;
-                    const pending_provider = provider_catalog.parse(
-                        app.input_runtime.picker.provider_picker_pending_provider.items,
-                    ) orelse .gateway;
                     if (provider_picker_catalog.keySourceCredential(key_source)) |credential| {
-                        try commitSource(app, agents.screenAgentOf(app), credential, pending_provider);
+                        try commitSource(app, agents.screenAgentOf(app), credential, query.provider);
                     } else {
                         try openKeyStage(app, query.prefix, .api_key);
                     }
@@ -467,10 +547,7 @@ pub fn Runtime(comptime App: type) type {
                 .api_key => return false,
                 .team => {
                     const index = teamIndex(app, selected) orelse return false;
-                    const provider = provider_catalog.parse(
-                        app.input_runtime.picker.provider_picker_pending_provider.items,
-                    ) orelse .gateway;
-                    try commitTeam(app, agents.screenAgentOf(app), index, provider);
+                    try commitTeam(app, agents.screenAgentOf(app), index, query.provider);
                     return true;
                 },
             }
@@ -482,7 +559,7 @@ pub fn Runtime(comptime App: type) type {
             const provider_slug = provider_catalog.find(.google).slug;
             const method_slug = provider_picker_catalog.methodSlug(.api_key);
             try setComposerText(app, "{s}{s} {s} ", .{ picker_state.provider_prefix, provider_slug, method_slug });
-            try app.input_runtime.picker.beginProviderPickerFlow(app.alloc, provider_slug, method_slug, .api_key);
+            app.input_runtime.picker.key_field_open = true;
             app.auth.openGoogleApiKeyPickerInline(app.alloc);
             app.shell.render_requests.request(.footer);
         }
@@ -491,23 +568,23 @@ pub fn Runtime(comptime App: type) type {
         /// which-key list, or the masked entry field (whose bytes the auth
         /// runtime owns; the composer only carries the breadcrumb).
         fn openKeyStage(app: *App, prefix: []const u8, stage: ProviderPickerStage) !void {
-            try openKeyStageForProvider(app, prefix, stage, .gateway);
+            try openKeyStageForProvider(app, prefix, .gateway, stage, .gateway);
         }
 
         fn openKeyStageForProvider(
             app: *App,
             prefix: []const u8,
+            provider: model_provider.ProviderId,
             stage: ProviderPickerStage,
             target: auth_runtime.ApiKeyTarget,
         ) !void {
-            const provider_slug = try app.alloc.dupe(u8, app.input_runtime.picker.provider_picker_pending_provider.items);
-            defer app.alloc.free(provider_slug);
+            const provider_slug = provider_catalog.find(provider).slug;
             const method_slug = provider_picker_catalog.methodSlug(.api_key);
             const stable_prefix = try app.alloc.dupe(u8, prefix);
             defer app.alloc.free(stable_prefix);
 
             try setComposerText(app, "{s}{s} {s} ", .{ stable_prefix, provider_slug, method_slug });
-            try app.input_runtime.picker.beginProviderPickerFlow(app.alloc, provider_slug, method_slug, stage);
+            app.input_runtime.picker.key_field_open = stage == .api_key;
             if (stage == .api_key) {
                 switch (target) {
                     .gateway => app.auth.openApiKeyPickerInline(app.alloc),
@@ -521,14 +598,12 @@ pub fn Runtime(comptime App: type) type {
         pub fn stepBack(app: *App) !bool {
             if (comptime !supported(App)) return false;
             if (!hasQuery(app)) return false;
-            const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return false;
+            const query = columnQuery(app) orelse return false;
             if (query.stage == .provider) return false;
 
-            const picker = &app.input_runtime.picker;
             const prefix = try app.alloc.dupe(u8, query.prefix);
             defer app.alloc.free(prefix);
-            const provider_slug = try app.alloc.dupe(u8, picker.provider_picker_pending_provider.items);
-            defer app.alloc.free(provider_slug);
+            const provider_slug = provider_catalog.find(query.provider).slug;
 
             switch (query.stage) {
                 .provider => return false,
@@ -540,15 +615,11 @@ pub fn Runtime(comptime App: type) type {
                     // token as a filter: the point of stepping back is seeing
                     // the alternatives again, with the old choice preselected.
                     try setComposerText(app, "{s}", .{prefix});
-                    picker.clearProviderPickerFlow();
                     syncProviderSelection(app, provider_slug);
                 },
                 .team, .key_source => {
-                    const method_slug = try app.alloc.dupe(u8, picker.provider_picker_pending_method.items);
-                    defer app.alloc.free(method_slug);
                     try setComposerText(app, "{s}{s} ", .{ prefix, provider_slug });
-                    try picker.beginProviderPickerFlow(app.alloc, provider_slug, "", .method);
-                    syncMethodSelection(app, provider_slug, method_slug);
+                    if (query.method) |method| syncMethodSelection(app, query.provider, method);
                 },
             }
             app.shell.render_requests.request(.footer);
@@ -558,22 +629,25 @@ pub fn Runtime(comptime App: type) type {
         pub fn abandon(app: *App) void {
             if (comptime !supported(App)) return;
             app.auth.releaseLoadedTeamSelection(app.alloc);
-            if (app.input_runtime.picker.provider_picker_stage == .provider) return;
+            if (!app.input_runtime.picker.key_field_open) return;
             app.auth.cancelInlineApiKeyEntry(app.alloc);
-            app.input_runtime.picker.clearProviderPickerFlow();
+            app.input_runtime.picker.key_field_open = false;
         }
 
         /// Retires the key column once the entry it was showing has ended, so a
         /// saved or cancelled key does not leave the breadcrumb behind.
         pub fn closeKeyColumn(app: *App) void {
             if (comptime !supported(App)) return;
-            if (app.input_runtime.picker.provider_picker_stage != .api_key) return;
+            const picker = &app.input_runtime.picker;
+            if (!picker.key_field_open) return;
             if (app.auth.apiKeyInlineActive()) return;
             // Enter pops the entry stage before the save thread finishes; the
             // column must outlive the save so the switch-to-gateway gate can
             // still see where the key came from when the result lands.
             if (app.auth.apiKeySaveInFlight()) return;
-            app.input_runtime.picker.clearProviderPickerFlow();
+            picker.key_field_open = false;
+            // Text that replaced the breadcrumb while the key saved stays.
+            if (picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .provider) return;
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             app.shell.render_requests.request(.footer);
         }
@@ -597,7 +671,6 @@ pub fn Runtime(comptime App: type) type {
             // Clear first: the choice may open the device-code or API key
             // screen, and a leftover `/provider ...` line under it reads as if the
             // picker were still waiting for input.
-            app.input_runtime.picker.clearProviderPickerFlow();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             try app_auth_runtime.Runtime(App).applyPickerChoice(app, agents.screenAgentOf(app), choice);
             app.shell.render_requests.request(.footer);
@@ -613,7 +686,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !supported(App)) return;
             if (comptime !@hasDecl(@TypeOf(app.auth), "takeTeamList")) return;
             const loaded = app.auth.takeTeamList(.provider_picker) orelse return;
-            const active = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state);
+            const active = columnQuery(app);
             const query = if (active) |value| if (value.stage == .method) value else null else null;
             if (query == null) {
                 debug_trace.logf("provider", "team list dropped reason=picker_moved", .{});
@@ -624,11 +697,8 @@ pub fn Runtime(comptime App: type) type {
                 if (active != null) app.shell.render_requests.request(.footer);
                 return;
             }
-            const provider = provider_catalog.parse(
-                app.input_runtime.picker.provider_picker_pending_provider.items,
-            ) orelse .gateway;
             const teams = try app_auth_runtime.Runtime(App).finishTeamsForProviderPicker(app, loaded);
-            try continueOauthChoice(app, query.?.prefix, provider, teams);
+            try continueOauthChoice(app, query.?.prefix, query.?.provider, teams);
         }
 
         /// Finishes choosing a Vercel account once the team column is known.
@@ -641,8 +711,7 @@ pub fn Runtime(comptime App: type) type {
             // Rewriting the composer replaces the text these borrow.
             const prefix = try app.alloc.dupe(u8, query_prefix);
             defer app.alloc.free(prefix);
-            const provider_slug = try app.alloc.dupe(u8, app.input_runtime.picker.provider_picker_pending_provider.items);
-            defer app.alloc.free(provider_slug);
+            const provider_slug = provider_catalog.find(provider).slug;
 
             switch (teams) {
                 .ready => {},
@@ -655,7 +724,6 @@ pub fn Runtime(comptime App: type) type {
                         return;
                     }
                     if (teams == .blocked) return;
-                    app.input_runtime.picker.clearProviderPickerFlow();
                     app.input_runtime.inputResetState().clearCurrent(app.alloc);
                     try app_auth_runtime.Runtime(App).beginSignInForProviderPicker(app, agents.screenAgentOf(app));
                     app.shell.render_requests.request(.footer);
@@ -671,7 +739,6 @@ pub fn Runtime(comptime App: type) type {
             }
             const method_slug = provider_picker_catalog.methodSlug(.oauth);
             try setComposerText(app, "{s}{s} {s} ", .{ prefix, provider_slug, method_slug });
-            try app.input_runtime.picker.beginProviderPickerFlow(app.alloc, provider_slug, method_slug, .team);
             selectCurrentTeam(app);
             app.shell.render_requests.request(.footer);
         }
@@ -684,7 +751,6 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn commitGooglePlanSource(app: *App, agent: *AppAgent) !bool {
-            app.input_runtime.picker.clearProviderPickerFlow();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             const auth_rt = app_auth_runtime.Runtime(App);
             const switched = auth_rt.applySourceChoice(app, agent, .google_subscription) catch |err| switch (err) {
@@ -702,7 +768,6 @@ pub fn Runtime(comptime App: type) type {
         /// Switching to a detected credential is a complete leaf: apply the
         /// source, then the provider it authenticates.
         fn commitSource(app: *App, agent: *AppAgent, source: credentials.Source, provider: model_provider.ProviderId) !void {
-            app.input_runtime.picker.clearProviderPickerFlow();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             const auth_rt = app_auth_runtime.Runtime(App);
             // The provider only follows a credential that actually applied;
@@ -723,7 +788,6 @@ pub fn Runtime(comptime App: type) type {
             // A refusal keeps the list open, so the person can pick another
             // team; every other pick leaves the list.
             if (auth_rt.teamPickPlan(app, index) != .show_refusal) {
-                app.input_runtime.picker.clearProviderPickerFlow();
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
             }
             if (try auth_rt.chooseTeam(app, agent, index) == .switched) {
@@ -738,7 +802,7 @@ pub fn Runtime(comptime App: type) type {
         /// composer's new text lists. A row the new text no longer lists keeps
         /// the reset highlight.
         fn highlightProviderRow(app: *App, row: ProviderRow) void {
-            const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return;
+            const query = columnQuery(app) orelse return;
             if (query.stage != .provider) return;
             var column: ColumnBuffer = .{};
             const count = columnOptions(app, query, &column);
@@ -764,7 +828,7 @@ pub fn Runtime(comptime App: type) type {
         /// highlighted row.
         fn selectedIndex(
             app: *App,
-            query: picker_state.ProviderPickerQuery,
+            query: Query,
             column: *const ColumnBuffer,
         ) ?usize {
             if (column.count == 0) return null;
@@ -776,7 +840,7 @@ pub fn Runtime(comptime App: type) type {
         /// exact match.
         fn typedIndex(
             app: *App,
-            query: picker_state.ProviderPickerQuery,
+            query: Query,
             column: *const ColumnBuffer,
         ) ?usize {
             if (column.count == 0) return null;
@@ -835,10 +899,9 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        fn syncMethodSelection(app: *App, provider_slug: []const u8, method_slug: []const u8) void {
-            const provider = provider_catalog.parse(provider_slug) orelse return;
-            for (provider_picker_catalog.providerMethods(provider), 0..) |method, index| {
-                if (!std.mem.eql(u8, provider_picker_catalog.methodSlug(method), method_slug)) continue;
+        fn syncMethodSelection(app: *App, provider: model_provider.ProviderId, method: provider_picker_catalog.Method) void {
+            for (provider_picker_catalog.providerMethods(provider), 0..) |candidate, index| {
+                if (candidate != method) continue;
                 app.input_runtime.picker.method_column_index = index;
                 return;
             }
@@ -956,6 +1019,8 @@ test "model provider identity stays aligned with the catalog slugs" {
 }
 
 const core_input_runtime = @import("../input/runtime.zig");
+const login_flow = @import("../auth/login_flow.zig");
+const input_completion_runtime = @import("input_completion_runtime.zig");
 const ColumnTestApp = struct {
     alloc: std.mem.Allocator,
     input_runtime: core_input_runtime.Runtime = .{},
@@ -976,6 +1041,8 @@ const ColumnTestApp = struct {
         available: auth_runtime.SourceSet = .empty,
         google_plan_label: []const u8 = "",
         google_plan_current_label: []const u8 = "",
+        key_entry_active: bool = true,
+        teams: ?login_flow.TeamSelection = null,
 
         fn sourceInventoryRefreshActive(self: *const TestAuth) bool {
             return self.inventory_refresh_active;
@@ -1005,16 +1072,17 @@ const ColumnTestApp = struct {
             return self.mask_count;
         }
 
-        fn apiKeyInlineActive(_: *const TestAuth) bool {
-            return true;
+        fn apiKeyInlineActive(self: *const TestAuth) bool {
+            return self.key_entry_active;
         }
 
         fn apiKeySaveInFlight(self: *const TestAuth) bool {
             return self.save_in_flight;
         }
 
-        fn loadedTeamSelection(_: *TestAuth) ?*@import("../auth/login_flow.zig").TeamSelection {
-            return null;
+        fn loadedTeamSelection(self: *TestAuth) ?*login_flow.TeamSelection {
+            if (self.teams == null) return null;
+            return &self.teams.?;
         }
     };
 
@@ -1036,6 +1104,18 @@ fn fillColumn(app: *ColumnTestApp, stage: ProviderPickerStage, query: []const u8
         .query = query,
         .token_start = 0,
     }, column);
+}
+
+fn methodColumnFor(app: *ColumnTestApp, provider: model_provider.ProviderId) ColumnBuffer {
+    var column: ColumnBuffer = .{};
+    _ = Runtime(ColumnTestApp).columnOptions(app, .{
+        .stage = .method,
+        .prefix = "/provider ",
+        .query = "",
+        .token_start = 0,
+        .provider = provider,
+    }, &column);
+    return column;
 }
 
 /// Returns a copy of the column, so it serves only stages whose labels and
@@ -1088,8 +1168,7 @@ test "google provider and method columns show approved labels and active state" 
     try std.testing.expectEqualStrings("google", inactive.labels[0]);
     try std.testing.expectEqualStrings("", inactive.annotations[0]);
 
-    try app.input_runtime.picker.beginProviderPickerFlow(alloc, "google", "", .method);
-    const methods_inactive = columnFor(&app, .method, "");
+    const methods_inactive = methodColumnFor(&app, .google);
     try std.testing.expectEqual(@as(usize, 2), methods_inactive.count);
     try std.testing.expectEqualStrings("plan", methods_inactive.labels[0]);
     try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", methods_inactive.annotations[0]);
@@ -1104,7 +1183,7 @@ test "google provider and method columns show approved labels and active state" 
     const plan_active = columnFor(&app, .provider, "goo");
     try std.testing.expectEqualStrings("Google AI Ultra plan · current", plan_active.annotations[0]);
 
-    const methods_plan_active = columnFor(&app, .method, "");
+    const methods_plan_active = methodColumnFor(&app, .google);
     try std.testing.expectEqualStrings("Google AI Ultra plan · dev@example.com · current", methods_plan_active.annotations[0]);
     try std.testing.expectEqualStrings("Gemini API key", methods_plan_active.annotations[1]);
 
@@ -1112,15 +1191,16 @@ test "google provider and method columns show approved labels and active state" 
     const active = columnFor(&app, .provider, "goo");
     try std.testing.expectEqualStrings("Gemini API key · current", active.annotations[0]);
 
-    const methods_active = columnFor(&app, .method, "");
+    const methods_active = methodColumnFor(&app, .google);
     try std.testing.expectEqualStrings("Google AI Ultra plan · dev@example.com", methods_active.annotations[0]);
     try std.testing.expectEqualStrings("Gemini API key · current", methods_active.annotations[1]);
 
-    const method_query = picker_state.ProviderPickerQuery{
+    const method_query = Query{
         .stage = .method,
-        .prefix = "/provider google ",
+        .prefix = "/provider ",
         .query = "",
-        .token_start = 0,
+        .token_start = "/provider google ".len,
+        .provider = .google,
     };
     const plan_details = Runtime(ColumnTestApp).selectedDetailLines(&app, method_query, &methods_active, 0);
     try std.testing.expectEqual(@as(usize, 3), plan_details.len);
@@ -1169,7 +1249,6 @@ test "method column marks the credential the active provider is using" {
     var app = ColumnTestApp.init(alloc);
     defer app.deinit();
     app.auth.source = .ai_gateway_api_key;
-    try app.input_runtime.picker.beginProviderPickerFlow(alloc, "vercel", "", .method);
 
     const column = columnFor(&app, .method, "");
     try std.testing.expectEqual(@as(usize, 2), column.count);
@@ -1183,16 +1262,13 @@ test "a subscription provider has no method column to open" {
     const alloc = std.testing.allocator;
     var app = ColumnTestApp.init(alloc);
     defer app.deinit();
-    try app.input_runtime.picker.beginProviderPickerFlow(alloc, "codex", "", .method);
-
-    try std.testing.expectEqual(@as(usize, 0), columnFor(&app, .method, "").count);
+    try std.testing.expectEqual(@as(usize, 0), methodColumnFor(&app, .codex).count);
 }
 
 test "key column is a masked field, not a list of options" {
     const alloc = std.testing.allocator;
     var app = ColumnTestApp.init(alloc);
     defer app.deinit();
-    try app.input_runtime.picker.beginProviderPickerFlow(alloc, "vercel", "api-key", .api_key);
 
     var empty: ColumnBuffer = undefined;
     fillColumn(&app, .api_key, "", &empty);
@@ -1218,7 +1294,6 @@ test "key source column offers only detected keys plus new" {
     const alloc = std.testing.allocator;
     var app = ColumnTestApp.init(alloc);
     defer app.deinit();
-    try app.input_runtime.picker.beginProviderPickerFlow(alloc, "vercel", "api-key", .key_source);
 
     // Nothing detected: only `new` remains.
     const bare = columnFor(&app, .key_source, "");
@@ -1399,7 +1474,7 @@ test "the highlighted row wins when it has the typed label, else the first exact
     var column: ColumnBuffer = .{};
     fillColumn(&app, .provider, "vercel", &column);
     try std.testing.expectEqual(@as(usize, 3), column.count);
-    const query = picker_state.ProviderPickerQuery{
+    const query = Query{
         .stage = .provider,
         .prefix = "/provider ",
         .query = "vercel",
@@ -1424,7 +1499,7 @@ test "the highlighted row wins when it has the typed label, else the first exact
     try std.testing.expectEqual(@as(?usize, 0), rt.typedIndex(&app, query, &column));
 
     // With no exact match, Space names no row and Enter takes the highlighted one.
-    const partial = picker_state.ProviderPickerQuery{
+    const partial = Query{
         .stage = .provider,
         .prefix = "/provider ",
         .query = "verc",
@@ -1532,4 +1607,183 @@ test "Tab on a highlighted connection named vercel keeps that connection highlig
     try std.testing.expectEqual(@as(usize, 2), column.count);
     try std.testing.expectEqual(ProviderRow{ .configured = 0 }, column.provider_rows[1]);
     try std.testing.expectEqual(@as(usize, 1), picker.provider_column_index);
+}
+
+fn expectColumnForTest(app: *ColumnTestApp, text: []const u8, stage: ProviderPickerStage, query: []const u8) !void {
+    try app.input_runtime.textReplacementState().replace(app.alloc, text);
+    const got = Runtime(ColumnTestApp).columnQuery(app).?;
+    try std.testing.expectEqual(stage, got.stage);
+    try std.testing.expectEqualStrings(query, got.query);
+    try std.testing.expectEqual(text.len - query.len, got.token_start);
+}
+
+test "erasing from the team column shows the method column filtered by the word" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    app.auth.teams = .{};
+    const rt = Runtime(ColumnTestApp);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel oauth ");
+    const team = rt.columnQuery(&app).?;
+    try std.testing.expectEqual(ProviderPickerStage.team, team.stage);
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, team.provider);
+    try std.testing.expectEqual(provider_picker_catalog.Method.oauth, team.method.?);
+
+    try std.testing.expect(app.input_runtime.deletionState(null).delete(alloc, .character_left));
+    try std.testing.expect(app.input_runtime.deletionState(null).delete(alloc, .character_left));
+    const method = rt.columnQuery(&app).?;
+    try std.testing.expectEqual(ProviderPickerStage.method, method.stage);
+    try std.testing.expectEqualStrings("oaut", method.query);
+    try std.testing.expectEqual("/provider vercel ".len, method.token_start);
+    try std.testing.expect(method.method == null);
+    var column: ColumnBuffer = .{};
+    try std.testing.expectEqual(@as(usize, 1), rt.columnOptions(&app, method, &column));
+    try std.testing.expectEqualStrings("oauth", column.labels[0]);
+
+    try std.testing.expect(try app.input_runtime.killRingState(null).delete(alloc, .whitespace_word_left));
+    try std.testing.expectEqualStrings("/provider vercel ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(ProviderPickerStage.method, rt.columnQuery(&app).?.stage);
+    try std.testing.expectEqualStrings("", rt.columnQuery(&app).?.query);
+}
+
+test "each /provider column shows only when its text and what it lists are there" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+
+    try expectColumnForTest(&app, "/provider ", .provider, "");
+    try expectColumnForTest(&app, "/provider vercel", .provider, "vercel");
+    try expectColumnForTest(&app, "/provider vercel ", .method, "");
+    // A provider without methods has no method column.
+    try expectColumnForTest(&app, "/provider codex ", .provider, "codex ");
+
+    // oauth lists teams only once they are loaded.
+    try expectColumnForTest(&app, "/provider vercel oauth ", .method, "oauth ");
+    app.auth.teams = .{};
+    try expectColumnForTest(&app, "/provider vercel oauth ", .team, "");
+    try expectColumnForTest(&app, "/provider vercel oauth acme", .team, "acme");
+
+    // api-key asks which key only when fx detected one, and shows the key
+    // field once the person opened it.
+    try expectColumnForTest(&app, "/provider vercel api-key ", .method, "api-key ");
+    app.auth.available = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
+    try expectColumnForTest(&app, "/provider vercel api-key ", .key_source, "");
+    try expectColumnForTest(&app, "/provider google api-key ", .method, "api-key ");
+    app.input_runtime.picker.key_field_open = true;
+    try expectColumnForTest(&app, "/provider vercel api-key ", .api_key, "");
+    try expectColumnForTest(&app, "/provider google api-key ", .api_key, "");
+    app.input_runtime.picker.key_field_open = false;
+
+    // plan acts on Enter, so it never opens another column.
+    try expectColumnForTest(&app, "/provider google plan ", .method, "plan ");
+}
+
+test "a provider or method word names its row whatever its case" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    app.auth.teams = .{};
+
+    try expectColumnForTest(&app, "/provider VERCEL OAuth ", .team, "");
+    try expectColumnForTest(&app, "/login Vercel ", .method, "");
+    try std.testing.expectEqualStrings("/login ", Runtime(ColumnTestApp).columnQuery(&app).?.prefix);
+}
+
+test "a word that only starts like a provider or method names none" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    app.auth.teams = .{};
+
+    try expectColumnForTest(&app, "/provider vercelfoo bar", .provider, "vercelfoo bar");
+    try expectColumnForTest(&app, "/provider vercel oauthx ", .method, "oauthx ");
+    // A method of another provider is not one of this provider's.
+    try expectColumnForTest(&app, "/provider vercel plan ", .method, "plan ");
+}
+
+test "Left from a later column writes the provider and keeps the method highlighted" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+    app.auth.available = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/login vercel api-key ");
+    try std.testing.expectEqual(ProviderPickerStage.key_source, rt.columnQuery(&app).?.stage);
+    try std.testing.expect(try rt.stepBack(&app));
+    try std.testing.expectEqualStrings("/login vercel ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(ProviderPickerStage.method, rt.columnQuery(&app).?.stage);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.method_column_index);
+
+    try std.testing.expect(try rt.stepBack(&app));
+    try std.testing.expectEqualStrings("/login ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.provider_column_index);
+}
+
+test "the key column retires when its entry ends and leaves other text alone" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+    app.input_runtime.picker.key_field_open = true;
+    rt.closeKeyColumn(&app);
+    try std.testing.expectEqual(ProviderPickerStage.api_key, rt.columnQuery(&app).?.stage);
+
+    app.auth.key_entry_active = false;
+    app.auth.save_in_flight = true;
+    rt.closeKeyColumn(&app);
+    try std.testing.expect(app.input_runtime.picker.key_field_open);
+
+    app.auth.save_in_flight = false;
+    rt.closeKeyColumn(&app);
+    try std.testing.expect(!app.input_runtime.picker.key_field_open);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    // Text typed while the key saved is the person's, so it stays.
+    try app.input_runtime.textReplacementState().replace(alloc, "hello");
+    app.input_runtime.picker.key_field_open = true;
+    rt.closeKeyColumn(&app);
+    try std.testing.expect(!app.input_runtime.picker.key_field_open);
+    try std.testing.expectEqualStrings("hello", app.input_runtime.edit_state.input.items);
+}
+
+fn expectSameProviderColumnForTest(expected: ?Query, actual: ?Query) !void {
+    try std.testing.expectEqual(expected == null, actual == null);
+    const want = expected orelse return;
+    const got = actual.?;
+    try std.testing.expectEqual(want.stage, got.stage);
+    try std.testing.expectEqualStrings(want.prefix, got.prefix);
+    try std.testing.expectEqualStrings(want.query, got.query);
+    try std.testing.expectEqual(want.token_start, got.token_start);
+    try std.testing.expectEqual(want.method, got.method);
+    if (want.stage != .provider) try std.testing.expect(want.provider.eql(got.provider));
+}
+
+test "a /provider column follows its text whatever edits made it" {
+    const alloc = std.testing.allocator;
+    const rt = Runtime(ColumnTestApp);
+    const pieces = [_][]const u8{ "/provider ", "/login ", "/prov", "vercel", "verc", "VERCEL", "google", "codex", "oauth", "oaut", "api-key", "plan", "new", " ", "  ", "x" };
+    var prng = std.Random.DefaultPrng.init(0x7072_6f76_6964_6572);
+    const random = prng.random();
+    const sequence_count = 2000;
+    const max_edits = 14;
+    for (0..sequence_count) |_| {
+        var edited = ColumnTestApp.init(alloc);
+        defer edited.deinit();
+        edited.auth.teams = .{};
+        edited.auth.available = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
+        for (0..random.intRangeAtMost(usize, 1, max_edits)) |_| {
+            try input_completion_runtime.applyRandomComposerEditForTest(&edited, random, &pieces);
+        }
+
+        var fresh = ColumnTestApp.init(alloc);
+        defer fresh.deinit();
+        fresh.auth.teams = .{};
+        fresh.auth.available = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
+        try fresh.input_runtime.edit_state.setText(alloc, edited.input_runtime.edit_state.input.items);
+        try expectSameProviderColumnForTest(rt.columnQuery(&fresh), rt.columnQuery(&edited));
+    }
 }

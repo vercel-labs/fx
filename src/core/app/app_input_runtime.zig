@@ -223,6 +223,14 @@ fn modelPickerStageForTest(app_ref: anytype) picker_state.ModelPickerStage {
     return query.stage;
 }
 
+/// The `/provider` column the composer text is in, or null when it holds no
+/// `/provider` command.
+fn providerPickerStageForTest(app: anytype) ?picker_state.ProviderPickerStage {
+    const AppType = @typeInfo(@TypeOf(app)).pointer.child;
+    const query = provider_picker_runtime.Runtime(AppType).columnQuery(app) orelse return null;
+    return query.stage;
+}
+
 /// The `/model` column the composer text is in, as the footer draws it.
 fn modelColumnForTest(app: *RoutingFakeApp) input_completion_runtime.CompletionRuntime(RoutingFakeApp).ModelColumn {
     const Columns = struct {
@@ -11005,7 +11013,7 @@ test "B1829 T3a: Right arrow under /effort and other composer-borrowing menus ne
 
         try feedRoutingBytes(&app, "\x1b[C");
         try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
-        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, providerPickerStageForTest(&app));
     }
 }
 
@@ -11056,7 +11064,7 @@ test "B1829 T3c: Right arrow under open agents menu stays in search" {
 
     try feedRoutingBytes(&app, "\x1b[C");
     try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+    try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, providerPickerStageForTest(&app));
 }
 
 test "B1829 T4: Ctrl+C under /usage with search and pasted block clears pasted_blocks and keeps stashed draft" {
@@ -11088,13 +11096,13 @@ test "FXC-2023 T3: Left arrow under borrowed composer moves cursor instead of st
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.instances.agents_menu.open = true;
-        try app.input_runtime.textReplacementState().replace(alloc, "/provider codex ");
-        try app.input_runtime.picker.beginProviderPickerFlow(alloc, "codex", "", .method);
+        try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel ");
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.method, providerPickerStageForTest(&app));
 
         try feedRoutingBytes(&app, "\x1b[D");
-        try std.testing.expectEqualStrings("/provider codex ", app.input_runtime.edit_state.input.items);
-        try std.testing.expectEqual("/provider codex ".len - 1, app.input_runtime.edit_state.cursor);
-        try std.testing.expectEqual(picker_state.ProviderPickerStage.method, app.input_runtime.picker.provider_picker_stage);
+        try std.testing.expectEqualStrings("/provider vercel ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual("/provider vercel ".len - 1, app.input_runtime.edit_state.cursor);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.method, providerPickerStageForTest(&app));
     }
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -11621,12 +11629,12 @@ test "U4: Space under /usage keeps /model and /provider queries in search withou
         try feedRoutingBytes(&app, "/provider ");
         try std.testing.expectEqualStrings("/provider ", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.input_runtime.usage_menu.active);
-        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, providerPickerStageForTest(&app));
 
         try feedRoutingBytes(&app, "codex ");
         try std.testing.expectEqualStrings("/provider codex ", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.input_runtime.usage_menu.active);
-        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, providerPickerStageForTest(&app));
     }
     {
         var app = try RoutingFakeApp.init(alloc);
