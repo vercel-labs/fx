@@ -1716,12 +1716,13 @@ test "anthropic messages structured output is a forced tool whose input is the r
 
 test "anthropic messages error events fail the reply and a stream must reach message_stop" {
     const alloc = std.testing.allocator;
-    for ([_]struct { event: []const u8, kind: stream_provider.FailureKind }{
-        .{ .event = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", .kind = .server_error },
-        .{ .event = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Slow down\"}}", .kind = .rate_limited },
-        .{ .event = capture_unknown_model, .kind = .provider_error },
-        .{ .event = "{\"type\":\"error\"}", .kind = .provider_error },
+    for ([_]struct { name: []const u8, event: []const u8, kind: stream_provider.FailureKind }{
+        .{ .name = "an overloaded error", .event = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", .kind = .server_error },
+        .{ .name = "a rate limit error", .event = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Slow down\"}}", .kind = .rate_limited },
+        .{ .name = "an unknown model error", .event = capture_unknown_model, .kind = .provider_error },
+        .{ .name = "an error with no detail", .event = "{\"type\":\"error\"}", .kind = .provider_error },
     }) |case| for ([_]bool{ false, true }) |started| {
+        errdefer std.debug.print("failed case: {s}, started: {}\n", .{ case.name, started });
         const wire = try test_wire(alloc, if (started) &.{ test_start, test_text_start, test_text_delta, case.event, test_message_stop } else &.{case.event});
         defer alloc.free(wire);
         var result = try test_consume(alloc, wire, test_request(), null);
@@ -1729,12 +1730,13 @@ test "anthropic messages error events fail the reply and a stream must reach mes
         try std.testing.expectEqual(case.kind, result.failed.kind);
         try std.testing.expectEqualStrings(case.event, result.failed.detail.?);
     };
-    for ([_][]const []const u8{
-        &.{},
-        &.{test_start},
-        &.{ test_start, test_text_start, test_text_delta, test_stop_0, test_end_turn },
-    }) |events| {
-        const wire = try test_wire(alloc, events);
+    for ([_]struct { name: []const u8, events: []const []const u8 }{
+        .{ .name = "no events", .events = &.{} },
+        .{ .name = "only message_start", .events = &.{test_start} },
+        .{ .name = "a stop reason with no message_stop", .events = &.{ test_start, test_text_start, test_text_delta, test_stop_0, test_end_turn } },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const wire = try test_wire(alloc, case.events);
         defer alloc.free(wire);
         try std.testing.expectError(error.IncompleteStream, test_consume(alloc, wire, test_request(), null));
     }
@@ -1969,18 +1971,19 @@ test "anthropic messages ignores unknown events blocks and deltas but not mispla
     defer result.deinit(alloc);
     try std.testing.expectEqualStrings("hello", result.completed.completion.content.?);
     try std.testing.expectEqual(@as(usize, 0), result.completed.completion.tool_calls.len);
-    for ([_]struct { events: []const []const u8, failure: Error }{
-        .{ .events = &.{"not json"}, .failure = error.MalformedMessagesEvent },
-        .{ .events = &.{"{\"type\":\"ping\",\"type\":\"ping\"}"}, .failure = error.InvalidEvent },
-        .{ .events = &.{"[]"}, .failure = error.InvalidEvent },
-        .{ .events = &.{test_text_start}, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_start, test_start }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_start, test_text_delta }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_start, test_text_start, test_stop_0, test_text_delta }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_start, test_tool_start, test_text_delta }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_start, "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}" }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_start, test_end_turn, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}" }, .failure = error.InconsistentFinishReason },
+    for ([_]struct { name: []const u8, events: []const []const u8, failure: Error }{
+        .{ .name = "not JSON", .events = &.{"not json"}, .failure = error.MalformedMessagesEvent },
+        .{ .name = "a key given twice", .events = &.{"{\"type\":\"ping\",\"type\":\"ping\"}"}, .failure = error.InvalidEvent },
+        .{ .name = "a JSON array", .events = &.{"[]"}, .failure = error.InvalidEvent },
+        .{ .name = "a block before the message", .events = &.{test_text_start}, .failure = error.InvalidEvent },
+        .{ .name = "the message started twice", .events = &.{ test_start, test_start }, .failure = error.InvalidEvent },
+        .{ .name = "a delta before any block", .events = &.{ test_start, test_text_delta }, .failure = error.InvalidEvent },
+        .{ .name = "a delta after its block stopped", .events = &.{ test_start, test_text_start, test_stop_0, test_text_delta }, .failure = error.InvalidEvent },
+        .{ .name = "a text delta in a tool block", .events = &.{ test_start, test_tool_start, test_text_delta }, .failure = error.InvalidEvent },
+        .{ .name = "a block that skips an index", .events = &.{ test_start, "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}" }, .failure = error.InvalidEvent },
+        .{ .name = "a second stop reason", .events = &.{ test_start, test_end_turn, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}" }, .failure = error.InconsistentFinishReason },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const bad = try test_wire(alloc, case.events);
         defer alloc.free(bad);
         try std.testing.expectError(case.failure, test_consume(alloc, bad, test_tool_request(), null));

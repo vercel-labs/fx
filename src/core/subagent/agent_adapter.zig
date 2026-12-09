@@ -675,7 +675,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
         .resolve_command_placement = resolveCommandPlacement,
         .describe_tool_action = describeToolAction,
-        .describe_tool_action_completed = describeToolAction,
+        .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
         .execute_tool_call = executeToolCall,
@@ -1138,7 +1138,7 @@ fn describeToolAction(raw: *anyopaque, arena: Allocator, call: types.ToolCall, f
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = context.config.tool_context.tool_registry,
-        .call = call,
+        .call = try tool_runtime.withMcpToolName(context.toolContext(), arena, call),
         .workspace_root = context.config.tool_context.workspace_root,
         .display_target = file_path,
         .command_placement = call.command_placement,
@@ -1162,7 +1162,21 @@ fn resolveCommandPlacement(raw: *anyopaque, arena: Allocator, call: types.ToolCa
     return tool_admission.runCommandPlacement(context.toolContext().admissionInput(), arena, call);
 }
 
+/// A call of an MCP tool reads in an MCP call's words, as `fx ask` names
+/// it: "Used Fixture to echo".
+fn describeToolActionCompleted(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, dynamic_names: []const []const u8) ![]const u8 {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const named = try tool_runtime.withMcpToolName(context.toolContext(), arena, call);
+    if (try tool_presentation.formatMcpCallPlainAction(arena, context.config.tool_context.tool_registry, named, .completed)) |line| return line;
+    return describeToolAction(raw, arena, call, file_path, dynamic_names);
+}
+
+/// A call of an MCP tool reads in an MCP call's words, as `fx ask` names
+/// it: "Didn't use Fixture to echo · denied".
 fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, label: []const u8, dynamic_names: []const []const u8) ![]const u8 {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const named = try tool_runtime.withMcpToolName(context.toolContext(), arena, call);
+    if (try tool_presentation.formatMcpCallPlainAction(arena, context.config.tool_context.tool_registry, named, .{ .ended = label })) |line| return line;
     const action = try describeToolAction(raw, arena, call, file_path, dynamic_names);
     return arena.print("{s}: {s}", .{ label, action });
 }
@@ -1244,7 +1258,7 @@ fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     switch (emission) {
         .assistant_started => {},
-        .assistant_source => {},
+        .assistant_source, .answer_break => {},
         .assistant_rendered => |text| context.turn.appendLiveText(text),
         .assistant_restarted => |text| context.turn.appendLiveText(text),
         .operational, .turn_failure, .saved_reply => |text| context.turn.appendLiveText(text),
@@ -1277,6 +1291,7 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
                 .id = started.id.call_id,
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
+                .mcp_tool = started.mcp_tool,
             };
             const target = resolveToolActionDisplayTarget(context, arena.allocator(), call) catch null;
             const label = describeToolAction(context, arena.allocator(), call, target, &.{}) catch started.tool_name;
@@ -1815,12 +1830,6 @@ const RoutedChildForTest = struct {
         return error.TestUnexpectedResult;
     }
 
-    fn storeDisabled(raw: ?*anyopaque) bool {
-        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
-        self.store_calls += 1;
-        return false;
-    }
-
     fn storePresence(raw: ?*anyopaque) @import("../hosts/host.zig").SecretStorePresence {
         const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
         self.store_calls += 1;
@@ -2066,7 +2075,6 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
             .secret_store = .{
                 .context = &observed,
                 .backend_label = "counting store",
-                .is_disabled_fn = RoutedChildForTest.storeDisabled,
                 .presence_fn = RoutedChildForTest.storePresence,
                 .load_fn = RoutedChildForTest.storeLoad,
                 .store_fn = RoutedChildForTest.storeWrite,

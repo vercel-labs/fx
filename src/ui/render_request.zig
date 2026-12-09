@@ -92,6 +92,29 @@ pub fn markerBlinkVisible(phase: i16) bool {
     return @mod(phase + animation_padding, 2 * blink_half_period_frames) < blink_half_period_frames;
 }
 
+/// How the activity row's bullet shows in one frame. A row with a clock of
+/// its own, such as a turn's, a wait's, or a compaction's, is lit or dark on
+/// that clock. Only a row with no clock follows the animation phase.
+pub const ActivityBlink = enum {
+    lit,
+    dark,
+    /// With the frame's animation phase (`markerBlinkVisible`).
+    animation,
+
+    pub fn of(lit: bool) ActivityBlink {
+        return if (lit) .lit else .dark;
+    }
+
+    /// Whether the bullet shows at animation phase `phase`.
+    pub fn visible(self: ActivityBlink, phase: i16) bool {
+        return switch (self) {
+            .lit => true,
+            .dark => false,
+            .animation => markerBlinkVisible(phase),
+        };
+    }
+};
+
 fn nextAnimationPhase(phase: i16) i16 {
     const next = phase + 1;
     if (next > animation_max_phase) return -animation_padding;
@@ -429,6 +452,17 @@ test "marker blink is on and off for equal halves of the 40-frame cycle" {
     try std.testing.expectEqual(@as(usize, 20), on);
     try std.testing.expect(!markerBlinkVisible(31));
     try std.testing.expect(markerBlinkVisible(-8));
+}
+
+test "a bullet on a clock of its own ignores the animation phase, and only one with none follows it" {
+    var pos: i16 = -8;
+    while (pos <= 31) : (pos += 1) {
+        try std.testing.expect(ActivityBlink.lit.visible(pos));
+        try std.testing.expect(!ActivityBlink.dark.visible(pos));
+        try std.testing.expectEqual(markerBlinkVisible(pos), ActivityBlink.animation.visible(pos));
+    }
+    try std.testing.expectEqual(ActivityBlink.lit, ActivityBlink.of(true));
+    try std.testing.expectEqual(ActivityBlink.dark, ActivityBlink.of(false));
 }
 
 test "compaction revisions request footer repaint without restarting animation" {

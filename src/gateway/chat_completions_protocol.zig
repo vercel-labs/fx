@@ -1368,15 +1368,16 @@ test "chat completions replay-only input rejects missing malformed over-limit or
     const oversized = try alloc.alloc(u8, types.ProviderReplay.max_bytes + 1);
     defer alloc.free(oversized);
     @memset(oversized, ' ');
-    for ([_]struct { raw: []const u8, failure: Error }{
-        .{ .raw = "{", .failure = error.InvalidProviderState },
-        .{ .raw = "{}", .failure = error.InvalidProviderState },
-        .{ .raw = "{\"reasoning\":[],\"_tool_call_ids\":[]}", .failure = error.InvalidProviderState },
-        .{ .raw = "{\"reasoning\":\"text\",\"_tool_call_ids\":[\"missing-call\"]}", .failure = error.InvalidProviderState },
-        .{ .raw = "{\"reasoning\":\"text\",\"_tool_call_ids\":[],\"role\":\"system\"}", .failure = error.InvalidProviderState },
-        .{ .raw = "{\"reasoning_details\":[" ++ text_utils.repeat("{\"nested\":", 64) ++ "0" ++ text_utils.repeat("}", 64) ++ "],\"_tool_call_ids\":[]}", .failure = error.JsonTooDeep },
-        .{ .raw = oversized, .failure = error.ReplayTooLarge },
+    for ([_]struct { name: []const u8, raw: []const u8, failure: Error }{
+        .{ .name = "unclosed JSON", .raw = "{", .failure = error.InvalidProviderState },
+        .{ .name = "an empty object", .raw = "{}", .failure = error.InvalidProviderState },
+        .{ .name = "reasoning as a list", .raw = "{\"reasoning\":[],\"_tool_call_ids\":[]}", .failure = error.InvalidProviderState },
+        .{ .name = "a tool call id with no call", .raw = "{\"reasoning\":\"text\",\"_tool_call_ids\":[\"missing-call\"]}", .failure = error.InvalidProviderState },
+        .{ .name = "a system role", .raw = "{\"reasoning\":\"text\",\"_tool_call_ids\":[],\"role\":\"system\"}", .failure = error.InvalidProviderState },
+        .{ .name = "nesting too deep", .raw = "{\"reasoning_details\":[" ++ text_utils.repeat("{\"nested\":", 64) ++ "0" ++ text_utils.repeat("}", 64) ++ "],\"_tool_call_ids\":[]}", .failure = error.JsonTooDeep },
+        .{ .name = "over the size limit", .raw = oversized, .failure = error.ReplayTooLarge },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         request.messages = &.{.{ .role = .assistant, .provider_replay = .{
             .source = .{ .provider = provider, .model = request.model },
             .parts_json = case.raw,
@@ -1611,13 +1612,14 @@ test "chat completions progress usage can finalize in a trailer but cannot decre
     var result = try reducer.finish(false);
     defer result.deinit(alloc);
     try std.testing.expectEqual(@as(?u64, 3), result.completed.completion.usage.output_tokens);
-    for ([_]struct { usage: []const u8, failure: Error }{
-        .{ .usage = "{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}", .failure = error.ConflictingIdentity },
-        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10}", .failure = error.ConflictingIdentity },
-        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":11}", .failure = error.InvalidChunk },
-        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":-1}", .failure = error.InvalidChunk },
-        .{ .usage = "{\"prompt_tokens\":10,\"total_tokens\":9}", .failure = error.InvalidChunk },
+    for ([_]struct { name: []const u8, usage: []const u8, failure: Error }{
+        .{ .name = "a different prompt count", .usage = "{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}", .failure = error.ConflictingIdentity },
+        .{ .name = "a lower completion count", .usage = "{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10}", .failure = error.ConflictingIdentity },
+        .{ .name = "a total that misses its parts", .usage = "{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":11}", .failure = error.InvalidChunk },
+        .{ .name = "a negative completion count", .usage = "{\"prompt_tokens\":10,\"completion_tokens\":-1}", .failure = error.InvalidChunk },
+        .{ .name = "a total below the prompt", .usage = "{\"prompt_tokens\":10,\"total_tokens\":9}", .failure = error.InvalidChunk },
     }) |case| for ([_]bool{ false, true }) |final| {
+        errdefer std.debug.print("failed case: {s}, final: {}\n", .{ case.name, final });
         var invalid = try Reducer.init(alloc, test_request(), .{});
         defer invalid.deinit();
         try test_accept(&invalid, progress);
@@ -1871,25 +1873,26 @@ test "chat completions usage counts the total's tokens beyond prompt and complet
 
 test "chat completions partial usage rejects conflicts against merged observations" {
     const alloc = std.testing.allocator;
-    for ([_]struct { first: []const u8, next: []const u8, final: bool = false, failure: Error }{
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":12}", .failure = error.InvalidChunk },
-        .{ .first = "{\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":2}", .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":14}", .final = true, .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10,\"total_tokens\":13}", .next = "{\"completion_tokens\":2}", .final = true, .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}", .final = true, .failure = error.ConflictingIdentity },
-        .{ .first = "{\"prompt_tokens\":9223372036854775807}", .next = "{\"completion_tokens\":9223372036854775807,\"total_tokens\":9223372036854775807}", .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10,\"total_tokens\":13}", .next = "{\"completion_tokens\":4}", .final = true, .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"prompt_tokens\":9}", .failure = error.ConflictingIdentity },
-        .{ .first = "{\"completion_tokens\":3}", .next = "{\"completion_tokens\":2}", .failure = error.ConflictingIdentity },
-        .{ .first = "{\"total_tokens\":13}", .next = "{\"total_tokens\":12}", .failure = error.ConflictingIdentity },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"prompt_tokens\":11}", .final = true, .failure = error.ConflictingIdentity },
-        .{ .first = "{\"completion_tokens\":3}", .next = "{\"completion_tokens\":4}", .final = true, .failure = error.ConflictingIdentity },
-        .{ .first = "{\"total_tokens\":13}", .next = "{\"total_tokens\":14}", .final = true, .failure = error.ConflictingIdentity },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":-1}", .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"total_tokens\":-1}", .final = true, .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":1.5}", .final = true, .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"total_tokens\":\"13\"}", .failure = error.InvalidChunk },
+    for ([_]struct { name: []const u8, first: []const u8, next: []const u8, final: bool = false, failure: Error }{
+        .{ .name = "a total below the merged parts", .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":12}", .failure = error.InvalidChunk },
+        .{ .name = "parts that miss the merged total", .first = "{\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":2}", .failure = error.InvalidChunk },
+        .{ .name = "a final total above the merged parts", .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":14}", .final = true, .failure = error.InvalidChunk },
+        .{ .name = "a final completion that misses the merged total", .first = "{\"prompt_tokens\":10,\"total_tokens\":13}", .next = "{\"completion_tokens\":2}", .final = true, .failure = error.InvalidChunk },
+        .{ .name = "a changed final usage", .first = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}", .final = true, .failure = error.ConflictingIdentity },
+        .{ .name = "counts that overflow", .first = "{\"prompt_tokens\":9223372036854775807}", .next = "{\"completion_tokens\":9223372036854775807,\"total_tokens\":9223372036854775807}", .failure = error.InvalidChunk },
+        .{ .name = "a final completion above the merged total", .first = "{\"prompt_tokens\":10,\"total_tokens\":13}", .next = "{\"completion_tokens\":4}", .final = true, .failure = error.InvalidChunk },
+        .{ .name = "a lower prompt count", .first = "{\"prompt_tokens\":10}", .next = "{\"prompt_tokens\":9}", .failure = error.ConflictingIdentity },
+        .{ .name = "a lower completion count", .first = "{\"completion_tokens\":3}", .next = "{\"completion_tokens\":2}", .failure = error.ConflictingIdentity },
+        .{ .name = "a lower total", .first = "{\"total_tokens\":13}", .next = "{\"total_tokens\":12}", .failure = error.ConflictingIdentity },
+        .{ .name = "a changed final prompt count", .first = "{\"prompt_tokens\":10}", .next = "{\"prompt_tokens\":11}", .final = true, .failure = error.ConflictingIdentity },
+        .{ .name = "a changed final completion count", .first = "{\"completion_tokens\":3}", .next = "{\"completion_tokens\":4}", .final = true, .failure = error.ConflictingIdentity },
+        .{ .name = "a changed final total", .first = "{\"total_tokens\":13}", .next = "{\"total_tokens\":14}", .final = true, .failure = error.ConflictingIdentity },
+        .{ .name = "a negative completion count", .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":-1}", .failure = error.InvalidChunk },
+        .{ .name = "a negative final total", .first = "{\"prompt_tokens\":10}", .next = "{\"total_tokens\":-1}", .final = true, .failure = error.InvalidChunk },
+        .{ .name = "a fractional final completion count", .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":1.5}", .final = true, .failure = error.InvalidChunk },
+        .{ .name = "a total as a string", .first = "{\"prompt_tokens\":10}", .next = "{\"total_tokens\":\"13\"}", .failure = error.InvalidChunk },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         if (case.final) try test_accept(&reducer, test_stop);
@@ -2300,15 +2303,16 @@ test "chat completions accepts matching empty terminal usage choices" {
 
 test "chat completions terminal usage cannot introduce content tools or a different finish" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { delta: []const u8, reason: []const u8 }{
-        .{ .delta = "{\"content\":\"late\"}", .reason = "stop" },
-        .{ .delta = "{\"tool_calls\":[{}]}", .reason = "stop" },
-        .{ .delta = "{\"refusal\":\"blocked\"}", .reason = "stop" },
-        .{ .delta = "{\"reasoning\":\"late\"}", .reason = "stop" },
-        .{ .delta = "{\"role\":\"user\"}", .reason = "stop" },
-        .{ .delta = "{}", .reason = "tool_calls" },
+    const cases = [_]struct { name: []const u8, delta: []const u8, reason: []const u8 }{
+        .{ .name = "late content", .delta = "{\"content\":\"late\"}", .reason = "stop" },
+        .{ .name = "late tool calls", .delta = "{\"tool_calls\":[{}]}", .reason = "stop" },
+        .{ .name = "a late refusal", .delta = "{\"refusal\":\"blocked\"}", .reason = "stop" },
+        .{ .name = "late reasoning", .delta = "{\"reasoning\":\"late\"}", .reason = "stop" },
+        .{ .name = "a role change", .delta = "{\"role\":\"user\"}", .reason = "stop" },
+        .{ .name = "a different finish reason", .delta = "{}", .reason = "tool_calls" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_stop);
@@ -2422,14 +2426,15 @@ test "chat completions treats an empty legacy function_call as absent" {
 
 test "chat completions repeated terminal choices reject invalid or conflicting usage" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { usage: []const u8, seed_usage: bool = false, expected: Error = error.InvalidChunk }{
-        .{ .usage = "{\"prompt_tokens\":-1}" },
-        .{ .usage = "{\"prompt_tokens\":1.5}" },
+    const cases = [_]struct { name: []const u8, usage: []const u8, seed_usage: bool = false, expected: Error = error.InvalidChunk }{
+        .{ .name = "a negative prompt count", .usage = "{\"prompt_tokens\":-1}" },
+        .{ .name = "a fractional prompt count", .usage = "{\"prompt_tokens\":1.5}" },
         // A total below its prompt and completion.
-        .{ .usage = "{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":1}" },
-        .{ .usage = "{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}", .seed_usage = true, .expected = error.ConflictingIdentity },
+        .{ .name = "a total below its parts", .usage = "{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":1}" },
+        .{ .name = "usage that conflicts with earlier usage", .usage = "{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}", .seed_usage = true, .expected = error.ConflictingIdentity },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_stop);
@@ -2563,23 +2568,24 @@ test "chat completions terminal evidence and finish reasons are strict" {
 
 test "chat completions rejects malformed chunks contradictory identities and extra choices" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { first: ?[]const u8 = null, chunk: []const u8, failure: Error }{
-        .{ .chunk = "not JSON", .failure = error.MalformedChatCompletionsChunk },
-        .{ .chunk = "{\"choices\":[],\"choices\":[]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"error\":{\"message\":\"bad request\"}}", .failure = error.ProviderError },
-        .{ .chunk = "{\"choices\":[{\"index\":1,\"delta\":{}}]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"choices\":[{\"index\":0,\"delta\":{}},{\"index\":1,\"delta\":{}}]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"unknown\"}]}", .failure = error.InvalidFinishReason },
-        .{ .first = test_stop, .chunk = test_stop, .failure = error.InconsistentFinishReason },
-        .{ .first = test_text, .chunk = "{\"id\":\"other\",\"choices\":[]}", .failure = error.ConflictingIdentity },
-        .{ .first = test_text, .chunk = "{\"model\":\"other\",\"choices\":[]}", .failure = error.ConflictingIdentity },
-        .{ .first = test_call, .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"other\"}]}}]}", .failure = error.ConflictingIdentity },
-        .{ .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":-1}]}}]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0},{\"index\":0}]}}]}", .failure = error.ConflictingIdentity },
-        .{ .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"web_search\"}]}}]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":{}}}]}", .failure = error.InvalidChunk },
+    const cases = [_]struct { name: []const u8, first: ?[]const u8 = null, chunk: []const u8, failure: Error }{
+        .{ .name = "not JSON", .chunk = "not JSON", .failure = error.MalformedChatCompletionsChunk },
+        .{ .name = "choices twice", .chunk = "{\"choices\":[],\"choices\":[]}", .failure = error.InvalidChunk },
+        .{ .name = "an error object", .chunk = "{\"error\":{\"message\":\"bad request\"}}", .failure = error.ProviderError },
+        .{ .name = "a choice index that skips 0", .chunk = "{\"choices\":[{\"index\":1,\"delta\":{}}]}", .failure = error.InvalidChunk },
+        .{ .name = "a second choice", .chunk = "{\"choices\":[{\"index\":0,\"delta\":{}},{\"index\":1,\"delta\":{}}]}", .failure = error.InvalidChunk },
+        .{ .name = "an unknown finish reason", .chunk = "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"unknown\"}]}", .failure = error.InvalidFinishReason },
+        .{ .name = "a second finish", .first = test_stop, .chunk = test_stop, .failure = error.InconsistentFinishReason },
+        .{ .name = "a different response id", .first = test_text, .chunk = "{\"id\":\"other\",\"choices\":[]}", .failure = error.ConflictingIdentity },
+        .{ .name = "a different model", .first = test_text, .chunk = "{\"model\":\"other\",\"choices\":[]}", .failure = error.ConflictingIdentity },
+        .{ .name = "a different tool call id", .first = test_call, .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"other\"}]}}]}", .failure = error.ConflictingIdentity },
+        .{ .name = "a negative tool call index", .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":-1}]}}]}", .failure = error.InvalidChunk },
+        .{ .name = "a tool call index twice", .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0},{\"index\":0}]}}]}", .failure = error.ConflictingIdentity },
+        .{ .name = "a tool call of another type", .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"web_search\"}]}}]}", .failure = error.InvalidChunk },
+        .{ .name = "reasoning content as an object", .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":{}}}]}", .failure = error.InvalidChunk },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         if (case.first) |first| try test_accept(&reducer, first);
@@ -2635,14 +2641,15 @@ test "chat completions stream framing handles chunks trailers truncation and wir
     // A stream that ends after the finished choice completes without [DONE],
     // with the usage of any trailer that arrived whole. A [DONE] cut short
     // is dropped at EOF like any other unterminated event.
-    for ([_]struct { wire: []const u8, input_tokens: ?u64 }{
-        .{ .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\n", .input_tokens = null },
-        .{ .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n", .input_tokens = 5 },
-        .{ .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}", .input_tokens = null },
-        .{ .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]", .input_tokens = null },
-        .{ .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]\n", .input_tokens = null },
+    for ([_]struct { name: []const u8, wire: []const u8, input_tokens: ?u64 }{
+        .{ .name = "no usage trailer", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\n", .input_tokens = null },
+        .{ .name = "a whole usage trailer", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n", .input_tokens = 5 },
+        .{ .name = "a usage trailer cut short", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}", .input_tokens = null },
+        .{ .name = "a [DONE] with no newline", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]", .input_tokens = null },
+        .{ .name = "a [DONE] with one newline", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]\n", .input_tokens = null },
     }) |case| {
         for ([_]usize{ 1, 7, 1024 }) |size| {
+            errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ case.name, size });
             const buffer = try alloc.alloc(u8, size);
             defer alloc.free(buffer);
             var fixed = std.Io.Reader.fixed(case.wire);
@@ -2656,15 +2663,16 @@ test "chat completions stream framing handles chunks trailers truncation and wir
     }
     // A stream that ends before any finish_reason is still cut off, including
     // one whose finish event never got its blank line.
-    for ([_][]const u8{
-        "",
-        "data: [DONE]\n\n",
-        "data: " ++ test_text ++ "\n\n",
-        "data: " ++ test_text ++ "\n\ndata: [DONE]",
-        "data: " ++ test_text ++ "\n\ndata: " ++ test_stop,
-        "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n",
-    }) |truncated| {
-        var source = std.Io.Reader.fixed(truncated);
+    for ([_]struct { name: []const u8, wire: []const u8 }{
+        .{ .name = "no bytes", .wire = "" },
+        .{ .name = "only [DONE]", .wire = "data: [DONE]\n\n" },
+        .{ .name = "text with no finish", .wire = "data: " ++ test_text ++ "\n\n" },
+        .{ .name = "text and a [DONE] with no finish", .wire = "data: " ++ test_text ++ "\n\ndata: [DONE]" },
+        .{ .name = "a finish event with no line end", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop },
+        .{ .name = "a finish event with no blank line", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n" },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var source = std.Io.Reader.fixed(case.wire);
         try std.testing.expectError(error.IncompleteStream, consume_stream(alloc, &source, test_request(), .{}, null, &cancelled, null));
     }
     {
@@ -2823,14 +2831,15 @@ test "chat completions streams that end after the finished choice keep every fin
         defer result.deinit(alloc);
         try std.testing.expectEqual(types.ProviderFinishReason.length, result.completed.completion.finish_reason.?);
     }
-    for ([_]struct { wire: []const u8, failure: Error }{
+    for ([_]struct { name: []const u8, wire: []const u8, failure: Error }{
         // A call delivered without its finish never runs.
-        .{ .wire = "data: " ++ test_call ++ "\n\n", .failure = error.IncompleteStream },
-        .{ .wire = "data: " ++ test_call ++ "\n\ndata: " ++ test_tools_finish, .failure = error.IncompleteStream },
-        .{ .wire = "data: " ++ test_text ++ "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n", .failure = error.ContentFiltered },
-        .{ .wire = "data: " ++ test_call ++ "\n\ndata: " ++ test_stop ++ "\n\n", .failure = error.InconsistentFinishReason },
-        .{ .wire = "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"no\"},\"finish_reason\":\"stop\"}]}\n\n", .failure = error.Refused },
+        .{ .name = "a call with no finish", .wire = "data: " ++ test_call ++ "\n\n", .failure = error.IncompleteStream },
+        .{ .name = "a call whose tools finish has no blank line", .wire = "data: " ++ test_call ++ "\n\ndata: " ++ test_tools_finish, .failure = error.IncompleteStream },
+        .{ .name = "a content filter finish", .wire = "data: " ++ test_text ++ "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n", .failure = error.ContentFiltered },
+        .{ .name = "a call with a stop finish", .wire = "data: " ++ test_call ++ "\n\ndata: " ++ test_stop ++ "\n\n", .failure = error.InconsistentFinishReason },
+        .{ .name = "a refusal", .wire = "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"no\"},\"finish_reason\":\"stop\"}]}\n\n", .failure = error.Refused },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var source = std.Io.Reader.fixed(case.wire);
         try std.testing.expectError(case.failure, consume_stream(alloc, &source, test_tool_request(), .{}, null, &cancelled, null));
     }
@@ -2990,12 +2999,13 @@ test "chat completions reply model reaches the completion as a bounded, safe ser
 
 test "chat completions empty models keep identity validation" {
     const alloc = std.testing.allocator;
-    for ([_]struct { chunk: []const u8, failure: Error }{
-        .{ .chunk = "{\"model\":7,\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"id\":\"\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"model\":\"" ++ text_utils.repeat("m", configured_provider.max_model_bytes + 1) ++ "\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.IdentityTooLarge },
-        .{ .chunk = "{\"model\":\"other\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.ConflictingIdentity },
+    for ([_]struct { name: []const u8, chunk: []const u8, failure: Error }{
+        .{ .name = "a model that is not a string", .chunk = "{\"model\":7,\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.InvalidChunk },
+        .{ .name = "an empty id and model", .chunk = "{\"id\":\"\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.InvalidChunk },
+        .{ .name = "a model past the size limit", .chunk = "{\"model\":\"" ++ text_utils.repeat("m", configured_provider.max_model_bytes + 1) ++ "\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.IdentityTooLarge },
+        .{ .name = "another model", .chunk = "{\"model\":\"other\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.ConflictingIdentity },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
@@ -3056,17 +3066,18 @@ test "chat completions model bounds and serializer ignore external cancellation 
 
 test "chat completions missing tool fields sparse indexes and invalid identities fail closed" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { delta: []const u8, failure: Error, at_finish: bool = false }{
-        .{ .delta = "{\"index\":0,\"id\":\"x\",\"function\":{\"arguments\":\"{}\"}}", .failure = error.InvalidToolName, .at_finish = true },
-        .{ .delta = "{\"index\":0,\"id\":\"x\",\"function\":{\"name\":\"read file\",\"arguments\":\"{}\"}}", .failure = error.InvalidToolName, .at_finish = true },
+    const cases = [_]struct { name: []const u8, delta: []const u8, failure: Error, at_finish: bool = false }{
+        .{ .name = "a call with no name", .delta = "{\"index\":0,\"id\":\"x\",\"function\":{\"arguments\":\"{}\"}}", .failure = error.InvalidToolName, .at_finish = true },
+        .{ .name = "a name with a space", .delta = "{\"index\":0,\"id\":\"x\",\"function\":{\"name\":\"read file\",\"arguments\":\"{}\"}}", .failure = error.InvalidToolName, .at_finish = true },
         // The skipped index 0 is a call with no name.
-        .{ .delta = "{\"index\":1,\"id\":\"x\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}", .failure = error.InvalidToolName, .at_finish = true },
-        .{ .delta = "{\"index\":0,\"id\":7}", .failure = error.InvalidChunk },
-        .{ .delta = "{\"index\":0,\"function\":{\"name\":3}}", .failure = error.InvalidChunk },
-        .{ .delta = "{\"index\":0,\"function\":{\"arguments\":{}}}", .failure = error.InvalidChunk },
-        .{ .delta = "{\"index\":999999999}", .failure = error.TooManyTools },
+        .{ .name = "a skipped call index", .delta = "{\"index\":1,\"id\":\"x\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}", .failure = error.InvalidToolName, .at_finish = true },
+        .{ .name = "an id as a number", .delta = "{\"index\":0,\"id\":7}", .failure = error.InvalidChunk },
+        .{ .name = "a name as a number", .delta = "{\"index\":0,\"function\":{\"name\":3}}", .failure = error.InvalidChunk },
+        .{ .name = "arguments as an object", .delta = "{\"index\":0,\"function\":{\"arguments\":{}}}", .failure = error.InvalidChunk },
+        .{ .name = "a call index past the limit", .delta = "{\"index\":999999999}", .failure = error.TooManyTools },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         const chunk = try std.mem.concat(alloc, u8, &.{ "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[", case.delta, "]}}]}" });

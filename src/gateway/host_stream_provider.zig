@@ -948,6 +948,7 @@ test "a host GET waits for its status and body while pulsing, then closes" {
 test "a host GET stops on cancellation, on a failed status and at its deadline" {
     const io = std.testing.io;
     const Case = struct {
+        name: []const u8,
         host: ScriptedGet,
         cancelled_before: bool = false,
         cancel_on_pulse: bool = false,
@@ -955,13 +956,14 @@ test "a host GET stops on cancellation, on a failed status and at its deadline" 
         expected: anyerror,
     };
     const cases = [_]Case{
-        .{ .host = .{}, .cancelled_before = true, .expected = error.Cancelled },
-        .{ .host = .{ .pending_statuses = 1 }, .cancel_on_pulse = true, .expected = error.Cancelled },
-        .{ .host = .{ .status_result = -1 }, .expected = error.HostStreamFailed },
-        .{ .host = .{ .status_result = -2 }, .expected = error.Cancelled },
-        .{ .host = .{ .pending_statuses = 1 }, .expired = true, .expected = error.Timeout },
+        .{ .name = "cancelled before the request", .host = .{}, .cancelled_before = true, .expected = error.Cancelled },
+        .{ .name = "cancelled while it waits", .host = .{ .pending_statuses = 1 }, .cancel_on_pulse = true, .expected = error.Cancelled },
+        .{ .name = "a failed status", .host = .{ .status_result = -1 }, .expected = error.HostStreamFailed },
+        .{ .name = "a status the host cancelled", .host = .{ .status_result = -2 }, .expected = error.Cancelled },
+        .{ .name = "past its deadline", .host = .{ .pending_statuses = 1 }, .expired = true, .expected = error.Timeout },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var host = case.host;
         var cancel_flag = std.atomic.Value(bool).init(case.cancelled_before);
         var pulses: CountingPulse = .{ .cancel_flag = if (case.cancel_on_pulse) &cancel_flag else null };
@@ -1238,14 +1240,15 @@ test "a host's Retry-After and status reach the failure, and a host without one 
             self.admitted += 1;
         }
     };
-    const cases = [_]struct { retry_after: i32, callback: bool, expected: ?u64 }{
-        .{ .retry_after = 7, .callback = true, .expected = 7 },
-        .{ .retry_after = 0, .callback = true, .expected = 0 },
-        .{ .retry_after = std.math.maxInt(i32), .callback = true, .expected = std.math.maxInt(i32) },
-        .{ .retry_after = -1, .callback = true, .expected = null },
-        .{ .retry_after = 7, .callback = false, .expected = null },
+    const cases = [_]struct { name: []const u8, retry_after: i32, callback: bool, expected: ?u64 }{
+        .{ .name = "a wait of 7 seconds", .retry_after = 7, .callback = true, .expected = 7 },
+        .{ .name = "a wait of 0 seconds", .retry_after = 0, .callback = true, .expected = 0 },
+        .{ .name = "the largest wait", .retry_after = std.math.maxInt(i32), .callback = true, .expected = std.math.maxInt(i32) },
+        .{ .name = "a negative wait", .retry_after = -1, .callback = true, .expected = null },
+        .{ .name = "a host with no Retry-After callback", .retry_after = 7, .callback = false, .expected = null },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var fake: FakeTransport = .{ .retry_after = case.retry_after };
         var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
             .context = &fake,

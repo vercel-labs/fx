@@ -29,7 +29,17 @@ const query_cases = [_]QueryCase{
     .{ .name = "punctuation", .query = "api-route" },
     .{ .name = "unicode", .query = "ärf" },
     .{ .name = "unicode-fold", .query = "Klv" },
+    .{ .name = "empty", .query = "" },
 };
+
+/// The picker's recent paths: the last indexed paths, so the lookup walks the
+/// whole index, and one path the index lacks, so it never stops early.
+fn recentPaths(candidates: []const file_index.Candidate, out: *[file_index.max_recent_paths][]const u8) []const []const u8 {
+    const listed: usize = @min(candidates.len, out.len - 1);
+    for (out[0..listed], candidates[candidates.len - listed ..]) |*path, candidate| path.* = candidate.path;
+    out[listed] = "missing/recent-file.zig";
+    return out[0 .. listed + 1];
+}
 
 const subsystems = [_][]const u8{
     "apps",    "packages",  "libs",       "services",
@@ -131,7 +141,13 @@ fn generateInventory(alloc: std.mem.Allocator, path_count: usize) !GeneratedInve
         const path = paths.next() orelse return error.GeneratedCandidateCountMismatch;
         candidate.* = .{ .path = path, .kind = candidateKind(candidate_index) };
     }
+    // A workspace root's index lists its paths in bytewise order.
+    std.mem.sort(file_index.Candidate, candidates, {}, candidatePathLessThan);
     return .{ .storage = storage, .candidates = candidates };
+}
+
+fn candidatePathLessThan(_: void, left: file_index.Candidate, right: file_index.Candidate) bool {
+    return std.mem.order(u8, left.path, right.path) == .lt;
 }
 
 fn nowNs(io: std.Io) i128 {
@@ -201,6 +217,10 @@ pub fn main(init: std.process.Init) !void {
     try out.flush();
     if (index.count() != path_count) return error.GeneratedCandidateCountMismatch;
 
+    var recent_storage: [file_index.max_recent_paths][]const u8 = undefined;
+    const recent = recentPaths(inventory.candidates, &recent_storage);
+    try out.print("recent paths:     {d}\n", .{recent.len});
+
     const span_capacity = try std.math.mul(usize, picker_cap, file_index.max_path_len);
     const span_storage = try alloc.alloc(file_index.MatchSpan, span_capacity);
     defer alloc.free(span_storage);
@@ -223,14 +243,14 @@ pub fn main(init: std.process.Init) !void {
 
         for (0..8) |_| {
             var results: [picker_cap]file_index.SearchResult = undefined;
-            _ = try index.searchTyped(query_case.query, &results, span_storage);
+            _ = try index.searchAtRevision(index.readableRevision(), query_case.query, recent, &results, span_storage);
         }
 
         var last_hits: usize = 0;
         for (timing_slice) |*elapsed| {
             var results: [picker_cap]file_index.SearchResult = undefined;
             const started = nowNs(init.io);
-            last_hits = try index.searchTyped(query_case.query, &results, span_storage);
+            last_hits = try index.searchAtRevision(index.readableRevision(), query_case.query, recent, &results, span_storage);
             elapsed.* = @intCast(nowNs(init.io) - started);
             try all_timings.append(alloc, elapsed.*);
             checksum +%= last_hits;

@@ -27,6 +27,7 @@ const session_codec = @import("../core/session/session_codec.zig");
 const session_display_metadata = @import("../core/session/session_display_metadata.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
+const resume_folder = @import("../core/session/resume_folder.zig");
 const session_sink = @import("../core/session/session_sink.zig");
 const session_store_paths = @import("../core/session/session_store_paths.zig");
 const session_runtime = @import("../core/session/session.zig");
@@ -512,6 +513,14 @@ fn startV2Session(
     // its log keeps the settings' pair with `fx acp`'s flags over it
     // (`nativeRunSources`).
     const run_sources = nativeRunSources(state);
+    // A `--provider` the settings name no model for is not kept in the log
+    // (`session_codec.runChoices`).
+    const durable_provider_model: ?[]u8 = if (state.cfg.provider_override) |provider|
+        server.settingsModelFor(state, alloc, provider) catch |err|
+            if (config_runtime.modelNotSelectedMessage(err) != null) null else return err
+    else
+        null;
+    defer if (durable_provider_model) |model| alloc.free(model);
     const seed_preferences = (session_codec.DurableSessionPreferences{
         .provider = state.seed_provider,
         .model = state.seed_model,
@@ -521,7 +530,7 @@ fn startV2Session(
     }).withRunChoices(session_codec.runChoices(.{
         .provider = .{ .value = state.provider, .source = run_sources.provider },
         .model = .{ .value = state.selected_model, .source = run_sources.model },
-        .durable_provider_model = if (state.cfg.provider_override) |provider| server.settingsModelFor(state, provider) catch null else null,
+        .durable_provider_model = durable_provider_model,
     }));
     const sink = session_sink.SessionSink.createLog(alloc, v2_store, workspace_root, .acp, .{
         .preferences = seed_preferences,
@@ -666,9 +675,14 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
             .message = "Subscription models are unavailable in this WASM runtime",
         });
     }
+    const resume_model = server.resumeModel(state, alloc, saved.preferences) catch |err| {
+        const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
+    };
+    defer if (resume_model) |model| alloc.free(model);
     // The process's provider and model apply to the run, over the pair the
     // session saved, as on every host.
-    const run_pair = session_codec.resumedRunPair(.{ .provider = saved.preferences.provider, .model = saved.preferences.model }, .{
+    const run_pair = session_codec.resumedRunPair(.{ .provider = saved.preferences.provider, .model = resume_model orelse saved.preferences.model }, .{
         .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
         .model = if (state.process_model_override) state.selected_model else null,
     });
@@ -805,8 +819,26 @@ fn handleRestoreSession(
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
     };
 
+    // A saved session whose client folder is gone opens in the folder `fx
+    // acp` started in, not one another session bound, and the client is
+    // told; `session/new` still refuses (D112).
+    var gone_cwd: ?[]const u8 = null;
     var workspace = workspace_binding.prepare(state, alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.CwdMissing => missing: {
+            gone_cwd = requestCwd(parsed.value) orelse return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = workspace_binding.prepareErrorMessage(err),
+            });
+            debug_trace.logf("acp", "event=restore_cwd_missing bytes={d}", .{gone_cwd.?.len});
+            break :missing workspace_binding.prepareLaunchFolder(state, alloc) catch |launch_err| switch (launch_err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.invalid_params,
+                    .message = workspace_binding.prepareErrorMessage(launch_err),
+                }),
+            };
+        },
         else => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = workspace_binding.prepareErrorMessage(err),
@@ -875,7 +907,7 @@ fn handleRestoreSession(
     const paged = kind.replaysHistory() and parsed.value == .object and (acp_types.fxMetaBool(parsed.value.object, "historyPages") orelse false);
     if (state.active_session) |*active| {
         if (sameSessionId(active.session_id, session_id)) {
-            return reloadActiveSession(state, alloc, msg, kind, paged, &mcp_configs, session_host, &session_host_owned, observer_hooks);
+            return reloadActiveSession(state, alloc, msg, kind, paged, &mcp_configs, session_host, &session_host_owned, observer_hooks, gone_cwd);
         }
     }
 
@@ -898,8 +930,14 @@ fn handleRestoreSession(
         // then close a log that never opened.
         // One try of the writer lock, so a session open in another fx is
         // busy at once; `resumeSessionWithoutWaiting` says why that is safe.
-        sink = session_sink.SessionSink.openLog(alloc, v2_store, session_id, workspace_root, .acp) catch |err|
+        sink = session_sink.SessionSink.openLog(alloc, v2_store, session_id, workspace_root, .acp) catch |err| {
+            // A session that is not saved is refused for its cwd, as before.
+            if (gone_cwd != null and namesNoSavedSession(err)) return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = workspace_binding.prepareErrorMessage(error.CwdMissing),
+            });
             return handleLoadFailure(state, alloc, msg, session_id, err);
+        };
         v2_resumed = sink.durableState(alloc, workspace_root) catch |err|
             return handleLoadFailure(state, alloc, msg, session_id, err);
     }
@@ -908,22 +946,17 @@ fn handleRestoreSession(
     const sid_copy = try alloc.dupe(u8, durable.id);
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
-    // A session saved with no model (`session_codec.no_model`) keeps its
-    // provider and takes the model a new session takes for it: a flag or
-    // FX_MODEL, else the settings' model for it, else the not-selected
-    // refusal, before the session loads.
-    const saved_model = if (!state.process_model_override and !state.process_provider_override and session_codec.isNoModel(durable.preferences.model))
-        server.settingsModelFor(state, durable.preferences.provider) catch |missing| {
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_request,
-                .message = config_runtime.modelNotSelectedMessage(missing).?,
-            });
-        }
-    else
-        durable.preferences.model;
+    // A session saved with no model keeps its provider and takes the model a
+    // new session takes for it, else the not-selected refusal, before the
+    // session loads.
+    const resume_model = server.resumeModel(state, alloc, durable.preferences) catch |err| {
+        const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
+    };
+    defer if (resume_model) |model| alloc.free(model);
     // The process's provider and model apply to the run, over the pair the
     // session saved, as on every host.
-    const run_pair = session_codec.resumedRunPair(.{ .provider = durable.preferences.provider, .model = saved_model }, .{
+    const run_pair = session_codec.resumedRunPair(.{ .provider = durable.preferences.provider, .model = resume_model orelse durable.preferences.model }, .{
         .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
         .model = if (state.process_model_override) state.selected_model else null,
     });
@@ -1003,6 +1036,7 @@ fn handleRestoreSession(
     session_rt_owned = false;
     session_host_owned = false;
     const pages = try sendLoadHistory(state, alloc, session_id, kind, paged);
+    sendGoneCwdNotice(state, alloc, session_id, gone_cwd);
     // A paged load finds the owed reports once its newest page is out.
     if (paged) server.postOwedReports(state);
     prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
@@ -1200,6 +1234,7 @@ fn reloadActiveSession(
     session_host: ?*mcp_host.Host,
     session_host_owned: *bool,
     observer_hooks: ?libfx_hooks.Config,
+    gone_cwd: ?[]const u8,
 ) !void {
     const active = &state.active_session.?;
     const session_id = active.session_id;
@@ -1243,6 +1278,7 @@ fn reloadActiveSession(
     const owed_later = paged and state.subagent_host == null;
     if (state.subagent_host == null) server.enableSubagentHostResuming(state, if (owed_later) .later else .now);
     const pages = try sendLoadHistory(state, alloc, session_id, kind, paged);
+    sendGoneCwdNotice(state, alloc, session_id, gone_cwd);
     if (owed_later) server.postOwedReports(state);
     prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
     try notifyPendingAcceptedInputs(state, alloc, session_id);
@@ -1265,6 +1301,46 @@ fn sendLoadHistory(state: *server.ServerState, alloc: Allocator, session_id: []c
     defer sources.deinit(alloc);
     try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
     return null;
+}
+
+/// The `cwd` the request names; `workspace_binding.prepare` checked that it
+/// is a string.
+fn requestCwd(params: std.json.Value) ?[]const u8 {
+    if (params != .object) return null;
+    const cwd = params.object.get("cwd") orelse return null;
+    return if (cwd == .string) cwd.string else null;
+}
+
+/// Whether the open failed because no session is saved under the id, which
+/// a restore whose `cwd` names no folder refuses for its `cwd`, as before.
+/// The store's id check fails an id no session can have with
+/// `InvalidArgument`.
+fn namesNoSavedSession(err: anyerror) bool {
+    return err == error.SessionNotFound or err == error.InvalidSessionId or err == error.InvalidArgument;
+}
+
+test "a restore whose cwd names no folder opens only a saved session (D112)" {
+    try std.testing.expect(namesNoSavedSession(error.SessionNotFound));
+    try std.testing.expect(namesNoSavedSession(error.InvalidSessionId));
+    try std.testing.expect(namesNoSavedSession(error.InvalidArgument));
+    try std.testing.expect(!namesNoSavedSession(error.SessionBusy));
+    try std.testing.expect(!namesNoSavedSession(error.InvalidSessionFormat));
+}
+
+/// The client's `cwd` named no folder, so the session opened in the folder
+/// `fx acp` started in (D112). The client reads it after the replay, as an
+/// agent message, on the channel of the other restore notices.
+fn sendGoneCwdNotice(state: *server.ServerState, alloc: Allocator, session_id: []const u8, gone_cwd: ?[]const u8) void {
+    const cwd = gone_cwd orelse return;
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    resume_folder.writeGone(&line.writer, cwd, state.launch_workspace_root) catch |err| {
+        debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+        return;
+    };
+    sendAgentHistoryChunk(state, alloc, session_id, line.written()) catch |err| {
+        debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+    };
 }
 
 /// Sets the hook config of the active session under the lock its subagents
@@ -1796,8 +1872,9 @@ fn sendActiveHistoryUpdates(
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
 ) !void {
     const active = &state.active_session.?;
-    // Every saved turn, not only those in memory.
-    if (active.sink.keeps(.turns)) {
+    // Every saved turn, not only those in memory. A journal folds its events
+    // into memory when it opens, so memory holds its whole history.
+    if (active.sink.keeps(.saved_history)) {
         const Visitor = struct {
             state: *server.ServerState,
             alloc: Allocator,
@@ -2079,9 +2156,9 @@ pub fn planToolCallFrame(
     // MCP identity comes from the live catalog, or from the identity recorded
     // when the session made the call; it is never guessed from the exposed
     // name.
-    const mcp_identity = if (registry.lookup(shown.name) == null)
-        (if (session_host) |h| try h.catalog.toolIdentity(arena, shown.name) else null) orelse
-            if (identities) |record| try record.lookup(arena, shown.name) else null
+    const mcp_identity = if (try tool_call_presentation.mcpTarget(registry, arena, shown)) |target|
+        (if (session_host) |h| try h.catalog.toolIdentity(arena, target) else null) orelse
+            if (identities) |record| try record.lookup(arena, target) else null
     else
         null;
     const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
@@ -2297,8 +2374,8 @@ fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 
 }
 
 /// Reports pending accepted prompts on load/resume through `agent_message_chunk`
-/// (same channel as `interruptedTurnNotice` and `ConversionNotice`), then marks
-/// them withdrawn so they are never sent to the model or re-reported.
+/// (same channel as `interruptedTurnNotice`), then marks them withdrawn so they
+/// are never sent to the model or re-reported.
 fn notifyPendingAcceptedInputs(
     state: *server.ServerState,
     alloc: Allocator,
@@ -4697,6 +4774,59 @@ test "libfx/new rejects a session id that is not header and path safe" {
     }
     const long = "{\"sessionId\":\"" ++ text_utils.repeat("a", 256) ++ "\"}";
     try std.testing.expectError(error.InvalidSessionId, requestedLibfxSessionId(alloc, long));
+}
+
+test "a load of the active journaled libfx session replays the history its journal folded in" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-new.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    defer state.deinit();
+    state.cfg.allow_acp_mcp = false;
+
+    var new_msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "libfx/new",
+        .params_raw = "{\"sessionId\":\"journal-reload\"}",
+    };
+    try handleNewLibfxSession(&state, arena, &new_msg);
+    const active = &state.active_session.?;
+    try active.sink.openJournalForTest(arena, active.session_id, prompt_handler.journalWire(&state), false);
+    try active.session_rt.appendAssistantHistoryTurn(arena, "journaled question", "journaled answer");
+
+    var load_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-load.jsonl", .{ .read = true });
+    defer load_capture.close(io_mod.getIo());
+    state.writer = .{ .stdout = load_capture };
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"journal-reload\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&state, arena, &load_msg);
+    try load_capture.sync(io_mod.getIo());
+
+    var read_load = try tmp.dir.openFile(io_mod.getIo(), "acp-load.jsonl", .{});
+    defer read_load.close(io_mod.getIo());
+    const load_out = try io_mod.readFileToEnd(alloc, &read_load, 64 * 1024);
+    defer alloc.free(load_out);
+    try std.testing.expect(std.mem.find(u8, load_out, "\"error\"") == null);
+    try std.testing.expect(std.mem.find(u8, load_out, "journaled question") != null);
+    try std.testing.expect(std.mem.find(u8, load_out, "journaled answer") != null);
 }
 
 test "eb03: formatPendingInputsNotice formats singular and plural notices with prompt texts" {

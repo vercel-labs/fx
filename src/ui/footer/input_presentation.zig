@@ -444,18 +444,12 @@ fn authPickerInteractionHint(view: auth_runtime.PickerView, width: u16) ?[]const
     if (!view.active or view.include_skip) return null;
 
     if (view.stage == .api_key and view.api_key_inline) {
-        const key_variants = if (view.api_key_target == .google) blk: {
-            const full_hint = if (std.mem.eql(u8, view.api_key_backend_label, "macOS Keychain"))
-                "enter saves     esc cancels     macOS Keychain"
-            else
-                "enter saves     esc cancels     profile file";
-            break :blk [_][]const u8{
-                full_hint,
-                "enter saves  esc cancels",
-                "enter  esc",
-            };
-        } else [_][]const u8{
-            "enter saves     esc cancels     " ++ credentials.stored_key_backend_label,
+        const full_hint = if (std.mem.eql(u8, view.api_key_backend_label, credentials.keychain_backend_label))
+            "enter saves     esc cancels     macOS Keychain"
+        else
+            "enter saves     esc cancels     profile file";
+        const key_variants = [_][]const u8{
+            full_hint,
             "enter saves  esc cancels",
             "enter  esc",
         };
@@ -608,6 +602,8 @@ pub fn composeHintRow(
         ctx.gate_status
     else if (ctx.hook_status.len > 0)
         ctx.hook_status
+    else if (ctx.trace_status.len > 0)
+        ctx.trace_status
     else
         ctx.mcp_status;
     var indicated_buf: [max_status_line_len + 192]u8 = undefined;
@@ -840,19 +836,28 @@ fn widestFittingHint(variants: []const []const u8, width: u16) []const u8 {
     return variants[variants.len - 1];
 }
 
+/// `models_open`: the model list under the Model row is open, and Tab
+/// changes its provider tab.
 pub fn composeSettingsMenuHintRow(
     alloc: Allocator,
     width: u16,
     ctrl_c_pending: bool,
+    models_open: bool,
 ) !std.ArrayList(u8) {
-    const variants = [_][]const u8{
+    const variants: []const []const u8 = if (models_open) &.{
+        "↑↓ navigate     tab provider     ←→ change     esc close",
+        "↑↓ navigate  tab provider  ←→ change  esc close",
+        "↑↓ move  tab provider  ←→ change  esc",
+        "tab provider  ←→ change  esc",
+        "tab ←→ esc",
+    } else &.{
         "↑↓ navigate     tab category     ←→ change     esc close",
         "↑↓ navigate  tab category  ←→ change  esc close",
         "↑↓ move  tab category  ←→ change  esc",
         "tab category  ←→ change  esc",
         "tab ←→ esc",
     };
-    return composeVariantHintRow(alloc, width, ctrl_c_pending, &variants);
+    return composeVariantHintRow(alloc, width, ctrl_c_pending, variants);
 }
 
 pub fn composeCompactCommandMenuHintRow(
@@ -2297,21 +2302,23 @@ test "compose hint row drops the subagent count before it cuts a long model name
     }
 }
 
-test "compose hint row joins the subagent count to hook statuses and without an agent label" {
+test "compose hint row joins the subagent count to hook and trace statuses and without an agent label" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
     ctx.working_note = "1 subagent working";
     var right_buf: [256]u8 = undefined;
 
-    const statuses = [_]struct { gate: []const u8, hook: []const u8, shown: []const u8 }{
+    const statuses = [_]struct { gate: []const u8, hook: []const u8, trace: []const u8 = "", shown: []const u8 }{
         .{ .gate = "Checking hooks for the model change… Esc twice stops it", .hook = "", .shown = "Checking hooks for the model change… Esc twice stops it · 1 subagent working" },
-        .{ .gate = "", .hook = "Running /hook test… Esc twice stops it", .shown = "Running /hook test… Esc twice stops it · 1 subagent working" },
+        .{ .gate = "", .hook = "Running /hook test… Esc twice stops it", .trace = "Preparing trace…", .shown = "Running /hook test… Esc twice stops it · 1 subagent working" },
+        .{ .gate = "", .hook = "", .trace = "Preparing trace…", .shown = "Preparing trace… · 1 subagent working" },
         .{ .gate = "", .hook = "", .shown = "1 subagent working" },
     };
     for (statuses) |status| {
         ctx.gate_status = status.gate;
         ctx.hook_status = status.hook;
+        ctx.trace_status = status.trace;
         var row = try composeHintRow(std.testing.allocator, false, ctx, 200);
         defer row.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings(status.shown, hintRowRightText(row.items, &right_buf));
@@ -2320,6 +2327,7 @@ test "compose hint row joins the subagent count to hook statuses and without an 
     // With no agent label, the count still gives way first on a short row.
     ctx.gate_status = "";
     ctx.hook_status = "";
+    ctx.trace_status = "";
     ctx.upgrade_status = "update ready: ctrl+g to reload";
     var wide = try composeHintRow(std.testing.allocator, false, ctx, 120);
     defer wide.deinit(std.testing.allocator);

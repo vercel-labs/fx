@@ -43,12 +43,17 @@ def summarize(values):
     }
 
 
+# How long `ps` may take to list the processes (RULES.md R2.3).
+PS_TIMEOUT_SECONDS = 10
+
+
 def owner_pids_for(fx_home):
     # The owner runs as `fx --fx-internal-mcp-owner <fx_home>` and takes no later
     # argument, so its command line ends with the flag and the whole path. The path
     # can hold spaces.
     marker = f"--fx-internal-mcp-owner {os.fsdecode(fx_home)}"
-    ps = subprocess.run(["ps", "-ww", "-eo", "pid=,args="], capture_output=True, text=True)
+    # A ps that hangs raises TimeoutExpired: "no owner" would end a wait early.
+    ps = subprocess.run(["ps", "-ww", "-eo", "pid=,args="], capture_output=True, text=True, timeout=PS_TIMEOUT_SECONDS)
     if ps.returncode != 0:
         return []
     pids = []

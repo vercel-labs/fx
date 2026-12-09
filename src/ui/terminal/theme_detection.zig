@@ -10,6 +10,10 @@ const theme_protocol = @import("theme_protocol.zig");
 pub const Detection = struct {
     light: bool,
     rgb: ?theme_protocol.Rgb,
+    /// Whether the terminal's answer or `COLORFGBG` gave `light`. False for
+    /// a pin and for dark guessed when nothing said, which fx keeps from the
+    /// programs its agent starts.
+    known: bool = false,
 };
 
 pub const TerminalBackground = theme_protocol.Background;
@@ -29,10 +33,12 @@ pub fn detectTheme(_: std.mem.Allocator, terminal_state: *const shell_runtime.Te
 
     // One probe derives both light/dark and the RGB used for bar shading.
     if (queryTerminalBackground(terminal_state)) |info| {
-        return .{ .light = info.light, .rgb = info.rgb };
+        return .{ .light = info.light, .rgb = info.rgb, .known = true };
     }
 
-    return .{ .light = terminal_env.colorFgBgLightFromEnv() orelse false, .rgb = null };
+    if (terminal_env.colorFgBgLightFromEnv()) |light| return .{ .light = light, .rgb = null, .known = true };
+    // Nothing says, so fx shows dark colors, a guess it keeps to itself.
+    return .{ .light = false, .rgb = null };
 }
 
 /// Terminals answer queries in order, so the device attributes fence after
