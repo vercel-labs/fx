@@ -4662,7 +4662,7 @@ test "admission returns out of memory for a shell call in every mode and never a
         .{ .id = "shell-run-no-command", .name = "shell", .arguments_json = "{\"action\":\"run\"}" },
     };
     for (calls) |call| {
-        for ([_]?*const sandbox_policy.Policy{ null, policy }) |sandbox| {
+        for ([_]?*sandbox_policy.Policy{ null, policy }) |sandbox| {
             for ([_]Input{ bare, answered }) |template| {
                 var input = template;
                 input.sandbox_policy = sandbox;
@@ -4688,7 +4688,7 @@ test "admission returns out of memory for a shell call in every mode and never a
     const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
     const clean_ls: ToolCall = .{ .id = "shell-run-clean", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls\",\"profile\":\"clean\"}" };
     const clean_git: ToolCall = .{ .id = "shell-run-clean-git", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\"}" };
-    for ([_]?*const sandbox_policy.Policy{ null, policy }) |sandbox| {
+    for ([_]?*sandbox_policy.Policy{ null, policy }) |sandbox| {
         for ([_]Input{ bare, answered }) |template| {
             var input = template;
             input.sandbox_policy = sandbox;

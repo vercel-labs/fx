@@ -290,7 +290,7 @@ test "formatDisplayRoot shortens the home prefix on whole path segments only" {
 
     try testing.expectEqualStrings("~/code/app", try formatDisplayRoot(arena, "/Users/example/code/app", "/Users/example"));
     try testing.expectEqualStrings("~", try formatDisplayRoot(arena, "/Users/example", "/Users/example"));
-    try testing.expectEqualStrings("/Users/example2/app", try formatDisplayRoot(arena, "/Users/example2/app", "/Users/example"));
+    try testing.expectEqualStrings("/tmp/example2/app", try formatDisplayRoot(arena, "/tmp/example2/app", "/tmp/example"));
     try testing.expectEqualStrings("/tmp/work", try formatDisplayRoot(arena, "/tmp/work", "/Users/example"));
     try testing.expectEqualStrings("/Users/example/app", try formatDisplayRoot(arena, "/Users/example/app", ""));
 }
