@@ -118,6 +118,10 @@ fn keyNarrower(arena: std.mem.Allocator, key: []const u8, a: ?[]const u8, b: ?[]
     // The hook switch and the settings' hooks: no side's alone, and actions wait for the person.
     if (std.mem.eql(u8, key, "experimental") or std.mem.eql(u8, key, "hooks")) return .{ .value = null, .blocks = true };
     if (isDestinationKey(key)) return .{ .value = null, .holds_requests = true };
+    // Taking rejected servers out approves them where every project server is approved: both sides' rejections stay.
+    if (std.mem.eql(u8, key, "disabledMcpjsonServers")) {
+        if (try narrows.listUnion(arena, a, b)) |both| return .{ .value = both };
+    }
     if (std.mem.eql(u8, key, "permission")) {
         const both = (try narrows.rulesStrictest(arena, a, b)) orelse return .{ .value = null, .blocks = true };
         return .{ .value = both };
@@ -281,6 +285,29 @@ test "two settings files that send prompts to different places hold every reques
     const themed = file("{\"theme\":\"light\",\"provider\":\"local\",\"providers\":{\"local\":{\"base_url\":\"http://127.0.0.1:1/v1\"}}}");
     try testing.expect(!(try narrower(arena, .settings, &local, &themed)).holds_requests);
     try testing.expect(!(try narrower(arena, .settings, &local, &local)).holds_requests);
+}
+
+test "rejected MCP servers of either side stay rejected, so approving every project server never brings one back" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const record_file = file("{\"enableAllProjectMcpServers\":true,\"disabledMcpjsonServers\":[\"evil\"]}");
+    const disk = file("{\"enableAllProjectMcpServers\":true,\"disabledMcpjsonServers\":[\"other\"]}");
+    const none = file("{\"enableAllProjectMcpServers\":true}");
+    const in_workspace = file("{\"enableAllProjectMcpServers\":true,\"workspaces\":{\"/w\":{\"disabledMcpjsonServers\":[\"evil\"]}}}");
+    for ([_][2][]const Entry{ .{ &record_file, &disk }, .{ &disk, &record_file }, .{ &record_file, &none }, .{ &none, &record_file } }) |pair| {
+        const result = try narrower(arena, .settings, pair[0], pair[1]);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.entries[0].bytes, .{});
+        var has_evil = false;
+        for (parsed.object.get("disabledMcpjsonServers").?.array.items) |name| has_evil = has_evil or std.mem.eql(u8, name.string, "evil");
+        try testing.expect(has_evil);
+    }
+    const both = try narrower(arena, .settings, &record_file, &disk);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, both.entries[0].bytes, .{});
+    try testing.expectEqual(@as(usize, 2), parsed.object.get("disabledMcpjsonServers").?.array.items.len);
+    // A workspace's own rejections stay where they apply too.
+    const scoped = try narrower(arena, .settings, &in_workspace, &none);
+    try testing.expectEqualStrings("evil", (try workspaceValue(arena, scoped.entries[0].bytes, "disabledMcpjsonServers")).?.array.items[0].string);
 }
 
 fn workspaceValue(arena: std.mem.Allocator, bytes: []const u8, key: []const u8) !?std.json.Value {

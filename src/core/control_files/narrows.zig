@@ -187,6 +187,27 @@ pub fn modeIsAsk(arena: std.mem.Allocator, text: []const u8) bool {
 }
 
 /// Whether every element of the array `small` is also in the array `big`.
+/// Every element of the JSON lists `a` and `b`, once each, in order of first sight, as canonical JSON. A side that is
+/// absent or not a list adds nothing; null when neither is a list.
+pub fn listUnion(arena: std.mem.Allocator, a_text: ?[]const u8, b_text: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
+    var out = std.json.Array.init(arena);
+    var seen: std.ArrayList([]const u8) = .empty;
+    var any = false;
+    for ([_]?[]const u8{ a_text, b_text }) |maybe| {
+        const list = parse(arena, maybe orelse continue) orelse continue;
+        if (list != .array) continue;
+        any = true;
+        for (list.array.items) |element| {
+            const text = try keys.canonical(arena, element);
+            if (containsString(seen.items, text)) continue;
+            try seen.append(arena, text);
+            try out.append(element);
+        }
+    }
+    if (!any) return null;
+    return try keys.canonical(arena, .{ .array = out });
+}
+
 fn isSubset(arena: std.mem.Allocator, small: Value, big: Value) std.mem.Allocator.Error!bool {
     if (small != .array or big != .array) return false;
     for (small.array.items) |element| {
