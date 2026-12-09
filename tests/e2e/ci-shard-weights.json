@@ -86,6 +86,7 @@
   { "file": "tui-slash-extra.test.ts", "weight": 16 },
   { "file": "tui-slash-menu.test.ts", "weight": 169 },
   { "file": "tui-startup.test.ts", "weight": 55 },
+  { "file": "tui-slow-terminal.test.ts", "weight": 5 },
   { "file": "tui-status-session.test.ts", "weight": 75 },
   { "file": "tui-terminal-tool.test.ts", "weight": 59 },
   { "file": "tui-tool-story.test.ts", "weight": 96 },
