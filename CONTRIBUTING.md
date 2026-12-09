@@ -80,6 +80,8 @@ bun test cli.test.ts
 
 Zig unit tests sit in `test` blocks inside the source file they cover, and `zig build test` runs all of them. CI checks formatting with `zig fmt --check src/`. The end-to-end tests run the binary at `zig-out/bin/fx`, so build before you run them. Run only the end-to-end files that cover your change, because CI runs the whole suite on every push. The `tui-*` files drive fx inside tmux.
 
+To compare fx builds on a coding task, use the [DeepSWE benchmark runner](benchmarks/deepswe/README.md). Its default smoke test makes no live model requests.
+
 ### Add an end-to-end test file
 
 Every root `tests/e2e/*.test.ts` file needs an entry in the first three files below, and in the last two only when it branches on the platform. CI fails when a required entry is missing or stale:
