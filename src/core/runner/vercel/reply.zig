@@ -11,21 +11,51 @@ const Allocator = std.mem.Allocator;
 
 pub const ParseError = Allocator.Error || error{BadReply};
 
-/// A reply parser: it decodes `bytes` on `scratch` and copies every value it returns onto
-/// `arena`, which owns the result.
+/// A reply parser: it decodes and checks `bytes` on `scratch`, and its result may point into
+/// `scratch`. It never sees the caller's arena, so a field it decoded before a later field
+/// failed its check cannot reach memory that is given back unwiped.
 pub fn Parse(comptime T: type) type {
-    return fn (arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError!T;
+    return fn (scratch: Allocator, bytes: []const u8) ParseError!T;
 }
 
-/// Runs `parse` with a scratch arena that is wiped before it gives its blocks back. A decoded
-/// reply can hold the sent token that its bytes only quote escaped, such as in a field fx skips
-/// or one that fails its check, and the caller's arena gives its blocks back as they are
-/// (R4.8). The result is on `arena` and holds nothing of the scratch arena.
+/// Runs `parse` with a scratch arena that is wiped before it gives its blocks back, then copies
+/// its result onto `arena`. A decoded reply can hold the sent token that its bytes only quote
+/// escaped, such as in a field fx skips or one that fails its check, and the caller's arena gives
+/// its blocks back as they are (R4.8). Only a result that passed every check is copied, so a
+/// refused reply leaves nothing on `arena`. The result holds nothing of the scratch arena.
 pub fn parseWiped(comptime T: type, arena: Allocator, bytes: []const u8, comptime parse: Parse(T)) ParseError!T {
     var wiping: secret.Wiping = .init(arena);
     var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer scratch.deinit();
-    return parse(arena, scratch.allocator(), bytes);
+    return copyOut(T, arena, try parse(scratch.allocator(), bytes));
+}
+
+/// A copy of `value` on `arena`, with every slice in it copied too. A `Problem` names its field by
+/// fixed text in our code, so it stays as it is and outlives `arena`.
+fn copyOut(comptime T: type, arena: Allocator, value: T) Allocator.Error!T {
+    if (T == Problem) return value;
+    switch (@typeInfo(T)) {
+        .bool, .int, .@"enum", .void => return value,
+        .optional => |info| return if (value) |inner| try copyOut(info.child, arena, inner) else null,
+        .pointer => |info| {
+            if (info.size != .slice or info.sentinel_ptr != null) @compileError("a parsed reply holds slices only, not " ++ @typeName(T));
+            if (info.child == u8) return arena.dupe(u8, value);
+            const copy = try arena.alloc(info.child, value.len);
+            for (copy, value) |*to, from| to.* = try copyOut(info.child, arena, from);
+            return copy;
+        },
+        .@"struct" => |info| {
+            var copy: T = undefined;
+            inline for (info.field_names, info.field_types) |name, Field| {
+                @field(copy, name) = try copyOut(Field, arena, @field(value, name));
+            }
+            return copy;
+        },
+        .@"union" => switch (value) {
+            inline else => |payload, tag| return @unionInit(T, @tagName(tag), try copyOut(@TypeOf(payload), arena, payload)),
+        },
+        else => @compileError("a parsed reply holds no " ++ @typeName(T)),
+    }
 }
 
 /// The JSON value of `bytes`, on `arena`. A Vercel reply is parsed on the scratch arena of

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -535,6 +535,54 @@ describe("tool schema A/B helpers", () => {
     }
     expect(readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name))).toEqual([]);
   });
+});
+
+describe("killPort", () => {
+  // The deep review of #5042, FOLLOW-UP 1: the lsof that a task's cleanup
+  // ran through `sh -c` had no deadline, and a failed lsof read as no
+  // process. Each case runs killPort in its own Bun with a fake lsof first
+  // on PATH, since a child that Bun starts without an env does not see a
+  // change to process.env.
+  test("ends what lsof names, reads lsof's exit 1 as nothing, and fails on a run that says nothing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-kill-port-"));
+    const target = Bun.spawn(["sleep", "30"]);
+    const bodies: Record<string, string> = {
+      found: `echo ${target.pid}`,
+      nothing: "exit 1",
+      "exit-2": "exit 2",
+      killed: "kill -9 $$",
+      sleeps: "exec sleep 5",
+      "exits-1-on-term": "sleep 5 & trap 'kill $!; exit 1' TERM; wait $!",
+    };
+    const script = join(dir, "run.ts");
+    writeFileSync(script, [
+      `import { killPort } from ${JSON.stringify(join(import.meta.dir, "tool-schema-ab.ts"))};`,
+      "try { killPort(4242, 300); console.log(\"returned\"); } catch (error) { console.log(`threw: ${(error as Error).message}`); }",
+    ].join("\n"));
+    try {
+      const runs = Object.entries(bodies).map(async ([name, body]) => {
+        const bin = join(dir, name);
+        mkdirSync(bin);
+        writeFileSync(join(bin, "lsof"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+        const child = Bun.spawn([process.execPath, script], { env: { PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` }, stdout: "pipe", stderr: "pipe" });
+        const [out] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+        return [name, out.trim()] as const;
+      });
+      expect(Object.fromEntries(await Promise.all(runs))).toEqual({
+        found: "returned",
+        nothing: "returned",
+        "exit-2": "threw: lsof -ti tcp:4242 failed: exit status 2",
+        killed: "threw: lsof -ti tcp:4242 did not answer: ended by SIGKILL",
+        sleeps: "threw: lsof -ti tcp:4242 did not answer: ETIMEDOUT",
+        "exits-1-on-term": "threw: lsof -ti tcp:4242 did not answer: ETIMEDOUT",
+      });
+      await target.exited;
+      expect(target.signalCode).toBe("SIGTERM");
+    } finally {
+      target.kill("SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe("monitor probes", () => {

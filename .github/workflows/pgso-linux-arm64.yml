@@ -1,6 +1,7 @@
 name: Linux arm64 PGSO candidate
 
-# This runs every night on main, and the stable release always runs it.
+# The release dry run runs this every night on main, and the stable release
+# always runs it.
 # Pull requests do not run it: dispatch this workflow on a branch to qualify a
 # change. The release runs every PGSO workflow in one run, so each
 # artifact name starts with pgso-linux-arm64 to keep the platforms apart.
@@ -27,8 +28,6 @@ on:
   # Pull requests do not run this qualification: it takes over an hour, and
   # every stable release runs it. A pull request that changes the PGSO
   # pipeline runs it with `gh workflow run pgso-linux-arm64.yml --ref <branch>`.
-  schedule:
-    - cron: "13 5 * * *"
 
 # A called workflow evaluates this group with its caller's github context, so
 # github.workflow keeps the Release workflow's call apart from a manual

@@ -3092,6 +3092,46 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
+    "FX_MODEL runs in every instance of an --instances 2 --provider launch, while each session keeps the provider's settings model",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-env-model-")));
+      try {
+        const requests: Array<{ body: string; headers: Headers }> = [];
+        const settings = { model: "openai/gpt-5" };
+        await withHost(echoMarker, {
+          args: "--instances 2 --provider gateway",
+          env: { FX_MODEL: "other/model" },
+          models: PREFERENCE_MODELS,
+          requests,
+          reuse: { home, workspace },
+          settings,
+        }, async ({ session }) => {
+          await promptMarker(session, "ENV_FIRST");
+          await switchAgent(session, "next");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "ENV_SECOND");
+        });
+        expect(preferencesOf(requests, "ENV_FIRST")?.model).toBe("other/model");
+        expect(preferencesOf(requests, "ENV_SECOND")?.model).toBe("other/model");
+        const second = sessionHolding(home, "DONE_ENV_SECOND")!;
+        const after: Array<{ body: string; headers: Headers }> = [];
+        await withHost(echoMarker, { args: `--resume ${second}`, env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: after, reuse: { home, workspace }, settings }, async ({ session }) => {
+          await session.waitForPane((pane) => pane.includes("DONE_ENV_SECOND"), 30_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "ENV_RESUMED");
+        });
+        expect(preferencesOf(after, "ENV_RESUMED")?.model).toBe("openai/gpt-5");
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "/launch <profile> uses the profile's model unless the process chose one",
     async () => {
       for (const [fxModel, expected] of [[undefined, "profile/model"], ["openai/gpt-5", "openai/gpt-5"]] as const) {

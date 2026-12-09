@@ -217,6 +217,66 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("validate", payload["stage"])
         self.assertFalse(payload["eligible"])
 
+    def test_a_failure_the_manifest_cannot_record_stays_the_one_raised(self) -> None:
+        # The #5081 gate: when recorder.fail could not write the evidence
+        # manifest, that write's error took the place of the real one. Now
+        # the real error, a KeyboardInterrupt or a SystemExit too, is raised
+        # with the failed write as a note.
+        import os
+        import re
+
+        from scripts.pgso import qualify
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+        real_write = qualify.write_text_replacing
+
+        def refused_failed_record(path, text, what):
+            if '"status": "failed"' in text:
+                raise PgsoError(f"could not write {what}: {path}: Permission denied")
+            real_write(path, text, what)
+
+        for name, error in (("PgsoError", PgsoError("wrong LLVM version")), ("KeyboardInterrupt", KeyboardInterrupt()), ("SystemExit", SystemExit(3))):
+            with self.subTest(case=name):
+                output = self.root / f"output-{name}"
+                arguments = parse_args(self.required_arguments()[:-1] + [str(output)])
+                discover = mock.patch("scripts.pgso.__main__.Toolchain.discover", side_effect=error)
+                with mock.patch.object(qualify, "write_text_replacing", refused_failed_record), discover:
+                    with self.assertRaises(type(error)) as raised:
+                        run_command(arguments)
+                self.assertIs(error, raised.exception)
+                self.assertEqual(
+                    [f"the evidence manifest could not record this failure: could not write evidence manifest: {output.resolve() / 'manifest.json'}: Permission denied"],
+                    raised.exception.__notes__,
+                )
+                if name == "SystemExit":
+                    self.assertEqual(3, raised.exception.code)
+        output = self.root / "output-locked"
+        arguments = parse_args(self.required_arguments()[:-1] + [str(output)])
+
+        def lock_then_fail(*_args):
+            os.chmod(output, 0o555)
+            raise PgsoError("wrong LLVM version")
+
+        try:
+            with mock.patch("scripts.pgso.__main__.Toolchain.discover", side_effect=lock_then_fail), self.assertRaises(PgsoError) as raised:
+                run_command(arguments)
+            locked = mode_holds(lambda: (output / "probe").write_text(""))
+        finally:
+            os.chmod(output, 0o755)
+        # The deep review of #5147: only this part needs a real folder at 555,
+        # so only it is left out when this user can write there (root), and
+        # the cases above stay reported as run.
+        if locked:
+            with self.subTest(case="a folder at 555"):
+                self.assertEqual("wrong LLVM version", str(raised.exception))
+                [note] = raised.exception.__notes__
+                self.assertRegex(
+                    note,
+                    rf"^the evidence manifest could not record this failure: could not write evidence manifest: {re.escape(str(output.resolve()))}/\.manifest\.json\.[0-9a-f]+\.tmp: Permission denied$",
+                )
+                # The manifest still says what it said before the failure.
+                self.assertEqual("running", json.loads((output / "manifest.json").read_text())["status"])
+
     def run_all_command(self, around=contextlib.nullcontext):
         """Runs the `all` command with every build step faked, inside
         `around()`. Returns the arguments, the manifest, the arguments the

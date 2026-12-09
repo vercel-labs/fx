@@ -132,6 +132,16 @@ pub const State = struct {
         state.* = undefined;
     }
 
+    /// Keeps the open inputs `from` folded, which moves them out of it
+    /// (D114).
+    pub fn takeOpenInputs(state: *State, gpa: std.mem.Allocator, from: *State) void {
+        state.open_inputs.deinit(gpa);
+        state.open_inputs = from.open_inputs;
+        from.open_inputs = .empty;
+        state.inputs_known = from.inputs_known;
+        state.last_input_id = from.last_input_id;
+    }
+
     /// Stops keeping the open inputs: readers scan the log for them.
     pub fn forgetOpenInputs(state: *State, gpa: std.mem.Allocator) void {
         state.open_inputs.clearAndFree(gpa);
@@ -507,7 +517,8 @@ pub fn encodeState(gpa: std.mem.Allocator, out: *std.ArrayList(u8), state: *cons
     try out.appendSlice(gpa, ",\"compaction_offset\":");
     try printOptional(gpa, out, state.compaction_offset);
     // Only a state that knows its open inputs writes them; a snapshot without
-    // them tells the reader to scan.
+    // them tells the reader to scan. One whose fold gave up on them says so,
+    // so an open does not count them again from the lines before it (D114).
     if (state.inputs_known) {
         try out.print(gpa, ",\"open_inputs\":{{\"last_id\":{d},\"open\":[", .{state.last_input_id});
         for (state.open_inputs.items, 0..) |input, i| {
@@ -515,7 +526,7 @@ pub fn encodeState(gpa: std.mem.Allocator, out: *std.ArrayList(u8), state: *cons
             try out.print(gpa, "[{d},{d},{d}]", .{ input.id, input.seq, input.offset });
         }
         try out.appendSlice(gpa, "]}");
-    }
+    } else try out.appendSlice(gpa, ",\"open_inputs_unknown\":true");
     try out.append(gpa, '}');
 }
 
@@ -530,8 +541,10 @@ fn printOptional(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: ?u64) e
 
 /// A snapshot's state, and whether the snapshot counted the turns that
 /// continue earlier ones. One an older fx wrote did not, and its
-/// `continued` reads 0 until the caller counts them (D111).
-pub const DecodedState = struct { state: State, counts_continued: bool };
+/// `continued` reads 0 until the caller counts them (D111). Without open
+/// inputs, `inputs_unknown` says the fold that wrote it gave up on them, so
+/// counting them from the lines before it gives no more (D114).
+pub const DecodedState = struct { state: State, counts_continued: bool, inputs_unknown: bool = false };
 
 /// Rebuilds a State from a snapshot's `state` object, and says whether the
 /// snapshot held `continued`. `arena` holds only parsing scratch; the result
@@ -566,6 +579,7 @@ pub fn decodeSnapshotState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw
             try state.open_inputs.append(gpa, .{ .id = values[0], .seq = values[1], .offset = values[2] });
         }
     } else state.inputs_known = false;
+    const inputs_unknown = !state.inputs_known and (try f.opt(bool, "open_inputs_unknown") orelse false);
     for (try schema.rawElements(arena, try f.rawReq("children"))) |raw_child| {
         const c = try schema.Fields.parseObject(arena, raw_child);
         const id = try gpa.dupe(u8, try c.req([]const u8, "id"));
@@ -591,7 +605,7 @@ pub fn decodeSnapshotState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw
     const ended = std.math.add(u64, state.committed, state.interrupted) catch return error.BadBody;
     if (state.continued > ended) return error.BadBody;
     if (state.last_turn > schema.max_turn) return error.BadBody;
-    return .{ .state = state, .counts_continued = continued != null };
+    return .{ .state = state, .counts_continued = continued != null, .inputs_unknown = inputs_unknown };
 }
 
 // ---------------------------------------------------------------------------
@@ -1121,19 +1135,52 @@ test "the open inputs a resumed state keeps are a scan of the whole log, or unkn
     try testing.expect(known_resumes > 100);
 }
 
+test "a snapshot whose fold gave up on its open inputs reads, to an fx that does not know that field, as one without them (D114)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var state: State = .{};
+    defer state.deinit(testing.allocator);
+    try apply(testing.allocator, &state, 0, .{ .seq = 2, .offset = 120, .body = .{ .input_accepted = .{ .id = 2, .text = "a" } } });
+    try apply(testing.allocator, &state, 0, .{ .seq = 3, .offset = 190, .body = .{ .input_withdrawn = .{ .id = 9 } } });
+    try testing.expect(!state.inputs_known);
+    var out: std.ArrayList(u8) = .empty;
+    try encodeState(arena.allocator(), &out, &state);
+    const marked = try decodeSnapshotState(testing.allocator, arena.allocator(), out.items);
+    var with_field = marked.state;
+    defer with_field.deinit(testing.allocator);
+    try testing.expect(marked.inputs_unknown);
+    // What an fx before the field reads: the same object without it.
+    const older_text = try std.mem.replaceOwned(u8, arena.allocator(), out.items, ",\"open_inputs_unknown\":true", "");
+    try testing.expect(older_text.len < out.items.len);
+    const older = try decodeSnapshotState(testing.allocator, arena.allocator(), older_text);
+    var without_field = older.state;
+    defer without_field.deinit(testing.allocator);
+    try testing.expect(!older.inputs_unknown);
+    try testing.expect(with_field.eql(&without_field));
+}
+
 test "a snapshot without open inputs, as an older fx wrote it, decodes to a state that doesn't know them" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const old = "{\"open_turn\":null,\"last_turn\":1,\"committed\":1,\"interrupted\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}";
-    var decoded = (try decodeSnapshotState(testing.allocator, arena.allocator(), old)).state;
+    const older = try decodeSnapshotState(testing.allocator, arena.allocator(), old);
+    var decoded = older.state;
     defer decoded.deinit(testing.allocator);
     try testing.expect(!decoded.inputs_known);
-    // It stays unknown through new accepts, and a snapshot of it says so again.
+    // Nothing in it says a fold gave up on them, so an open counts them (D114).
+    try testing.expect(!older.inputs_unknown);
+    // It stays unknown through new accepts, and a snapshot of it says so again,
+    // as one this fx gave up on (D114).
     try apply(testing.allocator, &decoded, 0, .{ .seq = 9, .offset = 900, .body = .{ .input_accepted = .{ .id = 9, .text = "later" } } });
     try testing.expect(!decoded.inputs_known);
     var out: std.ArrayList(u8) = .empty;
     try encodeState(arena.allocator(), &out, &decoded);
-    try testing.expect(std.mem.find(u8, out.items, "open_inputs") == null);
+    try testing.expect(std.mem.find(u8, out.items, "\"open_inputs\":") == null);
+    try testing.expect(std.mem.find(u8, out.items, ",\"open_inputs_unknown\":true") != null);
+    const again = try decodeSnapshotState(testing.allocator, arena.allocator(), out.items);
+    var unknown = again.state;
+    defer unknown.deinit(testing.allocator);
+    try testing.expect(!unknown.inputs_known and again.inputs_unknown);
 
     var state: State = .{};
     defer state.deinit(testing.allocator);
