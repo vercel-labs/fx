@@ -496,14 +496,27 @@ pub fn prepareCredential(
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
 ) CredentialPreparationError!?credentials.Credential {
-    var resolution = credentials.resolveForProvider(
+    return prepareCredentialRead(alloc, provider, preferred, credentials.resolveForProvider(
         alloc,
         transport,
         secret_store,
         .refresh_if_needed,
         provider,
         preferred,
-    ) catch |err| failure: {
+    ));
+}
+
+/// `prepareCredential` for what a read in `.refresh_if_needed` mode gave,
+/// such as one made beside the caller (`startup_credential_read`), so a read
+/// that ended with an error gets the same errors. Takes the credential; the
+/// caller owns the result.
+pub fn prepareCredentialRead(
+    alloc: Allocator,
+    provider: model_provider.ProviderId,
+    preferred: ?credentials.Source,
+    read: anyerror!credentials.Resolution,
+) CredentialPreparationError!?credentials.Credential {
+    var resolution = read catch |err| failure: {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.Cancelled) return error.Cancelled;
         if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) {
@@ -1554,11 +1567,26 @@ const KeptSignOutRetryTask = struct {
     }
 };
 
-/// The launch credential lookup an interactive session resolves after its
-/// first frame instead of before it.
+/// The launch credential lookup a run makes beside its start instead of
+/// before it: the terminal after its first frame, `fx acp` and `fx ask`
+/// while they start (`startup_credential_read`).
 pub const StartupCredentialRequest = struct {
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
+    mode: credentials.LoadMode = .stored,
+
+    /// Whether this lookup is the one a caller that reads `provider`'s
+    /// credential with `preferred` in `mode` would make, compared as
+    /// `credentials.resolveForProvider` reads `preferred`.
+    pub fn answers(
+        self: StartupCredentialRequest,
+        provider: model_provider.ProviderId,
+        preferred: ?credentials.Source,
+        mode: credentials.LoadMode,
+    ) bool {
+        return self.provider.same_authority(provider) and self.mode == mode and
+            std.meta.eql(credentials.effectivePreferred(self.provider, self.preferred), credentials.effectivePreferred(provider, preferred));
+    }
 };
 
 pub const StartupCredentialOutcome = union(enum) {

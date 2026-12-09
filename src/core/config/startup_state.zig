@@ -15,6 +15,7 @@ const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const host = @import("../hosts/host.zig");
 const native_keychain = @import("../hosts/native_keychain.zig");
+const oauth_session = @import("../auth/oauth_session.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_provider = @import("model_provider.zig");
 const model_capabilities = @import("model_capabilities.zig");
@@ -36,8 +37,9 @@ pub const StartupState = struct {
     workspace_root: []u8 = &.{},
     workspace_access: workspace_access.WorkspaceAccess = .{},
     credential: ?credentials.Credential = null,
-    /// Set instead of `credential` when the interactive launch leaves a
-    /// Keychain-backed credential to be resolved after the first frame.
+    /// Set instead of `credential` when the launch leaves a Keychain-backed
+    /// credential for the caller to read beside its start: the terminal
+    /// after its first frame, `fx acp` and `fx ask` while they start.
     deferred_credential: ?auth_runtime.StartupCredentialRequest = null,
     credential_load_failure: ?credentials.LoadFailure = null,
     /// What the credential read that set `credential` and its statuses was
@@ -467,6 +469,25 @@ pub fn loadStartupStateForRunWithOverrides(
     return loadStartupStateWithKeychainRead(alloc, transport, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .refresh_if_needed, provider_override, model_override, .blocking, settings_overrides);
 }
 
+/// `loadStartupStateForRunWithOverrides` for a run that reads a credential
+/// the macOS Keychain holds beside its start (`startup_credential_read`), as
+/// `fx acp` and `fx ask` do: such a credential is left in
+/// `deferred_credential`.
+pub fn loadStartupStateLeavingKeychainRead(
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    secret_store: host.SecretStore,
+    default_model: []const u8,
+    default_agent_step_limit: usize,
+    auth_mode: credentials.AuthMode,
+    provider_override: ?model_provider.ProviderId,
+    model_override: ?[]const u8,
+    settings_overrides: []const config_runtime.SettingOverride,
+) !StartupState {
+    const workspace_root = try io_mod.realpathAlloc(alloc, ".");
+    return loadStartupStateWithKeychainRead(alloc, transport, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .refresh_if_needed, provider_override, model_override, .deferred, settings_overrides);
+}
+
 pub fn loadStartupStateWithoutCredentials(alloc: Allocator, default_model: []const u8, default_agent_step_limit: usize) !StartupState {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
     return loadStartupStateFromOwnedWorkspace(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, workspace_root, default_model, default_agent_step_limit, .local, null, null, null, null);
@@ -670,6 +691,18 @@ const CredentialRead = struct {
 /// startup or left in `StartupState.deferred_credential` for the caller.
 const KeychainRead = enum { blocking, deferred };
 
+/// The system and the `FX_DISABLE_KEYCHAIN` value that decide whether the
+/// launch can read the macOS Keychain. A test's fake fx login Keychain
+/// (`oauth_session.FakeOAuthKeychain`) stands in for it on any system.
+const KeychainRule = struct { os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8 };
+
+fn keychainRule() KeychainRule {
+    if (comptime builtin.is_test) {
+        if (oauth_session.testKeychainInstalled()) return .{ .os_tag = .macos, .disable_switch = null };
+    }
+    return .{ .os_tag = builtin.target.os.tag, .disable_switch = io_mod.getenv("FX_DISABLE_KEYCHAIN") };
+}
+
 /// Reading the Keychain spawns a helper process that dominates launch time,
 /// so only lookups that can reach it are worth resolving after the first
 /// frame. An environment credential wins precedence without touching the
@@ -823,9 +856,10 @@ fn loadStartupStateWithKeychainRead(
     state.credential_source_preference = settings.credential_source;
     if (auth_mode == .local and !state.model_requests_blocked) {
         if (credential_mode) |mode| defer_or_resolve: {
-            if (keychain_read == .deferred and mode == .stored and keychainReadDeferrable(
-                builtin.target.os.tag,
-                io_mod.getenv("FX_DISABLE_KEYCHAIN"),
+            const rule = keychainRule();
+            if (keychain_read == .deferred and keychainReadDeferrable(
+                rule.os_tag,
+                rule.disable_switch,
                 state.provider,
                 settings.credential_source,
                 envCredentialPresent(secret_store),
@@ -833,6 +867,7 @@ fn loadStartupStateWithKeychainRead(
                 state.deferred_credential = .{
                     .provider = state.provider,
                     .preferred = settings.credential_source,
+                    .mode = mode,
                 };
                 break :defer_or_resolve;
             }
@@ -1736,6 +1771,32 @@ test "interactive launch leaves a Keychain credential unresolved for the caller"
     defer state.deinit(alloc);
     try std.testing.expect(state.deferred_credential == null);
     try std.testing.expectEqual(credentials.FxLoginReadStatus.absent, state.fx_login_status);
+}
+
+test "a run that reads its credential beside its start leaves a Keychain fx login to that read" {
+    const alloc = std.testing.allocator;
+    var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json) };
+    defer keychain.deinit();
+    keychain.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+
+    var state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try io_mod.realpathAlloc(alloc, home.home), "default/model", 25, .local, null, .refresh_if_needed, null, null, .deferred, &.{});
+    defer state.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), keychain.load_calls);
+    try std.testing.expect(state.credential == null);
+    try std.testing.expect(state.credential_read == null);
+    const request = state.deferred_credential orelse return error.TestExpectedDeferredCredential;
+    try std.testing.expect(request.answers(.gateway, null, .refresh_if_needed));
+
+    // Startup that reads at once reads the Keychain once, as before.
+    var blocking = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try io_mod.realpathAlloc(alloc, home.home), "default/model", 25, .local, null, .refresh_if_needed, null, null, .blocking, &.{});
+    defer blocking.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+    try std.testing.expect(blocking.deferred_credential == null);
+    try std.testing.expectEqualStrings("keychain-access", blocking.credential.?.token);
 }
 
 fn writeFixtureFile(dir: std.Io.Dir, sub_path: []const u8, text: []const u8) !void {

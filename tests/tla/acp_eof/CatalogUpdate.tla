@@ -1,7 +1,10 @@
 ---------------------------- MODULE CatalogUpdate ----------------------------
 (***************************************************************************)
 (* A chat opens while the model catalog's first load, started at          *)
-(* `initialize`, may still run (src/acp/catalog_update.zig). The client    *)
+(* `initialize`, may still run (src/acp/catalog_update.zig). While         *)
+(* `initialize` leaves the launch credential to its Keychain read, the     *)
+(* first request starts the load before it is handled                     *)
+(* (src/acp/server.zig settleStartupCredential). The client                *)
 (* sends a setup request (`session/new`, `session/load` or               *)
 (* `session/resume`), may send a prompt, may cancel it with              *)
 (* `session/cancel`, and may close its input. The load may end with the    *)
