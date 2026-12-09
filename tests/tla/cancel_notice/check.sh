@@ -8,7 +8,9 @@
 # first leaves the cancel unsaid. mutant-no-memory.cfg forgets that a row
 # already showed the cancel and writes the turn's line too.
 # mutant-line-now.cfg writes the line at the settle while the turn's rows
-# still come.
+# still come. race-unknown-turn.cfg lets the notice name no turn, as when the
+# cancel key read the turn after the worker had ended it, and the settle
+# takes that for a turn whose end is on the screen.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
@@ -22,4 +24,5 @@ CancelNotice design -
 CancelNotice current ShownAfterEnd
 CancelNotice mutant-no-memory NoDoubleNotice
 CancelNotice mutant-line-now LineLast
+CancelNotice race-unknown-turn LineLast
 EOT

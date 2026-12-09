@@ -13618,6 +13618,11 @@ pub const TranscriptRuntime = struct {
         if (try self.presentActiveToolCancellation(alloc)) return;
         const state = &self.notebook.lifecycle_state;
         if (state.cancelShown(turn_id)) return;
+        // A cancel that names no turn cannot tell whether the turn's end is
+        // still to come, so it writes no line rather than one above the
+        // turn's later rows (`tests/tla/cancel_notice/CancelNotice.tla`
+        // LineLast, race-unknown-turn.cfg).
+        if (turn_id == 0) return;
         if (state.shouldApplyTurnFinished(turn_id)) {
             state.markTurnCancellationPresented(turn_id);
             return;

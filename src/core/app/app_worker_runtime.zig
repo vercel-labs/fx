@@ -6887,6 +6887,59 @@ test "a cancel kept while its row runs says Cancelled on the row once" {
     try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
 }
 
+test "a cancel kept before its turn ends shows no line until the turn's end" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 0), try app.cancelNoticeCount());
+    try app.endTurn();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a second settle after the line it wrote writes no second line" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.endTurn();
+    try app.keepCancel();
+    app.main_agent.cancel_notice = .{ .turn_id = RowsNoticeApp.turn_id, .shown_on = .tool_rows };
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a second settle after the line the turn's end wrote writes no second line" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.keepCancel();
+    try app.endTurn();
+    app.main_agent.cancel_notice = .{ .turn_id = RowsNoticeApp.turn_id, .shown_on = .tool_rows };
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a cancel kept after the turn's end closed its running row says Cancelled once" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endTurn();
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a settle that names no turn writes no line above the turn's later rows" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.shell.finishToolCancelling(app.alloc, &app.metrics, 0);
+    try std.testing.expectEqual(@as(usize, 0), try app.cancelNoticeCount());
+}
+
 test "clearing or replacing a deferred presentation in the pacer does not drop or touch the worker commit gate" {
     const alloc = std.testing.allocator;
     var app: GateApp = .{ .alloc = alloc };
