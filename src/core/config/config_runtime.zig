@@ -2061,8 +2061,13 @@ fn readOptionalUserSettingsFile(alloc: Allocator, paths: Paths) !?[]u8 {
             .oversized => error.StreamTooLong,
         };
     }
-    if (paths.user_settings) |path| return try readOptionalFile(alloc, path);
-    return null;
+    const path = paths.user_settings orelse return null;
+    const bytes = (try readOptionalFile(alloc, path)) orelse return null;
+    if (settings_store.isBlankProfileSettings(bytes)) {
+        alloc.free(bytes);
+        return null;
+    }
+    return bytes;
 }
 
 fn startupStatusSettingsFromSettings(alloc: Allocator, settings: Settings) !StartupStatusSettings {

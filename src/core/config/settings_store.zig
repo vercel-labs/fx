@@ -29,6 +29,10 @@ const lock_deadline_ms: u64 = 2000;
 const backup_keep_count: usize = 5;
 const corrupt_keep_count: usize = 3;
 
+pub fn isBlankProfileSettings(bytes: []const u8) bool {
+    return std.mem.trim(u8, bytes, " \t\r\n").len == 0;
+}
+
 pub const OpenMode = enum {
     read_only,
     writable,
@@ -525,6 +529,10 @@ pub const Store = struct {
             .absent => return .absent,
             .oversized => return .oversized,
             .bytes => |bytes| {
+                if (isBlankProfileSettings(bytes)) {
+                    alloc.free(bytes);
+                    return .absent;
+                }
                 raw = .absent;
                 errdefer alloc.free(bytes);
                 var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch {
@@ -633,7 +641,11 @@ pub const Store = struct {
             defer mem_utils.deinit_arena(arena_state);
             const arena = arena_state.allocator();
 
-            var root = if (existing) |bytes|
+            const settings_bytes = if (existing) |bytes|
+                if (isBlankProfileSettings(bytes)) null else bytes
+            else
+                null;
+            var root = if (settings_bytes) |bytes|
                 (std.json.parseFromSlice(std.json.Value, arena, bytes, .{}) catch {
                     self.copyCorruptBestEffort(alloc, bytes);
                     return error.InvalidSettingsFormat;
@@ -3710,6 +3722,38 @@ test "user patch traces metadata without settings content" {
     try std.testing.expect(std.mem.find(u8, trace, "FX_SETTINGS_SECRET") == null);
     try std.testing.expect(std.mem.find(u8, trace, "FX_MODEL_SECRET") == null);
     try std.testing.expect(std.mem.find(u8, trace, workspace) == null);
+}
+
+test "blank primary settings load as defaults and accept a user patch" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "", " \t\r\n" }) |original| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        try writeStoreFixture(tmp.dir, "home/.fx/settings.json", original);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        defer alloc.free(home);
+
+        var store = try Store.initFromHome(alloc, home, .writable);
+        defer store.deinit(alloc);
+        var primary = try store.loadPrimary(alloc);
+        defer primary.deinit(alloc);
+        try std.testing.expect(primary == .absent);
+
+        const after_load = try store.readPrimaryForTest(alloc);
+        defer alloc.free(after_load);
+        try std.testing.expectEqualStrings(original, after_load);
+
+        var outcome = try store.applyUserPatch(alloc, .{ .update_channel = .dev });
+        defer outcome.deinit(alloc);
+        try std.testing.expect(outcome == .committed);
+        var saved = try store.loadPrimary(alloc);
+        defer saved.deinit(alloc);
+        try std.testing.expect(saved == .valid);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, saved.valid, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("dev", parsed.value.object.get("update_channel").?.string);
+    }
 }
 
 test "settings primary accepts exactly 64 KiB and rejects one byte more" {
