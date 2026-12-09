@@ -397,6 +397,56 @@ describe("fx doctor areas", () => {
     expect(skills.stdout).toContain("  ✓ skills     every skill file loads\n");
   }, TIMEOUT);
 
+  test("each named area shows a line, with no HOME and with every MCP server turned off or rejected", async () => {
+    // No HOME and no FX_HOME: fx has no profile folder to read.
+    const bare = makeRoot();
+    const noHome = env(bare, { HOME: undefined });
+    for (const area of AREAS) {
+      const json = JSON.parse((await doctor(bare, noHome, [area, "--json"])).stdout);
+      expect([area, json.checks.some((check: any) => check.area === area)]).toEqual([area, true]);
+    }
+    const themes = await doctor(bare, noHome, ["themes"]);
+    expect(themes.stdout).toContain("\nThemes\n  ! themes     not checked: HOME is not set to an absolute path\n");
+
+    // One server turned off in ~/.fx/mcp.json, and one project server the person rejected.
+    const r = makeRoot();
+    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { off1: { command: ["/bin/true"], enabled: false } } }));
+    writeFileSync(join(r.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj1: { command: "/bin/true" } } }));
+    const environment = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
+    expect(spawnFxSync(["mcp", "reject", "proj1"], { env: environment, cwd: r.workspace }).status).toBe(0);
+    const text = await doctor(r, environment, ["mcp"]);
+    expect(text.stdout).toMatch(/^  ✓ mcp +off1 is turned off, so fx does not start it$/m);
+    expect(text.stdout).toMatch(/^  ✓ mcp +proj1 was rejected, so fx does not start it$/m);
+    expect(text.code).toBe(0);
+    const json = JSON.parse((await doctor(r, environment, ["mcp", "--json"])).stdout);
+    for (const check of json.checks.filter((entry: any) => entry.name === "mcp")) expect(check.fix).toBeUndefined();
+
+    // A server whose name fx won't print is skipped, as fx's MCP host skips
+    // it, and its skip note is the area's line.
+    const odd = makeRoot();
+    writeFileSync(join(odd.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { "bad\u001bname": { command: ["/bin/true"] } } }));
+    const oddJson = JSON.parse((await doctor(odd, env(odd), ["mcp", "--json"])).stdout);
+    expect(oddJson.mcp.servers).toEqual([]);
+    expect(oddJson.checks.map((check: any) => check.name)).toEqual(["mcp_config"]);
+    expect(oddJson.checks[0].detail).toBe("~/.fx/mcp.json server 'bad\\x1bname' was skipped: its name has a character fx won't print.");
+
+    // A server that needs a variable that is not set is held back, as the
+    // MCP host holds it back, and its note is the area's line.
+    const unset = makeRoot();
+    writeFileSync(join(unset.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { needs_env: { command: ["/bin/true", "${DOCTOR_E2E_UNSET_VAR}"] } } }));
+    const unsetJson = JSON.parse((await doctor(unset, env(unset), ["mcp", "--json"])).stdout);
+    expect(unsetJson.mcp.servers).toEqual([]);
+    expect(unsetJson.checks.map((check: any) => check.name)).toEqual(["mcp_config"]);
+    expect(unsetJson.checks[0].detail).toContain("server 'needs_env' field argument requires environment variable 'DOCTOR_E2E_UNSET_VAR'");
+
+    // With no HOME, fx starts no MCP server, so a project's servers are not
+    // checked, and the area says so.
+    const project = makeRoot();
+    writeFileSync(join(project.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj1: { command: "/bin/true" } } }));
+    const projectText = await doctor(project, env(project, { HOME: undefined }), ["mcp"]);
+    expect(projectText.stdout).toContain("\nMCP servers\n  ! mcp        1 MCP server was not checked: HOME is not set to an absolute path\n               fix: set HOME, then run fx doctor mcp again\n");
+  }, TIMEOUT);
+
   test("--fix and --deep check sessions alone, unless other areas are named", async () => {
     const r = makeRoot();
     const environment = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });

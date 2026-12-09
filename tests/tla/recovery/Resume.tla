@@ -79,7 +79,8 @@ Bugs == {"none", "no_closing", "no_clear", "send_before_save",
          "guard_asks", "no_guard", "tool_death_uncounted",
          "rerun_death_uncounted", "guard_late", "no_cancel_mark",
          "close_ignores_cancel", "shows_cancelled_at_esc",
-         "shows_cancelled_when_done", "tools_run_unsaved",
+         "shows_cancelled_when_done", "shows_cancelled_when_end_unsaved",
+         "tools_run_unsaved",
          "tools_run_unsaved_later"}
 
 Procs == {1, 2}
@@ -398,7 +399,7 @@ CancelMark(p) ==
 
 \* The turn's thread is done with the request it cancelled, with its mark or
 \* before it, and hands the turn's end to the loop, which has not saved it
-\* yet (WorkerRuntime.hasUnsavedFinish). A kill from here until CancelMark or
+\* yet (CancelNotice.end is waiting). A kill from here until CancelMark or
 \* EscEnd loses the cancel. shows_cancelled_when_done plants fx before the
 \* end was saved, which said "Cancelled" once the worker was done.
 EscDone(p) ==
@@ -417,6 +418,21 @@ EscEnd(p) ==
     /\ ps' = [ps EXCEPT ![p] = Idle(ps[p].req)]
     /\ shown' = [shown EXCEPT ![ps[p].req] = "cancelled"]
     /\ UNCHANGED <<lock, faults, answered, deaths, stranded, up, split, closeAsked>>
+
+\* The loop's save of the turn's end fails, as a full disk makes it, or the
+\* loop drops the end unsaved: the turn stays open in the log, and the
+\* cancel stays in memory, so its mark, a close, or a quit can still keep
+\* it. The transcript says "Cancelled" only once one of them does.
+\* shows_cancelled_when_end_unsaved plants fx before this, which said
+\* "Cancelled" once the loop had taken the end, saved or not.
+EscEndFails(p) ==
+    /\ ps[p].pc = "ending"
+    /\ CanFault
+    /\ faults' = faults + 1
+    /\ shown' = IF Bug = "shows_cancelled_when_end_unsaved"
+                   THEN [shown EXCEPT ![ps[p].req] = "cancelled"]
+                   ELSE shown
+    /\ UNCHANGED <<turn, lock, ps, fate, answered, deaths, stranded, up, split, closeAsked>>
 
 \* An exit other than the restart: the relaunch it prepared is dropped
 \* while the restart still waits (auto_upgrade.zig takeRelaunchRequest);
@@ -735,7 +751,7 @@ Init ==
 Next ==
     \E p \in Procs :
         \/ Launch(p) \/ Prompt(p) \/ UserContinue(p) \/ Enter(p) \/ Steer(p) \/ Esc(p)
-        \/ EscAsk(p) \/ CancelMark(p) \/ EscDone(p) \/ EscEnd(p)
+        \/ EscAsk(p) \/ CancelMark(p) \/ EscDone(p) \/ EscEnd(p) \/ EscEndFails(p)
         \/ Quit(p) \/ Rerun(p) \/ RerunDone(p) \/ Save(p) \/ LateSave(p)
         \/ Respond(p) \/ ToolsSaveFails(p) \/ Finish(p) \/ ToolsDone(p) \/ Fail(p) \/ Retry(p)
         \/ NeedFail(p) \/ EndFail(p) \/ Kill(p) \/ Close(p) \/ Upgrade(p)

@@ -34,13 +34,6 @@ pub const InlinePickerKind = enum {
     skill,
 };
 
-/// A picker list the composer text would show, hidden until the next edit.
-const HiddenPickerList = struct {
-    /// `editor_state.State.text_revision` when it was hidden.
-    text_revision: u64,
-    reason: enum { escape, history_recall },
-};
-
 /// The level an untouched Enter wrote into the `/model` text, and that text.
 pub const UntouchedEffort = struct {
     level: types.ReasoningEffort,
@@ -174,7 +167,6 @@ const FileListingWait = struct {
 pub const State = struct {
     slash_completion_index: usize = 0,
     slash_completion_window_start: usize = 0,
-    hidden_list: ?HiddenPickerList = null,
     copy_completion_index: usize = 0,
     copy_completion_window_start: usize = 0,
     copy_completion_moved: bool = false,
@@ -261,34 +253,32 @@ pub const State = struct {
         self.copy_completion_cached = false;
         self.copy_snapshot_count = null;
         self.copy_snapshot_stale = false;
-        self.hidden_list = null;
     }
 
     /// Recalled text shows no picker list until the person edits it.
-    pub fn resetInlinePickerForHistoryRecall(self: *State, editor: *const editor_state.State) void {
+    pub fn resetInlinePickerForHistoryRecall(self: *State, editor: *editor_state.State) void {
         self.resetInlinePickerEpisode();
-        self.hidden_list = .{ .text_revision = editor.text_revision, .reason = .history_recall };
+        editor.hideListUntilEdit(.history_recall);
     }
 
     /// Esc hides the list the text shows, `kind`, until the next edit of the
-    /// text, whatever the edit is.
-    pub fn dismissInlinePicker(self: *State, editor: *const editor_state.State, kind: InlinePickerKind) void {
+    /// text, whatever the edit is. The editor keeps the record, so it holds
+    /// only for this text, whichever agent's composer shows it.
+    pub fn dismissInlinePicker(self: *State, editor: *editor_state.State, kind: InlinePickerKind) void {
         if (kind == .file) self.file_completion.invalidate();
-        self.hidden_list = .{ .text_revision = editor.text_revision, .reason = .escape };
+        editor.hideListUntilEdit(.escape);
     }
 
     /// No picker list shows: Esc or a history recall hid it, and the text has
     /// not changed since.
-    pub fn isInlinePickerHidden(self: *const State, editor: *const editor_state.State) bool {
-        const hidden = self.hidden_list orelse return false;
-        return hidden.text_revision == editor.text_revision;
+    pub fn isInlinePickerHidden(_: *const State, editor: *const editor_state.State) bool {
+        return editor.hiddenListReason() != null;
     }
 
     /// The person pressed Esc on the list for this text, so Enter sends the
     /// text as typed.
-    pub fn isInlinePickerDismissed(self: *const State, editor: *const editor_state.State) bool {
-        if (!self.isInlinePickerHidden(editor)) return false;
-        return self.hidden_list.?.reason == .escape;
+    pub fn isInlinePickerDismissed(_: *const State, editor: *const editor_state.State) bool {
+        return editor.hiddenListReason() == .escape;
     }
 
     pub fn reconcileInlinePickerAfterEdit(self: *State, editor: *const editor_state.State) void {
@@ -379,8 +369,8 @@ pub const State = struct {
         return same;
     }
 
-    pub fn revealStaleCopyPicker(self: *State) void {
-        self.hidden_list = null;
+    pub fn revealStaleCopyPicker(_: *State, editor: *editor_state.State) void {
+        editor.showHiddenList();
     }
 
     pub fn activeModelCommand(self: *const State, editor: *const editor_state.State) ?ModelCommand {
@@ -672,8 +662,11 @@ fn findFilePickerQuery(items: []const u8, cursor: usize) ?FilePickerQuery {
     return file_picker_path.query_at(items, cursor);
 }
 
+/// The `$` word at the cursor, found back from the cursor without crossing
+/// whitespace, as `file_picker_path.query_at` finds an `@` path anywhere in
+/// the text.
 fn findInlineSkillQuery(items: []const u8, cursor: usize) ?InlineSkillQuery {
-    if (cursor != items.len) return null;
+    if (cursor > items.len) return null;
 
     var index = cursor;
     while (index > 0) {
@@ -758,7 +751,6 @@ test "picker deinit releases owned text and restores declared defaults" {
     state.speed_highlight = "fast";
     state.provider_picker_stage = .api_key;
     state.slash_completion_index = 7;
-    state.hidden_list = .{ .text_revision = 3, .reason = .history_recall };
     state.file_completion.active = true;
     state.file_completion.episode = 51;
     state.deinit(alloc);
@@ -831,8 +823,11 @@ test "skill query binds the nearest dollar anywhere at the cursor" {
 
     try editor.setText(alloc, "price$100 tail");
     try std.testing.expect(state.activeInlineSkillQuery(&editor) == null);
+    // A cursor inside the word reads it up to the cursor, as `@` does.
     _ = editor.setCursor("price$10".len);
-    try std.testing.expect(state.activeInlineSkillQuery(&editor) == null);
+    const inside = state.activeInlineSkillQuery(&editor).?;
+    try std.testing.expectEqualStrings("10", inside.query);
+    try std.testing.expectEqual("price".len, inside.dollar_offset);
 }
 
 test "copy picker opens only for the lowercase command that runs" {

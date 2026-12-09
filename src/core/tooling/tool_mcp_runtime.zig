@@ -8,10 +8,15 @@ const elicitation = @import("../mcp/elicitation.zig");
 const mrtr = @import("../mcp/mrtr.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const access_policy = @import("../mcp/access_policy.zig");
+const toolbox = @import("toolbox.zig");
+const mcp_tool_words = @import("../mcp/tool_words.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const HasToolFn = *const fn (*anyopaque, []const u8, Access) bool;
+/// The server and tool's own name behind alias `name`, for the lines that
+/// name it in words; null when no loaded list has it. Lives in the allocator.
+pub const ToolNameFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpToolName;
 /// Whether `access` is a subagent's view of servers that have changed since it was given, which allows nothing now.
 pub const AccessChangedFn = *const fn (*anyopaque, Access) bool;
 /// What a search of MCP says when there is no MCP to search.
@@ -353,10 +358,30 @@ pub const ToolSchemaResult = union(enum) {
 pub const RuntimeCapabilities = struct {
     context: ?*anyopaque = null,
     has_tool: ?HasToolFn = null,
+    tool_name: ?ToolNameFn = null,
     validate_tool: ?ValidateToolFn = null,
     call_tool: ?CallToolFn = null,
     access: Access = .unrestricted,
 };
+
+/// The server and tool's own name of the MCP tool `call` runs or a toolbox
+/// open opens: `call.mcp_tool` when a host already named it, else what
+/// `runtime`'s catalog says. Null for any other call and for a tool no
+/// loaded list has. Lives in `arena`.
+pub fn callToolName(runtime: RuntimeCapabilities, arena: Allocator, call: types.ToolCall) Allocator.Error!?types.McpToolName {
+    if (call.mcp_tool) |name| return name;
+    const alias = try toolbox.mcpToolTarget(arena, call.name, call.arguments_json) orelse return null;
+    const context = runtime.context orelse return null;
+    const tool_name = runtime.tool_name orelse return null;
+    return tool_name(context, arena, alias);
+}
+
+/// `call`, named by `callToolName`, for the lines that show it.
+pub fn withToolName(runtime: RuntimeCapabilities, arena: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCall {
+    var named = call;
+    named.mcp_tool = try callToolName(runtime, arena, call);
+    return named;
+}
 
 pub fn validateAdvertisedDynamicTool(
     input: AvailabilityInput,
@@ -394,21 +419,36 @@ pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) bool {
     return has_tool(context, name, input.runtime.access);
 }
 
-/// The result of a direct call of an MCP tool the request didn't send. The
-/// name is the model's, so it is written as visible text.
-pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8) !model_context_encoding.ModelAndDisplay {
+/// The result of a direct call of an MCP tool the request didn't send, even
+/// one the model opened: the model hears how to run it, and the person
+/// reads the tool in words, from `mcp_tool` when the catalog names it, never
+/// its alias or the toolbox. The name is the model's, so it is written as
+/// visible text.
+pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8, mcp_tool: ?types.McpToolName) !model_context_encoding.ModelAndDisplay {
     const shown = model_context_encoding.scalar(name);
-    return model_context_encoding.formatModelAndDisplay(
+    const model = try model_context_encoding.formatModelAndDisplay(
         arena,
         "{f} is not one of the tools in this request. Open it with toolbox to see its arguments, then call toolbox with run: \"{f}\" and those arguments.",
         .{ shown, shown },
     );
+    const words = try mcp_tool_words.words(arena, name, mcp_tool, "");
+    const display = try arena.print("{s} wasn't in this request's tools, so fx didn't run it.", .{words});
+    display[0] = std.ascii.toUpper(display[0]);
+    return .{ .model = model.model, .display = display };
 }
 
 test "a direct call of a tool the request didn't send names it as visible text" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const text = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y")).model;
+    const text = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y", null)).model;
     try std.testing.expect(std.mem.find(u8, text, "mcp_x&#x00;y is not one of the tools") != null);
     for (text) |byte| try std.testing.expect(byte >= 0x20);
+    // The person reads the tool in words, never the alias or the toolbox.
+    const shown = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_fixture_echo", null)).display.?;
+    try std.testing.expectEqualStrings("Fixture to echo wasn't in this request's tools, so fx didn't run it.", shown);
+    const unsure = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y", null)).display.?;
+    try std.testing.expectEqualStrings("An MCP tool wasn't in this request's tools, so fx didn't run it.", unsure);
+    // The catalog's names say which tool an alias the guess can't be sure of is.
+    const named = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_my_srv_echo", .{ .server = "my_srv", .tool = "echo" })).display.?;
+    try std.testing.expectEqualStrings("My_srv to echo wasn't in this request's tools, so fx didn't run it.", named);
 }

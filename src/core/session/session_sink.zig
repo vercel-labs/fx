@@ -1268,18 +1268,18 @@ pub const SessionSink = union(enum) {
 
     /// Where the history page that ends before `before`, or at the newest
     /// line when null, begins.
-    pub fn historyPageStart(self: SessionSink, alloc: Allocator, before: ?session_adapter.LogCursor) !Session.PageStart {
+    pub fn historyPageStart(self: SessionSink, before: ?session_adapter.LogCursor) !Session.PageStart {
         return switch (self) {
             .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
-            .v2 => |log| try log.historyPageStart(alloc, before),
+            .v2 => |log| try log.historyPageStart(before),
         };
     }
 
     /// Whether `at` is a line a history page can begin at.
-    pub fn isHistoryPageStart(self: SessionSink, alloc: Allocator, at: session_adapter.LogCursor) !bool {
+    pub fn isHistoryPageStart(self: SessionSink, at: session_adapter.LogCursor) !bool {
         return switch (self) {
             .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
-            .v2 => |log| try log.isHistoryPageStart(alloc, at),
+            .v2 => |log| try log.isHistoryPageStart(at),
         };
     }
 
@@ -1293,20 +1293,20 @@ pub const SessionSink = union(enum) {
         };
     }
 
-    /// The newest line, where a paged load's pages end; null when it can't
-    /// be read.
-    pub fn historyEnd(self: SessionSink, alloc: Allocator) !?session_adapter.LogCursor {
+    /// The newest line, where a paged load's pages end: none yet for a new
+    /// session no turn has written, or damaged when it can't be read.
+    pub fn historyEnd(self: SessionSink) !Session.HistoryEnd {
         return switch (self) {
             .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
-            .v2 => |log| try log.historyEnd(alloc),
+            .v2 => |log| try log.historyEnd(),
         };
     }
 
     /// Whether the line `at` names is still there, with its seq.
-    pub fn hasHistoryLine(self: SessionSink, alloc: Allocator, at: session_adapter.LogCursor) !bool {
+    pub fn hasHistoryLine(self: SessionSink, at: session_adapter.LogCursor) !bool {
         return switch (self) {
             .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
-            .v2 => |log| try log.hasHistoryLine(alloc, at),
+            .v2 => |log| try log.hasHistoryLine(at),
         };
     }
 
@@ -1940,8 +1940,8 @@ test "src/acp picks the build target beside store work only in its session dispa
     try std.testing.expect(checked > 10);
 }
 
-/// The calls that return an `Unstored` mark.
-const marking_calls = [_][]const u8{ "appendBarrier", "noteResumed", "appendProgress", "continueTurn", "turnProgress", "requestRecord" };
+/// The calls that return an `Unstored` mark, alone or in `Checkpointed`.
+const marking_calls = [_][]const u8{ "appendBarrier", "noteResumed", "appendProgress", "continueTurn", "turnProgress", "requestRecord", "requestCheckpoint" };
 
 /// The lines of `source` that discard a mark: `_ =` before a call of
 /// `marking_calls` in the same statement.
@@ -1982,11 +1982,12 @@ test "a dropped mark is found, over lines too, but not a kept one" {
         \\    _ = mark;
         \\    _ = try sink
         \\        .turnProgress(user, execution, null, running, record);
+        \\    _ = try sink.requestCheckpoint(checkpoint, model, false, 0);
         \\    // _ = try j.noteResumed(alloc, id, 1);
         \\    _ = "_ = j.appendProgress(";
         \\}
     , &found);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 5 }, found.items);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 5, 7 }, found.items);
 }
 
 const DroppedMarkCheck = struct {

@@ -30,6 +30,15 @@
 (* lent over the picker: either closes the picker and drops its open      *)
 (* first, and this hidden instance is never polled, so an open abandoned  *)
 (* there holds the theme only while its finalize runs.                    *)
+(*                                                                         *)
+(* In design-b the worker's read first peeks the folder the session last  *)
+(* worked in, without its lock. When that folder is another one that      *)
+(* still exists (`Elsewhere`) and no other fx has the session open, the   *)
+(* read opens nothing and the picker asks the person, holding no task and *)
+(* no lock: "n" opens the session here, which moves it, "y" restarts fx   *)
+(* in that folder once no other instance is open and no turn runs (until  *)
+(* then the question stays and says why), and Esc or an arrow key drops   *)
+(* the question.                                                          *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -38,6 +47,7 @@ CONSTANTS
     MaxRequests,    \* bound on Enter presses that start an open
     Mode,           \* "current", "design-a", "design-b"
     Failures,       \* opens may fail: busy in another fx, unreadable, out of memory
+    Elsewhere,      \* rows whose session last worked in another folder that still exists
     \* Planted bugs; each must break the rule its config names.
     BugInstallAfterCancel,  \* a finished open installs though Esc cancelled it
     BugSecondEnter,         \* Enter while an open runs starts another one
@@ -52,19 +62,26 @@ CONSTANTS
     BugSwitchKeepsPicker,   \* Ctrl+X shows another instance and leaves the picker's open running
     BugCardKeepsPicker,     \* a wait card's Open shows the subagent and leaves the picker's open running
     BugFooterKeepsOpen,     \* a picker that takes the footer closes this one and leaves its open running
-    BugRefuseAfterTeardown  \* the install's checks refuse after the old session closed
+    BugRefuseAfterTeardown, \* the install's checks refuse after the old session closed
+    BugCheckAfterOpen,      \* the read opens the session here, which moves it, then asks
+    BugRestartOverWork,     \* "y" restarts fx while another instance is open or a turn runs
+    BugAskKeepsLock,        \* the read takes the lock and keeps it while the question shows
+    BugAskWhileHeld         \* the read skips the busy check and asks about a session another fx holds
+
+ASSUME Elsewhere \subseteq Rows
 
 None == "none"
 
 VARIABLES
     ui,          \* "free" or "busy": busy while the UI thread does slow work
-    phase,       \* the open the picker shows: "idle", "reading", "replaying", "finalizing"
-    req,         \* the request the picker shows as opening, 0 for none
+    phase,       \* the open the picker shows: "idle", "reading", "replaying", "finalizing",
+                 \* or "asking", the folder question
+    req,         \* the request the picker shows as opening or asks about, 0 for none
     reqRow,      \* [1..MaxRequests -> Rows \cup {None}]: the row each request opens
     nextReq,
-    task,        \* the worker: [stage, req, done, abandoned]
+    task,        \* the worker: [stage, req, done, abandoned, told, asks]
     pending,     \* a request queued behind an abandoned task, 0 for none
-    owner,       \* [1..MaxRequests -> {"none", "worker", "ui", "freed", "failed", "installed"}]
+    owner,       \* [1..MaxRequests -> {"none", "worker", "ui", "freed", "failed", "installed", "asked"}]
     locks,       \* [Rows -> Nat]: writer locks this process holds on each session
     cancelled,   \* requests Esc, a picker close, or quit cancelled
     installed,   \* the request installed, 0 while the old session stays open
@@ -78,27 +95,40 @@ VARIABLES
     oldTold,     \* a conversion's notice reached the open session's transcript
     shellFreed,  \* teardown freed the screen
     hidden,      \* another instance shows; this one is not polled
-    card         \* a subagent's wait card is lent over the picker and takes the keys
+    card,        \* a subagent's wait card is lent over the picker and takes the keys
+    othersBusy,  \* another instance of this fx is open, or a turn runs
+    othersHold,  \* rows in Elsewhere that another fx process has open
+    moved,       \* rows whose saved folder an open here changed to this one
+    here,        \* requests the person started with "n": open here, no folder check
+    restart,     \* "y" chose to restart fx in the asked session's folder
+    refused      \* the row whose question says "y" was refused: close the other
+                 \* agents, or run `fx --resume <id>` in that folder; None if not
 
 vars == <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
           installed, oldOpen, pickerOpen, quitting, exited, sel, failMark,
-          workerRace, oldTold, shellFreed, hidden, card>>
+          workerRace, oldTold, shellFreed, hidden, card,
+          othersBusy, othersHold, moved, here, restart, refused>>
 
 \* Variables only the new actions change, for the old actions' UNCHANGED.
 extra == <<sel, failMark, workerRace, oldTold, shellFreed, hidden, card>>
+\* Variables of the folder question, for the actions that leave it alone.
+folder == <<othersBusy, othersHold, moved, here, restart, refused>>
+\* The same but the refusal mark, which dropping a question clears.
+kept == <<othersBusy, othersHold, moved, here, restart>>
 
 Reqs == 1..MaxRequests
-NoTask == [stage |-> "none", req |-> 0, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE]
+NoTask == [stage |-> "none", req |-> 0, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE, asks |-> FALSE]
 NoMark == <<None, None>>
 
 TypeOK ==
     /\ ui \in {"free", "busy"}
-    /\ phase \in {"idle", "reading", "replaying", "finalizing"}
+    /\ phase \in {"idle", "reading", "replaying", "finalizing", "asking"}
     /\ req \in 0..MaxRequests
     /\ nextReq \in 1..(MaxRequests + 1)
     /\ task.stage \in {"none", "read", "replay", "finalize"}
+    /\ task.asks \in BOOLEAN
     /\ pending \in 0..MaxRequests
-    /\ owner \in [Reqs -> {"none", "worker", "ui", "freed", "failed", "installed"}]
+    /\ owner \in [Reqs -> {"none", "worker", "ui", "freed", "failed", "installed", "asked"}]
     /\ locks \in [Rows -> 0..3]
     /\ sel \in Rows
     /\ failMark \in ((Rows \cup {None}) \X (Rows \cup {None}))
@@ -107,6 +137,12 @@ TypeOK ==
     /\ shellFreed \in BOOLEAN
     /\ hidden \in BOOLEAN
     /\ card \in BOOLEAN
+    /\ othersBusy \in BOOLEAN
+    /\ othersHold \subseteq Elsewhere
+    /\ moved \subseteq Elsewhere
+    /\ here \subseteq Reqs
+    /\ restart \in BOOLEAN
+    /\ refused \in Rows \cup {None}
 
 Init ==
     /\ ui = "free"
@@ -131,10 +167,26 @@ Init ==
     /\ shellFreed = FALSE
     /\ hidden = FALSE
     /\ card = FALSE
+    /\ othersBusy = FALSE
+    /\ othersHold = {}
+    /\ moved = {}
+    /\ here = {}
+    /\ restart = FALSE
+    /\ refused = None
 
 KeysTaken == ui = "free" /\ ~exited /\ ~quitting /\ ~hidden /\ ~card
 
-StartTask(r) == task' = [stage |-> "read", req |-> r, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE]
+StartTask(r) == task' = [stage |-> "read", req |-> r, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE, asks |-> FALSE]
+
+(* Start request r's read, or queue it behind a task that still runs.    *)
+Begin(r) ==
+    IF task.stage = "none" \/ BugPendingStartsEarly
+      THEN /\ StartTask(r) /\ pending' = pending
+      ELSE /\ pending' = r /\ UNCHANGED task
+
+(* Opening a session in this folder takes its lock and writes `set        *)
+(* workspace`, which moves a session that worked elsewhere here.          *)
+MoveHere(row) == moved' = moved \cup ({row} \cap Elsewhere)
 
 (* Enter on the selected row. A second Enter while an open runs does     *)
 (* nothing.                                                               *)
@@ -158,22 +210,10 @@ Enter ==
                  /\ UNCHANGED <<task, pending>>
             ELSE /\ ui' = "free"
                  /\ phase' = "reading"
-                 /\ IF task.stage = "none"
-                      THEN /\ StartTask(r) /\ pending' = pending
-                      ELSE IF BugPendingStartsEarly
-                        THEN /\ StartTask(r) /\ pending' = pending
-                        ELSE /\ pending' = r /\ UNCHANGED task
+                 /\ Begin(r)
     /\ UNCHANGED <<owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
     /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden, card>>
-
-(* Arrow keys move the selection, which clears a failure the row showed. *)
-Move ==
-    /\ KeysTaken
-    /\ pickerOpen
-    /\ \E row \in Rows \ {sel} : sel' = row
-    /\ failMark' = NoMark
-    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-                   installed, oldOpen, pickerOpen, quitting, exited, workerRace, oldTold, shellFreed, hidden, card>>
+    /\ UNCHANGED folder
 
 (* Today's synchronous open, step by step on the UI thread. *)
 CurrentOpen ==
@@ -181,7 +221,9 @@ CurrentOpen ==
     /\ ui = "busy"
     /\ phase = "reading"
     /\ \/ /\ locks[reqRow[req]] = 0
+          /\ reqRow[req] \notin othersHold
           /\ locks' = [locks EXCEPT ![reqRow[req]] = 1]
+          /\ MoveHere(reqRow[req])
           /\ owner' = [owner EXCEPT ![req] = "ui"]
           /\ phase' = "replaying"
           /\ ui' = "busy"
@@ -189,8 +231,9 @@ CurrentOpen ==
           /\ owner' = [owner EXCEPT ![req] = "failed"]   \* busy elsewhere, or unreadable
           /\ phase' = "idle"
           /\ ui' = "free"
-          /\ UNCHANGED locks
+          /\ UNCHANGED <<locks, moved>>
     /\ UNCHANGED <<req, reqRow, nextReq, task, pending, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED <<othersBusy, othersHold, here, restart, refused>>
     /\ UNCHANGED extra
 
 CurrentInstall ==
@@ -205,36 +248,75 @@ CurrentInstall ==
     /\ ui' = "free"
     /\ UNCHANGED <<req, reqRow, nextReq, task, pending, locks, cancelled, quitting, exited>>
     /\ UNCHANGED extra
+    /\ UNCHANGED folder
+
+(* Whether request r's read asks about the session's folder first:       *)
+(* design-b peeks the folder the session saved, without its lock, unless *)
+(* the person already answered "n" for this request.                     *)
+AsksFolder(r) == Mode = "design-b" /\ reqRow[r] \in Elsewhere \ moved /\ r \notin here
 
 (* The worker's read: open (and convert), durable state, newest cycle.   *)
 (* It checks the cancel flag before it opens; once open, it finishes.     *)
+(* A session another fx has open fails busy first, before any question.  *)
+(* Then, in design-b, it peeks the session's folder: a session that      *)
+(* worked elsewhere ends the read with the ask outcome, which takes no   *)
+(* lock, opens nothing, and writes nothing.                               *)
 WorkerRead ==
     /\ task.stage = "read"
     /\ ~task.done
-    /\ LET row == reqRow[task.req] IN
+    /\ LET r == task.req
+           row == reqRow[r] IN
        IF task.abandoned
          THEN /\ task' = [task EXCEPT !.done = TRUE]
-              /\ UNCHANGED <<locks, owner>>
-         ELSE \/ /\ locks[row] = 0
+              /\ UNCHANGED <<locks, owner, moved>>
+         ELSE \/ /\ row \in othersHold
+                 \* Under BugAskWhileHeld a read that asks skips this check.
+                 /\ ~(BugAskWhileHeld /\ AsksFolder(r))
+                 /\ task' = [task EXCEPT !.done = TRUE]   \* busy in another fx
+                 /\ owner' = [owner EXCEPT ![r] = "failed"]
+                 /\ UNCHANGED <<locks, moved>>
+              \/ /\ (row \notin othersHold \/ BugAskWhileHeld)
+                 /\ AsksFolder(r)
+                 /\ task' = [task EXCEPT !.done = TRUE, !.asks = TRUE]
+                 /\ UNCHANGED owner
+                 /\ CASE BugCheckAfterOpen ->
+                           \* Opens here first, which moves the session, and
+                           \* closes it again to ask.
+                           /\ locks[row] = 0
+                           /\ MoveHere(row)
+                           /\ UNCHANGED locks
+                      [] BugAskKeepsLock ->
+                           \* Takes the lock to peek, and keeps it.
+                           /\ locks[row] = 0
+                           /\ locks' = [locks EXCEPT ![row] = @ + 1]
+                           /\ UNCHANGED moved
+                      [] OTHER -> UNCHANGED <<locks, moved>>
+              \/ /\ row \notin othersHold
+                 /\ ~AsksFolder(r)
+                 /\ locks[row] = 0
                  /\ locks' = [locks EXCEPT ![row] = @ + 1]
-                 /\ owner' = [owner EXCEPT ![task.req] = "worker"]
+                 /\ MoveHere(row)
+                 /\ owner' = [owner EXCEPT ![r] = "worker"]
                  /\ task' = [task EXCEPT !.done = TRUE]
               \/ /\ Failures
                  /\ task' = [task EXCEPT !.done = TRUE]   \* busy elsewhere or unreadable
-                 /\ owner' = [owner EXCEPT ![task.req] = "failed"]
-                 /\ UNCHANGED locks
+                 /\ owner' = [owner EXCEPT ![r] = "failed"]
+                 /\ UNCHANGED <<locks, moved>>
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED <<othersBusy, othersHold, here, restart, refused>>
     /\ UNCHANGED extra
 
 (* A conversion says something as it runs, such as a file it left out, at *)
 (* most once per open: to the task, which the install shows in the opened *)
 (* session. Under BugNoticeToShell it goes to the store's hook, which     *)
 (* writes the screen: the open transcript, as the UI thread draws it, or  *)
-(* a freed one. Esc does not stop a conversion midway.                    *)
+(* a freed one. Esc does not stop a conversion midway. A read that asks   *)
+(* about the folder opens nothing, so it converts nothing.                *)
 WorkerNotice ==
     /\ task.stage = "read"
     /\ ~task.done
     /\ ~task.told
+    /\ (~AsksFolder(task.req) \/ BugCheckAfterOpen)
     /\ task' = [task EXCEPT !.told = TRUE]
     /\ IF BugNoticeToShell
          THEN /\ workerRace' = TRUE
@@ -242,6 +324,7 @@ WorkerNotice ==
          ELSE UNCHANGED <<workerRace, oldTold>>
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, owner, locks, cancelled, installed,
                    oldOpen, pickerOpen, quitting, exited, sel, failMark, shellFreed, hidden, card>>
+    /\ UNCHANGED folder
 
 (* design-a's replay on the worker. *)
 WorkerReplay ==
@@ -251,6 +334,7 @@ WorkerReplay ==
     /\ task' = [task EXCEPT !.done = TRUE]
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
     /\ UNCHANGED extra
+    /\ UNCHANGED folder
 
 WorkerFinalize ==
     /\ task.stage = "finalize"
@@ -258,6 +342,7 @@ WorkerFinalize ==
     /\ task' = [task EXCEPT !.done = TRUE]
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
     /\ UNCHANGED extra
+    /\ UNCHANGED folder
 
 Free(r) ==
     /\ owner' = [owner EXCEPT ![r] = "freed"]
@@ -283,6 +368,13 @@ PollTask ==
          THEN /\ (IF owner[r] = "worker" THEN Free(r) ELSE UNCHANGED <<owner, locks>>)
               /\ NextTask
               /\ UNCHANGED <<phase, req, installed, oldOpen, pickerOpen, failMark>>
+         ELSE IF task.asks
+           \* The session worked in another folder: the picker asks about it.
+           \* The task held nothing, and goes.
+           THEN /\ NextTask
+                /\ phase' = "asking" /\ req' = r
+                /\ owner' = [owner EXCEPT ![r] = "asked"]
+                /\ UNCHANGED <<locks, installed, oldOpen, pickerOpen, failMark>>
          ELSE IF owner[r] # "worker"
            \* The open failed: the row says why, and the picker stays.
            THEN /\ NextTask
@@ -337,6 +429,7 @@ PollTask ==
                           /\ UNCHANGED <<pending, installed>>
     /\ UNCHANGED <<ui, reqRow, nextReq, cancelled, quitting, exited>>
     /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden, card>>
+    /\ UNCHANGED folder
 
 (* design-b: the UI replays a slice, and after the last one hands the    *)
 (* projection to the worker to finalize.                                  *)
@@ -350,35 +443,55 @@ ReplaySlice ==
     /\ owner[req] = "ui"
     /\ \/ UNCHANGED <<phase, task, owner>>      \* another slice to go
        \/ /\ phase' = "finalizing"
-          /\ task' = [stage |-> "finalize", req |-> req, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE]
+          /\ task' = [stage |-> "finalize", req |-> req, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE, asks |-> FALSE]
           /\ owner' = [owner EXCEPT ![req] = "worker"]
     /\ UNCHANGED <<ui, req, reqRow, nextReq, pending, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
     /\ UNCHANGED extra
+    /\ UNCHANGED folder
 
-(* Esc while a row opens: cancel it, keep the picker. *)
 (* What dropping the open the picker shows does: Esc, or the picker      *)
-(* closing under it.                                                      *)
+(* closing under it. A folder question holds nothing, so dropping it     *)
+(* drops only the question and its refusal mark.                          *)
 DropOpen ==
     /\ cancelled' = cancelled \cup {req}
     /\ phase' = "idle"
     /\ req' = 0
-    /\ IF pending = req
-         THEN /\ pending' = 0 /\ UNCHANGED <<task, owner, locks>>
-         ELSE IF task.stage # "none" /\ task.req = req
-           THEN /\ task' = [task EXCEPT !.abandoned = TRUE]
-                /\ pending' = pending
-                /\ IF BugEscFreesWorkerResult /\ owner[req] = "worker"
-                     THEN Free(req)
-                     ELSE UNCHANGED <<owner, locks>>
-           ELSE \* The UI holds the replay: free it now.
-                /\ Free(req) /\ UNCHANGED <<task, pending>>
+    /\ refused' = None
+    /\ IF phase = "asking"
+         THEN UNCHANGED <<task, pending, owner, locks>>
+         ELSE IF pending = req
+           THEN /\ pending' = 0 /\ UNCHANGED <<task, owner, locks>>
+           ELSE IF task.stage # "none" /\ task.req = req
+             THEN /\ task' = [task EXCEPT !.abandoned = TRUE]
+                  /\ pending' = pending
+                  /\ IF BugEscFreesWorkerResult /\ owner[req] = "worker"
+                       THEN Free(req)
+                       ELSE UNCHANGED <<owner, locks>>
+             ELSE \* The UI holds the replay: free it now.
+                  /\ Free(req) /\ UNCHANGED <<task, pending>>
 
+(* Arrow keys move the selection, which clears a failure the row showed. *)
+(* While the folder question shows, they drop it as Esc does.            *)
+Move ==
+    /\ KeysTaken
+    /\ pickerOpen
+    /\ \E row \in Rows \ {sel} : sel' = row
+    /\ failMark' = NoMark
+    /\ IF phase = "asking"
+         THEN DropOpen
+         ELSE UNCHANGED <<phase, req, task, pending, owner, locks, cancelled, refused>>
+    /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, pickerOpen, quitting, exited,
+                   workerRace, oldTold, shellFreed, hidden, card>>
+    /\ UNCHANGED kept
+
+(* Esc while a row opens: cancel it, keep the picker. *)
 CancelOpen ==
     /\ KeysTaken
-    /\ phase # "idle"
+    /\ phase \in {"reading", "replaying", "finalizing"}
     /\ DropOpen
     /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, pickerOpen, quitting, exited>>
     /\ UNCHANGED extra
+    /\ UNCHANGED kept
 
 (* Esc with nothing opening closes the picker. *)
 ClosePicker ==
@@ -387,6 +500,90 @@ ClosePicker ==
     /\ phase = "idle"
     /\ pickerOpen' = FALSE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled, installed, oldOpen, quitting, exited>>
+    /\ UNCHANGED extra
+    /\ UNCHANGED folder
+
+(* The folder question: the session last worked in another folder that  *)
+(* still exists. It takes the keys: Enter answers it (AnswerGo) and never *)
+(* starts another open, and Esc drops it, as an arrow key (Move) or a     *)
+(* scope change does: the picker stays, and nothing is locked or moved.  *)
+AnswerBack ==
+    /\ KeysTaken
+    /\ pickerOpen
+    /\ phase = "asking"
+    /\ DropOpen
+    /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED extra
+    /\ UNCHANGED kept
+
+(* "n": open the session here. A new read of the same row carries the    *)
+(* answer, so it skips the folder check, takes the lock, and moves the   *)
+(* session to this folder; replay, finalize, and install go on as for    *)
+(* any open.                                                              *)
+AnswerHere ==
+    /\ KeysTaken
+    /\ pickerOpen
+    /\ phase = "asking"
+    /\ nextReq <= MaxRequests
+    /\ LET r == nextReq IN
+       /\ nextReq' = nextReq + 1
+       /\ reqRow' = [reqRow EXCEPT ![r] = reqRow[req]]
+       /\ here' = here \cup {r}
+       /\ req' = r
+       /\ phase' = "reading"
+       /\ Begin(r)
+    /\ refused' = None
+    /\ UNCHANGED <<ui, owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED <<othersBusy, othersHold, moved, restart>>
+    /\ UNCHANGED extra
+
+(* "y" or Enter: restart fx in the session's folder. Only while no other *)
+(* instance is open and no turn runs: otherwise fx refuses and the        *)
+(* question stays, marked with why (close the other agents, or run        *)
+(* `fx --resume <id>` in that folder); "n", Esc, or "y" again answer it. *)
+(* A restart exits as quit does: nothing installs, the open session      *)
+(* stays until the exit closes it, and nothing moves.                     *)
+AnswerGo ==
+    /\ KeysTaken
+    /\ pickerOpen
+    /\ phase = "asking"
+    /\ IF othersBusy /\ ~BugRestartOverWork
+         THEN /\ refused' = reqRow[req]
+              /\ UNCHANGED <<phase, req, quitting, restart, cancelled>>
+         ELSE /\ quitting' = TRUE
+              /\ restart' = TRUE
+              /\ cancelled' = cancelled \cup {req}
+              /\ phase' = "idle"
+              /\ req' = 0
+              /\ refused' = None
+    /\ UNCHANGED <<ui, reqRow, nextReq, task, pending, owner, locks, installed, oldOpen, pickerOpen, exited>>
+    /\ UNCHANGED <<othersBusy, othersHold, moved, here>>
+    /\ UNCHANGED extra
+
+(* Another instance of this fx opens or closes, or a turn starts or ends, *)
+(* while the picker shows.                                                *)
+BusyChange ==
+    /\ ~exited /\ ~quitting
+    /\ pickerOpen
+    /\ othersBusy' = ~othersBusy
+    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
+                   installed, oldOpen, pickerOpen, quitting, exited, othersHold, moved, here, restart, refused>>
+    /\ UNCHANGED extra
+
+(* Another fx process opens or closes a session that worked elsewhere,   *)
+(* though not one this process holds the lock on. Opening a session that *)
+(* another fx holds fails busy, so this happens only where opens fail.   *)
+OtherFxChange ==
+    /\ Failures
+    /\ ~exited /\ ~quitting
+    /\ pickerOpen
+    /\ \E row \in Elsewhere :
+          IF row \in othersHold
+            THEN othersHold' = othersHold \ {row}
+            ELSE /\ locks[row] = 0
+                 /\ othersHold' = othersHold \cup {row}
+    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
+                   installed, oldOpen, pickerOpen, quitting, exited, othersBusy, moved, here, restart, refused>>
     /\ UNCHANGED extra
 
 (* Ctrl+C twice, or a signal: stop the open, then exit once the worker is *)
@@ -403,8 +600,10 @@ Quit ==
          THEN Free(req) ELSE UNCHANGED <<owner, locks>>
     /\ phase' = "idle"
     /\ req' = 0
+    /\ refused' = None
     /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, pickerOpen, exited>>
     /\ UNCHANGED extra
+    /\ UNCHANGED kept
 
 (* Teardown frees the screen once the worker ended: `finalizePersistence` *)
 (* joins the picker's open before `App.deinit` frees the shell.           *)
@@ -415,6 +614,7 @@ FreeShell ==
     /\ shellFreed' = TRUE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
                    installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, hidden, card>>
+    /\ UNCHANGED folder
 
 Exit ==
     /\ quitting
@@ -427,6 +627,7 @@ Exit ==
     /\ exited' = TRUE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, cancelled, installed, oldOpen, pickerOpen, quitting>>
     /\ UNCHANGED extra
+    /\ UNCHANGED folder
 
 (* The terminal reports a new theme. It waits while the UI replays, or the *)
 (* worker finalizes, a transcript in the current theme                    *)
@@ -445,6 +646,7 @@ ThemeChange ==
     /\ workerRace' = (workerRace \/ (task.stage = "finalize" /\ ~task.done))
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
                    installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, oldTold, shellFreed, hidden, card>>
+    /\ UNCHANGED folder
 
 (* The person shows another instance, and later this one again. Leaving  *)
 (* the screen closes the picker and drops its open first, as two Esc     *)
@@ -456,9 +658,10 @@ LeaveScreen(keeps) ==
          THEN /\ pickerOpen' = FALSE
               /\ IF phase # "idle"
                    THEN DropOpen
-                   ELSE UNCHANGED <<cancelled, phase, req, pending, task, owner, locks>>
-         ELSE UNCHANGED <<pickerOpen, cancelled, phase, req, pending, task, owner, locks>>
+                   ELSE UNCHANGED <<cancelled, phase, req, pending, task, owner, locks, refused>>
+         ELSE UNCHANGED <<pickerOpen, cancelled, phase, req, pending, task, owner, locks, refused>>
     /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed>>
+    /\ UNCHANGED kept
 
 (* Ctrl+X opens the agents list over whatever shows, the picker too, and *)
 (* the person shows another instance.                                    *)
@@ -475,6 +678,7 @@ LendCard ==
     /\ card' = TRUE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
                    installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, hidden>>
+    /\ UNCHANGED folder
 
 (* Retry, Cancel, or Stop on the card: the card goes, the picker stays.  *)
 AnswerCard ==
@@ -483,6 +687,7 @@ AnswerCard ==
     /\ card' = FALSE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
                    installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, hidden>>
+    /\ UNCHANGED folder
 
 (* "Open <name>'s screen" on the card shows the subagent. *)
 OpenFromCard ==
@@ -503,8 +708,9 @@ FooterTaken ==
     /\ pickerOpen' = FALSE
     /\ IF phase # "idle" /\ ~BugFooterKeepsOpen
          THEN DropOpen
-         ELSE UNCHANGED <<cancelled, phase, req, pending, task, owner, locks>>
+         ELSE UNCHANGED <<cancelled, phase, req, pending, task, owner, locks, refused>>
     /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, hidden, card>>
+    /\ UNCHANGED kept
 
 SwitchBack ==
     /\ ~exited
@@ -512,6 +718,7 @@ SwitchBack ==
     /\ hidden' = FALSE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
                    installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, card>>
+    /\ UNCHANGED folder
 
 Next ==
     \/ Enter \/ Move
@@ -522,6 +729,7 @@ Next ==
     \/ WorkerRead \/ WorkerNotice \/ WorkerReplay \/ WorkerFinalize
     \/ PollTask \/ ReplaySlice
     \/ CancelOpen \/ ClosePicker
+    \/ AnswerBack \/ AnswerHere \/ AnswerGo \/ BusyChange \/ OtherFxChange
     \/ ThemeChange
     \/ Quit \/ FreeShell \/ Exit
 
@@ -559,15 +767,15 @@ OneOpen == Cardinality(Live) <= 1
 (* free), and a result the worker holds belongs to its task.            *)
 NoUseAfterFree ==
     \A r \in Reqs :
-        /\ owner[r] = "freed" => ~(task.stage # "none" /\ task.req = r)
+        /\ owner[r] \in {"freed", "asked"} => ~(task.stage # "none" /\ task.req = r)
         /\ owner[r] = "worker" => (task.stage # "none" /\ task.req = r)
 
 (* One writer per session (R3.6): this process never holds a lock twice. *)
 OneLockPerSession == \A row \in Rows : locks[row] <= 1
 
 (* R3.9: once nothing is in flight, the only lock left is the installed  *)
-(* session's.                                                             *)
-Quiet == task.stage = "none" /\ pending = 0 /\ phase = "idle"
+(* session's. A folder question has nothing in flight.                    *)
+Quiet == task.stage = "none" /\ pending = 0 /\ phase \in {"idle", "asking"}
 LocksOwned ==
     Quiet => \A row \in Rows :
         locks[row] = IF installed # 0 /\ reqRow[installed] = row THEN 1 ELSE 0
@@ -589,6 +797,42 @@ FailureOnItsRow == failMark[1] = failMark[2]
 (* No thread or lock outlives exit. *)
 ExitClean == exited => (task.stage = "none" /\ LocksOwned)
 
+(* The rows the person answered "n" for: open here. *)
+AnsweredHere == {reqRow[r] : r \in here}
+
+(* A session that worked in another folder is never locked by this       *)
+(* process, nor moved here, before the person answers "n" for it.        *)
+NoMoveBeforeAnswer ==
+    \A row \in Elsewhere :
+        (locks[row] > 0 \/ row \in moved) => row \in AnsweredHere
+
+(* fx restarts in a session's folder only while no other instance is     *)
+(* open and no turn runs.                                                 *)
+NoRestartOverWork == restart => ~othersBusy
+
+(* A restart installs nothing, so the open session stays until the exit  *)
+(* closes it (OldKeptUntilInstall) and no lock outlives it (ExitClean).   *)
+RestartKeepsOld == restart => installed = 0
+
+(* The read asks about a session's folder only while no other fx has the *)
+(* session open: a busy session fails first, so no question shows for   *)
+(* it.                                                                    *)
+AskOnlyWhenFree ==
+    [][(~task.asks /\ task'.asks) => reqRow[task.req] \notin othersHold]_vars
+
+(* The folder question holds nothing: no task, no queued open, and no    *)
+(* lock on the row it asks about.                                         *)
+AskHoldsNothing ==
+    phase = "asking" =>
+        /\ req # 0
+        /\ owner[req] = "asked"
+        /\ task.stage = "none"
+        /\ pending = 0
+        /\ locks[reqRow[req]] = 0
+
+(* A refused "y" marks only the question that shows, for its own row.    *)
+RefusedOnItsQuestion == refused # None => (phase = "asking" /\ refused = reqRow[req])
+
 Rules ==
     /\ TypeOK
     /\ NoHalfOpen
@@ -601,11 +845,18 @@ Rules ==
     /\ ShellOutlivesWorker
     /\ FailureOnItsRow
     /\ OpenNeedsPicker
-(* An open nobody cancels ends: installed, or failed with its reason   *)
-(* shown. And a cancelled one gives its lock back.                      *)
+    /\ NoMoveBeforeAnswer
+    /\ NoRestartOverWork
+    /\ RestartKeepsOld
+    /\ AskHoldsNothing
+    /\ RefusedOnItsQuestion
+(* An open nobody cancels ends: installed, failed with its reason shown, *)
+(* or asked about its folder. And a cancelled one gives its lock back.   *)
+(* The question itself ends only on an answer or a closer, and nothing   *)
+(* makes the person answer.                                               *)
 OpensSettle ==
     \A r \in Reqs :
-        (reqRow[r] # None) ~> (installed = r \/ owner[r] \in {"failed", "freed"} \/ (r \in cancelled /\ owner[r] = "none")
+        (reqRow[r] # None) ~> (installed = r \/ owner[r] \in {"failed", "freed", "asked"} \/ (r \in cancelled /\ owner[r] = "none")
                                \* An open abandoned on a hidden instance is freed only once it
                                \* shows again (FXC-2075).
                                \/ hidden)

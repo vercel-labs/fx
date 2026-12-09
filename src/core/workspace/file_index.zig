@@ -23,8 +23,31 @@ const profile_paths = @import("../shared/profile_paths.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// The index holds at most this many files. Folder rows do not count.
 pub const max_indexed_files: usize = 100_000;
+
 pub const max_path_len: u32 = 2048;
+
+/// The cap rule, the same one the indexer's `candidate_cap` applies to each
+/// tree, so the index keeps everything the indexer kept: files count, folder
+/// rows do not, and once a file does not fit the rest of the input is
+/// dropped. The indexer's collection limit (`collect_factor`) bounds the
+/// folder rows.
+const FileCap = struct {
+    files: usize = 0,
+
+    /// Whether a candidate of `kind` still fits; counts a file that does.
+    fn admits(self: *FileCap, kind: CandidateKind) bool {
+        switch (kind) {
+            .directory => return true,
+            .file => {
+                if (self.files == max_indexed_files) return false;
+                self.files += 1;
+                return true;
+            },
+        }
+    }
+};
 
 const sha256_digest_len = std.crypto.hash.sha2.Sha256.digest_length;
 
@@ -775,10 +798,10 @@ fn candidateIndicesAlloc(alloc: Allocator, candidates: []const Candidate) ![]usi
     errdefer indices.deinit(alloc);
     var seen: std.StringHashMapUnmanaged(u2) = .empty;
     defer seen.deinit(alloc);
+    var cap: FileCap = .{};
 
     for (candidates, 0..) |candidate, index| {
         if (acceptedCandidate(candidate) == null) continue;
-        if (indices.items.len >= max_indexed_files) break;
 
         const kind_mask: u2 = switch (candidate.kind) {
             .file => 0b01,
@@ -787,6 +810,7 @@ fn candidateIndicesAlloc(alloc: Allocator, candidates: []const Candidate) ![]usi
         const entry = try seen.getOrPut(alloc, candidate.path);
         if (!entry.found_existing) entry.value_ptr.* = 0;
         if ((entry.value_ptr.* & kind_mask) != 0) continue;
+        if (!cap.admits(candidate.kind)) break;
         entry.value_ptr.* |= kind_mask;
         try indices.append(alloc, index);
     }
@@ -980,7 +1004,7 @@ fn refreshTrees(
 
 /// Converts trees into candidates in root order: primary-root paths stay
 /// relative, added-root paths become absolute, overlapping roots appear once,
-/// and at most `max_indexed_files` are kept. Paths may borrow tree memory.
+/// and the files past `FileCap` are dropped. Paths may borrow tree memory.
 fn candidatesFromTrees(
     arena: Allocator,
     roots: []const []const u8,
@@ -992,11 +1016,11 @@ fn candidatesFromTrees(
     }
     var candidates: std.ArrayList(Candidate) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var cap: FileCap = .{};
     for (trees) |*tree| {
         const root_index: usize = if (roots.len > 0 and std.mem.eql(u8, tree.root, roots[0])) 0 else 1;
         for (tree.entries) |entry| {
             if (isStopRequested(stop_requested)) return error.Canceled;
-            if (candidates.items.len >= max_indexed_files) return candidates.toOwnedSlice(arena);
             if (!isPlainRelativePath(entry.path)) continue;
             if (!text_utils.isTerminalSafe(entry.path)) {
                 debug_trace.logf("core", "file index omitted unsafe candidate bytes={d} kind={s}", .{ entry.path.len, @tagName(entry.kind) });
@@ -1006,7 +1030,9 @@ fn candidatesFromTrees(
                 .file => .file,
                 .directory => .directory,
             };
-            _ = try appendDiscoveredCandidate(arena, &candidates, &seen, tree.root, root_index, entry.path, kind);
+            const candidate = try discoveredCandidate(arena, &seen, tree.root, root_index, entry.path, kind) orelse continue;
+            if (!cap.admits(candidate.kind)) return candidates.toOwnedSlice(arena);
+            try candidates.append(arena, candidate);
         }
     }
     return candidates.toOwnedSlice(arena);
@@ -1021,10 +1047,10 @@ fn primaryTreeCandidates(
     stop_requested: *std.atomic.Value(bool),
 ) (Allocator.Error || error{Canceled})![]const Candidate {
     var candidates: std.ArrayList(Candidate) = .empty;
-    try candidates.ensureTotalCapacity(arena, @min(tree.entries.len, max_indexed_files));
+    try candidates.ensureTotalCapacity(arena, tree.entries.len);
+    var cap: FileCap = .{};
     for (tree.entries) |entry| {
         if (isStopRequested(stop_requested)) return error.Canceled;
-        if (candidates.items.len >= max_indexed_files) break;
         if (!isPlainRelativePath(entry.path)) continue;
         if (!text_utils.isTerminalSafe(entry.path)) {
             debug_trace.logf("core", "file index omitted unsafe candidate bytes={d} kind={s}", .{ entry.path.len, @tagName(entry.kind) });
@@ -1035,6 +1061,7 @@ fn primaryTreeCandidates(
             .directory => .directory,
         };
         const accepted = acceptedSafeCandidate(.{ .path = entry.path, .kind = kind }) orelse continue;
+        if (!cap.admits(accepted.kind)) break;
         candidates.appendAssumeCapacity(accepted);
     }
     return candidates.toOwnedSlice(arena);
@@ -1107,25 +1134,25 @@ fn rootsEqual(a: []const []const u8, b: []const []const u8) bool {
     return true;
 }
 
-fn appendDiscoveredCandidate(
+/// The candidate `relative` lists under its root, or null when it leaves the
+/// root, cannot be listed, or an earlier root listed it. Marks it as listed.
+fn discoveredCandidate(
     alloc: Allocator,
-    candidates: *std.ArrayList(Candidate),
     seen: *std.StringHashMapUnmanaged(void),
     root_path: []const u8,
     root_index: usize,
     relative: []const u8,
     kind: CandidateKind,
-) !bool {
+) !?Candidate {
     const absolute = try std.Io.Dir.path.resolveAlloc(alloc, &.{ root_path, relative });
-    if (!pathing.pathInside(root_path, absolute)) return false;
+    if (!pathing.pathInside(root_path, absolute)) return null;
 
     const display = if (root_index == 0) relative else absolute;
-    if (acceptedCandidate(.{ .path = display, .kind = kind }) == null) return false;
+    if (acceptedCandidate(.{ .path = display, .kind = kind }) == null) return null;
 
     const seen_entry = try seen.getOrPut(alloc, absolute);
-    if (seen_entry.found_existing) return false;
-    try candidates.append(alloc, .{ .path = display, .kind = kind });
-    return true;
+    if (seen_entry.found_existing) return null;
+    return .{ .path = display, .kind = kind };
 }
 
 fn isStopRequested(stop_requested: ?*std.atomic.Value(bool)) bool {
@@ -1133,8 +1160,7 @@ fn isStopRequested(stop_requested: ?*std.atomic.Value(bool)) bool {
 }
 
 const RawTotals = struct {
-    /// Number of entries in `raw_list` that pass the filters and fit under
-    /// `max_indexed_files`.
+    /// Number of entries in `raw_list` that pass the filters and `FileCap`.
     n: u32,
     /// Sum of byte lengths of every kept path. The loader pre-allocates
     /// `paths_buf` and `lower_buf` to exactly this size.
@@ -1171,14 +1197,16 @@ fn acceptedSafeCandidate(candidate: Candidate) ?Candidate {
 fn countAndSize(source: CandidateSource) RawTotals {
     var n: u32 = 0;
     var bytes: u32 = 0;
+    var cap: FileCap = .{};
 
     var iter = source.iterator();
     while (iter.next()) |candidate| {
         const accepted = acceptedCandidate(candidate) orelse continue;
-        if (n >= max_indexed_files) break;
-
+        if (!cap.admits(accepted.kind)) break;
+        // Folder rows from many roots could outgrow the u32 offsets; the
+        // index then keeps the prefix that fits, as at the file cap.
+        bytes = std.math.add(u32, bytes, @intCast(accepted.path.len)) catch break;
         n += 1;
-        bytes += @intCast(accepted.path.len);
     }
 
     return .{ .n = n, .bytes = bytes };
@@ -2449,9 +2477,10 @@ test "typed candidate publication exposes matching immutable kinds" {
     try std.testing.expectEqual(CandidateKind.directory, index.kindAt(2));
 }
 
-test "typed candidate cap is shared across files and directories" {
+test "typed candidates keep every folder within the file cap" {
     const alloc = std.testing.allocator;
-    const candidate_count = max_indexed_files + 1;
+    // Files and folders alternate; one file more than the cap.
+    const candidate_count = 2 * max_indexed_files + 2;
     const path_stride: usize = 32;
     const path_storage_len = try std.math.mul(usize, candidate_count, path_stride);
     const path_storage = try alloc.alloc(u8, path_storage_len);
@@ -2471,22 +2500,15 @@ test "typed candidate cap is shared across files and directories" {
     defer file_index.deinit(alloc);
     try file_index.buildFromCandidates(alloc, candidates);
 
-    try std.testing.expectEqual(max_indexed_files, file_index.count());
-    try std.testing.expectEqualStrings("candidate-099999", file_index.pathAt(max_indexed_files - 1));
-    try std.testing.expectEqual(CandidateKind.directory, file_index.kindAt(max_indexed_files - 1));
+    // The folder after the last file that fits stays; the next file does not.
+    try std.testing.expectEqual(2 * max_indexed_files, file_index.count());
+    try std.testing.expectEqualStrings("candidate-199999", file_index.pathAt(2 * max_indexed_files - 1));
+    try std.testing.expectEqual(CandidateKind.directory, file_index.kindAt(2 * max_indexed_files - 1));
 }
 
-test "tree candidates keep a sorted directory at the exact shared cap" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const entries = try arena.alloc(indexer.Entry, max_indexed_files + 1);
-    entries[0] = .{ .path = "a-empty-directory", .kind = .directory };
-    for (entries[1..], 0..) |*entry, index| {
-        entry.* = .{ .path = try arena.print("z-file-{d:0>6}", .{index}), .kind = .file };
-    }
-    const tree: indexer.Tree = .{
-        .root = "/workspace",
+fn testTree(root: []const u8, entries: []const indexer.Entry) indexer.Tree {
+    return .{
+        .root = root,
         .root_inode = 1,
         .scan_started_ns = 0,
         .repository = false,
@@ -2498,11 +2520,46 @@ test "tree candidates keep a sorted directory at the exact shared cap" {
         .folders = &.{},
         .sources = &.{},
     };
+}
+
+test "tree candidates keep every folder and file the indexer kept" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A tree at the indexer's own cap: `max_indexed_files` files and a folder.
+    const entries = try arena.alloc(indexer.Entry, max_indexed_files + 1);
+    entries[0] = .{ .path = "a-empty-directory", .kind = .directory };
+    for (entries[1..], 0..) |*entry, index| {
+        entry.* = .{ .path = try arena.print("z-file-{d:0>6}", .{index}), .kind = .file };
+    }
     var stop_requested = std.atomic.Value(bool).init(false);
-    const candidates = try candidatesFromTrees(arena, &.{"/workspace"}, &.{tree}, &stop_requested);
-    try std.testing.expectEqual(max_indexed_files, candidates.len);
+    const candidates = try candidatesFromTrees(arena, &.{"/workspace"}, &.{testTree("/workspace", entries)}, &stop_requested);
+    try std.testing.expectEqual(max_indexed_files + 1, candidates.len);
     try std.testing.expectEqual(CandidateKind.directory, candidates[0].kind);
-    try std.testing.expectEqualStrings("z-file-099998", candidates[max_indexed_files - 1].path);
+    try std.testing.expectEqualStrings("z-file-099999", candidates[max_indexed_files].path);
+}
+
+test "added-root candidates share one file cap that folders do not use" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder_count = 10;
+    const primary = try arena.alloc(indexer.Entry, folder_count + max_indexed_files - 1);
+    for (primary[0..folder_count], 0..) |*entry, index| {
+        entry.* = .{ .path = try arena.print("dir-{d}", .{index}), .kind = .directory };
+    }
+    for (primary[folder_count..], 0..) |*entry, index| {
+        entry.* = .{ .path = try arena.print("file-{d:0>6}", .{index}), .kind = .file };
+    }
+    const added = [_]indexer.Entry{
+        .{ .path = "fits.txt", .kind = .file },
+        .{ .path = "over.txt", .kind = .file },
+    };
+    const roots = [_][]const u8{ "/workspace", "/extra" };
+    var stop_requested = std.atomic.Value(bool).init(false);
+    const candidates = try candidatesFromTrees(arena, &roots, &.{ testTree(roots[0], primary), testTree(roots[1], &added) }, &stop_requested);
+    try std.testing.expectEqual(primary.len + 1, candidates.len);
+    try std.testing.expectEqualStrings("/extra/fits.txt", candidates[candidates.len - 1].path);
 }
 
 test "added-root candidates drop the same paths as primary-root ones" {

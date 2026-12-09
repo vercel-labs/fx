@@ -331,6 +331,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_MCP_OWNER_BUILD": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_OAUTH_ISSUER_URL": {
       "job": "test",
       "stability": "internal"
@@ -599,7 +603,8 @@
     "FX_PARENT_SESSION_ID": "Set for each program and hook of an fx that another fx's command started, to that fx's chat; fx never reads it",
     "FX_PARITY_LOG": "Set for the fake shell in a unit test; fx never reads it",
     "FX_PROJECT_DIR": "Set for each hook process; fx never reads it",
-    "FX_TEST_AI_GATEWAY_API_KEY": "Keychain service name used by keychain tests, not an env var"
+    "FX_TEST_AI_GATEWAY_API_KEY": "Keychain service name used by keychain tests, not an env var",
+    "FX_TEST_MCP_OAUTH_CREDENTIALS_V1": "Keychain service name used by MCP keychain tests, not an env var"
   },
   "external_env": [
     "AI_AGENT",
@@ -666,6 +671,8 @@
     "--resume-last": "Removed resume spelling, matched only to name its replacement.",
     "--resume-": "Removed --resume-<id> spellings, matched only to name the replacement.",
     "--upgrade-relaunch": "The internal word fx upgrade passes when it restarts fx into the new version.",
+    "--control-key-fd": "Detected before any parser runs, as the first step of main, so fx turns non-dumpable before it reads the key; the launch parser reads its value.",
+    "--control-key-fd=": "Inline form of --control-key-fd, detected the same way.",
     "--id": "Removed fx session resume --id spelling, matched only to name its replacement.",
     "--golden": "Maps a missing-value failure onto fx replay's own error.",
     "-p": "Other agents' one-shot flag. fx doesn't accept it; it is matched only to point to fx ask.",
