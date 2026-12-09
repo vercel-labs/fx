@@ -200,7 +200,7 @@ for (const how of ["SIGTERM close", "SIGINT cut of the exit"] as const) {
       } else {
         // The exit holds while it gives the terminal back; the signal cuts it there.
         await shell.tui.sendKeys("C-c");
-        await Bun.sleep(300);
+        await shell.tui.waitForText("press ctrl+c again to exit", 10_000);
         await shell.tui.sendKeys("C-c");
         await waitFor("the exit held", () => existsSync(heldPath), 10_000);
         process.kill(fxPid, "SIGINT");
