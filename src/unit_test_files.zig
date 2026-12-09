@@ -324,6 +324,7 @@ test {
     _ = @import("core/input/pasted_blocks.zig");
     _ = @import("core/input/picker_columns.zig");
     _ = @import("core/input/picker_state.zig");
+    _ = @import("core/input/recent_files.zig");
     _ = @import("core/input/registered_entities.zig");
     _ = @import("core/input/runtime.zig");
     _ = @import("core/input/text_boundaries.zig");
