@@ -20,6 +20,7 @@ const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
 const child_env = @import("../child_env/child_env.zig");
+const stream_mask = @import("../shared/stream_mask.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1304,6 +1305,20 @@ fn foreground_supervisor_fallback_deadline_ms(deadline_ms: ?i64) ?i64 {
 
 fn cancelRequested(cancel_flag: ?*std.atomic.Value(bool)) bool {
     return if (cancel_flag) |flag| flag.load(.seq_cst) else false;
+}
+
+/// How long a command must print nothing before a short partial match of its
+/// token leaves as it came (`stream_mask.Mask.releaseIdle`).
+const mask_idle_ms: i64 = 1000;
+
+/// The command's own `fx mcp call` token: the value of the bridge's token
+/// variable that `cfg` gives the command, or null when the bridge did not
+/// register it.
+fn bridgeToken(cfg: Config) ?[]const u8 {
+    for (cfg.extra_environment) |variable| {
+        if (std.mem.eql(u8, variable.name, child_env.bridge_token_name)) return variable.value;
+    }
+    return null;
 }
 
 fn emitAcceptedOutputChunk(
@@ -3315,10 +3330,26 @@ const OutputChunkEmitter = struct {
     /// Set during the drain after a natural completion. Live delivery ends at
     /// this time or on a cancel, while the output is still collected.
     live_until_ms: ?i64 = null,
+    /// The command's own `fx mcp call` token, masked in its stdout and its
+    /// stderr before any copy of the output is kept or shown: the result, the
+    /// full-output file, the accepted chunks, and the live lines (FXC-1391).
+    /// Null for a command the bridge did not register.
+    masks: ?[2]stream_mask.Mask = null,
+    mask_scratch: std.ArrayList(u8) = .empty,
+    /// When the command last printed, for `releaseIdleMasks`.
+    last_bytes_ms: i64 = 0,
+
+    /// An emitter that masks `cfg`'s bridge token, when it has one.
+    fn forConfig(cfg: Config) OutputChunkEmitter {
+        const token = bridgeToken(cfg) orelse return .{};
+        const mask = stream_mask.Mask.init(token) orelse return .{};
+        return .{ .masks = .{ mask, mask }, .last_bytes_ms = io_mod.milliTimestamp() };
+    }
 
     fn deinit(self: *@This(), arena: Allocator) void {
         self.stdout_pending.deinit(arena);
         self.stderr_pending.deinit(arena);
+        self.mask_scratch.deinit(arena);
     }
 
     fn append(
@@ -3329,9 +3360,59 @@ const OutputChunkEmitter = struct {
         bytes: []const u8,
         cfg: Config,
     ) !void {
+        const masks = if (self.masks) |*masks| masks else return self.deliver(arena, output, stream, bytes, cfg);
+        self.last_bytes_ms = io_mod.milliTimestamp();
+        const room = try self.maskRoom(arena, bytes.len);
+        try self.deliver(arena, output, stream, masks[streamIndex(stream)].feed(bytes, room), cfg);
+    }
+
+    /// Gives every copy of the output the same bytes.
+    fn deliver(
+        self: *@This(),
+        arena: Allocator,
+        output: *OutputCollector,
+        stream: CommandOutputStream,
+        bytes: []const u8,
+        cfg: Config,
+    ) !void {
+        if (bytes.len == 0) return;
         try output.append(stream, bytes);
         try emitAcceptedOutputChunk(cfg, stream, bytes);
         self.emitPending(arena, self.pendingFor(stream), stream, bytes, cfg, false);
+    }
+
+    /// After `mask_idle_ms` with no output, lets out a short partial match
+    /// of the token, so output that ends in a few of its digits shows.
+    fn releaseIdleMasks(self: *@This(), arena: Allocator, output: *OutputCollector, cfg: Config) !void {
+        const masks = if (self.masks) |*masks| masks else return;
+        if (io_mod.milliTimestamp() - self.last_bytes_ms < mask_idle_ms) return;
+        for ([_]CommandOutputStream{ .stdout, .stderr }) |stream| {
+            const room = try self.maskRoom(arena, 0);
+            try self.deliver(arena, output, stream, masks[streamIndex(stream)].releaseIdle(room), cfg);
+        }
+    }
+
+    /// At the end of the output: lets out what each mask holds.
+    fn finishMasks(self: *@This(), arena: Allocator, output: *OutputCollector, cfg: Config) !void {
+        const masks = if (self.masks) |*masks| masks else return;
+        for ([_]CommandOutputStream{ .stdout, .stderr }) |stream| {
+            const room = try self.maskRoom(arena, 0);
+            try self.deliver(arena, output, stream, masks[streamIndex(stream)].finish(room), cfg);
+        }
+    }
+
+    fn maskRoom(self: *@This(), arena: Allocator, chunk_len: usize) ![]u8 {
+        const needed = chunk_len + stream_mask.out_room;
+        self.mask_scratch.clearRetainingCapacity();
+        try self.mask_scratch.ensureTotalCapacity(arena, needed);
+        return self.mask_scratch.allocatedSlice()[0..needed];
+    }
+
+    fn streamIndex(stream: CommandOutputStream) usize {
+        return switch (stream) {
+            .stdout => 0,
+            .stderr => 1,
+        };
     }
 
     fn flush(self: *@This(), arena: Allocator, cfg: Config) void {
@@ -3729,7 +3810,7 @@ fn collectOutput(
     const stdout_r = multi_reader.reader(0);
     const stderr_r = multi_reader.reader(1);
 
-    var emitter: OutputChunkEmitter = .{};
+    var emitter: OutputChunkEmitter = .forConfig(cfg);
     defer emitter.deinit(arena);
 
     const control = ExecutionControl.init(cfg);
@@ -3896,6 +3977,9 @@ fn collectOutput(
             }
             stderr_r.tossBuffered();
         }
+        if (fill_timed_out and stdout_buf.len == 0 and stderr_buf.len == 0) {
+            try emitter.releaseIdleMasks(arena, output, cfg);
+        }
         if (natural_drain == null and emitter.presentation_suppressed and
             cancelRequested(cfg.cancel_flag))
         {
@@ -3921,6 +4005,7 @@ fn collectOutput(
     if (launch_failure_probe) |probe| {
         try probe.flush(arena, &emitter, output, cfg);
     }
+    try emitter.finishMasks(arena, output, cfg);
     emitter.flush(arena, cfg);
     if (source.* == .natural) {
         recordMultiReaderFailure(&multi_reader, &output_incomplete);
@@ -5619,6 +5704,93 @@ test "accepted callbacks preserve repeated newline-free stream order" {
     try std.testing.expectEqualStrings("E2", capture.chunks.items[2]);
     try std.testing.expectEqual(.stdout, capture.streams.items[3]);
     try std.testing.expectEqualStrings("O2", capture.chunks.items[3]);
+}
+
+const test_bridge_token = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+const test_masked_token = "[redacted fx mcp call token]************************************";
+
+fn joinedChunks(alloc: Allocator, capture: *const StreamCapture, stream: CommandOutputStream) ![]u8 {
+    var joined: std.ArrayList(u8) = .empty;
+    for (capture.streams.items, capture.chunks.items) |seen_stream, chunk| {
+        if (seen_stream == stream) try joined.appendSlice(alloc, chunk);
+    }
+    return joined.toOwnedSlice(alloc);
+}
+
+test "FXC-1391: every copy of a command's output gets its own bridge token masked, also split across chunks" {
+    var accepted = StreamCapture{ .alloc = std.testing.allocator };
+    defer accepted.deinit();
+    var live = StreamCapture{ .alloc = std.testing.allocator };
+    defer live.deinit();
+    const variables = [_]EnvironmentVariable{
+        .{ .name = child_env.bridge_socket_name, .value = "/tmp/fx-mcp-test/s" },
+        .{ .name = child_env.bridge_token_name, .value = test_bridge_token },
+    };
+    const cfg = Config{
+        .max_command_output_bytes = 4096,
+        .extra_environment = &variables,
+        .accepted_output_chunk_ctx = @ptrCast(&accepted),
+        .on_accepted_output_chunk = StreamCapture.onChunk,
+        .output_chunk_ctx = @ptrCast(&live),
+        .on_output_chunk = StreamCapture.onChunk,
+        .callback_projection = .raw,
+    };
+    var output = OutputCollector.init(std.testing.allocator, cfg);
+    defer output.deinit();
+    var emitter: OutputChunkEmitter = .forConfig(cfg);
+    defer emitter.deinit(std.testing.allocator);
+
+    const text = "T=" ++ test_bridge_token ++ "\n";
+    const want = "T=" ++ test_masked_token ++ "\n";
+    // Split inside the token, then one byte at a time, on stdout; whole on stderr.
+    try emitter.append(std.testing.allocator, &output, .stdout, text[0..20], cfg);
+    for (text[20..]) |*byte| try emitter.append(std.testing.allocator, &output, .stdout, byte[0..1], cfg);
+    try emitter.append(std.testing.allocator, &output, .stderr, text, cfg);
+    try emitter.finishMasks(std.testing.allocator, &output, cfg);
+    emitter.flush(std.testing.allocator, cfg);
+
+    for ([_]CommandOutputStream{ .stdout, .stderr }) |stream| {
+        const seen_accepted = try joinedChunks(std.testing.allocator, &accepted, stream);
+        defer std.testing.allocator.free(seen_accepted);
+        try std.testing.expectEqualStrings(want, seen_accepted);
+        const seen_live = try joinedChunks(std.testing.allocator, &live, stream);
+        defer std.testing.allocator.free(seen_live);
+        try std.testing.expectEqualStrings(want, seen_live);
+    }
+    try std.testing.expectEqualStrings(want, output.stdout.items);
+    try std.testing.expectEqualStrings(want, output.stderr.items);
+}
+
+test "FXC-1391: a command without the bridge, or output without its token, leaves byte for byte" {
+    const variables = [_]EnvironmentVariable{.{ .name = child_env.bridge_token_name, .value = test_bridge_token }};
+    // 63 of the token's digits, a break, then a token start held to the end.
+    const text = test_bridge_token[0..63] ++ "X" ++ test_bridge_token[0..40];
+    for ([_][]const EnvironmentVariable{ &.{}, &variables }) |extra| {
+        const cfg = Config{ .max_command_output_bytes = 4096, .extra_environment = extra };
+        var output = OutputCollector.init(std.testing.allocator, cfg);
+        defer output.deinit();
+        var emitter: OutputChunkEmitter = .forConfig(cfg);
+        defer emitter.deinit(std.testing.allocator);
+        try std.testing.expectEqual(extra.len != 0, emitter.masks != null);
+        try emitter.append(std.testing.allocator, &output, .stdout, text[0..30], cfg);
+        try emitter.append(std.testing.allocator, &output, .stdout, text[30..], cfg);
+        try emitter.finishMasks(std.testing.allocator, &output, cfg);
+        emitter.flush(std.testing.allocator, cfg);
+        try std.testing.expectEqualStrings(text, output.stdout.items);
+    }
+}
+
+test "FXC-1391: a real command that prints its token in two writes gets it masked in its result" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    const variables = [_]EnvironmentVariable{.{ .name = child_env.bridge_token_name, .value = test_bridge_token }};
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 4096,
+        .extra_environment = &variables,
+    }, std.testing.allocator, "t=$FX_MCP_CALL_TOKEN; printf 'A=%s' \"$(printf %s \"$t\" | cut -c1-30)\"; sleep 0.2; printf '%s\\n' \"$(printf %s \"$t\" | cut -c31-64)\"", "/tmp");
+    defer std.testing.allocator.free(result.output);
+    try std.testing.expect(std.mem.find(u8, result.output, test_bridge_token) == null);
+    try std.testing.expect(std.mem.find(u8, result.output, test_bridge_token[0..30]) == null);
+    try std.testing.expect(std.mem.find(u8, result.output, "A=" ++ test_masked_token) != null);
 }
 
 test "cancellation requested by a failing output callback dominates its error" {

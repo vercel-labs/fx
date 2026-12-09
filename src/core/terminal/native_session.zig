@@ -19,6 +19,8 @@ const env_settings = @import("../config/env_settings.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
+const stream_mask = @import("../shared/stream_mask.zig");
+const child_env = @import("../child_env/child_env.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1617,6 +1619,15 @@ const Session = struct {
     write_mutex: std.Io.Mutex = .init,
     lifecycle: contracts.Lifecycle = .starting,
     last_output_ms: i64,
+    /// The terminal command's own `fx mcp call` token, masked in its output
+    /// before the journal, the screen, or a match sees it (FXC-1391). Only
+    /// the output thread uses it, under `write_mutex`. Null for a terminal
+    /// the bridge did not register.
+    output_mask: ?stream_mask.Mask = null,
+    /// Room for one masked chunk: `output_chunk_bytes` plus the bytes a mask can hold.
+    output_mask_room: ?[]u8 = null,
+    /// When the shell last printed, for `releaseIdleOutput`.
+    last_raw_output_ms: i64 = 0,
     child_pid: ?std.posix.pid_t = null,
     child_token: ?process_identity.ProcessInstanceToken = null,
     term: ?std.process.Child.Term = null,
@@ -1760,6 +1771,7 @@ const Session = struct {
     }
 
     fn deinitUnlaunched(self: *Session) void {
+        if (self.output_mask_room) |room| self.alloc.free(room);
         self.engine.deinit();
         self.durable.deinit();
         if (self.startup_match) |pattern| self.alloc.free(pattern);
@@ -1957,6 +1969,7 @@ const Session = struct {
         child_owned = false;
         self.control_file = control;
         control_open = false;
+        try self.maskBridgeToken(request.environment);
         self.output_active.store(true, .release);
         self.output_thread = std.Thread.spawn(.{}, outputMain, .{self}) catch |err| {
             self.output_active.store(false, .release);
@@ -2750,12 +2763,65 @@ const Session = struct {
         return std.c.kill(-pid.?, signal) == 0;
     }
 
+    /// Masks `environment`'s bridge token in this terminal's output, when it
+    /// has one. Called before the output thread starts.
+    fn maskBridgeToken(self: *Session, environment: []const contracts.EnvironmentVariable) !void {
+        for (environment) |variable| {
+            if (!std.mem.eql(u8, variable.name, child_env.bridge_token_name)) continue;
+            const mask = stream_mask.Mask.init(variable.value) orelse return;
+            self.output_mask_room = try self.alloc.alloc(u8, output_chunk_bytes + stream_mask.out_room);
+            self.output_mask = mask;
+            self.last_raw_output_ms = io_mod.milliTimestamp();
+            return;
+        }
+    }
+
+    /// What the shell printed, with the token masked; the bytes a mask holds
+    /// wait for the next chunk.
     fn appendOutput(self: *Session, bytes: []const u8) void {
         var lost = false;
         defer if (lost) self.sendEndNoticeIfEnded();
         const zio = io_mod.getIo();
         self.write_mutex.lockUncancelable(zio);
         defer self.write_mutex.unlock(zio);
+        if (self.output_mask) |*mask| {
+            self.last_raw_output_ms = io_mod.milliTimestamp();
+            lost = self.appendShownOutputLocked(mask.feed(bytes, self.output_mask_room.?[0 .. bytes.len + stream_mask.out_room]));
+        } else {
+            lost = self.appendShownOutputLocked(bytes);
+        }
+    }
+
+    /// After `mask_idle_ms` with no output, lets out a short partial match of
+    /// the token, so a prompt that ends in a few of its digits shows.
+    fn releaseIdleOutput(self: *Session) void {
+        var lost = false;
+        defer if (lost) self.sendEndNoticeIfEnded();
+        const zio = io_mod.getIo();
+        self.write_mutex.lockUncancelable(zio);
+        defer self.write_mutex.unlock(zio);
+        const mask = if (self.output_mask) |*mask| mask else return;
+        if (!mask.holding() or io_mod.milliTimestamp() - self.last_raw_output_ms < mask_idle_ms) return;
+        lost = self.appendShownOutputLocked(mask.releaseIdle(self.output_mask_room.?[0..stream_mask.out_room]));
+    }
+
+    /// At the end of the output: lets out what the mask holds.
+    fn finishOutputMask(self: *Session) void {
+        var lost = false;
+        defer if (lost) self.sendEndNoticeIfEnded();
+        const zio = io_mod.getIo();
+        self.write_mutex.lockUncancelable(zio);
+        defer self.write_mutex.unlock(zio);
+        const mask = if (self.output_mask) |*mask| mask else return;
+        lost = self.appendShownOutputLocked(mask.finish(self.output_mask_room.?[0..stream_mask.out_room]));
+    }
+
+    /// Records output as the journal, the screen, and the startup match see
+    /// it. The caller holds `write_mutex`, and sends the end notice when
+    /// this returns that the journal lost the output.
+    fn appendShownOutputLocked(self: *Session, bytes: []const u8) bool {
+        if (bytes.len == 0) return false;
+        const zio = io_mod.getIo();
         var feed_result: ?terminal_engine.FeedResult = null;
         var checkpoint_cursor: ?contracts.RawCursor = null;
         self.mutex.lockUncancelable(zio);
@@ -2774,9 +2840,8 @@ const Session = struct {
                 },
             );
             self.persistLostLocked(now_ms);
-            lost = true;
             self.mutex.unlock(zio);
-            return;
+            return true;
         };
         if (self.screen_available) {
             feed_result = self.engine.feedMode(bytes, .native_live) catch |err| blk: {
@@ -2810,7 +2875,7 @@ const Session = struct {
 
         if (feed_result) |*result| {
             defer result.deinit(self.alloc);
-            const fd = master_fd orelse return;
+            const fd = master_fd orelse return false;
             for (result.replies.items) |reply| {
                 writeAllFd(fd, reply.bytes, true) catch |err| {
                     debug_trace.logf(
@@ -2818,7 +2883,7 @@ const Session = struct {
                         "terminal protocol reply failed id={s} err={s}",
                         .{ self.id, @errorName(err) },
                     );
-                    return;
+                    return false;
                 };
             }
         }
@@ -2826,7 +2891,7 @@ const Session = struct {
         if (checkpoint_cursor) |cursor| {
             self.mutex.lockUncancelable(zio);
             defer self.mutex.unlock(zio);
-            if (!self.screen_available) return;
+            if (!self.screen_available) return false;
             self.checkpointLocked(cursor, now_ms) catch |err| {
                 debug_trace.logf(
                     "terminal_host",
@@ -2835,6 +2900,7 @@ const Session = struct {
                 );
             };
         }
+        return false;
     }
 
     fn appendScreenTextLocked(
@@ -4320,8 +4386,9 @@ fn outputMain(session: *Session) void {
         }
         session.output_done.set(io_mod.getIo());
     }
-    var buffer: [256 * 1024]u8 = undefined;
+    var buffer: [output_chunk_bytes]u8 = undefined;
     const fd = session.master_fd orelse return;
+    defer session.finishOutputMask();
     while (true) {
         if (session.command_boundary_requested.load(.acquire)) {
             while (readOutputChunk(session, fd, &buffer, 0) catch return) {}
@@ -4330,14 +4397,22 @@ fn outputMain(session: *Session) void {
             session.command_boundary_done.set(io_mod.getIo());
             continue;
         }
-        _ = readOutputChunk(
+        const read = readOutputChunk(
             session,
             fd,
             &buffer,
             control_poll_ms,
         ) catch break;
+        if (!read) session.releaseIdleOutput();
     }
 }
+
+/// The most output one read takes from the terminal.
+const output_chunk_bytes = 256 * 1024;
+
+/// How long a terminal must print nothing before a short partial match of its
+/// token leaves as it came (`stream_mask.Mask.releaseIdle`).
+const mask_idle_ms: i64 = 1000;
 
 fn controlMain(session: *Session) void {
     defer {
@@ -4969,6 +5044,43 @@ test "durable journal preserves startup matches" {
         contracts.ReturnOutcome.condition_met,
         session.matchConditionLocked(.{ .match = "ready" }, io_mod.milliTimestamp()).?,
     );
+}
+
+test "FXC-1391: a terminal's own bridge token is masked before the journal and the screen, also split across reads" {
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-mask-token");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .command = "true",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+    const token = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    try session.maskBridgeToken(&.{
+        .{ .name = child_env.bridge_socket_name, .value = "/tmp/fx-mcp-test/s" },
+        .{ .name = child_env.bridge_token_name, .value = token },
+    });
+    session.lifecycle = .running;
+    const start = session.durable.available_cursor();
+    session.appendOutput("T=" ++ token[0..33]);
+    session.appendOutput(token[33..] ++ "\n");
+    // A prompt that ends in the token's first digits: it shows once the mask lets it go.
+    session.appendOutput("prompt " ++ token[0..4]);
+    session.finishOutputMask();
+    try std.testing.expect(!(try session.durable.contains(token, start)));
+    try std.testing.expect(!(try session.durable.contains(token[0..33], start)));
+    try std.testing.expect(try session.durable.contains("T=[redacted fx mcp call token]****", start));
+    try std.testing.expect(try session.durable.contains("prompt " ++ token[0..4], start));
 }
 
 test "command start match ignores profile output before its cursor" {

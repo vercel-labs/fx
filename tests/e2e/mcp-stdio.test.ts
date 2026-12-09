@@ -7139,8 +7139,10 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     });
     expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
     expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
+    lastAskOutput = result.stdout + result.stderr;
     return seen;
   };
+  let lastAskOutput = "";
 
   test("a command gets only its own fx mcp call access, never the access an outer fx's command gave this fx", async () => {
     // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
@@ -7151,7 +7153,8 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     // With MCP tools, the bridge registers each command and gives it its own access.
     const withTools = bridgeRoot("bridge-outer-access");
     for (const seen of await runShellCalls(withTools, calls, outer)) {
-      expect(seen).toMatch(/socket=\S*fx-mcp-[0-9a-f]+\/s token=[0-9a-f]{64} end/);
+      // fx masks the command's own token in what it prints (FXC-1391).
+      expect(seen).toMatch(/socket=\S*fx-mcp-[0-9a-f]+\/s token=\[redacted fx mcp call token\]\*{36} end/);
       expect(seen).not.toContain(outer.FX_MCP_CALL_SOCKET);
       expect(seen).not.toContain(outer.FX_MCP_CALL_TOKEN);
     }
@@ -7222,6 +7225,68 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       120_000,
     );
   }
+
+  // FXC-1391: fx masks a command's own `fx mcp call` token in everything it captures from the command: the tool
+  // result the model reads, the live output, the saved session, and the full-output file, for a captured command and
+  // a terminal, whole, split across writes, written one byte at a time, or deep in a huge output.
+  const masked = "[redacted fx mcp call token]" + "*".repeat(36);
+  const keepToken = (index: number) => `t=$FX_MCP_CALL_TOKEN; printf %s "$t" > token-${index}.txt`;
+  const tokenPart = (from: number, to: number) => `"$(printf %s "$t" | cut -c${from}-${to})"`;
+  const tokenCommands = [
+    (i: number) => `${keepToken(i)}; printf 'WHOLE=%s\\n' "$t"; printf 'ERR=%s\\n' "$t" >&2`,
+    (i: number) => `${keepToken(i)}; printf 'SPLIT=%s' ${tokenPart(1, 32)}; sleep 0.3; printf '%s\\n' ${tokenPart(33, 64)}`,
+    (i: number) => `${keepToken(i)}; printf 'SLOW='; n=1; while [ $n -le 64 ]; do printf %s "$(printf %s "$t" | cut -c$n)"; sleep 0.02; n=$((n+1)); done; echo`,
+    (i: number) => `${keepToken(i)}; { yes 0123456789abcdef | head -c 3000000; printf '\\nMID=%s\\n' "$t"; yes fedcba9876543210 | head -c 3000000; printf '\\nEND=%s\\n' "$t"; }`,
+  ];
+
+  for (const tty of [false, true]) {
+    test(`a ${tty ? "terminal" : "captured"} command's own fx mcp call token never reaches the model, the session, or a saved file, whole, split, slow, or deep in huge output`, async () => {
+      const root = bridgeRoot(`bridge-mask-${tty ? "tty" : "captured"}`);
+      const commands = tty ? tokenCommands.slice(0, 3) : tokenCommands;
+      const calls = commands.map((command, index) => ({ action: "run", command: command(index), ...(tty ? { tty: true } : {}) }));
+      const seen = await runShellCalls(root, calls);
+      const saved = filesUnder(join(root.home, ".fx"));
+      for (let index = 0; index < commands.length; index += 1) {
+        const tokenPath = join(root.workspace, `token-${index}.txt`);
+        if (!existsSync(tokenPath)) throw new Error(`command ${index} never ran; the shell call returned: ${seen[index]}`);
+        const token = readFileSync(tokenPath, "utf8");
+        expect(token).toMatch(/^[0-9a-f]{64}$/);
+        const label = { tty, command: index };
+        expect({ ...label, inResult: seen[index]!.includes(token) }).toEqual({ ...label, inResult: false });
+        expect({ ...label, inAsk: lastAskOutput.includes(token) }).toEqual({ ...label, inAsk: false });
+        expect({ ...label, files: saved.filter((path) => readFileSync(path).includes(token)) }).toEqual({ ...label, files: [] });
+        // No 32-digit half of the token is anywhere either, as a split write would leave it.
+        for (const half of [token.slice(0, 32), token.slice(32)]) {
+          expect({ ...label, half: seen[index]!.includes(half) || saved.some((path) => readFileSync(path).includes(half)) }).toEqual({ ...label, half: false });
+        }
+      }
+      expect(seen[0]).toContain(`WHOLE=${masked}`);
+      if (!tty) expect(seen[0]).toContain(`ERR=${masked}`);
+      expect(seen[1]).toContain(`SPLIT=${masked}`);
+      expect(seen[2]).toContain(`SLOW=${masked}`);
+      if (!tty) {
+        // The huge output's preview ends with its last line, and its full-output file holds both masked tokens.
+        expect(seen[3]).toContain(`END=${masked}`);
+        const full = saved.filter((path) => readFileSync(path).includes(`MID=${masked}`));
+        expect(full.length).toBeGreaterThan(0);
+        expect(readFileSync(full[0]!).includes(`END=${masked}`)).toBe(true);
+      }
+    }, 180_000);
+  }
+
+  test("output that only resembles the token leaves byte for byte, and a short start of it at the end shows", async () => {
+    const root = bridgeRoot("bridge-mask-resembles");
+    const seen = await runShellCalls(root, [
+      // 63 of the token's 64 digits, then another digit: not the token.
+      { action: "run", command: `${keepToken(0)}; printf 'NEAR=%sX%s\\n' ${tokenPart(1, 63)} ${tokenPart(2, 64)}` },
+      // The token's first 15 digits as the last bytes, then a pause: they show once output stops.
+      { action: "run", command: `${keepToken(1)}; printf 'TAIL=%s' ${tokenPart(1, 15)}; sleep 2` },
+    ]);
+    const near = readFileSync(join(root.workspace, "token-0.txt"), "utf8");
+    expect(seen[0]).toContain(`NEAR=${near.slice(0, 63)}X${near.slice(1)}\\n`);
+    const tail = readFileSync(join(root.workspace, "token-1.txt"), "utf8");
+    expect(seen[1]).toContain(`TAIL=${tail.slice(0, 15)}`);
+  }, 120_000);
 
   // A tty command's `fx mcp call` that waits in its safety review, with no shell call following the command. The
   // review answers only when the test lets it, or after a long safety limit, so a wait on it shows as a slow stop or

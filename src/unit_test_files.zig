@@ -101,6 +101,7 @@ test {
     _ = @import("core/app/app_bootstrap_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");
+    _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_folder_trust_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
@@ -125,7 +126,6 @@ test {
     _ = @import("core/app/copy_targets.zig");
     _ = @import("core/app/crash_panic.zig");
     _ = @import("core/app/host_record.zig");
-    _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/app/input_approval_runtime.zig");
     _ = @import("core/app/input_completion_runtime.zig");
     _ = @import("core/app/input_interrupt_runtime.zig");
@@ -550,6 +550,7 @@ test {
     _ = @import("core/shared/select_watch.zig");
     _ = @import("core/shared/self_exe.zig");
     _ = @import("core/shared/sort_utils.zig");
+    _ = @import("core/shared/stream_mask.zig");
     _ = @import("core/shared/terminal_env.zig");
     _ = @import("core/shared/terminal_hangup.zig");
     _ = @import("core/shared/testing_allocator.zig");
