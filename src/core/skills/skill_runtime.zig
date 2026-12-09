@@ -2294,6 +2294,10 @@ const CatalogRefreshTask = struct {
     catalog: ?LoadedCatalog = null,
     unchanged: bool = false,
     failure: ?anyerror = null,
+    /// How the last scan read the skills, and when it began on the awake
+    /// clock, for its trace line.
+    scan: ScanKind = .none,
+    scan_started_ms: i64 = 0,
     /// The pins this task loaded, until they move into its catalog.
     pins: ?ModPinsSet = null,
     /// Guards `chained` and the moment the task sets `done`, so a load handed
@@ -2302,6 +2306,16 @@ const CatalogRefreshTask = struct {
     /// A newer folder's load, handed over while this one scans. The worker
     /// scans it next, in place of finishing, and its result replaces this one's.
     chained: ?ChainedRefresh = null,
+
+    const ScanKind = enum {
+        none,
+        /// Every root and every known skill file stat as before.
+        unchanged,
+        /// The roots stat as before, and only the changed skill files are read.
+        changed_skills,
+        /// Every root is read again.
+        full,
+    };
 
     const ChainedRefresh = struct {
         generation: u64,
@@ -2360,6 +2374,8 @@ const CatalogRefreshTask = struct {
 
     fn run(self: *CatalogRefreshTask) void {
         while (true) {
+            self.scan = .none;
+            self.scan_started_ms = io_mod.awakeMilliTimestamp();
             self.refresh() catch |err| {
                 self.failure = err;
             };
@@ -2422,7 +2438,12 @@ const CatalogRefreshTask = struct {
             "failed"
         else
             "ok";
-        debug_trace.logf("skills", "refresh scan ended generation={d} outcome={s}", .{ self.generation, outcome });
+        debug_trace.logf("skills", "refresh scan ended generation={d} outcome={s} scan={s} ms={d}", .{
+            self.generation,
+            outcome,
+            @tagName(self.scan),
+            io_mod.awakeMilliTimestamp() - self.scan_started_ms,
+        });
         var next = self.chained orelse {
             self.done.store(true, .release);
             return false;
@@ -2466,14 +2487,21 @@ const CatalogRefreshTask = struct {
             mod_roots.items,
             stamp,
         )) {
-            .unchanged => self.unchanged = true,
+            .unchanged => {
+                self.scan = .unchanged;
+                self.unchanged = true;
+            },
             .catalog => |catalog| {
+                self.scan = .changed_skills;
                 var owned = catalog;
                 owned.mod_pins = self.pins;
                 self.pins = null;
                 self.catalog = owned;
             },
-            .full_discovery => try self.discover(mod_roots.items, stamp),
+            .full_discovery => {
+                self.scan = .full;
+                try self.discover(mod_roots.items, stamp);
+            },
         }
     }
 
@@ -2686,6 +2714,11 @@ pub const Runtime = struct {
     pending_refresh_action: ?PendingRefreshAction = null,
     refresh_task: ?*CatalogRefreshTask = null,
     refresh_pending: ?PendingRefresh = null,
+    /// The refresh that began while the person wrote the prompt in the
+    /// composer, after every turn that could change a skill had ended. The
+    /// prompt waits on it when it is sent, in place of a scan of its own,
+    /// which would hold the send for a whole scan of the skill folders.
+    draft_refresh_generation: ?u64 = null,
 
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         if (self.refresh_task) |task| {
@@ -2925,6 +2958,40 @@ pub const Runtime = struct {
             if (failed == generation) return .failed;
         }
         return .pending;
+    }
+
+    /// Whether the app starts the draft refresh now: the composer holds a
+    /// prompt being written, no agent works, and none began since the
+    /// composer was last empty or a turn last ended. An empty composer
+    /// forgets the one it had, so the next prompt starts its own.
+    pub fn draftRefreshWanted(self: *Runtime, drafting: bool, agents_working: bool) bool {
+        if (!drafting) {
+            self.draft_refresh_generation = null;
+            return false;
+        }
+        return !agents_working and self.draft_refresh_generation == null;
+    }
+
+    pub fn noteDraftRefresh(self: *Runtime, generation: u64) void {
+        self.draft_refresh_generation = generation;
+    }
+
+    /// A turn ended, and it may have changed a skill after the draft refresh
+    /// read it.
+    pub fn forgetDraftRefresh(self: *Runtime) void {
+        self.draft_refresh_generation = null;
+    }
+
+    /// The draft refresh a prompt sent now waits on, or null when the prompt
+    /// needs a refresh of its own: none began, an agent works, which may
+    /// change a skill after the refresh read it, or the refresh failed, which
+    /// a new one may not.
+    pub fn takeDraftRefresh(self: *Runtime, agents_working: bool) ?u64 {
+        const generation = self.draft_refresh_generation orelse return null;
+        self.draft_refresh_generation = null;
+        if (agents_working) return null;
+        if (self.generationStatus(generation) == .failed) return null;
+        return generation;
     }
 
     /// Whether a refresh runs, or waits to start.
@@ -4593,6 +4660,52 @@ test "skill refresh publishes one generation and coalesces one latest request" {
     _ = try runtime.requestRefresh(alloc, home, home, policy);
     try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, home, policy));
     try std.testing.expectEqual(@as(usize, 2), runtime.items.len);
+}
+
+test "a prompt being written starts one draft refresh while no agent works, and an empty composer forgets it" {
+    var runtime = Runtime{};
+    try std.testing.expect(!runtime.draftRefreshWanted(false, false));
+    try std.testing.expect(!runtime.draftRefreshWanted(true, true));
+    try std.testing.expect(runtime.draftRefreshWanted(true, false));
+    runtime.noteDraftRefresh(7);
+    try std.testing.expect(!runtime.draftRefreshWanted(true, false));
+    try std.testing.expect(!runtime.draftRefreshWanted(true, true));
+    try std.testing.expectEqual(@as(?u64, 7), runtime.draft_refresh_generation);
+
+    try std.testing.expect(!runtime.draftRefreshWanted(false, false));
+    try std.testing.expectEqual(@as(?u64, null), runtime.draft_refresh_generation);
+    try std.testing.expect(runtime.draftRefreshWanted(true, false));
+}
+
+test "a turn's end forgets the draft refresh, so the next one reads what the turn changed" {
+    var runtime = Runtime{};
+    runtime.noteDraftRefresh(3);
+    runtime.forgetDraftRefresh();
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+    try std.testing.expect(runtime.draftRefreshWanted(true, false));
+}
+
+test "a sent prompt takes the draft refresh once, unless an agent works or the refresh failed" {
+    var runtime = Runtime{};
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    runtime.noteDraftRefresh(4);
+    try std.testing.expectEqual(@as(?u64, 4), runtime.takeDraftRefresh(false));
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    // An agent that works may change a skill after the refresh read it.
+    runtime.noteDraftRefresh(5);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(true));
+    try std.testing.expectEqual(@as(?u64, null), runtime.draft_refresh_generation);
+
+    runtime.noteDraftRefresh(6);
+    runtime.failed_refresh_generation = 6;
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    // One still running is the prompt's to wait on.
+    runtime.noteDraftRefresh(8);
+    try std.testing.expectEqual(Runtime.GenerationStatus.pending, runtime.generationStatus(8));
+    try std.testing.expectEqual(@as(?u64, 8), runtime.takeDraftRefresh(false));
 }
 
 /// Tests only: whether the active catalog holds a skill named `name`.

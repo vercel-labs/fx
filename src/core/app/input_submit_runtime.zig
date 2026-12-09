@@ -1619,6 +1619,10 @@ pub fn SubmitRuntime(comptime App: type) type {
                 skill_tokens,
             );
             agent.submission.pending = PendingSubmission.init(draft);
+            // Taken here, before the composer empties, which forgets the draft refresh.
+            if (comptime @hasDecl(App, "takeDraftSkillRefresh")) {
+                agent.submission.pending.?.skill_refresh_generation = App.takeDraftSkillRefresh(app);
+            }
             noteWait(&agent.submission.pending.?, .starting_turn);
             app.shell.render_requests.request(.transcript);
             app.shell.render_requests.request(.footer);
@@ -1626,8 +1630,13 @@ pub fn SubmitRuntime(comptime App: type) type {
                 "input",
                 "pending_prompt_installed",
                 .{ .turn_id = draft.turn_id },
-                "prompt_bytes={d} images={d} skill_spans={d}",
-                .{ draft.prompt.len, draft.images.len, draft.skill_display_spans.len },
+                "prompt_bytes={d} images={d} skill_spans={d} draft_skill_refresh={d}",
+                .{
+                    draft.prompt.len,
+                    draft.images.len,
+                    draft.skill_display_spans.len,
+                    agent.submission.pending.?.skill_refresh_generation orelse 0,
+                },
             );
             return .installed;
         }
@@ -2866,6 +2875,10 @@ const PendingLifecycleFake = struct {
     credential: CredentialReadiness = .current,
     token_pass: enum { pending, current } = .current,
     skill_refresh_checks: usize = 0,
+    /// The refreshes a prompt asked for itself, and the one that ran while the
+    /// prompt was written, which the next installed prompt takes.
+    skill_refresh_requests: usize = 0,
+    draft_skill_refresh: ?u64 = null,
     /// The awake clock `SubmitRuntime` reads for the skill refresh limit;
     /// null reads the real one.
     awake_now_ms: ?i64 = null,
@@ -2965,6 +2978,7 @@ const PendingLifecycleFake = struct {
     ) !PendingSkillRefresh {
         self.skill_refresh_checks += 1;
         if (pending.skill_refresh_generation == null) {
+            self.skill_refresh_requests += 1;
             pending.skill_refresh_generation = 1;
         }
         return switch (self.skill_refresh) {
@@ -2972,6 +2986,11 @@ const PendingLifecycleFake = struct {
             .current => .current,
             .failed => error.InjectedSkillRefreshFailure,
         };
+    }
+
+    pub fn takeDraftSkillRefresh(self: *PendingLifecycleFake) ?u64 {
+        defer self.draft_skill_refresh = null;
+        return self.draft_skill_refresh;
     }
 
     pub fn awakeNowMs(self: *PendingLifecycleFake) i64 {
@@ -3398,6 +3417,36 @@ test "Ctrl+C on a waiting prompt puts the first prompt held behind it in its pla
     try std.testing.expectEqual(@as(usize, 1), app.held_admission_count);
     try std.testing.expectEqual(third, app.held_admissions[0].turn_id);
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
+}
+
+test "a prompt sent after its skill refresh ran while it was written waits on that refresh and asks for none" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator, .draft_skill_refresh = 9 };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "written first", &.{}));
+    try std.testing.expectEqual(@as(?u64, 9), app.agent().submission.pending.?.skill_refresh_generation);
+    try std.testing.expectEqual(@as(?u64, null), app.draft_skill_refresh);
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 1), app.skill_refresh_checks);
+    try std.testing.expectEqual(@as(usize, 0), app.skill_refresh_requests);
+}
+
+test "a prompt sent with no skill refresh from its writing asks for one of its own" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "pasted and sent", &.{}));
+    try std.testing.expectEqual(@as(?u64, null), app.agent().submission.pending.?.skill_refresh_generation);
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 1), app.skill_refresh_requests);
 }
 
 test "a waiting prompt says what it waits for at each step, and each wait starts when it begins" {

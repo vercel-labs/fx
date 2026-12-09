@@ -2014,6 +2014,9 @@ pub fn Runtime(comptime App: type) type {
                 if (lifecycle == .turn_finished) app_agents_runtime.Runtime(App).noteChildTurnFinished(app, agent, lifecycle.turn_finished);
             }
             if (lifecycle == .turn_finished) personal_shortcut_runtime.Runtime(App).reloadAfterTurn(app);
+            if (comptime @hasField(App, "skills") and @hasDecl(@FieldType(App, "skills"), "forgetDraftRefresh")) {
+                if (lifecycle == .turn_finished) app.skills.forgetDraftRefresh();
+            }
             if (transition.applied_activity_kind) |kind| {
                 applyToolActivity(&agent.stream, kind);
             }
