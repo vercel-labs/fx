@@ -27,6 +27,7 @@ import {
   createIsolatedTestHome,
   FX_BIN,
   fxChildEnv,
+  plainEnv,
   HAS_API_KEY,
   REPO_ROOT,
   runFx,
@@ -143,9 +144,9 @@ function maxLineWidth(text: string): number {
 }
 
 function sourceVersion(): string {
-  const source = readFileSync(join(REPO_ROOT, "src/main.zig"), "utf8");
+  const source = readFileSync(join(REPO_ROOT, "src/version.zig"), "utf8");
   const match = source.match(/pub const version = "([^"]+)";/);
-  if (!match) throw new Error("src/main.zig version declaration not found");
+  if (!match) throw new Error("src/version.zig version declaration not found");
   return match[1];
 }
 
@@ -5248,6 +5249,114 @@ describe("cli: status", () => {
   );
 
   test(
+    "a mistyped settings key suggests the current name, never a renamed one",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-renamed-typo-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+
+        for (const [typo, current] of [
+          ["statusLin", "status_line"],
+          ["notifictions", "sound"],
+          ["statusLin.context", "status_line"],
+        ]) {
+          const typed = await runFx(["config", "get", typo], { cwd, env });
+          expect(typed.code).toBe(2);
+          expect(typed.stderr).toStartWith(`fx config: unknown setting ${typo.split(".")[0]} (did you mean ${current}?)\n`);
+        }
+
+        // The same suggestion for a key found in the file.
+        writeFileSync(settingsPath, JSON.stringify({ statusLin: { context: true } }) + "\n", { mode: 0o600 });
+        const list = await runFx(["config", "list", "--json"], { cwd, env });
+        expect(list.code).toBe(0);
+        expect(JSON.parse(list.stdout).unknown).toEqual([{ key: "statusLin", file: "~/.fx/settings.json", workspace: null, suggestion: "status_line" }]);
+        const doctor = await runFx(["doctor", "config", "--json"], { cwd, env });
+        const details = JSON.parse(doctor.stdout).checks.map((check: { detail: string }) => check.detail);
+        expect(details).toContain("unknown setting statusLin in ~/.fx/settings.json (did you mean status_line?)");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx config unset clears a bad value saved under a renamed settings key",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-renamed-unset-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const warnings = async () => {
+          const doctor = await runFx(["doctor", "config", "--json"], { cwd, env });
+          return JSON.parse(doctor.stdout)
+            .checks.filter((check: { name: string; status: string }) => check.name === "config" && check.status === "warn")
+            .map((check: { detail: string }) => check.detail)
+            .filter((detail: string) => detail.includes("not true or false"));
+        };
+
+        for (const [saved, key] of [
+          [{ statusLine: { context: "yes" } }, "status_line.context"],
+          [{ workspaces: { [cwd]: { statusLine: { context: "yes" } } }, theme: "dark" }, "status_line.context"],
+          [{ workspaces: { [cwd]: { notifications: { max: 1 } } } }, "sound.max"],
+        ] as const) {
+          writeFileSync(settingsPath, JSON.stringify(saved) + "\n", { mode: 0o600 });
+          expect((await warnings()).length).toBe(1);
+          const unset = await runFx(["config", "unset", key], { cwd, env });
+          expect([unset.code, unset.stdout, unset.stderr]).toEqual([0, `${key} removed from ~/.fx/settings.json.\n`, ""]);
+          const after = JSON.parse(readFileSync(settingsPath, "utf8"));
+          expect(JSON.stringify(after)).not.toMatch(/statusLine|notifications|status_line|"sound"/);
+          expect(await warnings()).toEqual([]);
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx config set sound removes the workspace copies, so the value takes effect",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-sound-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+
+        for (const group of ["notifications", "sound"]) {
+          const saved = { workspaces: { [cwd]: { [group]: { max: true, turn_end: true }, fast_mode: true } } };
+          writeFileSync(settingsPath, JSON.stringify(saved) + "\n", { mode: 0o600 });
+          const set = await runFx(["config", "set", "sound.max", "false"], { cwd, env });
+          expect([set.code, set.stdout, set.stderr]).toEqual([0, "sound.max set to false in ~/.fx/settings.json.\n", ""]);
+          const get = await runFx(["config", "get", "sound.max"], { cwd, env });
+          expect([get.code, get.stdout]).toEqual([0, "false\n"]);
+          // Only the key fx config wrote leaves the workspace entry.
+          expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({
+            workspaces: { [cwd]: { sound: { turn_end: true }, fast_mode: true } },
+            sound: { max: false },
+          });
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx config set and unset change plain preferences and refuse the rest",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-set-")));
@@ -6474,7 +6583,7 @@ describe("cli: fx ask --resume works in the session's folder", () => {
   /// another process removed it: the shell keeps its folder, gone.
   async function askFromRemovedFolder(folder: string, env: Record<string, string | undefined>, args: string[], launchArgs: string[] = []) {
     const proc = Bun.spawn(["sh", "-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", folder, FX_BIN, ...launchArgs, "ask", "--json", "--full-access", ...args], {
-      env: env as Record<string, string>,
+      env: plainEnv(env) as Record<string, string>,
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -7172,6 +7281,27 @@ describe("cli: usage", () => {
         const text = await runFx(["usage"], { env });
         expect(text.stdout).toContain("Refresh failed: AI Gateway refused this sign-in.");
         expect(text.stdout).toContain("Requests      7");
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage says the team cannot read usage reports when AI Gateway answers 403",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-plan-", {
+        report: () => Response.json({ error: { message: "Custom reporting requires a paid plan" } }, { status: 403 }),
+      });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key" };
+      try {
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(1);
+        expect(JSON.parse(json.stdout)).toMatchObject({ status: "failed", reason: "not_available" });
+        const text = await runFx(["usage"], { env });
+        expect(text.stdout).toContain("Refresh failed: usage reports aren't available for this team.");
+        expect(text.stdout).not.toContain("refused this sign-in");
       } finally {
         fixture.stop();
       }
@@ -14704,6 +14834,49 @@ describe("fx login Token Pass status", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "fx ask names its version and stable channel in turn context for dev-channel doc checks",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace);
+      const gateway = startFakeGateway([fakeGatewayFinalText("ASK_VERSION_OK")]);
+      try {
+        const ask = await runFx(["ask", "--json", "--no-save", "Which fx am I running?"], {
+          cwd: workspace,
+          env: {
+            AI_GATEWAY_API_KEY: "fake-ask-version-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            HOME: home,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+          timeoutMs: TIMEOUT,
+        });
+        expect(ask.code, ask.stderr).toBe(0);
+        expect(gateway.requests).toHaveLength(1);
+
+        const request = JSON.parse(gateway.requests[0]!.body) as { prompt: Array<{ role: string; content: unknown }> };
+        const system = request.prompt
+          .filter((message) => message.role === "system")
+          .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
+          .join("\n");
+        // The E2E binary is a stable build, as the --version test above expects.
+        expect(system).toContain(`<fx-turn-context>\nfx_version: ${sourceVersion()}\nfx_channel: stable\nworkspace_root: `);
+        expect(system).toContain("marked `(dev channel only, ships in v...)`");
+        expect(system).toContain("when `fx_channel` is `stable` and `fx_version` is older than that version");
+        expect(system).toContain("`fx upgrade --channel dev`");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
 });
 
 describe("fx ask --json recovery", () => {
@@ -15428,7 +15601,7 @@ describe("cli: ask stream events", () => {
               FAKE_GATEWAY_MODEL,
               "hello",
             ],
-            { cwd: workspace, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+            { cwd: workspace, env: plainEnv(env), stdin: "ignore", stdout: "ignore", stderr: "ignore" },
           );
           await proc.exited;
           expect(Number(readFileSync(statusPath, "utf8").trim())).toBe(141);
@@ -15479,7 +15652,7 @@ describe("cli: ask stream events", () => {
               FAKE_GATEWAY_MODEL,
               "hello",
             ],
-            { cwd: workspace, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+            { cwd: workspace, env: plainEnv(env), stdin: "ignore", stdout: "ignore", stderr: "ignore" },
           );
           await proc.exited;
           expect(Number(readFileSync(statusPath, "utf8").trim())).toBe(1);
@@ -15913,7 +16086,7 @@ describe("cli: ask stream events", () => {
             FAKE_GATEWAY_MODEL,
             "read q.txt",
           ],
-          { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+          { cwd: workspace, env: plainEnv(env), stdin: "ignore", stdout: "pipe", stderr: "pipe" },
         );
         const exitCode = await proc.exited;
         expect(exitCode).toBe(1);
@@ -16063,7 +16236,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
       const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Choose the team." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "mcp-eio-key",
@@ -16081,7 +16254,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
           FX_STDIN_EIO_RECORD: record,
           FX_TRACE_LOG: trace,
           FX_TRACE_SCOPES: "mcp",
-        }),
+        })),
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -16160,7 +16333,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
       const started = Date.now();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Run ask_twice." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "mcp-elicit2025-key",
@@ -16178,7 +16351,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
           FX_STDIN_EIO_RECORD: record,
           FX_TRACE_LOG: trace,
           FX_TRACE_SCOPES: "mcp",
-        }),
+        })),
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -16244,7 +16417,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx mcp cal
       const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" mcp call mcp_fixture_echo - 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           FX_DISABLE_KEYCHAIN: "1",
@@ -16255,7 +16428,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx mcp cal
           LD_PRELOAD: library,
           FX_STDIN_EIO_ARM: arm,
           FX_STDIN_EIO_RECORD: record,
-        }),
+        })),
         stdin: "ignore",
         stdout: "pipe",
         stderr: "ignore",
@@ -16306,7 +16479,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask pro
       const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --no-save 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "stdin-eio-key",
@@ -16321,7 +16494,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask pro
           LD_PRELOAD: library,
           FX_STDIN_EIO_ARM: arm,
           FX_STDIN_EIO_RECORD: record,
-        }),
+        })),
         stdin: "ignore",
         stdout: "pipe",
         stderr: "ignore",
@@ -16386,7 +16559,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
       const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", `exec "$1" ask --full-access ${askArgs} 0<"$2" 1>"$3" 2>"$3"`, "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: workspace,
-        env,
+        env: plainEnv(env),
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -16667,7 +16840,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         ["/bin/sh", "-c", 'bin="$1"; tty="$2"; out="$3"; err="$4"; shift 4; exec "$bin" ask "$@" 0<"$tty" 1>"$out" 2>"$err"', "sh", FX_BIN, ttyPath, stdoutPath, stderrPath, ...args],
         {
           cwd: workspace,
-          env: fxChildEnv({
+          env: plainEnv(fxChildEnv({
             HOME: home,
             FX_HOME: join(home, ".fx"),
             AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
@@ -16680,7 +16853,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
             FX_GATEWAY_BASE_URL: gateway.baseUrl,
             FX_GATEWAY_CHAT_URL: gateway.chatUrl,
             FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-          }),
+          })),
           stdin: "ignore",
           stdout: "ignore",
           stderr: "ignore",

@@ -25,6 +25,7 @@ TraceVals == {"v1", "v2"}
 TraceMaxLen == 64
 TraceNoVal == "none"
 TraceIds == 0..64
+TraceWorks == {"w1"}
 
 ASSUME TLCSet(1, 0)
 

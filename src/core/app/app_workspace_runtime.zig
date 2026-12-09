@@ -46,7 +46,7 @@ pub fn Runtime(comptime App: type) type {
             match_spans: []file_index.MatchSpan,
             _: []u8,
         ) FileCompletionError!usize {
-            if (path_completion.queryMode(query) != .workspace_index or revision.scope_epoch != app.workspace.scope_epoch) return error.PathUnavailable;
+            if (revision.scope_epoch != app.workspace.scope_epoch) return error.PathUnavailable;
             var recent_storage: [recent_files.max_recent_files][]const u8 = undefined;
             const recent = if (comptime @hasField(App, "input_runtime")) app.input_runtime.picker.recentFilePaths(&recent_storage) else &.{};
             return app.file_index.searchAtRevision(revision, query, recent, out, match_spans);
@@ -86,16 +86,15 @@ pub fn Runtime(comptime App: type) type {
             return path_completion.queryMode(query) == .workspace_index;
         }
 
+        /// `indexed` says which lookup listed the row: the file index or a folder.
         pub fn isCurrentFileCompletion(
             app: *const App,
-            query: []const u8,
+            indexed: bool,
             path: []const u8,
             kind: file_index.CandidateKind,
         ) bool {
-            return switch (path_completion.queryMode(query)) {
-                .workspace_index => app.file_index.isCurrentCandidateKind(path, kind),
-                .explicit_path => path_completion.isCurrentCandidateKind(app.workspace_root, path, kind),
-            };
+            if (indexed) return app.file_index.isCurrentCandidateKind(path, kind);
+            return path_completion.isCurrentCandidateKind(app.workspace_root, path, kind);
         }
 
         fn invalidateScope(app: *App) void {

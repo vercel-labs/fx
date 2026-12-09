@@ -1,0 +1,341 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import unittest
+from unittest import mock
+
+from scripts import release_dry_run
+from scripts.release_dry_run import ISSUE_TITLE, ReleaseDryRunError, outcome, report
+from scripts.tests.test_pgso_concurrency import concurrency, render, top_level_triggers
+from scripts.tests.workflow_text import (
+    WORKFLOWS,
+    has_line,
+    top_level_block,
+    workflow_job,
+    workflow_jobs,
+    workflow_step,
+)
+
+DRY_RUN_PATH = WORKFLOWS / "release-dry-run.yml"
+RELEASE_PATH = WORKFLOWS / "release.yml"
+PGSO_WORKFLOWS = ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml", "pgso-macos-arm64.yml")
+
+PASSED = {
+    "build-linux-aarch64": {"result": "success", "outputs": {"artifact-id": "1"}},
+    "build-macos-arm64": {"result": "success", "outputs": {}},
+    "package-linux": {"result": "success", "outputs": {}},
+}
+
+
+def dry_run() -> str:
+    return DRY_RUN_PATH.read_text(encoding="utf-8")
+
+
+def release() -> str:
+    return RELEASE_PATH.read_text(encoding="utf-8")
+
+
+def without_lines(text: str, *prefixes: str) -> str:
+    return "".join(line for line in text.splitlines(keepends=True) if not line.startswith(prefixes))
+
+
+def fake_gh(open_issues: list[dict[str, object]]):
+    calls: list[tuple[list[str], str | None]] = []
+
+    def gh(args, stdin):
+        calls.append((list(args), stdin))
+        if list(args[:2]) == ["issue", "list"]:
+            return json.dumps(open_issues)
+        return ""
+
+    return gh, calls
+
+
+class OutcomeTests(unittest.TestCase):
+    def test_every_job_passing_is_a_pass(self) -> None:
+        self.assertEqual(("passed", []), outcome(PASSED))
+
+    def test_a_failed_job_is_named_and_the_jobs_it_skipped_are_not(self) -> None:
+        needs = {
+            **PASSED,
+            "build-macos-arm64": {"result": "failure"},
+            "check-macos-arm64": {"result": "skipped"},
+            "build-linux-x86_64": {"result": "failure"},
+        }
+        self.assertEqual(("failed", ["build-linux-x86_64", "build-macos-arm64"]), outcome(needs))
+
+    def test_a_cancelled_job_did_not_finish_and_is_reported(self) -> None:
+        # GitHub shows a job that ran past its timeout-minutes as cancelled.
+        self.assertEqual(("failed", ["package-linux"]), outcome({**PASSED, "package-linux": {"result": "cancelled"}}))
+
+    def test_a_job_without_a_known_result_is_an_error(self) -> None:
+        for value in ({}, {"result": None}, {"result": ""}, {"result": "neutral"}, {"result": 1}):
+            with self.subTest(value):
+                with self.assertRaisesRegex(ReleaseDryRunError, "no known result"):
+                    outcome({**PASSED, "package-linux": value})
+
+    def test_a_skipped_job_without_a_failure_is_incomplete_not_a_pass(self) -> None:
+        self.assertEqual(("incomplete", []), outcome({**PASSED, "package-linux": {"result": "skipped"}}))
+
+    def test_no_jobs_is_an_error_not_a_pass(self) -> None:
+        with self.assertRaises(ReleaseDryRunError):
+            outcome({})
+
+
+class ReportTests(unittest.TestCase):
+    FAILED = {**PASSED, "build-macos-arm64": {"result": "failure"}}
+
+    def test_a_failure_opens_the_issue_when_none_is_open(self) -> None:
+        gh, calls = fake_gh([{"number": 3, "title": f"{ISSUE_TITLE} again"}])
+        action = report(self.FAILED, repo="vercel-labs/fx", run_url="https://run/1", commit="abc", gh=gh)
+        self.assertEqual("opened an issue", action)
+        args, body = calls[-1]
+        self.assertEqual(["issue", "create", "--repo", "vercel-labs/fx", "--title", ISSUE_TITLE], args[:6])
+        self.assertIn("`build-macos-arm64`", body)
+        self.assertIn("https://run/1", body)
+        self.assertIn("`abc`", body)
+
+    def test_a_failure_comments_on_the_open_issue_with_the_exact_title(self) -> None:
+        gh, calls = fake_gh([{"number": 3, "title": f"{ISSUE_TITLE} again"}, {"number": 9, "title": ISSUE_TITLE}])
+        action = report(self.FAILED, repo="r", run_url="u", commit="c", gh=gh)
+        self.assertEqual("commented on #9", action)
+        self.assertEqual(["issue", "comment", "9"], calls[-1][0][:3])
+        self.assertNotIn("close", [args[1] for args, _ in calls])
+
+    def test_a_pass_closes_the_open_issue_after_a_comment(self) -> None:
+        gh, calls = fake_gh([{"number": 9, "title": ISSUE_TITLE}])
+        action = report(PASSED, repo="r", run_url="https://run/2", commit="def", gh=gh)
+        self.assertEqual("closed #9", action)
+        self.assertEqual(["issue", "comment", "9"], calls[-2][0][:3])
+        self.assertIn("passed on `def`", calls[-2][1])
+        self.assertEqual(["issue", "close", "9", "--repo", "r"], calls[-1][0])
+
+    def test_two_open_issues_with_the_title_get_one_comment_on_a_failure_and_both_close_on_a_pass(self) -> None:
+        issues = [{"number": 12, "title": ISSUE_TITLE}, {"number": 5, "title": ISSUE_TITLE}]
+        gh, calls = fake_gh(issues)
+        self.assertEqual("commented on #5", report(self.FAILED, repo="r", run_url="u", commit="c", gh=gh))
+        self.assertEqual(2, len(calls))
+        self.assertEqual(["issue", "comment", "5"], calls[-1][0][:3])
+        gh, calls = fake_gh(issues)
+        self.assertEqual("closed #5, #12", report(PASSED, repo="r", run_url="u", commit="c", gh=gh))
+        self.assertEqual(
+            [["issue", "close", "5", "--repo", "r"], ["issue", "close", "12", "--repo", "r"]],
+            [args for args, _ in calls if args[1] == "close"],
+        )
+
+    def test_the_issue_list_reads_past_the_first_hundred_matches(self) -> None:
+        gh, calls = fake_gh([{"number": n, "title": f"{ISSUE_TITLE} {n}"} for n in range(1, 151)] + [{"number": 41, "title": ISSUE_TITLE}])
+        self.assertEqual("commented on #41", report(self.FAILED, repo="r", run_url="u", commit="c", gh=gh))
+        listed = calls[0][0]
+        self.assertGreaterEqual(int(listed[listed.index("--limit") + 1]), 1000)
+
+    def test_a_pass_with_no_open_issue_changes_nothing(self) -> None:
+        gh, calls = fake_gh([])
+        self.assertIn("no issue is open", report(PASSED, repo="r", run_url="u", commit="c", gh=gh))
+        self.assertEqual(["list"], [args[1] for args, _ in calls])
+
+    def test_an_incomplete_run_never_calls_gh(self) -> None:
+        gh, calls = fake_gh([{"number": 9, "title": ISSUE_TITLE}])
+        report({**PASSED, "package-linux": {"result": "skipped"}}, repo="r", run_url="u", commit="c", gh=gh)
+        self.assertEqual([], calls)
+
+
+class GhErrorTests(unittest.TestCase):
+    def test_a_list_that_is_not_issues_is_an_error_not_a_traceback(self) -> None:
+        for listed in (
+            json.dumps([{"number": True, "title": ISSUE_TITLE}]),
+            json.dumps([{"number": 3.7, "title": ISSUE_TITLE}]),
+            json.dumps([{"number": "9", "title": ISSUE_TITLE}]),
+            json.dumps([{"number": 0, "title": ISSUE_TITLE}]),
+            "", "not json", "{}", '{"number": 1}', '["text"]', '[{"title": "x"}, {"number": 1}]', "null"):
+            with self.subTest(listed):
+                with self.assertRaisesRegex(ReleaseDryRunError, "gh issue list did not return"):
+                    report(
+                        {**PASSED, "package-linux": {"result": "failure"}},
+                        repo="r", run_url="u", commit="c", gh=lambda args, stdin: listed,
+                    )
+
+    def test_a_failed_gh_names_its_subcommand(self) -> None:
+        failed = subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 403")
+        with mock.patch.object(release_dry_run.child_process, "run", side_effect=failed):
+            with self.assertRaisesRegex(ReleaseDryRunError, "^gh issue close failed with status 1: HTTP 403$"):
+                release_dry_run.run_gh(["issue", "close", "9"], None)
+
+
+class MainTests(unittest.TestCase):
+    def run_main(self, needs: str | None) -> tuple[int, str]:
+        env = {} if needs is None else {"NEEDS": needs}
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(stderr):
+            with mock.patch.object(release_dry_run, "run_gh", side_effect=AssertionError("gh ran")):
+                code = release_dry_run.main(["report", "--repo", "r", "--run-url", "u", "--commit", "c"])
+        return code, stderr.getvalue()
+
+    def test_missing_or_bad_needs_fails_without_calling_gh(self) -> None:
+        for needs in (None, "", "not json", "[]", '{"job": "success"}'):
+            with self.subTest(needs):
+                code, stderr = self.run_main(needs)
+                self.assertEqual(1, code)
+                self.assertIn("release_dry_run: NEEDS", stderr)
+
+
+class TriggerAndSafetyTests(unittest.TestCase):
+    def test_runs_once_a_night_and_on_request_only(self) -> None:
+        triggers = top_level_triggers(dry_run())
+        self.assertEqual({"schedule", "workflow_dispatch"}, set(triggers))
+        self.assertRegex(triggers["schedule"], r'^    - cron: "\d{1,2} \d{1,2} \* \* \*"\n$')
+        self.assertEqual("", triggers["workflow_dispatch"])
+
+    def test_has_its_own_concurrency_group_and_never_cancels_a_running_night(self) -> None:
+        group, cancel = concurrency(dry_run())
+        release_group, _ = concurrency(release())
+        self.assertEqual("stable-release", release_group)
+        main = {"workflow": "Release dry run", "ref": "refs/heads/main"}
+        self.assertNotEqual(release_group, render(group, main))
+        self.assertNotIn("stable-release", group)
+        self.assertEqual("false", cancel)
+        self.assertNotIn("queue:", top_level_block(dry_run(), "concurrency"))
+
+    def test_no_job_waits_for_a_person_or_can_publish(self) -> None:
+        workflow = dry_run()
+        permissions = without_lines(top_level_block(workflow, "permissions"), "#", "\n")
+        self.assertEqual("  contents: read\n", permissions)
+        for job, body in workflow_jobs(workflow).items():
+            with self.subTest(job):
+                self.assertNotIn("environment:", body)
+                self.assertNotRegex(body, r"(contents|packages|id-token|deployments|actions): write")
+        for forbidden in (
+            "secrets.", "embed-google-client-secret", "git push", "git tag", "gh release",
+            "action-gh-release", "npm publish", "blob.vercel-storage.com", "sign-and-notarize",
+            "secrets: inherit",
+        ):
+            with self.subTest(forbidden):
+                self.assertNotIn(forbidden, workflow)
+
+    def test_only_the_report_job_may_write_issues(self) -> None:
+        for job, body in workflow_jobs(dry_run()).items():
+            with self.subTest(job):
+                self.assertEqual(job == "report", "issues: write" in body)
+
+
+class ReleaseParityTests(unittest.TestCase):
+    def test_runs_every_pgso_workflow_release_runs(self) -> None:
+        for name in PGSO_WORKFLOWS:
+            with self.subTest(name):
+                self.assertIn(f"uses: ./.github/workflows/{name}", release())
+                self.assertIn(f"uses: ./.github/workflows/{name}", dry_run())
+
+    def test_package_linux_is_releases_job_without_the_version_check(self) -> None:
+        ours = workflow_job(dry_run(), "package-linux")
+        theirs = workflow_job(release(), "package-linux")
+        self.assertTrue(has_line(ours, "needs: [build-linux-aarch64, build-linux-x86_64]", "    "))
+        # A comment above the next job header reads as the end of this body.
+        self.assertEqual(
+            without_lines(theirs, "    needs:", "    if:", "  #").rstrip(),
+            without_lines(ours, "    needs:", "  #").rstrip(),
+        )
+
+    def test_arm64_check_runs_releases_checks_before_signing(self) -> None:
+        ours = workflow_job(dry_run(), "check-macos-arm64")
+        theirs = workflow_job(release(), "sign-macos-arm64")
+        for name in ("Require native arm64 host", "Download eligible candidate", "Restore executable mode", "Confirm release eligibility"):
+            with self.subTest(name):
+                line = f"      - name: {name}\n"
+                self.assertEqual(workflow_step(theirs, line), workflow_step(ours, line))
+        self.assertTrue(has_line(ours, "runs-on: macos-15", "    "))
+        self.assertTrue(has_line(theirs, "runs-on: macos-15", "    "))
+
+    def test_intel_build_is_releases_build_without_signing(self) -> None:
+        ours = workflow_job(dry_run(), "build-macos-x86_64")
+        theirs = workflow_job(release(), "build-macos-x86_64")
+        self.assertEqual(
+            workflow_step(theirs, "      - name: Setup Zig\n"), workflow_step(ours, "      - name: Setup Zig\n")
+        )
+        build_run = re.compile(r"(?m)^        run: (zig build .*)$")
+        self.assertEqual(
+            build_run.search(workflow_step(theirs, "      - name: Build\n")).group(1),
+            build_run.search(workflow_step(ours, "      - name: Build\n")).group(1),
+        )
+        timeout = re.compile(r"(?m)^    timeout-minutes: (.*)$")
+        self.assertEqual(timeout.search(theirs).group(1), timeout.search(ours).group(1))
+        runs_on = re.compile(r"(?m)^    runs-on: (.*)$")
+        self.assertEqual(runs_on.search(theirs).group(1), runs_on.search(ours).group(1))
+
+    def test_each_candidate_is_smoke_tested(self) -> None:
+        workflow = dry_run()
+        for job, step, binary in (
+            ("package-linux", "Smoke-test the candidate", '"$RUNNER_TEMP/fx-pgso/candidate/fx"'),
+            ("check-macos-arm64", "Smoke-test the unsigned candidate", '"$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'),
+            ("build-macos-x86_64", "Smoke-test the unsigned Intel binary", "./zig-out/bin/fx"),
+        ):
+            with self.subTest(job):
+                text = workflow_step(workflow_job(workflow, job), f"      - name: {step}\n")
+                self.assertTrue(has_line(text, f"{binary} --version"))
+                self.assertTrue(has_line(text, f"{binary} help >/dev/null"))
+
+    def test_report_needs_every_job_and_reports_only_on_main(self) -> None:
+        jobs = workflow_jobs(dry_run())
+        body = jobs["report"]
+        needs = re.search(r"(?m)^    needs:\n((?:      - .*\n)+)", body)
+        self.assertIsNotNone(needs)
+        listed = {line.strip()[2:] for line in needs.group(1).splitlines()}
+        self.assertEqual(set(jobs) - {"report"}, listed)
+        self.assertTrue(has_line(body, "if: always() && github.ref == 'refs/heads/main'", "    "))
+        self.assertIn("NEEDS: ${{ toJSON(needs) }}", body)
+        self.assertIn("python3 -m scripts.release_dry_run report", body)
+
+
+BENCH_PATH = WORKFLOWS / "bench.yml"
+
+
+@unittest.skipIf(shutil.which("jq") is None, "jq is not installed")
+class BenchControlTests(unittest.TestCase):
+    """bench.yml's PGSO comparison takes a main control from the PGSO workflow,
+    Release, or the dry run, which is now the PGSO workflows' nightly run."""
+
+    def accepts(self, lane: str, run: dict[str, object]) -> bool:
+        step = workflow_step(BENCH_PATH.read_text(encoding="utf-8"), "      - name: Resolve immutable qualified artifacts\n")
+        program = re.search(r"jq -e --arg repo \"\$GITHUB_REPOSITORY\" --arg lane \"\$lane\" '(.*?)'", step, re.S)
+        self.assertIsNotNone(program)
+        base = {
+            "status": "completed", "conclusion": "success", "head_branch": "main",
+            "repository": {"full_name": "vercel-labs/fx"}, "head_repository": {"full_name": "vercel-labs/fx"},
+        }
+        result = subprocess.run(
+            ["jq", "-e", "--arg", "repo", "vercel-labs/fx", "--arg", "lane", lane, program.group(1)],
+            input=json.dumps({**base, **run}), capture_output=True, text=True, timeout=30,
+        )
+        return result.returncode == 0
+
+    def test_a_nightly_dry_run_on_main_is_a_control(self) -> None:
+        for event in ("schedule", "workflow_dispatch"):
+            with self.subTest(event):
+                self.assertTrue(self.accepts("control", {"path": ".github/workflows/release-dry-run.yml", "event": event}))
+
+    def test_a_dry_run_is_never_a_candidate_or_a_control_off_main(self) -> None:
+        dry = {"path": ".github/workflows/release-dry-run.yml", "event": "schedule"}
+        self.assertFalse(self.accepts("candidate", dry))
+        self.assertFalse(self.accepts("control", {**dry, "head_branch": "fazxes/x"}))
+        self.assertFalse(self.accepts("control", {**dry, "event": "push"}))
+        self.assertFalse(self.accepts("control", {**dry, "conclusion": "failure"}))
+
+    def test_the_other_sources_still_work(self) -> None:
+        self.assertTrue(self.accepts("candidate", {"path": ".github/workflows/pgso-macos-arm64.yml", "event": "workflow_dispatch"}))
+        self.assertTrue(self.accepts("control", {"path": ".github/workflows/release.yml", "event": "push"}))
+        self.assertFalse(self.accepts("candidate", {"path": ".github/workflows/release.yml", "event": "push"}))
+
+
+class CiTests(unittest.TestCase):
+    def test_ci_runs_this_test(self) -> None:
+        ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts.tests.test_release_dry_run", ci)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -95,6 +95,10 @@ pub fn isNoModel(model: []const u8) bool {
 pub const RunChoices = struct {
     /// The provider and model the session keeps, set only as a pair.
     pair: ?ProviderModel = null,
+    /// Whether `pair`'s model is a flagged `--model`, which a run's catalog
+    /// must list or be unable to judge. A `--provider` alone pairs with its
+    /// provider's own model, which no catalog check refuses.
+    pair_model_flagged: bool = false,
     effort: ?types.ReasoningEffort = null,
     fast_mode: ?bool = null,
     ultrafast_mode: ?bool = null,
@@ -229,6 +233,7 @@ pub fn runChoices(values: RunValues) RunChoices {
                 choices.model_not_kept = .{ .model = model, .provider = provider.value, .why = .not_served };
             } else {
                 choices.pair = .{ .provider = provider.value, .model = model };
+                choices.pair_model_flagged = true;
             }
         } else {
             debug_trace.logf("session", "run choice dropped model reason=no_provider", .{});
@@ -316,6 +321,9 @@ test "a run keeps only its flags, and a flagged provider only with a model of it
         .model = .{ .value = "gpt-flagged", .source = .flag },
     });
     try expectPair(.{ .provider = .codex, .model = "gpt-flagged" }, both_flags.pair);
+    // Only a flagged model waits for a catalog to list it.
+    try std.testing.expect(both_flags.pair_model_flagged);
+    try std.testing.expect(!with_env.pair_model_flagged and !with_profile.pair_model_flagged);
 
     // A flagged provider with no model of its own but FX_MODEL is not kept,
     // and the person is told so.

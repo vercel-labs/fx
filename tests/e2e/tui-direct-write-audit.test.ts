@@ -230,6 +230,54 @@ describe("tui: direct-write audit", () => {
         source: `const std = @import("std");
           fn leak() void { std.debug.print("leak", .{}); }`,
       },
+      {
+        name: "debug print in a test whose name and text hold braces",
+        path: "src/core/shared/brace_test.zig",
+        accepted: true,
+        source: `const std = @import("std");
+          test "a URL joined to the next one by \`}\`" {
+            const joined = "https://a.com}https://b.com"; // }
+            const close = '}';
+            const text =
+              \\\\}
+            ;
+            errdefer std.debug.print("{s} {c} {s}\\n", .{ joined, close, text });
+          }`,
+      },
+      {
+        name: "debug print after a test whose text holds an open brace",
+        path: "src/core/unexpected/after_brace_test.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          test "brace text" {
+            const open = "{";
+            _ = open;
+          }
+          fn leak() void { std.debug.print("leak", .{}); }`,
+      },
+      {
+        name: "stdout in a function whose signature comment holds an open brace",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn rogue(
+            // returns {handle}
+            x: usize,
+          ) void {
+            _ = x;
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "debug print in a test whose name holds an escaped quote",
+        path: "src/core/shared/escaped_test.zig",
+        accepted: true,
+        source: `const std = @import("std");
+          test "checks \\"shared\\": false" {
+            std.debug.print("inside test\\n", .{});
+          }`,
+      },
     ];
 
     for (const fixture of fixtures) {

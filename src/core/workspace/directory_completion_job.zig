@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const completion = @import("../input/file_completion_state.zig");
 const file_index = @import("file_index.zig");
@@ -186,6 +187,15 @@ pub const Job = struct {
         return std.Thread.spawn(.{}, Task.run, .{task});
     }
 
+    /// Tests only: blocks until the running lookup has published its result,
+    /// so a test waits on the lookup itself instead of polling a clock.
+    pub fn waitForPublished(self: *Job) void {
+        if (!builtin.is_test) @compileError("waitForPublished blocks; only tests may wait on a lookup");
+        const task = self.task orelse return;
+        if (task.thread) |thread| thread.join();
+        task.thread = null;
+    }
+
     /// Reaps only published tasks. Copies bounded output to the picker allocator,
     /// stages it (never presents it), then starts at most the latest pending request.
     pub fn harvest(self: *Job, alloc: std.mem.Allocator, state_alloc: std.mem.Allocator, state: *completion.State, eligible: bool) bool {
@@ -193,8 +203,12 @@ pub const Job = struct {
         const task = self.task orelse return false;
         if (!task.done.load(.acquire)) return false;
         if (!task.abandoned and task.request.matches(state)) {
-            if (task.failure) |err| {
-                fail(state_alloc, state, task.request.id, err);
+            if (task.failure) |err| switch (err) {
+                error.FolderMissing => {
+                    state.markFolderMissing();
+                    debug_trace.logf("input", "directory completion found no folder request={d}; searching the index", .{task.request.id});
+                },
+                else => fail(state_alloc, state, task.request.id, err),
             } else {
                 const rows = completion.Rows.copy(state_alloc, task.rows.?.results) catch |err| blk: {
                     fail(state_alloc, state, task.request.id, err);

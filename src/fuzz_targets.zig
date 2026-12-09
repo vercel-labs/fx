@@ -61,6 +61,7 @@ test {
     _ = @import("core/images/image_route.zig");
     _ = @import("core/mcp/elicitation.zig");
     _ = @import("core/mcp/features/tools.zig");
+    _ = @import("core/tool_repair/tool_repair.zig");
     _ = @import("core/tooling/toolbox.zig");
     _ = @import("core/tooling/tool_presentation.zig");
     _ = @import("core/tooling/tool_mcp_registry.zig");
@@ -153,4 +154,5 @@ test {
     _ = @import("core/shared/base64_decode.zig");
     _ = @import("core/shared/theme.zig");
     _ = @import("core/shared/zstd_decompress.zig");
+    _ = @import("core/regex/regex_fuzz.zig");
 }
