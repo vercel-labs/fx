@@ -286,7 +286,7 @@ async function waitForTapeLatency(
   throw new Error(`timed out waiting for tape output ${JSON.stringify(outputNeedle)}`);
 }
 
-// How long `ps` may take to print one process (RULES.md R2.3).
+// How long `ps`, `lsof` or `pgrep` may take for one process (RULES.md R2.3).
 const PS_TIMEOUT_MS = 10_000;
 
 function resourceSample(pid: number): ResourceSample {
@@ -306,11 +306,15 @@ function resourceSample(pid: number): ResourceSample {
   assert(Number.isSafeInteger(threads) && threads >= 1, `invalid thread count ${threads}`);
   const lsof = execFileSync("lsof", ["-a", "-p", String(pid), "-d", "0-999", "-Ff"], {
     encoding: "utf8",
+    timeout: PS_TIMEOUT_MS,
   });
   let childOutput = "";
   try {
-    childOutput = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8" });
-  } catch {}
+    childOutput = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: PS_TIMEOUT_MS });
+  } catch (error) {
+    // pgrep exits 1 when the process has no child; a timeout is not that.
+    if ((error as NodeJS.ErrnoException).code === "ETIMEDOUT") throw error;
+  }
   assert(Number.isSafeInteger(rss) && rss >= 0, `invalid RSS ${JSON.stringify(rssRaw)}`);
   return {
     rss_kib: rss,

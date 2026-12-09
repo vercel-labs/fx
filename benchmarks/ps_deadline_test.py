@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
-"""Every `ps` that a benchmark script runs has a deadline (RULES.md R2.3), so
-a `ps` that hangs cannot hang the benchmark (the deep review of #5025)."""
+"""The process tools that the benchmark scripts run, `ps`, `lsof` and `pgrep`,
+have a deadline (RULES.md R2.3), so one that hangs cannot hang the benchmark
+(the deep reviews of #5025 and #5038).
+
+This is a text scan of the .ts, .mjs and .js scripts. It checks a call to
+execFileSync, execSync or spawnSync whose first argument is the tool's name in
+quotes, and it finds the `timeout:` option up to the call's closing
+parenthesis, also over several lines. It does not see a command in a variable
+or a template string, a path such as /bin/ps, or Bun.spawnSync."""
 
 import pathlib
 import re
@@ -9,13 +16,32 @@ import unittest
 
 BENCHMARKS = pathlib.Path(__file__).resolve().parent
 SCRIPT_SUFFIXES = (".ts", ".mjs", ".js")
-# execFileSync("ps", [...], { ... }) or spawnSync("ps", ...), on one line.
-PS_CALL = re.compile(r"\b(?:execFileSync|execSync|spawnSync)\(\s*[\"']ps[\"'][^\n]*")
+TOOLS = ("ps", "lsof", "pgrep")
+CALL_START = re.compile(r"\b(?:execFileSync|execSync|spawnSync)\(\s*[\"'](" + "|".join(TOOLS) + r")[\"']")
+
+
+def call_text(text: str, start: int) -> str:
+    """The call that opens at `text[start]`, up to its closing parenthesis."""
+    depth = 0
+    for index in range(start, len(text)):
+        if text[index] == "(":
+            depth += 1
+        elif text[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+    return text[start:]
 
 
 def ps_calls_without_a_deadline(text: str) -> list[str]:
-    """The lines of `text` that run `ps` with no `timeout` option."""
-    return [match.group(0).strip() for match in PS_CALL.finditer(text) if "timeout:" not in match.group(0)]
+    """The first line of each call in `text` that runs a process tool with no
+    `timeout` option."""
+    missing = []
+    for match in CALL_START.finditer(text):
+        call = call_text(text, match.end() - len(match.group(0)) + match.group(0).index("("))
+        if not re.search(r"\btimeout\s*:", call):
+            missing.append(text[match.start() :].splitlines()[0].strip())
+    return missing
 
 
 class PsDeadlineTests(unittest.TestCase):
@@ -33,7 +59,12 @@ class PsDeadlineTests(unittest.TestCase):
             ps_calls_without_a_deadline('execFileSync("ps", ["-M", String(pid)], { encoding: "utf8" });\n'),
         )
         self.assertEqual([], ps_calls_without_a_deadline('execFileSync("ps", ["-M"], { encoding: "utf8", timeout: PS_TIMEOUT_MS });\n'))
-        self.assertEqual([], ps_calls_without_a_deadline('execFileSync("lsof", ["-p", "1"], { encoding: "utf8" });\n'))
+        self.assertEqual([], ps_calls_without_a_deadline('execFileSync("git", ["status"], { encoding: "utf8" });\n'))
+        self.assertEqual(
+            ['execFileSync("lsof", ["-p", "1"], {'],
+            ps_calls_without_a_deadline('const lsof = execFileSync("lsof", ["-p", "1"], {\n  encoding: "utf8",\n});\n'),
+        )
+        self.assertEqual([], ps_calls_without_a_deadline('execFileSync("pgrep", ["-P", "1"], {\n  encoding: "utf8",\n  timeout: MS,\n});\n'))
 
 
 if __name__ == "__main__":
