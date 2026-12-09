@@ -6,6 +6,7 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdtempSync,
   mkdirSync,
@@ -8042,6 +8043,185 @@ describe("cli: stored key file backend", () => {
     TIMEOUT,
   );
 
+  test.skipIf(platform() === "darwin")(
+    "a key file with another hard link is refused, and fx status names the file and the fix without its content",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-stored-key-linked-")));
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+      chmodSync(fxDir, 0o700);
+      const sentinel = "fxsentinel-d4-e2e-linked-key";
+      const keyPath = join(fxDir, "api-key");
+      writeFileSync(keyPath, sentinel, { mode: 0o600 });
+      chmodSync(keyPath, 0o600);
+      const otherLink = join(home, "backup-of-api-key");
+      linkSync(keyPath, otherLink);
+      const gateway = startFakeGateway([fakeGatewayFinalText("LINKED_KEY_MUST_NOT_ANSWER")]);
+      const env = {
+        ...NO_GATEWAY_AUTH,
+        HOME: home,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      };
+
+      try {
+        const status = await runFx(["status", "--json"], { env });
+        expect(status.code, status.stderr).toBe(0);
+        const statusJson = JSON.parse(status.stdout);
+        expect(statusJson.auth).toBe("missing");
+        expect(statusJson.auth_help).toContain("~/.fx/api-key has another hard link, so fx does not read it. Remove the other link, then try again.");
+        expect(statusJson.auth_help).not.toContain("chmod");
+
+        const ask = await runFx(["ask", "--json", "--no-save", "hello"], { env });
+        expect(ask.code, ask.stderr).toBe(1);
+        expect(JSON.parse(ask.stdout).error).toBe("CredentialStorageUnavailable");
+        expect(gateway.requests).toHaveLength(0);
+        for (const output of [status.stdout, status.stderr, ask.stdout, ask.stderr]) expect(output).not.toContain(sentinel);
+
+        // With the other link gone the key is used again.
+        rmSync(otherLink);
+        const fixed = await runFx(["status", "--json"], { env });
+        expect(JSON.parse(fixed.stdout).auth).toBe("stored API key (profile file)");
+      } finally {
+        gateway.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(platform() === "darwin")(
+    "fx status names each refused key file by its real place, also with FX_HOME outside HOME, with the fix for its cause",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-refused-place-home-")));
+      const outside = realpathSync(mkdtempSync(join(tmpdir(), "fx-refused-place-profile-")));
+      const sentinel = "fxsentinel-f5001-e2e-place";
+      try {
+        for (const fxHome of [undefined, join(outside, "fx-profile")]) {
+          const fxDir = fxHome ?? join(home, ".fx");
+          const shown = fxHome ?? "~/.fx";
+          const env = { ...NO_GATEWAY_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1", ...(fxHome ? { FX_HOME: fxHome } : {}) };
+          const cases: Array<{ name: string; setup: (path: string) => void; settings?: object; want: (place: string) => string }> = [
+            { name: "api-key", setup: (path) => { writeFileSync(path, sentinel, { mode: 0o600 }); chmodSync(path, 0o644); }, want: (place) => `fx could not read the stored API key: ${place} is open to other users, so fx does not read it. Run \`chmod 600 ${place}\`, then try again.` },
+            { name: "api-key", setup: (path) => { writeFileSync(join(home, "real-key"), sentinel, { mode: 0o600 }); symlinkSync(join(home, "real-key"), path); }, want: (place) => `fx could not read the stored API key: ${place} is not a plain file, so fx does not read it. Replace it with the real file, then try again.` },
+            { name: "api-key", setup: (path) => mkdirSync(path), want: (place) => `fx could not read the stored API key: ${place} is not a plain file, so fx does not read it. Replace it with the real file, then try again.` },
+            { name: "gemini-api-key", settings: { experimental: { google: true }, provider: "google" }, setup: (path) => { writeFileSync(path, sentinel, { mode: 0o600 }); linkSync(path, join(home, "other-link")); }, want: (place) => `fx could not read the saved Gemini API key: ${place} has another hard link, so fx does not read it. Remove the other link, then try again.` },
+          ];
+          for (const testCase of cases) {
+            rmSync(fxDir, { recursive: true, force: true });
+            rmSync(join(home, "real-key"), { force: true });
+            rmSync(join(home, "other-link"), { force: true });
+            mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+            chmodSync(fxDir, 0o700);
+            if (testCase.settings) writeFileSync(join(fxDir, "settings.json"), JSON.stringify(testCase.settings));
+            testCase.setup(join(fxDir, testCase.name));
+            const status = await runFx(["status", "--json"], { env });
+            expect(status.code, status.stderr).toBe(0);
+            const help = JSON.parse(status.stdout).auth_help;
+            expect(help).toContain(testCase.want(`${shown}/${testCase.name}`));
+            if (fxHome) expect(help).not.toContain("~/.fx");
+            expect(`${status.stdout}${status.stderr}`).not.toContain(sentinel);
+          }
+        }
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+        rmSync(outside, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx logout google leaves a Gemini key file it refuses as it is, and names the file and the fix",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-refused-gemini-logout-")));
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+      chmodSync(fxDir, 0o700);
+      writeFileSync(join(fxDir, "settings.json"), JSON.stringify({ experimental: { google: true } }));
+      const keyPath = join(fxDir, "gemini-api-key");
+      writeFileSync(keyPath, "fxsentinel-f5001-e2e-gemini", { mode: 0o600 });
+      chmodSync(keyPath, 0o644);
+      const env = { ...NO_GATEWAY_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+      try {
+        const logout = await runFx(["logout", "google"], { env });
+        expect(logout.code).toBe(1);
+        expect(logout.stderr).toBe("fx logout: kept the saved Gemini API key. ~/.fx/gemini-api-key is open to other users, so fx does not read it. Run `chmod 600 ~/.fx/gemini-api-key`, then try again.\n");
+        expect(readFileSync(keyPath, "utf8")).toBe("fxsentinel-f5001-e2e-gemini");
+        chmodSync(keyPath, 0o600);
+        const fixed = await runFx(["logout", "google"], { env });
+        expect(fixed.code, fixed.stderr).toBe(0);
+        expect(existsSync(keyPath)).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "saved MCP sign-ins replaced by a symlink are named as no plain file, never as saved by a newer fx",
+    async () => {
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-store-symlink-")));
+      const directory = join(home, ".fx", "mcp-credentials");
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      chmodSync(join(home, ".fx"), 0o700);
+      writeFileSync(join(home, "real-store.json"), JSON.stringify({ version: 1, servers: [] }), { mode: 0o600 });
+      symlinkSync(join(home, "real-store.json"), join(directory, "credentials-v3.json"));
+      writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: { fixture: { type: "http", url: "http://127.0.0.1:9/mcp" } } }));
+      try {
+        const logout = await runFx(["mcp", "logout", "fixture"], { env: { ...NO_GATEWAY_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" } });
+        expect(logout.code).toBe(1);
+        expect(logout.stderr).toContain("~/.fx/mcp-credentials/credentials-v3.json is not a plain file, so fx does not read it. Replace it with the real file, then try again.");
+        expect(logout.stderr).not.toContain("newer fx");
+        expect(lstatSync(join(directory, "credentials-v3.json")).isSymbolicLink()).toBe(true);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "saved MCP sign-ins open to other users are refused with the file and the fix, and never written over",
+    async () => {
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-store-open-")));
+      const directory = join(home, ".fx", "mcp-credentials");
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      chmodSync(join(home, ".fx"), 0o700);
+      const storePath = join(directory, "credentials-v3.json");
+      const sentinel = "fxsentinel-d4-e2e-mcp-access";
+      const credential = JSON.stringify({
+        access: sentinel, refresh: "fxsentinel-d4-e2e-mcp-refresh", expires_at_ms: null, skew_ms: 30_000,
+        token_endpoint: "http://127.0.0.1:9/token", revocation_endpoint: "http://127.0.0.1:9/revoke",
+        resource: "http://127.0.0.1:9/mcp", client_id: "fx-mcp-test-client", client_secret: null, method: "none",
+      });
+      writeFileSync(storePath, JSON.stringify({ version: 1, servers: [{ name: "fixture", url: "http://127.0.0.1:9/mcp", credential }] }), { mode: 0o644 });
+      chmodSync(storePath, 0o644);
+      writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: { fixture: { type: "http", url: "http://127.0.0.1:9/mcp" } } }));
+      const saved = readFileSync(storePath, "utf8");
+      const env = { ...NO_GATEWAY_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+
+      try {
+        const logout = await runFx(["mcp", "logout", "fixture"], { env });
+        expect(logout.code).toBe(1);
+        expect(logout.stderr).toContain("~/.fx/mcp-credentials/credentials-v3.json is open to other users");
+        expect(logout.stderr).toContain("chmod 600 ~/.fx/mcp-credentials/credentials-v3.json");
+        expect(`${logout.stdout}${logout.stderr}`).not.toContain(sentinel);
+        expect(readFileSync(storePath, "utf8")).toBe(saved);
+
+        chmodSync(storePath, 0o600);
+        const fixed = await runFx(["mcp", "logout", "fixture"], { env });
+        expect(fixed.code, fixed.stderr).toBe(0);
+        expect(readFileSync(storePath, "utf8")).not.toContain(sentinel);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "FX_DISABLE_KEYCHAIN=1 uses ~/.fx/api-key for fx status --json and fx ask",
     async () => {
@@ -10180,6 +10360,84 @@ describe("cli: credits", () => {
       } finally {
         gateway.stop();
         rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx processes that save Token Pass answers at once keep every team's answer, private to the user",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-token-pass-writers-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      const savedPath = join(home, ".fx", "token-pass.json");
+      const writers = 8;
+      const rounds = 3;
+      const gateway = startFakeGateway(
+        Array.from({ length: writers * rounds }, () => fakeGatewayFinalText("TOKEN_PASS_WRITER")),
+        { usage: (url) => url.pathname === "/coding-agent/v1/credits" ? Response.json({ balance: "5.00", token_pass: { remaining: "10.0" } }) : null },
+      );
+      try {
+        for (let round = 0; round < rounds; round += 1) {
+          rmSync(join(home, ".fx"), { recursive: true, force: true });
+          const results = await Promise.all(Array.from({ length: writers }, (_, index) =>
+            runFx(["ask", "--json", "Which model answers?"], {
+              // Outside the repository, so eight fx at once read no workspace.
+              cwd: root,
+              env: {
+                AI_GATEWAY_API_KEY: `fake-token-pass-writer-${round}-${index}`,
+                VERCEL_OIDC_TOKEN: undefined,
+                HOME: home,
+                FX_MODEL: undefined,
+                FX_DISABLE_KEYCHAIN: "1",
+                FX_GATEWAY_BASE_URL: gateway.baseUrl,
+                FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+                FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+                FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+                FX_AUTO_UPGRADE: "0",
+              },
+              timeoutMs: TIMEOUT,
+            })));
+          for (const result of results) expect(result.code, result.stderr).toBe(0);
+          const teams = JSON.parse(readFileSync(savedPath, "utf8")).teams;
+          expect(Object.values(teams)).toEqual(Array.from({ length: writers }, () => "has_pass"));
+          expect(lstatSync(savedPath).mode & 0o777).toBe(0o600);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "fx logout vercel keeps the Token Pass answers of credentials it did not sign out",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-token-pass-logout-")));
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+      chmodSync(fxDir, 0o700);
+      writeFileSync(join(fxDir, "auth.json"), JSON.stringify({
+        version: 1, issuer: "http://127.0.0.1:9", client_id: "test-client", access_token: "fxsentinel-d4-e2e-logout-access",
+        refresh_token: "fxsentinel-d4-e2e-logout-refresh", expires_at_ms: Date.now() + 3_600_000,
+        scope: "openid offline_access", token_type: "Bearer", team_id: "team_1", team_slug: "example-team",
+      }) + "\n", { mode: 0o600 });
+      const savedPath = join(fxDir, "token-pass.json");
+      // An API key's answer: the fx login has none, as it carries no account id.
+      const saved = JSON.stringify({ teams: { "0123456789abcdef0123456789abcdef": "has_pass" } }) + "\n";
+      writeFileSync(savedPath, saved, { mode: 0o600 });
+      try {
+        const result = await runFx(["logout", "vercel"], {
+          env: { ...NO_GATEWAY_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1", FX_TEST_OAUTH_ISSUER_URL: "http://127.0.0.1:9" },
+          timeoutMs: TIMEOUT,
+        });
+        expect(result.code, result.stderr).toBe(0);
+        expect(existsSync(join(fxDir, "auth.json"))).toBe(false);
+        expect(readFileSync(savedPath, "utf8")).toBe(saved);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
       }
     },
     TIMEOUT,

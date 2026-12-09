@@ -2,18 +2,28 @@
 //! profile as `token-pass.json`, so a session knows it from its first frame.
 //! A team is named by `token_pass.identity`, a hash that holds no secret.
 //! fx checks the answer again as each session starts and saves it when it
-//! changes. A missing or unreadable file, or one that is not a regular
-//! file, means fx knows nothing yet.
+//! changes. A missing or unreadable file, or one the profile store refuses,
+//! means fx knows nothing yet. Each change reads and rewrites the file under
+//! its lock, so two fx that save at once keep both answers. A change that
+//! finds a file the store refuses or cannot read leaves it as it is and saves
+//! nothing, as the file is only a cache: root and the user then keep each
+//! other's answers (`store_file.mayChange`).
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const store_file = @import("../auth/store.zig");
 const token_pass = @import("token_pass.zig");
 
 const Allocator = std.mem.Allocator;
 
 const file_name = "token-pass.json";
+const lock_name = "token-pass.lock";
+/// The TUI saves an answer on its main thread, and another fx holds the
+/// lock only for one read and one rename, so a save waits briefly and then
+/// gives up: the next session saves the answer again.
+const lock_wait_ms: u64 = 200;
 const max_file_bytes: usize = 16 * 1024;
 /// The most teams the file remembers. A new team past this drops the one
 /// saved longest ago.
@@ -21,9 +31,10 @@ const max_teams: usize = 16;
 
 /// The answer saved for `id`, or null when fx has none or cannot read it.
 pub fn load(alloc: Allocator, home: []const u8, id: []const u8) ?token_pass.Answer {
-    const path = profile_paths.rootPath(alloc, home, &.{file_name}) catch return null;
-    defer alloc.free(path);
-    const bytes = readFile(alloc, path) orelse return null;
+    var fx_dir = openExistingProfile(home) orelse return null;
+    defer fx_dir.close(io_mod.getIo());
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bytes = readSaved(alloc, fx_dir, store_file.placeOf(&place_buffer, home, &.{file_name})) orelse return null;
     defer alloc.free(bytes);
     return answerIn(alloc, bytes, id);
 }
@@ -31,30 +42,72 @@ pub fn load(alloc: Allocator, home: []const u8, id: []const u8) ?token_pass.Answ
 /// Saves `answer` for `id`, keeping the other teams' answers. Writes nothing
 /// when the file already holds that answer.
 pub fn save(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer) !void {
-    const path = try profile_paths.rootPath(alloc, home, &.{file_name});
-    defer alloc.free(path);
-    const existing = readFile(alloc, path);
+    var fx_dir = try openOrCreateProfile(home);
+    defer fx_dir.close();
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const place = store_file.placeOf(&place_buffer, home, &.{file_name});
+    var held = try store_file.lock(&fx_dir, file_name, place, .record, lock_name, lock_wait_ms);
+    defer held.release();
+    if (!mayChange(&held)) return;
+    const existing = readSaved(alloc, fx_dir.dir, place);
     defer if (existing) |bytes| alloc.free(bytes);
     if (existing) |bytes| {
         if (answerIn(alloc, bytes, id) == answer) return;
     }
     const text = try encodeWith(alloc, existing, id, answer);
     defer alloc.free(text);
-    const root = try profile_paths.rootDir(alloc, home);
-    defer alloc.free(root);
-    try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), root);
-    try io_mod.writeFileAtomic(alloc, path, text);
+    try held.save(alloc, text);
 }
 
-fn readFile(alloc: Allocator, path: []const u8) ?[]u8 {
-    // A FIFO or device in its place must not stall startup, so only an
-    // existing regular file opens.
-    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow) catch |err| {
-        if (err != error.FileNotFound) debug_trace.logf("token_pass", "saved answers unreadable err={s}", .{@errorName(err)});
-        return null;
-    };
-    defer file.close(io_mod.getIo());
-    return io_mod.readFileToEnd(alloc, &file, max_file_bytes) catch |err| {
+/// Forgets the answer saved for `id`, as the sign-out of the credential it
+/// names does, and keeps the other teams' answers. Writes nothing when the
+/// file holds no answer for `id`.
+pub fn forget(alloc: Allocator, home: []const u8, id: []const u8) !void {
+    var root = openExistingProfile(home) orelse return;
+    root.close(io_mod.getIo());
+    var fx_dir = try openOrCreateProfile(home);
+    defer fx_dir.close();
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const place = store_file.placeOf(&place_buffer, home, &.{file_name});
+    var held = try store_file.lock(&fx_dir, file_name, place, .record, lock_name, lock_wait_ms);
+    defer held.release();
+    if (!mayChange(&held)) return;
+    const existing = readSaved(alloc, fx_dir.dir, place) orelse return;
+    defer alloc.free(existing);
+    const text = (try encodeWithout(alloc, existing, id)) orelse return;
+    defer alloc.free(text);
+    try held.save(alloc, text);
+}
+
+/// Whether the change under `held` may rewrite the file. One the store refuses
+/// or cannot read, such as another user's, stays, and the change saves
+/// nothing.
+fn mayChange(held: *store_file.Locked) bool {
+    if (store_file.mayChange(held.current())) return true;
+    debug_trace.logf("token_pass", "saved answer not written reason=file_left_as_it_is", .{});
+    return false;
+}
+
+/// fx's folder when it exists, without making it: a read never writes.
+fn openExistingProfile(home: []const u8) ?std.Io.Dir {
+    var parent = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{}) catch return null;
+    defer parent.close(io_mod.getIo());
+    return parent.openDir(io_mod.getIo(), profile_paths.rootName(), .{ .follow_symlinks = false }) catch null;
+}
+
+fn openOrCreateProfile(home: []const u8) !io_mod.VerifiedDir {
+    var parent = io_mod.VerifiedDir{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) };
+    defer parent.close();
+    return io_mod.openOrCreateVerifiedPrivateDir(&parent, profile_paths.rootName());
+}
+
+/// The saved file's bytes, or null when there is none or the store refuses
+/// it. The file holds no secret, so one an older fx left readable by others
+/// is read (`store_file.Rule.record`). Caller owns the bytes.
+fn readSaved(alloc: Allocator, fx_dir: std.Io.Dir, place: []const u8) ?[]u8 {
+    // A FIFO or device in its place must not stall startup: the store opens
+    // only an existing regular file.
+    return store_file.read(alloc, fx_dir, file_name, place, .record, max_file_bytes) catch |err| {
         debug_trace.logf("token_pass", "saved answers unreadable err={s}", .{@errorName(err)});
         return null;
     };
@@ -85,44 +138,72 @@ fn teamsOf(value: std.json.Value) ?std.json.ObjectMap {
     return teams.object;
 }
 
-/// The file text with `id` set to `answer`, after the answers `existing`
-/// holds for other teams, oldest first. Caller owns the result.
-fn encodeWith(alloc: Allocator, existing: ?[]const u8, id: []const u8, answer: token_pass.Answer) ![]u8 {
-    var kept: std.ArrayList(struct { id: []const u8, answer: token_pass.Answer }) = .empty;
-    defer kept.deinit(alloc);
-    var parsed: ?std.json.Parsed(std.json.Value) = if (existing) |bytes|
-        std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch null
-    else
-        null;
-    defer if (parsed) |*value| value.deinit();
-    if (parsed) |value| if (teamsOf(value.value)) |teams| {
-        var it = teams.iterator();
-        while (it.next()) |entry| {
-            if (std.mem.eql(u8, entry.key_ptr.*, id)) continue;
-            if (entry.key_ptr.len != token_pass.identity_len) continue;
-            if (entry.value_ptr.* != .string) continue;
-            const saved = parseAnswer(entry.value_ptr.string) orelse continue;
-            try kept.append(alloc, .{ .id = entry.key_ptr.*, .answer = saved });
-        }
-    };
-    const drop = (kept.items.len + 1) -| max_teams;
+const Saved = struct { id: []const u8, answer: token_pass.Answer };
 
+/// The answers `teams` holds that fx can read, oldest first, leaving out
+/// `skip`. The entries borrow from `teams`.
+fn savedAnswers(alloc: Allocator, teams: std.json.ObjectMap, skip: []const u8) !std.ArrayList(Saved) {
+    var kept: std.ArrayList(Saved) = .empty;
+    errdefer kept.deinit(alloc);
+    var it = teams.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, skip)) continue;
+        if (entry.key_ptr.len != token_pass.identity_len) continue;
+        if (entry.value_ptr.* != .string) continue;
+        const saved = parseAnswer(entry.value_ptr.string) orelse continue;
+        try kept.append(alloc, .{ .id = entry.key_ptr.*, .answer = saved });
+    }
+    return kept;
+}
+
+/// The file text for `entries`, oldest first. Caller owns the result.
+fn encode(alloc: Allocator, entries: []const Saved) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     var json: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
     try json.beginObject();
     try json.objectField("teams");
     try json.beginObject();
-    for (kept.items[drop..]) |entry| {
+    for (entries) |entry| {
         try json.objectField(entry.id);
         try json.write(@tagName(entry.answer));
     }
-    try json.objectField(id);
-    try json.write(@tagName(answer));
     try json.endObject();
     try json.endObject();
     try out.writer.writeByte('\n');
     return out.toOwnedSlice();
+}
+
+/// The file text with `id` set to `answer`, after the answers `existing`
+/// holds for other teams, oldest first. Caller owns the result.
+fn encodeWith(alloc: Allocator, existing: ?[]const u8, id: []const u8, answer: token_pass.Answer) ![]u8 {
+    var parsed: ?std.json.Parsed(std.json.Value) = if (existing) |bytes|
+        std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch null
+    else
+        null;
+    defer if (parsed) |*value| value.deinit();
+    var kept: std.ArrayList(Saved) = if (parsed) |value| if (teamsOf(value.value)) |teams|
+        try savedAnswers(alloc, teams, id)
+    else
+        .empty else .empty;
+    defer kept.deinit(alloc);
+    const drop = (kept.items.len + 1) -| max_teams;
+    try kept.append(alloc, .{ .id = id, .answer = answer });
+    return encode(alloc, kept.items[drop..]);
+}
+
+/// The file text of `existing` without the answer for `id`, which a
+/// sign-out of the credential `id` names removes, or null when `existing`
+/// holds no answer for `id` or is no saved-answers file: then fx writes
+/// nothing. Caller owns the result.
+fn encodeWithout(alloc: Allocator, existing: []const u8, id: []const u8) !?[]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, existing, .{}) catch return null;
+    defer parsed.deinit();
+    const teams = teamsOf(parsed.value) orelse return null;
+    if (teams.get(id) == null) return null;
+    var kept = try savedAnswers(alloc, teams, id);
+    defer kept.deinit(alloc);
+    return try encode(alloc, kept.items);
 }
 
 fn testHome(alloc: Allocator, tmp: *std.testing.TmpDir) ![]u8 {
@@ -175,9 +256,9 @@ test "token pass memory: the file holds no secret and keeps the newest teams" {
     try std.testing.expect(load(alloc, home, &ids[1]) == null);
     for (ids[2..]) |*id| try std.testing.expectEqual(token_pass.Answer.has_pass, load(alloc, home, id).?);
 
-    const path = try profile_paths.rootPath(alloc, home, &.{file_name});
-    defer alloc.free(path);
-    const bytes = readFile(alloc, path).?;
+    var fx_dir = openExistingProfile(home).?;
+    defer fx_dir.close(io_mod.getIo());
+    const bytes = readSaved(alloc, fx_dir, file_name).?;
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "vck_example_key") == null);
 }
@@ -264,4 +345,182 @@ fn fuzzSavedAnswers(_: void, smith: *std.testing.Smith) anyerror!void {
     // it reads.
     try std.testing.expectEqual(answer, answerIn(alloc, text, id).?);
     try std.testing.expect(text.len <= max_file_bytes);
+}
+
+fn savedPath(alloc: Allocator, home: []const u8) ![]u8 {
+    return profile_paths.rootPath(alloc, home, &.{file_name});
+}
+
+fn permissionBits(path: []const u8) !u32 {
+    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false });
+    return @intCast(stat.permissions.toMode() & 0o777);
+}
+
+test "token pass memory: the file is written private to the user" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(alloc, &tmp);
+    defer alloc.free(home);
+    var id_buf: [token_pass.identity_len]u8 = undefined;
+    const id = token_pass.identity(&id_buf, .api_key, "vck_example_private", null);
+
+    try save(alloc, home, id, .has_pass);
+    const path = try savedPath(alloc, home);
+    defer alloc.free(path);
+    try std.testing.expectEqual(@as(u32, 0o600), try permissionBits(path));
+}
+
+test "token pass memory: a file an older fx left readable by others still loads and is saved private" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(alloc, &tmp);
+    defer alloc.free(home);
+    var first_buf: [token_pass.identity_len]u8 = undefined;
+    const first = token_pass.identity(&first_buf, .api_key, "vck_example_older", null);
+    var second_buf: [token_pass.identity_len]u8 = undefined;
+    const second = token_pass.identity(&second_buf, .api_key, "vck_example_newer", null);
+
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const older = try std.mem.concat(alloc, u8, &.{ "{\"teams\":{\"", first, "\":\"has_pass\"}}\n" });
+    defer alloc.free(older);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/" ++ file_name, .data = older, .flags = .{ .permissions = .fromMode(0o644) } });
+
+    try std.testing.expectEqual(token_pass.Answer.has_pass, load(alloc, home, first).?);
+    try save(alloc, home, second, .no_pass);
+    try std.testing.expectEqual(token_pass.Answer.has_pass, load(alloc, home, first).?);
+    const path = try savedPath(alloc, home);
+    defer alloc.free(path);
+    try std.testing.expectEqual(@as(u32, 0o600), try permissionBits(path));
+}
+
+test "token pass memory: a file with another hard link reads as no answer, and a save or forget leaves it as it is" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(alloc, &tmp);
+    defer alloc.free(home);
+    var first_buf: [token_pass.identity_len]u8 = undefined;
+    const first = token_pass.identity(&first_buf, .api_key, "vck_example_linked", null);
+    var second_buf: [token_pass.identity_len]u8 = undefined;
+    const second = token_pass.identity(&second_buf, .api_key, "vck_example_other", null);
+
+    try save(alloc, home, first, .has_pass);
+    try std.Io.Dir.hardLink(tmp.dir, ".fx/" ++ file_name, tmp.dir, "elsewhere", io_mod.getIo(), .{});
+    const linked = try tmp.dir.readFileAlloc(io_mod.getIo(), "elsewhere", alloc, .limited(max_file_bytes));
+    defer alloc.free(linked);
+
+    try std.testing.expect(load(alloc, home, first) == null);
+    // A cache: the save skips the file, as does a sign-out's forget.
+    try save(alloc, home, second, .no_pass);
+    try forget(alloc, home, first);
+    const after = try tmp.dir.readFileAlloc(io_mod.getIo(), "elsewhere", alloc, .limited(max_file_bytes));
+    defer alloc.free(after);
+    try std.testing.expectEqualStrings(linked, after);
+    const in_place = try tmp.dir.readFileAlloc(io_mod.getIo(), ".fx/" ++ file_name, alloc, .limited(max_file_bytes));
+    defer alloc.free(in_place);
+    try std.testing.expectEqualStrings(linked, in_place);
+}
+
+/// Writes `count` answers, each for its own team, starting at team `first`.
+const ConcurrentWriter = struct {
+    home: []const u8,
+    first: usize,
+    count: usize,
+    failures: *std.atomic.Value(usize),
+
+    fn run(self: ConcurrentWriter) void {
+        for (self.first..self.first + self.count) |index| {
+            var id_buf: [token_pass.identity_len]u8 = undefined;
+            save(std.heap.smp_allocator, self.home, writerTeam(&id_buf, index), .has_pass) catch {
+                _ = self.failures.fetchAdd(1, .seq_cst);
+            };
+        }
+    }
+};
+
+fn writerTeam(buf: *[token_pass.identity_len]u8, index: usize) []const u8 {
+    var key_buf: [48]u8 = undefined;
+    const key = std.mem.print(&key_buf, "vck_example_writer_{d}", .{index}) catch unreachable;
+    return token_pass.identity(buf, .api_key, key, null);
+}
+
+test "token pass memory: two writers at once lose no team's answer" {
+    const alloc = std.testing.allocator;
+    const per_writer = max_teams / 2;
+    const rounds = 20;
+    for (0..rounds) |_| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(alloc, &tmp);
+        defer alloc.free(home);
+        var failures = std.atomic.Value(usize).init(0);
+        const a = try std.Thread.spawn(.{}, ConcurrentWriter.run, .{ConcurrentWriter{ .home = home, .first = 0, .count = per_writer, .failures = &failures }});
+        const b = try std.Thread.spawn(.{}, ConcurrentWriter.run, .{ConcurrentWriter{ .home = home, .first = per_writer, .count = per_writer, .failures = &failures }});
+        a.join();
+        b.join();
+        try std.testing.expectEqual(@as(usize, 0), failures.load(.seq_cst));
+        var lost: usize = 0;
+        for (0..2 * per_writer) |index| {
+            var id_buf: [token_pass.identity_len]u8 = undefined;
+            if (load(alloc, home, writerTeam(&id_buf, index)) == null) lost += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), lost);
+    }
+}
+
+test "token pass memory: a sign-out removes the signed-out credential's answer and keeps every other" {
+    const alloc = std.testing.allocator;
+    const x = "0123456789abcdef0123456789abcdef";
+    const y = "fedcba9876543210fedcba9876543210";
+    const z = "00000000000000000000000000000000";
+    const existing = "{\"teams\":{\"" ++ y ++ "\":\"no_pass\",\"" ++ x ++ "\":\"has_pass\",\"" ++ z ++ "\":\"has_pass\"}}";
+    const text = (try encodeWithout(alloc, existing, x)).?;
+    defer alloc.free(text);
+    try std.testing.expect(answerIn(alloc, text, x) == null);
+    try std.testing.expectEqual(token_pass.Answer.no_pass, answerIn(alloc, text, y).?);
+    try std.testing.expectEqual(token_pass.Answer.has_pass, answerIn(alloc, text, z).?);
+    // The others keep their order, oldest first.
+    try std.testing.expect(std.mem.find(u8, text, y).? < std.mem.find(u8, text, z).?);
+}
+
+test "token pass memory: a sign-out of a credential with no answer, or over an empty or broken file, writes nothing" {
+    const alloc = std.testing.allocator;
+    const x = "0123456789abcdef0123456789abcdef";
+    const y = "fedcba9876543210fedcba9876543210";
+    for ([_][]const u8{
+        "{\"teams\":{\"" ++ y ++ "\":\"has_pass\"}}",
+        "{\"teams\":{}}",
+        "",
+        "not json",
+        "[]",
+        "{\"teams\":[]}",
+    }) |existing| {
+        try std.testing.expect((try encodeWithout(alloc, existing, x)) == null);
+    }
+}
+
+test "token pass memory: forget removes one team's saved answer under the lock and keeps the others" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(alloc, &tmp);
+    defer alloc.free(home);
+    var gone_buf: [token_pass.identity_len]u8 = undefined;
+    const gone = token_pass.identity(&gone_buf, .api_key, "vck_example_gone", null);
+    var kept_buf: [token_pass.identity_len]u8 = undefined;
+    const kept = token_pass.identity(&kept_buf, .api_key, "vck_example_kept", null);
+
+    // No profile at all: nothing to forget, and nothing made.
+    try forget(alloc, home, gone);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), ".fx", .{}));
+
+    try save(alloc, home, gone, .has_pass);
+    try save(alloc, home, kept, .no_pass);
+    try forget(alloc, home, gone);
+    try std.testing.expect(load(alloc, home, gone) == null);
+    try std.testing.expectEqual(token_pass.Answer.no_pass, load(alloc, home, kept).?);
+    try forget(alloc, home, gone);
+    try std.testing.expectEqual(token_pass.Answer.no_pass, load(alloc, home, kept).?);
 }

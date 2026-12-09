@@ -32,6 +32,10 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const native_keychain = @import("../hosts/native_keychain.zig");
 const leased_lock = @import("../shared/leased_lock.zig");
 const secret = @import("../auth/secret.zig");
+const store_file = @import("../auth/store.zig");
+
+/// Room for `Store.refusalText` and `Store.readFailure`.
+pub const refusal_text_bytes = store_file.fix_text_bytes;
 const json_decode = @import("../shared/json_decode.zig");
 const dropped_logins = @import("dropped_logins.zig");
 const login_words = @import("login_words.zig");
@@ -96,10 +100,12 @@ pub const Store = struct {
         return .{ .home = home, .backend = selectBackend(builtin.target.os.tag, disable_switch, available) };
     }
 
-    /// Where the store is, for a message about one that can't be read.
-    pub fn place(s: Store) []const u8 {
+    /// Where the store is, for a message about one that can't be read: its
+    /// file as fx names it, with `~` only under the home folder, held in
+    /// `buffer`, or the Keychain item.
+    pub fn place(s: Store, buffer: []u8) []const u8 {
         return switch (s.backend) {
-            .file => "~/" ++ profile_paths.root_dir_name ++ "/" ++ profile_paths.mcp_credentials_dir_name ++ "/" ++ file_name,
+            .file => store_file.placeOf(buffer, s.home, &.{ profile_paths.mcp_credentials_dir_name, file_name }),
             .keychain => "the Keychain item " ++ native_keychain.mcp_host_credentials_service_name,
         };
     }
@@ -107,13 +113,31 @@ pub const Store = struct {
     /// Why the store couldn't be written, for a notice: "<place> couldn't be
     /// written: <why>", held in `buffer`.
     pub fn writeFailure(s: Store, buffer: []u8, err: anyerror) []const u8 {
-        return std.mem.print(buffer, "{s} couldn't be written: {s}", .{ s.place(), cause(err, "write") }) catch "the saved MCP sign-ins couldn't be written";
+        var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        return std.mem.print(buffer, "{s} couldn't be written: {s}", .{ s.place(&place_buffer), cause(err, "write") }) catch "the saved MCP sign-ins couldn't be written";
     }
 
     /// Why the store couldn't be read, for a server's status: "<place>
     /// couldn't be read: <why>", held in `buffer`.
     pub fn readFailure(s: Store, buffer: []u8, err: anyerror) []const u8 {
-        return std.mem.print(buffer, "{s} couldn't be read: {s}", .{ s.place(), cause(err, "read") }) catch "the saved MCP sign-ins couldn't be read";
+        if (err == error.CredentialStoreUnreadable) if (s.refusalText(buffer)) |text| return text;
+        var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        return std.mem.print(buffer, "{s} couldn't be read: {s}", .{ s.place(&place_buffer), cause(err, "read") }) catch "the saved MCP sign-ins couldn't be read";
+    }
+
+    /// Why fx does not read the store's file and what to do, held in
+    /// `buffer`, or null when the store is not a file fx refuses.
+    pub fn refusalText(s: Store, buffer: []u8) ?[]const u8 {
+        if (s.backend != .file) return null;
+        var root = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(s.home), .{}) catch return null;
+        defer root.close(io_mod.getIo());
+        var fx_dir = root.openDir(io_mod.getIo(), profile_paths.rootName(), .{ .follow_symlinks = false }) catch return null;
+        defer fx_dir.close(io_mod.getIo());
+        var dir = fx_dir.openDir(io_mod.getIo(), profile_paths.mcp_credentials_dir_name, .{ .follow_symlinks = false }) catch return null;
+        defer dir.close(io_mod.getIo());
+        const why = store_file.refusalNow(dir, file_name, .secret) orelse return null;
+        var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        return store_file.fixText(buffer, s.place(&place_buffer), why);
     }
 
     /// A store error in words, for an attempt to `verb` the store.
@@ -351,7 +375,7 @@ pub const Store = struct {
                 error.KeychainItemNotFound => null,
                 else => return err,
             },
-            .file => try readFile(alloc, &locked.dir),
+            .file => try readFile(alloc, &locked.dir, s),
         }) orelse return .{};
         defer secret.zeroAndFree(alloc, bytes);
         return Doc.parse(alloc, bytes) catch |err| switch (err) {
@@ -512,17 +536,15 @@ fn writeDropped(alloc: Allocator, dir: *io_mod.VerifiedDir, doc: *const dropped_
 /// The store file's bytes, or null when there is none. A path that isn't a
 /// regular file, such as a fifo, fails with `error.CredentialStoreUnreadable`
 /// instead of waiting for a writer.
-fn readFile(alloc: Allocator, dir: *io_mod.VerifiedDir) !?[]u8 {
-    var file = io_mod.openExistingReadOnlyRegularFile(dir.dir, file_name, .no_follow) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        error.DurablePathUnsafe => {
-            debug_trace.logf("mcp", "MCP credential store isn't a regular file, left as it is", .{});
+fn readFile(alloc: Allocator, dir: *io_mod.VerifiedDir, s: Store) !?[]u8 {
+    var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    return store_file.read(alloc, dir.dir, file_name, s.place(&place_buffer), .secret, max_store_bytes) catch |err| switch (err) {
+        error.DurablePathUnsafe, error.CredentialFileRefused => {
+            debug_trace.logf("mcp", "MCP credential store refused, left as it is err={s}", .{@errorName(err)});
             return error.CredentialStoreUnreadable;
         },
         else => return err,
     };
-    defer file.close(io_mod.getIo());
-    return try io_mod.readFileToEnd(alloc, &file, max_store_bytes);
 }
 
 const Entry = struct {
@@ -761,7 +783,7 @@ test "v1's logins aren't taken over, and an older fx's store with its flag is re
     try testing.expectEqual(@as(?[]u8, null), try store.get(testing.allocator, linear));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, test_path, .{}));
     // An older fx wrote its flag; the login is found, and the flag goes.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = "{\"version\":1,\"imported_v1\":true,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"{}\"}]}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = "{\"version\":1,\"imported_v1\":true,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"{}\"}]}", .flags = .{ .permissions = .fromMode(0o600) } });
     const got = (try store.get(testing.allocator, linear)) orelse return error.TestUnexpectedResult;
     defer secret.zeroAndFree(testing.allocator, got);
     try testing.expectEqualStrings("{}", got);
@@ -806,8 +828,13 @@ test "the store is the one no older fx opens" {
     try testing.expectEqualStrings("credentials-v3.json", file_name);
     try testing.expectEqualStrings("credentials-v3.lock", lock_file_name);
     try testing.expectEqualStrings("FX_MCP_OAUTH_CREDENTIALS_V3", native_keychain.mcp_host_credentials_service_name);
-    try testing.expectEqualStrings("the Keychain item FX_MCP_OAUTH_CREDENTIALS_V3", (Store{ .home = "/Users/example", .backend = .keychain }).place());
-    try testing.expectEqualStrings("~/.fx/mcp-credentials/credentials-v3.json", (Store{ .home = "/Users/example", .backend = .file }).place());
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try testing.expectEqualStrings("the Keychain item FX_MCP_OAUTH_CREDENTIALS_V3", (Store{ .home = "/Users/example", .backend = .keychain }).place(&buffer));
+    try testing.expectEqualStrings("~/.fx/mcp-credentials/credentials-v3.json", (Store{ .home = "/Users/example", .backend = .file }).place(&buffer));
+    // With FX_HOME outside the home folder, the store names its real place.
+    try profile_paths.useFxHome("/srv/fx-profile", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    try testing.expectEqualStrings("/srv/fx-profile/mcp-credentials/credentials-v3.json", (Store{ .home = "/Users/example", .backend = .file }).place(&buffer));
 }
 
 test "MCP credential backend selection uses file when FX_DISABLE_KEYCHAIN is on" {
@@ -1140,24 +1167,24 @@ test "a store file that names a key twice keeps no copy alive: a put leaves one 
     };
 
     // A logout takes every entry of the key.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice, .flags = .{ .permissions = .fromMode(0o600) } });
     try testing.expect(try store.remove(alloc, key));
     try Check.saved(store, key, null);
     try Check.saved(store, other, "p1");
 
     // A drop of the login readers see, the first, takes every entry of the key.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice, .flags = .{ .permissions = .fromMode(0o600) } });
     try testing.expect(try store.removeIfSame(alloc, key, digest("first"), refused));
     try Check.saved(store, key, null);
     _ = try store.remove(alloc, key);
 
     // The hidden second is no login of this fx's: readers see the first, which stays.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice, .flags = .{ .permissions = .fromMode(0o600) } });
     try testing.expect(!try store.removeIfSame(alloc, key, digest("second"), refused));
     try Check.saved(store, key, "first");
 
     // A save leaves one entry of the key: one remove after it leaves none.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice, .flags = .{ .permissions = .fromMode(0o600) } });
     try store.put(alloc, key, "new");
     try Check.saved(store, key, "new");
     const bytes = try tmp.dir.readFileAlloc(testing.io, test_path, alloc, .limited(1 << 16));
@@ -1245,10 +1272,10 @@ test "a dropped login's reason is kept in a private file while no login is saved
     try testing.expect(try store.removeIfSame(alloc, key, digest(credential), refused));
     const stored = try tmp.dir.readFileAlloc(testing.io, test_path, alloc, .limited(1 << 16));
     defer alloc.free(stored);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = "not json" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = "not json", .flags = .{ .permissions = .fromMode(0o600) } });
     try testing.expectEqual(login_words.Reason.Kind.refresh_refused, store.droppedRecord(alloc, key).?.reason().kind);
     try testing.expect(store.droppedRecord(alloc, other) == null);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = stored });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = stored, .flags = .{ .permissions = .fromMode(0o600) } });
     _ = try store.remove(alloc, key);
     // A reason that drops no login records nothing.
     try store.put(alloc, key, credential);
@@ -1307,7 +1334,7 @@ test "the credential file is private, and one this fx can't read is never writte
         "not json",
         "{\"version\":3,\"imported_v1\":true,\"servers\":[{\"name\":\"plain\",\"url\":\"https://mcp.plain.com/mcp\",\"credential\":\"{}\"}]}",
     }) |bytes| {
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = bytes });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = bytes, .flags = .{ .permissions = .fromMode(0o600) } });
         try testing.expectEqual(@as(?[]u8, null), try store.get(testing.allocator, .{ .name = "plain", .url = url }));
         try testing.expectError(error.CredentialStoreUnreadable, store.lookup(testing.allocator, .{ .name = "plain", .url = url }));
         try testing.expectError(error.CredentialStoreUnreadable, store.check(testing.allocator));
@@ -1369,6 +1396,7 @@ test "mod credentials stay separate per mod_name, and old entries without mod_na
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = dir_rel ++ "/" ++ file_name,
         .data = "{\"version\":2,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"{\\\"access\\\":\\\"profile\\\"}\"}]}",
+        .flags = .{ .permissions = .fromMode(0o600) },
     });
 
     const profile_key: Key = .{ .name = "linear", .url = url };
@@ -1391,4 +1419,40 @@ test "mod credentials stay separate per mod_name, and old entries without mod_na
     try testing.expectEqualStrings("{\"access\":\"b\"}", snap.get(beta_key).?);
     try testing.expect(!std.mem.eql(u8, &refreshLockName(profile_key), &refreshLockName(alpha_key)));
     try testing.expect(!std.mem.eql(u8, &refreshLockName(alpha_key), &refreshLockName(beta_key)));
+}
+
+test "a saved MCP sign-ins file open to others or with another hard link is refused, names the fix, and is never written over" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    const key: Key = .{ .name = "linear", .url = "https://mcp.linear.app/mcp" };
+    const saved = "{\"access\":\"fxsentinel-d4-3-mcp\"}";
+    try store.put(testing.allocator, key, saved);
+    var buffer: [320]u8 = undefined;
+
+    var file = try tmp.dir.openFile(testing.io, test_path, .{ .mode = .read_write });
+    try file.setPermissions(testing.io, .fromMode(0o644));
+    file.close(testing.io);
+    try testing.expectError(error.CredentialStoreUnreadable, store.lookup(testing.allocator, key));
+    try testing.expectError(error.CredentialStoreUnreadable, store.put(testing.allocator, key, "{\"access\":\"other\"}"));
+    const open_text = store.readFailure(&buffer, error.CredentialStoreUnreadable);
+    try testing.expect(std.mem.find(u8, open_text, "chmod 600 ~/.fx/mcp-credentials/credentials-v3.json") != null);
+    try testing.expect(std.mem.find(u8, open_text, "fxsentinel") == null);
+    const kept = try tmp.dir.readFileAlloc(testing.io, test_path, testing.allocator, .limited(1 << 16));
+    defer testing.allocator.free(kept);
+    try testing.expect(std.mem.find(u8, kept, "fxsentinel-d4-3-mcp") != null);
+
+    file = try tmp.dir.openFile(testing.io, test_path, .{ .mode = .read_write });
+    try file.setPermissions(testing.io, .fromMode(0o600));
+    file.close(testing.io);
+    try std.Io.Dir.hardLink(tmp.dir, test_path, tmp.dir, "elsewhere", testing.io, .{});
+    try testing.expectError(error.CredentialStoreUnreadable, store.lookup(testing.allocator, key));
+    try testing.expect(std.mem.find(u8, store.readFailure(&buffer, error.CredentialStoreUnreadable), "another hard link") != null);
+
+    try tmp.dir.deleteFile(testing.io, "elsewhere");
+    const again = (try store.lookup(testing.allocator, key)).?;
+    defer secret.zeroAndFree(testing.allocator, again);
+    try testing.expectEqualStrings(saved, again);
 }

@@ -23,6 +23,7 @@ const terminal_env = @import("../shared/terminal_env.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const team_readiness = @import("../team_readiness/team_readiness.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
+const token_pass_check = @import("../gateway/token_pass_check.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -1860,6 +1861,9 @@ pub fn logoutLocally(alloc: Allocator) LogoutError!LocalLogout {
             debug_trace.logf("auth", "kept team not forgotten err={s}", .{@errorName(err)});
         }
         break :blk deleted;
+    };
+    if (delete_result.session_deleted) if (session) |gone| if (io_mod.homeDir()) |home| {
+        token_pass_check.forgetSignedOut(alloc, home, .fx_login, null, null, gone.team_id);
     };
     if (kept != null and !delete_result.session_deleted) {
         // The login is still saved, so its tokens must not be revoked later.

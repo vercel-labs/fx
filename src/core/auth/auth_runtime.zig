@@ -33,6 +33,7 @@ const configured_provider = @import("../config/configured_provider.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const io_mod = @import("../shared/io.zig");
+const store_file = @import("store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
@@ -2752,6 +2753,7 @@ pub const StatusSnapshot = struct {
     /// auth is set: its mod when `definition` came from one, else settings.json.
     /// Null exactly when `missingHelp` is. Caller owns the text.
     pub fn missingHelpFor(self: StatusSnapshot, alloc: Allocator, surface: MissingHelpSurface, definition: ?*const configured_provider.Definition) Allocator.Error!?[]u8 {
+        if (try self.refusedFileHelp(alloc, surface)) |help| return help;
         const help = self.missingHelp(surface) orelse return null;
         // `missingHelp` reaches its custom-connection text only after the checks above it, so comparing
         // with that shared text finds this case without repeating them.
@@ -2761,8 +2763,29 @@ pub const StatusSnapshot = struct {
         return try alloc.print(configured_help_for_place, .{where});
     }
 
+    /// `missingHelp` for a saved key file the profile store refuses: the
+    /// file's place and the fix for its cause, which only a look at the file
+    /// can say. Null when no such file is why. Caller owns the text.
+    fn refusedFileHelp(self: StatusSnapshot, alloc: Allocator, surface: MissingHelpSurface) Allocator.Error!?[]u8 {
+        if (self.active_source != null) return null;
+        var buffer: [store_file.fix_text_bytes]u8 = undefined;
+        if (self.stored_key_status == .unavailable) {
+            const why = credentials.storedKeyRefusalText(&buffer) orelse return null;
+            if (self.required_source == .stored_key) return try alloc.print("The selected stored API key could not be read: {s} {s}", .{ why, switch (surface) {
+                .cli => "Or start fx and open /provider to choose an available credential; no other credential was selected.",
+                .interactive => "Or run /provider to choose an available credential; no other credential was selected.",
+            } });
+            return try alloc.print("fx could not read the stored API key: {s} Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.", .{why});
+        }
+        const failure = self.failure orelse return null;
+        if (failure.source != .gemini_api_key or failure.reason != .invalid_storage) return null;
+        const why = gemini_api_key.refusalText(&buffer) orelse return null;
+        return try alloc.print("fx could not read the saved Gemini API key: {s}", .{why});
+    }
+
     /// Returns owned doctor status text containing no credential bytes.
     pub fn formatDoctorDetail(self: StatusSnapshot, alloc: Allocator) ![]u8 {
+        if (try self.refusedFileHelp(alloc, .cli)) |help| return help;
         if (self.missingHelp(.cli)) |help| return alloc.dupe(u8, help);
 
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -7951,4 +7974,79 @@ test "performApiKeySave for gateway stores and reloads .stored_key when FX_DISAB
     }
     const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
     try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+}
+
+test "a stored key file the profile store refuses is named with its own fix, on every surface" {
+    if (native_keychain.mayUseKeychain()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, ".fx");
+    defer fx_dir.close();
+    try fx_dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = profile_paths.api_key_file_name, .data = "fxsentinel-f5001-status", .flags = .{ .permissions = .fromMode(0o644) } });
+
+    const unreadable = StatusSnapshot{ .stored_key_status = .unavailable };
+    const selected = StatusSnapshot{ .stored_key_status = .unavailable, .required_source = .stored_key };
+    const cli = (try unreadable.missingHelpFor(alloc, .cli, null)).?;
+    defer alloc.free(cli);
+    try std.testing.expectEqualStrings("fx could not read the stored API key: ~/.fx/api-key is open to other users, so fx does not read it. Run `chmod 600 ~/.fx/api-key`, then try again. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.", cli);
+    const picked = (try selected.missingHelpFor(alloc, .interactive, null)).?;
+    defer alloc.free(picked);
+    try std.testing.expect(std.mem.startsWith(u8, picked, "The selected stored API key could not be read: ~/.fx/api-key is open to other users"));
+    const doctor = try selected.formatDoctorDetail(alloc);
+    defer alloc.free(doctor);
+    try std.testing.expect(std.mem.find(u8, doctor, "chmod 600 ~/.fx/api-key") != null);
+    for ([_][]const u8{ cli, picked, doctor }) |text| try std.testing.expect(std.mem.find(u8, text, "fxsentinel") == null);
+
+    // With FX_HOME outside the home folder, the text names the real place.
+    var moved_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer moved_tmp.cleanup();
+    const moved_parent = try io_mod.dirRealpathAlloc(alloc, moved_tmp.dir, "");
+    defer alloc.free(moved_parent);
+    const moved = try std.Io.Dir.path.join(alloc, &.{ moved_parent, "fx-profile" });
+    defer alloc.free(moved);
+    try profile_paths.useFxHome(moved, home);
+    defer profile_paths.resetFxHomeForTest();
+    var moved_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(moved_tmp.dir, "fx-profile");
+    defer moved_dir.close();
+    try moved_dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = profile_paths.api_key_file_name, .data = "fxsentinel-f5001-moved", .flags = .{ .permissions = .fromMode(0o600) } });
+    try std.Io.Dir.hardLink(moved_dir.dir, profile_paths.api_key_file_name, moved_tmp.dir, "second-link", io_mod.getIo(), .{});
+    const moved_text = (try unreadable.missingHelpFor(alloc, .cli, null)).?;
+    defer alloc.free(moved_text);
+    const moved_key = try std.Io.Dir.path.join(alloc, &.{ moved, profile_paths.api_key_file_name });
+    defer alloc.free(moved_key);
+    try std.testing.expect(std.mem.find(u8, moved_text, moved_key) != null);
+    try std.testing.expect(std.mem.find(u8, moved_text, "Remove the other link") != null);
+    try std.testing.expect(std.mem.find(u8, moved_text, "~/.fx") == null);
+}
+
+test "a Gemini key file the profile store refuses is named with its fix in the status" {
+    if (native_keychain.mayUseKeychain()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, ".fx");
+    defer fx_dir.close();
+    try fx_dir.dir.symLink(io_mod.getIo(), "/nowhere/fxsentinel-f5001-gemini", profile_paths.gemini_api_key_file_name, .{});
+
+    const status = StatusSnapshot{ .failure = .{ .source = .gemini_api_key, .reason = .invalid_storage } };
+    const help = (try status.missingHelpFor(alloc, .cli, null)).?;
+    defer alloc.free(help);
+    try std.testing.expectEqualStrings("fx could not read the saved Gemini API key: ~/.fx/gemini-api-key is not a plain file, so fx does not read it. Replace it with the real file, then try again.", help);
 }
