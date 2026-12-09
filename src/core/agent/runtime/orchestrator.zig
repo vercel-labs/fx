@@ -893,6 +893,50 @@ const StepCancel = struct {
         return .continued;
     }
 
+    /// What ended the wait to send a failed request again (`waitForResend`).
+    const ResendWait = enum {
+        /// The module sends the request again.
+        resend,
+        /// The module sends it again, and steering joined it during the wait.
+        steered_resend,
+        /// The cancel or the retry budget ended the wait.
+        stopped,
+    };
+
+    /// Waits for the module's resend of a request that failed. A message the
+    /// person sends during the wait joins this request in place, so the
+    /// module keeps its wait and its try count, and the resend carries the
+    /// message. A new request in its place would go out at once as a first
+    /// try, so each message would cut the provider's wait short.
+    ///
+    /// The text the failed attempt wrote, `partial_assistant.*`, joins the
+    /// turn before the message, and then the stream holds it no longer and
+    /// `partial_assistant.*` is empty. The turn is saved with the message at
+    /// once, so a crash during the wait keeps it (`RULES.md` R3.4). As for
+    /// every steer, the resend the step planned is dropped (`joinSteering`).
+    fn waitForResend(
+        self: *const StepCancel,
+        request_recovery: *runtime_request_recovery.RequestRecovery,
+        stream_ctx: *runtime_assistant_stream.StreamChunkContext,
+        partial_assistant: *[]const u8,
+        checkpoint: SteeredWaitCheckpoint,
+    ) !ResendWait {
+        var steered = false;
+        while (true) {
+            if (try request_recovery.waitForSend() != null) return if (steered) .steered_resend else .resend;
+            if (request_recovery.budgetExhausted()) return .stopped;
+            runtime_telemetry.traceCancelObserved(self.step_ctx, false);
+            try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
+            try runtime_assistant_stream.flushAssistantStream(stream_ctx);
+            if (!try self.joinSteering(partial_assistant.*)) return .stopped;
+            partial_assistant.* = "";
+            stream_ctx.forgetAttemptText();
+            steered = true;
+            try checkpoint.save(self, request_recovery);
+            debug_trace.eventf("agent", "steering_joined_retry_wait", self.step_ctx, "try={d}", .{request_recovery.attempt()});
+        }
+    }
+
     /// Steering that set the flag joins the turn after `partial_assistant`
     /// (`joinSteeringAfter`). It is the person's new request, so the resend
     /// the step planned is dropped. Returns false when none waits.
@@ -939,6 +983,38 @@ const StepCancel = struct {
             &self.stop_state.terminal_materializing,
         );
         self.finish_trace.finish("interrupted");
+    }
+};
+
+/// The route of the request that steering joined while it waited to be sent
+/// again (`StepCancel.waitForResend`), for the turn's save.
+const SteeredWaitCheckpoint = struct {
+    route_model: []const u8,
+    requested_fast_mode: bool,
+    fast_mode: bool,
+
+    /// Saves the turn with the steering, as each gateway attempt saves it
+    /// before its send. The module's record stays as it is: the request
+    /// still waits.
+    fn save(self: SteeredWaitCheckpoint, cancel: *const StepCancel, request_recovery: *runtime_request_recovery.RequestRecovery) !void {
+        if (cancel.job.provider != .gateway) return;
+        try persistRecoveryCheckpoint(
+            cancel.deps,
+            cancel.finalization,
+            cancel.job.*,
+            cancel.within_turn_suffix.items,
+            "",
+            self.route_model,
+            self.requested_fast_mode,
+            self.fast_mode,
+            request_recovery.attempt(),
+            false,
+            cancel.resend.cause.*,
+            cancel.resend.strategy.*,
+            cancel.resend.tool_evidence.*,
+            cancel.step_ctx,
+            .keep,
+        );
     }
 };
 
@@ -11735,10 +11811,18 @@ fn processQueuedPromptLoop(
                     .keep,
                 );
                 var delay_completed = true;
+                var steered_during_wait = false;
                 if (will_auto_retry) {
                     _ = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = cause_text });
                     if (!request_recovery.budgetExhausted()) {
-                        delay_completed = try request_recovery.waitForSend() != null;
+                        var partial_assistant = stream_ctx.interruption_source_or("");
+                        const wait = try step_cancel.waitForResend(&request_recovery, &stream_ctx, &partial_assistant, .{
+                            .route_model = gateway_model,
+                            .requested_fast_mode = selected_fast_mode,
+                            .fast_mode = attempt_fast_mode,
+                        });
+                        delay_completed = wait != .stopped;
+                        steered_during_wait = wait == .steered_resend;
                     }
                 }
                 const cancelled_now = cancel_requested or config.cancel_flag.load(.seq_cst);
@@ -11762,11 +11846,13 @@ fn processQueuedPromptLoop(
                     }
                 }
                 if (will_auto_retry and !request_recovery.budgetExhausted()) {
-                    preserved_tool_evidence = failure_tool_evidence;
-                    recovery_strategy = next_strategy;
-                    recovery_cause = failure_cause;
-                    if (resendFollowsUnexecutedCalls(recovery_strategy)) {
-                        recovery_has_unexecuted_tool_start = true;
+                    if (!steered_during_wait) {
+                        preserved_tool_evidence = failure_tool_evidence;
+                        recovery_strategy = next_strategy;
+                        recovery_cause = failure_cause;
+                        if (resendFollowsUnexecutedCalls(recovery_strategy)) {
+                            recovery_has_unexecuted_tool_start = true;
+                        }
                     }
                     reset_stream_for_next_attempt = true;
                     continue;
@@ -12144,16 +12230,24 @@ fn processQueuedPromptLoop(
                         .kind = runtime_request_recovery.failureKind(cause).?,
                         .retry_after_ms = retryAfterMs(failure.retry_after_seconds),
                     });
-                    if (!request_recovery.budgetExhausted() and
-                        try request_recovery.waitForSend() != null)
-                    {
-                        preserved_tool_evidence = failure_tool_evidence;
-                        stream_result.deinit(arena);
-                        stream_result_set = false;
-                        recovery_strategy = resend_strategy.select(.possibly_sent, failure_tool_evidence);
-                        recovery_cause = cause;
-                        reset_stream_for_next_attempt = true;
-                        continue;
+                    if (!request_recovery.budgetExhausted()) {
+                        var partial_assistant = stream_ctx.interruption_source_or("");
+                        const wait = try step_cancel.waitForResend(&request_recovery, &stream_ctx, &partial_assistant, .{
+                            .route_model = gateway_model,
+                            .requested_fast_mode = selected_fast_mode,
+                            .fast_mode = attempt_fast_mode,
+                        });
+                        if (wait != .stopped) {
+                            stream_result.deinit(arena);
+                            stream_result_set = false;
+                            if (wait == .resend) {
+                                preserved_tool_evidence = failure_tool_evidence;
+                                recovery_strategy = resend_strategy.select(.possibly_sent, failure_tool_evidence);
+                                recovery_cause = cause;
+                            }
+                            reset_stream_for_next_attempt = true;
+                            continue;
+                        }
                     }
                 }
             };
@@ -12610,17 +12704,52 @@ fn processQueuedPromptLoop(
                     // the turn ends on the content-filter error further
                     // down, as it did before the resends.
                     if (content_filtered and !resend_now and !request_recovery.canAskUser()) break :retry;
-                    if (!request_recovery.budgetExhausted() and
-                        (resend_now or try request_recovery.waitForSend() != null))
-                    {
-                        preserved_tool_evidence = failure_tool_evidence;
-                        recovery_strategy = resend_strategy.select(.possibly_sent, failure_tool_evidence);
-                        recovery_cause = cause;
-                        if (resendFollowsUnexecutedCalls(recovery_strategy)) {
-                            recovery_has_unexecuted_tool_start = true;
+                    // The text the failed attempt wrote, until steering that
+                    // joins the wait takes it into the turn.
+                    var unjoined_partial = partial_assistant;
+                    if (!request_recovery.budgetExhausted()) {
+                        // A content filter past its resends waits for the
+                        // person's answer, not for time, so a message then
+                        // takes the request's place as before.
+                        const wait: StepCancel.ResendWait = if (resend_now)
+                            .resend
+                        else if (content_filtered)
+                            (if (try request_recovery.waitForSend() != null) .resend else .stopped)
+                        else
+                            try step_cancel.waitForResend(&request_recovery, &stream_ctx, &unjoined_partial, .{
+                                .route_model = gateway_model,
+                                .requested_fast_mode = selected_fast_mode,
+                                .fast_mode = attempt_fast_mode,
+                            });
+                        switch (wait) {
+                            .resend => {
+                                preserved_tool_evidence = failure_tool_evidence;
+                                recovery_strategy = resend_strategy.select(.possibly_sent, failure_tool_evidence);
+                                recovery_cause = cause;
+                                if (resendFollowsUnexecutedCalls(recovery_strategy)) {
+                                    recovery_has_unexecuted_tool_start = true;
+                                }
+                            },
+                            // The person's message replaced what the failed
+                            // attempt started, as when it takes the
+                            // request's place below.
+                            .steered_resend => try finishPendingCancelledCalls(
+                                deps,
+                                &stream_ctx.provisional_statuses,
+                                stream_ctx.alloc,
+                                arena,
+                                config,
+                                job.agent_settings.max_tool_result_bytes,
+                                turn_id,
+                                attempt_completion.tool_calls,
+                                advertised_dynamic_tool_names,
+                            ),
+                            .stopped => {},
                         }
-                        reset_stream_for_next_attempt = true;
-                        continue;
+                        if (wait != .stopped) {
+                            reset_stream_for_next_attempt = true;
+                            continue;
+                        }
                     }
                     if (request_recovery.budgetExhausted() and !config.cancel_flag.load(.seq_cst)) {
                         if (config.recovery_retry_budget_exhausted) |out| out.* = true;
@@ -12638,7 +12767,7 @@ fn processQueuedPromptLoop(
                         attempt_completion.tool_calls,
                         advertised_dynamic_tool_names,
                     );
-                    switch (try step_cancel.end(partial_assistant, .turn)) {
+                    switch (try step_cancel.end(unjoined_partial, .turn)) {
                         // The cancel came as the step waited to resend a
                         // request the provider failed, before any reply the
                         // step kept, so its steering joins the step.

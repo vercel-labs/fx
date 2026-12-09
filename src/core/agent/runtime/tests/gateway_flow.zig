@@ -5890,6 +5890,66 @@ test "steering while a reply that ended in a provider error waits to resend join
     try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_AFTER_ERROR_FINISH");
 }
 
+test "steering while a failed request waits to resend keeps the wait and the try count" {
+    const alloc = std.testing.allocator;
+    const partial = [_][]const u8{"PARTIAL_BEFORE_WAIT"};
+    const failures = [_]FakeCompletion{
+        .{ .status = .too_many_requests, .err_body = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}" },
+        .{ .stream_error = error.ReadFailed },
+        .{ .chunks = &partial, .finish_reason = .provider_error, .provider_failure_cause = .rate_limited, .provider_failure_detail = "rate_limit_exceeded: retry later" },
+    };
+    for (failures) |failure| {
+        const steering = [_][]const u8{"STEER_DURING_WAIT"};
+        const completions = [_]FakeCompletion{ failure, steered_reply };
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_recovery_checkpoint = true;
+        var fixture = PromptFixture{};
+        // The request fails, and the person sends a message while fx waits
+        // to send it again.
+        hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+        hooks.immediate_steering_messages = &steering;
+        hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        var steps: StepCount = .{};
+        var observer = steps.observer();
+        hooks.observer = &observer;
+        var config = fixture.config();
+        config.agent_step_limit = 1;
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+
+        try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+        try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_DURING_WAIT");
+        // The message went with the module's own resend after its wait, as
+        // try 2, not as a new request's first try.
+        const resent_as_try_2 = for (hooks.route_recovery_statuses.items) |status| {
+            if (status.kind == .retrying and std.mem.endsWith(u8, status.text.slice(), "(try 2)")) break true;
+        } else false;
+        try std.testing.expect(resent_as_try_2);
+        try expectRecovered(&hooks, 2);
+        // Text the failed attempt wrote goes once, before the message.
+        const resent = gateway.request_bodies.items[1];
+        if (failure.chunks.len > 0) {
+            try expectBodyContainsInOrder(&gateway, 1, &.{ "PARTIAL_BEFORE_WAIT", "STEER_DURING_WAIT" });
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, resent, "PARTIAL_BEFORE_WAIT"));
+        }
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, resent, "STEER_DURING_WAIT"));
+        // The turn was saved with the message during the wait, in a save
+        // that goes before no send, so a crash then keeps the message.
+        const saved_in_wait = found: {
+            for (hooks.recovery_checkpoints.items) |checkpoint| {
+                if (checkpoint.outstanding_reservation) continue;
+                for (checkpoint.execution.steering) |steer| {
+                    if (std.mem.find(u8, steer.text, "STEER_DURING_WAIT") != null) break :found true;
+                }
+            }
+            break :found false;
+        };
+        try std.testing.expect(saved_in_wait);
+    }
+}
+
 test "steering that stops a reply on the wire joins its step, so a one-step turn answers it" {
     const alloc = std.testing.allocator;
     const steering = [_][]const u8{"STEER_MID_REPLY"};
