@@ -4242,6 +4242,16 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.configured_providers = startup.configured_providers;
     startup.configured_providers = .{};
     state.cfg.provider_set.definitions = state.configured_providers.definitions;
+    if (state.cfg.provider_override) |override| {
+        // A custom connection's name binds to its definition, as a launch
+        // `--provider` does (`startup_state`), so a session it starts can
+        // save it (`session_codec.validateSessionMetadata`).
+        state.provider = override.bind(state.configured_providers) catch {
+            const message = try config_runtime.unknownProviderMessage(alloc, override.label());
+            defer alloc.free(message);
+            return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
+        };
+    }
     state.gateway_source_preference = startup.credential_source_preference;
     if (state.configured_model.len > 0) state.alloc.free(state.configured_model);
     state.configured_model = &.{};
@@ -4526,33 +4536,36 @@ fn inputWatch(state: *const ServerState) input_watch.Watch {
     return .{ .alloc = state.alloc, .reader = state.input_reader, .request = state.handled_request };
 }
 
-/// The person's settings files as they are now, with the workspace's. Caller
-/// owns them.
-fn loadMergedSettings(state: *const ServerState, alloc: Allocator) !config_runtime.Settings {
-    if (state.cfg.home_override) |home| return config_runtime.loadMergedSettingsFromHome(alloc, home, state.workspace_root);
-    return config_runtime.loadMergedSettings(alloc, state.workspace_root);
+/// The person's settings files as they are now, with the overrides for
+/// `workspace_root`, the workspace a session runs in. A session's own
+/// workspace comes from its request's `cwd` before the server adopts it
+/// (`workspace_binding.commit`), so the caller names it. Caller owns them.
+fn loadMergedSettings(state: *const ServerState, alloc: Allocator, workspace_root: []const u8) !config_runtime.Settings {
+    if (state.cfg.home_override) |home| return config_runtime.loadMergedSettingsFromHome(alloc, home, workspace_root);
+    return config_runtime.loadMergedSettings(alloc, workspace_root);
 }
 
-/// The model a session on `provider` takes when no flag or environment value
-/// names one, as a new session does (`config_runtime.settingsModelFor`). It
-/// reads the settings now, not at `initialize`, so a load refused for want of
-/// a model works once the person saves one, as the refusal says. A libfx host
-/// reads no settings files and takes fx's own models. Caller owns it.
-pub fn settingsModelFor(state: *const ServerState, alloc: Allocator, provider: model_provider.ProviderId) ![]u8 {
-    var settings: config_runtime.Settings = if (state.cfg.minimalKernel()) .{} else try loadMergedSettings(state, alloc);
+/// The model a session in `workspace_root` on `provider` takes when no flag
+/// or environment value names one, as a new session does
+/// (`config_runtime.settingsModelFor`). It reads the settings now, not at
+/// `initialize`, so a load refused for want of a model works once the person
+/// saves one, as the refusal says. A libfx host reads no settings files and
+/// takes fx's own models. Caller owns it.
+pub fn settingsModelFor(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, provider: model_provider.ProviderId) ![]u8 {
+    var settings: config_runtime.Settings = if (state.cfg.minimalKernel()) .{} else try loadMergedSettings(state, alloc, workspace_root);
     defer settings.deinit(alloc);
     return alloc.dupe(u8, try config_runtime.settingsModelFor(state.cfg.default_model, &settings.models, provider, null));
 }
 
-/// The model a loaded session runs in place of the no model it saved
-/// (`session_codec.no_model`): its provider's model from `settingsModelFor`,
-/// or the not-selected error. Null when the session saved a model, or when
-/// the run's `--model`, `--provider`, FX_MODEL or FX_PROVIDER decides, as each
-/// does for any session. Caller owns it.
-pub fn resumeModel(state: *const ServerState, alloc: Allocator, preferences: session_codec.DurableSessionPreferences) !?[]u8 {
+/// The model a session loaded in `workspace_root` runs in place of the no
+/// model it saved (`session_codec.no_model`): its provider's model from
+/// `settingsModelFor`, or the not-selected error. Null when the session saved
+/// a model, or when the run's `--model`, `--provider`, FX_MODEL or
+/// FX_PROVIDER decides, as each does for any session. Caller owns it.
+pub fn resumeModel(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, preferences: session_codec.DurableSessionPreferences) !?[]u8 {
     if (state.process_model_override or state.process_provider_override) return null;
     if (!session_codec.isNoModel(preferences.model)) return null;
-    return try settingsModelFor(state, alloc, preferences.provider);
+    return try settingsModelFor(state, alloc, workspace_root, preferences.provider);
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
@@ -5282,7 +5295,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .message = "Provider returned no supported models",
                 });
             }
-            var settings = try loadMergedSettings(state, alloc);
+            var settings = try loadMergedSettings(state, alloc, state.workspace_root);
             defer settings.deinit(alloc);
             const saved_model = settings.models.get(target);
             var selected_model = if (target == .configured)
