@@ -1247,7 +1247,16 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
         return out.toOwnedSlice(alloc);
     }
 
-    if (has_text) try appendStyleEnds(alloc, &out, second_row[second_text.len..]);
+    // The style ends come from the rest of the line after the row's text,
+    // not only from the row: the scan ends a row before an opener at the
+    // cut, so a style end right after that opener is past the row. The scan
+    // stops at a line break or a tab, whose style ends belong to the text
+    // after them.
+    if (has_text) {
+        const tail_start = first.next + second_text.len;
+        const tail_end = std.mem.findAnyPos(u8, text, tail_start, "\r\n\t") orelse text.len;
+        try appendStyleEnds(alloc, &out, text[tail_start..tail_end]);
+    }
     // A link that the cut leaves open would take in the marker and whatever
     // the terminal draws after it, so it closes first.
     if (has_text) updateNoticeHyperlinkState(second_text, &link);
@@ -5956,6 +5965,29 @@ test "tool status cuts keep the style ends right before their marker" {
         const out = try formatCompactCommandStatus(alloc, case.text, 6);
         defer alloc.free(out);
         try expectToolStatusMarkerPlain(out, 6, 1, case.plain);
+    }
+}
+
+test "a tool status preview keeps the style ends after an opener right before its cut" {
+    // From #5168's deep review: the row's scan ends before an opener at the
+    // cut, so the slice after the row's text was empty, the style end after
+    // the opener was lost, and the marker drew bold.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://fx.sh\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const Case = struct { text: []const u8, plain: bool };
+    for ([_]Case{
+        .{ .text = "first\n\x1b[1maaaaaa\x1b[38;5;75m\x1b[22mbbbbbbbb", .plain = true },
+        .{ .text = "first\n\x1b[1maaaa\x1b[4m\x1b[22m bbbb cccc", .plain = true },
+        .{ .text = "first\n\x1b[1maaaaaa" ++ link ++ "\x1b[22mbbbbbbbb" ++ close, .plain = true },
+        .{ .text = "first\n\x1b[1maaaa\x1b[38;5;75m\x1b[0m bbbb cccc", .plain = true },
+        // A style end on the next line ends nothing on this row.
+        .{ .text = "first\n\x1b[1maaaaaa\x1b[38;5;75m\n\x1b[22mthird", .plain = false },
+    }) |case| {
+        errdefer std.debug.print("preview of {any}\n", .{case.text});
+        const out = try formatToolStatusPreview(alloc, case.text, 11);
+        defer alloc.free(out);
+        try expectToolStatusMarkerPlain(out, 11, 2, case.plain);
     }
 }
 
