@@ -1076,6 +1076,39 @@ fn removePath(object: *std.json.ObjectMap, any_path: []const u8) bool {
     return removeChild(object, path[0..dot], path[dot + 1 ..]);
 }
 
+/// Removes the setting at `path` saved under its older name, such as
+/// `statusLine.context` for `status_line.context`, at the top level and in
+/// each workspace entry, and reports whether one was set. It runs before the
+/// rename, which drops a bad older switch that the removal must still clear
+/// and count. A workspace entry left empty goes too.
+fn removeOlderSpelling(root: *std.json.ObjectMap, any_path: []const u8) bool {
+    const path = settings_keys.currentPath(any_path);
+    const dot = std.mem.findScalar(u8, path, '.');
+    const older = settings_keys.olderName(path[0 .. dot orelse path.len]) orelse return false;
+    const child: ?[]const u8 = if (dot) |at| path[at + 1 ..] else null;
+    var removed = removeOlderIn(root, older, child);
+    const workspaces = root.getPtr("workspaces") orelse return removed;
+    if (workspaces.* != .object) return removed;
+    var index: usize = 0;
+    while (index < workspaces.object.count()) {
+        const entry = &workspaces.object.values()[index];
+        if (entry.* == .object and removeOlderIn(&entry.object, older, child)) {
+            removed = true;
+            if (entry.object.count() == 0) {
+                workspaces.object.orderedRemoveAt(index);
+                continue;
+            }
+        }
+        index += 1;
+    }
+    return removed;
+}
+
+fn removeOlderIn(object: *std.json.ObjectMap, older: []const u8, child: ?[]const u8) bool {
+    const name = child orelse return object.orderedRemove(older);
+    return removeChild(object, older, name);
+}
+
 fn removeChild(object: *std.json.ObjectMap, parent_key: []const u8, child: []const u8) bool {
     const parent = object.getPtr(parent_key) orelse return false;
     if (parent.* != .object) return false;
@@ -1372,6 +1405,10 @@ fn applyMutationToRoot(
     root: *std.json.Value,
     mutation: SettingsMutation,
 ) !PatchApplication {
+    const older_removed = switch (mutation) {
+        .user => |patch| if (patch.remove) |path| removeOlderSpelling(&root.object, path) else false,
+        else => false,
+    };
     // Renamed first, so the mutation sees each value where fx reads it. The
     // rename alone is not a change: a save that changes nothing writes nothing.
     try renameOlderSettings(arena, &root.object);
@@ -1386,7 +1423,7 @@ fn applyMutationToRoot(
         .permission => |permission| applyPermissionMutationToRoot(arena, root, permission),
         .project_mcp => |project_mcp| applyProjectMcpMutationToRoot(arena, root, project_mcp),
     };
-    application.changed = application.changed or retired_settings_removed;
+    application.changed = application.changed or retired_settings_removed or older_removed;
     return application;
 }
 
@@ -2956,6 +2993,34 @@ test "removing a renamed setting's value also clears it from the older group" {
     // A stray older value that fx ignored keeps being ignored under the
     // current name.
     try std.testing.expectEqual(@as(i64, 7), root.object.get("sound").?.integer);
+}
+
+test "removing a setting saved only as a bad older switch clears it and is a change" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"statusLine\":{\"context\":\"yes\"},\"workspaces\":{\"/w\":{\"statusLine\":{\"context\":1},\"fast_mode\":true}}}",
+        .{},
+    );
+    const child = try applyMutationToRoot(arena.allocator(), &root, .{ .user = .{ .remove = "status_line.context" } });
+    try std.testing.expect(child.changed);
+    try std.testing.expect(!root.object.contains("statusLine") and !root.object.contains("status_line"));
+    const workspace = root.object.get("workspaces").?.object.get("/w").?.object;
+    try std.testing.expectEqual(@as(usize, 1), workspace.count());
+    try std.testing.expect(workspace.get("fast_mode").?.bool);
+
+    var only_workspace = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"workspaces\":{\"/v\":{\"notifications\":{\"max\":\"on\"}}}}",
+        .{},
+    );
+    const group = try applyMutationToRoot(arena.allocator(), &only_workspace, .{ .user = .{ .remove = "sound" } });
+    try std.testing.expect(group.changed);
+    try std.testing.expect(only_workspace.object.get("workspaces").?.object.get("/v") == null);
 }
 
 test "the store removes a setting named by its older path" {

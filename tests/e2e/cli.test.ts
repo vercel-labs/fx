@@ -5285,6 +5285,45 @@ describe("cli: status", () => {
   );
 
   test(
+    "fx config unset clears a bad value saved under a renamed settings key",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-renamed-unset-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const warnings = async () => {
+          const doctor = await runFx(["doctor", "config", "--json"], { cwd, env });
+          return JSON.parse(doctor.stdout)
+            .checks.filter((check: { name: string; status: string }) => check.name === "config" && check.status === "warn")
+            .map((check: { detail: string }) => check.detail)
+            .filter((detail: string) => detail.includes("not true or false"));
+        };
+
+        for (const [saved, key] of [
+          [{ statusLine: { context: "yes" } }, "status_line.context"],
+          [{ workspaces: { [cwd]: { statusLine: { context: "yes" } } }, theme: "dark" }, "status_line.context"],
+          [{ workspaces: { [cwd]: { notifications: { max: 1 } } } }, "sound.max"],
+        ] as const) {
+          writeFileSync(settingsPath, JSON.stringify(saved) + "\n", { mode: 0o600 });
+          expect((await warnings()).length).toBe(1);
+          const unset = await runFx(["config", "unset", key], { cwd, env });
+          expect([unset.code, unset.stdout, unset.stderr]).toEqual([0, `${key} removed from ~/.fx/settings.json.\n`, ""]);
+          const after = JSON.parse(readFileSync(settingsPath, "utf8"));
+          expect(JSON.stringify(after)).not.toMatch(/statusLine|notifications|status_line|"sound"/);
+          expect(await warnings()).toEqual([]);
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx config set and unset change plain preferences and refuse the rest",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-set-")));
