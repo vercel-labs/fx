@@ -129,15 +129,18 @@ const osProbes: CallProbes = {
 };
 
 /// Stops `pid` with SIGSTOP and holds it in s.paused until it is let go
-/// after `ms`. Only a call that SIGSTOP stopped is held, as in slowReads: a
-/// call that already ended is not ours to SIGKILL in cleanup, since its pid
-/// can be reused. Returns whether it stopped.
+/// after `ms`. A call that already ended is not held: its pid is not ours to
+/// SIGKILL in cleanup, since it can be reused. That is a call whose SIGSTOP
+/// fails, and also a zombie, which takes a SIGSTOP but stays a zombie. A
+/// call that runs on and is not stopped yet is still ours, so it is held.
+/// Returns whether it is held.
 function holdStopped(s: Scene, pid: number, ms: number): boolean {
   try {
     process.kill(pid, "SIGSTOP");
   } catch {
     return false;
   }
+  if (stopLanded(waitForStop(pid)) === "missed") return false;
   s.paused.add(pid);
   s.timers.push(setTimeout(() => { try { process.kill(pid, "SIGCONT"); } catch {} s.paused.delete(pid); }, ms));
   return true;
@@ -798,6 +801,39 @@ test("a Keychain call that ended before its SIGSTOP is not held for the cleanup"
     cleanupOpenScenes();
   }
   await call.exited;
+  expect(call.signalCode).toBe("SIGKILL");
+});
+
+test("a Keychain call that has ended but is not reaped yet is not held for the cleanup", async () => {
+  // The #5181 gate: a zombie takes a SIGSTOP, so it was held, and cleanup
+  // would SIGKILL its pid after its parent reaped it. sh starts a child that
+  // ends at once, prints its pid, and becomes a sleep that never reaps it.
+  const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
+  openScenes.add(s);
+  const parent = Bun.spawn(["sh", "-c", "true & echo $!; exec sleep 30"], { stdout: "pipe" });
+  const call = Bun.spawn(["sleep", "30"]);
+  try {
+    const reader = parent.stdout.getReader();
+    let printed = "";
+    while (!printed.includes("\n")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      printed += new TextDecoder().decode(value);
+    }
+    reader.releaseLock();
+    const zombie = Number(printed.trim());
+    // waitForStop polls until the state is a stop or a miss: here, Z.
+    expect(waitForStop(zombie)).toStartWith("Z");
+    expect(holdStopped(s, zombie, 60_000)).toBe(false);
+    expect(s.paused.has(zombie)).toBe(false);
+    // A live call is still held and stopped, so the cleanup ends it.
+    expect(holdStopped(s, call.pid, 60_000)).toBe(true);
+    expect([...s.paused]).toEqual([call.pid]);
+  } finally {
+    cleanupOpenScenes();
+    parent.kill("SIGKILL");
+  }
+  await Promise.all([parent.exited, call.exited]);
   expect(call.signalCode).toBe("SIGKILL");
 });
 
