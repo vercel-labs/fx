@@ -263,6 +263,22 @@ function ownerPids(fxHome: string): number[] {
   return found;
 }
 
+/**
+ * Waits for a cold-start owner race to settle to one live owner. Bounded
+ * strictly inside the test's active slow-call window so a second owner that
+ * actually stays alive still returns length 2 and fails the assertion.
+ */
+async function waitForSingleOwner(listOwners: () => number[], timeoutMs = 1_000): Promise<number[]> {
+  let owners = listOwners();
+  const deadline = Date.now() + timeoutMs;
+  while (owners.length !== 1 && Date.now() < deadline) {
+    // Polls the losing owner's exit, bounded by the active-call window.
+    await Bun.sleep(25);
+    owners = listOwners();
+  }
+  return owners;
+}
+
 /** Collects every owner seen while `poll` runs, so an owner that exits counts too. */
 function watchOwners(fxHome: string) {
   const seen = new Set<number>();
@@ -306,6 +322,15 @@ test("an owner line counts only for its own exact fx home", () => {
   expect(isOwnerLineFor(`  105 S    /x/fx ask --fx-home ${home}`, home)).toBe(false);
 });
 
+test("waitForSingleOwner lets a losing cold-start owner exit and still exposes two live owners", async () => {
+  let polls = 0;
+  const settled = await waitForSingleOwner(() => (++polls < 3 ? [101, 102] : [101]), 500);
+  expect(settled).toEqual([101]);
+
+  const stuck = await waitForSingleOwner(() => [101, 102], 60);
+  expect(stuck).toEqual([101, 102]);
+});
+
 describe("shared MCP servers", () => {
   test("two fx processes share one stdio server", async () => {
     // A slow call keeps the first session's server busy while the second
@@ -314,11 +339,18 @@ describe("shared MCP servers", () => {
     const owners = watchOwners(root.fxHome);
     const first = ask(root, gatewayFor("PAIR_FIRST_DONE"), "Call the shared MCP tool.");
     const second = ask(root, gatewayFor("PAIR_SECOND_DONE"), "Call the shared MCP tool too.");
-    // One server is up for both sessions, run by one owner.
-    await waitFor("the server", () => serverPids(root.wire).length >= 1);
-    const [serverPid] = serverPids(root.wire);
-    cleanupPids.add(serverPid!);
-    const runningOwners = ownerPids(root.fxHome);
+    // One server is up for both sessions, run by one owner. Two fx runs that
+    // start at the same moment may each spawn an owner before the winner
+    // listens; wait until both calls reach the server and the losing owner has
+    // finished exiting (bounded to 1 s inside the 2 s slow call so two live
+    // owners still fail).
+    await waitFor("both calls", () => toolCalls(root.wire).length >= 2);
+    const servers = serverPids(root.wire);
+    for (const pid of servers) cleanupPids.add(pid);
+    expect(servers).toHaveLength(1);
+    const [serverPid] = servers;
+    const runningOwners = await waitForSingleOwner(() => ownerPids(root.fxHome), 1_000);
+    for (const pid of runningOwners) cleanupPids.add(pid);
     expect(runningOwners).toHaveLength(1);
     expect(parentOf(serverPid!)).toBe(runningOwners[0]!);
 
@@ -447,10 +479,14 @@ describe("shared MCP servers", () => {
       ask(root, alphaGateway, "Call the project MCP tool.", repos[0]),
       ask(root, betaGateway, "Call the project MCP tool.", repos[1]),
     ]);
-    // Each repo runs its own copy, both under the one owner.
-    await waitFor("both servers", () => serverPids(root.wire).length >= 2);
+    // Each repo runs its own copy, both under the one owner. Wait until both
+    // calls reach their servers and any losing cold-start owner has exited
+    // (bounded to 1 s inside the 3 s slow call so two live owners still fail).
+    await waitFor("both servers and calls", () => serverPids(root.wire).length >= 2 && toolCalls(root.wire).length >= 2);
     const pids = serverPids(root.wire);
-    const runningOwners = ownerPids(root.fxHome);
+    for (const pid of pids) cleanupPids.add(pid);
+    const runningOwners = await waitForSingleOwner(() => ownerPids(root.fxHome), 1_000);
+    for (const pid of runningOwners) cleanupPids.add(pid);
     expect(runningOwners).toHaveLength(1);
     for (const pid of pids) expect(parentOf(pid)).toBe(runningOwners[0]!);
     if (process.platform === "linux") {
