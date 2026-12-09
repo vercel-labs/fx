@@ -9806,6 +9806,49 @@ test "processQueuedPrompt stops for review when uncertain tool reconciliation re
     try std.testing.expectEqual(@as(usize, 2), checkpoint.consumed_provider_attempts);
 }
 
+test "a provider-run search row ends when its result streams in, before the answer after it" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{.{
+        .id = "provider_search_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"fastest vector database\"}",
+        .provider_result = "{\"results\":[{\"title\":\"VectorDBBench\",\"url\":\"https://example.com\"}]}",
+        .provenance = .provider_executed,
+    }};
+    const completions = [_]FakeCompletion{.{
+        .chunks = &.{"I will search.\n"},
+        .streamed_tool_starts = &calls,
+        .streamed_provider_results = &calls,
+        .chunks_after_tool_starts = &.{"ANSWER_AFTER_SEARCH line.\n"},
+        .content = "I will search.\nANSWER_AFTER_SEARCH line.\n",
+        .tool_calls = &calls,
+        .finish_reason = .stop,
+    }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    // Rows after a live row stay out of terminal history, so the answer
+    // after the search reaches scrollback only once the search row ends
+    // (FXC-3544). The reply's end does not end the row a second time.
+    var finished: usize = 0;
+    var first_finished: ?usize = null;
+    var answer: ?usize = null;
+    for (hooks.log.items, 0..) |entry, index| {
+        if (std.mem.startsWith(u8, entry, "status:finished:")) {
+            finished += 1;
+            if (first_finished == null) first_finished = index;
+        }
+        if (answer == null and std.mem.find(u8, entry, "ANSWER_AFTER_SEARCH") != null) answer = index;
+    }
+    try std.testing.expectEqual(@as(usize, 1), finished);
+    try std.testing.expect(first_finished.? < answer.?);
+}
+
 test "processQueuedPrompt preserves a confirmed provider tool result across recovery" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{.{
