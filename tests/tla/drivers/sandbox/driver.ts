@@ -146,11 +146,11 @@ async function waitForEvent(providerHome: string, ev: string, timeoutMs = 30_000
 
 // In a catch that reads a failed ps or pgrep as "no process": returns only
 // for the tool's own "nothing found", exit status 1. A run that timed out,
-// that a signal ended, or that failed any other way throws, so the orphan
-// check cannot pass on it.
+// also one that exited 1 on its deadline's SIGTERM, that a signal ended, or
+// that failed any other way throws, so the orphan check cannot pass on it.
 function rethrowUnlessNothingFound(error: unknown, label: string): void {
   const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
-  if (status === 1) return;
+  if (status === 1 && code === undefined && !signal) return;
   const reason = code === "ETIMEDOUT" ? "did not answer: ETIMEDOUT" : signal ? `did not answer: ended by ${signal}` : `failed: ${code ?? `exit status ${status}`}`;
   throw new Error(`${label} ${reason}`, { cause: error });
 }
