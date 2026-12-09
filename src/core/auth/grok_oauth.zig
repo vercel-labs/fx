@@ -740,7 +740,7 @@ fn fetchAccountId(
 
     const endpoint_url = try configuredEndpoint(alloc, e2e_userinfo_url_env, userinfo_url);
     defer alloc.free(endpoint_url);
-    const authorization = try alloc.print("Bearer {s}", .{access_token});
+    const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{access_token});
     defer secret.zeroAndFree(alloc, authorization);
     var response = try transport.execute(alloc, .{
         .method = .get,
@@ -750,7 +750,9 @@ fn fetchAccountId(
     });
     defer response.deinit(alloc);
     if (response.disposition != .accepted) return error.GrokUserInfoRequestFailed;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, response.body, .{}) catch
+    // The reply can quote the access token, so every block the parse gives back is wiped (R4.8).
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), response.body, .{}) catch
         return error.InvalidGrokUserInfoResponse;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidGrokUserInfoResponse;
@@ -1164,6 +1166,59 @@ test "reading the Team from a Grok access token gives back no block that still h
         try std.testing.expectError(error.InvalidGrokAccessToken, teamPrincipalId(scan.allocator(), unusable));
         try scan.expectWiped();
     }
+}
+
+const quoted_grok_token = "SECRET_MARK_grok_access";
+
+/// A userinfo endpoint that answers `body` to a request that sends
+/// `quoted_grok_token`.
+const QuotingUserInfo = struct {
+    body: []const u8,
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *QuotingUserInfo = @ptrCast(@alignCast(raw.?));
+        try std.testing.expectEqualStrings("Bearer " ++ quoted_grok_token, request.authorization.?);
+        return .{ .disposition = .accepted, .body = try alloc.dupe(u8, self.body) };
+    }
+
+    fn transport(self: *QuotingUserInfo) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+};
+
+test "a Grok account lookup whose reply quotes the access token plain gives back no block that still holds it" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_grok_token };
+    const alloc = scan.allocator();
+    var userinfo: QuotingUserInfo = .{ .body = "{\"sub\":\"user_1\",\"echo\":\"" ++ quoted_grok_token ++ "\"}" };
+    const account_id = try fetchAccountId(alloc, userinfo.transport(), quoted_grok_token, false);
+    try std.testing.expectEqualStrings("user_1", account_id);
+    alloc.free(account_id);
+    try scan.expectWiped();
+}
+
+test "a Grok account lookup whose reply quotes the access token as a JSON escape gives back no block that still holds it" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_grok_token };
+    const alloc = scan.allocator();
+    const escaped = "\\u0053" ++ quoted_grok_token[1..];
+    var userinfo: QuotingUserInfo = .{ .body = "{\"sub\":\"user_1\",\"echo\":\"" ++ escaped ++ "\"}" };
+    const account_id = try fetchAccountId(alloc, userinfo.transport(), quoted_grok_token, true);
+    try std.testing.expectEqualStrings("user_1", account_id);
+    alloc.free(account_id);
+    try scan.expectWiped();
+}
+
+test "a Grok account lookup whose reply fails its parse after the access token gives back no block that still holds it" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_grok_token };
+    const escaped = "\\u0053" ++ quoted_grok_token[1..];
+    var userinfo: QuotingUserInfo = .{ .body = "{\"echo\":\"" ++ escaped ++ "\",\"sub\":" };
+    try std.testing.expectError(
+        error.InvalidGrokUserInfoResponse,
+        fetchAccountId(scan.allocator(), userinfo.transport(), quoted_grok_token, false),
+    );
+    try scan.expectWiped();
 }
 
 /// The most bytes of an input that `fuzzTeamPrincipal` reads. A saved input past it
