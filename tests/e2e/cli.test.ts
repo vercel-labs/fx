@@ -5248,6 +5248,43 @@ describe("cli: status", () => {
   );
 
   test(
+    "a mistyped settings key suggests the current name, never a renamed one",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-renamed-typo-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+
+        for (const [typo, current] of [
+          ["statusLin", "status_line"],
+          ["notifictions", "sound"],
+          ["statusLin.context", "status_line"],
+        ]) {
+          const typed = await runFx(["config", "get", typo], { cwd, env });
+          expect(typed.code).toBe(2);
+          expect(typed.stderr).toStartWith(`fx config: unknown setting ${typo.split(".")[0]} (did you mean ${current}?)\n`);
+        }
+
+        // The same suggestion for a key found in the file.
+        writeFileSync(settingsPath, JSON.stringify({ statusLin: { context: true } }) + "\n", { mode: 0o600 });
+        const list = await runFx(["config", "list", "--json"], { cwd, env });
+        expect(list.code).toBe(0);
+        expect(JSON.parse(list.stdout).unknown).toEqual([{ key: "statusLin", file: "~/.fx/settings.json", workspace: null, suggestion: "status_line" }]);
+        const doctor = await runFx(["doctor", "config", "--json"], { cwd, env });
+        const details = JSON.parse(doctor.stdout).checks.map((check: { detail: string }) => check.detail);
+        expect(details).toContain("unknown setting statusLin in ~/.fx/settings.json (did you mean status_line?)");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx config set and unset change plain preferences and refuse the rest",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-set-")));
