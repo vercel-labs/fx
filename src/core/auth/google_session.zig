@@ -611,7 +611,9 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Record {
         return error.InsecureAuthFile;
     }
 
-    const bytes = io_mod.readFileToEnd(alloc, &current.file, max_record_bytes + 1) catch |err| switch (err) {
+    // The read's buffer grows as the file arrives, and each block it gives back holds tokens.
+    var wiping: secret.Wiping = .init(alloc);
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &current.file, max_record_bytes + 1) catch |err| switch (err) {
         error.StreamTooLong => return error.GoogleSessionTooLarge,
         else => return session_presence.storageError(auth_file_name, err),
     };
@@ -695,7 +697,10 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     if (bytes.len == 0) return error.InvalidGoogleSession;
     if (bytes.len > max_record_bytes) return error.GoogleSessionTooLarge;
 
-    var arena: std.heap.ArenaAllocator = .init(alloc);
+    // The arena holds the parse's copies of the tokens, also when the parse
+    // fails midway, so every block it gives back is wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer arena.deinit();
 
     // fx writes every field as a JSON string, after `validateAccountInput`
@@ -706,7 +711,6 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidGoogleSession,
     };
-    defer zeroParsedSecrets(bytes, parsed);
 
     if (parsed.schema_version != schema_version) return error.InvalidGoogleSession;
     const count = parsed.accounts.items.len;
@@ -750,11 +754,10 @@ pub fn stringify(alloc: Allocator, record: Record) ParseError![]u8 {
         }
     }
 
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer {
-        std.crypto.secureZero(u8, out.writer.buffer);
-        out.deinit();
-    }
+    // The JSON grows as it is written, and each block the growth gives back holds tokens.
+    var wiping: secret.Wiping = .init(alloc);
+    var out: std.Io.Writer.Allocating = .init(wiping.allocator());
+    errdefer out.deinit();
 
     writeRecordJson(&out.writer, active_sub, record.accounts.items) catch return error.OutOfMemory;
     if (out.written().len > max_record_bytes) return error.GoogleSessionTooLarge;
@@ -792,25 +795,6 @@ fn writeRecordJson(writer: *std.Io.Writer, active_sub: []const u8, accounts: []c
         try writer.writeAll("]}");
     }
     try writer.writeAll("}}\n");
-}
-
-fn zeroParsedSecrets(source_bytes: []const u8, parsed: JsonRecord) void {
-    for (parsed.accounts.items) |entry| {
-        const value = entry.value;
-        zeroArenaSlice(source_bytes, value.refresh_token);
-        zeroArenaSlice(source_bytes, value.access_token);
-        zeroArenaSlice(source_bytes, value.dpop_private_key);
-        if (value.dpop_nonce) |nonce| zeroArenaSlice(source_bytes, nonce);
-    }
-}
-
-fn zeroArenaSlice(source_bytes: []const u8, slice: []const u8) void {
-    if (slice.len == 0) return;
-    const src_start = @intFromPtr(source_bytes.ptr);
-    const src_end = src_start + source_bytes.len;
-    const slice_start = @intFromPtr(slice.ptr);
-    if (slice_start >= src_start and slice_start < src_end) return;
-    std.crypto.secureZero(u8, @constCast(slice));
 }
 
 fn validateAccountInput(input: AccountInput) ParseError!void {
@@ -1397,4 +1381,60 @@ test "a Google session record parses or is refused on fuzzed bytes, and what par
 
 test "every saved input of the google_session_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_session_parse, google_session_parse_buffer_bytes);
+}
+
+test "a Google session's JSON gives back no block that held its tokens as it grows" {
+    const needle = "fxsentinel-d7p2-gsess-str";
+    var refresh: [512]u8 = @splat('r');
+    @memcpy(refresh[0..needle.len], needle);
+    var access: [512]u8 = @splat('a');
+    @memcpy(access[0..needle.len], needle);
+    var record: Record = .{ .active_account_sub = try testing.allocator.dupe(u8, "sub-1") };
+    defer record.deinit(testing.allocator);
+    try record.accounts.append(testing.allocator, try Account.init(testing.allocator, .{
+        .subject = "sub-1",
+        .email = "u@example.com",
+        .client_id = "cid-1",
+        .refresh_token = &refresh,
+        .refresh_token_expires_at_s = 2_000_000_000,
+        .access_token = &access,
+        .access_token_expires_at_s = 2_000_000_000,
+        .dpop_private_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+        .dpop_nonce = "nonce-1",
+        .granted_scopes = &.{"openid"},
+    }));
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const text = try stringify(scan.allocator(), record);
+    try testing.expect(std.mem.find(u8, text, needle) != null);
+    secret.zeroAndFree(scan.allocator(), text);
+    try scan.expectWiped();
+}
+
+test "a Google session that fails to parse midway gives back no block that held its tokens" {
+    // The escape makes the parse decode a copy of the token, then the record ends early.
+    const cut =
+        "{\"schema_version\":1,\"active_account_sub\":\"1\",\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"\\u0066xsentinel-d7p2-gsess-parse\",\"refresh_token_expires_at_s\":10,\"access_token\":\"tok\",";
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "fxsentinel-d7p2-gsess-parse" };
+    try testing.expectError(error.InvalidGoogleSession, parse(scan.allocator(), cut));
+    try scan.expectWiped();
+}
+
+test "loading a Google session file gives back no block that held its tokens" {
+    const needle = "fxsentinel-d7p2-gsess-load";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = auth_file_name,
+        .data = "{\"schema_version\":1,\"active_account_sub\":\"1\",\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"" ++ needle ++ "\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}\n",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    var fx_dir = try tmp.dir.openDir(testing.io, ".", .{ .iterate = true, .follow_symlinks = false });
+    defer fx_dir.close(testing.io);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    var loaded = (try loadFromDir(scan.allocator(), &fx_dir)) orelse return error.TestExpectedRecord;
+    try testing.expectEqualStrings(needle, loaded.accounts.items[0].refresh_token);
+    loaded.deinit(scan.allocator());
+    try scan.expectWiped();
 }

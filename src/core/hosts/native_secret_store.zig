@@ -188,8 +188,10 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
     }
 
     // `readFileToEnd` refuses a file of exactly its limit, so the limit is one
-    // past the longest key.
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_key_file_bytes + 1) catch |err| switch (err) {
+    // past the longest key. Its buffer can grow and shrink, and each block it
+    // gives back holds the key.
+    var wiping: secret.Wiping = .init(alloc);
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &file, max_key_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf("stored_key", "load failed step=read err={t}", .{err});
@@ -416,4 +418,22 @@ test "stored key round-trips through ~/.fx/api-key at 0600 when FX_DISABLE_KEYCH
     const loaded = (try provider.load(alloc)) orelse return error.TestUnexpectedMissingStoredKey;
     defer secret.zeroAndFree(alloc, loaded);
     try std.testing.expectEqualStrings(sentinel, loaded);
+}
+
+test "loading the stored key file gives back no block that held the key" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const needle = "vck_fxsentinel0d7p2stored0load0001";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx_dir = io_mod.VerifiedDir{
+        .dir = try tmp.dir.openDir(io_mod.getIo(), ".", .{ .iterate = true, .follow_symlinks = false }),
+    };
+    defer fx_dir.close();
+    try storeInDir(std.testing.allocator, &fx_dir, needle ++ "\n");
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const loaded = (try loadFromDir(scan.allocator(), &fx_dir.dir)) orelse return error.TestUnexpectedMissingStoredKey;
+    try std.testing.expectEqualStrings(needle, loaded);
+    secret.zeroAndFree(scan.allocator(), loaded);
+    try scan.expectWiped();
 }
