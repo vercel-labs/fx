@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { completion, createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
@@ -2228,6 +2229,90 @@ describe("mods change a running fx", () => {
       await session.waitForComposer(TIMEOUT_MS);
       const pane = await session.capturePane();
       expect(pane).not.toContain("configured provider credential required");
+      expect(pane).not.toContain("Switched credential to");
+      expect(readFileSync(tracePath, "utf8")).not.toContain("ConfiguredProviderCredentialRequired");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  /** Saves a Google plan login whose access token is good for an hour, so fx lists the plan as a source. */
+  function saveGooglePlanLogin(f: Fixture): void {
+    // fx's DPoP key is the 32-byte P-256 scalar in base64url, which is the JWK `d` member.
+    const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const nowS = Math.floor(Date.now() / 1000);
+    const subject = "10769150350006150715113082367";
+    const record = {
+      schema_version: 1,
+      active_account_sub: subject,
+      accounts: {
+        [subject]: {
+          subject,
+          email: "user@example.com",
+          client_id: "test-client-id",
+          refresh_token: "1//refresh-token",
+          refresh_token_expires_at_s: nowS + 7 * 86_400,
+          access_token: "ya29.current",
+          access_token_expires_at_s: nowS + 3_600,
+          dpop_private_key: privateKey.export({ format: "jwk" }).d,
+          granted_scopes: ["https://www.googleapis.com/auth/generative-language.peruserquota"],
+        },
+      },
+    };
+    writeFileSync(join(f.home, ".fx", "google-auth.json"), JSON.stringify(record) + "\n", { mode: 0o600 });
+  }
+
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh keeps its credential from /provider google plan: the sign-in and the plan choice each wait, and no sign-in opens", async () => {
+    // The prompt passed its credential check for the configured connection `local`. With no Google plan saved,
+    // /provider google plan signs in to Google, and with one saved it chooses that plan. Either would change the
+    // credential under the prompt, so each waits (`src/core/app/app_auth_runtime.zig` beginGoogleSignInForProviderPicker,
+    // `src/core/app/provider_picker_runtime.zig` commitGooglePlanSource), and the prompt then reaches its own connection (R4.8).
+    const f = fixture();
+    Object.assign(f.settings, { experimental: { mods: true, google: true } });
+    f.save();
+    const tracePath = join(f.home, "fx-trace.log");
+    // Nothing listens here, so a sign-in that opened could reach nothing.
+    const google = "http://127.0.0.1:9";
+    const signInOpened = (pane: string) => pane.includes("Sign in with Google");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, {
+        env: {
+          FX_NO_OPEN_BROWSER: "1",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_GOOGLE_AUTH_URL: `${google}/o/oauth2/v2/auth`,
+          FX_TEST_GOOGLE_TOKEN_URL: `${google}/token`,
+          FX_TEST_GOOGLE_REVOKE_URL: `${google}/revoke`,
+          FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+          FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
+        },
+      });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+
+      // No plan is saved, so the method signs in, and the sign-in waits.
+      const signInWaits = "Google sign-in is unavailable until active and queued work finishes.";
+      await session.sendText("/provider google plan");
+      expect(await waitForPane(session, p => p.includes(signInWaits) || signInOpened(p))).toContain(signInWaits);
+
+      // With a plan saved, the method chooses it, and the choice waits without signing in after.
+      saveGooglePlanLogin(f);
+      const choiceWaits = "Credential switching is unavailable until active and queued work finishes.";
+      await session.sendText("/provider google plan");
+      const refused = await waitForPane(session, p => p.includes(choiceWaits) || signInOpened(p));
+      expect(refused).toContain(choiceWaits);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+
+      held.locks.release();
+      const sent = () => f.requests.some(request => request.path === "/v1/chat/completions" && JSON.stringify(request.body).includes("configured prompt waits"));
+      expect(await waitForCondition(sent, TIMEOUT_MS)).toBe(true);
+      await session.waitForComposer(TIMEOUT_MS);
+      const pane = await session.capturePane();
+      expect(signInOpened(pane)).toBe(false);
+      expect(pane.split(signInWaits).length - 1).toBe(1);
       expect(pane).not.toContain("Switched credential to");
       expect(readFileSync(tracePath, "utf8")).not.toContain("ConfiguredProviderCredentialRequired");
     } finally {
