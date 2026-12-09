@@ -6408,9 +6408,12 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   // yet, a zombie, counts as ended.
   function processRuns(pid: number): boolean {
     try {
-      const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim();
+      const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
       return stat.length > 0 && !stat.startsWith("Z");
-    } catch {
+    } catch (error) {
+      // Only ps's exit 1, no such process, means it ended; a ps that did not
+      // answer or failed in another way throws.
+      rethrowUnlessNothingFound(error, `ps -o stat= -p ${pid}`);
       return false;
     }
   }
