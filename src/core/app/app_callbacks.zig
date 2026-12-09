@@ -1427,7 +1427,8 @@ pub fn Bindings(comptime App: type) type {
                 .assistant_started => try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
                     .assistant_presentation = .attempt_start,
                 }),
-                .assistant_source => {},
+                // The notice before it shows as a block of its own.
+                .assistant_source, .answer_break => {},
                 .assistant_rendered => |text| try app_worker_runtime.Runtime(App).pushText(app, agent, text),
                 // pushEvent copies the payload into the queue's ownership.
                 .assistant_restarted => |text| try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
@@ -4182,7 +4183,7 @@ test "empty assistant tail clear with idle pacer does not block provisional tool
     );
 
     try std.testing.expect(!app.pacer.hasPending());
-    try std.testing.expectEqual(@as(usize, 0), agent.worker.worker_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), agent.worker.worker_events.pending().len);
     try std.testing.expectEqual(@as(usize, 1), app.shell.notebook.entries.items.len);
 }
 

@@ -6,12 +6,21 @@ import math
 import os
 import pathlib
 import shlex
-import shutil
+import statistics
 import time
-import uuid
 from collections.abc import Callable, Mapping, Sequence
 
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import (
+    PgsoError,
+    checked_is_file,
+    copy_executable,
+    make_folder,
+    path_error,
+    read_sha256,
+    read_text,
+    sha256_file,
+    write_text_replacing,
+)
 from scripts.pgso.pipeline import (
     ArtifactSpec,
     PipelinePaths,
@@ -30,7 +39,7 @@ from scripts.pgso.profile_supplement import (
     merge_profile_supplement,
     verify_supplement_functions,
 )
-from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
+from scripts.pgso.runner import display_line, emit_progress, error_with_notes, hermetic_environment, run_checked
 from scripts.pgso.toolchain import Toolchain
 
 
@@ -242,6 +251,16 @@ class Comparison:
 
 
 @dataclasses.dataclass(frozen=True)
+class MeasurementDiagnostics:
+    control_cv: float | None = None
+    control_user_median: float | None = None
+    control_sys_median: float | None = None
+    candidate_user_median: float | None = None
+    candidate_sys_median: float | None = None
+    hyperfine_version_ms: float | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class MeasurementResult:
     name: str
     argv: tuple[str, ...]
@@ -257,6 +276,8 @@ class MeasurementResult:
     # was measured a second time. This result's own fields describe the second
     # attempt, which decides.
     first_attempt: Comparison | None = None
+    diagnostics: MeasurementDiagnostics | None = None
+    first_attempt_diagnostics: MeasurementDiagnostics | None = None
 
 
 class EvidenceRecorder:
@@ -288,15 +309,7 @@ class EvidenceRecorder:
         return time.monotonic() - self._active_stage[1]
 
     def _write(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_name(
-            f".{self.path.name}.{uuid.uuid4().hex}.tmp"
-        )
-        temporary.write_text(
-            json.dumps(self.payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(temporary, self.path)
+        write_text_replacing(self.path, json.dumps(self.payload, indent=2, sort_keys=True) + "\n", "evidence manifest")
 
     def stage(
         self,
@@ -338,7 +351,7 @@ class EvidenceRecorder:
         self.payload["stage"] = stage
         self.payload["status"] = "failed"
         self.payload["eligible"] = False
-        self.payload["error"] = str(error)
+        self.payload["error"] = error_with_notes(error)
         stages = self.payload["stages"]
         if isinstance(stages, list):
             stages.append(
@@ -351,7 +364,7 @@ class EvidenceRecorder:
         self._write()
         self._active_stage = None
         emit_progress(
-            f"stage failed in {elapsed_seconds:.3f}s: {stage}: {error}"
+            f"stage failed in {elapsed_seconds:.3f}s: {stage}: {error_with_notes(error)}"
         )
 
     def complete(self) -> None:
@@ -453,11 +466,89 @@ def _round_runs(samples: int) -> tuple[int, ...]:
     return tuple(per_round + (index < extra) for index in range(rounds))
 
 
-def _read_hyperfine_samples(
+RUNNER_PROBE_TIMEOUT_S = 5.0
+
+
+def _control_cv(control_samples: Sequence[float]) -> float | None:
+    if not control_samples or not all(
+        not isinstance(sample, bool)
+        and isinstance(sample, (int, float))
+        and math.isfinite(sample)
+        for sample in control_samples
+    ):
+        emit_progress("warning: could not compute control cv: samples are empty or non-finite")
+        return None
+    mean = statistics.fmean(control_samples)
+    if not math.isfinite(mean) or mean <= 0:
+        emit_progress("warning: could not compute control cv: mean is non-positive")
+        return None
+    if len(control_samples) < 2:
+        return 0.0
+    cv = statistics.stdev(control_samples) / mean
+    if not math.isfinite(cv):
+        emit_progress("warning: could not compute control cv: value is non-finite")
+        return None
+    return cv
+
+
+def _measure_runner_probe(
+    hyperfine_binary: pathlib.Path,
+    *,
+    repo_root: pathlib.Path,
+    env: Mapping[str, str],
+    timeout_s: float,
+    log_path: pathlib.Path,
+) -> float | None:
+    try:
+        probe = run_checked(
+            (str(hyperfine_binary), "--version"),
+            cwd=repo_root,
+            env=dict(env),
+            timeout_s=min(timeout_s, RUNNER_PROBE_TIMEOUT_S),
+            log_path=log_path,
+            require_empty_stderr=True,
+        )
+    except (PgsoError, OSError) as error:
+        emit_progress(f"warning: runner probe failed: {display_line(error_with_notes(error))}")
+        return None
+    elapsed = probe.elapsed_seconds
+    if (
+        isinstance(elapsed, bool)
+        or not isinstance(elapsed, (int, float))
+        or not math.isfinite(elapsed)
+        or elapsed < 0
+    ):
+        emit_progress(f"warning: runner probe failed: non-finite duration {elapsed!r}")
+        return None
+    return float(elapsed) * 1000.0
+
+
+def _parse_optional_nonnegative_seconds(
+    entry: Mapping[str, object],
+    label: str,
+    field: str,
+) -> float | None:
+    if field not in entry or entry[field] is None:
+        return None
+    raw = entry[field]
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or not math.isfinite(raw)
+        or raw < 0
+    ):
+        emit_progress(
+            f"warning: ignoring malformed Hyperfine {label} {field} time: {display_line(repr(raw))}"
+        )
+        return None
+    return float(raw)
+
+
+def _read_hyperfine_round(
     path: pathlib.Path,
     *,
     expected_samples: int,
-) -> dict[str, tuple[float, ...]]:
+) -> tuple[dict[str, tuple[float, ...]], dict[str, float | None], dict[str, float | None]]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -466,6 +557,8 @@ def _read_hyperfine_samples(
         raise PgsoError("Hyperfine export is missing its results list")
 
     parsed: dict[str, tuple[float, ...]] = {}
+    user_times: dict[str, float | None] = {}
+    system_times: dict[str, float | None] = {}
     for entry in payload["results"]:
         if not isinstance(entry, dict):
             raise PgsoError("Hyperfine result must be an object")
@@ -495,11 +588,21 @@ def _read_hyperfine_samples(
                 )
             samples.append(float(sample))
         parsed[label] = tuple(samples)
+        user_times[label] = _parse_optional_nonnegative_seconds(entry, label, "user")
+        system_times[label] = _parse_optional_nonnegative_seconds(entry, label, "system")
 
     missing = tuple(label for label in ("control", "candidate") if label not in parsed)
     if missing:
         raise PgsoError(f"Hyperfine round is missing label: {', '.join(missing)}")
-    return parsed
+    return parsed, user_times, system_times
+
+
+def _read_hyperfine_samples(
+    path: pathlib.Path,
+    *,
+    expected_samples: int,
+) -> dict[str, tuple[float, ...]]:
+    return _read_hyperfine_round(path, expected_samples=expected_samples)[0]
 
 
 def measure_alternating(
@@ -592,7 +695,11 @@ def _measure_with_one_retry(
         f"p95 {first.comparison.p95_change:+.1%})"
     )
     second = measure(logs / "retry")
-    return dataclasses.replace(second, first_attempt=first.comparison)
+    return dataclasses.replace(
+        second,
+        first_attempt=first.comparison,
+        first_attempt_diagnostics=first.diagnostics,
+    )
 
 
 def _external_control_link_argv(
@@ -620,7 +727,7 @@ def build_external_o2_control(
     paths: PipelinePaths,
 ) -> pathlib.Path:
     output = paths.root / "external-control"
-    output.mkdir(parents=True, exist_ok=False)
+    make_folder(output, "external control folder", exist_ok=False)
     bitcode = output / paths.bitcode.name
     object_path = output / f"{paths.binary_name}.o"
     binary = output / paths.binary_name
@@ -671,7 +778,11 @@ def build_external_o2_control(
             log_path=paths.logs / "external-control-strip.json",
             require_empty_stderr=True,
         )
-    if not binary.is_file() or binary.stat().st_size == 0:
+    try:
+        missing = not checked_is_file(binary) or binary.stat().st_size == 0
+    except OSError as error:
+        raise PgsoError(f"could not read external O2 control: {path_error(binary, error)}") from error
+    if missing:
         raise PgsoError(f"external O2 control is missing or empty: {binary}")
     return binary
 
@@ -747,7 +858,7 @@ def build_profile_linked_benchmarks(
     production_paths: PipelinePaths,
 ) -> dict[str, ProfileLinkedBenchmark]:
     supplement_dir = production_paths.profiles / "supplements"
-    supplement_dir.mkdir()
+    make_folder(supplement_dir, "supplement folder", parents=False, exist_ok=False)
     linked: dict[str, ProfileLinkedBenchmark] = {}
     for plan in BENCHMARK_PLANS:
         pair = build_benchmark_pair(
@@ -895,10 +1006,7 @@ def profile_linked_benchmark_evidence(
             for name in linked.supplement.function_names
         )
         benchmark_modes = verify_supplement_functions(
-            pair.profile_use_ir.read_text(
-                encoding="utf-8",
-                errors="replace",
-            ),
+            read_text(pair.profile_use_ir, "benchmark profile-use IR", errors="replace"),
             benchmark_profile_names,
             production_module=plan.profile_module,
         )
@@ -906,20 +1014,16 @@ def profile_linked_benchmark_evidence(
             "profile_module": plan.profile_module,
             "bitcode_sha256": pair.bitcode_sha256,
             "merged_raw_profiles": pair.merged_raw_profiles,
-            "benchmark_profile_sha256": sha256_file(pair.merged_profile),
-            "candidate_profile_sha256": sha256_file(
-                pair.candidate_profile
-            ),
-            "mapped_profile_sha256": sha256_file(
-                linked.mapped_profile_text
-            ),
+            "benchmark_profile_sha256": read_sha256(pair.merged_profile, "benchmark profile"),
+            "candidate_profile_sha256": read_sha256(pair.candidate_profile, "candidate profile"),
+            "mapped_profile_sha256": read_sha256(linked.mapped_profile_text, "mapped profile text"),
             "mapped_compatible_functions": len(
                 linked.mapped_profile.compatible_function_names
             ),
             "mapped_counter_total": linked.mapped_profile.total_counter_value,
-            "control_sha256": sha256_file(pair.control_binary),
-            "candidate_sha256": sha256_file(pair.candidate_binary),
-            "supplement_sha256": sha256_file(linked.supplement_path),
+            "control_sha256": read_sha256(pair.control_binary, "benchmark control binary"),
+            "candidate_sha256": read_sha256(pair.candidate_binary, "benchmark candidate binary"),
+            "supplement_sha256": read_sha256(linked.supplement_path, "profile supplement"),
             "normalized_counter_total": (
                 linked.supplement.total_counter_value
             ),
@@ -957,10 +1061,17 @@ def measure_startup(
 ) -> tuple[MeasurementResult, ...]:
     home = output_dir / "home"
     logs = output_dir / "logs"
-    home.mkdir(parents=True, exist_ok=True)
-    logs.mkdir(parents=True, exist_ok=True)
+    make_folder(home, "measurement home")
+    make_folder(logs, "measurement logs folder")
     control_binary = _fresh_copy(control_binary, output_dir / "binaries" / "control")
     candidate_binary = _fresh_copy(candidate_binary, output_dir / "binaries" / "candidate")
+    hyperfine_version_ms = _measure_runner_probe(
+        hyperfine_binary,
+        repo_root=repo_root,
+        env=_measurement_environment(home),
+        timeout_s=timeout_s,
+        log_path=logs / "runner-probe.json",
+    )
     results: list[MeasurementResult] = []
     startup_samples = max(samples, TAIL_SAMPLES)
     round_samples = _round_runs(startup_samples)
@@ -982,8 +1093,16 @@ def measure_startup(
                 raise PgsoError(f"startup command produced empty stdout: {command_name}")
 
         def measure_command(attempt_logs: pathlib.Path) -> MeasurementResult:
-            attempt_logs.mkdir(parents=True, exist_ok=True)
+            make_folder(attempt_logs, "measurement attempt logs folder")
             samples_by_label: dict[str, list[float]] = {
+                "control": [],
+                "candidate": [],
+            }
+            user_by_label: dict[str, list[float]] = {
+                "control": [],
+                "candidate": [],
+            }
+            sys_by_label: dict[str, list[float]] = {
                 "control": [],
                 "candidate": [],
             }
@@ -1030,17 +1149,45 @@ def measure_startup(
                     log_path=attempt_logs / f"{command_name}-round-{round_index}.json",
                     require_empty_stderr=False,
                 )
-                round_results = _read_hyperfine_samples(
+                round_results, round_user, round_sys = _read_hyperfine_round(
                     export_path,
                     expected_samples=count,
                 )
                 for label, measured in round_results.items():
                     samples_by_label[label].extend(measured)
+                    if round_user[label] is not None:
+                        user_by_label[label].append(round_user[label])
+                    if round_sys[label] is not None:
+                        sys_by_label[label].append(round_sys[label])
 
             comparison = compare_samples(
                 samples_by_label["control"],
                 samples_by_label["candidate"],
                 minimum_samples=startup_samples,
+            )
+            diagnostics = MeasurementDiagnostics(
+                control_cv=_control_cv(samples_by_label["control"]),
+                control_user_median=(
+                    statistics.median(user_by_label["control"])
+                    if user_by_label["control"]
+                    else None
+                ),
+                control_sys_median=(
+                    statistics.median(sys_by_label["control"])
+                    if sys_by_label["control"]
+                    else None
+                ),
+                candidate_user_median=(
+                    statistics.median(user_by_label["candidate"])
+                    if user_by_label["candidate"]
+                    else None
+                ),
+                candidate_sys_median=(
+                    statistics.median(sys_by_label["candidate"])
+                    if sys_by_label["candidate"]
+                    else None
+                ),
+                hyperfine_version_ms=hyperfine_version_ms,
             )
             return MeasurementResult(
                 name=f"startup-{command_name}",
@@ -1053,6 +1200,7 @@ def measure_startup(
                 errors=(),
                 comparison=comparison,
                 passed=comparison.passed,
+                diagnostics=diagnostics,
             )
 
         results.append(
@@ -1072,12 +1220,28 @@ def _fresh_copy(binary: pathlib.Path, directory: pathlib.Path) -> pathlib.Path:
     in between, so measuring them in place compares their page-cache state.
     Copying both just before measuring gives them the same state.
     """
-    directory.mkdir(parents=True, exist_ok=True)
     copy = directory / binary.name
-    shutil.copyfile(binary, copy)
-    shutil.copymode(binary, copy)
-    if sha256_file(copy) != sha256_file(binary):
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise PgsoError(f"could not write startup copy: {path_error(copy, error)}") from error
+    # The copy writes every byte now, also over a copy from an earlier run.
+    copy_executable(binary, copy, "startup binary", "startup copy")
+    try:
+        copy_hash = sha256_file(copy)
+    except OSError as error:
+        raise PgsoError(f"could not read startup copy: {path_error(copy, error)}") from error
+    try:
+        binary_hash = sha256_file(binary)
+    except OSError as error:
+        raise PgsoError(f"could not read startup binary: {path_error(binary, error)}") from error
+    if copy_hash != binary_hash:
         raise PgsoError(f"startup copy of {binary} does not match it")
+    try:
+        with copy.open("rb") as stream:
+            os.fsync(stream.fileno())
+    except OSError as error:
+        emit_progress(f"warning: could not flush startup copy: {path_error(copy, error)}")
     return copy
 
 
@@ -1093,8 +1257,8 @@ def _measure_microbenchmark(
 ) -> MeasurementResult:
     home = output_dir / "home"
     logs = output_dir / "logs"
-    home.mkdir(parents=True, exist_ok=True)
-    logs.mkdir(parents=True, exist_ok=True)
+    make_folder(home, "measurement home")
+    make_folder(logs, "measurement logs folder")
     for label, binary in (("control", control_binary), ("candidate", candidate_binary)):
         result = run_checked(
             (str(binary),),
@@ -1183,11 +1347,11 @@ def measure_heavy_workloads(
     prebuilt_pairs: Mapping[str, BenchmarkPair] | None = None,
     hyperfine_binary: pathlib.Path | None = None,
 ) -> tuple[MeasurementResult, ...]:
-    output_dir.mkdir(parents=True, exist_ok=False)
+    make_folder(output_dir, "heavy workload output folder", exist_ok=False)
     home = output_dir / "home"
     logs = output_dir / "logs"
-    home.mkdir()
-    logs.mkdir()
+    make_folder(home, "measurement home", parents=False, exist_ok=False)
+    make_folder(logs, "measurement logs folder", parents=False, exist_ok=False)
     results: list[MeasurementResult] = []
 
     for plan in select_benchmark_plans(workload_names):
@@ -1214,7 +1378,11 @@ def measure_heavy_workloads(
                 ("control", pair.control_binary),
                 ("candidate", pair.candidate_binary),
             ):
-                if not binary.is_file() or binary.stat().st_size == 0:
+                try:
+                    missing = not checked_is_file(binary) or binary.stat().st_size == 0
+                except OSError as error:
+                    raise PgsoError(f"could not read prebuilt benchmark {label}: {path_error(binary, error)}") from error
+                if missing:
                     raise PgsoError(
                         f"prebuilt benchmark {label} is missing: {binary}"
                     )
@@ -1277,10 +1445,36 @@ def measurement_payload(
     return [dataclasses.asdict(result) for result in results]
 
 
+def _format_failed_measurement(result: MeasurementResult) -> str:
+    parts: list[str] = []
+    if result.comparison is not None:
+        parts.append(f"control p50={result.comparison.control_p50 * 1000.0:.3f}ms")
+        parts.append(f"candidate p50={result.comparison.candidate_p50 * 1000.0:.3f}ms")
+        parts.append(f"p50 {result.comparison.p50_change:+.1%}")
+        parts.append(f"p95 {result.comparison.p95_change:+.1%}")
+    diag = result.diagnostics
+    if diag is not None:
+        if diag.control_user_median is not None and diag.control_sys_median is not None:
+            parts.append(
+                f"control user/sys={diag.control_user_median * 1000.0:.3f}/{diag.control_sys_median * 1000.0:.3f}ms"
+            )
+        if diag.candidate_user_median is not None and diag.candidate_sys_median is not None:
+            parts.append(
+                f"candidate user/sys={diag.candidate_user_median * 1000.0:.3f}/{diag.candidate_sys_median * 1000.0:.3f}ms"
+            )
+        if diag.control_cv is not None:
+            parts.append(f"control cv={diag.control_cv:.3f}")
+        if diag.hyperfine_version_ms is not None:
+            parts.append(f"hyperfine --version={diag.hyperfine_version_ms:.2f}ms")
+    if not parts:
+        return result.name
+    return f"{result.name} ({', '.join(parts)})"
+
+
 def require_measurements_passed(
     label: str,
     results: Sequence[MeasurementResult],
 ) -> None:
-    failed = tuple(result.name for result in results if not result.passed)
+    failed = tuple(_format_failed_measurement(result) for result in results if not result.passed)
     if failed:
         raise PgsoError(f"{label} qualification failed: {', '.join(failed)}")

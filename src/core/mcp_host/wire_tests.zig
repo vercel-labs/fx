@@ -18,15 +18,21 @@ test "MCP wire decoding returns only whole JSON values from valid input" {
 }
 
 test "a URL the elicitation rule shows is one the old engine rule showed" {
-    try testing.fuzz({}, fuzzElicitationUrl, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "https://example.test/x",
-            "http://localhost:1/x",
-            "http://[::1]/x",
-            "http://%6cocalhost/x",
-            "https://[::1]\xc2\xa0",
-        }) ++ @import("fuzz_corpus").mcp_elicitation_url.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const ranged = fuzz_seed.ranged;
+    const seeds = fuzz_seed.slices(.{
+        "https://example.test/x",
+        "http://localhost:1/x",
+        "http://[::1]/x",
+        "http://%6cocalhost/x",
+        "https://[::1]\xc2\xa0",
+    }) ++ [_][]const u8{
+        // Built from parts: `HTTPS://%6cocalhost@evil.test/x`, then `http://[::1]:foo]/x`.
+        fuzz_seed.encode(&.{ .{ .bytes = "" }, ranged(u8, 0), ranged(u8, 1), ranged(u8, 8), ranged(u8, 9) }),
+        fuzz_seed.encode(&.{ .{ .bytes = "" }, ranged(u8, 1), ranged(u8, 2), ranged(u8, 1), ranged(u8, 13), ranged(u8, 1) }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzElicitationUrl, &seeds);
+    try testing.fuzz({}, fuzzElicitationUrl, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_elicitation_url.*) });
 }
 
 test "every saved input of the elicitation URL target starts with the length of the URL it holds, within its buffer" {
@@ -139,13 +145,22 @@ test "every saved input of the mcp_object_fields fuzz target starts with the len
 }
 
 test "a round the engine read gets the answer the text form gets, with its keys and state as written" {
-    try testing.fuzz({}, fuzzInputRound, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "{\"inputRequests\":{\"a\":{\"method\":\"roots/list\"}}}",
-            "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"message\":\"m\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}}},\"b\\u0062\":{\"method\":\"sampling/createMessage\"}},\"requestState\":\"s\\n\\ud83d\\ude00\"}",
-            "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"x\":{\"a\":0,\"a\":1}}}}}",
-        }) ++ @import("fuzz_corpus").mcp_input_round.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const ranged = fuzz_seed.ranged;
+    const seeds = fuzz_seed.slices(.{
+        "{\"inputRequests\":{\"a\":{\"method\":\"roots/list\"}}}",
+        "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"message\":\"m\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}}},\"b\\u0062\":{\"method\":\"sampling/createMessage\"}},\"requestState\":\"s\\n\\ud83d\\ude00\"}",
+        "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"x\":{\"a\":0,\"a\":1}}}}}",
+    }) ++ [_][]const u8{
+        // A round built around one member, once for each kind, at the top of its range.
+        fuzz_seed.encode(&.{ .{ .bytes = "" }, ranged(u8, 0), ranged(u8, 40) }),
+        fuzz_seed.encode(&.{ .{ .bytes = "" }, ranged(u8, 1), ranged(u16, 1005) }),
+        fuzz_seed.encode(&.{ .{ .bytes = "" }, ranged(u8, 2), ranged(u16, 262) }),
+        fuzz_seed.encode(&.{ .{ .bytes = "" }, ranged(u8, 3), ranged(u16, 262) }),
+        fuzz_seed.encode(&.{ .{ .bytes = "" }, ranged(u8, 4), ranged(u16, 262) }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzInputRound, &seeds);
+    try testing.fuzz({}, fuzzInputRound, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_input_round.*) });
 }
 
 test "every saved input of the mcp_input_round fuzz target starts with the length of the bytes it holds, within its buffer" {

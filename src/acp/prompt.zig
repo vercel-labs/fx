@@ -820,6 +820,34 @@ const AcpContext = struct {
         };
     }
 
+    /// The identity of MCP tool `name`: from the catalog, else from the
+    /// session's record of the tools it called, which outlives a tool that
+    /// went away, as session/load reads it. Every card and every result of
+    /// a call names its tool by this one rule (R1.4). Lives in `arena`.
+    fn knownMcpToolIdentity(self: *AcpContext, arena: Allocator, name: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
+        if (try self.mcpToolIdentity(arena, name)) |identity| return identity;
+        const session = if (self.state.active_session) |*active| active else return null;
+        return session.tool_identities.lookup(arena, name);
+    }
+
+    /// The names of the MCP tool `call` runs (`knownMcpToolIdentity`). Null
+    /// for any other call. Lives in `arena`.
+    fn executionMcpToolName(self: *AcpContext, arena: Allocator, call: ToolCall) Allocator.Error!?types.McpToolName {
+        const target = try toolbox.mcpToolTarget(arena, call.name, call.arguments_json) orelse return null;
+        const identity = try self.knownMcpToolIdentity(arena, target) orelse return null;
+        return .{ .server = identity.server, .tool = identity.tool };
+    }
+
+    /// Records the names of the MCP tool `call` ran once the call ended: a
+    /// server starts on its first call, so its list may only be known now,
+    /// and a later call of a tool that went away, and session/load, read
+    /// them from the session's record. A failure costs only those lines.
+    fn rememberRanMcpTool(self: *AcpContext, arena: Allocator, call: ToolCall) void {
+        const target = (toolbox.mcpToolTarget(arena, call.name, call.arguments_json) catch return) orelse return;
+        const identity = (self.mcpToolIdentity(arena, target) catch return) orelse return;
+        self.rememberToolIdentity(target, identity);
+    }
+
     fn sendToolCallPending(self: *AcpContext, arena: Allocator, call: ToolCall) ![]const u8 {
         {
             self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
@@ -829,8 +857,9 @@ const AcpContext = struct {
         const registry = self.toolRegistry();
         // A toolbox run shows as the tool it runs.
         const shown = try tool_call_presentation.shownCall(arena, call);
-        const mcp_identity = if (registry.lookup(shown.name) == null) try self.mcpToolIdentity(arena, shown.name) else null;
-        if (mcp_identity) |identity| self.rememberToolIdentity(shown.name, identity);
+        const mcp_target = try tool_call_presentation.mcpTarget(registry, arena, shown);
+        const mcp_identity = if (mcp_target) |target| try self.knownMcpToolIdentity(arena, target) else null;
+        if (mcp_identity) |identity| self.rememberToolIdentity(mcp_target.?, identity);
         const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
         const name = acpToolName(shown.name);
         const kind = mapToolKind(name);
@@ -4450,6 +4479,8 @@ fn executeToolCall(
         request.live_authority,
     );
     tool_ctx.session_grants = execution_request.session_grants;
+    // The result names the MCP tool for the person even when it went away.
+    execution_request.call.mcp_tool = request.call.mcp_tool orelse try ctx.executionMcpToolName(tool_sign_in.allocator(), request.call);
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
     tool_ctx.agent_settings = request.agent_settings;
     const result = (if (comptime host_target.is_wasm)
@@ -4466,6 +4497,7 @@ fn executeToolCall(
         return err;
     };
 
+    ctx.rememberRanMcpTool(tool_sign_in.allocator(), request.call);
     return completeAuthorizedToolCallTransport(ctx, request, acp_id, result);
 }
 
@@ -5314,7 +5346,8 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             return;
         },
         .assistant_source => |text| .{ text, ctx.assistantMessageId() },
-        .assistant_rendered => return,
+        // A notice already starts a new message for the reply after it.
+        .assistant_rendered, .answer_break => return,
         // A notice still takes the operational message, so the reply after
         // it starts a new one (`tests/tla/acp/AcpNotices.tla` AssistantSplit).
         .assistant_restarted, .operational, .turn_failure, .saved_reply => |text| .{ text, ctx.operationalMessageId() },
@@ -7207,6 +7240,34 @@ test "a store notice is a Session Notice where the client shows them, agent text
     try state.store_notices.append(alloc, try alloc.dupe(u8, text));
     sendHeldStoreNotices(&state, "session_1", true);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "session/update"));
+    try std.testing.expectEqual(@as(usize, 0), state.store_notices.items.len);
+}
+
+test "every held store notice is sent once, in order, each as its own message, then freed" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: HookNoticeCapture = .{};
+    defer capture.bytes.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    state.client_notices = false;
+    const texts = [_][]const u8{ "fx left out subagent reviewer.", "fx left out subagent tester." };
+    for (texts) |text| try state.store_notices.append(alloc, try alloc.dupe(u8, text));
+    sendHeldStoreNotices(&state, "session_1", true);
+    const frames = capture.bytes.items;
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, frames, "session/update"));
+    const first = std.mem.find(u8, frames, texts[0]) orelse return error.TestUnexpectedResult;
+    const second = std.mem.find(u8, frames, texts[1]) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(first < second);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frames, texts[0]));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frames, texts[1]));
+    // Each notice is a message of its own, not a second part of the first.
+    const key = "\"messageId\":\"";
+    const first_id_at = (std.mem.find(u8, frames, key) orelse return error.TestUnexpectedResult) + key.len;
+    const second_id_at = (std.mem.findPos(u8, frames, first_id_at, key) orelse return error.TestUnexpectedResult) + key.len;
+    const first_id = frames[first_id_at..][0 .. std.mem.findScalar(u8, frames[first_id_at..], '"') orelse return error.TestUnexpectedResult];
+    const second_id = frames[second_id_at..][0 .. std.mem.findScalar(u8, frames[second_id_at..], '"') orelse return error.TestUnexpectedResult];
+    try std.testing.expect(!std.mem.eql(u8, first_id, second_id));
     try std.testing.expectEqual(@as(usize, 0), state.store_notices.items.len);
 }
 

@@ -55,8 +55,10 @@ SubmitGate mutant-no-cap HeldCapped
 SubmitGate mutant-close-silently NoSilentDrop
 SubmitGate mutant-promote-on-sign-in-cancel NoWaitOnCancelledSignIn
 SubmitGate mutant-switch-misses-child-prompts NoSilentDrop
+SubmitGate mutant-misses-queued-prompts NoSilentDrop
 SubmitGate current-foreign-credential NoForeignCredential
 SubmitGate mutant-no-clear NoForeignCredential
 SubmitGate mutant-clear-after-hook-return NoForeignCredential
 SubmitGate mutant-clear-only-on-tick NoForeignCredential
+SubmitGate mutant-configured-holds-on-screen NoForeignCredential
 CHECKS

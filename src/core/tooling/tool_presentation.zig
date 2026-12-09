@@ -1972,10 +1972,15 @@ pub fn mcpCallLine(alloc: Allocator, state: McpCallState, words: []const u8) All
 
 /// The words of the MCP tool `call` runs, directly or through a toolbox run
 /// (`src/core/mcp/tool_words.zig`), from `call.mcp_tool` when a host named
-/// it. Null for any other call, a toolbox open included. Lives in `alloc`.
+/// it. A toolbox run, or a call a host named, runs an MCP tool, so it reads
+/// in words; a direct call no host named is only a name the model sent,
+/// which may be no tool fx has, so it reads in words only when its alias
+/// does (`tool_words.guess`). Null for any other call, a toolbox open
+/// included. Lives in `alloc`.
 pub fn mcpRunWords(alloc: Allocator, call: ToolCall) Allocator.Error!?[]const u8 {
     const alias = try toolbox.mcpToolAlias(alloc, call.name, call.arguments_json) orelse return null;
-    return mcp_tool_words.words(alloc, alias, call.mcp_tool, "");
+    if (call.mcp_tool != null or toolbox.isCall(call.name) or call.carried_by != null) return try mcp_tool_words.words(alloc, alias, call.mcp_tool, "");
+    return mcp_tool_words.guess(alloc, alias, "");
 }
 
 /// A tool row's status line: a bold label, then the value in tool text.
@@ -2026,7 +2031,7 @@ pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresen
 pub fn shownStatusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresentation, args: std.json.ObjectMap, mcp_tool: ?types.McpToolName) Allocator.Error!?[]const u8 {
     switch (presentation.label_arg_kind) {
         .run, .open => if (tool_dispatch.presentationLabelValue(presentation, args)) |value| {
-            if (try mcp_tool_words.words(alloc, value, mcp_tool, "")) |words| return words;
+            if (types.isMcpToolName(value)) return try mcp_tool_words.words(alloc, value, mcp_tool, "");
         },
         else => {},
     }
@@ -2462,6 +2467,10 @@ test "an MCP tool's line names it by its server and name, never its alias" {
         // other one.
         .{ .call = .{ .id = "guess", .name = "mcp_fixture_echo", .arguments_json = "{}" }, .line = "Using Fixture to echo" },
         .{ .call = .{ .id = "unsure", .name = "mcp_my_srv_echo", .arguments_json = "{}" }, .line = "Using an MCP tool" },
+        // A toolbox run or open names a tool fx gave the model, so an alias
+        // that spells no server, as a unicode server's does, still never shows.
+        .{ .call = .{ .id = "unicode-run", .name = "toolbox", .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}" }, .line = "Using an MCP tool" },
+        .{ .call = .{ .id = "unicode-open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" }, .line = "Opening an MCP tool" },
         // A name that is no alias fx gives keeps it.
         .{ .call = .{ .id = "other", .name = "mcp_lookup", .arguments_json = "{}" }, .line = "Working: mcp_lookup" },
     };
@@ -2470,6 +2479,26 @@ test "an MCP tool's line names it by its server and name, never its alias" {
         defer alloc.free(line);
         try std.testing.expectEqualStrings(case.line, line);
     }
+}
+
+test "a name the model sent that fx does not know keeps it as typed" {
+    // mcp__x__y spells no server and tool, as another program's names do,
+    // and no host named it, so it may be no tool fx has: every line keeps
+    // the name, never "an MCP tool".
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const call: ToolCall = .{ .id = "unknown", .name = "mcp__x__y", .arguments_json = "{}" };
+    const active = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
+    defer alloc.free(active);
+    try std.testing.expectEqualStrings("Working: mcp__x__y", active);
+    try std.testing.expect(try formatMcpCallPlainAction(alloc, registry, call, .completed) == null);
+    try std.testing.expect(try formatMcpCallPlainAction(alloc, registry, call, .{ .ended = "Failed" }) == null);
+    // A host that named it knows it runs an MCP tool.
+    var named = call;
+    named.mcp_tool = .{ .server = "x", .tool = "y" };
+    const used = (try formatMcpCallPlainAction(alloc, registry, named, .completed)).?;
+    defer alloc.free(used);
+    try std.testing.expectEqualStrings("Used X to y", used);
 }
 
 test "an MCP tool's approval names it in words" {

@@ -9,7 +9,7 @@ const update_target = @import("../upgrade/update_target.zig");
 pub const refresh_interval_ms: i64 = 60_000;
 
 pub const codex_client_version = "0.174.0";
-pub const grok_client_version = "1.0.104";
+pub const grok_client_version = "1.0.106";
 
 comptime {
     for ([_][]const u8{ codex_client_version, grok_client_version }) |pinned| {

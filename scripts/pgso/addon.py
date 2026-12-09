@@ -26,20 +26,35 @@ import pathlib
 import platform
 import re
 import shlex
-import shutil
 import statistics
 import struct
 import sys
 from collections.abc import Mapping, Sequence
 
 from scripts.pgso import linux, macos
-from scripts.pgso.model import PgsoError, checked_is_file, path_error, sha256_file
+from scripts.pgso.model import (
+    PgsoError,
+    checked_is_file,
+    copy_file,
+    make_folder,
+    move_file,
+    path_error,
+    present,
+    raw_profiles,
+    raw_profiles_under,
+    read_bytes,
+    read_sha256,
+    read_start,
+    remove_file,
+    resolved,
+    write_text_replacing,
+)
 from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
 # The fx candidate's gate reads its p50 and p95 the same way (scripts/pgso/README.md).
 from scripts.pgso.qualify import percentile
 from scripts.zig_imports import display
 from scripts.pgso.repository_copy import repository_copy
-from scripts.pgso.runner import cancellation_guard, emit_progress, hermetic_environment, run_checked
+from scripts.pgso.runner import cancellation_guard, emit_progress, error_with_notes, hermetic_environment, run_checked
 from scripts.pgso.toolchain import llvm_profile_runtime, require_llvm_version
 
 
@@ -166,7 +181,7 @@ class Tools:
         # error that names it, not a missing one; and a tool must be a file,
         # as Toolchain.discover asks, not a folder with a tool's name
         # (`checked_is_file`).
-        root = pathlib.Path(llvm_bin).expanduser().resolve()
+        root = resolved(pathlib.Path(llvm_bin).expanduser(), "LLVM bin folder")
         for name in LLVM_TOOLS:
             tool = root / name
             try:
@@ -313,7 +328,7 @@ def candidate_problems(control: Mapping[str, object], candidate: Mapping[str, ob
 
 
 def describe_addon(tools: Tools, path: pathlib.Path, logs: pathlib.Path, label: str) -> dict[str, object]:
-    data = path.read_bytes()
+    data = read_bytes(path, f"{label} addon")
     objdump = run_checked(
         (tools.llvm("llvm-objdump"), "--section-headers", path),
         cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=120,
@@ -327,7 +342,7 @@ def describe_addon(tools: Tools, path: pathlib.Path, logs: pathlib.Path, label: 
         log_path=logs / f"{label}-exports.json", require_empty_stderr=True,
     )
     return {
-        "sha256": sha256_file(path),
+        "sha256": read_sha256(path, f"{label} addon"),
         "file_bytes": len(data),
         "gzip9_bytes": len(gzip.compress(data, 9)),
         "text_bytes": text_section_size(sections),
@@ -362,8 +377,8 @@ def build_control(tools: Tools, paths: AddonPaths, target_flags: Sequence[str], 
     if result.stdout_truncated or result.stderr_truncated:
         raise PgsoError("zig build output was truncated before the addon compile")
     compile_argv = addon_compile_argv(result.stdout + "\n" + result.stderr)
-    paths.control.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(paths.root / "control-prefix" / "lib" / "libfx.node", paths.control)
+    make_folder(paths.control.parent, "control addon folder")
+    copy_file(paths.root / "control-prefix" / "lib" / "libfx.node", paths.control, "control addon", "control addon copy")
     return compile_argv
 
 
@@ -373,15 +388,14 @@ def emit_bitcode(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str], o
         bitcode_argv(compile_argv, unoptimized), cwd=REPO_ROOT, env=os.environ.copy(),
         timeout_s=ZIG_BUILD_TIMEOUT_S, log_path=paths.logs / "emit-bitcode.json",
     )
-    with unoptimized.open("rb") as stream:
-        if stream.read(4) != b"BC\xc0\xde":
-            raise PgsoError("Zig did not write the addon bitcode")
+    if read_start(unoptimized, 4, "unoptimized addon bitcode") != b"BC\xc0\xde":
+        raise PgsoError("Zig did not write the addon bitcode")
     if not outline_helpers:
-        unoptimized.rename(paths.bitcode)
+        move_file(unoptimized, paths.bitcode, "addon bitcode")
         return
     # The same helpers the fx candidate keeps out of line (ir_size.py outline-helpers).
     _ir_size(tools, paths, "outline-helpers", unoptimized, paths.bitcode)
-    unoptimized.unlink()
+    remove_file(unoptimized, "unoptimized addon bitcode")
 
 
 def _ir_size(tools: Tools, paths: AddonPaths, command: str, source: pathlib.Path, output: pathlib.Path) -> str:
@@ -440,7 +454,7 @@ def link_instrumented_darwin(tools: Tools, paths: AddonPaths, compile_argv: Sequ
     candidate's macOS build does, with its profile sections on 16 KiB
     boundaries, which are page boundaries on Apple silicon and Intel Macs."""
     probe_output = paths.root / "zig-link-probe" / "libfx.node"
-    probe_output.parent.mkdir(parents=True, exist_ok=True)
+    make_folder(probe_output.parent, "zig link probe folder")
     probe = run_checked(
         link_argv(compile_argv, obj, probe_output, flags=("--verbose-link",)),
         cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=LLVM_STEP_TIMEOUT_S, log_path=paths.logs / "zig-link-probe.json",
@@ -466,7 +480,7 @@ def build_instrumented(tools: Tools, paths: AddonPaths, compile_argv: Sequence[s
     default_profile = paths.raw_profiles / f"default-{RAW_PROFILE_NAME}"
     _run(tools, (tools.llvm("opt"), *GENERATION_FLAGS, f"-profile-file={default_profile}", paths.bitcode, "-o", instrumented_bitcode), paths, "instrument")
     compile_object(tools, paths, instrumented_bitcode, instrumented_object, (), "instrumented-object")
-    paths.instrumented.parent.mkdir(parents=True, exist_ok=True)
+    make_folder(paths.instrumented.parent, "instrumented addon folder")
     runtime = profile_runtime(tools)
     if sys.platform == "darwin":
         link_instrumented_darwin(tools, paths, compile_argv, instrumented_object, runtime)
@@ -492,27 +506,27 @@ def scenario_environment(paths: AddonPaths, scenario: Scenario, profile_pattern:
 
 
 def train(tools: Tools, paths: AddonPaths) -> dict[str, object]:
-    paths.home.mkdir(parents=True, exist_ok=True)
+    make_folder(paths.home, "addon runtime home")
     evidence: dict[str, object] = {}
     with repository_copy(REPO_ROOT, "instrumented", {ADDON_IN_REPOSITORY: paths.instrumented}, LINKED_OUTPUTS) as copy:
         for scenario in TRAINING:
             folder = paths.raw_profiles / scenario.name
-            folder.mkdir(parents=True, exist_ok=True)
+            make_folder(folder, "raw profile folder")
             result = run_checked(
                 scenario.argv, cwd=copy, env=scenario_environment(paths, scenario, folder / RAW_PROFILE_NAME),
                 timeout_s=SCENARIO_TIMEOUT_S, log_path=paths.logs / f"train-{scenario.name}.json",
             )
-            profiles = sorted(folder.glob("*.profraw"))
+            profiles = sorted(raw_profiles(folder))
             if not profiles:
                 raise PgsoError(f"training scenario {scenario.name} wrote no profile")
             evidence[scenario.name] = {"seconds": round(result.elapsed_seconds, 1), "profiles": len(profiles)}
     # Children that set their own environment write to the addon's built-in path.
-    profiles = sorted(paths.raw_profiles.rglob("*.profraw"))
+    profiles = sorted(raw_profiles_under(paths.raw_profiles, "raw profile folder"))
     _run(tools, (tools.llvm("llvm-profdata"), "merge", "--failure-mode=all", "-o", paths.profile, *profiles), paths, "merge-profiles")
     summary = profile_summary(_run(tools, (tools.llvm("llvm-profdata"), "show", paths.profile), paths, "profile-summary").stdout)
     if summary["functions"] == 0 or summary["maximum_count"] == 0:
         raise PgsoError(f"the training profile holds no counts: {summary}")
-    return {"scenarios": evidence, "raw_profiles": len(profiles), "profile_sha256": sha256_file(paths.profile), **summary}
+    return {"scenarios": evidence, "raw_profiles": len(profiles), "profile_sha256": read_sha256(paths.profile, "training profile"), **summary}
 
 
 def profile_summary(show_output: str) -> dict[str, int]:
@@ -547,11 +561,11 @@ def apply_profile(tools: Tools, paths: AddonPaths, profile: pathlib.Path) -> tup
     for step in SIZE_PASSES:
         output = paths.root / f"{step}.bc"
         emit_progress(f"{step}: {_ir_size(tools, paths, step, current, output).strip()}")
-        current.unlink()
+        remove_file(current, "intermediate addon bitcode")
         current = output
     final = paths.root / "candidate.bc"
     _run(tools, (tools.llvm("opt"), "-passes=globaldce,verify", current, "-o", final), paths, "size-cleanup")
-    current.unlink()
+    remove_file(current, "intermediate addon bitcode")
     return final, mismatched
 
 
@@ -559,7 +573,7 @@ def require_release_safe(tools: Tools, paths: AddonPaths, bitcode: pathlib.Path)
     text = paths.root / "candidate.ll"
     _run(tools, (tools.llvm("llvm-dis"), bitcode, "-o", text), paths, "candidate-ir")
     verify_release_safe_ir(text)
-    text.unlink()
+    remove_file(text, "candidate addon IR text")
 
 
 def build_candidate(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str], profile: pathlib.Path) -> dict[str, object]:
@@ -567,7 +581,7 @@ def build_candidate(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str]
     require_release_safe(tools, paths, bitcode)
     obj = paths.root / "candidate.o"
     compile_object(tools, paths, bitcode, obj, CODEGEN_FLAGS, "candidate-object")
-    paths.candidate.parent.mkdir(parents=True, exist_ok=True)
+    make_folder(paths.candidate.parent, "candidate addon folder")
     run_checked(
         link_argv(compile_argv, obj, paths.candidate), cwd=REPO_ROOT, env=os.environ.copy(),
         timeout_s=LLVM_STEP_TIMEOUT_S, log_path=paths.logs / "link-candidate.json", require_empty_stderr=True,
@@ -578,7 +592,7 @@ def build_candidate(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str]
     if problems:
         raise PgsoError("; ".join(problems))
     return {
-        "profile_sha256": sha256_file(profile),
+        "profile_sha256": read_sha256(profile, "training profile"),
         "hash_mismatched_functions": len(mismatched),
         "control": control,
         "candidate": candidate,
@@ -708,7 +722,7 @@ def measure(paths: AddonPaths, control: pathlib.Path, candidate: pathlib.Path, r
     One measurement decides. The median of paired rounds already leaves out a
     runner's slow moments, and a second measurement that could overrule the
     first would pass a candidate that either one passes (scripts/pgso/README.md)."""
-    paths.home.mkdir(parents=True, exist_ok=True)
+    make_folder(paths.home, "addon runtime home")
     measured = measure_once(paths, {"control": control, "candidate": candidate}, rounds, "measure")
     ratios = median_round_ratios(measured["control"], measured["candidate"])
     regressions = speed_regressions(ratios)
@@ -727,9 +741,15 @@ def measure(paths: AddonPaths, control: pathlib.Path, candidate: pathlib.Path, r
 
 
 def fresh_output(path: pathlib.Path) -> AddonPaths:
-    path = path.resolve()
+    # A symlink loop is RuntimeError on Python 3.12 (`resolved`).
+    path = resolved(path, "output directory")
     try:
-        if path.exists() and (not path.is_dir() or any(path.iterdir())):
+        # exists() is False on Python 3.14 for a path it cannot check.
+        found = present(path)
+    except OSError as error:
+        raise PgsoError(f"could not read output directory: {path_error(path, error)}") from error
+    try:
+        if found and (not path.is_dir() or any(path.iterdir())):
             raise PgsoError(f"output directory is not empty: {path}")
         paths = AddonPaths(path)
         paths.logs.mkdir(parents=True, exist_ok=True)
@@ -741,9 +761,7 @@ def fresh_output(path: pathlib.Path) -> AddonPaths:
 
 
 def write_manifest(paths: AddonPaths, payload: Mapping[str, object]) -> None:
-    staged = paths.manifest.with_name(paths.manifest.name + ".staged")
-    staged.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(staged, paths.manifest)
+    write_text_replacing(paths.manifest, json.dumps(payload, indent=2, sort_keys=True) + "\n", "addon manifest")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -771,7 +789,7 @@ def build(arguments: argparse.Namespace, paths: AddonPaths) -> dict[str, object]
     check_llvm_version(tools)
     target_flags = parse_target_flags(arguments.target_flags)
     compile_argv = build_control(tools, paths, target_flags, arguments.update_channel)
-    outline_helpers = outlines_helpers(paths.control.read_bytes())
+    outline_helpers = outlines_helpers(read_bytes(paths.control, "control addon"))
     emit_bitcode(tools, paths, compile_argv, outline_helpers)
     build_instrumented(tools, paths, compile_argv)
     training = train(tools, paths)
@@ -779,7 +797,7 @@ def build(arguments: argparse.Namespace, paths: AddonPaths) -> dict[str, object]
         "target_flags": target_flags,
         "update_channel": arguments.update_channel,
         "outline_helpers": outline_helpers,
-        "bitcode_sha256": sha256_file(paths.bitcode),
+        "bitcode_sha256": read_sha256(paths.bitcode, "addon bitcode"),
         "training": training,
         **build_candidate(tools, paths, compile_argv, paths.profile),
     }
@@ -795,9 +813,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (PgsoError, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
-        # way: one escaped line, not a traceback.
+        # way: one escaped line on stderr, not a traceback.
         # emit_progress makes the message safe to show, as for every caller.
-        emit_progress(f"error: {error}")
+        emit_progress(f"error: {error_with_notes(error)}", sink=sys.stderr)
         return 1
 
 
@@ -806,7 +824,9 @@ def _run_command(arguments: argparse.Namespace) -> int:
     if arguments.command == "build":
         write_manifest(paths, {"command": "build", **build(arguments, paths)})
         return 0
-    result = measure(paths, arguments.control.resolve(), arguments.candidate.resolve(), arguments.rounds)
+    control = resolved(arguments.control, "control addon")
+    candidate = resolved(arguments.candidate, "candidate addon")
+    result = measure(paths, control, candidate, arguments.rounds)
     write_manifest(paths, {"command": "measure", **result})
     if not result["passed"]:
         raise PgsoError("the candidate is too slow: " + "; ".join(result["regressions"]))

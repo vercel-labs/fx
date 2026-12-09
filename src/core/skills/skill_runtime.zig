@@ -1722,6 +1722,8 @@ pub fn firstSkillNameCompletion(skills: []const Skill, query: []const u8) ?Skill
     return null;
 }
 
+/// The skills menu. Its search is in the composer text, which every reader
+/// passes in as `text`; the menu keeps no copy of it (`query`).
 pub const SkillMenu = struct {
     active: bool = false,
     source_filter: SkillMenuSourceFilter = .all,
@@ -1729,29 +1731,26 @@ pub const SkillMenu = struct {
     window_start: usize = 0,
     origin: SkillMenuOrigin = .command,
     target: ?SkillMenuTarget = null,
-    query_buf: [256]u8 = undefined,
-    query_len: usize = 0,
 
-    pub fn open(self: *SkillMenu, items: []const Skill) void {
-        self.openWithQuery(items, .command, null, "");
+    pub fn open(self: *SkillMenu, items: []const Skill, text: []const u8) void {
+        self.openAt(items, .command, null, text);
     }
 
-    pub fn openWithQuery(self: *SkillMenu, items: []const Skill, origin: SkillMenuOrigin, target: ?SkillMenuTarget, query_text: []const u8) void {
-        self.beginOpen(origin, target, query_text);
-        self.clamp(items);
+    pub fn openAt(self: *SkillMenu, items: []const Skill, origin: SkillMenuOrigin, target: ?SkillMenuTarget, text: []const u8) void {
+        self.beginOpen(origin, target);
+        self.clamp(items, text);
     }
 
-    fn beginOpen(self: *SkillMenu, origin: SkillMenuOrigin, target: ?SkillMenuTarget, query_text: []const u8) void {
+    fn beginOpen(self: *SkillMenu, origin: SkillMenuOrigin, target: ?SkillMenuTarget) void {
         self.active = true;
         self.source_filter = .all;
         self.origin = origin;
         self.target = target;
-        self.setQuery(query_text);
     }
 
-    pub fn openFocused(self: *SkillMenu, items: []const Skill, filter: SkillMenuSourceFilter, index: usize) void {
+    pub fn openFocused(self: *SkillMenu, items: []const Skill, text: []const u8, filter: SkillMenuSourceFilter, index: usize) void {
         self.beginOpenFocused(filter, index);
-        self.clamp(items);
+        self.clamp(items, text);
     }
 
     fn beginOpenFocused(self: *SkillMenu, filter: SkillMenuSourceFilter, index: usize) void {
@@ -1759,7 +1758,6 @@ pub const SkillMenu = struct {
         self.source_filter = filter;
         self.origin = .command;
         self.target = null;
-        self.setQuery("");
         self.selected_index = index;
         self.window_start = 0;
     }
@@ -1768,22 +1766,26 @@ pub const SkillMenu = struct {
         self.* = .{};
     }
 
-    pub fn query(self: *const SkillMenu) []const u8 {
-        return self.query_buf[0..self.query_len];
+    /// The search in `text`, the composer text: all of it for a menu that
+    /// `/skills` opened, or the name after the `$` that a mention menu
+    /// follows, up to the end of the text a pick replaces when that end is
+    /// inside the name (`Runtime.syncMentionMenu`). Borrows `text`.
+    pub fn query(self: *const SkillMenu, text: []const u8) []const u8 {
+        if (!self.origin.isMention()) return text;
+        const target = self.target orelse return "";
+        if (target.start >= text.len or text[target.start] != '$') return "";
+        const name_start = target.start + 1;
+        const name_end = skillTokenEnd(text, name_start);
+        const end = if (target.end >= name_start and target.end < name_end) target.end else name_end;
+        return text[name_start..end];
     }
 
-    pub fn setQuery(self: *SkillMenu, query_text: []const u8) void {
-        const len = @min(query_text.len, self.query_buf.len);
-        if (len > 0) @memmove(self.query_buf[0..len], query_text[0..len]);
-        self.query_len = len;
+    pub fn move(self: *SkillMenu, items: []const Skill, text: []const u8, delta: i32) bool {
+        return self.moveVisibleRows(items, text, delta, skill_menu_max_visible_rows);
     }
 
-    pub fn move(self: *SkillMenu, items: []const Skill, delta: i32) bool {
-        return self.moveVisibleRows(items, delta, skill_menu_max_visible_rows);
-    }
-
-    pub fn moveVisibleRows(self: *SkillMenu, items: []const Skill, delta: i32, visible_rows: u16) bool {
-        return self.moveVisibleRowsCount(self.filteredItemCount(items), delta, visible_rows);
+    pub fn moveVisibleRows(self: *SkillMenu, items: []const Skill, text: []const u8, delta: i32, visible_rows: u16) bool {
+        return self.moveVisibleRowsCount(self.filteredItemCount(items, text), delta, visible_rows);
     }
 
     fn moveVisibleRowsCount(self: *SkillMenu, item_count: usize, delta: i32, visible_rows: u16) bool {
@@ -1808,9 +1810,9 @@ pub const SkillMenu = struct {
         return true;
     }
 
-    pub fn moveSourceFilter(self: *SkillMenu, items: []const Skill, delta: i32) bool {
+    pub fn moveSourceFilter(self: *SkillMenu, items: []const Skill, text: []const u8, delta: i32) bool {
         if (!self.advanceSourceFilter(items, delta)) return false;
-        self.clamp(items);
+        self.clamp(items, text);
         return true;
     }
 
@@ -1834,8 +1836,8 @@ pub const SkillMenu = struct {
         return false;
     }
 
-    pub fn clamp(self: *SkillMenu, items: []const Skill) void {
-        self.clampCount(self.filteredItemCount(items));
+    pub fn clamp(self: *SkillMenu, items: []const Skill, text: []const u8) void {
+        self.clampCount(self.filteredItemCount(items, text));
     }
 
     fn clampCount(self: *SkillMenu, item_count: usize) void {
@@ -1853,8 +1855,8 @@ pub const SkillMenu = struct {
         );
     }
 
-    pub fn filteredItemCount(self: SkillMenu, items: []const Skill) usize {
-        return skillMenuFilterQueryCount(items, self.source_filter, self.query());
+    pub fn filteredItemCount(self: SkillMenu, items: []const Skill, text: []const u8) usize {
+        return skillMenuFilterQueryCount(items, self.source_filter, self.query(text));
     }
 };
 
@@ -3108,26 +3110,25 @@ pub const Runtime = struct {
             generation,
         );
         self.failed_refresh_generation = null;
-        self.menu_index.rebuildAssumeCapacity(
-            self.items,
-            self.menu.source_filter,
-            self.menu.query(),
-        );
-        self.menu_index_ready = true;
-        self.menu.clampCount(self.menu_index.count());
+        // The index lists the rows for the composer text, which this runtime
+        // never sees; until the next `menuTextChanged` the readers filter
+        // the new catalog themselves.
+        self.menu_index.actual_indices.clearRetainingCapacity();
+        self.menu_index_ready = false;
     }
 
-    pub fn prepareMenuIndex(self: *Runtime, alloc: Allocator) Allocator.Error!void {
+    /// Lists the menu's rows for `text`, the composer text.
+    pub fn prepareMenuIndex(self: *Runtime, alloc: Allocator, text: []const u8) Allocator.Error!void {
         try self.menu_index.rebuild(
             alloc,
             self.items,
             self.menu.source_filter,
-            self.menu.query(),
+            self.menu.query(text),
         );
         self.menu_index_ready = true;
     }
 
-    fn rebuildPreparedMenuIndex(self: *Runtime) void {
+    fn rebuildPreparedMenuIndex(self: *Runtime, text: []const u8) void {
         if (self.menu_index.actual_indices.capacity < self.items.len) {
             self.menu_index.actual_indices.clearRetainingCapacity();
             self.menu_index_ready = false;
@@ -3136,29 +3137,27 @@ pub const Runtime = struct {
         self.menu_index.rebuildAssumeCapacity(
             self.items,
             self.menu.source_filter,
-            self.menu.query(),
+            self.menu.query(text),
         );
         self.menu_index_ready = true;
     }
 
-    pub fn menuItemCount(self: *const Runtime) usize {
+    pub fn menuItemCount(self: *const Runtime, text: []const u8) usize {
         if (self.menu_index_ready) return self.menu_index.count();
-        return self.menu.filteredItemCount(self.items);
+        return self.menu.filteredItemCount(self.items, text);
     }
 
-    pub fn openMenu(self: *Runtime) void {
-        self.menu.beginOpen(.command, null, "");
-        self.rebuildPreparedMenuIndex();
-        self.menu.clampCount(self.menuItemCount());
+    pub fn openMenu(self: *Runtime, text: []const u8) void {
+        self.openMenuAt(.command, null, text);
     }
 
-    pub fn openMenuWithQuery(self: *Runtime, origin: SkillMenuOrigin, target: ?SkillMenuTarget, query: []const u8) void {
-        self.menu.beginOpen(origin, target, query);
-        self.rebuildPreparedMenuIndex();
-        self.menu.clampCount(self.menuItemCount());
+    pub fn openMenuAt(self: *Runtime, origin: SkillMenuOrigin, target: ?SkillMenuTarget, text: []const u8) void {
+        self.menu.beginOpen(origin, target);
+        self.rebuildPreparedMenuIndex(text);
+        self.menu.clampCount(self.menuItemCount(text));
     }
 
-    pub fn openMenuFocusedByName(self: *Runtime, name: []const u8) bool {
+    pub fn openMenuFocusedByName(self: *Runtime, name: []const u8, text: []const u8) bool {
         var matched_index: ?usize = null;
         for (self.items, 0..) |skill, actual_index| {
             if (!std.mem.eql(u8, skill.name, name)) continue;
@@ -3169,7 +3168,7 @@ pub const Runtime = struct {
         const skill = self.items[actual_index];
         const filter = skillMenuFilterForSource(skill.source);
         self.menu.beginOpenFocused(filter, 0);
-        self.rebuildPreparedMenuIndex();
+        self.rebuildPreparedMenuIndex(text);
         const display_index = if (self.menu_index_ready)
             std.mem.findScalar(
                 u32,
@@ -3179,7 +3178,7 @@ pub const Runtime = struct {
         else
             skillMenuDisplayIndexForActual(self.items, filter, actual_index);
         self.menu.selected_index = display_index orelse return false;
-        self.menu.clampCount(self.menuItemCount());
+        self.menu.clampCount(self.menuItemCount(text));
         return true;
     }
 
@@ -3188,48 +3187,52 @@ pub const Runtime = struct {
     }
 
     /// Makes a `$` mention's menu follow the mention in `text`, the
-    /// composer after an edit: the menu takes the name there now as its
-    /// query, or closes when no `$` starts the mention any more. A menu
-    /// that `/skills` opened is left alone.
-    pub fn syncMentionMenu(self: *Runtime, alloc: Allocator, text: []const u8) void {
+    /// composer after an edit: the menu searches with the name there now,
+    /// or closes when no `$` starts the mention any more. A menu that
+    /// `/skills` opened is left alone.
+    ///
+    /// A `cursor` inside the name ends the query and the text a pick
+    /// replaces there, as the `@` query ends at the cursor, so a `$` typed
+    /// right before a word keeps that word. Elsewhere, as after a paste, the
+    /// whole name is the query (`SkillMenu.query`).
+    pub fn syncMentionMenu(self: *Runtime, text: []const u8, cursor: usize) void {
         if (!self.menu.active or !self.menu.origin.isMention()) return;
         const target = self.menu.target orelse return;
         if (target.start >= text.len or text[target.start] != '$') {
             self.closeMenu();
             return;
         }
-        const end = skillTokenEnd(text, target.start + 1);
+        const name_start = target.start + 1;
+        const name_end = skillTokenEnd(text, name_start);
+        const end = if (cursor >= name_start and cursor < name_end) cursor else name_end;
         self.menu.target = .{ .start = target.start, .end = end };
-        self.setMenuQuery(alloc, text[target.start + 1 .. end]);
+        self.menuTextChanged(text);
     }
 
-    pub fn moveMenuSelection(self: *Runtime, delta: i32) bool {
+    pub fn moveMenuSelection(self: *Runtime, text: []const u8, delta: i32) bool {
         return self.menu.moveVisibleRowsCount(
-            self.menuItemCount(),
+            self.menuItemCount(text),
             delta,
             skill_menu_max_visible_rows,
         );
     }
 
-    pub fn moveMenuSelectionVisibleRows(self: *Runtime, delta: i32, visible_rows: u16) bool {
-        return self.menu.moveVisibleRowsCount(self.menuItemCount(), delta, visible_rows);
+    pub fn moveMenuSelectionVisibleRows(self: *Runtime, text: []const u8, delta: i32, visible_rows: u16) bool {
+        return self.menu.moveVisibleRowsCount(self.menuItemCount(text), delta, visible_rows);
     }
 
-    pub fn moveMenuSourceFilter(self: *Runtime, delta: i32) bool {
+    pub fn moveMenuSourceFilter(self: *Runtime, text: []const u8, delta: i32) bool {
         if (!self.menu.advanceSourceFilter(self.items, delta)) return false;
-        self.rebuildPreparedMenuIndex();
-        self.menu.clampCount(self.menuItemCount());
+        self.rebuildPreparedMenuIndex(text);
+        self.menu.clampCount(self.menuItemCount(text));
         return true;
     }
 
-    pub fn setMenuQuery(
-        self: *Runtime,
-        _: Allocator,
-        query: []const u8,
-    ) void {
-        self.menu.setQuery(query);
-        self.rebuildPreparedMenuIndex();
-        const item_count = self.menuItemCount();
+    /// The composer text changed, or the catalog did: the menu lists its
+    /// rows for `text` and keeps the highlight in them.
+    pub fn menuTextChanged(self: *Runtime, text: []const u8) void {
+        self.rebuildPreparedMenuIndex(text);
+        const item_count = self.menuItemCount(text);
         if (item_count == 0) {
             self.menu.selected_index = 0;
             self.menu.window_start = 0;
@@ -3246,9 +3249,9 @@ pub const Runtime = struct {
         );
     }
 
-    pub fn selectedMenuSkill(self: *const Runtime) ?Skill {
+    pub fn selectedMenuSkill(self: *const Runtime, text: []const u8) ?Skill {
         if (!self.menu.active) return null;
-        const item_count = self.menuItemCount();
+        const item_count = self.menuItemCount(text);
         if (item_count == 0) return null;
         if (self.menu_index_ready) {
             const skill = self.menu_index.skillAt(
@@ -3257,13 +3260,13 @@ pub const Runtime = struct {
             ) orelse return null;
             return skill.*;
         }
-        return skillMenuSkillAtQuery(self.items, self.menu.source_filter, self.menu.query(), self.menu.selected_index % item_count);
+        return skillMenuSkillAtQuery(self.items, self.menu.source_filter, self.menu.query(text), self.menu.selected_index % item_count);
     }
 
-    pub fn menuVisible(self: *const Runtime) bool {
+    pub fn menuVisible(self: *const Runtime, text: []const u8) bool {
         if (!self.menu.active) return false;
         if (!self.menu.origin.isMention()) return true;
-        return mentionMenuOpen(self.items, self.menu.query());
+        return mentionMenuOpen(self.items, self.menu.query(text));
     }
 };
 
@@ -4385,14 +4388,14 @@ test "skill runtime keeps menu count selection and query on one index" {
         runtime.deinit(alloc);
     }
 
-    try runtime.prepareMenuIndex(alloc);
-    runtime.openMenu();
-    try std.testing.expectEqual(@as(usize, 3), runtime.menuItemCount());
-    try std.testing.expectEqualStrings("zig-best-practices", runtime.selectedMenuSkill().?.name);
+    try runtime.prepareMenuIndex(alloc, "");
+    runtime.openMenu("");
+    try std.testing.expectEqual(@as(usize, 3), runtime.menuItemCount(""));
+    try std.testing.expectEqualStrings("zig-best-practices", runtime.selectedMenuSkill("").?.name);
 
-    runtime.setMenuQuery(alloc, "core");
-    try std.testing.expectEqual(@as(usize, 1), runtime.menuItemCount());
-    try std.testing.expectEqualStrings("pure-core", runtime.selectedMenuSkill().?.name);
+    runtime.menuTextChanged("core");
+    try std.testing.expectEqual(@as(usize, 1), runtime.menuItemCount("core"));
+    try std.testing.expectEqualStrings("pure-core", runtime.selectedMenuSkill("core").?.name);
     try std.testing.expectEqualSlices(u32, &.{1}, runtime.menu_index.actual_indices.items);
 }
 
@@ -4408,17 +4411,14 @@ test "skill menu query navigation and close stay allocation free for ten thousan
         runtime.items = &.{};
         runtime.deinit(alloc);
     }
-    try runtime.prepareMenuIndex(alloc);
-    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try runtime.prepareMenuIndex(alloc, "");
 
     for (0..10_000) |cycle| {
-        runtime.openMenu();
-        runtime.setMenuQuery(
-            failing.allocator(),
-            if (cycle & 1 == 0) "a" else "",
-        );
-        _ = runtime.moveMenuSelection(1);
-        _ = runtime.moveMenuSourceFilter(1);
+        const text = if (cycle & 1 == 0) "a" else "";
+        runtime.openMenu("");
+        runtime.menuTextChanged(text);
+        _ = runtime.moveMenuSelection(text, 1);
+        _ = runtime.moveMenuSourceFilter(text, 1);
         runtime.closeMenu();
     }
 }
@@ -4441,7 +4441,7 @@ test "skill runtime replacement preserves the active catalog when index allocati
         runtime.dir = &.{};
         runtime.deinit(alloc);
     }
-    try runtime.prepareMenuIndex(alloc);
+    try runtime.prepareMenuIndex(alloc, "");
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     try std.testing.expectError(
@@ -5120,10 +5120,10 @@ test "skill menu source tabs skip empty sources and stay put when none other has
         staticSkill("compat", "compatibility skill", .global_agents),
     };
     var menu: SkillMenu = .{};
-    menu.open(&skills);
+    menu.open(&skills, "");
     var seen: [skill_menu_source_filters.len]SkillMenuSourceFilter = undefined;
     for (&seen) |*filter| {
-        try std.testing.expect(menu.moveSourceFilter(&skills, 1));
+        try std.testing.expect(menu.moveSourceFilter(&skills, "", 1));
         filter.* = menu.source_filter;
         try std.testing.expect(skillMenuSourceFilterAvailable(&skills, filter.*));
     }
@@ -5133,15 +5133,15 @@ test "skill menu source tabs skip empty sources and stay put when none other has
     try std.testing.expect(skillMenuHasOtherSource(&skills, .all));
 
     const only_fx = [_]Skill{staticSkill("managed", "managed skill", .global_fx)};
-    menu.open(&only_fx);
-    try std.testing.expect(menu.moveSourceFilter(&only_fx, 1));
+    menu.open(&only_fx, "");
+    try std.testing.expect(menu.moveSourceFilter(&only_fx, "", 1));
     try std.testing.expectEqual(SkillMenuSourceFilter.fx, menu.source_filter);
-    try std.testing.expect(menu.moveSourceFilter(&only_fx, 1));
+    try std.testing.expect(menu.moveSourceFilter(&only_fx, "", 1));
     try std.testing.expectEqual(SkillMenuSourceFilter.all, menu.source_filter);
 
     const none = [_]Skill{};
-    menu.open(&none);
-    try std.testing.expect(!menu.moveSourceFilter(&none, 1));
+    menu.open(&none, "");
+    try std.testing.expect(!menu.moveSourceFilter(&none, "", 1));
     try std.testing.expectEqual(SkillMenuSourceFilter.all, menu.source_filter);
     try std.testing.expect(!skillMenuHasOtherSource(&none, .all));
 }
@@ -5154,46 +5154,74 @@ test "skill menu opens focuses moves and clamps loaded items" {
     };
     var runtime = Runtime{ .items = @constCast(&skills) };
 
-    runtime.openMenu();
+    runtime.openMenu("");
     try std.testing.expect(runtime.menu.active);
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.selected_index);
-    try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill().?.name);
+    try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill("").?.name);
 
     // Up from the top clamps instead of wrapping to the last item.
-    try std.testing.expect(runtime.moveMenuSelection(-1));
+    try std.testing.expect(runtime.moveMenuSelection("", -1));
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.selected_index);
-    try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill().?.name);
+    try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill("").?.name);
 
     // Down past the last item clamps on the last skill.
-    try std.testing.expect(runtime.moveMenuSelection(1));
-    try std.testing.expect(runtime.moveMenuSelection(1));
-    try std.testing.expect(runtime.moveMenuSelection(1));
+    try std.testing.expect(runtime.moveMenuSelection("", 1));
+    try std.testing.expect(runtime.moveMenuSelection("", 1));
+    try std.testing.expect(runtime.moveMenuSelection("", 1));
     try std.testing.expectEqual(@as(usize, 2), runtime.menu.selected_index);
-    try std.testing.expectEqualStrings("compat", runtime.selectedMenuSkill().?.name);
+    try std.testing.expectEqualStrings("compat", runtime.selectedMenuSkill("").?.name);
 
-    try std.testing.expect(runtime.openMenuFocusedByName("workspace"));
+    try std.testing.expect(runtime.openMenuFocusedByName("workspace", ""));
     try std.testing.expectEqual(SkillMenuSourceFilter.workspace, runtime.menu.source_filter);
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.selected_index);
-    try std.testing.expectEqualStrings("workspace", runtime.selectedMenuSkill().?.name);
+    try std.testing.expectEqualStrings("workspace", runtime.selectedMenuSkill("").?.name);
 
     // Tab skips the sources with no skills, Claude and Codex here.
-    try std.testing.expect(runtime.moveMenuSourceFilter(1));
+    try std.testing.expect(runtime.moveMenuSourceFilter("", 1));
     try std.testing.expectEqual(SkillMenuSourceFilter.agents, runtime.menu.source_filter);
-    try std.testing.expectEqualStrings("compat", runtime.selectedMenuSkill().?.name);
-    try std.testing.expect(runtime.moveMenuSourceFilter(-1));
+    try std.testing.expectEqualStrings("compat", runtime.selectedMenuSkill("").?.name);
+    try std.testing.expect(runtime.moveMenuSourceFilter("", -1));
     try std.testing.expectEqual(SkillMenuSourceFilter.workspace, runtime.menu.source_filter);
-    try std.testing.expectEqualStrings("workspace", runtime.selectedMenuSkill().?.name);
+    try std.testing.expectEqualStrings("workspace", runtime.selectedMenuSkill("").?.name);
 
     runtime.items = runtime.items[0..1];
     runtime.menu.source_filter = .all;
-    runtime.menu.clamp(runtime.items);
+    runtime.menu.clamp(runtime.items, "");
     try std.testing.expect(runtime.menu.active);
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.selected_index);
-    try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill().?.name);
+    try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill("").?.name);
 
     runtime.closeMenu();
     try std.testing.expect(!runtime.menu.active);
-    try std.testing.expect(runtime.selectedMenuSkill() == null);
+    try std.testing.expect(runtime.selectedMenuSkill("") == null);
+}
+
+test "a skills menu searches with the whole composer text, past 256 bytes" {
+    const skills = [_]Skill{
+        staticSkill("long-notes", text_utils.repeat("a", 300), .global_fx),
+        staticSkill("short", "short notes", .global_fx),
+    };
+    var runtime = Runtime{ .items = @constCast(&skills) };
+    const prefix = text_utils.repeat("a", 256);
+
+    runtime.openMenu(prefix);
+    try std.testing.expectEqual(@as(usize, 1), runtime.menuItemCount(prefix));
+    runtime.menuTextChanged(prefix ++ "zz");
+    try std.testing.expectEqual(@as(usize, 0), runtime.menuItemCount(prefix ++ "zz"));
+    try std.testing.expect(runtime.selectedMenuSkill(prefix ++ "zz") == null);
+
+    // A `$` mention searches with the word after its `$` only.
+    runtime.openMenuAt(.dollar, .{ .start = 4, .end = 5 }, "use $sho rest");
+    runtime.syncMentionMenu("use $sho rest", "use $sho rest".len);
+    try std.testing.expectEqualStrings("sho", runtime.menu.query("use $sho rest"));
+    try std.testing.expectEqualStrings("short", runtime.selectedMenuSkill("use $sho rest").?.name);
+}
+
+/// Whether the mention menu shows once the composer reads `text` with the
+/// cursor at its end, as `syncMentionMenu` leaves it after an edit.
+fn mentionVisibleAtEnd(runtime: *Runtime, text: []const u8) bool {
+    runtime.syncMentionMenu(text, text.len);
+    return runtime.menuVisible(text);
 }
 
 test "skill menu visibility hides only zero-result mention queries" {
@@ -5203,24 +5231,42 @@ test "skill menu visibility hides only zero-result mention queries" {
     };
     var runtime = Runtime{ .items = @constCast(&skills) };
 
-    try std.testing.expect(!runtime.menuVisible());
+    try std.testing.expect(!runtime.menuVisible(""));
 
-    runtime.openMenuWithQuery(.command, null, "missing");
-    try std.testing.expect(runtime.menuVisible());
+    runtime.openMenuAt(.command, null, "missing");
+    try std.testing.expect(runtime.menuVisible("missing"));
 
-    runtime.openMenuWithQuery(.dollar, .{ .start = 4, .end = 5 }, "");
-    try std.testing.expect(runtime.menuVisible());
+    runtime.openMenuAt(.dollar, .{ .start = 4, .end = 5 }, "use $");
+    try std.testing.expect(runtime.menuVisible("use $"));
+    try std.testing.expect(!mentionVisibleAtEnd(&runtime, "use $missing"));
 
-    runtime.menu.setQuery("missing");
-    try std.testing.expect(!runtime.menuVisible());
-
-    runtime.menu.setQuery("managed");
     runtime.menu.source_filter = .claude;
-    try std.testing.expect(runtime.selectedMenuSkill() == null);
-    try std.testing.expect(runtime.menuVisible());
+    runtime.syncMentionMenu("use $managed", "use $managed".len);
+    try std.testing.expect(runtime.selectedMenuSkill("use $managed") == null);
+    try std.testing.expect(mentionVisibleAtEnd(&runtime, "use $managed"));
 
     runtime.closeMenu();
-    try std.testing.expect(!runtime.menuVisible());
+    try std.testing.expect(!mentionVisibleAtEnd(&runtime, "use $managed"));
+}
+
+test "a mention menu's name ends at a cursor inside it, and is the whole name with the cursor at or past its end" {
+    const skills = [_]Skill{staticSkill("managed", "managed skill", .global_fx)};
+    var runtime = Runtime{ .items = @constCast(&skills) };
+    const text = "use $mantail now";
+    const Case = struct { cursor: usize, query: []const u8 };
+    const cases = [_]Case{
+        .{ .cursor = "use $man".len, .query = "man" },
+        .{ .cursor = "use $".len, .query = "" },
+        .{ .cursor = "use $mantail".len, .query = "mantail" },
+        .{ .cursor = text.len, .query = "mantail" },
+        .{ .cursor = 0, .query = "mantail" },
+    };
+    for (cases) |case| {
+        runtime.openMenuAt(.paste, .{ .start = "use ".len, .end = "use $".len }, text);
+        runtime.syncMentionMenu(text, case.cursor);
+        try std.testing.expectEqualStrings(case.query, runtime.menu.query(text));
+        try std.testing.expectEqual("use $".len + case.query.len, runtime.menu.target.?.end);
+    }
 }
 
 test "a mention menu closes once its query holds a byte that ends the mention" {
@@ -5229,21 +5275,15 @@ test "a mention menu closes once its query holds a byte that ends the mention" {
         staticSkill("my.skill", "Dotted name", .global_fx),
     };
     var runtime = Runtime{ .items = @constCast(&skills) };
-    runtime.openMenuWithQuery(.dollar, .{ .start = 4, .end = 5 }, "");
+    runtime.openMenuAt(.dollar, .{ .start = 4, .end = 5 }, "use $");
 
-    runtime.menu.setQuery("statsec");
-    try std.testing.expect(runtime.menuVisible());
-    runtime.menu.setQuery("status-second");
-    try std.testing.expect(runtime.menuVisible());
-    runtime.menu.setQuery("status-second.");
-    try std.testing.expect(!runtime.menuVisible());
-    runtime.menu.setQuery("my.sk");
-    try std.testing.expect(runtime.menuVisible());
-    runtime.menu.setQuery("my.skill,");
-    try std.testing.expect(!runtime.menuVisible());
+    try std.testing.expect(mentionVisibleAtEnd(&runtime, "use $statsec"));
+    try std.testing.expect(mentionVisibleAtEnd(&runtime, "use $status-second"));
+    try std.testing.expect(!mentionVisibleAtEnd(&runtime, "use $status-second."));
+    try std.testing.expect(mentionVisibleAtEnd(&runtime, "use $my.sk"));
 
-    runtime.openMenuWithQuery(.command, null, "status-second.");
-    try std.testing.expect(runtime.menuVisible());
+    runtime.openMenuAt(.command, null, "status-second.");
+    try std.testing.expect(runtime.menuVisible("status-second."));
 }
 
 test "skill menu movement uses rendered visible rows before scrolling" {
@@ -5261,21 +5301,21 @@ test "skill menu movement uses rendered visible rows before scrolling" {
     };
     var runtime = Runtime{ .items = @constCast(&skills) };
 
-    runtime.openMenu();
+    runtime.openMenu("");
     const visible_rows: u16 = 8;
 
     var move_count: usize = 0;
     while (move_count < visible_rows - 1) : (move_count += 1) {
-        try std.testing.expect(runtime.moveMenuSelectionVisibleRows(1, visible_rows));
+        try std.testing.expect(runtime.moveMenuSelectionVisibleRows("", 1, visible_rows));
         try std.testing.expectEqual(move_count + 1, runtime.menu.selected_index);
         try std.testing.expectEqual(@as(usize, 0), runtime.menu.window_start);
     }
 
-    try std.testing.expect(runtime.moveMenuSelectionVisibleRows(1, visible_rows));
+    try std.testing.expect(runtime.moveMenuSelectionVisibleRows("", 1, visible_rows));
     try std.testing.expectEqual(@as(usize, 8), runtime.menu.selected_index);
     try std.testing.expectEqual(@as(usize, 1), runtime.menu.window_start);
 
-    try std.testing.expect(runtime.moveMenuSelectionVisibleRows(-1, visible_rows));
+    try std.testing.expect(runtime.moveMenuSelectionVisibleRows("", -1, visible_rows));
     try std.testing.expectEqual(@as(usize, 7), runtime.menu.selected_index);
     try std.testing.expectEqual(@as(usize, 1), runtime.menu.window_start);
 }
@@ -5287,7 +5327,7 @@ test "skill menu focus refuses an ambiguous duplicate name" {
     };
     var runtime = Runtime{ .items = @constCast(&skills) };
 
-    try std.testing.expect(!runtime.openMenuFocusedByName("review"));
+    try std.testing.expect(!runtime.openMenuFocusedByName("review", ""));
     try std.testing.expect(!runtime.menu.active);
 }
 

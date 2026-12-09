@@ -1059,6 +1059,38 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI --ask launch flag wins over a full-access agent profile, as --model wins over a profile's model",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([
+        toolCall("touch launch-flag-profile-ask.txt"),
+        finalText("launch flag profile complete"),
+      ]);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const profileDir = join(root.home, ".fx", "agents", "wide");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Full access", permission_mode: "full-access" }));
+
+      activeSession = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --profile wide --ask`,
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Create the launch flag profile marker.");
+      await activeSession.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+
+      expect(existsSync(join(root.workspace, "launch-flag-profile-ask.txt"))).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI yolo user-profile command waits for authoritative arguments after streamed text",
     async () => {
       const root = createIsolatedRoot();

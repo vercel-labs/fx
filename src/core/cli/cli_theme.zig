@@ -38,6 +38,8 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidThemeArgs}!Options {
     };
     if (word_count == 0) return options;
     options.verb = verbFor(words[0]) orelse return error.InvalidThemeArgs;
+    // The schema is already JSON, as for `fx config schema`.
+    if (options.verb == .schema and options.format == .json) return error.InvalidThemeArgs;
     const wants_target = options.verb == .check;
     if (wants_target != (word_count == 2)) return error.InvalidThemeArgs;
     if (wants_target) {
@@ -306,7 +308,11 @@ fn showSnapshot(
         }
     }
     switch (resolved) {
-        .theme => {
+        .theme => |theme| {
+            // A theme with its own background shows in its own mode in a
+            // terminal of either.
+            snapshot.mode = themes.modeText(theme.light);
+            if (theme.background) |rgb| snapshot.background = try arena.print("#{x:0>2}{x:0>2}{x:0>2}", .{ rgb.r, rgb.g, rgb.b });
             // The loader says where the theme is, so a theme past the
             // list's cap of files in one folder is named right too.
             snapshot.source = @tagName(found.source);

@@ -2204,6 +2204,39 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  test.skipIf(!tmuxAvailable())("a configured connection's prompt that waits for a skill refresh keeps its credential: a source choice waits, and the prompt reaches its own connection", async () => {
+    // The prompt passed its credential check for the configured connection `local` and waits on screen for its
+    // skill refresh. A source choice for AI Gateway now would replace that credential under it, so it waits, as a
+    // provider switch does (`src/core/app/app_auth_runtime.zig` rejectCredentialChangeForWaitingPrompt). The prompt
+    // then goes to its own connection and never fails for want of that credential (R4.8).
+    const f = fixture();
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+      await session.sendText("/provider vercel api-key env");
+      const refused = "Credential switching is unavailable until active and queued work finishes.";
+      expect(await waitForPane(session, p => p.includes(refused) || p.includes("Switched credential to"))).toContain(refused);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+
+      held.locks.release();
+      const sent = () => f.requests.some(request => request.path === "/v1/chat/completions" && JSON.stringify(request.body).includes("configured prompt waits"));
+      expect(await waitForCondition(sent, TIMEOUT_MS)).toBe(true);
+      await session.waitForComposer(TIMEOUT_MS);
+      const pane = await session.capturePane();
+      expect(pane).not.toContain("configured provider credential required");
+      expect(pane).not.toContain("Switched credential to");
+      expect(readFileSync(tracePath, "utf8")).not.toContain("ConfiguredProviderCredentialRequired");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
   test.skipIf(!tmuxAvailable())("Ctrl+C on a prompt that waits for a skill refresh lets the prompt held behind it go", async () => {
     // The first held prompt takes the cancelled one's place, with its
     // turn-start hold (`src/core/app/input_submit_runtime.zig` cancelPendingSubmission).

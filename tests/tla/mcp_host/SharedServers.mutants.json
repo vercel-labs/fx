@@ -50,8 +50,14 @@
   },
   {
     "description": "no-heal: a session joins an owner only for a call, so one that lost its owner stays away until the next call (HealsWithoutCall)",
-    "old": "Wants(x) == rejoin[x] \\/ ",
+    "old": "Wants(x) == heal[x] \\/ ",
     "new": "Wants(x) == ",
     "property": "HealsWithoutCall"
+  },
+  {
+    "description": "current-heal-outlives-relist: a session that drops the server it was to list again keeps its heal, so it joins and starts owners for servers it no longer has (HealOnlyForRelist)",
+    "old": "    \\* No server is left to list again, so no heal waits.\n    /\\ heal' = [heal EXCEPT ![x] = FALSE]\n",
+    "new": "    /\\ UNCHANGED heal\n",
+    "invariant": "HealOnlyForRelist"
   }
 ]

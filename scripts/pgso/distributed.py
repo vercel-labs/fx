@@ -9,9 +9,7 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import sys
-import uuid
 from collections.abc import Mapping, Sequence
 
 from scripts import child_process
@@ -28,14 +26,25 @@ from scripts.pgso.model import (
     PgsoError,
     checked_is_dir,
     checked_is_file,
+    copy_executable,
+    copy_file,
+    hash_and_size,
+    make_folder,
     path_error,
+    present,
+    read_sha256,
+    read_text,
+    resolve_executable,
+    resolved,
     sha256_file,
     verify_identity,
+    write_text_replacing,
 )
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     PipelinePaths,
     apply_profile,
+    collect_cold_rodata_exclude_functions,
     collect_no_merge_functions,
     exempt_cold_startup_functions,
     link_candidate,
@@ -56,7 +65,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, entry_text, json_result, run_checked, show, show_result
+from scripts.pgso.runner import cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
 from scripts.pgso import platforms
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import display
@@ -398,13 +407,7 @@ def aggregate_measurement_shards(
 
 
 def _write_json(path: pathlib.Path, payload: Mapping[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    temporary.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
+    write_text_replacing(path, json.dumps(payload, indent=2, sort_keys=True) + "\n", path.name)
 
 
 def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
@@ -420,18 +423,22 @@ def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
 
 
 def _fresh_directory(path: pathlib.Path) -> pathlib.Path:
-    path = path.resolve()
+    path = resolved(path, "output directory")
     try:
-        if path.exists():
+        # exists() is False on Python 3.14 for a path it cannot check.
+        found = present(path)
+    except OSError as error:
+        raise PgsoError(f"could not read output directory: {path_error(path, error)}") from error
+    try:
+        if found:
             if not path.is_dir():
                 raise PgsoError(f"output is not a directory: {path}")
             if any(path.iterdir()):
                 raise PgsoError(f"output directory is not empty: {path}")
         path.mkdir(parents=True, exist_ok=True)
     except OSError as error:
-        # A folder that cannot be listed or made, or a path in a folder
-        # without search permission, is an error that names it, as
-        # __main__.ensure_fresh_output gives, not only the command's net.
+        # A folder that cannot be listed or made is an error that names it,
+        # as __main__.ensure_fresh_output gives, not only the command's net.
         raise PgsoError(f"could not prepare output directory: {display(str(path))}: {error.strerror or error}") from error
     return path
 
@@ -441,16 +448,15 @@ def _copy_seed_control_link(seed_logs: pathlib.Path, logs: pathlib.Path) -> None
     names the seed's C runtime and libc by path and checks their hashes. A
     seed with no record has none to copy; a record that cannot be checked or
     read, such as one without read permission, is an error that names it, and
-    so is a copy that cannot be written to `logs`."""
+    so is a copy that cannot be written to `logs`, also for a full disk
+    (`copy_file`)."""
     control_link = seed_logs / "control-link.json"
-    copy = logs / control_link.name
     try:
-        if checked_is_file(control_link):
-            shutil.copy2(control_link, copy)
+        recorded = checked_is_file(control_link)
     except OSError as error:
-        if error.filename is not None and pathlib.Path(os.fsdecode(error.filename)) == copy:
-            raise PgsoError(f"could not write seed control link copy: {path_error(copy, error)}") from error
         raise PgsoError(f"could not read seed control link record: {path_error(control_link, error)}") from error
+    if recorded:
+        copy_file(control_link, logs / control_link.name, "seed control link record", "seed control link copy")
 
 
 def _parse_names(value: str) -> tuple[str, ...]:
@@ -571,9 +577,9 @@ def collect_startup_profiles(
     missing = sorted(set(expected_names) - set(found))
     if missing:
         raise PgsoError("missing startup profile: " + ", ".join(missing))
-    destination.mkdir(parents=True, exist_ok=True)
+    make_folder(destination, "startup profile folder")
     for name, (profile, _digest) in found.items():
-        shutil.copy2(profile, destination / f"{name}.profdata")
+        copy_file(profile, destination / f"{name}.profdata", f"{name} startup profile", f"{name} startup profile copy")
     return {name: found[name][1] for name in expected_names}
 
 
@@ -583,10 +589,7 @@ def _require_version(
     label: str,
     log: pathlib.Path,
 ) -> pathlib.Path:
-    resolved = shutil.which(command)
-    if resolved is None:
-        raise PgsoError(f"missing runtime executable: {label}")
-    executable = pathlib.Path(resolved).resolve()
+    executable = resolve_executable(command, "runtime executable", label)
     result = run_checked(
         (str(executable), "--version") if label != "tmux" else (str(executable), "-V"),
         cwd=REPO_ROOT,
@@ -920,8 +923,12 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
     _require_version("tmux", "", "tmux", log_dir / "tmux-version.json")
     names = _parse_names(arguments.scenarios)
     selected = select_corpus(corpus, "training", names)
+    raw_exclude = getattr(toolchain.platform, "STARTUP_EXCLUDE_SCENARIOS", None)
+    startup_profile_scenarios = (
+        raw_exclude if isinstance(raw_exclude, tuple) else toolchain.platform.STARTUP_SCENARIOS
+    )
     startup_scenarios = shard_startup_scenarios(
-        toolchain.platform.STARTUP_SCENARIOS,
+        startup_profile_scenarios,
         names,
     )
     startup_profile_dir = output / "profiles" / "startup"
@@ -951,9 +958,9 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "artifact_sha256": instrumented_hash,
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(result),
-            "profile_sha256": sha256_file(output / "profile.profdata"),
+            "profile_sha256": read_sha256(output / "profile.profdata", "training shard profile"),
             "startup_profiles": {
-                name: sha256_file(startup_profile_dir / f"{name}.profdata")
+                name: read_sha256(startup_profile_dir / f"{name}.profdata", "startup profile")
                 for name in startup_scenarios
             },
         }
@@ -967,7 +974,7 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "artifact_sha256": instrumented_hash,
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(error.result),
-            "error": str(error),
+            "error": error_with_notes(error),
         }
         _write_json(manifest_path, payload)
         raise
@@ -1001,9 +1008,9 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         expected_artifact_sha256=instrumented_hash,
     )
 
-    paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(seed_paths.control_binary, paths.control_binary)
-    shutil.copy2(seed_paths.merged_profile, paths.merged_profile)
+    make_folder(paths.control_binary.parent, "candidate control binary folder")
+    copy_executable(seed_paths.control_binary, paths.control_binary, "seed control binary", "candidate control binary")
+    copy_file(seed_paths.merged_profile, paths.merged_profile, "seed merged profile", "candidate merged profile")
     shard_profiles: list[pathlib.Path] = []
     for manifest_path, document in zip(manifest_paths, documents, strict=True):
         profile = manifest_path.parent / "profile.profdata"
@@ -1018,10 +1025,14 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     if merged_count != len(documents):
         raise PgsoError("distributed profile merge count mismatch")
     startup_scenarios = toolchain.platform.STARTUP_SCENARIOS
+    raw_exclude = getattr(toolchain.platform, "STARTUP_EXCLUDE_SCENARIOS", None)
+    startup_exclude_scenarios = (
+        raw_exclude if isinstance(raw_exclude, tuple) else startup_scenarios
+    )
     startup_profiles = collect_startup_profiles(
         manifest_paths,
         documents,
-        startup_scenarios,
+        startup_exclude_scenarios,
         paths.startup_profiles,
     )
 
@@ -1036,7 +1047,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     # Zig 0.17 can number anonymous symbols differently on another runner, so
     # rebuilding the same commit is not byte-identical. Profile the seed's
     # verified bitcode, which the training profiles were collected from.
-    shutil.copy2(seed_paths.bitcode, paths.bitcode)
+    copy_file(seed_paths.bitcode, paths.bitcode, "seed bitcode", "candidate bitcode")
     _require_hash(paths.bitcode, identity.bitcode_sha256, "candidate bitcode")
     startup_exemption = None
     benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
@@ -1054,7 +1065,14 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         toolchain,
         paths,
         benchmark_profiles=benchmark_profiles,
-        startup_scenarios=startup_scenarios,
+        startup_scenarios=startup_exclude_scenarios,
+    )
+    cold_rodata_exclude = collect_cold_rodata_exclude_functions(
+        toolchain,
+        paths,
+        no_merge_functions=no_merge_functions,
+        instrumented_binary=seed_paths.instrumented_binary,
+        repo_root=REPO_ROOT,
     )
     apply_profile(
         toolchain,
@@ -1063,6 +1081,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         opt_size_functions=paths.startup_exempt if startup_scenarios else None,
         no_outline_functions=paths.startup_order if startup_scenarios else None,
         no_merge_functions=no_merge_functions,
+        cold_rodata_exclude_functions=cold_rodata_exclude,
     )
     link_candidate(toolchain, paths)
     linked_benchmarks = relink_profile_linked_benchmarks(
@@ -1079,8 +1098,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         )
     artifacts = {
         "control": {
-            "sha256": sha256_file(paths.control_binary),
-            "size_bytes": paths.control_binary.stat().st_size,
+            **hash_and_size(paths.control_binary, "candidate control binary"),
             **control_identity,
         },
         "candidate": {
@@ -1096,17 +1114,13 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         instrumented.get("smoke_profile"),
         "seed smoke profile evidence",
     )
-    production_ir = paths.profile_use_ir.read_text(
-        encoding="utf-8",
-        errors="replace",
-    )
+    production_ir = read_text(paths.profile_use_ir, "production profile-use IR", errors="replace")
     supplement_evidence = profile_linked_benchmark_evidence(
         linked_benchmarks,
         production_ir,
     )
     profile = {
-        "sha256": sha256_file(paths.merged_profile),
-        "size_bytes": paths.merged_profile.stat().st_size,
+        **hash_and_size(paths.merged_profile, "merged profile"),
         "merged_raw_profiles": int(training["merged_raw_profiles"])
         + int(smoke_profile.get("merged_raw_profiles", 0)),
         "supplements": supplement_evidence,
@@ -1177,7 +1191,7 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "artifact_sha256": candidate_hash,
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(error.result),
-            "error": str(error),
+            "error": error_with_notes(error),
         }
         _write_json(manifest_path, payload)
         raise
@@ -1353,9 +1367,9 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     if not isinstance(training, dict):
         raise PgsoError("candidate manifest is missing aggregated training evidence")
     destination = output / "candidate" / "fx"
-    destination.parent.mkdir(parents=True)
-    shutil.copy2(candidate_paths.candidate_binary, destination)
-    if sha256_file(destination) != candidate_hash:
+    make_folder(destination.parent, "aggregated candidate folder", exist_ok=False)
+    copy_executable(candidate_paths.candidate_binary, destination, "candidate binary", "aggregated candidate binary")
+    if read_sha256(destination, "aggregated candidate binary") != candidate_hash:
         raise PgsoError("aggregated candidate hash changed during copy")
     payload = {
         "schema_version": 1,
@@ -1481,7 +1495,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         output = getattr(arguments, "output_dir", None)
         if isinstance(output, pathlib.Path):
             try:
-                output.mkdir(parents=True, exist_ok=True)
+                make_folder(output, "output directory")
                 failure = output / "failure.json"
                 _write_json(
                     failure,
@@ -1490,13 +1504,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "status": "failed",
                         "eligible": False,
                         "command": arguments.command,
-                        "error": str(error),
+                        "error": error_with_notes(error),
                     },
                 )
-            except OSError as write_error:
+            except (OSError, PgsoError) as write_error:
                 # The error still prints when its record cannot be written.
-                show(sys.stderr, f"Distributed PGSO could not write failure.json: {entry_text(str(write_error))}\n")
-        show(sys.stderr, f"Distributed PGSO failed: {entry_text(str(error))}\n")
+                show(sys.stderr, f"Distributed PGSO could not record the failure: {entry_text(error_with_notes(write_error))}\n")
+        show(sys.stderr, f"Distributed PGSO failed: {entry_text(error_with_notes(error))}\n")
         return 1
 
 

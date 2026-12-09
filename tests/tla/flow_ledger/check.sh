@@ -61,6 +61,8 @@ FlowLedger mutant-scroll-after-deferral ScrollbackOrdered
 FlowLedger mutant-scroll-after-growback ScrollbackOrdered
 FlowLedger mutant-cut-defer-trusted ScrollbackOrdered
 FlowLedger mutant-cut-top-trusted ScrollbackOrdered
+FlowLedger mutant-shadow-lost-trusted ScrollbackOrdered
+FlowLedger mutant-rebase-keeps-top ScrollbackOrdered
 OwedQueue owed-design -
 OwedQueue owed-mutant-replace OwedInOrder
 OwedQueue owed-mutant-progress-appends ProgressBounded
