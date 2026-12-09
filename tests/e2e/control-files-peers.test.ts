@@ -313,4 +313,31 @@ describe("control files: a run that starts while another run lives", () => {
     expect(hookRuns(root), `the hook ran in B; notices ${JSON.stringify(b.notices)}`).toBe(0);
     expect(b.notices.some((notice) => notice.file === root.settingsPath && notice.text.includes("another fx window is open")), JSON.stringify(b.notices)).toBe(true);
   }, TIMEOUT * 2);
+
+  test("a change a run held beside a stopped window is asked again at the next start, with one notice for each file", async () => {
+    const root = createRoot(AUTO_SETTINGS);
+    await personFx(root, ["hook", "trust"]);
+    writeFileSync(root.settingsPath, JSON.stringify({ ...AUTO_SETTINGS, experimental: { hooks: false } }));
+    const a = startRunA(root, null);
+    let b: Awaited<ReturnType<typeof askRun>>;
+    try {
+      await a.waiting;
+      process.kill(a.pid, "SIGSTOP");
+      writeFileSync(root.settingsPath, JSON.stringify(AUTO_SETTINGS));
+      b = await askRun(root, ["echo b-step"]);
+      process.kill(a.pid, "SIGCONT");
+    } finally {
+      await a.end();
+    }
+    expect(hookRuns(root), `the hook ran in B; notices ${JSON.stringify(b.notices)}`).toBe(0);
+    // Each file gets one notice, in words the person knows.
+    const files = b.notices.map((notice) => notice.file);
+    expect(new Set(files).size, JSON.stringify(b.notices)).toBe(files.length);
+    expect(b.notices.find((notice) => notice.file === root.settingsPath)?.text ?? "", JSON.stringify(b.notices)).toContain("another fx window is open");
+    // B's notice said a person must choose; A ended while the file was not as it accepted, so the next start asks.
+    const c = await askRun(root, ["echo c-step"]);
+    expect(hookRuns(root), `the hook ran in C; notices ${JSON.stringify(c.notices)}`).toBe(0);
+    expect(c.notices.some((notice) => notice.file === root.settingsPath), JSON.stringify(c.notices)).toBe(true);
+    expect(readFileSync(root.settingsPath, "utf8")).toBe(JSON.stringify(AUTO_SETTINGS));
+  }, TIMEOUT * 3);
 });

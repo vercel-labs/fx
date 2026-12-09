@@ -343,6 +343,10 @@ pub const Guard = struct {
             // The exit is clean only when no agent process lives and every file is as accepted: a change fx did not
             // see yet makes the next start ask (`tests/tla/control_files/ControlGuard.tla` mutant-stop-no-compare).
             const clean = !self.secondary and process_group.liveAgentChildren() == 0 and self.allAsAccepted();
+            // A run that took no agent step has written neither yet. When a file is not as it accepted, it leaves both,
+            // so the next start does not take the change as one made after a clean exit: a change this run held or
+            // ignored is asked again, as its notice said.
+            if (!clean) self.writeMarker();
             self.saveRecord();
             if (self.marker) |marker| {
                 if (clean) record.removeMarker(marker);
@@ -1728,6 +1732,33 @@ const Collector = struct {
         try self.questions.append(self.arena, .{ .id = id, .item = item, .label = label, .detail = detail, .uncertain = uncertain });
     }
 };
+
+test "a run with no agent step that ends while a file is not as it accepted leaves its marker and record" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data = "{\"experimental\":{\"hooks\":false}}" });
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const guard = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home, .alone = true });
+    _ = try guard.check(arena);
+    // Someone turns hooks on while the run waits, and the run ends before a check sees it.
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data = "{\"experimental\":{\"hooks\":true}}" });
+    guard.deinit();
+
+    // The next start finds the run's marker, which a clean exit removes, and the state it accepted, so it asks. Here
+    // the marker names this test process, which still lives, so it reads as a live run rather than an unclean one.
+    const folder = try record.folder(arena, root);
+    try std.testing.expect((try record.pastRuns(alloc, folder, null, false)).peers);
+    const saved = (try record.readAccepted(arena, folder)).?;
+    try std.testing.expectEqualStrings("{\"experimental\":{\"hooks\":false}}", saved[@backingInt(Item.settings)].?[0].bytes);
+}
 
 test "a person's step is in this run's answer at once, before a check takes it, so a run beside it does not ask" {
     const alloc = std.testing.allocator;
