@@ -10799,6 +10799,48 @@ describe("acp: model-independent", () => {
     );
   }
 
+  // The folder `fx acp` started in is removed after `initialize`, so a
+  // restore whose cwd is gone has no folder to fall back to.
+  for (const before of ["the cwd is the folder fx acp started in", "session/new bound another folder"] as const) {
+    test(
+      `ACP session/load whose cwd is gone is refused for its cwd when the folder fx acp started in is gone too, and ${before} (D112)`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-gone-launch-folder-");
+        const gone = before === "session/new bound another folder" ? join(root.root, "gone-project") : root.workspace;
+        const other = join(root.root, "other-project");
+        if (gone !== root.workspace) mkdirSync(gone);
+        mkdirSync(other);
+        const gateway = startFakeGateway([finalText("SAVED_BEFORE_BOTH_FOLDERS_WENT")]);
+        try {
+          const sessionId = await saveAcpSessionIn(root, gateway, gone);
+          if (gone !== root.workspace) rmSync(gone, { recursive: true, force: true });
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          if (before === "session/new bound another folder") {
+            const bound = await client.request("session/new", { cwd: other, mcpServers: [] }, 2) as any;
+            expect(bound.error).toBeUndefined();
+          }
+          rmSync(root.workspace, { recursive: true, force: true });
+          const saved = logLines(root.home, sessionId);
+
+          const linesBefore = client.rawLines.length;
+          const refused = await client.request("session/load", { sessionId, cwd: gone, mcpServers: [] }, 3) as any;
+          expect(refused.error?.code).toBe(-32602);
+          expect(refused.error?.message).toBe("cwd must name an existing directory");
+          expect(agentTexts(client.rawLines.slice(linesBefore), sessionId)).toEqual([]);
+          // Nothing is saved: the session keeps the folder it had.
+          expect(logLines(root.home, sessionId)).toEqual(saved);
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
+
   // ---- the test client's reader ----
   //
   // A read that times out must leave nothing behind: the next line goes to the next read. Each

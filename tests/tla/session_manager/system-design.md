@@ -2753,7 +2753,8 @@ not drop the cached prompt):
   session bound, instead of refusing, with the line that
   names both as an agent message after the replay, the channel of the other
   restore notices (`src/acp/sessions.zig` `sendGoneCwdNotice`); a session
-  that is not saved, and `session/new`, still refuse it.
+  that is not saved, a restore while the folder `fx acp` started in is gone
+  too, and `session/new` still refuse it.
 
   **Why:** a resume from another folder ran the conversation against the
   wrong tree, with that folder's instructions, skills, permission
