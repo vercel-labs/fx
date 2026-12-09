@@ -294,6 +294,8 @@ fn appendReasoningEfforts(
     for (value.array.items) |entry| {
         if (entry != .object) return error.InvalidCodexModelCatalog;
         const effort = try requiredString(entry.object, "effort");
+        // The Responses API rejects the literal Codex preset "ultra".
+        if (std.mem.eql(u8, effort, "ultra")) continue;
         const parsed = types.ReasoningEffort.parse(effort) orelse
             return error.InvalidCodexModelCatalog;
         try out.append(alloc, parsed);
@@ -344,7 +346,7 @@ test "Codex catalog parser keeps visible API models and live capabilities" {
     const alloc = std.testing.allocator;
     const json =
         \\{"models":[
-        \\  {"slug":"gpt-5.4-mini","visibility":"list","supported_in_api":true,"priority":7,"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}],"additional_speed_tiers":[],"input_modalities":["text","image"],"context_window":272000},
+        \\  {"slug":"gpt-5.4-mini","visibility":"list","supported_in_api":true,"priority":7,"supported_reasoning_levels":[{"effort":"low"},{"effort":"ultra"},{"effort":"high"}],"additional_speed_tiers":[],"input_modalities":["text","image"],"context_window":272000},
         \\  {"slug":"hidden","visibility":"hide","supported_in_api":true,"priority":8,"supported_reasoning_levels":[],"additional_speed_tiers":["fast"],"input_modalities":["text"],"context_window":1},
         \\  {"slug":"unsupported","visibility":"list","supported_in_api":false,"priority":9,"supported_reasoning_levels":[],"additional_speed_tiers":[],"input_modalities":["text"],"context_window":1}
         \\]}
@@ -358,6 +360,8 @@ test "Codex catalog parser keeps visible API models and live capabilities" {
     try std.testing.expect(model.has_tool_use);
     try std.testing.expect(model.has_reasoning);
     try std.testing.expectEqual(@as(usize, 2), model.reasoning_efforts.items.len);
+    try std.testing.expectEqualStrings("low", model.reasoning_efforts.items[0].label());
+    try std.testing.expectEqualStrings("high", model.reasoning_efforts.items[1].label());
     try std.testing.expect(!model.supports_fast_mode);
     try std.testing.expect(model.has_vision);
     try std.testing.expect(model.has_file_input);
