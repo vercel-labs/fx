@@ -210,6 +210,7 @@ test "host Codex stream shows no token a refusal quotes, the sent one or another
     const shown = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, .unauthorized, detail);
     defer alloc.free(shown);
     try std.testing.expect(std.mem.find(u8, detail, sent) == null);
+    try std.testing.expect(std.mem.find(u8, detail, other) == null);
     try std.testing.expect(std.mem.find(u8, shown, sent) == null);
     try std.testing.expect(std.mem.find(u8, shown, other) == null);
 }
