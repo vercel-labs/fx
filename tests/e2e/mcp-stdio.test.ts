@@ -7274,6 +7274,33 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     }, 180_000);
   }
 
+  // FXC-1391: a held start of the token of 16 digits or more never leaves raw at an end of the output: it leaves as
+  // mask bytes of its own length at the command's exit, at a timeout, and at a terminal's end.
+  test("held token digits leave masked at a normal end, a timeout, and a terminal's end", async () => {
+    const root = bridgeRoot("bridge-mask-ends");
+    const calls = [
+      { action: "run", command: `${keepToken(0)}; printf 'NEND=%s' ${tokenPart(1, 20)}` },
+      { action: "run", timeout_ms: 2000, command: `${keepToken(1)}; printf 'TO=%s' ${tokenPart(1, 20)}; sleep 30` },
+      { action: "run", tty: true, command: `${keepToken(2)}; printf 'TEND=%s' ${tokenPart(1, 20)}; sleep 0.3` },
+    ];
+    const seen = await runShellCalls(root, calls);
+    const saved = filesUnder(join(root.home, ".fx"));
+    for (let index = 0; index < calls.length; index += 1) {
+      const token = readFileSync(join(root.workspace, `token-${index}.txt`), "utf8");
+      expect(token).toMatch(/^[0-9a-f]{64}$/);
+      const first16 = token.slice(0, 16);
+      expect({
+        command: index,
+        result: seen[index]!.includes(first16),
+        ask: lastAskOutput.includes(first16),
+        files: saved.filter((path) => readFileSync(path).includes(first16)),
+      }).toEqual({ command: index, result: false, ask: false, files: [] });
+    }
+    expect(seen[0]).toContain(`NEND=${masked.slice(0, 20)}`);
+    expect(seen[1]).toContain(`TO=${masked.slice(0, 20)}`);
+    expect(seen[2]).toContain(`TEND=${masked.slice(0, 20)}`);
+  }, 120_000);
+
   test("output that only resembles the token leaves byte for byte, and a short start of it at the end shows", async () => {
     const root = bridgeRoot("bridge-mask-resembles");
     const seen = await runShellCalls(root, [

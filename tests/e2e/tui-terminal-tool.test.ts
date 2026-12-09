@@ -1654,3 +1654,72 @@ test.skipIf(!tmuxAvailable())("the TUI never shows or records a command's own fx
     cleanupIsolatedTestHome(home);
   }
 }, 120_000);
+
+// FXC-1391: Esc while a command's output ends in 20 of its token's first digits: the cancel ends the output, and the
+// held digits leave masked, never raw, on the screen, in Ctrl+O, the FX_RECORD tape, and the saved session.
+test.skipIf(!tmuxAvailable())("Esc after a command printed the start of its fx mcp call token never shows those digits", async () => {
+  const home = realpathSync(createIsolatedTestHome());
+  const workspace = join(home, "ws");
+  mkdirSync(workspace);
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: { fixture: { type: "local", command: [process.execPath, MASK_MCP_FIXTURE], enabled: true } } }));
+  const tape = join(home, "tui.fxtape");
+  const command =
+    `t=$FX_MCP_CALL_TOKEN; printf %s "$t" > token.txt; printf 'CAN=%s' "$(printf %s "$t" | cut -c1-20)"; : > printed; sleep 60`;
+  const gateway = startFakeGateway([
+    fakeGatewayToolCall("mask_cancel", "shell", { request: { action: "run", command } }),
+    fakeGatewayFinalText("MASK_CANCEL_UNUSED"),
+  ] as Parameters<typeof startFakeGateway>[0]);
+  const session = await TmuxSession.create({
+    cwd: workspace,
+    width: 160,
+    height: 50,
+    isolated: true,
+    remainOnExit: true,
+    env: {
+      HOME: home, FX_HOME: join(home, ".fx"), AI_GATEWAY_API_KEY: "fake-mask-key", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: FAKE_GATEWAY_MODEL, FX_PERMISSION_MODE: "full-access", FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models", FX_RECORD: tape,
+    },
+  });
+  try {
+    await session.waitForStableComposer(30_000);
+    await session.sendText("Print the start of the token.");
+    const deadline = Date.now() + 30_000;
+    while (!existsSync(join(workspace, "printed"))) {
+      if (Date.now() > deadline) throw new Error("the command never printed");
+      await Bun.sleep(50);
+    }
+    await session.sendKeys("Escape");
+    await session.waitForText("esc again to interrupt", 15_000);
+    await session.sendKeys("Escape");
+    await session.waitForText("Cancelled", 30_000);
+    // The cancel's end. The saved replay keeps the output in frames, so a text match there cannot tell the
+    // command's output from its echo (`CAN=%s`); Ctrl+O shows the output on its own line.
+    await session.waitForText("What can fx do differently?", 30_000);
+    const printedOutput = /^\s*CAN=[0-9a-f[]/m;
+    const savedFiles = () => (readdirSync(join(home, ".fx"), { recursive: true, withFileTypes: true }) as Array<{ isFile(): boolean; parentPath: string; name: string }>)
+      .filter((entry) => entry.isFile())
+      .map((entry) => join(entry.parentPath, entry.name));
+    await session.waitForStableComposer(30_000);
+    const screen = await session.captureFullScrollback();
+    await session.sendKeys("C-o");
+    const transcript = await session.waitForText(printedOutput, 15_000).then(() => session.captureFullScrollback());
+    const token = readFileSync(join(workspace, "token.txt"), "utf8");
+    expect(token).toMatch(/^[0-9a-f]{64}$/);
+    const first16 = token.slice(0, 16);
+    const saved = savedFiles();
+    expect({
+      screen: screen.includes(first16),
+      transcript: transcript.includes(first16),
+      tape: readFileSync(tape).includes(first16),
+      saved: saved.filter((path) => readFileSync(path).includes(first16)),
+    }).toEqual({ screen: false, transcript: false, tape: false, saved: [] });
+    expect(transcript).toContain("CAN=[redacted fx mcp cal");
+  } finally {
+    await session.kill();
+    gateway.stop();
+    cleanupIsolatedTestHome(home);
+  }
+}, 120_000);
