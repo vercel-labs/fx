@@ -665,8 +665,7 @@ pub fn Runtime(comptime App: type) type {
             if (!picker.key_field_open) return;
             if (app.auth.apiKeyInlineActive()) return;
             // Enter pops the entry stage before the save thread finishes; the
-            // column must outlive the save so the switch-to-gateway gate can
-            // still see where the key came from when the result lands.
+            // column stays to say "saving the key..." until the result lands.
             if (app.auth.apiKeySaveInFlight()) return;
             picker.key_field_open = false;
             // Text that replaced the breadcrumb while the key saved stays.
