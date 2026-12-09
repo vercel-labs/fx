@@ -108,9 +108,7 @@ test "a runtime resuming after its frozen prefix prepares what a full render pre
     const text = try alloc.dupe(u8, "Keep going");
     defer alloc.free(text);
     _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = text }, true, &.{});
-    const notice = try runtime.appendReplaceableSemanticNotice(alloc, .{ .topic = "context", .tone = .neutral, .body = "Preparing compaction" });
-    _ = try expectSameAsFull(alloc, &runtime);
-    _ = try runtime.replaceSemanticNotice(alloc, notice, .{ .topic = "context", .tone = .success, .body = "Compacted" });
+    _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "context", .tone = .success, .body = "Compacted" });
     _ = try expectSameAsFull(alloc, &runtime);
 
     // An entry inside the prefix changes in place: the prefix no longer

@@ -13697,29 +13697,12 @@ pub const TranscriptRuntime = struct {
         };
     }
 
-    pub fn appendReplaceableSemanticNotice(
-        self: *TranscriptRuntime,
-        alloc: Allocator,
-        notice: types.SemanticNotice,
-    ) !u32 {
-        return transcript_store.appendReplaceableSemanticNoticeAtomic(self, alloc, notice);
-    }
-
     pub fn appendSemanticNotice(
         self: *TranscriptRuntime,
         alloc: Allocator,
         notice: types.SemanticNotice,
     ) !u32 {
         return transcript_store.appendSemanticNoticeAtomic(self, alloc, notice);
-    }
-
-    pub fn replaceSemanticNotice(
-        self: *TranscriptRuntime,
-        alloc: Allocator,
-        entry_id: u32,
-        notice: types.SemanticNotice,
-    ) !bool {
-        return transcript_store.replaceSemanticNoticeAtomic(self, alloc, entry_id, notice);
     }
 
     pub fn setCommandOutputRenderPolicy(self: *TranscriptRuntime, styles: Styles) void {

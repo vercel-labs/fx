@@ -964,7 +964,7 @@ pub const Snapshot = struct {
     pub const Hole = struct { part: Part, at: Span };
     const max_holes = @typeInfo(Part).@"enum".field_names.len;
 
-    pub fn holesInOrder(self: *const Snapshot) []const Hole {
+    fn holesInOrder(self: *const Snapshot) []const Hole {
         return self.holes[0..self.hole_count];
     }
 

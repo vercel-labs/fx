@@ -1942,56 +1942,6 @@ fn semanticNoticePaletteB() Styles {
     };
 }
 
-test "semantic notice append and replacement preserve ownership identity and timestamp" {
-    const alloc = std.testing.allocator;
-    var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(32, 16, 12) };
-    defer runtime.deinit(alloc);
-    runtime.setCommandOutputRenderPolicy(semanticNoticePaletteA());
-
-    const entry_id = try runtime.appendReplaceableSemanticNotice(alloc, .{
-        .topic = "build",
-        .tone = .warning,
-        .body = "first body",
-    });
-    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
-    try std.testing.expect(runtime.notebook.entries.items[0] == .semantic_notice);
-    try std.testing.expect(runtime.notebook.entries.items[0].semantic_notice.pending_replacement);
-    const created_at_ms = runtime.notebook.entries.items[0].createdAtMs();
-    try std.testing.expectEqualStrings("build", runtime.notebook.entries.items[0].semantic_notice.topic);
-    try std.testing.expectEqualStrings("first body", runtime.notebook.entries.items[0].semantic_notice.body);
-
-    try std.testing.expect(try runtime.replaceSemanticNotice(alloc, entry_id, .{
-        .topic = "deploy",
-        .tone = .success,
-        .body = "replacement body with /tmp/output/path",
-        .visibility = .full_only,
-    }));
-    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
-    try std.testing.expectEqual(entry_id, runtime.notebook.entries.items[0].id());
-    try std.testing.expectEqual(created_at_ms, runtime.notebook.entries.items[0].createdAtMs());
-    try std.testing.expectEqualStrings("deploy", runtime.notebook.entries.items[0].semantic_notice.topic);
-    try std.testing.expectEqual(types.NoticeTone.success, runtime.notebook.entries.items[0].semantic_notice.tone);
-    try std.testing.expectEqualStrings("replacement body with /tmp/output/path", runtime.notebook.entries.items[0].semantic_notice.body);
-    try std.testing.expectEqual(types.NoticeVisibility.full_only, runtime.notebook.entries.items[0].semantic_notice.visibility);
-    try std.testing.expectEqualStrings("", runtime.notebook.transcript.items);
-    // The finished replacement clears the pending-replacement pin, making
-    // the entry immutable history: a second in-place replacement is refused.
-    try std.testing.expect(!runtime.notebook.entries.items[0].semantic_notice.pending_replacement);
-    try std.testing.expectError(
-        error.MissingNoticeReplacementPin,
-        runtime.replaceSemanticNotice(alloc, entry_id, .{
-            .topic = "again",
-            .tone = .information,
-            .body = "must not apply",
-        }),
-    );
-    try std.testing.expect(!(try runtime.replaceSemanticNotice(alloc, entry_id + 1, .{
-        .topic = "missing",
-        .tone = .information,
-        .body = "unchanged",
-    })));
-}
-
 fn checkSemanticNoticeAppendAllocationFailures(alloc: Allocator) !void {
     var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(32, 16, 12) };
     defer runtime.deinit(alloc);
@@ -2010,48 +1960,6 @@ test "semantic notice append is allocator safe" {
     try std.testing.checkAllAllocationFailures(
         testing_allocator.no_resize,
         checkSemanticNoticeAppendAllocationFailures,
-        .{},
-    );
-}
-
-fn checkSemanticNoticeReplacementAllocationFailures(alloc: Allocator) !void {
-    const base = std.testing.allocator;
-    var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(32, 16, 12) };
-    defer runtime.deinit(base);
-    const entry_id = try runtime.appendReplaceableSemanticNotice(base, .{
-        .topic = "before",
-        .tone = .information,
-        .body = "stable body",
-    });
-    const created_at_ms = runtime.notebook.entries.items[0].createdAtMs();
-    const next_entry_id = runtime.notebook.next_entry_id;
-
-    const replaced = runtime.replaceSemanticNotice(alloc, entry_id, .{
-        .topic = "after",
-        .tone = .cancelled,
-        .body = "replacement body",
-    }) catch |err| {
-        try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
-        try std.testing.expectEqual(entry_id, runtime.notebook.entries.items[0].id());
-        try std.testing.expectEqual(created_at_ms, runtime.notebook.entries.items[0].createdAtMs());
-        try std.testing.expectEqualStrings("before", runtime.notebook.entries.items[0].semantic_notice.topic);
-        try std.testing.expectEqualStrings("stable body", runtime.notebook.entries.items[0].semantic_notice.body);
-        try std.testing.expectEqual(next_entry_id, runtime.notebook.next_entry_id);
-        return err;
-    };
-    try std.testing.expect(replaced);
-    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
-    try std.testing.expectEqual(entry_id, runtime.notebook.entries.items[0].id());
-    try std.testing.expectEqual(created_at_ms, runtime.notebook.entries.items[0].createdAtMs());
-    try std.testing.expectEqualStrings("after", runtime.notebook.entries.items[0].semantic_notice.topic);
-    try std.testing.expectEqualStrings("replacement body", runtime.notebook.entries.items[0].semantic_notice.body);
-    try std.testing.expectEqual(next_entry_id, runtime.notebook.next_entry_id);
-}
-
-test "semantic notice replacement is atomic across allocation failures" {
-    try std.testing.checkAllAllocationFailures(
-        testing_allocator.no_resize,
-        checkSemanticNoticeReplacementAllocationFailures,
         .{},
     );
 }
@@ -16999,92 +16907,6 @@ test "rebase receipt with publication entries also releases no retained scroll r
     try std.testing.expectEqual(true, facts.recovery_rebase);
     try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
     try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
-}
-
-test "pending replacement notice holds release until the finished replacement settles" {
-    const alloc = std.testing.allocator;
-    var runtime = TranscriptRuntime{
-        .layout = transcriptTestLayout(24, 10, 4),
-        .owned_top_row = 1,
-    };
-    defer runtime.deinit(alloc);
-
-    for (0..4) |index| {
-        var line: [24]u8 = undefined;
-        const text = try std.mem.print(&line, "history {d:0>2}\n", .{index});
-        _ = try runtime.appendRawTranscriptEntry(alloc, text);
-    }
-    var base_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer base_source.deinit(alloc);
-    var base_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &base_source);
-    defer base_prepared.deinit(alloc);
-    try commitPreparedForTest(&runtime, alloc, &base_source, &base_prepared);
-    const notice_id = try runtime.appendReplaceableSemanticNotice(alloc, .{
-        .topic = "feedback",
-        .tone = .neutral,
-        .body = "Preparing feedback report while external work is blocking",
-    });
-    for (0..6) |index| {
-        var line: [24]u8 = undefined;
-        const text = try std.mem.print(&line, "later {d:0>2}\n", .{index});
-        _ = try runtime.appendRawTranscriptEntry(alloc, text);
-    }
-
-    var live_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer live_source.deinit(alloc);
-    var live_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &live_source);
-    defer live_prepared.deinit(alloc);
-    try commitPreparedForTest(&runtime, alloc, &live_source, &live_prepared);
-    const held = runtime.transcript_commit_state.stable;
-    try std.testing.expect(held.visual_offset > held.history_visual_offset);
-
-    // Quiet frames while the producer blocks release nothing.
-    var quiet_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer quiet_source.deinit(alloc);
-    var quiet_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &quiet_source);
-    defer quiet_prepared.deinit(alloc);
-    const quiet_facts = runtime.planTranscriptScroll(&quiet_prepared);
-    try std.testing.expect(quiet_facts.source_compatible);
-    try std.testing.expectEqual(@as(u32, 0), quiet_facts.semantic_rows);
-    try std.testing.expect(quiet_facts.finality_hold);
-
-    // Finishing clears the pin and rebases its replacement before planning.
-    // Compatibility permits release; the frame receipt must still accept it.
-    try std.testing.expect(try runtime.replaceSemanticNotice(alloc, notice_id, .{
-        .topic = "feedback",
-        .tone = .success,
-        .body = "Feedback report ready",
-    }));
-    var replaced_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer replaced_source.deinit(alloc);
-    var replaced_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &replaced_source);
-    defer replaced_prepared.deinit(alloc);
-    const replaced_facts = runtime.planTranscriptScroll(&replaced_prepared);
-    try std.testing.expect(replaced_source.finality.mutation_pin_start == null);
-    try std.testing.expect(replaced_facts.source_compatible);
-    try std.testing.expect(replaced_facts.semantic_rows > 0);
-    try std.testing.expect(replaced_facts.planned_rows > 0);
-    const before_release = runtime.transcriptCommitDiagnostic().history_visual_offset;
-    try commitPreparedForTest(&runtime, alloc, &replaced_source, &replaced_prepared);
-    // The history replay writes the rows the pin held behind the live view,
-    // and the live view stays where it is.
-    try std.testing.expectEqual(@min(replaced_facts.semantic_rows, @as(u32, replaced_facts.planned_rows)), runtime.transcriptCommitDiagnostic().history_visual_offset - before_release);
-    try std.testing.expectEqual(replaced_facts.source_visual_offset, runtime.transcriptCommitDiagnostic().visual_offset);
-
-    var settle_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer settle_source.deinit(alloc);
-    try std.testing.expect(
-        std.mem.find(u8, settle_source.bytes, "report ready") != null,
-    );
-    var settle_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &settle_source);
-    defer settle_prepared.deinit(alloc);
-    const settle_facts = runtime.planTranscriptScroll(&settle_prepared);
-    try std.testing.expect(settle_facts.source_compatible);
-    // Nothing is owed any more.
-    try std.testing.expectEqual(@as(u32, 0), settle_facts.semantic_rows);
-    try commitPreparedForTest(&runtime, alloc, &settle_source, &settle_prepared);
-    const settled = runtime.transcript_commit_state.stable;
-    try std.testing.expectEqual(settled.visual_offset, settled.history_visual_offset);
 }
 
 fn appendRecordedWriteForFinalityTest(
