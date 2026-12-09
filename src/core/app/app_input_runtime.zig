@@ -433,6 +433,14 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("input", "fork question ignored shortcut reason=not_an_answer", .{});
                 return;
             }
+            // An edit would change the search, and with it the list, behind
+            // the question, as typed text would (`routeFolderQuestionByte`).
+            // An arrow goes back to the list, as Esc and Tab do
+            // (`SessionOpen.tla` AnswerBack), so it passes.
+            if (folderQuestionShows(agent) and action != .redraw and !movesThroughList(action)) {
+                debug_trace.logf("input", "folder question ignored shortcut reason=not_an_answer", .{});
+                return;
+            }
             if (waitCardHoldsKeys(app, agent) and action != .redraw) {
                 debug_trace.logf("input", "wait card dropped shortcut reason=card_holds_keys", .{});
                 return;
@@ -1127,13 +1135,17 @@ pub fn Runtime(comptime App: type) type {
             };
 
             if (app.input_runtime.paste.active()) {
+                const revision = app.input_runtime.edit_state.text_revision;
                 const settled = try paste_rt.settlePasteDeliveryEpoch(
                     app,
                     agent,
                     input_limits.forOwner(app.input_runtime.paste.owner),
                 );
                 if (settled and !app.input_runtime.paste.active()) {
-                    syncCatalogMenus(app, agent);
+                    // Only a paste that changed the composer gives a menu new
+                    // text to filter with. A dropped one, such as a paste the
+                    // folder question takes, leaves the list as it is.
+                    if (app.input_runtime.edit_state.text_revision != revision) syncCatalogMenus(app, agent);
                     settleModelPickerDraft(app);
                 }
             }
@@ -1435,6 +1447,9 @@ pub fn Runtime(comptime App: type) type {
                 }
                 if (forkMenuAsking(screen_agent)) {
                     debug_trace.logf("input", "fork question ignored action=paste_start reason=not_an_answer", .{});
+                } else if (folderQuestionShows(screen_agent)) {
+                    // The paste goes to the question, which drops it, as Ctrl+V.
+                    debug_trace.logf("input", "folder question ignored action=paste_start reason=not_an_answer", .{});
                 } else if (waitCardHoldsKeys(app, screen_agent)) {
                     // The paste goes to the card's prompt owner, which drops it.
                     debug_trace.logf("input", "wait card dropped paste reason=card_holds_keys", .{});
@@ -2813,6 +2828,25 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             return agent.session_persistence.fork_menu.asking();
+        }
+
+        /// Whether `action` moves through the picker's rows (Up, Down, a page,
+        /// or a paragraph), which leaves the search as it is.
+        fn movesThroughList(action: input_action.ShortcutAction) bool {
+            return switch (action) {
+                .move => |intent| switch (intent.kind) {
+                    .visual_up, .visual_down, .paragraph_up, .paragraph_down, .page_up, .page_down => true,
+                    else => false,
+                },
+                else => false,
+            };
+        }
+
+        /// Whether the session picker asks where the session it opens works (D112).
+        fn folderQuestionShows(agent: *AppAgent) bool {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            return app_session_runtime.Runtime(App).sessionPickerAsks(agent);
         }
 
         fn settingsMenuActive(app: *App) bool {
