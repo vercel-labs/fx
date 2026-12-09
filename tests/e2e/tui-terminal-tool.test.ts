@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
 import { rootSessionIds } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
@@ -1587,3 +1587,70 @@ test("FX_SESSION_ID is exported in interactive terminals and cleared for unsaved
     "UNSAVED_USER=unset/outer-inherited-session",
   );
 }, TIMEOUT);
+
+// FXC-1391: a command's own `fx mcp call` token is masked in everything the TUI shows and keeps: the live screen,
+// the full transcript (Ctrl+O), every byte fx writes to the terminal (FX_RECORD), the model's requests, and the saved
+// session, for a captured command and a terminal, whole and split across two writes.
+const MASK_MCP_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+const printToken = (i: number) =>
+  `t=$FX_MCP_CALL_TOKEN; printf %s "$t" > token-${i}.txt; printf 'TUI${i}=%s\\n' "$t"; ` +
+  `printf 'HALF${i}=%s' "$(printf %s "$t" | cut -c1-32)"; sleep 0.3; printf '%s\\n' "$(printf %s "$t" | cut -c33-64)"`;
+
+test.skipIf(!tmuxAvailable())("the TUI never shows or records a command's own fx mcp call token", async () => {
+  const home = realpathSync(createIsolatedTestHome());
+  const workspace = join(home, "ws");
+  mkdirSync(workspace);
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  // An MCP server, so the bridge registers each command and gives it a token.
+  writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: { fixture: { type: "local", command: [process.execPath, MASK_MCP_FIXTURE], enabled: true } } }));
+  const tape = join(home, "tui.fxtape");
+  const gateway = startFakeGateway([
+    fakeGatewayToolCall("mask_captured", "shell", { request: { action: "run", command: printToken(0) } }),
+    fakeGatewayToolCall("mask_tty", "shell", { request: { action: "run", tty: true, command: printToken(1) } }),
+    fakeGatewayFinalText("MASK_TUI_DONE"),
+  ] as Parameters<typeof startFakeGateway>[0]);
+  const session = await TmuxSession.create({
+    cwd: workspace,
+    width: 160,
+    height: 50,
+    isolated: true,
+    remainOnExit: true,
+    env: {
+      HOME: home, FX_HOME: join(home, ".fx"), AI_GATEWAY_API_KEY: "fake-mask-key", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: FAKE_GATEWAY_MODEL, FX_PERMISSION_MODE: "full-access", FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models", FX_RECORD: tape,
+    },
+  });
+  try {
+    await session.waitForStableComposer(30_000);
+    await session.sendText("Print the token.");
+    await session.waitForReplyAndTurnEnd("MASK_TUI_DONE", 60_000);
+    const screen = await session.captureFullScrollback();
+    await session.sendKeys("C-o");
+    const transcript = await session.waitForText("TUI1=", 15_000).then(() => session.captureFullScrollback());
+    const bodies = gateway.requests.map((request) => request.body).join("\n");
+    const saved = (readdirSync(join(home, ".fx"), { recursive: true, withFileTypes: true }) as Array<{ isFile(): boolean; parentPath: string; name: string }>)
+      .filter((entry) => entry.isFile())
+      .map((entry) => join(entry.parentPath, entry.name));
+    const tapeBytes = readFileSync(tape);
+    expect(screen + transcript).toContain("TUI0=[redacted fx mcp call token]");
+    for (const i of [0, 1]) {
+      const token = readFileSync(join(workspace, `token-${i}.txt`), "utf8");
+      expect(token).toMatch(/^[0-9a-f]{64}$/);
+      const half = token.slice(0, 32);
+      expect({
+        command: i,
+        screen: screen.includes(token) || screen.includes(half),
+        transcript: transcript.includes(token) || transcript.includes(half),
+        tape: tapeBytes.includes(token) || tapeBytes.includes(half),
+        model: bodies.includes(token) || bodies.includes(half),
+        saved: saved.filter((path) => readFileSync(path).includes(token) || readFileSync(path).includes(half)),
+      }).toEqual({ command: i, screen: false, transcript: false, tape: false, model: false, saved: [] });
+    }
+  } finally {
+    await session.kill();
+    gateway.stop();
+    cleanupIsolatedTestHome(home);
+  }
+}, 120_000);
