@@ -69,6 +69,10 @@ export type Scenario = {
   /// stopped turn's "Cancelled" stays the last row while the fill goes on,
   /// and the turn ends there, with no reply.
   escOnly?: boolean;
+  /// With `escThenSecond` or `escOnly`: runs once Esc stopped the turn,
+  /// while the history is still owed. `tmp` is fx's temp folder, where
+  /// `/trace` writes its report.
+  afterEsc?: (terminal: TmuxSession, tmp: string) => Promise<void>;
   /// Runs once every history row is written, while the turn still waits.
   afterFill?: (terminal: TmuxSession) => Promise<void>;
   /// Lowers the per-frame history budget via `FX_TEST_HISTORY_SLICE_BYTES`
@@ -563,6 +567,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       await terminal.sendKeys("Escape");
       await waitFor(() => stops() > stopsBefore, "Esc to stop the turn", TIMEOUT);
       await terminal.waitForComposer(TIMEOUT);
+      await scenario.afterEsc?.(terminal, root);
       if (scenario.escThenSecond) await terminal.sendText(SECOND);
     }
     // A turn that Esc stopped with no prompt after it ends on its "Cancelled".

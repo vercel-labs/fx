@@ -10237,6 +10237,7 @@ pub const TranscriptRuntime = struct {
                 }
                 self.publication_projection_invalid = true;
                 debug_trace.logf("scroll", "transcript_publication_invalidation_deferred reason={s}", .{reason});
+                self.recordSourceInvalidated("action=defer ", reason, self.transcriptCommitDiagnostic());
                 self.markTranscriptDirty();
                 return;
             }
@@ -10244,15 +10245,27 @@ pub const TranscriptRuntime = struct {
         self.resetTranscriptAnchor(reason);
     }
 
+    /// Records an invalidation of the anchor for the `/trace` report: a reset
+    /// records the anchor it drops, and a deferral, with `action=defer `, the
+    /// anchor it keeps.
+    fn recordSourceInvalidated(
+        self: *const TranscriptRuntime,
+        comptime action: []const u8,
+        reason: []const u8,
+        diagnostic: TranscriptCommitDiagnostic,
+    ) void {
+        diagnostics.recordRenderEvent(
+            .source_invalidated,
+            action ++ "reason={s} state={s} view={d} history={d} rows={d} source_bytes={d} recovery={} catchup={}",
+            .{ reason, @tagName(diagnostic.state), diagnostic.visual_offset, diagnostic.history_visual_offset, diagnostic.total_visual_rows, diagnostic.source_bytes, self.normalBufferRecoveryPending(), self.historyCatchupPending() },
+        );
+    }
+
     pub fn resetTranscriptAnchor(self: *TranscriptRuntime, reason: []const u8) void {
         self.publication_projection_invalid = false;
         const diagnostic = self.transcriptCommitDiagnostic();
         if (diagnostic.state != .invalid) {
-            diagnostics.recordRenderEvent(
-                .source_invalidated,
-                "reason={s} state={s} view={d} history={d} rows={d} source_bytes={d} recovery={} catchup={}",
-                .{ reason, @tagName(diagnostic.state), diagnostic.visual_offset, diagnostic.history_visual_offset, diagnostic.total_visual_rows, diagnostic.source_bytes, self.normalBufferRecoveryPending(), self.historyCatchupPending() },
-            );
+            self.recordSourceInvalidated("", reason, diagnostic);
             debug_trace.logf(
                 "scroll",
                 "transcript_anchor_invalidate state={s} stable_start={d} visual_offset={d} reason={s}",
@@ -10492,19 +10505,18 @@ pub const TranscriptRuntime = struct {
                                     reason,
                                 },
                             );
-                            diagnostics.recordRenderEvent(
-                                .source_rewrite,
-                                "action=preserve reason={s} old_bytes={d} new_bytes={d} view={d} history={d} rows={d} start={d} layout={x} recovery={}->true catchup={}",
-                                .{ reason, anchor.flow.len, rendered_flow.len, anchor.visual_offset, anchor.history_visual_offset, anchor.total_visual_rows, anchor.selection.start_line, anchor.layout_id, anchor.normal_buffer_recovery_pending, anchor.history_catchup_pending },
-                            );
                             // Rows owed behind the live view are on no
                             // screen, and the history replay writes them from
                             // the current flow, so the rewrite only repaints
                             // the live view (`tests/tla/flow_ledger/FlowLedger.tla`
                             // LiveShown).
-                            if (!historyOwedBehindView(anchor.*)) {
-                                anchor.normal_buffer_recovery_pending = true;
-                            }
+                            const recovery = anchor.normal_buffer_recovery_pending or !historyOwedBehindView(anchor.*);
+                            diagnostics.recordRenderEvent(
+                                .source_rewrite,
+                                "action=preserve reason={s} old_bytes={d} new_bytes={d} view={d} history={d} rows={d} start={d} layout={x} recovery={}->{} catchup={}",
+                                .{ reason, anchor.flow.len, rendered_flow.len, anchor.visual_offset, anchor.history_visual_offset, anchor.total_visual_rows, anchor.selection.start_line, anchor.layout_id, anchor.normal_buffer_recovery_pending, recovery, anchor.history_catchup_pending },
+                            );
+                            anchor.normal_buffer_recovery_pending = recovery;
                             return;
                         }
                     }
