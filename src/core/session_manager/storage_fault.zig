@@ -56,6 +56,9 @@ pub const Fault = struct {
     /// The design closes every written file only after a sync, so tests
     /// that do not crash on purpose expect zero.
     closed_unsynced: usize = 0,
+    /// Guards each file's `synced` length: a sync on one thread and the cut
+    /// of a failed snapshot on another can note it at once.
+    synced_lock: Io.Mutex = .init,
 
     pub const WritePlan = struct {
         /// Writes that complete normally before the plan applies.
@@ -213,11 +216,15 @@ pub const Fault = struct {
 
     pub fn noteSync(f: *Fault, s: storage.Storage, file: storage.File) storage.Error!void {
         const st = file.handle.stat(s.io) catch return error.Io;
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         if (f.find(st.inode)) |tracked| tracked.synced = st.size;
     }
 
     pub fn noteSetLength(f: *Fault, file: storage.File, new_length: u64) void {
         const st = file.handle.stat(f.io) catch return;
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         if (f.find(st.inode)) |tracked| tracked.synced = @min(tracked.synced, new_length);
     }
 
