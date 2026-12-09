@@ -3823,19 +3823,21 @@ test "repeated live flips retint a slot's colors to each new theme" {
     // From #5182's review: a flip keeps the new slot's escape, so the
     // next flip finds it in its map. Inline code takes its foreground from
     // the active theme and retints its background; the heading retints both.
+    // The restore writes the slot's whole escape or its pieces, so the
+    // colors are checked as parameters, not as whole escapes.
     const alloc = std.testing.allocator;
     const Case = struct { first: []const u8, after_b: []const []const u8, after_c: []const []const u8, gone: []const []const u8 };
     for ([_]Case{
         .{
             .first = sgr_flip_theme_a.inline_code_open ++ "A",
-            .after_b = &.{ "38;2;0;0;0m", "48;2;204;221;238m" },
-            .after_c = &.{ "38;5;100m", "48;5;200m" },
+            .after_b = &.{ "38;2;0;0;0", "48;2;204;221;238" },
+            .after_c = &.{ "38;5;100", "48;5;200" },
             .gone = &.{ "255;255;255", "51;68;85", "38;2;0;0;0", "204;221;238" },
         },
         .{
             .first = sgr_flip_theme_a.heading_open ++ "A",
-            .after_b = &.{ "38;2;1;2;3m", "48;2;4;5;6m" },
-            .after_c = &.{"38;5;160m"},
+            .after_b = &.{ "38;2;1;2;3", "48;2;4;5;6" },
+            .after_c = &.{"38;5;160"},
             .gone = &.{ "254;254;254", "0255", "1;2;3", "4;5;6", "48;" },
         },
     }) |case| {
