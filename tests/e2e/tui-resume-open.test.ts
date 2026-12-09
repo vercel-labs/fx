@@ -16,12 +16,12 @@ import { bunSpawnFx } from "./fx-spawn";
 import { stdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
-  composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
   fakeShellRun,
   hasEmptyComposer,
+  isComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -1100,6 +1100,11 @@ function folderOf(folders: string[][], id: string): string | undefined {
 }
 
 /// The requests that carry FOLDER_PWD: the prompt's, then the one with `pwd`'s result.
+/// The composer's own line: the lowest line on screen that starts like one.
+function lastComposerLine(pane: string): string | undefined {
+  return pane.split("\n").filter(isComposerLine).at(-1);
+}
+
 function pwdRequests(fixture: TwoFolders): Array<{ body: string }> {
   return fixture.gateway.requests.filter((request) => request.body.includes("FOLDER_PWD"));
 }
@@ -1285,9 +1290,11 @@ test.skipIf(!tmuxAvailable())(
       // The newer session lists first, above the launch's.
       await active.sendKeys("Up");
       await active.sendKeys("Enter");
+      // The composer is the lowest composer line on screen; a sent prompt
+      // shows above it in the transcript, with the composer empty below.
       await active.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        return text.includes("session resumed: OTHER_START") && composerContains(text, "FOLDER_PWD");
+        return text.includes("session resumed: OTHER_START") && (lastComposerLine(text) ?? "").includes("FOLDER_PWD");
       }, TIMEOUT);
       expect(pwdRequests(fixture)).toHaveLength(0);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
