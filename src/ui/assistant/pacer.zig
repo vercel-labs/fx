@@ -249,6 +249,9 @@ pub const SgrState = struct {
         conceal: bool = false,
         strike: bool = false,
     } = .{},
+    /// Whether the text set the background with an escape after its
+    /// foreground's, so a restore can write both whole in that order.
+    bg_after_fg: bool = false,
 
     pub fn isActive(self: SgrState) bool {
         inline for (attribute_opens) |attribute| {
@@ -265,11 +268,17 @@ pub const SgrState = struct {
         const changes = self.applyParameters(body);
         switch (changes.foreground) {
             .kept, .ended => {},
-            .set => |parameters| self.setForeground(parameters, seq),
+            .set => |parameters| {
+                self.setForeground(parameters, seq);
+                self.bg_after_fg = false;
+            },
         }
         switch (changes.background) {
             .kept, .ended => {},
-            .set => |parameters| _ = self.bg.set(parameters, seq),
+            .set => |parameters| {
+                _ = self.bg.set(parameters, seq);
+                self.bg_after_fg = changes.foreground != .set;
+            },
         }
     }
 
@@ -545,64 +554,86 @@ pub const SgrState = struct {
     }
 
     /// Writes the opens that restore this state into `buf`, as `writeOpens`
-    /// does, except that the whole escape the text's colors came from, when
-    /// it still sets only what the text has from it (`intactColorEscape`),
+    /// does, except that each whole escape the text's colors came from that
+    /// still sets only what the text has from it (`intactColorEscape`)
     /// restores with its own bytes, once, before the other attributes that
-    /// are on. A theme slot's escape stays whole that way, so the
-    /// transcript's retint, which maps each slot's whole escape
-    /// (`theme_retint.rewrite`), maps the restore too
-    /// (`AssistantPacer.emitLen`). A whole form longer than
+    /// are on: the foreground's, then a background's that the text set
+    /// after it, such as inline code's `ESC[1;48;5;236m` inside a heading.
+    /// A background set before the foreground stays apart, since the
+    /// foreground's escape, written after it, could end what it sets. A
+    /// theme slot's escape stays whole that way, so the transcript's retint,
+    /// which maps each slot's whole escape (`theme_retint.rewrite`), maps the
+    /// restore too (`AssistantPacer.emitLen`). A whole form longer than
     /// `max_opens_bytes` restores as `writeOpens` writes it.
     fn writeRestore(self: *const SgrState, buf: []u8) usize {
-        const escape = self.intactColorEscape() orelse return self.writeOpens(buf);
-        const slot = readSlot(escape);
         var rest = self.*;
-        inline for (attribute_opens) |attribute| {
-            if (@field(slot.attributes, attribute[0])) @field(rest, attribute[0]) = false;
+        var wholes: [2][]const u8 = .{ "", "" };
+        if (self.intactColorEscape(.foreground)) |escape| wholes[0] = rest.takeWhole(escape);
+        if (rest.bg.isSet() and (wholes[0].len == 0 or self.bg_after_fg)) {
+            if (self.intactColorEscape(.background)) |escape| wholes[1] = rest.takeWhole(escape);
         }
-        rest.fg = .none;
-        if (slot.background.len > 0) rest.bg = .{};
+        const whole_len = wholes[0].len + wholes[1].len;
+        if (whole_len == 0) return self.writeOpens(buf);
         var tail: [max_opens_bytes]u8 = undefined;
         const tail_len = rest.writeOpens(&tail);
         const limit = @min(buf.len, max_opens_bytes);
-        if (escape.len + tail_len > limit) {
-            debug_trace.logf("pacer", "restore_whole_escape_dropped bytes={d} limit={d} reason=too_long fallback=split_opens", .{ escape.len + tail_len, limit });
+        if (whole_len + tail_len > limit) {
+            debug_trace.logf("pacer", "restore_whole_escape_dropped bytes={d} limit={d} reason=too_long fallback=split_opens", .{ whole_len + tail_len, limit });
             return self.writeOpens(buf);
         }
-        @memcpy(buf[0..escape.len], escape);
-        @memcpy(buf[escape.len..][0..tail_len], tail[0..tail_len]);
-        debug_trace.logf("pacer", "restore_whole_escape bytes={d} tail_bytes={d}", .{ escape.len, tail_len });
-        return escape.len + tail_len;
+        var n: usize = 0;
+        for ([_][]const u8{ wholes[0], wholes[1], tail[0..tail_len] }) |part| {
+            @memcpy(buf[n..][0..part.len], part);
+            n += part.len;
+        }
+        const count = @as(usize, @intFromBool(wholes[0].len > 0)) + @intFromBool(wholes[1].len > 0);
+        debug_trace.logf("pacer", "restore_whole_escape count={d} bytes={d} tail_bytes={d}", .{ count, whole_len, tail_len });
+        return n;
     }
 
-    /// The whole escape the text's colors came from, when writing it again
-    /// sets only what the text has from it: the active theme's escape for
-    /// a slot the text opened whole, the escape that set any other
-    /// foreground, or, with no foreground, the escape that set the
-    /// background, such as a slot's `ESC[1;48;5;236m`. None when that
-    /// escape sets an attribute the text turned off since, one the text does
-    /// not have, a foreground the text does not have, or a background that
-    /// is no longer the text's, or holds a parameter the tracker does not
-    /// keep, so it cannot tell whether the text changed it.
+    /// Leaves out of this state's opens what `escape`, written whole,
+    /// restores: the attributes and the colors it sets. Returns `escape`.
+    fn takeWhole(self: *SgrState, escape: []const u8) []const u8 {
+        const slot = readSlot(escape);
+        inline for (attribute_opens) |attribute| {
+            if (@field(slot.attributes, attribute[0])) @field(self, attribute[0]) = false;
+        }
+        if (slot.foreground.len > 0) self.fg = .none;
+        if (slot.background.len > 0) self.bg = .{};
+        return escape;
+    }
+
+    /// The whole escape that `channel`'s color came from, when writing it
+    /// again sets only what the text has from it: for the foreground, the
+    /// active theme's escape for a slot the text opened whole or the escape
+    /// that set any other color; for the background, the escape that set
+    /// it when it sets no foreground, such as a slot's `ESC[1;48;5;236m`.
+    /// None when that escape sets an attribute the text turned off since,
+    /// one the text does not have, or a background that is no longer the
+    /// text's, or holds a parameter the tracker does not keep, so it cannot
+    /// tell whether the text changed it.
     /// The slice points into `self` or the active theme.
-    fn intactColorEscape(self: *const SgrState) ?[]const u8 {
-        const escape = switch (self.fg) {
-            .none => self.bg.escape(),
-            .inline_code => if (self.slot_whole) shared_theme.current().inline_code_open else return null,
-            .link => if (self.slot_whole) shared_theme.current().link_style else return null,
-            .other => self.fg_color.escape(),
+    fn intactColorEscape(self: *const SgrState, channel: enum { foreground, background }) ?[]const u8 {
+        const escape = switch (channel) {
+            .background => self.bg.escape(),
+            .foreground => switch (self.fg) {
+                .none => return null,
+                .inline_code => if (self.slot_whole) shared_theme.current().inline_code_open else return null,
+                .link => if (self.slot_whole) shared_theme.current().link_style else return null,
+                .other => self.fg_color.escape(),
+            },
         };
         if (escape.len == 0) return null;
         const slot = readSlot(escape);
         if (slot.unmodeled) return null;
-        if ((slot.foreground.len == 0) != (self.fg == .none)) return null;
-        const opened_whole = self.fg == .inline_code or self.fg == .link;
+        if ((slot.foreground.len == 0) != (channel == .background)) return null;
+        const opened_whole = channel == .foreground and (self.fg == .inline_code or self.fg == .link);
         inline for (attribute_opens) |attribute| {
             const name = attribute[0];
             if (@field(slot.attributes, name)) {
                 // What the text ended counts from its foreground's open, so
                 // it tells nothing about a background's escape.
-                if (self.fg != .none and @field(self.ended_since_foreground, name)) return null;
+                if (channel == .foreground and @field(self.ended_since_foreground, name)) return null;
                 // A slot the text opened whole restores the attributes it
                 // sets (`writeSlotOpens`); another escape only those the
                 // text still has.
@@ -2741,6 +2772,39 @@ test "a slot that sets a background and an attribute but no color restores whole
             },
         }
         try expectPacedSpanRetints(alloc, before, after, case.styles[0], .{ .bg = .{ .rgb = .{ .r = 34, .g = 68, .b = 102 } }, .flags = case.flags });
+    }
+}
+
+test "a slot with only a background inside a heading restores both escapes whole across pacer ticks" {
+    // From #5288: inline code `{ bg, bold }` inside a heading restored the
+    // heading's escape whole but the code's background apart, so after
+    // `/theme` the rest of the code kept the old background.
+    const alloc = std.testing.allocator;
+    const heading = "\x1b[1;38;2;255;0;0m";
+    const code = "\x1b[1;48;2;17;34;51m";
+    var before = shared_theme.fx_dark;
+    before.name = "probe-before";
+    before.heading_open = heading;
+    before.inline_code_open = code;
+    var after = shared_theme.fx_dark;
+    after.name = "probe-after";
+    after.heading_open = "\x1b[1;38;2;0;0;255m";
+    after.inline_code_open = "\x1b[1;48;2;34;68;102m";
+    try expectPacedSpanRetints(alloc, before, after, heading ++ code, .{
+        .fg = .{ .rgb = .{ .r = 0, .g = 0, .b = 255 } },
+        .bg = .{ .rgb = .{ .r = 34, .g = 68, .b = 102 } },
+        .flags = .{ .bold = true },
+    });
+
+    // In either order, with an attribute of the first ended and set again
+    // after the second, the restore draws as the text did.
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    shared_theme.activate(before);
+    for ([_][]const u8{ heading ++ code, code ++ heading, heading ++ "\x1b[3m" ++ code ++ "\x1b[23m", code ++ "\x1b[22m" ++ heading }) |text| {
+        errdefer std.debug.print("text {s}\n", .{text[1..]});
+        var restore: [SgrState.max_opens_bytes]u8 = undefined;
+        try expectRestoreDrawsAsOriginal(alloc, text, restore[0..stateAfter(text).writeRestore(&restore)]);
     }
 }
 

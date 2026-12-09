@@ -5513,14 +5513,15 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
-    "a /theme switch recolors a paced heading that shares a slot's color and a paced slot with only a background",
+    "a /theme switch recolors a paced heading that shares a slot's color and a paced slot with only a background, also inside a heading",
     async () => {
       // From #5239's deep review: a heading with inline code's or the link's
       // color, and an inline code slot with a background and bold but no
       // color, opened each later pacer tick with their parts as escapes of
       // their own, which the transcript's retint does not map, so after
-      // /theme those ticks' cells kept the old colors. An italic heading and
-      // a code span leave the pacer over several ticks; the trace's whole
+      // /theme those ticks' cells kept the old colors; such a code span
+      // inside a heading kept its old background. An italic heading and a
+      // code span leave the pacer over several ticks; the trace's whole
       // restores show it.
       const words = numberedWords("PACE", 40);
       const cases = [
@@ -5532,6 +5533,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { inline_code: { fg: "#ffff00", bg: "#664422" }, heading: { fg: "#00ffff", bold: true } },
           ],
           markdown: `## *${words}*\n\n`,
+          restore: "[pacer] restore_whole_escape count=1 ",
           looks: [
             { fg: "2;255;0;0", bg: "", bold: true },
             { fg: "2;0;0;255", bg: "", bold: true },
@@ -5546,6 +5548,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { link: { fg: "#ffff00", bg: "#664422" }, heading: { fg: "#00ffff", bold: true } },
           ],
           markdown: `## *${words}*\n\n`,
+          restore: "[pacer] restore_whole_escape count=1 ",
           looks: [
             { fg: "2;255;0;0", bg: "", bold: true },
             { fg: "2;0;0;255", bg: "", bold: true },
@@ -5560,10 +5563,26 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { inline_code: { bg: "#664422", bold: true } },
           ],
           markdown: `\`${words}\`\n\n`,
+          restore: "[pacer] restore_whole_escape count=1 ",
           looks: [
             { fg: "", bg: "2;17;34;51", bold: true },
             { fg: "", bg: "2;34;68;102", bold: true },
             { fg: "", bg: "2;102;68;34", bold: true },
+          ],
+        },
+        {
+          name: "background-only-inline-code-inside-a-heading",
+          colors: [
+            { heading: { fg: "#ff0000", bold: true }, inline_code: { bg: "#112233", bold: true } },
+            { heading: { fg: "#0000ff", bold: true }, inline_code: { bg: "#224466", bold: true } },
+            { heading: { fg: "#00ffff", bold: true }, inline_code: { bg: "#664422", bold: true } },
+          ],
+          markdown: `## *Heading \`${words}\`*\n\n`,
+          restore: "[pacer] restore_whole_escape count=2 ",
+          looks: [
+            { fg: "2;255;0;0", bg: "2;17;34;51", bold: true },
+            { fg: "2;0;0;255", bg: "2;34;68;102", bold: true },
+            { fg: "2;0;255;255", bg: "2;102;68;34", bold: true },
           ],
         },
       ];
@@ -5625,9 +5644,9 @@ describe.skipIf(SKIP)("tui: resize", () => {
             throw new Error(`${paced.name} after /theme ${name}: ${(error as Error).message}`);
           }
         }
-        // Later ticks opened with the slot's whole escape, so the span did
+        // Later ticks opened with the slots' whole escapes, so the span did
         // cross ticks.
-        expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] restore_whole_escape ")).toBeGreaterThanOrEqual(2);
+        expect(countOccurrences(readFileSync(tracePath, "utf8"), paced.restore)).toBeGreaterThanOrEqual(2);
         expect(session.isPaneAlive()).toBe(true);
         expectEmptyStderr(stderrPath);
         await session.kill();

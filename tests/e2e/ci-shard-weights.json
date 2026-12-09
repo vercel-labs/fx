@@ -71,7 +71,7 @@
   { "file": "tui-render-live-stress.test.ts", "weight": 1 },
   { "file": "tui-render-replay.test.ts", "weight": 13 },
   { "file": "tui-render-stress.test.ts", "weight": 12 },
-  { "file": "tui-resize.test.ts", "weight": 151 },
+  { "file": "tui-resize.test.ts", "weight": 153 },
   { "file": "tui-resume-brutal.test.ts", "weight": 14 },
   { "file": "tui-host-switch.test.ts", "weight": 333 },
   { "file": "tui-mcp-http-many-servers.test.ts", "weight": 3 },
