@@ -19,7 +19,28 @@ def named_script_tests(workflow: str) -> set[str]:
     return named
 
 
+def named_benchmark_tests(workflow: str) -> set[str]:
+    """The benchmarks.*_test modules that `workflow` names outside a comment,
+    with the same comment rule as named_script_tests."""
+    named: set[str] = set()
+    for line in workflow.splitlines():
+        code = re.split(r"(?:^|\s)#", line, maxsplit=1)[0]
+        named.update(re.findall(r"\bbenchmarks\.(\w+_test)\b", code))
+    return named
+
+
 class ScriptTestsInCiTests(unittest.TestCase):
+    def test_every_benchmark_test_module_runs_in_a_workflow(self) -> None:
+        # The deep review of #5025: benchmarks/check_budgets_test.py was in
+        # no workflow, the same gap as scripts.tests.test_process_state.
+        named = set()
+        for workflow in workflow_files():
+            named |= named_benchmark_tests(workflow.read_text(encoding="utf-8"))
+        benchmarks = pathlib.Path(__file__).resolve().parents[2] / "benchmarks"
+        modules = {path.stem for path in benchmarks.glob("*_test.py")}
+        self.assertEqual([], sorted(modules - named))
+        self.assertEqual({"test_a_test"}, named_benchmark_tests("run: python3 -m unittest benchmarks.test_a_test # benchmarks.b_test\n"))
+
     def test_every_scripts_test_module_runs_in_a_workflow(self) -> None:
         # The deep review of #5017: the workflows name each module, so a new
         # scripts/tests/test_*.py that no workflow names never runs in CI.

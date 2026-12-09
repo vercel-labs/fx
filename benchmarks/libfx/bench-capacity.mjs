@@ -49,11 +49,14 @@ function countDirectory(path) {
   try { return readdirSync(path).length; } catch { return null; }
 }
 
+// How long `ps` may take to list this process's threads (RULES.md R2.3).
+const PS_TIMEOUT_MS = 10_000;
+
 function threadCount() {
   const procCount = countDirectory("/proc/self/task");
   if (procCount !== null) return procCount;
   try {
-    return execFileSync("ps", ["-M", "-p", String(process.pid)], { encoding: "utf8" }).trim().split("\n").length - 1;
+    return execFileSync("ps", ["-M", "-p", String(process.pid)], { encoding: "utf8", timeout: PS_TIMEOUT_MS }).trim().split("\n").length - 1;
   } catch {
     return null;
   }

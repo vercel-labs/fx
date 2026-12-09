@@ -4952,6 +4952,24 @@ pub const WorkerRuntime = struct {
         return self.pending_question_shared != null;
     }
 
+    /// The id the next permission request gets, for the control dir's
+    /// handoff across an upgrade relaunch.
+    pub fn nextPermissionRequestId(self: *WorkerRuntime) u64 {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.next_permission_request_id;
+    }
+
+    /// Numbers this process's permission requests from `next` on, as the
+    /// process it relaunched from left off, so a controller's answer for an
+    /// old request can never match a new one. Never moves the count back.
+    pub fn continuePermissionRequestIdsFrom(self: *WorkerRuntime, next: u64) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.next_permission_request_id == 0) return;
+        if (next == 0 or next > self.next_permission_request_id) self.next_permission_request_id = next;
+    }
+
     pub fn pendingQuestionBatchSource(self: *WorkerRuntime) QuestionPromptSource {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -4966,6 +4984,24 @@ fn recoveryContinuationAdmission(
     queued_count: usize,
 ) bool {
     return queued_count == 0 and !processing;
+}
+
+test "permission request ids continue from a relaunched process's count and never move back" {
+    var runtime: WorkerRuntime = .{};
+    try std.testing.expectEqual(@as(u64, 1), runtime.nextPermissionRequestId());
+    runtime.continuePermissionRequestIdsFrom(42);
+    try std.testing.expectEqual(@as(u64, 42), runtime.nextPermissionRequestId());
+    runtime.continuePermissionRequestIdsFrom(7);
+    try std.testing.expectEqual(@as(u64, 42), runtime.nextPermissionRequestId());
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    try std.testing.expectEqual(@as(u64, 42), try runtime.allocatePermissionRequestIdLocked());
+    runtime.worker_mutex.unlock(io_mod.getIo());
+    try std.testing.expectEqual(@as(u64, 43), runtime.nextPermissionRequestId());
+    // An exhausted count, written as 0, stays exhausted.
+    runtime.continuePermissionRequestIdsFrom(0);
+    try std.testing.expectEqual(@as(u64, 0), runtime.nextPermissionRequestId());
+    runtime.continuePermissionRequestIdsFrom(5);
+    try std.testing.expectEqual(@as(u64, 0), runtime.nextPermissionRequestId());
 }
 
 fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime) !void {

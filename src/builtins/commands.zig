@@ -822,7 +822,7 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--control-key-fd <n>",
-        .description = "Inherited file descriptor fx reads the control dir's signing key from once at startup: 64 hex digits",
+        .description = "Inherited Unix socket fd that fx reads the control dir's signing key from once at startup: 64 hex digits",
     },
     .{
         .usage = "--fast, --no-fast",

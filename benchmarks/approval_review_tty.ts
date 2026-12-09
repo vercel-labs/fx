@@ -286,8 +286,11 @@ async function waitForTapeLatency(
   throw new Error(`timed out waiting for tape output ${JSON.stringify(outputNeedle)}`);
 }
 
+// How long `ps` may take to print one process (RULES.md R2.3).
+const PS_TIMEOUT_MS = 10_000;
+
 function resourceSample(pid: number): ResourceSample {
-  const rssRaw = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8" }).trim();
+  const rssRaw = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8", timeout: PS_TIMEOUT_MS }).trim();
   const rss = Number.parseInt(rssRaw, 10);
   // `ps -M` lists threads only on macOS; Linux exposes the count in /proc.
   const threads = process.platform === "linux"
@@ -297,7 +300,7 @@ function resourceSample(pid: number): ResourceSample {
     )
     : Math.max(
       1,
-      execFileSync("ps", ["-M", String(pid)], { encoding: "utf8" }).trimEnd().split("\n").length -
+      execFileSync("ps", ["-M", String(pid)], { encoding: "utf8", timeout: PS_TIMEOUT_MS }).trimEnd().split("\n").length -
         1,
     );
   assert(Number.isSafeInteger(threads) && threads >= 1, `invalid thread count ${threads}`);
