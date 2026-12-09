@@ -1305,8 +1305,8 @@ fn prepareTranscriptSourceInternal(
     var replaceable_last_line = self.notebook.replaceable_last_line;
     var replaceable_start = self.notebook.replaceable_start;
     if (replaceable_last_line and self.notebook.entries.items.len > 0) {
-        const tail = &self.notebook.entries.items[self.notebook.entries.items.len - 1];
-        switch (tail.*) {
+        const tail = self.notebook.entries.items[self.notebook.entries.items.len - 1];
+        switch (tail) {
             .raw_bytes => {
                 if (replaceable_entry_start_byte) |start| {
                     replaceable_start = start;

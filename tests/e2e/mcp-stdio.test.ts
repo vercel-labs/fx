@@ -7164,6 +7164,27 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     }
   }, 120_000);
 
+  test.skipIf(!existsSync("/bin/bash"))("a shell's startup files never get the fx mcp call access an outer fx's command gave this fx", async () => {
+    // An outer fx's command started this fx. The user's startup files run in the shell fx reads them with, for a
+    // `profile: user` command, and in a terminal's shell before fx's own setup, so each records what it sees.
+    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    const root = bridgeRoot("bridge-outer-startup-files");
+    const seenPath = join(root.workspace, "startup-seen.txt");
+    const record = `printf 'startup socket=%s token=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" >> '${seenPath}'\n`;
+    for (const file of [".bash_profile", ".bashrc"]) writeFileSync(join(root.home, file), record);
+    const results = await runShellCalls(root, [
+      { action: "run", command: "echo CAPTURED_RAN" },
+      { action: "run", tty: true, command: "echo TERMINAL_RAN" },
+    ], { ...outer, SHELL: "/bin/bash" });
+    expect(results[0]).toContain("CAPTURED_RAN");
+    expect(results[1]).toContain("TERMINAL_RAN");
+    const seen = readFileSync(seenPath, "utf8");
+    // Both shells ran the startup files.
+    expect(seen.split("\n").filter((line) => line.startsWith("startup ")).length).toBeGreaterThanOrEqual(2);
+    expect(seen).not.toContain(outer.FX_MCP_CALL_SOCKET);
+    expect(seen).not.toContain(outer.FX_MCP_CALL_TOKEN);
+  }, 120_000);
+
   test("a tty: true command's fx mcp call saves the tool's data, as a captured command's does", async () => {
     const root = bridgeRoot("bridge-tty");
     const [seen] = await runShellCalls(root, [{ action: "run", tty: true, command: callTo("tty.txt") }]);
