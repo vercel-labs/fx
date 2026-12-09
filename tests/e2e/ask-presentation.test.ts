@@ -526,6 +526,23 @@ describe("fx ask presentation", () => {
       { value: "https://example.com/v1?a=https://a.com;b=https://user:tok_test_WADV1@b.com/y", shown: "https://example.com/v1?a=[redacted]" },
       { value: "https://example.com/v1?next=https://user:1234&tok_test_WADV2@other.com/x", shown: "https://example.com/v1?next=https://[redacted]@other.com/x" },
       { value: "https://a.com;b=https://user:tok_test_WADV3@b.com/y", shown: "[redacted URL]" },
+      // A host that holds a byte no host name holds, a path that starts with `//` after an empty port or a port, a
+      // `%3B` parameter in a nested path, and a `&` after a numeric password never show their secret (FXC-3553).
+      { value: "https://a.com}https://user:tok_test_BYP1@b.com/y", shown: "[redacted URL]" },
+      { value: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+      { value: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com/p?a=[redacted]" },
+      { value: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+      { value: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+      { value: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+      { value: "http://https://user:tok_test_BYP7@b.com/y", shown: "http://https:/[redacted]" },
+      { value: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "https://a.com-https:/[redacted]" },
+      { value: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "https://[::1]:/[redacted]" },
+      { value: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "https://example.com/p?a=http://https:/[redacted]" },
+      { value: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
+      { value: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "https://example.com/r/https://a.com-https:/[redacted]" },
+      { value: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=https://a.com/x%3Btoken=[redacted]" },
+      { value: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com/p#[redacted]" },
+      { value: "https://a.com:443//user:tok_test_WRP1@b.com/y", shown: "https://a.com:443/[redacted]" },
     ];
     for (const { value, shown } of cases) {
       const root = createRoot();
@@ -541,7 +558,7 @@ describe("fx ask presentation", () => {
       expect(warnings[0], value).toStartWith(`fx ask: warning: FX_GATEWAY_BASE_URL=${shown} is ignored:`);
       expect(result.stderr, value).not.toContain("tok_test_");
     }
-  }, TIMEOUT * 2);
+  }, TIMEOUT * 4);
 
   // A `://` later in a password or a query is no scheme, so no URL reader finds one host and none of the value shows.
   test("a FX_GATEWAY_BASE_URL with no scheme shows no credentials or query before a later ://", async () => {
@@ -3365,6 +3382,23 @@ describe("fx ask web_fetch URLs", () => {
     { id: "fetch_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
     { id: "fetch_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
     { id: "fetch_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: "[redacted URL]" },
+    // A host that holds a byte no host name holds, a path that starts with `//` after an empty port or a port, a
+    // `%3B` parameter in a nested path, and a `&` after a numeric password never show their secret (FXC-3553).
+    { id: "fetch_byp1", url: "https://a.com}https://user:tok_test_BYP1@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp2", url: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_byp3", url: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_byp4", url: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_byp5", url: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_byp6", url: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_byp7", url: "http://https://user:tok_test_BYP7@b.com/y", shown: "http://https:/[redacted]" },
+    { id: "fetch_byp8", url: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "https://a.com-https:/[redacted]" },
+    { id: "fetch_byp9", url: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "https://[::1]:/[redacted]" },
+    { id: "fetch_byp10", url: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "https://example.com/p?a=http://https:/[redacted]" },
+    { id: "fetch_byp11", url: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
+    { id: "fetch_byp12", url: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "https://example.com/r/https://a.com-https:/[redacted]" },
+    { id: "fetch_byp13", url: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=https://a.com/x%3Btoken=[redacted]" },
+    { id: "fetch_byp14", url: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com/p#[redacted]" },
+    { id: "fetch_rp1", url: "https://example.com:443//user:tok_test_RP1@b.com/y", shown: "https://example.com:443/[redacted]" },
   ];
 
   function fetchGateway() {
