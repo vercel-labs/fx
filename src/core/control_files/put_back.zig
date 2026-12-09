@@ -6,6 +6,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const items = @import("items.zig");
 const keys = @import("keys.zig");
 const observe = @import("observe.zig");
@@ -31,8 +32,8 @@ pub const Writers = struct {
     context: ?*anyopaque = null,
     /// Takes the writer lock the owner of `item` holds for every write, or returns null when the item has none.
     lock_fn: ?*const fn (?*anyopaque, std.mem.Allocator, items.Item, []const u8) anyerror!?Lock = null,
-    /// Writes `values` into `~/.fx/settings.json` through the settings store, keeping every other key.
-    put_back_settings_fn: ?*const fn (?*anyopaque, std.mem.Allocator, []const KeyValue) anyerror!void = null,
+    /// Writes `text` as `~/.fx/settings.json` through the settings store.
+    put_back_settings_fn: ?*const fn (?*anyopaque, std.mem.Allocator, []const u8) anyerror!void = null,
 };
 
 pub const Lock = struct {
@@ -179,17 +180,74 @@ pub fn keyValues(arena: std.mem.Allocator, item: items.Item, accepted_bytes: ?[]
     return out.items;
 }
 
-/// Applies `values` to the JSON object in `bytes` (an empty object when null). Returns the new text, owned by `arena`.
+/// The text that puts the guarded keys of `now_bytes`, the file on disk, back to their values in `accepted_bytes`. When
+/// nothing else in the file changed since the accepted version (the two compared as JSON values, the guarded keys put
+/// back), it is `accepted_bytes` itself, so the person's file comes back byte for byte. Otherwise it is `now_bytes` with
+/// only the guarded keys patched (`patchKeyValues`), so a change to any other key stays as it was written. An accepted
+/// file that is not a JSON object comes back whole. error.InvalidControlFile when `now_bytes` is not a JSON object.
+/// Memory belongs to `arena`.
+pub fn restoredText(arena: std.mem.Allocator, item: items.Item, accepted_bytes: []const u8, now_bytes: []const u8) ![]const u8 {
+    const accepted = parseObject(arena, accepted_bytes) catch |err| switch (err) {
+        error.InvalidControlFile => return accepted_bytes,
+        else => return err,
+    };
+    const values = try keyValues(arena, item, accepted_bytes, now_bytes);
+    var restored = try parseObject(arena, now_bytes);
+    try applyToValue(arena, &restored, values);
+    if (try sameValue(arena, restored, accepted)) return accepted_bytes;
+    return patchKeyValues(arena, now_bytes, accepted_bytes, values);
+}
+
+/// `text`, a JSON object, with `values` written into it in place: a value's text span replaced, a member removed with
+/// its comma, or a member added after the last one in the object's own spacing. Every other byte stays: key order,
+/// spacing, and the other values. A value set takes its text from `accepted_text` when that file has the key, else its
+/// canonical form. A removal creates nothing, and drops the workspace entry or the `workspaces` object it empties when
+/// its `drop_empty_*` says so. error.InvalidControlFile when `text` is not a JSON object, or when it cannot be patched
+/// to exactly what the values say, as with a key written twice; the caller then writes the accepted file whole.
+/// Memory belongs to `arena`.
+pub fn patchKeyValues(arena: std.mem.Allocator, text: []const u8, accepted_text: ?[]const u8, values: []const KeyValue) ![]const u8 {
+    var expected = try parseObject(arena, text);
+    try applyToValue(arena, &expected, values);
+    var out = text;
+    for (values) |value| out = try patchOne(arena, out, accepted_text, value);
+    const patched = try parseObject(arena, out);
+    if (!try sameValue(arena, patched, expected)) return error.InvalidControlFile;
+    return out;
+}
+
+/// Applies `values` to the JSON object in `bytes` (an empty object when null), for what loaders read; it is never
+/// written to disk, where `restoredText` keeps the person's text. Returns the new text, owned by `arena`.
 pub fn applyKeyValues(arena: std.mem.Allocator, bytes: ?[]const u8, values: []const KeyValue) ![]const u8 {
-    var root: std.json.Value = if (bytes) |text|
-        std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return error.InvalidControlFile
-    else
-        .{ .object = .empty };
+    var root: std.json.Value = if (bytes) |text| try parseObject(arena, text) else .{ .object = .empty };
+    try applyToValue(arena, &root, values);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(root, .{ .whitespace = .indent_2 }, &out.writer);
+    try out.writer.writeByte('\n');
+    return out.written();
+}
+
+fn parseObject(arena: std.mem.Allocator, text: []const u8) !std.json.Value {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidControlFile,
+    };
     if (root != .object) return error.InvalidControlFile;
+    return root;
+}
+
+fn sameValue(arena: std.mem.Allocator, a: std.json.Value, b: std.json.Value) !bool {
+    return std.mem.eql(u8, try keys.canonical(arena, a), try keys.canonical(arena, b));
+}
+
+/// Applies `values` to the JSON object `root`, as `patchKeyValues` does to its text.
+fn applyToValue(arena: std.mem.Allocator, root: *std.json.Value, values: []const KeyValue) !void {
     for (values) |value| {
         if (value.value) |json| {
             const scope = if (value.workspace) |workspace| try workspaceObject(arena, &root.object, workspace) else &root.object;
-            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidControlFile,
+            };
             try scope.put(arena, value.key, parsed);
             continue;
         }
@@ -206,10 +264,6 @@ pub fn applyKeyValues(arena: std.mem.Allocator, bytes: ?[]const u8, values: []co
         if (scope.object.count() == 0 and value.drop_empty_workspace) _ = workspaces.object.orderedRemove(workspace);
         if (workspaces.object.count() == 0 and value.drop_empty_workspaces) _ = root.object.orderedRemove("workspaces");
     }
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(root, .{ .whitespace = .indent_2 }, &out.writer);
-    try out.writer.writeByte('\n');
-    return out.written();
 }
 
 fn workspaceObject(arena: std.mem.Allocator, root: *std.json.ObjectMap, workspace: []const u8) !*std.json.ObjectMap {
@@ -220,39 +274,338 @@ fn workspaceObject(arena: std.mem.Allocator, root: *std.json.ObjectMap, workspac
     return &scope.value_ptr.object;
 }
 
+/// Writes one value into `text`. Each step scans the text again, so every offset it uses is the current text's.
+fn patchOne(arena: std.mem.Allocator, text: []const u8, accepted_text: ?[]const u8, value: KeyValue) ![]const u8 {
+    const root = try scanRoot(arena, text);
+    if (value.value) |canonical_json| {
+        const json = acceptedSpan(arena, accepted_text, value.workspace, value.key) orelse canonical_json;
+        const workspace = value.workspace orelse return setMember(arena, text, root, value.key, json);
+        const entry_json = try objectText(arena, value.key, json);
+        const workspaces_at = try findMember(root, "workspaces") orelse
+            return insertMember(arena, text, root, "workspaces", try objectText(arena, workspace, entry_json));
+        const workspaces = try objectAt(arena, text, root.members[workspaces_at]) orelse
+            return setMember(arena, text, root, "workspaces", try objectText(arena, workspace, entry_json));
+        const entry_at = try findMember(workspaces, workspace) orelse return insertMember(arena, text, workspaces, workspace, entry_json);
+        const entry = try objectAt(arena, text, workspaces.members[entry_at]) orelse return setMember(arena, text, workspaces, workspace, entry_json);
+        return setMember(arena, text, entry, value.key, json);
+    }
+    const workspace = value.workspace orelse {
+        const at = try findMember(root, value.key) orelse return text;
+        return removeMember(arena, text, root, at);
+    };
+    const workspaces_at = try findMember(root, "workspaces") orelse return text;
+    const workspaces = try objectAt(arena, text, root.members[workspaces_at]) orelse return text;
+    const entry_at = try findMember(workspaces, workspace) orelse return text;
+    const entry = try objectAt(arena, text, workspaces.members[entry_at]) orelse return text;
+    const key_at = try findMember(entry, value.key) orelse return text;
+    var out = try removeMember(arena, text, entry, key_at);
+    if (entry.members.len > 1 or !value.drop_empty_workspace) return out;
+    // Removing members keeps the order of the others, so the indexes found above still name them.
+    const root_after = try scanRoot(arena, out);
+    const workspaces_after = try objectAt(arena, out, root_after.members[workspaces_at]) orelse return error.InvalidControlFile;
+    out = try removeMember(arena, out, workspaces_after, entry_at);
+    if (workspaces_after.members.len > 1 or !value.drop_empty_workspaces) return out;
+    return removeMember(arena, out, try scanRoot(arena, out), workspaces_at);
+}
+
+/// The text of `key`'s value in `accepted_text`, at the top level or in `workspaces[workspace]`, or null.
+fn acceptedSpan(arena: std.mem.Allocator, accepted_text: ?[]const u8, workspace: ?[]const u8, key: []const u8) ?[]const u8 {
+    const text = accepted_text orelse return null;
+    var scope = scanRoot(arena, text) catch return null;
+    if (workspace) |name| {
+        const workspaces_at = (findMember(scope, "workspaces") catch return null) orelse return null;
+        const workspaces = (objectAt(arena, text, scope.members[workspaces_at]) catch return null) orelse return null;
+        const entry_at = (findMember(workspaces, name) catch return null) orelse return null;
+        scope = (objectAt(arena, text, workspaces.members[entry_at]) catch return null) orelse return null;
+    }
+    const at = (findMember(scope, key) catch return null) orelse return null;
+    return text[scope.members[at].value_start..scope.members[at].value_end];
+}
+
+/// One member of a JSON object in a text: offsets into that text.
+const Member = struct {
+    /// The key, decoded.
+    name: []const u8,
+    /// The key's opening quote.
+    key_start: usize,
+    /// One past the key's closing quote.
+    key_end: usize,
+    value_start: usize,
+    value_end: usize,
+};
+
+const Object = struct {
+    /// The `{`.
+    open: usize,
+    /// The `}`.
+    close: usize,
+    members: []const Member,
+};
+
+fn scanRoot(arena: std.mem.Allocator, text: []const u8) !Object {
+    return scanObject(arena, text, skipSpace(text, 0));
+}
+
+/// The object that `member`'s value is, or null when the value is not an object.
+fn objectAt(arena: std.mem.Allocator, text: []const u8, member: Member) !?Object {
+    if (text[member.value_start] != '{') return null;
+    return try scanObject(arena, text, member.value_start);
+}
+
+/// The members of the object whose `{` is at `open`. Nested values are skipped, not read.
+fn scanObject(arena: std.mem.Allocator, text: []const u8, open: usize) !Object {
+    if (open >= text.len or text[open] != '{') return error.InvalidControlFile;
+    var members: std.ArrayList(Member) = .empty;
+    var at = skipSpace(text, open + 1);
+    if (at < text.len and text[at] == '}') return .{ .open = open, .close = at, .members = &.{} };
+    while (true) {
+        if (at >= text.len or text[at] != '"') return error.InvalidControlFile;
+        const key_end = try skipString(text, at);
+        const name = switch (std.json.parseFromSliceLeaky(std.json.Value, arena, text[at..key_end], .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidControlFile,
+        }) {
+            .string => |decoded| decoded,
+            else => return error.InvalidControlFile,
+        };
+        var value_start = skipSpace(text, key_end);
+        if (value_start >= text.len or text[value_start] != ':') return error.InvalidControlFile;
+        value_start = skipSpace(text, value_start + 1);
+        const value_end = try skipValue(text, value_start);
+        try members.append(arena, .{ .name = name, .key_start = at, .key_end = key_end, .value_start = value_start, .value_end = value_end });
+        at = skipSpace(text, value_end);
+        if (at >= text.len) return error.InvalidControlFile;
+        switch (text[at]) {
+            ',' => at = skipSpace(text, at + 1),
+            '}' => return .{ .open = open, .close = at, .members = members.items },
+            else => return error.InvalidControlFile,
+        }
+    }
+}
+
+/// The index of the member named `name`. A key written twice cannot be patched to one meaning.
+fn findMember(object: Object, name: []const u8) !?usize {
+    var found: ?usize = null;
+    for (object.members, 0..) |member, index| {
+        if (!std.mem.eql(u8, member.name, name)) continue;
+        if (found != null) return error.InvalidControlFile;
+        found = index;
+    }
+    return found;
+}
+
+fn skipSpace(text: []const u8, from: usize) usize {
+    var at = from;
+    while (at < text.len and std.mem.findScalar(u8, " \t\r\n", text[at]) != null) at += 1;
+    return at;
+}
+
+/// One past the closing quote of the string that starts at `start`.
+fn skipString(text: []const u8, start: usize) !usize {
+    var at = start + 1;
+    while (at < text.len) : (at += 1) {
+        switch (text[at]) {
+            '\\' => at += 1,
+            '"' => return at + 1,
+            else => {},
+        }
+    }
+    return error.InvalidControlFile;
+}
+
+/// One past the value that starts at `start`. Objects and arrays are walked with a depth count, not recursion, so a
+/// deeply nested value cannot run out of stack.
+fn skipValue(text: []const u8, start: usize) !usize {
+    if (start >= text.len) return error.InvalidControlFile;
+    switch (text[start]) {
+        '"' => return skipString(text, start),
+        '{', '[' => {
+            var depth: usize = 0;
+            var at = start;
+            while (at < text.len) {
+                switch (text[at]) {
+                    '"' => {
+                        at = try skipString(text, at);
+                        continue;
+                    },
+                    '{', '[' => depth += 1,
+                    '}', ']' => {
+                        depth -= 1;
+                        if (depth == 0) return at + 1;
+                    },
+                    else => {},
+                }
+                at += 1;
+            }
+            return error.InvalidControlFile;
+        },
+        else => {
+            var at = start;
+            while (at < text.len and std.mem.findScalar(u8, ",}] \t\r\n", text[at]) == null) at += 1;
+            if (at == start) return error.InvalidControlFile;
+            return at;
+        },
+    }
+}
+
+fn setMember(arena: std.mem.Allocator, text: []const u8, object: Object, key: []const u8, json: []const u8) ![]const u8 {
+    const at = try findMember(object, key) orelse return insertMember(arena, text, object, key, json);
+    const member = object.members[at];
+    return splice(arena, text, member.value_start, member.value_end, &.{json});
+}
+
+/// Adds `"key": json` after the object's last member, with the spacing before its first key and after that key's
+/// name; in an empty object, on its own line when the file has lines.
+fn insertMember(arena: std.mem.Allocator, text: []const u8, object: Object, key: []const u8, json: []const u8) ![]const u8 {
+    const name = try jsonString(arena, key);
+    if (object.members.len > 0) {
+        const first = object.members[0];
+        const last = object.members[object.members.len - 1];
+        const lead = text[object.open + 1 .. first.key_start];
+        const colon = text[first.key_end..first.value_start];
+        return splice(arena, text, last.value_end, last.value_end, &.{ ",", lead, name, colon, json });
+    }
+    if (std.mem.findScalar(u8, text, '\n') == null) return splice(arena, text, object.open + 1, object.close, &.{ name, ":", json });
+    const line_start = if (std.mem.findScalarLast(u8, text[0..object.open], '\n')) |newline| newline + 1 else 0;
+    const indent = text[line_start .. line_start + (skipSpace(text[0..object.open], line_start) - line_start)];
+    return splice(arena, text, object.open + 1, object.close, &.{ "\n", indent, "  ", name, ": ", json, "\n", indent });
+}
+
+/// Removes member `at` with its comma, and the spacing that came before the next member; the last member of an
+/// object takes the whole inside with it.
+fn removeMember(arena: std.mem.Allocator, text: []const u8, object: Object, at: usize) ![]const u8 {
+    const members = object.members;
+    if (members.len == 1) return splice(arena, text, object.open + 1, object.close, &.{});
+    if (at + 1 < members.len) return splice(arena, text, members[at].key_start, members[at + 1].key_start, &.{});
+    return splice(arena, text, members[at - 1].value_end, members[at].value_end, &.{});
+}
+
+fn splice(arena: std.mem.Allocator, text: []const u8, start: usize, end: usize, parts: []const []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, text[0..start]);
+    for (parts) |part| try out.appendSlice(arena, part);
+    try out.appendSlice(arena, text[end..]);
+    return out.items;
+}
+
+fn objectText(arena: std.mem.Allocator, key: []const u8, json: []const u8) ![]const u8 {
+    return arena.print("{{{s}:{s}}}", .{ try jsonString(arena, key), json });
+}
+
+fn jsonString(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
+    return out.written();
+}
+
 test "guarded keys go back to their accepted values and the person's other keys stay" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const accepted = "{\"theme\":\"dark\",\"permission_mode\":\"auto\"}";
     const now = "{\"theme\":\"light\",\"permission_mode\":\"full-access\",\"experimental\":{\"hooks\":true},\"workspaces\":{\"/w\":{\"enabledMcpjsonServers\":[\"x\"],\"max_agent_steps\":4}}}";
-    const values = try keyValues(arena, .settings, accepted, now);
-    const text = try applyKeyValues(arena, now, values);
-    const back = try keys.extract(arena, .settings, text);
-    const accepted_entries = (try keys.extract(arena, .settings, accepted)).entries;
-    try std.testing.expect(keys.sameEntries(accepted_entries, back.entries));
-    try std.testing.expect(std.mem.find(u8, text, "\"light\"") != null);
-    try std.testing.expect(std.mem.find(u8, text, "max_agent_steps") != null);
+    const text = try restoredText(arena, .settings, accepted, now);
+    try std.testing.expectEqualStrings("{\"theme\":\"light\",\"permission_mode\":\"auto\",\"workspaces\":{\"/w\":{\"max_agent_steps\":4}}}", text);
+    // Only guarded keys changed: the accepted bytes come back as they were.
+    try std.testing.expectEqualStrings(accepted, try restoredText(arena, .settings, accepted, "{\n  \"permission_mode\": \"full-access\",\n  \"theme\": \"dark\"\n}\n"));
 }
 
 test "a put-back leaves the person's file as it was: a workspace entry it emptied goes, one the person had stays" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // The agent's `fx mcp approve docs` adds the workspace's first guarded key.
-    const approved = "{\"theme\":\"dark\",\"workspaces\":{\"/w\":{\"enabledMcpjsonServers\":[\"docs\"]}}}";
-    const back = try applyKeyValues(arena, approved, try keyValues(arena, .settings, "{\"theme\":\"dark\"}", approved));
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, back, .{});
-    try std.testing.expect(parsed.object.get("workspaces") == null);
-    try std.testing.expectEqualStrings("dark", parsed.object.get("theme").?.string);
+    // The agent's `fx mcp approve docs` adds the workspace's first guarded key, and it changed the theme too.
+    const approved = "{\"theme\":\"light\",\n \"workspaces\": {\"/w\": {\"enabledMcpjsonServers\": [\"docs\"]}}}";
+    const values = try keyValues(arena, .settings, "{\"theme\":\"dark\"}", approved);
+    try std.testing.expect(values[0].drop_empty_workspace and values[0].drop_empty_workspaces);
+    try std.testing.expectEqualStrings("{\"theme\":\"light\"}", try patchKeyValues(arena, approved, null, values));
 
     // The person's file had the workspace entry, empty, and another workspace's key: both stay.
-    const accepted = "{\"workspaces\":{\"/w\":{},\"/v\":{\"max_agent_steps\":3}}}";
-    const changed = "{\"workspaces\":{\"/w\":{\"enabledMcpjsonServers\":[\"docs\"]},\"/v\":{\"max_agent_steps\":3}}}";
-    const kept = try applyKeyValues(arena, changed, try keyValues(arena, .settings, accepted, changed));
-    const workspaces = (try std.json.parseFromSliceLeaky(std.json.Value, arena, kept, .{})).object.get("workspaces").?.object;
-    try std.testing.expectEqual(@as(usize, 0), workspaces.get("/w").?.object.count());
-    try std.testing.expect(workspaces.get("/v") != null);
+    const accepted = "{\"workspaces\":{\"/w\":{},\"/v\":{\"max_agent_steps\":3}},\"theme\":\"dark\"}";
+    const changed = "{\"workspaces\":{\"/w\":{\"enabledMcpjsonServers\":[\"docs\"]},\"/v\":{\"max_agent_steps\":3}},\"theme\":\"light\"}";
+    try std.testing.expectEqualStrings(
+        "{\"workspaces\":{\"/w\":{},\"/v\":{\"max_agent_steps\":3}},\"theme\":\"light\"}",
+        try patchKeyValues(arena, changed, accepted, try keyValues(arena, .settings, accepted, changed)),
+    );
+
+    // The entry goes, but `workspaces` stays: the accepted file had it, with another entry.
+    const two = "{\"workspaces\":{\"/v\":{\"max_agent_steps\":3},\"/w\":{\"permission_mode\":\"full-access\"}},\"theme\":\"light\"}";
+    try std.testing.expectEqualStrings(
+        "{\"workspaces\":{\"/v\":{\"max_agent_steps\":3}},\"theme\":\"light\"}",
+        try patchKeyValues(arena, two, null, try keyValues(arena, .settings, "{\"workspaces\":{\"/v\":{\"max_agent_steps\":3}}}", two)),
+    );
+}
+
+test "the patcher writes nested workspace keys in place, keeps the file's spacing, and reads escaped strings" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const workspace = "/Users/example/a \"q\" \\ b";
+    const now =
+        \\{
+        \\  "theme": "it said \"dark\" \\ \u0021",
+        \\  "workspaces": {
+        \\    "/Users/example/a \"q\" \\ b": {
+        \\      "permission_mode": "full-access",
+        \\      "note": "} , {"
+        \\    }
+        \\  }
+        \\}
+        \\
+    ;
+    const values = [_]KeyValue{
+        .{ .workspace = workspace, .key = "permission_mode", .value = "\"auto\"" },
+        .{ .workspace = workspace, .key = "max_agent_steps", .value = "3" },
+        .{ .workspace = "/new", .key = "experimental", .value = "{\"hooks\":false}" },
+        .{ .workspace = null, .key = "provider", .value = "\"gateway\"" },
+    };
+    try std.testing.expectEqualStrings(
+        \\{
+        \\  "theme": "it said \"dark\" \\ \u0021",
+        \\  "workspaces": {
+        \\    "/Users/example/a \"q\" \\ b": {
+        \\      "permission_mode": "auto",
+        \\      "note": "} , {",
+        \\      "max_agent_steps": 3
+        \\    },
+        \\    "/new": {"experimental":{"hooks":false}}
+        \\  },
+        \\  "provider": "gateway"
+        \\}
+        \\
+    , try patchKeyValues(arena, now, null, &values));
+
+    // A key added to an empty object gets its own line in a file with lines, at the object's indent.
+    try std.testing.expectEqualStrings(
+        "{\n  \"workspaces\": {\n    \"/w\": {\n      \"permission_mode\": \"auto\"\n    }\n  }\n}",
+        try patchKeyValues(arena, "{\n  \"workspaces\": {\n    \"/w\": {}\n  }\n}", null, &.{.{ .workspace = "/w", .key = "permission_mode", .value = "\"auto\"" }}),
+    );
+    // A value set takes the accepted file's own text for it.
+    try std.testing.expectEqualStrings(
+        "{\"experimental\": { \"hooks\" : false },\"theme\":\"light\"}",
+        try patchKeyValues(arena, "{\"experimental\": {\"hooks\":true},\"theme\":\"light\"}", "{\"experimental\": { \"hooks\" : false }}", &.{.{ .workspace = null, .key = "experimental", .value = "{\"hooks\":false}" }}),
+    );
+    // Removing the first, a middle, and the last member keeps the commas right.
+    try std.testing.expectEqualStrings(
+        "{ \"b\": 2 }",
+        try patchKeyValues(arena, "{ \"permission_mode\": \"yolo\", \"b\": 2, \"provider\": \"x\" }", null, &.{
+            .{ .workspace = null, .key = "permission_mode", .value = null },
+            .{ .workspace = null, .key = "provider", .value = null },
+        }),
+    );
+}
+
+test "a file the patcher cannot read or give one meaning is refused, so the caller writes the accepted file whole" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const values = [_]KeyValue{.{ .workspace = null, .key = "permission_mode", .value = "\"auto\"" }};
+    for ([_][]const u8{ "{\"permission_mode\":\"full-acc", "not json", "[1,2]", "", "{\"permission_mode\":\"yolo\",\"permission_mode\":\"ask\"}" }) |text| {
+        try std.testing.expectError(error.InvalidControlFile, patchKeyValues(arena, text, null, &values));
+    }
+    try std.testing.expectError(error.InvalidControlFile, restoredText(arena, .settings, "{}", "{\"permission_mode\":"));
+    // An accepted file that is not JSON comes back whole.
+    try std.testing.expectEqualStrings("not json", try restoredText(arena, .settings, "not json", "{\"permission_mode\":\"yolo\"}"));
 }
 
 test "past the cap the held folder keeps the newest copies, in the order fx made them" {

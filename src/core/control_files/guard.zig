@@ -944,25 +944,22 @@ pub const Guard = struct {
             try put_back.writeWhole(self.gpa, path, accepted_bytes);
             return held_copy;
         }
-        const values = try put_back.keyValues(arena, item, accepted_bytes, now_bytes);
-        if (item == .settings) {
-            if (self.config.writers.put_back_settings_fn) |write| {
-                write(self.config.writers.context, self.gpa, values) catch |err| {
-                    if (err != error.InvalidControlFile) return err;
-                    try self.putBackWhole(item, path, accepted_bytes);
-                };
-                return held_copy;
-            }
-        }
-        // `~/.claude/settings.json` has no writer in fx: write it in place, keeping its mode.
-        const merged = put_back.applyKeyValues(arena, now_bytes, values) catch |err| switch (err) {
+        // The person's own text comes back: their bytes, or the disk's text with only the guarded keys patched.
+        const restored = put_back.restoredText(arena, item, accepted_bytes.?, now_bytes.?) catch |err| switch (err) {
             error.InvalidControlFile => {
                 try self.putBackWhole(item, path, accepted_bytes);
                 return held_copy;
             },
             else => return err,
         };
-        try io_mod.writeFileAtomic(self.gpa, path, merged);
+        if (item == .settings) {
+            if (self.config.writers.put_back_settings_fn) |write| {
+                try write(self.config.writers.context, self.gpa, restored);
+                return held_copy;
+            }
+        }
+        // `~/.claude/settings.json` has no writer in fx: write it in place, keeping its mode.
+        try io_mod.writeFileAtomic(self.gpa, path, restored);
         return held_copy;
     }
 

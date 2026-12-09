@@ -32,8 +32,6 @@ pub const AcceptedBytes = guard_mod.AcceptedBytes;
 pub const Written = guard_mod.Written;
 pub const Writers = put_back.Writers;
 pub const Lock = put_back.Lock;
-pub const KeyValue = put_back.KeyValue;
-pub const applyKeyValues = put_back.applyKeyValues;
 pub const guarded_settings_keys = items.guarded_settings_keys;
 /// The tool name of a control-file question, as the permission prompt shows it.
 pub const question_tool_name = "control_file";

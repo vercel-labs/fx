@@ -595,10 +595,10 @@ pub const Store = struct {
         };
     }
 
-    /// Writes the guarded keys in `values` back into settings.json for the control-file guard, under the store's
-    /// lock, keeping every other key. It skips the commit path on purpose: that path tells the guard a person's step
-    /// wrote the file, and this write is the guard's own put-back.
-    pub fn putBackGuardedKeys(self: *Store, alloc: Allocator, values: []const control_files.KeyValue) !void {
+    /// Writes `candidate`, the guard's put-back of the guarded keys, as settings.json, under the store's lock. It skips
+    /// the commit path on purpose: that path tells the guard a person's step wrote the file, and this write is the
+    /// guard's own put-back.
+    pub fn putBackGuardedKeys(self: *Store, alloc: Allocator, candidate: []const u8) !void {
         if (self.mode != .writable or self.durable_home == null) return error.SettingsStoreUnavailable;
         var lock = io_mod.acquireTimedAdvisoryLock(&self.durable_home.?, "settings.lock", lock_deadline_ms) catch |err| switch (err) {
             error.LockBusy => return error.SettingsLockBusy,
@@ -613,13 +613,10 @@ pub const Store = struct {
             .oversized => return error.SettingsPrimaryTooLarge,
             .bytes => |bytes| bytes,
         };
-        var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
-        const candidate = try control_files.applyKeyValues(arena_state.allocator(), existing, values);
         if (candidate.len > max_settings_bytes) return error.SettingsTooLarge;
         if (existing) |bytes| self.createBackupBestEffort(alloc, bytes);
         try io_mod.durableReplaceVerifiedWithOps(alloc, &self.durable_home.?, "settings.json", candidate, .{});
-        debug_trace.logf("config", "settings operation=control_file_put_back keys={d} outcome=committed", .{values.len});
+        debug_trace.logf("config", "settings operation=control_file_put_back bytes={d} outcome=committed", .{candidate.len});
     }
 
     fn applyMutationImpl(
