@@ -2474,8 +2474,9 @@ test "model picker effort completion labels survive capability resolution" {
 }
 
 /// Applies one edit the person can make to the composer, through the same
-/// composer state the keys use, with text from `pieces`.
-fn applyRandomComposerEditForTest(app: *ModelPickerCompletionTestApp, random: std.Random, pieces: []const []const u8) !void {
+/// composer state the keys use, with text from `pieces`. `app` holds an
+/// `alloc` and an `input_runtime`.
+pub fn applyRandomComposerEditForTest(app: anytype, random: std.Random, pieces: []const []const u8) !void {
     const alloc = app.alloc;
     const input = &app.input_runtime;
     const piece = pieces[random.uintLessThan(usize, pieces.len)];
