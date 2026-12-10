@@ -2913,6 +2913,42 @@ fn maskToolText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return text_utils.maskSecretsCutShort(arena, try text_utils.maskSecretTailsAfterBreaks(arena, text));
 }
 
+test "trace tool arguments mask netrc and password fields in double and single shell quotes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_][]const u8{
+        "{\"command\":\"echo \\\"machine h.example login alice password N3trcPassw0rd\\\" >> ~/.netrc\"}",
+        "{\"command\":\"echo 'machine h.example login alice password N3trcPassw0rd' >> ~/.netrc\"}",
+        "{\"command\":\"printf \\\"password: N3trcPassw0rd\\\" | app\"}",
+        "{\"command\":\"printf 'password: N3trcPassw0rd' | app\"}",
+        \\{"command":"curl -H \"Cookie: sid=\\\"N3trcPassw0rd\\\"\" https://example.com"}
+        ,
+    };
+    for (args) |arg| {
+        const masked = try maskToolText(arena, arg);
+        try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+    }
+}
+
+test "trace tool arguments mask an escaped password that the argument cut leaves without its closing quote" {
+    const max_args_len = @import("../workspace/tool_call_metrics.zig").max_args_len;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const secret = "N3trcPassw0rdOpaque";
+    const head = "{\"command\":\"";
+    const flag = "psql --password \\\"";
+    const filler = try arena.alloc(u8, max_args_len - head.len - flag.len - secret.len);
+    @memset(filler, ' ');
+    const args = try std.mem.concat(arena, u8, &.{ head, filler, flag, secret, "\\\" -h db\"}" });
+    var call: diagnostics.ToolCallMetric = .{};
+    call.setArgs(args);
+    try std.testing.expect(std.mem.endsWith(u8, call.args(), secret));
+    const masked = try maskToolText(arena, call.args());
+    try std.testing.expect(std.mem.find(u8, masked, secret) == null);
+}
+
 fn writeToolResultPreview(r: *Records, body: []const u8, total_bytes: u32) !void {
     if (total_bytes == 0) return;
     const masked = try maskToolText(r.arena, std.mem.trim(u8, body, " \t\r\n"));
@@ -3152,8 +3188,9 @@ noinline fn writeGitLines(r: *Records, name: []const u8, text: ?[]const u8, max_
     }
 }
 
-/// The settings under `home`, the home the snapshot took on the terminal's thread: the job's thread reads no
-/// environment.
+/// The settings under `home`, the home the snapshot took on the terminal's thread, so the job's thread does not
+/// look up `HOME`. The `FX_*` overrides it lists come from `io_mod.getenv`, which reads the environment fx started
+/// with; fx sets that before any thread starts, and no thread changes it.
 fn writeSettings(r: *Records, home: ?[]const u8, workspace_root: []const u8) !void {
     var paths = config_runtime.discoverPathsFromHome(r.arena, home, workspace_root) catch |err| {
         return r.writeRecord("settings", .{ .@"error" = @errorName(err) });
@@ -9744,8 +9781,17 @@ test "a partial trace is stale only between 1970 and the cutoff, for any time th
     try std.testing.expect(partialTraceIsStale(std.math.maxInt(i64), std.math.maxInt(i64)));
 }
 
-fn writeTraceInTask(alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) anyerror!WrittenTrace {
-    return writeTraceIn(alloc, dir, contents);
+/// Waits for the test's cancel, then writes the trace with the cancel still pending, as a job's write that
+/// shutdown cancelled before it began (R7.3).
+fn writeTraceInTask(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) anyerror!WrittenTrace {
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            return writeTraceIn(alloc, dir, contents);
+        },
+    };
+    unreachable; // nothing sets `never_set`
 }
 
 test "a trace write that shutdown cancels before it starts writes no partial trace" {
@@ -9757,8 +9803,8 @@ test "a trace write that shutdown cancels before it starts writes no partial tra
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
 
-    var task = try io.concurrent(writeTraceInTask, .{ alloc, dir, "{\"type\":\"end\",\"records\":0}\n" });
-    // A task that has not started yet meets the cancel at its first wait: the scan for stale partial traces.
+    var task = try io.concurrent(writeTraceInTask, .{ io, alloc, dir, "{\"type\":\"end\",\"records\":0}\n" });
+    // The write begins with the cancel pending and meets it at its first wait: the scan for stale partial traces.
     if (task.cancel(io)) |written| {
         var left = written;
         discardTrace(&left);
