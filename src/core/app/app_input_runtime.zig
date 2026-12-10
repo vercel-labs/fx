@@ -3885,11 +3885,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Another draft is in the composer: the agent's on screen after a
-        /// switch, or the one the agent list gives back. A `$` list open
-        /// for the text before it closes, because its range is in that text,
-        /// and this draft's own `$` word at the cursor opens its list, unless
-        /// Esc or a recall hid it for this draft or a menu searches with the
-        /// composer. A `/skills` list is left to its own close.
+        /// switch, the one the agent list gives back, or a draft that
+        /// restored prompts joined. A `$` list open for the text before it
+        /// closes, because its range is in that text, and this draft's own
+        /// `$` word at the cursor opens its list, unless Esc or a recall hid
+        /// it for this draft or a menu searches with the composer. A
+        /// `/skills` list is left to its own close.
         pub fn syncSkillListToDraft(app: *App) void {
             if (comptime !@hasField(App, "skills")) return;
             if (app.skills.menu.active) {
