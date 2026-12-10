@@ -12269,3 +12269,70 @@ test.skipIf(!tmuxAvailable())("a provider-run search after a refused call of the
     : [];
   expect(stored.filter((entry) => readFileSync(join(entry.parentPath, entry.name), "utf8").includes("r".repeat(1024)))).toEqual([]);
 }, 60_000);
+
+// A call sent again with an earlier turn's id, tool, and arguments takes that
+// id back, so a provider-run search with the same id makes the reply hold it
+// twice, and fx refuses the reply whole. A search later in that reply must not
+// end early: it would read as done, and its large result would be stored,
+// before fx refuses the reply (FXC-3544).
+test.skipIf(!tmuxAvailable())("a provider-run search after a call sent again under a taken id never ends early", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-sent-again-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(workspace, "a.txt"), "first read\n");
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const encoder = new TextEncoder();
+  const frame = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  let replies = 0;
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Sent again title");
+    replies += 1;
+    if (replies === 1) return fakeGatewayToolCall("dup_call", "read_file", { path: "a.txt" });
+    if (replies === 2) return fakeGatewayFinalText("TURN_ONE_DONE");
+    return new Response(new ReadableStream({
+      async start(controller) {
+        controller.enqueue(frame({ type: "tool-call", toolCallId: "dup_call", toolName: "read_file", input: { path: "a.txt" } }));
+        controller.enqueue(frame({ type: "tool-call", toolCallId: "dup_call", toolName: "exa_search", input: { query: "COLLIDING_QUERY" }, providerExecuted: true }));
+        const id = "c3", input = { query: "LATER_QUERY" };
+        controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
+        controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
+        controller.enqueue(frame({ type: "tool-input-end", id }));
+        controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
+        controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: "big", text: "s".repeat(70 * 1024) }] } }));
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_SENT_AGAIN\n" }));
+        await released;
+        controller.enqueue(frame({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } }));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 100, height: 24, isolated: true,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-provider-search", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+    },
+  });
+  try {
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("read the file");
+    await session.waitForReplyAndTurnEnd("TURN_ONE_DONE", TIMEOUT);
+    await session.sendText("read it again and search");
+    await session.waitForText("HELD_AFTER_SENT_AGAIN", TIMEOUT);
+    expect(await session.captureFullScrollback()).not.toContain("Searched the web");
+  } finally {
+    release();
+  }
+  await session.waitForText("Request failed", TIMEOUT);
+  expect(await session.captureFullScrollback()).not.toContain("Searched the web");
+  const sessionsRoot = join(home, ".fx", "sessions", "v2");
+  const stored = existsSync(sessionsRoot)
+    ? readdirSync(sessionsRoot, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile() && entry.parentPath.endsWith("blobs"))
+    : [];
+  expect(stored.filter((entry) => readFileSync(join(entry.parentPath, entry.name), "utf8").includes("s".repeat(1024)))).toEqual([]);
+}, 60_000);
