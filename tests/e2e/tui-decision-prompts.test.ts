@@ -3176,6 +3176,26 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
+    "the answer cursor shows on the first letter after a pasted leading C1 control",
+    async () => {
+      const ctx = await openQuestionPrompt("question control cursor");
+      await ctx.session.sendLiteralText("3");
+      await ctx.session.pasteText("\u0085hello");
+      await waitForQuestionPane(ctx.session, "question answer pasted", (value) =>
+        hasQuestionSelection(value, 3, "hello"),
+      );
+      await ctx.session.sendHexBytes(["01"]);
+      await waitForQuestionPane(ctx.session, "question cursor on the first letter", (value) =>
+        /\x1b\[[0-9;]*7mh/.test(value),
+      );
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("question control cursor handled", TIMEOUT);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "question freeform supports focused editor shortcut alias parity",
     async () => {
       const ctx = await openQuestionPrompt("question shortcut alias parity");
