@@ -16356,6 +16356,51 @@ test "an auth picker that opens on its own leaves every menu it closes clean, an
     }
 }
 
+test "the sign-in picker over the agent list takes Enter, Esc, and the arrows, and the list stays under it" {
+    const alloc = std.testing.allocator;
+    const Key = enum { enter, escape, down };
+    for (std.enums.values(Key)) |key| {
+        errdefer std.debug.print("key={t}\n", .{key});
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer app.auth.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        app.rebindAfterInit(&app.main_agent);
+        const listed = try addTestChildAgent(&app, "listed-id");
+        listed.name = try alloc.dupe(u8, "listed");
+        try app.openAgentsMenu();
+        // The picker opens on its own and keeps the list, which sets its own
+        // draft aside (`composer_menu.own_draft_menus`); the footer draws the
+        // picker over it.
+        app.auth.openPicker(alloc);
+        try std.testing.expect(app.instances.agents_menu.open);
+        try std.testing.expectEqual(@as(usize, 0), app.auth.pickerView().selectedIndex());
+
+        switch (key) {
+            // The first row opens the connections.
+            .enter => {
+                try sendTerminalBytes(&app, "\r");
+                try std.testing.expectEqual(auth_runtime.PickerStage.connections, app.auth.pickerView().stage);
+            },
+            .escape => {
+                try sendTerminalBytes(&app, "\x1b[27u");
+                try std.testing.expect(!app.auth.pickerView().active);
+            },
+            .down => {
+                try sendTerminalBytes(&app, "\x1b[B");
+                try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
+            },
+        }
+        try std.testing.expect(app.instances.agents_menu.open);
+        try std.testing.expect(app.agent_on_screen == null);
+    }
+}
+
 test "every model picker that sets the draft aside gives it back once on Esc, an auth picker, or a screen switch" {
     const alloc = std.testing.allocator;
     // `ctrl_p` is the Ctrl+P catalog, `ctrl_p_stage` its inline effort
