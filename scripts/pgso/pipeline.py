@@ -2284,38 +2284,49 @@ def _refine_cold_pre_minsize(
                 require_zero_hash_warnings(use_result.stderr)
                 check_profile_use_stderr(use_result.stderr)
                 break
-            for fn in converge_targets:
+            round_cold_mark = set(cold_mark)
+            round_force_cold = set(force_cold_warned)
+            round_unmarkable = round_cold_mark - round_force_cold
+            hot_unmark: set[str] = set()
+            for fn in sorted(converge_targets):
                 if fn in hot_or_startup or (fn in k_roots and attempt <= 2):
-                    cold_mark -= (
-                        expand_hash_warning_cone(
-                            fn,
-                            prep_callees,
-                            prep_insns,
-                            hops=min(attempt, 4),
-                        )
-                        - force_cold_warned
+                    hot_unmark |= expand_hash_warning_cone(
+                        fn,
+                        prep_callees,
+                        prep_insns,
+                        hops=min(attempt, 4),
                     )
                 elif fn in pinned_unmarked:
-                    before = len(cold_mark)
-                    cold_mark -= (
-                        expand_hash_warning_cone(
+                    cone = expand_hash_warning_cone(
+                        fn,
+                        prep_callees,
+                        prep_insns,
+                        hops=min(attempt, 4),
+                    )
+                    if cone & round_unmarkable:
+                        cold_mark -= cone - round_force_cold
+                    else:
+                        full_cone = expand_hash_warning_cone(
                             fn,
                             prep_callees,
                             prep_insns,
-                            hops=min(attempt, 4),
+                            hops=4,
                         )
-                        - force_cold_warned
-                    )
-                    if len(cold_mark) == before:
-                        pinned_unmarked.discard(fn)
-                        force_cold_warned.add(fn)
-                        cold_mark.add(fn)
+                        if full_cone & round_unmarkable:
+                            cold_mark -= full_cone - round_force_cold
+                        else:
+                            pinned_unmarked.discard(fn)
+                            force_cold_warned.add(fn)
+                            cold_mark.add(fn)
                 else:
                     # A cold (non-hot, non-startup) function that still warned is
                     # marked cold+minsize and its profile record is renamed (since
                     # drop_prof == cold_mark strictly).
                     force_cold_warned.add(fn)
                     cold_mark.add(fn)
+            if hot_unmark:
+                force_cold_warned -= hot_unmark
+                cold_mark -= hot_unmark
 
         _require_bitcode_header(candidate_bc)
         if cand_info is None:
