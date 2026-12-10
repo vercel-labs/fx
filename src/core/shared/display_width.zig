@@ -410,6 +410,10 @@ pub const max_unit_bytes: usize = unicode_data.max_rgi_sequence_codepoints * 4;
 /// base, so the units up to the last such byte are final, and so is each
 /// unit after it that starts `max_unit_bytes` or more before the end. The
 /// bytes from the returned index on are fewer than `max_unit_bytes`.
+/// It reads bytes, not escape sequences, so it expects plain text and
+/// complete SGR escapes, which end in `m`. The index can fall inside an
+/// escape that ends in `#`, `*`, or a digit, such as `ESC 7` or a cut
+/// `ESC [31`, right before that byte.
 pub fn finalUnitsEnd(text: []const u8) usize {
     var start = text.len;
     while (start > 0 and (text[start - 1] >= 0x80 or isKeycapBase(text[start - 1]))) start -= 1;
@@ -1494,7 +1498,35 @@ fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(@as(usize, 0), visibleWidthIgnoringAnsi(text[trimmed.len..]));
     try std.testing.expectEqual(ansi_width, visibleWidthIgnoringAnsi(trimmed));
     try std.testing.expectEqual(trimmed.len, withoutTrailingSequences(trimmed).len);
+
+    // A text handed over in pieces: up to `finalUnitsEnd` of each piece, the
+    // piece's units are the whole text's, and fewer than `max_unit_bytes`
+    // bytes wait for the next piece. The whole text is the input's first
+    // `pieces_text_bytes`, so that each input costs a bounded number of unit
+    // reads. A start that is not a unit of the whole text holds no unit.
+    const whole = text[0..@min(text.len, pieces_text_bytes)];
+    var whole_units: [pieces_text_bytes]DisplayUnit = @splat(.{ .byte_len = 0, .cell_width = 0 });
+    var start: usize = 0;
+    while (start < whole.len) : (start += whole_units[start].byte_len) whole_units[start] = displayUnitAt(whole, start);
+    for (0..whole.len + 1) |cut| {
+        const piece = whole[0..cut];
+        const end = finalUnitsEnd(piece);
+        try std.testing.expect(end <= cut);
+        try std.testing.expect(cut - end < max_unit_bytes);
+        var at: usize = 0;
+        while (at < end) {
+            const unit = displayUnitAt(piece, at);
+            try std.testing.expectEqual(whole_units[at], unit);
+            at += unit.byte_len;
+        }
+        try std.testing.expectEqual(end, at);
+    }
 }
+
+/// The bytes of a fuzzed input that `fuzzDisplayUnitBoundaries` cuts into
+/// pieces at every byte: room for a unit that starts `max_unit_bytes` before
+/// a piece's end and crosses it.
+const pieces_text_bytes = 2 * max_unit_bytes;
 
 /// Whether a sequence comes after the last unit of `text` that draws a
 /// column, as one at the end does, or one with only zero-width marks after
