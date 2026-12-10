@@ -4272,6 +4272,17 @@ const App = struct {
         {
             return;
         }
+        if (self.terminal_input_runtime.terminal_theme_monitor.takeHeldSchemeRequest()) {
+            // What a switch held during a paste or the probe, sent before the
+            // read it left here, so the read's guess waits for the report.
+            debug_trace.logf("theme", "theme_held_writes_sent", .{});
+            self.terminal.enableThemeNotifications() catch |err| {
+                debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+            };
+            self.terminal.requestThemeColorScheme() catch |err| {
+                debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+            };
+        }
         if (self.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now_ms)) |request| {
             debug_trace.logf("theme", "theme_query_requested kind={s}", .{@tagName(request)});
             const query_result = switch (request) {
