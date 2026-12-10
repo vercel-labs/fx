@@ -2227,12 +2227,10 @@ test "a /provider column follows its text whatever edits and picker keys made it
     var teams_on_their_provider: usize = 0;
     var teams_on_another_provider: usize = 0;
     // How often the Google plan got each answer, the Google sign-ins that
-    // began, and those that began on a `busy` answer: a refusal while work
-    // runs opens no sign-in, since one would change the credential just as
-    // the choice would (#5068).
+    // began, and those that began in the step of each answer.
     var plan_answers_seen: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0);
     var google_sign_ins: usize = 0;
-    var sign_ins_on_busy: usize = 0;
+    var sign_ins_by_answer: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0);
     for (0..sequence_count) |_| {
         var edited = ColumnTestApp.init(alloc);
         defer edited.deinit();
@@ -2259,12 +2257,16 @@ test "a /provider column follows its text whatever edits and picker keys made it
             defer alloc.free(text_before);
             const handoffs_before = edited.auth.handoffs;
             const loads_before = edited.auth.team_outcomes_seen[@backingInt(TeamOutcome.loading)];
-            const busy_before = edited.auth.plan_answers_seen[@backingInt(PlanAnswer.busy)];
+            const answers_before = edited.auth.plan_answers_seen;
             const sign_ins_before = edited.auth.google_sign_ins;
             const step = try applyRandomStepForTest(&edited, random, &pieces);
             walk_steps[@backingInt(step)] += 1;
-            if (edited.auth.plan_answers_seen[@backingInt(PlanAnswer.busy)] > busy_before) {
-                sign_ins_on_busy += edited.auth.google_sign_ins - sign_ins_before;
+            // A step picks the Google plan at most once, so the sign-ins it
+            // began belong to that pick's answer.
+            for (edited.auth.plan_answers_seen, answers_before, 0..) |after, answers, answer| {
+                if (after == answers) continue;
+                try std.testing.expectEqual(answers + 1, after);
+                sign_ins_by_answer[answer] += edited.auth.google_sign_ins - sign_ins_before;
             }
             switch (step) {
                 .picker_key => {
@@ -2332,6 +2334,17 @@ test "a /provider column follows its text whatever edits and picker keys made it
         try std.testing.expect(count > 0);
     }
     try std.testing.expect(google_sign_ins > 0);
-    if (sign_ins_on_busy > 0) std.debug.print("{d} Google sign-ins began on a busy answer, of {d} busy answers\n", .{ sign_ins_on_busy, plan_answers_seen[@backingInt(PlanAnswer.busy)] });
-    try std.testing.expectEqual(@as(usize, 0), sign_ins_on_busy);
+    // The plan opens one sign-in for each answer that leaves no plan to use:
+    // it can't be used now, or there is no saved plan. A switch needs none,
+    // and a refusal while work runs opens none, since a sign-in would change
+    // the credential just as the choice would (#5068).
+    for (sign_ins_by_answer, plan_answers_seen, 0..) |began, seen, index| {
+        const answer: PlanAnswer = @fromBackingInt(@intCast(index));
+        const expected: usize = switch (answer) {
+            .switched, .busy => 0,
+            .unavailable, .sign_in_required => seen,
+        };
+        if (began != expected) std.debug.print("{d} Google sign-ins began on {d} {t} answers\n", .{ began, seen, answer });
+        try std.testing.expectEqual(expected, began);
+    }
 }
