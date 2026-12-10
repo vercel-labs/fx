@@ -1293,7 +1293,8 @@ fn reloadActiveSession(
 /// Replays the active session's history for a load: whole, or, when the
 /// client asked for pages, its newest page and the marker after it. A
 /// resume replays nothing. Returns what a paged load's reply says is above
-/// the newest page, and null for a whole replay.
+/// the newest page; for a whole replay, that a damaged line hid saved
+/// turns, or null.
 fn sendLoadHistory(state: *server.ServerState, alloc: Allocator, session_id: []const u8, kind: RestoreKind, paged: bool) !?history_pages.LoadPages {
     if (!kind.replaysHistory()) return null;
     if (paged and state.active_session.?.sink.readsHistoryPages()) {
@@ -1302,7 +1303,7 @@ fn sendLoadHistory(state: *server.ServerState, alloc: Allocator, session_id: []c
     // One map, so a recovered read can name a call from an earlier turn.
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
-    try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
+    if (try sendActiveHistoryUpdates(state, alloc, session_id, &sources)) return .{ .damaged = true };
     return null;
 }
 
@@ -1360,7 +1361,8 @@ fn writeLoadSessionResponse(
     msg: *jsonrpc.Message,
     model: []const u8,
     observer_hooks: ?libfx_hooks.Config,
-    /// What a paged load says is above its newest page; null for any other.
+    /// What a paged load says is above its newest page, or that a damaged
+    /// line hid turns of a whole replay; null for any other.
     pages: ?history_pages.LoadPages,
 ) !void {
     try takeCatalogForSetupReply(state);
@@ -1871,12 +1873,14 @@ fn parseListCursor(raw: []const u8) !session_store.ResumableSessionContinuation 
     return .{ .updated_at_ms = updated_at_ms, .id = id };
 }
 
+/// Sends the active session's whole history as updates. Returns whether a
+/// damaged line hid saved turns.
 fn sendActiveHistoryUpdates(
     state: *server.ServerState,
     alloc: Allocator,
     session_id: []const u8,
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
-) !void {
+) !bool {
     const active = &state.active_session.?;
     // Every saved turn, not only those in memory. A journal folds its events
     // into memory when it opens, so memory holds its whole history.
@@ -1892,11 +1896,15 @@ fn sendActiveHistoryUpdates(
             }
         };
         var visitor = Visitor{ .state = state, .alloc = alloc, .session_id = session_id, .sources = sources };
-        return active.sink.visitHistory(alloc, &visitor);
+        // The session is already active, so a damaged line must not fail
+        // the load (D41). The replay stops at it, and the turns the session
+        // holds after it follow, each once (D39).
+        return active.sink.visitHistoryWithHeld(alloc, active.session_rt.agent.history.items, &visitor);
     }
     for (active.session_rt.agent.history.items) |turn| {
         try sendHistoryTurnAsUpdates(.{ .state = state }, alloc, session_id, sources, turn);
     }
+    return false;
 }
 
 /// Where replayed history goes: to the client as each update is made, or
@@ -2623,7 +2631,7 @@ pub fn writeProviderConfigOption(
     try writeJsonStr(current.label(), w);
     try w.writeAll(",\"options\":[");
     var first = true;
-    for (provider_picker_catalog.offeredProviders()) |id| {
+    for (provider_picker_catalog.visible_providers) |id| {
         try writeProviderChoice(w, &first, id.label(), provider_catalog.label(id));
     }
     if (comptime !host_target.is_wasm) {
@@ -2889,23 +2897,6 @@ test "provider option lists the catalog providers in order, then configured conn
     for (expected, options) |want, option| {
         try std.testing.expectEqualStrings(want[0], option.object.get("value").?.string);
         try std.testing.expectEqualStrings(want[1], option.object.get("name").?.string);
-    }
-}
-
-test "with experimental.google off, the ACP provider option lists no google" {
-    const experiments = @import("../core/config/experiments.zig");
-    const alloc = std.testing.allocator;
-    experiments.forceForTest(.google, false);
-    defer experiments.forceForTest(.google, true);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeProviderConfigOption(&out.writer, .gateway, &.{});
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
-    defer parsed.deinit();
-    const options = parsed.value.object.get("options").?.array.items;
-    try std.testing.expect(options.len > 0);
-    for (options) |option| {
-        try std.testing.expect(!std.mem.eql(u8, option.object.get("value").?.string, "google"));
     }
 }
 

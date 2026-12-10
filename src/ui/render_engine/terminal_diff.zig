@@ -1205,9 +1205,13 @@ fn recoverPartialFrame(
     }
     // A frame that resets the terminal replays the whole flow, and while the
     // reset is pending every next frame replays it all again from the start:
-    // on a terminal that cannot take it in one write that never ends. So a
-    // cut redraw ends fx, after its cleanup went out or is owed; only fill
-    // and live frames recover from a cut (FXC-3067).
+    // on a terminal that cannot take it in one write that never ends. A
+    // terminal that would block keeps a cut redraw's unsent tail owed
+    // instead, so the redraw lands whole (`owe_frame_bytes` above;
+    // `tests/tla/flow_ledger/FlowLedger.tla` ResizeCut, RedrawDrain). fx gets
+    // here only when it cannot keep that tail, and then a cut redraw ends
+    // fx, after its cleanup went out or is owed; only fill and live frames
+    // recover from a cut.
     if (input.surface.plan.reset_terminal) {
         debug_trace.logf(
             "frame_commit",
@@ -3094,9 +3098,9 @@ test "a cut anywhere in a normal-screen reset replay ends fx, after its cleanup"
                 .prepared_movement = &movement,
                 .history_reset_uses_ris = reset == .ris,
             });
-            // The next frame would replay the whole flow again, so a cut
-            // redraw ends fx; the cleanup still leaves the terminal out of
-            // synchronized output.
+            // This sink cannot keep the cut frame's tail, and the next frame
+            // would replay the whole flow again, so a cut redraw ends fx; the
+            // cleanup still leaves the terminal out of synchronized output.
             try std.testing.expectError(error.TerminalRedrawCut, failure);
             try physical.feed(failing_sink.bytes.items);
             try std.testing.expect(!physical.sync_active);
@@ -4070,8 +4074,9 @@ test "flushFrame retries a cut resize or external clear to uninterrupted state, 
         var failing_sink = TestSink{ .fail_after_prefix = 3 };
         defer failing_sink.deinit(std.testing.allocator);
         if (scenario == .reset) {
-            // The next frame would replay the reset again from the start, so
-            // a cut reset ends fx (`recoverPartialFrame`).
+            // This sink cannot keep the cut frame's tail, and the next frame
+            // would replay the reset again from the start, so a cut reset
+            // ends fx (`recoverPartialFrame`).
             try std.testing.expectError(error.TerminalRedrawCut, flush_test_frame(
                 &authoritative,
                 &failing_sink,
@@ -5465,7 +5470,7 @@ test "CAN prefixed cleanup recovers cuts inside CSI and OSC state" {
     try osc.feed(recoveryBytes(false, true));
     try osc.feed("plain");
     try std.testing.expect(authoritativeShadowHasSteadyState(osc, true, true));
-    try std.testing.expectEqual(@as(u32, 0), osc.cellAt(1, 1).?.style.hyperlink_id);
+    try std.testing.expect(osc.cellAt(1, 1).?.style.eql(.{}));
 }
 
 test "checked cleanup closes active hyperlink and resets presentation before later text" {
@@ -5477,8 +5482,7 @@ test "checked cleanup closes active hyperlink and resets presentation before lat
     try shadow.feed("\x1b[2;1Hplain");
 
     const plain = shadow.cellAt(2, 1).?;
-    try std.testing.expectEqual(@as(u32, 0), plain.style.hyperlink_id);
-    try std.testing.expect(plain.style.fg.eql(.default));
+    try std.testing.expect(plain.style.eql(.{}));
 }
 
 test "repairAcceptedScroll resizes atomically and preserves authoritative modes" {
