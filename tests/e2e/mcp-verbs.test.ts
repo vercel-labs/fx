@@ -17,12 +17,15 @@ const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.m
 const cleanupRoots: string[] = [];
 let gateway: ReturnType<typeof startFakeGateway> | ReturnType<typeof startDynamicFakeGateway> | null = null;
 let tui: TmuxSession | null = null;
+/** Fixture servers a test started, stopped after it. */
+const fixtureStops: (() => void)[] = [];
 
 afterEach(async () => {
   if (tui) await tui.kill();
   tui = null;
   gateway?.stop();
   gateway = null;
+  for (const stop of fixtureStops.splice(0)) stop();
   for (const dir of cleanupRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1560,10 +1563,15 @@ describe("/mcp in the shell", () => {
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp alone opens the menu, whose choices run the verbs", async () => {
+    // Every server works, as the menu's order is the subject: a server that keeps failing needs attention and
+    // sorts first, and whether a far address fails at once depends on the network.
+    const web = startModernMcpHttpFixture();
+    fixtureStops.push(() => web.stop());
     const root = createRoot(
-      { mcpServers: { fixture: fixtureServer({ env: { FX_MCP_EXPECT_ELICITATION: "both" } }), web: { type: "http", url: "https://w.example/mcp" } } },
+      { mcpServers: { fixture: fixtureServer({ env: { FX_MCP_EXPECT_ELICITATION: "both" } }), web: { type: "http", url: web.url } } },
       { mcpServers: { proj: { command: "node", args: ["proj.js", "--port", "4100"] } } },
     );
+    writeFileSync(join(root.workspace, "proj.js"), `import(${JSON.stringify(`file://${MODERN_FIXTURE}`)});\n`);
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true,
@@ -2689,7 +2697,8 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
   }, 120_000);
 
   test.skipIf(!tmuxAvailable())("the shell's status line counts a misspelled servers key as a config problem, and /mcp list gives the fix", async () => {
-    const root = fresh({ mcpServers: { a: { command: "true" } }, mcp_servers: { b: { command: "true" } } });
+    // `a` works: a server that keeps failing would take the status line first.
+    const root = fresh({ mcpServers: { a: { command: process.execPath, args: [MODERN_FIXTURE] } }, mcp_servers: { b: { command: "true" } } });
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true,
