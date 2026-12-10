@@ -42,6 +42,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   rethrowUnlessNothingFound,
+  processRuns,
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -6402,20 +6403,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     try {
       execFileSync("/bin/sh", ["-c", ': <>"$1"', "sh", path], { stdio: "ignore", timeout: 2_000 });
     } catch {}
-  }
-
-  // Whether `pid` still runs. A process that ended but that no parent reaped
-  // yet, a zombie, counts as ended.
-  function processRuns(pid: number): boolean {
-    try {
-      const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
-      return stat.length > 0 && !stat.startsWith("Z");
-    } catch (error) {
-      // Only ps's exit 1, no such process, means it ended; a ps that did not
-      // answer or failed in another way throws.
-      rethrowUnlessNothingFound(error, `ps -o stat= -p ${pid}`);
-      return false;
-    }
   }
 
   // The safe git commands `parent` started that still run, by process ID.

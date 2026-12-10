@@ -542,6 +542,8 @@ function startFakeOAuth(
     teams?: FakeTeam[];
     /** Answers the team list with this HTTP status instead of the teams. */
     teamsStatus?: number;
+    /** Holds every team list answer until it settles. */
+    teamsGate?: Promise<void>;
     /** Serves the team list in pages of this size, newest first, with
      * `pagination.next` for the `until` of the next page, as /v2/teams does. */
     teamsPageSize?: number;
@@ -651,6 +653,7 @@ function startFakeOAuth(
         }
         case "/v2/teams":
           if (options.teamsDelayMs) await Bun.sleep(options.teamsDelayMs);
+          if (options.teamsGate) await options.teamsGate;
           if (options.teamsStatus) return new Response("teams unavailable", { status: options.teamsStatus });
           if (options.teamsFor) return Response.json({ teams: await options.teamsFor(request.headers.get("authorization")) });
           if (options.teamsPageSize) {
@@ -5434,6 +5437,41 @@ async function pickModelFromCard(card: string): Promise<void> {
   await session!.sendLiteral("openai/gpt-5-mini");
   await session!.sendKeys("Enter");
 }
+
+tmuxTest(
+  "Esc on a subagent's card for a refused request ends its turn with a line that asks nothing, also after a resume",
+  async () => {
+    const { workspace, tracePath } = await startRefusedCards({}, []);
+    await session!.sendKeys("Escape");
+    await session!.waitForText("refuser was cancelled", TIMEOUT);
+
+    // The subagent's screen, opened from the agent list: Down opens it on
+    // main's row, the next Down selects the subagent, and Enter switches.
+    const openRefuser = async (shown: string): Promise<string> => {
+      await session!.sendKeys("C-u");
+      await session!.waitForPane((pane) => !pane.includes("keep my draft"), TIMEOUT);
+      await session!.sendKeys("Down");
+      await session!.waitForPane((pane) => pane.includes("esc back") && /[├└] refuser /.test(pane), TIMEOUT);
+      await session!.sendKeys("Down");
+      await session!.waitForText("enter switch", TIMEOUT);
+      await session!.sendKeys("Enter");
+      return await session!.waitForPane((text) => text.includes(shown) && !text.includes("esc back"), TIMEOUT);
+    };
+    // Live, the card's cancel draws no line on the subagent's screen.
+    expect(await openRefuser("bad request from test")).not.toContain("What can fx do differently?");
+
+    const rootId = rootSessionIds(home!)[0]!;
+    await session!.sendText("/quit");
+    await session!.waitForSessionEnd(TIMEOUT);
+    session = await startFx(home!, stderrPath!, gateway!, undefined, tracePath, {}, workspace, rootId);
+    await session.waitForComposer(TIMEOUT);
+    // The resumed screen ends the turn with the saved line, which asks nothing.
+    const resumed = await openRefuser("▪ Cancelled");
+    expect(resumed.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("▪ Cancelled"))).toEqual(["▪ Cancelled"]);
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  60_000,
+);
 
 tmuxTest(
   "a hook that checks a card's model pick keeps the card away until it decides, so Esc twice stops the check and not the subagent",
@@ -11861,6 +11899,71 @@ tmuxTest(
   },
   60_000,
 );
+
+for (const reply of ["a team list", "a failed team list"] as const) {
+  tmuxTest(
+    `${reply} that arrives after /provider vercel became /provider google leaves Google's methods and the provider alone`,
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-provider-team-list-other-provider-"));
+      stderrPath = join(home, "stderr.log");
+      const tracePath = join(home, "trace.log");
+      const settingsPath = join(home, ".fx", "settings.json");
+      writeFileSync(stderrPath, "");
+      gateway = startFakeGateway([]);
+      let release: () => void = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+        teamsGate: held,
+        ...(reply === "a team list"
+          ? { teams: [{ id: "team_123", slug: "example-internal-team", name: "Example Internal Team" }] }
+          : { teamsStatus: 500 }),
+      });
+      writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+      const teamCalls = () => oauth!.requests.filter((request) => request.path === "/v2/teams").length;
+      const providerSetting = () =>
+        existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")).provider : undefined;
+
+      try {
+        session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+          FX_TRACE_SCOPES: "auth,provider",
+        });
+        await session.waitForComposer(TIMEOUT);
+        const providerBefore = providerSetting();
+        await openProviderPicker(session);
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => teamCalls() === 1 && pane.includes("loading teams..."), TIMEOUT);
+
+        // The person names Google while the Vercel team list still loads.
+        for (let i = 0; i < "vercel ".length; i += 1) await session.sendKeys("BSpace");
+        await session.sendLiteral("google ");
+        // The loading line stands under Google's method column, after the space.
+        const googleMethodColumn = new RegExp(`^ {${"┃ /provider google ".length}}loading teams\\.\\.\\.$`, "m");
+        await session.waitForPane((pane) => googleMethodColumn.test(pane), TIMEOUT);
+
+        release();
+        await session.waitForPane(
+          (pane) =>
+            readFileSync(tracePath, "utf8").includes("team list dropped reason=picker_moved") &&
+            pane.includes("plan") &&
+            pane.includes("api-key") &&
+            !pane.includes("loading teams..."),
+          TIMEOUT,
+        );
+        const pane = await session.capturePane();
+        expect(pane).toContain("/provider google");
+        expect(pane).not.toContain("google oauth");
+        expect(pane).not.toContain("no matching sign-in methods");
+        expect(providerSetting()).toBe(providerBefore);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        release();
+      }
+    },
+    60_000,
+  );
+}
 
 tmuxTest(
   "leaving /login while its team list loads redraws the provider rows when the late list is dropped, with no key",

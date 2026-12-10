@@ -5928,17 +5928,12 @@ test "incompatible recovery source stays on rebase path after partial repaint" {
         runtime.layout.cols,
     );
     defer replacement_source.deinit(alloc);
-    var replacement_prepared = transcript_painter.PreparedTranscriptSurfacePaint{
-        .bytes = replacement_source.bytes,
-        .owns_bytes = false,
-        .selection = testSelectionInArea(0, 1, runtime.layout.content_bottom),
-        .cursor = .{ .cursor_row = 6, .cursor_col = 1, .replaceable_row = 6 },
-    };
+    // Prepared as the painter prepares every frame, so the surface holds
+    // the rows its bytes make.
+    var metrics: Metrics = .{};
+    const area: render_engine.frame_layout.FrameRect = .{ .top = 1, .bottom = runtime.layout.content_bottom };
+    var replacement_prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &replacement_source, area);
     defer replacement_prepared.deinit(alloc);
-    try replacement_prepared.line_visual_rows.appendSlice(
-        alloc,
-        &.{ 1, 1, 1, 1, 1 },
-    );
     const replacement_facts = runtime.planTranscriptScroll(&replacement_prepared);
     try std.testing.expect(!replacement_facts.source_compatible);
     try std.testing.expectEqual(@as(u16, 0), replacement_facts.planned_rows);
@@ -5986,17 +5981,8 @@ test "incompatible recovery source stays on rebase path after partial repaint" {
         runtime.layout.cols,
     );
     defer grown_source.deinit(alloc);
-    var grown_prepared = transcript_painter.PreparedTranscriptSurfacePaint{
-        .bytes = grown_source.bytes,
-        .owns_bytes = false,
-        .selection = testSelectionInArea(1, 1, runtime.layout.content_bottom),
-        .cursor = .{ .cursor_row = 6, .cursor_col = 1, .replaceable_row = 6 },
-    };
+    var grown_prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &grown_source, area);
     defer grown_prepared.deinit(alloc);
-    try grown_prepared.line_visual_rows.appendSlice(
-        alloc,
-        &.{ 1, 1, 1, 1, 1, 1 },
-    );
     const grown_facts = runtime.planTranscriptScroll(&grown_prepared);
     try std.testing.expect(grown_facts.source_compatible);
     try std.testing.expectEqual(@as(u16, 0), grown_facts.resize_reflow_rows);
