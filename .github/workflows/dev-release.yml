@@ -69,14 +69,14 @@ jobs:
     with:
       dev_gate: true
 
-  # Picks the commit that build, web, and publish use: main's head when its
-  # gate passed, or else main's newest green commit. It runs after a failed
-  # gate too, so success() cannot guard the jobs after it; each checks the
+  # Runs only when the gate on main's head did not pass, and picks main's
+  # newest green commit if it is newer than the channel. It runs after a
+  # failed gate, so success() cannot guard the jobs after it; each checks the
   # results it needs by name.
   select:
-    name: Select the commit to build
+    name: Select the green commit to build
     needs: [plan, gate]
-    if: ${{ !cancelled() && needs.plan.outputs.needed == 'true' }}
+    if: ${{ !cancelled() && needs.plan.outputs.needed == 'true' && needs.gate.result != 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -121,111 +121,39 @@ jobs:
           --head "$HEAD_SHA"
           --channel "$CHANNEL_SHA"
 
+  # main's head builds beside its gate, as it always did, so a passing gate
+  # publishes without waiting for a build.
   build:
+    name: Build main's head
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    uses: ./.github/workflows/dev-build.yml
+    with:
+      ref: ${{ github.sha }}
+      artifact-prefix: dev-head
+    secrets:
+      FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
+
+  # Only after a failed gate: the green commit that select picked.
+  build-green:
+    name: Build main's newest green commit
     needs: select
     if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.needed == 'true' }}
-    name: Build ${{ matrix.name }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: linux-x86_64
-            target: x86_64-linux
-          - name: linux-aarch64
-            target: aarch64-linux
-          - name: macos-x86_64
-            target: x86_64-macos
-          - name: macos-aarch64
-            target: aarch64-macos
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.select.outputs.sha }}
-          # The build number counts main's history (build.zig readBuildNumber).
-          fetch-depth: 0
-
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.17.1"
-
-      - name: Build dev binary
-        env:
-          FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
-        run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dupdate-channel=dev
-
-      - name: Package
-        run: |
-          package_dir="$RUNNER_TEMP/fx-package-${{ matrix.name }}"
-          mkdir -p "$package_dir"
-          cp zig-out/bin/fx LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
-          tar -czf fx-${{ matrix.name }}.tar.gz -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
-          sha256sum fx-${{ matrix.name }}.tar.gz > fx-${{ matrix.name }}.tar.gz.sha256
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: dev-fx-${{ matrix.name }}
-          path: |
-            fx-${{ matrix.name }}.tar.gz
-            fx-${{ matrix.name }}.tar.gz.sha256
-
-  web:
-    needs: select
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.needed == 'true' }}
-    name: Build web artifacts
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.select.outputs.sha }}
-
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.17.1"
-
-      - name: Build terminal WASM
-        run: zig build -Doptimize=ReleaseSafe -Dwasm-surface=term
-
-      - name: Package web artifacts
-        run: |
-          cp sdk/fx-sdk.js fx-sdk.js
-          cp sdk/core-output.js core-output.js
-          cp sdk/tool-observation.js tool-observation.js
-          cp sdk/wasm-module.js wasm-module.js
-          cp zig-out/bin/fx-term.wasm fx-term.wasm
-          sha256sum fx-sdk.js > fx-sdk.js.sha256
-          sha256sum core-output.js > core-output.js.sha256
-          sha256sum tool-observation.js > tool-observation.js.sha256
-          sha256sum wasm-module.js > wasm-module.js.sha256
-          sha256sum fx-term.wasm > fx-term.wasm.sha256
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: dev-fx-web
-          path: |
-            fx-sdk.js
-            fx-sdk.js.sha256
-            core-output.js
-            core-output.js.sha256
-            tool-observation.js
-            tool-observation.js.sha256
-            wasm-module.js
-            wasm-module.js.sha256
-            fx-term.wasm
-            fx-term.wasm.sha256
+    uses: ./.github/workflows/dev-build.yml
+    with:
+      ref: ${{ needs.select.outputs.sha }}
+      artifact-prefix: dev-green
+    secrets:
+      FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
 
   publish:
-    needs: [select, build, web]
-    if: ${{ !cancelled() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && needs.select.outputs.needed == 'true' && needs.build.result == 'success' && needs.web.result == 'success' }}
+    needs: [gate, build, select, build-green]
+    # main's head when its gate passed and its build did, or else the green
+    # commit that select picked once its build passed.
+    if: ${{ !cancelled() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && ((needs.gate.result == 'success' && needs.build.result == 'success') || (needs.select.outputs.needed == 'true' && needs.build-green.result == 'success')) }}
     # The channel step of a later run reads the published commit from this
     # name, since the commit can differ from the run's own.
-    name: publish ${{ needs.select.outputs.sha }}
+    name: publish ${{ needs.gate.result == 'success' && github.sha || needs.select.outputs.sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Gates for different commits can end in any order, so publishes go one at
@@ -241,7 +169,7 @@ jobs:
       actions: read
       contents: read
     env:
-      RELEASE_SHA: ${{ needs.select.outputs.sha }}
+      RELEASE_SHA: ${{ needs.gate.result == 'success' && github.sha || needs.select.outputs.sha }}
       BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
       FX_WEB_DEPLOY_HOOK_URL: ${{ secrets.FX_WEB_DEPLOY_HOOK_URL }}
     steps:
@@ -254,11 +182,12 @@ jobs:
           fetch-depth: 0
 
       # The gate's CI jobs upload artifacts to this run too, such as a
-      # differently built fx-term.wasm, so take only this workflow's own.
+      # differently built fx-term.wasm, so take only the set this job
+      # publishes: main's head's when its gate passed, or the green commit's.
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: dev-*
+          pattern: ${{ needs.gate.result == 'success' && 'dev-head' || 'dev-green' }}-*
           merge-multiple: true
 
       - name: Publish immutable dev artifacts

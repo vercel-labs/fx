@@ -20,6 +20,10 @@ CHANNEL_STEP = "Find the commit the dev channel names"
 SELECT_CHANNEL_STEP = "Read the commit dev.json names"
 PICK_STEP = "Pick the commit to build"
 SELECTED_SHA = "${{ needs.select.outputs.sha }}"
+HEAD_OR_GREEN = "needs.gate.result == 'success' && github.sha || needs.select.outputs.sha"
+DEV_BUILD_PATH = REPO_ROOT / ".github" / "workflows" / "dev-build.yml"
+HEAD = "a" * 40
+GREEN = "b" * 40
 RUNS_PATH = "repos/vercel-labs/fx/actions/workflows/dev-release.yml/runs?event=schedule&per_page=30"
 THIS_RUN = "900"
 BUILD_SHA = "1111111111111111111111111111111111111111"
@@ -226,24 +230,24 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertTrue(has_line(job_key(gate, "with"), "dev_gate: true"))
         self.assertEqual(needs(gate), {"plan"})
 
-    def test_publish_waits_for_the_pick_and_runs_only_from_the_schedule_on_main(self) -> None:
+    def test_publish_waits_for_both_paths_and_runs_only_from_the_schedule_on_main(self) -> None:
         publish = self.jobs["publish"]
-        self.assertEqual(needs(publish), {"select", "build", "web"})
+        self.assertEqual(needs(publish), {"gate", "build", "select", "build-green"})
         condition = job_key(publish, "if")
-        self.assertIn("github.event_name == 'schedule'", condition)
-        self.assertIn("github.ref == 'refs/heads/main'", condition)
-        self.assertIn("needs.select.outputs.needed == 'true'", condition)
-        self.assertIn("needs.build.result == 'success'", condition)
-        self.assertIn("needs.web.result == 'success'", condition)
-        self.assertNotIn("||", condition)
+        # The schedule and main checks are ANDed before the one choice of
+        # path, so neither path can publish from a dispatch or a branch.
+        prefix = "${{ !cancelled() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && ("
+        self.assertTrue(condition.startswith(prefix), condition)
+        self.assertEqual(condition.count("||"), 1)
         self.assertNotIn("always()", condition)
 
-    def test_the_pick_waits_for_the_gate_and_runs_after_a_failed_one(self) -> None:
+    def test_the_pick_runs_only_after_a_gate_that_did_not_pass(self) -> None:
         select = self.jobs["select"]
         self.assertEqual(needs(select), {"plan", "gate"})
         condition = job_key(select, "if")
         self.assertIn("!cancelled()", condition)
         self.assertIn("needs.plan.outputs.needed == 'true'", condition)
+        self.assertIn("needs.gate.result != 'success'", condition)
         self.assertNotIn("always()", condition)
         self.assertTrue(has_line(select, "GATE_RESULT: ${{ needs.gate.result }}"))
         self.assertTrue(has_line(select, "HEAD_SHA: ${{ github.sha }}"))
@@ -251,14 +255,13 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertTrue(has_line(job_key(select, "permissions"), "actions: read"))
         self.assertIn("fetch-depth: 0", select)
 
-    def test_build_web_and_publish_wait_for_a_successful_pick(self) -> None:
+    def test_the_green_build_waits_for_a_successful_pick(self) -> None:
         # The pick runs after a failed gate, so success() would let nothing
-        # after it run; each job names the result it needs instead.
-        for name in ("build", "web"):
-            condition = job_key(self.jobs[name], "if")
-            self.assertIn("!cancelled()", condition, name)
-            self.assertIn("needs.select.result == 'success'", condition, name)
-            self.assertIn("needs.select.outputs.needed == 'true'", condition, name)
+        # after it run; the job names the result it needs instead.
+        condition = job_key(self.jobs["build-green"], "if")
+        self.assertIn("!cancelled()", condition)
+        self.assertIn("needs.select.result == 'success'", condition)
+        self.assertIn("needs.select.outputs.needed == 'true'", condition)
 
     def test_publishes_go_one_at_a_time(self) -> None:
         publish = self.jobs["publish"]
@@ -270,19 +273,104 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertTrue(has_line(concurrency, "queue: max"))
         self.assertNotIn("github.sha", concurrency)
 
-    def test_build_web_and_publish_use_the_picked_commit(self) -> None:
+    def test_heads_build_starts_with_the_gate_and_the_green_build_after_it(self) -> None:
+        build, green = self.jobs["build"], self.jobs["build-green"]
+        for job, ref, prefix, need in (
+            (build, "${{ github.sha }}", "dev-head", {"plan"}),
+            (green, SELECTED_SHA, "dev-green", {"select"}),
+        ):
+            self.assertEqual(job_key(job, "uses"), "./.github/workflows/dev-build.yml")
+            self.assertTrue(has_line(job_key(job, "with"), f"ref: {ref}"))
+            self.assertTrue(has_line(job_key(job, "with"), f"artifact-prefix: {prefix}"))
+            self.assertEqual(needs(job), need)
+            self.assertTrue(has_line(job_key(job, "secrets"), "FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}"))
+        self.assertEqual(job_key(build, "if"), "needs.plan.outputs.needed == 'true'")
+
+    def test_the_dev_build_builds_its_ref_and_prefixes_its_artifacts(self) -> None:
+        dev_build = DEV_BUILD_PATH.read_text(encoding="utf-8")
+        build_jobs = jobs(dev_build)
+        self.assertEqual(set(build_jobs), {"build", "web"})
+        for name, job in build_jobs.items():
+            self.assertTrue(has_line(job, "ref: ${{ inputs.ref }}"), name)
+            self.assertEqual(job.count("ref:"), 1, name)
+        uploads = re.findall(r"uses: actions/upload-artifact@v4\n\s+with:\n\s+name: (.+)", dev_build)
+        self.assertEqual(len(uploads), 2)
+        for name in uploads:
+            self.assertTrue(name.startswith("${{ inputs.artifact-prefix }}-fx-"), name)
+        self.assertIn("-Dupdate-channel=dev", build_jobs["build"])
+        self.assertIn("fetch-depth: 0", build_jobs["build"])
+
+    def test_publish_names_and_publishes_the_commit_it_built(self) -> None:
         publish = self.jobs["publish"]
-        self.assertTrue(has_line(publish, f"RELEASE_SHA: {SELECTED_SHA}"))
-        self.assertEqual(job_key(publish, "name"), f"publish {SELECTED_SHA}")
-        for name in ("build", "web"):
-            self.assertTrue(has_line(self.jobs[name], f"ref: {SELECTED_SHA}"), name)
-            self.assertEqual(self.jobs[name].count("ref:"), 1, name)
+        self.assertTrue(has_line(publish, f"RELEASE_SHA: ${{{{ {HEAD_OR_GREEN} }}}}"))
+        self.assertEqual(job_key(publish, "name"), f"publish ${{{{ {HEAD_OR_GREEN} }}}}")
         # The publish job runs this workflow's own scripts and reads the
-        # version and the build number from the picked commit.
+        # version and the build number from the commit it publishes.
         self.assertNotIn("ref:", publish)
         point = step_script(publish, "Point dev channel at this commit")
         self.assertIn('git show "${RELEASE_SHA}:src/version.zig"', point)
         self.assertIn('git rev-list --count --first-parent "$RELEASE_SHA"', point)
+
+    def walk(self, *, event: str = "schedule", gate: str, build: str = "success", pick: tuple[str, str] = ("", ""), green: str = "success") -> dict[str, object]:
+        """Decides each job's `if` in order, as GitHub would, for one run:
+        the gate's and builds' results, and select's outputs when it runs."""
+        context: dict[str, str] = {
+            "github.event_name": event, "github.ref": "refs/heads/main", "github.sha": HEAD,
+            "needs.plan.outputs.needed": "true",
+        }
+        ran: list[str] = []
+
+        def decide(name: str, result_when_run: str) -> None:
+            run = evaluate(job_key(self.jobs[name], "if"), context)
+            context[f"needs.{name}.result"] = result_when_run if run else "skipped"
+            if run:
+                ran.append(name)
+
+        decide("gate", gate)
+        decide("build", build)
+        decide("select", "success")
+        if "select" in ran:
+            context["needs.select.outputs.needed"], context["needs.select.outputs.sha"] = pick
+        decide("build-green", green)
+        decide("publish", "success")
+        publish = self.jobs["publish"]
+        download = re.search(r"(?m)^          pattern: (.*)$", publish).group(1)
+        return {
+            "ran": ran,
+            "sha": evaluate(re.search(r"(?m)^      RELEASE_SHA: (.*)$", publish).group(1), context),
+            "pattern": evaluate(download.split("}}")[0] + "}}", context) + download.split("}}")[1],
+        }
+
+    def test_a_passing_gate_publishes_heads_artifacts_and_builds_no_fallback(self) -> None:
+        walked = self.walk(gate="success")
+        self.assertEqual(walked["ran"], ["gate", "build", "publish"])
+        self.assertEqual(walked["sha"], HEAD)
+        self.assertEqual(walked["pattern"], "dev-head-*")
+
+    def test_a_failed_gate_publishes_the_green_build(self) -> None:
+        for gate in ("failure", "cancelled"):
+            with self.subTest(gate=gate):
+                walked = self.walk(gate=gate, pick=("true", GREEN))
+                self.assertEqual(walked["ran"], ["gate", "build", "select", "build-green", "publish"])
+                self.assertEqual(walked["sha"], GREEN)
+                self.assertEqual(walked["pattern"], "dev-green-*")
+
+    def test_nothing_publishes_without_a_passing_build_of_its_commit(self) -> None:
+        cases = {
+            "no green commit": dict(gate="failure", pick=("false", "")),
+            "the green build failed": dict(gate="failure", pick=("true", GREEN), green="failure"),
+            "head's build failed": dict(gate="success", build="failure"),
+            "a manual dispatch": dict(event="workflow_dispatch", gate="success"),
+            "a manual dispatch after a failed gate": dict(event="workflow_dispatch", gate="failure", pick=("true", GREEN)),
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.assertNotIn("publish", self.walk(**case)["ran"])
+
+    def test_the_head_build_never_waits_for_a_green_build_when_the_gate_passes(self) -> None:
+        walked = self.walk(gate="success", build="failure")
+        self.assertNotIn("build-green", walked["ran"])
+        self.assertNotIn("select", walked["ran"])
 
     def test_publish_reads_the_channel_from_this_workflows_history(self) -> None:
         # releases.fx.sh served dev.json 335 s past its 60 s cache age, so the
@@ -306,22 +394,49 @@ class DevReleaseScheduleTests(unittest.TestCase):
                 self.assertFalse(has_line(job_key(broken, "permissions"), scope))
 
     def test_publish_downloads_only_its_own_artifacts(self) -> None:
-        own = artifact_names(self.workflow, "actions/upload-artifact@v4")
-        self.assertTrue(own)
-        for name in own:
-            self.assertTrue(name.startswith("dev-"), name)
+        self.assertEqual(artifact_names(self.workflow, "actions/upload-artifact@v4"), [])
         for name in artifact_names(CI_PATH.read_text(encoding="utf-8"), "actions/upload-artifact@v4"):
             self.assertFalse(name.startswith("dev-"), f"ci.yml artifact {name} would reach the dev publish")
         download = re.search(r"uses: actions/download-artifact@v4\n\s+with:\n((?:\s{10}.*\n)+)", self.jobs["publish"])
         self.assertIsNotNone(download)
-        self.assertTrue(has_line(download.group(1), "pattern: dev-*"))
+        self.assertTrue(has_line(download.group(1), "pattern: ${{ needs.gate.result == 'success' && 'dev-head' || 'dev-green' }}-*"))
+        self.assertTrue(has_line(download.group(1), "merge-multiple: true"))
 
     def test_the_gate_and_the_pick_skip_when_the_plan_says_no(self) -> None:
-        for name in ("gate", "select"):
+        for name in ("gate", "select", "build"):
             self.assertIn("plan", needs(self.jobs[name]), name)
             self.assertIn("needs.plan.outputs.needed == 'true'", job_key(self.jobs[name], "if"), name)
-        for name in ("build", "web"):
-            self.assertEqual(needs(self.jobs[name]), {"select"}, name)
+
+
+def evaluate(expression: str, context: dict[str, str]) -> object:
+    """A GitHub expression of the forms these jobs use: `${{ }}` or bare,
+    with !cancelled(), &&, ||, ==, !=, parentheses, quoted strings, and
+    needs or github names. A run that is not cancelled is assumed, a missing
+    name is "", and && and || give an operand as GitHub's do."""
+    text = expression.strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    if not text:
+        return True
+    names = re.findall(r"\b(?:needs|github)(?:\.[A-Za-z0-9_-]+)+", text)
+    for index, name in enumerate(sorted(set(names), key=len, reverse=True)):
+        text = text.replace(name, f"__name{index}__")
+    values = {f"__name{index}__": context.get(name, "") for index, name in enumerate(sorted(set(names), key=len, reverse=True))}
+    text = text.replace("!cancelled()", "True").replace("&&", " and ").replace("||", " or ").replace("!=", " __ne__ ")
+    text = re.sub(r"!(?!=)", " not ", text).replace(" __ne__ ", " != ")
+    if re.search(r"[^\w\s'()=!./*-]", text):
+        raise AssertionError(f"the expression has a form this test cannot read: {expression}")
+    return eval(text, {"__builtins__": {}, "True": True}, values)  # noqa: S307: the text is this repository's workflow
+
+
+class EvaluateTests(unittest.TestCase):
+    def test_reads_the_forms_the_jobs_use(self) -> None:
+        context = {"needs.gate.result": "success", "github.sha": HEAD, "needs.select.outputs.sha": GREEN}
+        self.assertEqual(evaluate(f"${{{{ {HEAD_OR_GREEN} }}}}", context), HEAD)
+        self.assertEqual(evaluate(HEAD_OR_GREEN, {**context, "needs.gate.result": "failure"}), GREEN)
+        self.assertTrue(evaluate("${{ !cancelled() && needs.gate.result != 'success' || github.sha == 'x' }}", {"needs.gate.result": "failure"}))
+        self.assertFalse(evaluate("needs.plan.outputs.needed == 'true'", {}))
+        self.assertFalse(evaluate("${{ !(needs.gate.result == 'success') }}", context))
 
 
 class CiDevGateTests(unittest.TestCase):
