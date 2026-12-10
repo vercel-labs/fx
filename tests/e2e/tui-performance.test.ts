@@ -132,16 +132,13 @@ function summary(values: readonly number[]) {
   };
 }
 
-function readCompleteTape(path: string): TapeFrame[] {
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    try {
-      return readTapeFrames(path);
-    } catch (error) {
-      lastError = error;
-    }
-  }
-  throw lastError;
+// fx writes a tape frame's header and its payload in two writes
+// (`src/core/workspace/record_tape.zig`), so a live reader can find the last
+// frame half-written, for as long as fx is kept off the CPU between them. Such
+// a frame is not written yet: every live reader here waits on whole frames and
+// reads again until its own deadline.
+function readWrittenFrames(path: string): TapeFrame[] {
+  return readTapeFrames(path, { ignoreTruncatedTail: true });
 }
 
 function stripTerminalEscapes(text: string): string {
@@ -193,19 +190,20 @@ async function measureAction(
   waitReady: () => Promise<unknown>,
   contentMarker?: string,
   // fx writes each tape frame after handing the bytes to the terminal, so the
-  // pane can show a frame before the tape has it. A marker is the frame's own
-  // signal, so a marked action reads the tape until it holds the marker; an
-  // unmarked one has no such signal, so its re-read is bounded.
-  tapeWaitMs = contentMarker === undefined ? TAPE_FRAME_WAIT_TIMEOUT_MS : TIMEOUT,
+  // pane can show a frame before the tape has it. The tape is read again until
+  // it holds the action's frames: a marked action's marker, or an unmarked
+  // action's first paint after its input. A frame that never lands still fails
+  // at this bound.
+  tapeWaitMs = TIMEOUT,
 ): Promise<{ firstPaint: number; contentReady: number }> {
-  const fromIndex = readCompleteTape(tapePath).length;
+  const fromIndex = readWrittenFrames(tapePath).length;
   action();
   await waitReady();
   const deadline = Date.now() + tapeWaitMs;
   let lastError: unknown;
   while (true) {
     try {
-      const latency = frameLatency(readCompleteTape(tapePath), fromIndex, contentMarker);
+      const latency = frameLatency(readWrittenFrames(tapePath), fromIndex, contentMarker);
       if (latency !== undefined) return latency;
       lastError = new Error(
         `recording did not contain content-ready stdout after input; marker=${JSON.stringify(contentMarker)}`,
@@ -239,11 +237,11 @@ async function waitForTapeQuiescence(
   timeoutMs = TIMEOUT,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  let lastLength = readCompleteTape(tapePath).length;
+  let lastLength = readWrittenFrames(tapePath).length;
   let quietSince = Date.now();
   while (Date.now() < deadline) {
     await Bun.sleep(2);
-    const length = readCompleteTape(tapePath).length;
+    const length = readWrittenFrames(tapePath).length;
     if (length !== lastLength) {
       lastLength = length;
       quietSince = Date.now();
@@ -272,19 +270,23 @@ async function waitForEscapedPaneChange(
 // frame on the tape shows. In an empty composer C-u changes nothing on the
 // pane, so a pane wait alone can return before fx reads the key; the next
 // measureAction would then start at that late frame, not at its own input.
-async function clearComposerReadByFx(session: TmuxSession, tapePath: string): Promise<void> {
-  const fromIndex = readCompleteTape(tapePath).length;
+async function clearComposerReadByFx(
+  session: Pick<TmuxSession, "sendKeysImmediate" | "waitForComposer">,
+  tapePath: string,
+  timeoutMs = TIMEOUT,
+): Promise<void> {
+  const fromIndex = readWrittenFrames(tapePath).length;
   session.sendKeysImmediate(["C-u"]);
-  const deadline = Date.now() + TIMEOUT;
+  const deadline = Date.now() + timeoutMs;
   while (
-    !readCompleteTape(tapePath)
+    !readWrittenFrames(tapePath)
       .slice(fromIndex)
       .some((frame) => frame.kind === 2 && frame.payload.includes(CONTROL_U))
   ) {
     if (Date.now() >= deadline) throw new Error("recording did not contain the C-u stdin frame");
     await Bun.sleep(1);
   }
-  await session.waitForComposer(TIMEOUT);
+  await session.waitForComposer(timeoutMs);
 }
 
 async function closeSurface(
@@ -1309,6 +1311,136 @@ describe("tape helpers", () => {
       expect(latency).toEqual({ firstPaint: 3, contentReady: 3 });
     } finally {
       clearTimeout(late);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("measureAction reads the tape until an unmarked action's first paint lands", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    let late: ReturnType<typeof setTimeout> | undefined;
+    try {
+      writeFileSync(tapePath, tapeHeader());
+      const latency = await measureAction(
+        tapePath,
+        () => appendFileSync(tapePath, tapeFrameBytes(2, 0, "\x1b[5~")),
+        async () => {
+          late = setTimeout(
+            () => appendFileSync(tapePath, tapeFrameBytes(1, 4, "page")),
+            TAPE_FRAME_WAIT_TIMEOUT_MS + 50,
+          );
+        },
+      );
+      expect(latency).toEqual({ firstPaint: 4, contentReady: 4 });
+    } finally {
+      clearTimeout(late);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("measureAction starts after a frame that is half-written when the action begins", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    try {
+      const earlier = tapeFrameBytes(1, 1, "earlier paint");
+      writeFileSync(tapePath, Buffer.concat([tapeHeader(), earlier.subarray(0, 12)]));
+      const latency = await measureAction(
+        tapePath,
+        () => {
+          appendFileSync(tapePath, earlier.subarray(12));
+          appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
+          appendFileSync(tapePath, tapeFrameBytes(1, 3, "[All]  General"));
+        },
+        async () => {},
+        "[All]  General",
+      );
+      expect(latency).toEqual({ firstPaint: 3, contentReady: 3 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("waitForTapeQuiescence waits through a half-written frame", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    let late: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const frame = tapeFrameBytes(1, 1, "paint");
+      writeFileSync(tapePath, Buffer.concat([tapeHeader(), frame.subarray(0, 9)]));
+      late = setTimeout(() => appendFileSync(tapePath, frame.subarray(9)), 10);
+      await waitForTapeQuiescence(tapePath, 20, TAPE_FRAME_WAIT_TIMEOUT_MS * 10);
+      expect(readWrittenFrames(tapePath).length).toBe(1);
+    } finally {
+      clearTimeout(late);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // A session that only writes the tape, for clearComposerReadByFx.
+  function tapeOnlySession(sendKeys: () => void): Pick<TmuxSession, "sendKeysImmediate" | "waitForComposer"> {
+    return {
+      sendKeysImmediate: () => sendKeys(),
+      waitForComposer: async () => "",
+    };
+  }
+
+  test("clearComposerReadByFx waits for a C-u frame that fx writes in two parts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    let late: ReturnType<typeof setTimeout> | undefined;
+    try {
+      writeFileSync(tapePath, tapeHeader());
+      const controlU = tapeFrameBytes(2, 0, "\x15");
+      let written = false;
+      await clearComposerReadByFx(
+        tapeOnlySession(() => {
+          appendFileSync(tapePath, controlU.subarray(0, 9));
+          late = setTimeout(() => {
+            appendFileSync(tapePath, controlU.subarray(9));
+            written = true;
+          }, 20);
+        }),
+        tapePath,
+      );
+      expect(written).toBe(true);
+    } finally {
+      clearTimeout(late);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("clearComposerReadByFx does not count a C-u that fx read before it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    let late: ReturnType<typeof setTimeout> | undefined;
+    try {
+      writeFileSync(tapePath, Buffer.concat([tapeHeader(), tapeFrameBytes(2, 0, "\x15")]));
+      let written = false;
+      await clearComposerReadByFx(
+        tapeOnlySession(() => {
+          late = setTimeout(() => {
+            appendFileSync(tapePath, tapeFrameBytes(2, 0, "\x15"));
+            written = true;
+          }, 20);
+        }),
+        tapePath,
+      );
+      expect(written).toBe(true);
+    } finally {
+      clearTimeout(late);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("clearComposerReadByFx throws when fx never reads the C-u", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    try {
+      writeFileSync(tapePath, Buffer.concat([tapeHeader(), tapeFrameBytes(2, 0, "\x15")]));
+      await expect(
+        clearComposerReadByFx(tapeOnlySession(() => {}), tapePath, TAPE_FRAME_WAIT_TIMEOUT_MS),
+      ).rejects.toThrow("recording did not contain the C-u stdin frame");
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
