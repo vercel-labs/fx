@@ -122,7 +122,10 @@ pub fn gifFirstFrame(alloc: Allocator, bytes: []const u8) Allocator.Error!Still 
 // PNG and APNG
 
 const png_signature = "\x89PNG\r\n\x1a\n";
-const png_chunk_overhead = 12;
+/// A chunk's length and type.
+const png_chunk_header_bytes = 8;
+/// The header and the checksum after the data.
+const png_chunk_overhead = png_chunk_header_bytes + 4;
 const png_end_chunk = "\x00\x00\x00\x00IEND\xae\x42\x60\x82";
 
 const PngChunk = struct {
@@ -142,7 +145,7 @@ fn pngChunkAt(bytes: []const u8, offset: usize) ?PngChunk {
 /// The type of the chunk at `offset` when its header is in `bytes`, whole
 /// or not.
 fn pngChunkKindAt(bytes: []const u8, offset: usize) ?*const [4]u8 {
-    if (offset + 8 > bytes.len) return null;
+    if (offset + png_chunk_header_bytes > bytes.len) return null;
     return bytes[offset + 4 ..][0..4];
 }
 
