@@ -1242,8 +1242,10 @@ test "a cut reply that streamed no text shows the escapes it holds as text, as s
     defer capture.deinit(alloc);
     const hooks = capture.hooks();
     const content = "Plain **bold** `code` \x1b[38;5;196mred\x1b[49m, \x1b[2J, \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ and \xc2\x9b31m end";
+    var stream_ctx = StreamChunkContext{ .hooks = &hooks, .turn_id = 1, .alloc = alloc };
+    defer stream_ctx.deinit();
 
-    const saved = try finishLengthLimitedToolCallCompletion(&hooks, arena_state.allocator(), .{ .content = content }, 0, "", "The reply hit its limit.");
+    const saved = try finishLengthLimitedToolCallCompletion(&hooks, arena_state.allocator(), .{ .content = content }, &stream_ctx, "", "The reply hit its limit.");
 
     // The forms `MarkdownProcessor.handleModelLine` writes for streamed text.
     try std.testing.expectEqualStrings(
