@@ -433,6 +433,57 @@ describe("fx ask gives back the colors its theme set", () => {
     },
     TIMEOUT,
   );
+
+  test.skipIf(!tmuxAvailable() || !Bun.which("python3"))(
+    "a stop sent to fx ask that leads its own session is forecast discarded in the trace, and fx ask goes on",
+    async () => {
+      let release: (() => void) | undefined;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const gateway = startDynamicFakeGateway(async () => {
+        await released;
+        return fakeGatewayFinalText("HOLLY_LEADS_ITS_SESSION");
+      });
+      gateways.push(gateway);
+      const { root, session, wire, wireHas } = await themedAskShell(gateway);
+      const trace = join(root.root, "trace.log");
+      const pidFile = join(root.root, "leader.pid");
+      // A shell's job leads its process group, which setsid(2) refuses, so
+      // a child of it leads the new session: the kernel then discards a stop
+      // sent to fx, as it does for fx under setsid(1).
+      const leader = [
+        "import os, sys",
+        "pid = os.fork()",
+        "if pid == 0:",
+        "    os.setsid()",
+        "    open(sys.argv[1], 'w').write(str(os.getpid()))",
+        "    os.execv(sys.argv[2], sys.argv[2:])",
+        "sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))",
+      ].join("\n");
+      await session.sendText(
+        `FX_TRACE_LOG=${shellQuote(trace)} FX_TRACE_SCOPES=ask python3 -c ${shellQuote(leader)} ${shellQuote(pidFile)} ${shellQuote(FX_BIN)} ask --no-save 'deck the halls'; echo "__FX_EXIT_$?__"`,
+      );
+      expect(await waitForCondition(() => gateway.requests.length > 0 && existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "", TIMEOUT)).toBe(true);
+      await wireHas(THEME_BACKGROUND);
+      // Ctrl+Z reaches only the terminal's foreground group, in the shell's
+      // session, so the stop goes to fx by its pid. kill(2) makes the signal
+      // pending before it returns, so fx takes it before it can read the
+      // reply, whose output restarts the presentation after the suspend.
+      process.kill(Number(readFileSync(pidFile, "utf8")), "SIGTSTP");
+      release!();
+      const restart = "presentation restarts below the shell after a suspend";
+      expect(await waitForCondition(() => /__FX_EXIT_\d+__/.test(readFileSync(wire, "latin1")), TIMEOUT)).toBe(true);
+      const written = readFileSync(wire, "latin1");
+      expect(written).toContain("HOLLY_LEADS_ITS_SESSION");
+      expect(written).toContain("__FX_EXIT_0__");
+      const traced = readFileSync(trace, "utf8");
+      const forecast = traced.indexOf("[ask] event=suspend_stop_likely_discarded dropped=ctrl_z_stop reason=process_group_leads_session");
+      expect(forecast).toBeGreaterThanOrEqual(0);
+      expect(forecast).toBeLessThan(traced.indexOf(restart));
+    },
+    TIMEOUT,
+  );
 });
 
 describe("fx ask presentation", () => {
