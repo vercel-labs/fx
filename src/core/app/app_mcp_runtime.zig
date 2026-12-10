@@ -298,6 +298,9 @@ pub const State = struct {
         };
         self.host_reload.finish();
         self.applyReload(outcome, .start_servers);
+        // The servers just changed, so the status line's next rebuild does
+        // not wait out the 250 ms between rebuilds.
+        self.host_status_at_ms = 0;
         self.host_reload_due = self.host_reload_again;
         self.host_reload_again = null;
         return true;
@@ -2066,6 +2069,36 @@ test "the host loads again when its config files change outside the session, onc
     try std.testing.expectEqual(@as(usize, 1), notices.len);
     try std.testing.expect(notices[0].warning);
     try std.testing.expectEqualStrings("The MCP config changed, but fx couldn't load it: ~/.fx/mcp.json isn't valid JSON. Your current servers are still active.", notices[0].text);
+}
+
+test "a reload that lands rebuilds the MCP status line at once, not after its 250 ms wait" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+    TestLoader.loads = 0;
+    TestLoader.fail = false;
+    const registry: tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(TestLoader.load, alloc, home, root, registry, .{});
+
+    _ = state.refreshHostStatus(1000);
+    try std.testing.expectEqual(@as(i64, 1000), state.host_status_at_ms);
+    try writeTestFile(&tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"linear":{"url":"https://mcp.linear.app/mcp"}}}
+    );
+    try std.testing.expect(state.refreshHost(alloc, home, root, registry, .files));
+    try landReload(&state);
+    // 10 ms later, well inside the wait: the line is built from the new
+    // servers, so it never names one the reload removed.
+    _ = state.refreshHostStatus(1010);
+    try std.testing.expectEqual(@as(i64, 1010), state.host_status_at_ms);
 }
 
 /// A reload that waits until the test lets it go or the reload is cancelled, as one does on a mod pin another fx holds.

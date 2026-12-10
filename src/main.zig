@@ -2760,7 +2760,10 @@ const App = struct {
     /// any agent runs, so each turn keeps the servers it started with.
     pub fn applyMcpHostReload(self: *App, agent: *agents.Agent) void {
         self.mcp.gateReload(self.noTurnGoing());
-        if (self.mcp.takeReload()) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+        if (self.mcp.takeReload()) {
+            self.refreshMcpHostStatus();
+            RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+        }
         _ = self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .requested);
         self.mcp.signInAfterAdd();
     }
