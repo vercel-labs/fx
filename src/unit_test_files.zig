@@ -111,6 +111,7 @@ test {
     _ = @import("core/app/app_input_runtime.zig");
     _ = @import("core/app/app_instances_runtime.zig");
     _ = @import("core/app/app_lifecycle.zig");
+    _ = @import("core/app/app_mcp_reload_job.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
     _ = @import("core/app/app_mods_runtime.zig");
     _ = @import("core/app/app_notification_runtime.zig");
@@ -338,6 +339,7 @@ test {
     _ = @import("core/mcp/access_policy.zig");
     _ = @import("core/mcp/atomic_value.zig");
     _ = @import("core/mcp/catalog_state.zig");
+    _ = @import("core/mcp/config_stamp.zig");
     _ = @import("core/mcp/elicitation.zig");
     _ = @import("core/mcp/elicitation_interaction.zig");
     _ = @import("core/mcp/features/tools.zig");

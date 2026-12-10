@@ -1425,6 +1425,8 @@ const App = struct {
         // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_wait` waits for it
         // within the exit's deadline.
         self.trace_job.cancel();
+        // First too, so an MCP reload changes no host from here on; `mcp_children_terminate` awaits it.
+        self.mcp.cancelReload();
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.holdsTerminal();
         // One deadline bounds the whole exit. Each wait below ends by its
@@ -1578,6 +1580,8 @@ const App = struct {
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
         // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_join` awaits it.
         self.trace_job.cancel();
+        // First too, so an MCP reload changes no host from here on; the MCP stop awaits it.
+        self.mcp.cancelReload();
         // Only real interactive sessions earn a shutdown report; failed
         // startups (no TTY, too small) reach deinit through errdefer and must
         // not write to the profile directory.
@@ -1718,9 +1722,11 @@ const App = struct {
     /// Ends fx as a closed window while any agent's turn runs: main's,
     /// another instance's, or a subagent's (`app_lifecycle.closeOnHangup`);
     /// returns when no turn is running. A closed window writes no trace: the
-    /// `/trace` job stops before its write, and the shutdown awaits it.
+    /// `/trace` job stops before its write, and the shutdown awaits it. An
+    /// MCP reload stops too and changes no host.
     pub fn closeOnHangup(self: *App) void {
         self.trace_job.cancel();
+        self.mcp.cancelReload();
         app_lifecycle.closeOnHangup(AgentsAppRuntime.anyTurnProcessing(self));
     }
 
@@ -2776,23 +2782,57 @@ const App = struct {
         if (changed) self.shell.render_requests.request(.footer);
     }
 
+    /// Each pass of the loop, and a waiting prompt's check: takes a reload
+    /// that ended off this thread, then starts the one a `/mcp` command
+    /// asked for, or the one more that a change during the last reload asked
+    /// for. A reload a prompt started changes the host only while no turn of
+    /// any agent runs, so each turn keeps the servers it started with.
     pub fn applyMcpHostReload(self: *App, agent: *agents.Agent) void {
+        self.mcp.gateReload(self.noTurnGoing());
+        if (self.mcp.takeReload()) {
+            self.refreshMcpHostStatus();
+            RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+        }
         _ = self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .requested);
         self.mcp.signInAfterAdd();
+    }
+
+    /// Whether no agent's turn runs or is queued. A prompt that waits to
+    /// start does not count: it closes the reload's gate right before its
+    /// turn starts (`holdMcpReloadPastTurn`). Main loop only.
+    fn noTurnGoing(self: *App) bool {
+        return !AgentsAppRuntime.anyWorkGoing(self);
+    }
+
+    /// Before a waiting prompt's turn: takes a reload that ended and starts
+    /// the one more a change during it asked for, as each pass does, then
+    /// says whether one still loads, which the prompt waits for.
+    pub fn collectPendingMcpReload(self: *App) input_submit_runtime.PendingMcpReload {
+        self.applyMcpHostReload(self.screenAgent());
+        return if (self.mcp.reloadPending()) .pending else .current;
+    }
+
+    /// A waiting prompt stops waiting for the MCP reload: the reload changes
+    /// the host after its turn. False while the reload is changing it.
+    pub fn holdMcpReloadPastTurn(self: *App) bool {
+        return self.mcp.holdReloadPastTurn();
     }
 
     pub fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
         return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .files);
     }
 
-    /// Before `agent`'s prompt: loads the MCP config again when it changed
-    /// outside this session, such as through `fx mcp add` in a shell or
-    /// another fx. Every agent uses the same servers, so a running or queued
-    /// turn of any of them keeps the servers it has; the next prompt after
-    /// it picks the change up. True when it loaded.
+    /// Before `agent`'s prompt: starts a reload of the MCP config when it
+    /// changed outside this session, such as through `fx mcp add` in a shell
+    /// or another fx. Every agent uses the same servers, so a running or
+    /// queued turn of any of them keeps the servers it has. The prompt waits
+    /// for the reload, with typing live, so its turn has the change; past
+    /// the limit it goes with the servers fx has, and the reload changes
+    /// them after its turn (`collectPendingMcpReload`). True when a reload
+    /// started.
     pub fn refreshMcpHostForPrompt(self: *App, agent: *agents.Agent) bool {
         if (AgentsAppRuntime.anyWorkGoing(self)) return false;
-        return self.refreshMcpHostFromFiles(agent);
+        return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .prompt);
     }
 
     pub fn mcpServerNames(self: *App, alloc: Allocator) ![]const []const u8 {
