@@ -4816,9 +4816,7 @@ test "SGR 0 resets to default" {
     try testing.expect(hi1.style.flags.underline);
     try testing.expect(hi1.style.bg.eql(.{ .indexed = 236 }));
     const ok1 = g.cellAt(1, 3).?;
-    try testing.expect(!ok1.style.flags.bold);
-    try testing.expect(!ok1.style.flags.underline);
-    try testing.expect(ok1.style.bg.eql(.default));
+    try testing.expect(ok1.style.eql(.{}));
 }
 
 test "SGR 9 and 29 apply and clear strikethrough" {
@@ -5070,8 +5068,7 @@ test "empty SGR \\x1b[m resets like \\x1b[0m" {
     const x = g.cellAt(1, 1).?;
     try testing.expect(x.style.flags.bold);
     const y = g.cellAt(1, 2).?;
-    try testing.expect(!y.style.flags.bold);
-    try testing.expect(y.style.fg.eql(.default));
+    try testing.expect(y.style.eql(.{}));
 }
 
 fn gridsEqual(a: Grid, b: Grid) bool {
@@ -5361,8 +5358,7 @@ test "diffBand clears active presentation before plain repaint cells" {
 
     const cell = previous.cellAt(1, 1).?;
     try testing.expectEqual(@as(u21, 'q'), cell.codepoint);
-    try testing.expect(!cell.style.flags.bold);
-    try testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+    try testing.expect(cell.style.eql(.{}));
     try testing.expect(previous.current_style.eql(.{}));
 }
 

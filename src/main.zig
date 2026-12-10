@@ -676,10 +676,13 @@ const App = struct {
         self.shell.writeProgramResume(&self.metrics, report);
     }
 
-    /// A quit the user chose: the next resume has no monitors to restart.
-    pub fn clearMonitorRecord(self: *Self) void {
+    /// Flushes pending monitor record changes while the session still holds its
+    /// writer lock, keeping the record and logs when monitors were active.
+    pub fn flushMonitorRecordForSession(self: *Self, agent: *const agents.Agent, session_id: []const u8) void {
         if (comptime !host_target.is_wasm) {
-            if (self.monitor_enabled) MonitorAppRuntime.clearRecord(self);
+            if (self.monitor_enabled and agent == &self.main_agent) {
+                MonitorAppRuntime.flushForClose(self, session_id);
+            }
         }
     }
 
@@ -1977,7 +1980,7 @@ const App = struct {
     }
 
     fn openUiWaitingForBackground(self: *App) bool {
-        const picker = &self.input_runtime.picker.file_completion;
+        const picker = &self.input_runtime.picker.draft.file_completion;
         const file_listing_in_flight = picker.active and !picker.indexed and picker.directory_request != null;
         // A held `/model <name>` applies as soon as its load ends.
         const model_loading = (self.model_cache.menu.active or self.model_cache.holdsModelQuery()) and self.model_cache.isLoading();
@@ -3241,6 +3244,10 @@ const App = struct {
         return AgentAppRuntime.requestToolPermissionSync(self, agent, arena, call, review_turn, permission_mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, mcp_review_schema_json, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
+    pub fn instructionReadAllowed(self: *App, agent: *agents.Agent, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant) !bool {
+        return AgentAppRuntime.instructionReadAllowed(self, agent, arena, path, permission_mode, local_grants, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+    }
+
     pub fn requestToolPermissionSyncWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, revalidation: ?agent_runtime.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8, mcp_review_schema_json: ?[]const u8) !command_admission.PermissionOutcome {
         return self.requestToolPermissionSync(agent, arena, call, review_turn, permission_mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, mcp_review_schema_json);
     }
@@ -4309,6 +4316,17 @@ const App = struct {
         {
             return;
         }
+        if (self.terminal_input_runtime.terminal_theme_monitor.takeHeldSchemeRequest()) {
+            // What a switch held during a paste or the probe, sent before the
+            // read it left here, so the read's guess waits for the report.
+            debug_trace.logf("theme", "theme_held_writes_sent", .{});
+            self.terminal.enableThemeNotifications() catch |err| {
+                debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+            };
+            self.terminal.requestThemeColorScheme() catch |err| {
+                debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+            };
+        }
         if (self.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now_ms)) |request| {
             debug_trace.logf("theme", "theme_query_requested kind={s}", .{@tagName(request)});
             const query_result = switch (request) {
@@ -5078,6 +5096,7 @@ const App = struct {
     pub fn loopSettleInputDeliveryEpoch(ctx: *anyopaque) !void {
         const self: *App = @ptrCast(@alignCast(ctx));
         try self.terminal_input_runtime.markDeferredSessionDeliveryEpoch(self.alloc);
+        defer self.terminal_input_runtime.noteDeliverySettled();
         if (!InputAppRuntime.terminalPasteActive(self)) return;
         try InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(
             self,
@@ -5401,16 +5420,12 @@ fn argsFromRaw(raw_args: []const [*:0]const u8) std.process.Args {
     return .{ .vector = raw_args };
 }
 
-/// Options for every process Io. fx starts its own tasks with `io.concurrent`,
-/// and they count against the capacity that limits `io.async`. Once fx holds
-/// that many tasks, std runs each `io.async` call inline, so
-/// `HostName.connect` tries a host's addresses one at a time and waits on an
-/// unreachable address instead of returning the reachable one.
+/// Options for the process Io, with `io_mod.process_async_limit`.
 fn processIoOptions(process_args: std.process.Args, env_block: std.process.Environ.Block) std.Io.Threaded.InitOptions {
     return .{
         .argv0 = .init(process_args),
         .environ = .{ .block = env_block },
-        .async_limit = .unlimited,
+        .async_limit = io_mod.process_async_limit,
     };
 }
 
@@ -8032,6 +8047,8 @@ fn testWaitStatus(need: @FieldType(types.RouteRecoveryStatus, "need"), comptime 
 fn testLiveWait(app: *App, child: *app_agents_runtime.ChildAgent, status: types.RouteRecoveryStatus) void {
     child.screen.transcript.notebook.worker_status.set_route_recovery(status);
     child.agent.worker.worker_processing = true;
+    // A running turn has an id, which a cancel of it names.
+    if (child.agent.worker.active_turn_id == 0) child.agent.worker.active_turn_id = 7;
     App.AgentsAppRuntime.noteChildWaiting(app, &child.agent, status);
 }
 
@@ -10169,6 +10186,113 @@ test "a picker list Esc hid stays with its own agent's draft, and another agent'
     try std.testing.expect(input.picker.isInlinePickerDismissed(&input.edit_state));
     try input.insertionState().insertSlice(alloc, "d");
     try std.testing.expect(!input.picker.isInlinePickerHidden(&input.edit_state));
+}
+
+test "a list's highlighted row stays with its own agent's draft through every kind of switch" {
+    const alloc = std.testing.allocator;
+    const Kind = enum { slash, file, model, copy, provider };
+    const Path = enum { show, agent_list };
+    const Lists = struct {
+        fn text(kind: Kind) []const u8 {
+            return switch (kind) {
+                .slash => "/h",
+                .file => "@src",
+                .model => "/model ",
+                .copy => "/copy ",
+                .provider => "/provider ",
+            };
+        }
+
+        // The person moves the list's highlight off its first row: arrows
+        // for the slash list, and the highlight each other list keeps.
+        fn move(app: *App, kind: Kind) !void {
+            const picker = &app.input_runtime.picker;
+            switch (kind) {
+                .slash => try sendTerminalBytes(app, "\x1b[B\x1b[B"),
+                .file => picker.draft.file_completion_index = 2,
+                .model => {
+                    try picker.highlightModel(app.alloc, "openai/gpt-5-nano");
+                    picker.draft.effort_highlight = .auto;
+                    picker.draft.speed_highlight = "fast";
+                },
+                .copy => {
+                    picker.draft.copy_completion_index = 2;
+                    picker.draft.copy_completion_moved = true;
+                },
+                .provider => picker.draft.provider_column_index = 2,
+            }
+        }
+
+        fn moved(app: *App, kind: Kind) bool {
+            const picker = &app.input_runtime.picker;
+            return switch (kind) {
+                .slash => picker.draft.slash_completion_index == 2,
+                .file => picker.draft.file_completion_index == 2,
+                .model => picker.modelHighlight() != null and picker.draft.effort_highlight != null and picker.draft.speed_highlight != null,
+                .copy => picker.draft.copy_completion_index == 2 and picker.draft.copy_completion_moved,
+                .provider => picker.draft.provider_column_index == 2,
+            };
+        }
+
+        fn atFirstRow(app: *App, kind: Kind) bool {
+            const picker = &app.input_runtime.picker;
+            return switch (kind) {
+                .slash => picker.draft.slash_completion_index == 0,
+                .file => picker.draft.file_completion_index == 0,
+                .model => picker.modelHighlight() == null and picker.draft.effort_highlight == null and picker.draft.speed_highlight == null,
+                .copy => picker.draft.copy_completion_index == 0 and !picker.draft.copy_completion_moved,
+                .provider => picker.draft.provider_column_index == 0,
+            };
+        }
+
+        // Shows `target` as the wait card's "Open <name>'s screen" does, or
+        // through the agent list, whose row for main comes first.
+        fn switchTo(app: *App, path: Path, target: ?*app_agents_runtime.ChildAgent) !void {
+            switch (path) {
+                .show => try App.AgentsAppRuntime.show(app, target),
+                .agent_list => {
+                    try app.openAgentsMenu();
+                    _ = try App.AgentsAppRuntime.moveMenu(app, if (target == null) -1 else 1, 10);
+                    try std.testing.expect(try App.AgentsAppRuntime.submitMenu(app));
+                },
+            }
+            try std.testing.expect(app.agent_on_screen == target);
+        }
+    };
+    for (std.enums.values(Path)) |path| {
+        for (std.enums.values(Kind)) |kind| {
+            errdefer std.debug.print("path={s} kind={s}\n", .{ @tagName(path), @tagName(kind) });
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            const child = try addTestChildAgent(&app, "child-1");
+
+            // The subagent's draft holds the list's text and its first row.
+            try Lists.switchTo(&app, path, child);
+            try sendTerminalBytes(&app, Lists.text(kind));
+            try Lists.switchTo(&app, path, null);
+
+            // Main's draft, with the same text, moves the highlight.
+            try sendTerminalBytes(&app, Lists.text(kind));
+            try Lists.move(&app, kind);
+            try std.testing.expect(Lists.moved(&app, kind));
+
+            // The subagent's list shows its own first row, and main's
+            // shows the row the person moved to when main comes back.
+            try Lists.switchTo(&app, path, child);
+            try std.testing.expectEqualStrings(Lists.text(kind), app.input_runtime.edit_state.input.items);
+            const child_first = Lists.atFirstRow(&app, kind);
+            try Lists.switchTo(&app, path, null);
+            try std.testing.expectEqualStrings(Lists.text(kind), app.input_runtime.edit_state.input.items);
+            try std.testing.expect(child_first);
+            try std.testing.expect(Lists.moved(&app, kind));
+        }
+    }
 }
 
 test "a $ skill list shows only for the draft of the agent on screen, through every kind of switch" {
@@ -17440,6 +17564,7 @@ test "restored prompts that join a $ draft leave the $ list on the text at the c
     const test_session_adapter = @import("core/session/session_adapter.zig");
     const Case = struct {
         name: []const u8,
+        draft: []const u8 = "use $de",
         agent_list_open: bool,
         esc_hid_list: bool = false,
         restored: []const u8,
@@ -17452,6 +17577,8 @@ test "restored prompts that join a $ draft leave the $ list on the text at the c
         .{ .name = "agent list over the draft", .agent_list_open = true, .restored = "restored prompt", .list_start = null },
         .{ .name = "restored $ word at the cursor", .agent_list_open = true, .restored = "run $de", .list_start = "use $de\n\nrun ".len },
         .{ .name = "Esc hid the draft's list", .agent_list_open = true, .esc_hid_list = true, .restored = "restored prompt", .list_start = null },
+        .{ .name = "empty composer, restored $ word", .draft = "", .agent_list_open = false, .restored = "run $de", .list_start = "run ".len },
+        .{ .name = "Esc hid the draft's list, restored $ word", .agent_list_open = false, .esc_hid_list = true, .restored = "run $de", .list_start = "use $de\n\nrun ".len },
     };
     for (cases) |case| {
         var tmp = std.testing.tmpDir(.{});
@@ -17502,9 +17629,14 @@ test "restored prompts that join a $ draft leave the $ list on the text at the c
         app.skills.items = @constCast(&skills);
         defer app.skills.items = &.{};
 
-        try sendTerminalBytes(&app, "use $de");
-        try std.testing.expect(app.skills.menu.active);
-        if (case.esc_hid_list) try sendTerminalBytes(&app, "\x1b[27u");
+        if (case.draft.len > 0) {
+            try sendTerminalBytes(&app, case.draft);
+            try std.testing.expect(app.skills.menu.active);
+        }
+        if (case.esc_hid_list) {
+            try sendTerminalBytes(&app, "\x1b[27u");
+            try std.testing.expect(!app.skills.menu.active);
+        }
         if (case.agent_list_open) {
             try sendTerminalBytes(&app, "\x18");
             try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
@@ -17516,7 +17648,8 @@ test "restored prompts that join a $ draft leave the $ list on the text at the c
 
         errdefer std.debug.print("case={s} composer=\"{s}\" cursor={d}\n", .{ case.name, app.input_runtime.edit_state.input.items, app.input_runtime.edit_state.cursor });
         const text = app.input_runtime.edit_state.input.items;
-        const expected_text = try std.mem.concat(alloc, u8, &.{ "use $de\n\n", case.restored });
+        const separator: []const u8 = if (case.draft.len > 0) "\n\n" else "";
+        const expected_text = try std.mem.concat(alloc, u8, &.{ case.draft, separator, case.restored });
         defer alloc.free(expected_text);
         try std.testing.expectEqualStrings(expected_text, text);
         try std.testing.expectEqual(text.len, app.input_runtime.edit_state.cursor);
@@ -17526,6 +17659,151 @@ test "restored prompts that join a $ draft leave the $ list on the text at the c
         try std.testing.expectEqual(case.list_start, shown_start);
         try std.testing.expectEqual(case.list_start != null, menu.active);
     }
+}
+
+/// Fails unless the `$` list shows on screen for the `$` word that starts at
+/// `start`, or shows nowhere when `start` is null.
+fn expectSkillListAt(app: *App, start: ?usize) !void {
+    const menu = &app.skills.menu;
+    const text = app.input_runtime.edit_state.input.items;
+    const shown_start: ?usize = if (menu.active and app.skills.menuVisible(text)) (if (menu.target) |target| target.start else null) else null;
+    try std.testing.expectEqual(start, shown_start);
+    try std.testing.expectEqual(start != null, menu.active);
+}
+
+const demo_skills = [_]skill_runtime.Skill{.{
+    .name = "demo",
+    .description = "demo",
+    .path = "/tmp/demo/SKILL.md",
+    .source = .workspace_shared,
+}};
+
+test "a failed or launch prompt that fx puts in the composer opens the $ list of its $ word at the cursor" {
+    const alloc = std.testing.allocator;
+    const Source = enum { failed_prompt, launch_prompt };
+    const Case = struct {
+        source: Source,
+        prompt: []const u8,
+        // Where the `$` word of the list shown starts, or null when none shows.
+        list_start: ?usize,
+    };
+    const cases = [_]Case{
+        .{ .source = .failed_prompt, .prompt = "run $de", .list_start = "run ".len },
+        .{ .source = .failed_prompt, .prompt = "run it", .list_start = null },
+        .{ .source = .launch_prompt, .prompt = "run $de", .list_start = "run ".len },
+    };
+    for (cases) |case| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        app.skills.items = @constCast(&demo_skills);
+        defer app.skills.items = &.{};
+
+        switch (case.source) {
+            .failed_prompt => try failPromptOnScreen(&app, case.prompt),
+            // `fx --resume <prompt>` whose picker closed and opened no
+            // session (D112): the prompt waits in the composer, unsent.
+            .launch_prompt => {
+                app.main_agent.submission.launch_prompt = try alloc.dupe(u8, case.prompt);
+                app.main_agent.submission.launch_prompt_waits = true;
+                try App.InputSubmitRuntime.collectLaunchPromptFacts(&app, max_prompt_history);
+            },
+        }
+
+        errdefer std.debug.print("source={t} composer=\"{s}\"\n", .{ case.source, app.input_runtime.edit_state.input.items });
+        try std.testing.expectEqualStrings(case.prompt, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(case.prompt.len, app.input_runtime.edit_state.cursor);
+        try expectSkillListAt(&app, case.list_start);
+    }
+}
+
+test "a failed prompt that closes a model picker over a $ draft gives the draft back with its $ list, unless Esc hid it" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |esc_hid_list| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        app.skills.items = @constCast(&demo_skills);
+        defer app.skills.items = &.{};
+        try sendTerminalBytes(&app, "use $de");
+        try std.testing.expect(app.skills.menu.active);
+        if (esc_hid_list) {
+            try sendTerminalBytes(&app, "\x1b[27u");
+            try std.testing.expect(!app.skills.menu.active);
+        }
+        // The worker asks for a model, so the picker sets the draft aside.
+        const handlers = app_callbacks.Bindings(App).workerEventHandlers(&app.main_agent);
+        try handlers.open_model_picker(handlers.ctx);
+        try std.testing.expect(app.input_runtime.model_picker_draft != null);
+        try std.testing.expect(!app.skills.menu.active);
+
+        try failPromptOnScreen(&app, "failed prompt");
+
+        errdefer std.debug.print("esc_hid_list={} composer=\"{s}\"\n", .{ esc_hid_list, app.input_runtime.edit_state.input.items });
+        try std.testing.expect(app.input_runtime.model_picker_draft == null);
+        try std.testing.expectEqualStrings("use $de", app.input_runtime.edit_state.input.items);
+        try expectSkillListAt(&app, if (esc_hid_list) null else "use ".len);
+    }
+}
+
+test "a forked prompt that ends in a $ word opens its $ list in the composer" {
+    const alloc = std.testing.allocator;
+    const test_session_adapter = @import("core/session/session_adapter.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try test_session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    const sid = blk: {
+        var model = "test-model".*;
+        const writer = try test_session_adapter.Session.create(alloc, &store, home, .app, .{
+            .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        defer writer.close();
+        try writer.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("run $de") },
+            .assistant = @constCast("done"),
+        } }, types.ConversationLanguage.default());
+        break :blk try alloc.dupe(u8, writer.id());
+    };
+    defer alloc.free(sid);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.deinit();
+    app.workspace_root = try alloc.dupe(u8, home);
+    // A catalog fetched just now for this access, so the fork's warmup
+    // starts no fetch: a unit test has no network (R7.3). A fetch's open
+    // job would outlive the App and leak when its lookup ends late.
+    app.model_cache.state = .ready;
+    app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+    app.model_cache.last_attempt_ms = model_catalog.clockMs();
+    const persistence = &app.main_agent.session_persistence;
+    persistence.v2 = try test_session_adapter.Session.resumeSession(alloc, &store, .{ .id = sid }, home, .app);
+    app.skills.items = @constCast(&demo_skills);
+    defer app.skills.items = &.{};
+
+    try App.SessionAppRuntime.openForkMenu(&app, &app.main_agent);
+    try std.testing.expect(persistence.fork_menu.active());
+    try sendTerminalBytes(&app, "\r");
+    try std.testing.expect(!app.model_cache.fetch_in_flight);
+    try std.testing.expect(app.model_cache.thread == null);
+
+    errdefer std.debug.print("composer=\"{s}\"\n", .{app.input_runtime.edit_state.input.items});
+    try std.testing.expect(!persistence.fork_menu.active());
+    try std.testing.expect(!std.mem.eql(u8, sid, persistence.v2.?.id()));
+    try std.testing.expectEqualStrings("run $de", app.input_runtime.edit_state.input.items);
+    try expectSkillListAt(&app, "run ".len);
 }
 
 test "a failed prompt of the agent the agent list opened on stays with it while the list previews another agent" {

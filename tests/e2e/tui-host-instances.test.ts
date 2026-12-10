@@ -912,34 +912,76 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
   );
 
   test(
-    "/close on the first instance removes its monitor record, so a later resume reports no restart",
+    "/close on the first instance keeps its monitor record, stops its command, and a later resume sends the restart note",
     async () => {
-      // The model starts one long monitor, then answers once the start is back.
-      const startThenAnswer = (body: string): Response =>
-        answered(body)
-          ? text("monitor_started", "MONITOR_CLOSE_STARTED")
-          : call("start_monitor", "monitor", { action: "start", command: "sleep 600", label: "sleeper" });
-      await withHost(startThenAnswer, {
-        instances: 2,
-        settings: { experimental: { monitor: true } },
-        env: { FX_PERMISSION_MODE: "full-access" },
-      }, async ({ home, session }) => {
-        await session.sendText("MONITOR_CLOSE start it");
-        await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_STARTED", 30_000);
-        const id = sessionHolding(home, "MONITOR_CLOSE_STARTED");
-        expect(id).not.toBeNull();
-        const record = join(home, ".fx", "monitors", `${id}.json`);
-        const deadline = Date.now() + 15_000;
-        while (!existsSync(record)) {
-          if (Date.now() > deadline) throw new Error(`no monitor record at ${record}`);
-          await Bun.sleep(50);
-        }
-        await session.sendText("/close");
-        await session.waitForPane((pane) => !/fx 1\/2/.test(pane) && !pane.includes("1 monitor"), 15_000);
-        await session.waitForComposer(15_000);
-        expect(existsSync(record)).toBe(false);
-        expect(existsSync(join(home, ".fx", "monitors", id!))).toBe(false);
-      });
+      const reuse = {
+        home: createIsolatedTestHome(),
+        workspace: realpathSync(mkdtempSync(join(tmpdir(), "fx-host-monitor-close-"))),
+      };
+      try {
+        let closedId = "";
+        const startThenAnswer = (body: string): Response =>
+          answered(body)
+            ? text("monitor_started", "MONITOR_CLOSE_STARTED")
+            : call("start_monitor", "monitor", { action: "start", command: "echo $$ > close-pid.txt; sleep 600", label: "sleeper" });
+        await withHost(startThenAnswer, {
+          reuse,
+          instances: 2,
+          settings: { experimental: { monitor: true } },
+          env: { FX_PERMISSION_MODE: "full-access" },
+        }, async ({ home, workspace, session }) => {
+          await session.sendText("MONITOR_CLOSE start it");
+          await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_STARTED", 30_000);
+          const id = sessionHolding(home, "MONITOR_CLOSE_STARTED");
+          expect(id).not.toBeNull();
+          closedId = id!;
+          const pidFile = join(workspace, "close-pid.txt");
+          const pidDeadline = Date.now() + 15_000;
+          while (!existsSync(pidFile)) {
+            if (Date.now() > pidDeadline) throw new Error(`no pid file at ${pidFile}`);
+            await Bun.sleep(50);
+          }
+          const pid = Number(readFileSync(pidFile, "utf8").trim());
+          await session.sendText("/close");
+          await session.waitForPane((pane) => !/fx 1\/2/.test(pane) && !pane.includes("1 monitor"), 15_000);
+          await session.waitForComposer(15_000);
+          const record = join(home, ".fx", "monitors", `${closedId}.json`);
+          expect(existsSync(record)).toBe(true);
+          const savedRecord = JSON.parse(readFileSync(record, "utf8"));
+          expect(savedRecord.monitors[0].id).toBe("mon-1");
+          expect(savedRecord.monitors[0].label).toBe("sleeper");
+          const stopDeadline = Date.now() + 15_000;
+          while (true) {
+            try {
+              process.kill(pid, 0);
+            } catch {
+              break;
+            }
+            if (Date.now() > stopDeadline) throw new Error(`monitor process ${pid} still running after /close`);
+            await Bun.sleep(50);
+          }
+        });
+
+        // Resume the closed session and verify the restart note arrives with no command running.
+        const resumeAnswer = (_body: string): Response => text("monitor_resumed", "MONITOR_CLOSE_RESUMED");
+        const resumeBodies = await withHost(resumeAnswer, {
+          reuse,
+          args: `--resume ${shellQuote(closedId)}`,
+          settings: { experimental: { monitor: true } },
+          env: { FX_PERMISSION_MODE: "full-access" },
+        }, async ({ home, session }) => {
+          await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_RESUMED", 30_000);
+          expect(existsSync(join(home, ".fx", "monitors", `${closedId}.json`))).toBe(false);
+        });
+        const noteReq = resumeBodies.find((body) => body.includes("were running in this session before it closed"));
+        expect(noteReq).toBeDefined();
+        expect(noteReq).toContain("mon-1");
+        expect(noteReq).toContain("sleeper");
+        expect(noteReq).toContain("sleep 600");
+      } finally {
+        cleanupIsolatedTestHome(reuse.home);
+        rmSync(reuse.workspace, { recursive: true, force: true });
+      }
     },
     120_000,
   );

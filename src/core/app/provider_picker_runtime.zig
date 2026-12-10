@@ -367,10 +367,10 @@ pub fn Runtime(comptime App: type) type {
             const count = columnOptions(app, query, &column);
             const picker = &app.input_runtime.picker;
             switch (query.stage) {
-                .provider => list_window.advanceSelectionWithin(&picker.provider_column_index, &picker.provider_column_window_start, count, delta, rows),
-                .method => list_window.advanceSelectionWithin(&picker.method_column_index, &picker.method_column_window_start, count, delta, rows),
-                .team => list_window.advanceSelectionWithin(&picker.team_column_index, &picker.team_column_window_start, count, delta, rows),
-                .key_source => list_window.advanceSelectionWithin(&picker.key_source_column_index, &picker.key_source_column_window_start, count, delta, rows),
+                .provider => list_window.advanceSelectionWithin(&picker.draft.provider_column_index, &picker.draft.provider_column_window_start, count, delta, rows),
+                .method => list_window.advanceSelectionWithin(&picker.draft.method_column_index, &picker.draft.method_column_window_start, count, delta, rows),
+                .team => list_window.advanceSelectionWithin(&picker.draft.team_column_index, &picker.draft.team_column_window_start, count, delta, rows),
+                .key_source => list_window.advanceSelectionWithin(&picker.draft.key_source_column_index, &picker.draft.key_source_column_window_start, count, delta, rows),
                 .api_key => {},
             }
         }
@@ -886,8 +886,8 @@ pub fn Runtime(comptime App: type) type {
 
         fn pinProviderHighlight(app: *App, index: usize, count: usize) void {
             const picker = &app.input_runtime.picker;
-            picker.provider_column_index = index;
-            picker.provider_column_window_start = list_window.updateEdgeStart(
+            picker.draft.provider_column_index = index;
+            picker.draft.provider_column_window_start = list_window.updateEdgeStart(
                 0,
                 count,
                 index,
@@ -923,10 +923,10 @@ pub fn Runtime(comptime App: type) type {
         fn currentIndex(app: *App, stage: ProviderPickerStage) usize {
             const picker = &app.input_runtime.picker;
             return switch (stage) {
-                .provider => picker.provider_column_index,
-                .method => picker.method_column_index,
-                .team => picker.team_column_index,
-                .key_source => picker.key_source_column_index,
+                .provider => picker.draft.provider_column_index,
+                .method => picker.draft.method_column_index,
+                .team => picker.draft.team_column_index,
+                .key_source => picker.draft.key_source_column_index,
                 .api_key => 0,
             };
         }
@@ -941,8 +941,8 @@ pub fn Runtime(comptime App: type) type {
 
         fn selectCurrentTeam(app: *App) void {
             const picker = &app.input_runtime.picker;
-            picker.team_column_index = 0;
-            picker.team_column_window_start = 0;
+            picker.draft.team_column_index = 0;
+            picker.draft.team_column_window_start = 0;
 
             const selection = app.auth.loadedTeamSelection() orelse return;
             // Only the rows the column shows can be the default, so the
@@ -953,8 +953,8 @@ pub fn Runtime(comptime App: type) type {
             // use (`tests/tla/team_readiness/TeamPick.tla` NeverDefaultKnownRefused).
             const index = team_readiness.defaultIndex(shown, saved);
             if (index >= shown.len) return;
-            picker.team_column_index = index;
-            picker.team_column_window_start = list_window.updateEdgeStart(
+            picker.draft.team_column_index = index;
+            picker.draft.team_column_window_start = list_window.updateEdgeStart(
                 0,
                 shown.len,
                 index,
@@ -973,7 +973,7 @@ pub fn Runtime(comptime App: type) type {
         fn syncMethodSelection(app: *App, provider: model_provider.ProviderId, method: provider_picker_catalog.Method) void {
             for (provider_picker_catalog.providerMethods(provider), 0..) |candidate, index| {
                 if (candidate != method) continue;
-                app.input_runtime.picker.method_column_index = index;
+                app.input_runtime.picker.draft.method_column_index = index;
                 return;
             }
         }
@@ -1443,7 +1443,7 @@ test "provider picker loading preserves query and selection instead of exposing 
     defer app.deinit();
     app.auth.inventory_refresh_active = true;
     try app.input_runtime.textReplacementState().replace(alloc, "/provider co");
-    app.input_runtime.picker.provider_column_index = 2;
+    app.input_runtime.picker.draft.provider_column_index = 2;
 
     const pending = columnFor(&app, .provider, "co");
     try std.testing.expectEqual(@as(usize, 1), pending.count);
@@ -1451,7 +1451,7 @@ test "provider picker loading preserves query and selection instead of exposing 
     try Runtime(ColumnTestApp).autocomplete(&app);
     Runtime(ColumnTestApp).navigate(&app, 1, list_window.default_max_picker_rows);
     try std.testing.expectEqualStrings("/provider co", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.provider_column_index);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.draft.provider_column_index);
 
     app.auth.inventory_refresh_active = false;
     const ready = columnFor(&app, .provider, "co");
@@ -1701,17 +1701,17 @@ test "the highlighted row wins when it has the typed label, else the first exact
     // The built-in and the connection both read `vercel`: the highlight decides,
     // for Enter and for Space alike, so Space on the connection opens nothing.
     const rt = Runtime(ColumnTestApp);
-    app.input_runtime.picker.provider_column_index = 0;
+    app.input_runtime.picker.draft.provider_column_index = 0;
     try std.testing.expectEqual(@as(?usize, 0), rt.selectedIndex(&app, query, &column));
     try std.testing.expectEqual(@as(?usize, 0), rt.typedIndex(&app, query, &column));
     try std.testing.expect(providerRowOpensMethods(column.provider_rows[0]));
-    app.input_runtime.picker.provider_column_index = 1;
+    app.input_runtime.picker.draft.provider_column_index = 1;
     try std.testing.expectEqual(@as(?usize, 1), rt.selectedIndex(&app, query, &column));
     try std.testing.expectEqual(@as(?usize, 1), rt.typedIndex(&app, query, &column));
     try std.testing.expect(!providerRowOpensMethods(column.provider_rows[1]));
 
     // The highlight rests on a row that does not read `vercel`, so the first exact match wins.
-    app.input_runtime.picker.provider_column_index = 2;
+    app.input_runtime.picker.draft.provider_column_index = 2;
     try std.testing.expectEqual(@as(?usize, 0), rt.selectedIndex(&app, query, &column));
     try std.testing.expectEqual(@as(?usize, 0), rt.typedIndex(&app, query, &column));
 
@@ -1723,7 +1723,7 @@ test "the highlighted row wins when it has the typed label, else the first exact
         .token_start = 0,
     };
     fillColumn(&app, .provider, "verc", &column);
-    app.input_runtime.picker.provider_column_index = 1;
+    app.input_runtime.picker.draft.provider_column_index = 1;
     try std.testing.expectEqual(@as(?usize, null), rt.typedIndex(&app, partial, &column));
     try std.testing.expectEqual(@as(?usize, 1), rt.selectedIndex(&app, partial, &column));
 }
@@ -1747,7 +1747,7 @@ test "Tab and the arrows act on no row while the column shows a loading status" 
         app.auth.team_list_loading = case.teams_loading;
         app.auth.inventory_refresh_active = case.inventory_refresh;
         try app.input_runtime.textReplacementState().replace(alloc, "/provider ");
-        app.input_runtime.picker.provider_column_index = 0;
+        app.input_runtime.picker.draft.provider_column_index = 0;
 
         var column: ColumnBuffer = .{};
         fillColumn(&app, .provider, "", &column);
@@ -1757,7 +1757,7 @@ test "Tab and the arrows act on no row while the column shows a loading status" 
         try rt.autocomplete(&app);
         try std.testing.expectEqualStrings("/provider ", app.input_runtime.edit_state.input.items);
         rt.navigate(&app, 1, list_window.default_max_picker_rows);
-        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.provider_column_index);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.draft.provider_column_index);
     }
 }
 
@@ -1782,11 +1782,11 @@ test "Space on a highlighted connection named vercel is consumed and keeps the t
 
     try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel");
     const picker = &app.input_runtime.picker;
-    picker.provider_column_index = 1;
+    picker.draft.provider_column_index = 1;
 
     try std.testing.expectEqual(rt.SpaceAction.consumed, rt.spaceAction(&app));
     try std.testing.expectEqualStrings("/provider vercel", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, 1), picker.provider_column_index);
+    try std.testing.expectEqual(@as(usize, 1), picker.draft.provider_column_index);
 }
 
 test "Tab on a highlighted connection named vercel keeps that connection highlighted" {
@@ -1812,7 +1812,7 @@ test "Tab on a highlighted connection named vercel keeps that connection highlig
     // highlight rests on the connection.
     try app.input_runtime.textReplacementState().replace(alloc, "/provider verc");
     const picker = &app.input_runtime.picker;
-    picker.provider_column_index = 1;
+    picker.draft.provider_column_index = 1;
 
     try rt.autocomplete(&app);
     try std.testing.expectEqualStrings("/provider vercel", app.input_runtime.edit_state.input.items);
@@ -1823,7 +1823,7 @@ test "Tab on a highlighted connection named vercel keeps that connection highlig
     fillColumn(&app, .provider, "vercel", &column);
     try std.testing.expectEqual(@as(usize, 2), column.count);
     try std.testing.expectEqual(ProviderRow{ .configured = 0 }, column.provider_rows[1]);
-    try std.testing.expectEqual(@as(usize, 1), picker.provider_column_index);
+    try std.testing.expectEqual(@as(usize, 1), picker.draft.provider_column_index);
 }
 
 /// `ColumnTestApp` on the libfx terminal's host profile, where the picker is
@@ -2021,11 +2021,11 @@ test "Left from a later column writes the provider and keeps the method highligh
     try std.testing.expect(try rt.stepBack(&app));
     try std.testing.expectEqualStrings("/login vercel ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(ProviderPickerStage.method, rt.columnQuery(&app).?.stage);
-    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.method_column_index);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.draft.method_column_index);
 
     try std.testing.expect(try rt.stepBack(&app));
     try std.testing.expectEqualStrings("/login ", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.provider_column_index);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.draft.provider_column_index);
 }
 
 test "the key column retires when its entry ends and leaves other text alone" {
@@ -2227,12 +2227,10 @@ test "a /provider column follows its text whatever edits and picker keys made it
     var teams_on_their_provider: usize = 0;
     var teams_on_another_provider: usize = 0;
     // How often the Google plan got each answer, the Google sign-ins that
-    // began, and those that began on a `busy` answer: a refusal while work
-    // runs opens no sign-in, since one would change the credential just as
-    // the choice would (#5068).
+    // began, and those that began in the step of each answer.
     var plan_answers_seen: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0);
     var google_sign_ins: usize = 0;
-    var sign_ins_on_busy: usize = 0;
+    var sign_ins_by_answer: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0);
     for (0..sequence_count) |_| {
         var edited = ColumnTestApp.init(alloc);
         defer edited.deinit();
@@ -2259,12 +2257,16 @@ test "a /provider column follows its text whatever edits and picker keys made it
             defer alloc.free(text_before);
             const handoffs_before = edited.auth.handoffs;
             const loads_before = edited.auth.team_outcomes_seen[@backingInt(TeamOutcome.loading)];
-            const busy_before = edited.auth.plan_answers_seen[@backingInt(PlanAnswer.busy)];
+            const answers_before = edited.auth.plan_answers_seen;
             const sign_ins_before = edited.auth.google_sign_ins;
             const step = try applyRandomStepForTest(&edited, random, &pieces);
             walk_steps[@backingInt(step)] += 1;
-            if (edited.auth.plan_answers_seen[@backingInt(PlanAnswer.busy)] > busy_before) {
-                sign_ins_on_busy += edited.auth.google_sign_ins - sign_ins_before;
+            // A step picks the Google plan at most once, so the sign-ins it
+            // began belong to that pick's answer.
+            for (edited.auth.plan_answers_seen, answers_before, 0..) |after, answers, answer| {
+                if (after == answers) continue;
+                try std.testing.expectEqual(answers + 1, after);
+                sign_ins_by_answer[answer] += edited.auth.google_sign_ins - sign_ins_before;
             }
             switch (step) {
                 .picker_key => {
@@ -2332,6 +2334,17 @@ test "a /provider column follows its text whatever edits and picker keys made it
         try std.testing.expect(count > 0);
     }
     try std.testing.expect(google_sign_ins > 0);
-    if (sign_ins_on_busy > 0) std.debug.print("{d} Google sign-ins began on a busy answer, of {d} busy answers\n", .{ sign_ins_on_busy, plan_answers_seen[@backingInt(PlanAnswer.busy)] });
-    try std.testing.expectEqual(@as(usize, 0), sign_ins_on_busy);
+    // The plan opens one sign-in for each answer that leaves no plan to use:
+    // it can't be used now, or there is no saved plan. A switch needs none,
+    // and a refusal while work runs opens none, since a sign-in would change
+    // the credential just as the choice would (#5068).
+    for (sign_ins_by_answer, plan_answers_seen, 0..) |began, seen, index| {
+        const answer: PlanAnswer = @fromBackingInt(@intCast(index));
+        const expected: usize = switch (answer) {
+            .switched, .busy => 0,
+            .unavailable, .sign_in_required => seen,
+        };
+        if (began != expected) std.debug.print("{d} Google sign-ins began on {d} {t} answers\n", .{ began, seen, answer });
+        try std.testing.expectEqual(expected, began);
+    }
 }

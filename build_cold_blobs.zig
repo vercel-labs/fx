@@ -8,8 +8,6 @@ pub const theme_names = [_][]const u8{
     "beige",
 };
 
-const review_data_marker = "{{REVIEW_DATA}}";
-
 const Span = struct {
     offset: u32,
     len: u32,
@@ -29,7 +27,7 @@ pub fn addModule(b: *std.Build) *std.Build.Module {
     ) catch @panic("OOM");
 
     emitThemesPack(b, wf, w);
-    emitReviewPolicy(b, wf, w);
+    emitSingleFile(b, wf, w, "review_policy", "src/core/permissions/review_policy_template.txt");
     emitSingleFile(b, wf, w, "bring_back", "src/core/runner/vercel/bring_back_script.txt");
     emitPack(b, wf, w, "shell_capture", &.{
         "src/core/terminal/capture_zsh_script.txt",
@@ -98,23 +96,6 @@ fn emitThemesPack(b: *std.Build, wf: *std.Build.Step.WriteFile, w: *std.Io.Write
         \\}
         \\
     ) catch @panic("OOM");
-}
-
-fn emitReviewPolicy(b: *std.Build, wf: *std.Build.Step.WriteFile, w: *std.Io.Writer) void {
-    const raw = readProjectFile(b, "src/core/permissions/review_policy_template.txt");
-    const marker_index = std.mem.find(u8, raw, review_data_marker) orelse
-        @panic("review_policy_template.txt is missing its review-data marker");
-    if (std.mem.find(u8, raw[marker_index + review_data_marker.len ..], review_data_marker) != null) {
-        @panic("review_policy_template.txt repeats its review-data marker");
-    }
-    const compressed = compressRawDeflate(b.allocator, raw);
-    _ = wf.add("review_policy.deflate", compressed);
-    w.print(
-        \\pub const review_policy_compressed = @embedFile("review_policy.deflate");
-        \\pub const review_policy_raw_len: usize = {d};
-        \\pub const review_policy_marker_index: usize = {d};
-        \\
-    , .{ raw.len, marker_index }) catch @panic("OOM");
 }
 
 fn emitSingleFile(

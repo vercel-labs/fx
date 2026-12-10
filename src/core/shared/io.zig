@@ -29,6 +29,16 @@ var global_raw_environ: ?RawEnviron = null;
 // each use and no pointer to it is kept.
 var global_libc_environ: bool = false;
 
+/// The `async_limit` of every process Io: the native binary's and the Node
+/// addon's. std's default, one less than the CPU count, lets only that many
+/// `io.async` calls run on workers, and runs each one past it inline on its
+/// caller. `HostName.connect` starts one `io.async` for each address, so with
+/// a low limit it tries a host's addresses one at a time and waits on an
+/// unreachable address instead of returning the reachable one; on 2 CPUs it
+/// does so with nothing else running. fx's own `io.concurrent` tasks count
+/// against the same limit.
+pub const process_async_limit: std.Io.Limit = .unlimited;
+
 pub fn setIo(zio: std.Io) void {
     real_io = processIo(zio);
 }
@@ -1490,6 +1500,31 @@ pub noinline fn milliTimestamp() i64 {
 pub noinline fn nanoTimestamp() i128 {
     const ts = std.Io.Timestamp.now(getIo(), .real);
     return @intCast(ts.nanoseconds);
+}
+
+/// A file time in milliseconds on the real clock, held at the ends of `i64`.
+/// A file system can report any time, also one whose milliseconds do not fit
+/// an `i64`, so a time far in the past stays the oldest and one far in the
+/// future stays the newest when files are sorted by it (R3.1).
+pub fn fileTimeMs(time: std.Io.Timestamp) i64 {
+    const ms = @divFloor(time.nanoseconds, std.time.ns_per_ms);
+    return std.math.cast(i64, ms) orelse if (ms < 0) std.math.minInt(i64) else std.math.maxInt(i64);
+}
+
+test "a file time holds at the ends of i64 on both sides" {
+    const at = struct {
+        fn ns(value: i96) std.Io.Timestamp {
+            return .{ .nanoseconds = value };
+        }
+    };
+    try std.testing.expectEqual(@as(i64, 0), fileTimeMs(at.ns(0)));
+    try std.testing.expectEqual(@as(i64, 1_800_000_000_000), fileTimeMs(at.ns(1_800_000_000_000 * std.time.ns_per_ms + 999_999)));
+    try std.testing.expectEqual(@as(i64, -1), fileTimeMs(at.ns(-1)));
+    const far_ns = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s;
+    try std.testing.expectEqual(std.math.maxInt(i64), fileTimeMs(at.ns(far_ns)));
+    try std.testing.expectEqual(std.math.minInt(i64), fileTimeMs(at.ns(-far_ns)));
+    try std.testing.expectEqual(std.math.maxInt(i64), fileTimeMs(at.ns(std.math.maxInt(i96))));
+    try std.testing.expectEqual(std.math.minInt(i64), fileTimeMs(at.ns(std.math.minInt(i96))));
 }
 
 /// The deadline `duration_ms` after `now_ms`, held at the largest time
@@ -3595,4 +3630,38 @@ pub fn reserveClosedStandardStreams() void {
             _ = std.c.close(held);
         }
     }
+}
+
+test "an async call on a process Io runs on a worker while fx's own tasks hold every CPU" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = process_async_limit });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // As many held tasks as the CPU count, past std's default limit of one
+    // less, as fx's helper tasks can be while a request connects.
+    var release: std.Io.Event = .unset;
+    const Hold = struct {
+        fn run(gate: *std.Io.Event, held_io: std.Io) void {
+            gate.wait(held_io) catch {};
+        }
+    };
+    var held: [64]std.Io.Future(void) = undefined;
+    const count = @min(std.Thread.getCpuCount() catch 1, held.len);
+    var started: usize = 0;
+    defer {
+        release.set(io);
+        for (held[0..started]) |*future| future.await(io);
+    }
+    while (started < count) : (started += 1) {
+        held[started] = try io.concurrent(Hold.run, .{ &release, io });
+    }
+
+    const Probe = struct {
+        fn run() std.Thread.Id {
+            return std.Thread.getCurrentId();
+        }
+    };
+    var probe = io.async(Probe.run, .{});
+    try std.testing.expect(probe.await(io) != std.Thread.getCurrentId());
 }

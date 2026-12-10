@@ -104,6 +104,8 @@ Key rules:
 
 * `src/core/regex/` owns fx's linear-time regular expression compiler and matcher (`regex.zig`). Its front door imports only `std`, allocates nothing per match, performs no I/O, and keeps no global state.
 
+* `src/core/images/image_fit/` makes a copy of a PNG that a model takes: it decodes the PNG one row at a time through a box filter and writes a baseline JPEG within a pixel and byte limit. Image capture calls it when an attached PNG is larger than a model takes. Outside code imports only its front door, `image_fit.zig`, and the module imports only `std` and its own files. `scripts/check-image-fit-boundary.sh` enforces this in CI.
+
 * `src/hooks/` is the hooks engine. It parses hook files, matches hooks to fx events, runs them through its host, and merges their answers into one outcome. Its files import only `std`, each other, and the `std`-only regex front door (`src/core/regex/regex.zig`), the host passes in every service through `src/hooks/host.zig`, and outside code imports only its front door, `hooks.zig`. `scripts/check-hooks-boundary.sh` enforces this in CI.
 
 * `src/tools/` owns built-in tool implementations. Generic tool contracts and dispatch live in `src/core/tooling/`. Default tool specs are centralized in `src/core/tooling/tool_specs.zig` or `src/builtins/tools.zig`, not in individual tool files.
@@ -111,6 +113,8 @@ Key rules:
 * `src/ui/` owns terminal rendering, event loop, input, transcript. It must not own product state.
 
 * A transcript notebook's entries, tool details, and command output blocks change only in `src/ui/transcript/store.zig`, `src/ui/transcript/command_output_runtime.zig`, and the detail door of `src/ui/transcript/runtime.zig`, its named setters and list functions, and in the fixtures that build a notebook before its first preparation, `src/ui/transcript/runtime_tests.zig` and `benchmarks/approval_review.zig`; other code reads a tool detail with `toolDetailForEntry`. `scripts/check-transcript-write-boundary.sh` enforces this in CI for `src/` and `benchmarks/`, also for a write through a local name for a list. It reads names and lines, not types. It does not follow a local name for the notebook itself, a write split over two lines, a bulk builtin such as `@memcpy` or `std.mem.reverse`, or a pointer or slice to the notebook or its lists that a function hands to another, so a review still checks those.
+
+* `src/ui/transcript/derived/` keeps what a notebook's preparations derive from its content, the tool-group projection, and the first entry a write changed since; every write path notes that entry there, and a write that changes nothing notes nothing. Outside code imports only its front door, `derived.zig`, and `scripts/check-transcript-derived-boundary.sh` enforces this in CI.
 
 * Every tmux command fx runs goes through `src/ui/tmux_command.zig`. In a test build it reaches only a server of the test's own, by a socket in the test's tmp folder, and never the default server or the one `TMUX` names, so a test never touches the developer's tmux. `scripts/check-tmux-door-boundary.sh` enforces in CI that no other file under `src/`, tests included, names tmux as a command.
 

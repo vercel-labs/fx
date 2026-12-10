@@ -495,7 +495,7 @@ fn buildFooterSurfaceProjection(
     const picker_selection_index: usize = if (show_skills_query)
         ctx.skills_menu.selected_index
     else if (show_slash_query)
-        ctx.input.picker.slash_completion_index
+        ctx.input.picker.draft.slash_completion_index
     else if (show_auth_picker)
         ctx.auth_picker.selectedIndex()
     else if (show_model_query)
@@ -509,7 +509,7 @@ fn buildFooterSurfaceProjection(
     const picker_window_start: usize = if (show_skills_query)
         ctx.skills_menu.window_start
     else if (show_slash_query)
-        ctx.input.picker.slash_completion_window_start
+        ctx.input.picker.draft.slash_completion_window_start
     else if (show_model_query)
         ctx.model_completion_window_start
     else if (show_provider_query)

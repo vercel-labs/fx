@@ -161,6 +161,9 @@ jobs:
       - name: Check agents boundary
         run: ./scripts/check-agents-boundary.sh
 
+      - name: Check image fit boundary
+        run: ./scripts/check-image-fit-boundary.sh
+
       - name: Check recovery boundary
         run: ./scripts/check-recovery-boundary.sh
 
@@ -205,6 +208,9 @@ jobs:
 
       - name: Check transcript write boundary
         run: ./scripts/check-transcript-write-boundary.sh
+
+      - name: Check transcript derived state boundary
+        run: ./scripts/check-transcript-derived-boundary.sh
 
       - name: Check turn settings boundary
         run: ./scripts/check-turn-settings-boundary.sh
@@ -741,10 +747,12 @@ jobs:
           node --experimental-wasm-jspi sdk/tests/test-host-tools.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-hooks.mjs wasm
           env LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-agent-steering.mjs wasm
+          node --experimental-wasm-jspi sdk/tests/test-core-steering-close.mjs
           node --experimental-wasm-jspi sdk/tests/test-host-tool-cancel.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-mcp-adapter.mjs http wasm
           node --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm
           node --experimental-wasm-jspi sdk/tests/test-wasm-stderr.mjs
+          node --experimental-wasm-jspi sdk/tests/test-wasm-abort-effects.mjs
 
       - name: Test durable sessions on Wasm
         run: |
@@ -1810,6 +1818,7 @@ jobs:
             scripts/check-control-files-boundary.sh
             scripts/check-gateway-routing-boundary.sh
             scripts/check-hooks-boundary.sh
+            scripts/check-image-fit-boundary.sh
             scripts/check-indexer-boundary.sh
             scripts/check-libfx-boundary.sh
             scripts/check-mods-store-boundary.sh
@@ -1825,6 +1834,7 @@ jobs:
             scripts/check-tmux-door-boundary.sh
             scripts/check-tool-bridge-boundary.sh
             scripts/check-toolbox-boundary.sh
+            scripts/check-transcript-derived-boundary.sh
             scripts/check-transcript-write-boundary.sh
             scripts/check-turn-settings-boundary.sh
             scripts/check-unused-imports.sh

@@ -484,6 +484,7 @@ test "OpenAI Codex replies bind their reasoning from GPT-6 on, and Codex writes 
 
 test "every model Codex sign-in serves is OpenAI's" {
     for ([_][]const u8{ "gpt-6.1-sol", "gpt-5.4-mini", "gpt-5.3-codex", "codex-mini-latest" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(agent_stream_provider.fromOpenAIOrAnthropic(model));
     }
 }
@@ -817,6 +818,7 @@ test "OpenAI Codex wipes the error body it reads and parses, over the limit too"
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     const alloc = std.testing.allocator;
     for ([_]usize{ 16 * 1024, max_error_body_bytes }) |pad| {
+        errdefer std.debug.print("failed case: {d}\n", .{pad});
         // The mark stands for what a body can quote. It is not the token: the
         // token's Bearer header is built elsewhere.
         const body = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", pad);
@@ -869,6 +871,7 @@ test "OpenAI Codex masks the token that a reply's error event quotes" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     const alloc = std.testing.allocator;
     for (responses_protocol.test_quoting_failures) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         const wire = try alloc.print("data: {s}\n\n", .{event});
         defer alloc.free(wire);
         const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
@@ -1103,7 +1106,9 @@ test "OpenAI Codex bounds every streamed argument representation and cleans stag
         prefix ++ "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"arguments\":\"four\"}}\n\n",
     };
     for (cases) |sse_text| {
-        errdefer std.debug.print("failed case: {s}\n", .{sse_text});
+        // Only the event after the shared prefix tells the cases apart, and it
+        // fits one line of the test runner's output.
+        errdefer std.debug.print("failed case: {s}\n", .{std.mem.trimEnd(u8, sse_text[prefix.len..], "\n")});
         try expectOpenAICodexSseError(
             error.OpenAICodexToolArgumentsTooLarge,
             sse_text,

@@ -306,6 +306,9 @@ test {
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");
     _ = @import("core/images/image_data.zig");
+    _ = @import("core/images/image_fit/image_fit.zig");
+    _ = @import("core/images/image_fit/jpeg_encode.zig");
+    _ = @import("core/images/image_fit/rgb_image.zig");
     _ = @import("core/images/image_route.zig");
     _ = @import("core/images/still_image.zig");
     _ = @import("core/indexer/bounded_read.zig");
@@ -547,6 +550,7 @@ test {
     _ = @import("core/shared/input_loop_guard.zig");
     _ = @import("core/shared/io.zig");
     _ = @import("core/shared/ipv6_loopback.zig");
+    _ = @import("core/shared/job_stop.zig");
     _ = @import("core/shared/json_comparison.zig");
     _ = @import("core/shared/json_decode.zig");
     _ = @import("core/shared/json_depth.zig");
@@ -871,6 +875,7 @@ test {
     _ = @import("ui/render_engine/frame_retention.zig");
     _ = @import("ui/render_engine/frame_scroll_plan.zig");
     _ = @import("ui/render_engine/frame_surface.zig");
+    _ = @import("ui/render_engine/link_rows.zig");
     _ = @import("ui/render_engine/markdown_document.zig");
     _ = @import("ui/render_engine/paint_plan.zig");
     _ = @import("ui/render_engine/question_resolution.zig");
@@ -888,6 +893,7 @@ test {
     _ = @import("ui/terminal/cursor_probe.zig");
     _ = @import("ui/terminal/launch_cursor.zig");
     _ = @import("ui/terminal/mode_rearm.zig");
+    _ = @import("ui/terminal/owed_replies.zig");
     _ = @import("ui/terminal/program_resume.zig");
     _ = @import("ui/terminal/program_status.zig");
     _ = @import("ui/terminal/terminal.zig");
@@ -897,6 +903,9 @@ test {
     _ = @import("ui/terminal/theme_protocol.zig");
     _ = @import("ui/tmux_command.zig");
     _ = @import("ui/transcript/command_output_runtime.zig");
+    _ = @import("ui/transcript/derived/derived.zig");
+    _ = @import("ui/transcript/derived/floors.zig");
+    _ = @import("ui/transcript/derived/memo.zig");
     _ = @import("ui/transcript/frozen_prefix.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
     _ = @import("ui/transcript/full_transcript_worker.zig");

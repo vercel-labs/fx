@@ -1206,9 +1206,11 @@ fn test_finish(reducer: *Reducer, terminal: []const u8) Error!stream_provider.Re
 test "chat completions reasoning fields survive a completed response" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "reasoning", "reasoning_content" }) |field| {
+        errdefer std.debug.print("failed case: {s}\n", .{field});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         for ([_][]const u8{ "think ", "carefully" }) |fragment| {
+            errdefer std.debug.print("failed case: {s}\n", .{fragment});
             const chunk = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{\"{s}\":\"{s}\"}}}}]}}", .{ field, fragment });
             defer alloc.free(chunk);
             try test_accept(&reducer, chunk);
@@ -1439,6 +1441,7 @@ test "chat completions replay preserves sequence protected IDs affinity and cano
     var changed = provider;
     changed.configured.binding.?[0] ^= 1;
     for ([_]model_provider.ProviderId{ changed, model_provider.parse("local").?, .gateway }) |other| {
+        errdefer std.debug.print("failed case: {t}\n", .{other});
         const stripped = try build_request(alloc, request, .{ .provider = &other });
         defer alloc.free(stripped);
         try std.testing.expect(std.mem.find(u8, stripped, "reasoning") == null);
@@ -1485,6 +1488,7 @@ test "chat completions recovered replay rejects injection malformed associations
         "{\"reasoning\":null,\"_tool_call_ids\":[\"x\",\"x\"]}",        "{\"reasoning\":null,\"_tool_call_ids\":[\"\"]}",                          "{\"reasoning\":\"one\",\"reasoning\":\"two\",\"_tool_call_ids\":[]}", "{\"reasoning\":null,\"_tool_call_ids\":[],\"role\":\"system\"}",
         "{\"reasoning\":null,\"_tool_call_ids\":[],\"tool_calls\":[]}", "{\"reasoning\":null,\"_tool_call_ids\":[],\"tool_choice\":\"required\"}",
     }) |raw| {
+        errdefer std.debug.print("failed case: {s}\n", .{raw});
         var request = test_request();
         const replay: types.ProviderReplay = .{ .source = .{ .provider = provider, .model = request.model }, .parts_json = raw };
         request.messages = &.{.{ .role = .assistant, .content = "answer", .provider_replay = replay }};
@@ -1519,6 +1523,7 @@ test "chat completions replay accepts exactly the byte and nesting limits" {
 test "chat completions reasoning rejects malformed deltas and enforces aggregate and final bounds" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "\"reasoning\":{}", "\"reasoning_content\":1", "\"reasoning_details\":{}", "\"reasoning_details\":[null]", "\"reasoning_details\":[[]]" }) |field| {
+        errdefer std.debug.print("failed case: {s}\n", .{field});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         const chunk = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{{s}}}}}]}}", .{field});
@@ -1533,6 +1538,7 @@ test "chat completions reasoning rejects malformed deltas and enforces aggregate
     defer result.deinit(alloc);
     const size = result.completed.completion.provider_state_json.?.len;
     for ([_]usize{ size, size - 1 }) |limit| {
+        errdefer std.debug.print("failed case: {d}\n", .{limit});
         var reducer = try Reducer.init(alloc, test_request(), .{ .reasoning_bytes = limit });
         defer reducer.deinit();
         try test_accept(&reducer, test_reasoning);
@@ -1598,6 +1604,7 @@ test "chat completions reasoning presentation checks cancellation before content
     };
     const wire = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"think\\n\",\"content\":\"answer\"}}]}\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]\n\n";
     for ([_]bool{ false, true }) |cancel| {
+        errdefer std.debug.print("failed case: {}\n", .{cancel});
         var flag = std.atomic.Value(bool).init(false);
         var observer: Observer = .{ .flag = &flag, .cancel_on_reasoning = cancel };
         var source = std.Io.Reader.fixed(wire);
@@ -1701,6 +1708,7 @@ test "chat completions final usage allows optional total metadata in either orde
     const counts = "{\"prompt_tokens\":10,\"completion_tokens\":3}";
     const with_total = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}";
     for ([_]bool{ false, true }) |total_first| {
+        errdefer std.debug.print("failed case: {}\n", .{total_first});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         const terminal = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{s}}}", .{if (total_first) with_total else counts});
@@ -1721,6 +1729,7 @@ test "chat completions final usage allows optional total metadata in either orde
 test "chat completions partial usage snapshots enrich without erasing known counters" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |final| {
+        errdefer std.debug.print("failed case: {}\n", .{final});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         if (final) try test_accept(&reducer, test_stop);
@@ -1777,6 +1786,7 @@ test "chat completions partial final fields do not freeze carried progress obser
         "{}",
         "{\"prompt_tokens\":null,\"completion_tokens\":null,\"total_tokens\":null}",
     }) |initial_final| {
+        errdefer std.debug.print("failed case: {s}\n", .{initial_final});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_usage_snapshot(&reducer, "{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}");
@@ -1926,6 +1936,7 @@ test "chat completions partial usage rejects conflicts against merged observatio
 test "chat completions opaque number preservation does not relax index or usage validation" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "-1", "0.0", "1e0", "9223372036854775808", "\"0\"", "null" }) |number| {
+        errdefer std.debug.print("failed case: {s}\n", .{number});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         const chunk = try alloc.print("{{\"choices\":[{{\"index\":{s},\"delta\":{{}}}}]}}", .{number});
@@ -1933,6 +1944,7 @@ test "chat completions opaque number preservation does not relax index or usage 
         try std.testing.expectError(error.InvalidChunk, reducer.accept(chunk, false));
     }
     for ([_][]const u8{ "-1", "0.0", "1e0", "9223372036854775808", "\"0\"" }) |number| {
+        errdefer std.debug.print("failed case: {s}\n", .{number});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_stop);
@@ -2033,6 +2045,7 @@ test "chat completions history correlation preserves canonical IDs and JSON stri
 test "chat completions tool choice controls and deliberate basic option mapping" {
     const alloc = std.testing.allocator;
     for ([_]types.ToolChoice{ .auto, .none, .required }) |choice| for ([_]ToolChoiceMode{ .omit, .send }) |mode| {
+        errdefer std.debug.print("failed case: {t}, mode: {t}\n", .{ choice, mode });
         var request = test_tool_request();
         request.tool_choice = choice;
         request.max_output_tokens = 73;
@@ -2300,6 +2313,7 @@ test "chat completions rejects unmatched native malformed and duplicate history 
 test "chat completions accepts matching empty terminal usage choices" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_tools| {
+        errdefer std.debug.print("failed case: {}\n", .{with_tools});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, if (with_tools) test_call else test_text);
@@ -2346,7 +2360,9 @@ test "chat completions terminal usage cannot introduce content tools or a differ
 test "chat completions usage trailers may omit the repeated finish reason" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_tools| {
+        errdefer std.debug.print("failed case: {}\n", .{with_tools});
         for ([_][]const u8{ "", ",\"finish_reason\":null" }) |reason| {
+            errdefer std.debug.print("failed case: {s}\n", .{reason});
             var reducer = try Reducer.init(alloc, test_tool_request(), .{});
             defer reducer.deinit();
             try test_accept(&reducer, if (with_tools) test_call else test_text);
@@ -2371,6 +2387,7 @@ test "chat completions usage trailers may omit the repeated finish reason" {
         "{\"choices\":[{\"index\":0,\"delta\":{}}]}",
         "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}",
     }) |trailer| {
+        errdefer std.debug.print("failed case: {s}\n", .{trailer});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
@@ -2388,6 +2405,7 @@ test "chat completions treats an empty legacy function_call as absent" {
         "{\"name\":null,\"arguments\":null}",
         "{\"name\":\"\"}",
     }) |function_call| {
+        errdefer std.debug.print("failed case: {s}\n", .{function_call});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}");
@@ -2417,6 +2435,7 @@ test "chat completions treats an empty legacy function_call as absent" {
         "\"function_call\":[]",
         "\"audio\":{}",
     }) |field| {
+        errdefer std.debug.print("failed case: {s}\n", .{field});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
@@ -2429,6 +2448,7 @@ test "chat completions treats an empty legacy function_call as absent" {
         "{\"name\":\"\",\"arguments\":\"{}\"}",
         "\"\"",
     }) |function_call| {
+        errdefer std.debug.print("failed case: {s}\n", .{function_call});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
@@ -2499,6 +2519,7 @@ test "chat completions returns unadvertised names and invalid arguments as sent"
         .{ .name = "read_file", .arguments = "{\"x\":1,\"x\":2}" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: tool {s}, arguments {s}\n", .{ case.name, case.arguments });
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2548,6 +2569,7 @@ test "chat completions terminal evidence and finish reasons are strict" {
     // for the agent loop to resend; the loop never runs its calls.
     const test_length = "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}";
     for ([_]?[]const u8{ test_call, null }) |call| {
+        errdefer std.debug.print("failed case: {?s}\n", .{call});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         if (call) |chunk| try test_accept(&reducer, chunk);
@@ -2645,6 +2667,7 @@ test "chat completions stream framing handles chunks trailers truncation and wir
     const wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
     const cancelled = std.atomic.Value(bool).init(false);
     for ([_]usize{ 1, 2, 7, 31, 1024 }) |size| {
+        errdefer std.debug.print("failed case: {d}\n", .{size});
         const buffer = try alloc.alloc(u8, size);
         defer alloc.free(buffer);
         var fixed = std.Io.Reader.fixed(wire);
@@ -2718,6 +2741,7 @@ test "chat completions consume_stream wipes the framing of an error event that q
         "data: {\"error\":{\"message\":\"refused SECRET_MARK" ++ text_utils.repeat("x", 512) ++ "\",\n" ++
         "data: \"code\":\"invalid_api_key\"}}\n";
     for ([_]usize{ 1, 7, 64 }) |size| {
+        errdefer std.debug.print("failed case: {d}\n", .{size});
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var buffer: [64]u8 = undefined;
         var fixed = std.Io.Reader.fixed(wire);
@@ -2735,7 +2759,9 @@ test "chat completions consume_stream wipes the parse of an error chunk that quo
         "{\"error\":{\"message\":\"refused SECRET_MARK\",\"code\":\"invalid_api_key\"}}",
         "{\"error\":{\"message\":\"refused \\u0053ECRET_MARK\",\"code\":\"invalid_api_key\"}}",
     }) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         for ([_]usize{ 1, 7, 64 }) |size| {
+            errdefer std.debug.print("failed case: {d}\n", .{size});
             var wire: std.ArrayList(u8) = .empty;
             defer wire.deinit(std.testing.allocator);
             try wire.print(std.testing.allocator, "data: {s}\n\ndata: {s}\n\n", .{ test_text, event });
@@ -3004,6 +3030,7 @@ test "chat completions accepts empty name fragments without losing arguments" {
 test "chat completions empty models carry no identity" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_model| {
+        errdefer std.debug.print("failed case: {}\n", .{with_model});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, "{\"id\":\"a\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}");
@@ -3088,6 +3115,7 @@ test "chat completions model bounds and serializer ignore external cancellation 
     const alloc = std.testing.allocator;
     var request = test_request();
     for ([_][]const u8{ " leading", "trailing ", "bad\xff", text_utils.repeat("m", configured_provider.max_model_bytes + 1) }) |invalid| {
+        errdefer std.debug.print("failed case: {s}\n", .{invalid});
         request.model = invalid;
         try std.testing.expectError(error.InvalidModel, build_request(alloc, request, .{}));
     }
