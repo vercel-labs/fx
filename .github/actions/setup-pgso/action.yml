@@ -36,7 +36,14 @@ runs:
     # No Zig cache: these jobs build and qualify release candidates, so a
     # cache from an earlier run must not reach them.
     - name: Setup Zig
-      if: inputs.zig == 'true' || inputs.llvm == 'true'
+      if: runner.os == 'macOS' && (inputs.zig == 'true' || inputs.llvm == 'true')
+      uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      with:
+        version: "0.17.1"
+        use-cache: false
+
+    - name: Setup Zig
+      if: runner.os == 'Linux' && (inputs.zig == 'true' || inputs.llvm == 'true')
       uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
       with:
         version: "0.17.1"
