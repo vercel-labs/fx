@@ -1248,12 +1248,15 @@ pub const SessionSink = union(enum) {
 
     // -- reads --------------------------------------------------------------
 
-    /// Visits the saved history, oldest turn first.
-    pub fn visitHistory(self: SessionSink, alloc: Allocator, visitor: anytype) !void {
-        switch (self) {
-            .none, .snapshot_store, .journal => return error.SessionPersistenceUnavailable,
-            .v2 => |log| try log.visitHistory(alloc, visitor),
-        }
+    /// Visits the saved history, oldest turn first. When a damaged line
+    /// stops the read, the turns of `held`, the history in memory, that come
+    /// after it follow, and it returns true
+    /// (`session_adapter.Session.visitHistoryWithHeld`).
+    pub fn visitHistoryWithHeld(self: SessionSink, alloc: Allocator, held: []const types.HistoryTurn, visitor: anytype) !bool {
+        return switch (self) {
+            .none, .snapshot_store, .journal => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.visitHistoryWithHeld(alloc, held, visitor),
+        };
     }
 
     // -- history pages (`src/acp/history_pages.zig`) ------------------------
