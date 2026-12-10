@@ -8,6 +8,7 @@ import dataclasses
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -127,22 +128,35 @@ REPEATED_CAT = '(if (c) "x" else "agent_turn_settings")' + ' ++ (if (c) "" else 
 
 def test_only_declarations(facts: zig_facts.Facts) -> set[str]:
     """The names of the file's private top-level declarations that only its
-    tests reach: each use of one is in a test or in another such
-    declaration, a fixture or a helper of the tests."""
+    tests reach: some code uses one, and each use of it outside its own body
+    is in a test or in another such declaration, a fixture or a helper of the
+    tests, as `check_test_sleeps.parts_in_test_code` reads test code. The set
+    grows from the tests, so two declarations that use only each other are
+    not in it. A use is a name Zig's parser reads, so a method called as
+    `self.helper()` is no use. It reads lines, not bytes: the tree passes zig
+    fmt, which puts each top-level declaration on lines of its own."""
     spans: dict[str, list[tuple[int, int]]] = {}
     for first, last, is_test, public, name in facts.decls:
         if not is_test and not public and name is not None:
             spans.setdefault(name, []).append((first, last))
-    tests = [(first, last) for first, last, _ in facts.tests]
-    changed = True
-    while changed:
-        changed = False
-        held = tests + [span for kept in spans.values() for span in kept]
-        for name in list(spans):
-            if any(used == name and not any(first <= line <= last for first, last in held) for line, used in facts.uses):
-                del spans[name]
-                changed = True
-    return set(spans)
+
+    def within(line: int, held: list[tuple[int, int]]) -> bool:
+        return any(first <= line <= last for first, last in held)
+
+    held = [(first, last) for first, last, _ in facts.tests]
+    found: set[str] = set()
+    grew = True
+    while grew:
+        grew = False
+        for name, own in spans.items():
+            if name in found:
+                continue
+            others = [line for line, used in facts.uses if used == name and not within(line, own)]
+            if others and all(within(line, held) for line in others):
+                found.add(name)
+                held += own
+                grew = True
+    return found
 
 
 class Repo:
@@ -1647,34 +1661,96 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
         result = repo.check("request-door")
         self.assertEqual(0, result.returncode, result.stderr)
         # A rule's line patterns read the code outside the tests the same way.
+        # The deep review of #5398: `orderedRemove` is a call the rule also
+        # finds by its name, so a write that only a line pattern finds and one
+        # through a local name, which only the alias patterns find, each check
+        # the line view's test spans on their own.
         remove = "var removed = shell.notebook.entries.orderedRemove(index); _ = &removed;"
-        for text, code in (
-            (f'fn drop(shell: *S, index: usize) void {{ {remove} }} test "t" {{}}\n', 1),
-            (f'test "t" {{}} fn drop(shell: *S, index: usize) void {{ {remove} }}\n', 1),
-            (f'test "t" {{ {remove} }}\n', 0),
-        ):
-            with self.subTest(text=text):
-                repo = Repo(self)
-                repo.write({"src/ui/transcript/painter.zig": text})
-                result = repo.check("transcript-write")
-                self.assertEqual(code, result.returncode, result.stderr)
+        assign = "shell.notebook.entries.items[0].kind = .text;"
+        alias = "const entries = shell.notebook.entries.items; entries[0].kind = .text;"
+        self.assertFalse(any(re.search(pattern, alias) for pattern in check_boundaries.TRANSCRIPT_WRITE_PATTERNS))
+        for write in (remove, assign, alias):
+            for text, code in (
+                (f'fn drop(shell: *S, index: usize) void {{ {write} }} test "t" {{}}\n', 1),
+                (f'test "t" {{}} fn drop(shell: *S, index: usize) void {{ {write} }}\n', 1),
+                (f'test "t" {{ {write} }}\n', 0),
+            ):
+                with self.subTest(text=text):
+                    repo = Repo(self)
+                    repo.write({"src/ui/transcript/painter.zig": text})
+                    result = repo.check("transcript-write")
+                    self.assertEqual(code, result.returncode, result.stderr)
 
     def test_each_declaration_a_door_scan_lists_is_a_private_one_that_only_tests_use(self) -> None:
         # The deep review of #5354: a listed declaration that is gone, made
         # pub, or used by production code would let its rule pass code it
         # must check, and the checker itself only needs the file to exist.
+        # The deep review of #5398: a Scan's `allowed_in` names the same kind
+        # of test helper, such as the indexer rule's `runGitForTest`.
+        checked = 0
         for name, rules in check_boundaries.RULES.items():
             for rule in rules:
-                if not isinstance(rule, check_boundaries.DoorScan) or not rule.allowed_decls:
+                if isinstance(rule, check_boundaries.DoorScan):
+                    listed = rule.allowed_decls
+                elif isinstance(rule, check_boundaries.Scan):
+                    listed = rule.allowed_in
+                else:
                     continue
-                read = zig_facts.read(ROOT, sorted({path for path, _ in rule.allowed_decls}))
-                for path, decl in rule.allowed_decls:
+                if not listed:
+                    continue
+                read = zig_facts.read(ROOT, sorted({path for path, _ in listed}))
+                for path, decl in listed:
                     with self.subTest(name, path=path, decl=decl):
                         facts = read[path]
                         found = [entry for entry in facts.decls if entry[4] == decl and not entry[2]]
                         self.assertTrue(found, f"{path} declares no {decl} at its top level")
                         self.assertFalse(any(entry[3] for entry in found), f"{path}: {decl} is pub")
                         self.assertIn(decl, test_only_declarations(facts), f"{path}: code outside the tests uses {decl}")
+                        checked += 1
+        self.assertGreater(checked, 3)
+
+    def test_a_test_only_declaration_is_private_and_used_only_by_tests(self) -> None:
+        # The deep review of #5398: the real-tree check above trusts this
+        # helper, so each way a declaration can fail it is tested here.
+        for source, expected in (
+            # A helper that only a test calls, and one that only it calls.
+            ('fn inner() void {}\nfn helper() void {\n    inner();\n}\ntest "t" {\n    helper();\n}\n', {"inner", "helper"}),
+            # A helper that calls itself is still the test's.
+            ('fn walk(n: u8) void {\n    if (n > 0) walk(n - 1);\n}\ntest "t" {\n    walk(2);\n}\n', {"walk"}),
+            # Production code uses it, so it and what it alone reaches are not.
+            ('fn inner() void {}\nfn helper() void {\n    inner();\n}\nfn run() void {\n    helper();\n}\ntest "t" {\n    helper();\n}\n', set()),
+            # Code outside the file can reach it.
+            ('pub fn helper() void {}\ntest "t" {\n    helper();\n}\n', set()),
+            ('export fn helper() void {}\ntest "t" {\n    helper();\n}\n', set()),
+            # Nothing uses it.
+            ('fn helper() void {}\ntest "t" {}\n', set()),
+            # Two declarations that use only each other.
+            ('fn ping() void {\n    pong();\n}\nfn pong() void {\n    ping();\n}\ntest "t" {}\n', set()),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(expected, test_only_declarations(zig_facts.read_text(source)))
+
+    def test_each_function_a_door_scan_allows_is_in_its_file(self) -> None:
+        # The deep review of #5398: a listed function that is gone or renamed
+        # leaves an entry that lets a later function of that name pass. An
+        # empty name allows the file's code that no function holds, so that
+        # entry must still allow something the rule finds there.
+        checked = 0
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                if not isinstance(rule, check_boundaries.DoorScan) or not rule.allowed_in:
+                    continue
+                read = zig_facts.read(ROOT, sorted({path for path, _ in rule.allowed_in}), calls=True)
+                for path, function in rule.allowed_in:
+                    with self.subTest(name, path=path, function=function):
+                        if function:
+                            functions = read[path].functions or ()
+                            self.assertIn(function, {named for _first, _last, named in functions}, f"{path} has no function {function}")
+                        else:
+                            unlisted = dataclasses.replace(rule, sources=(path,), allowed_in=tuple(entry for entry in rule.allowed_in if entry != (path, "")))
+                            self.assertTrue(check_boundaries.door_scan(check_boundaries.Tree(ROOT), unlisted), f"{path}: nothing outside its functions needs the entry")
+                        checked += 1
+        self.assertGreater(checked, 100)
 
     def test_a_session_log_append_after_the_first_test_is_found(self) -> None:
         repo = Repo(self)
