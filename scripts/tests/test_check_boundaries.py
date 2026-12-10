@@ -2012,5 +2012,49 @@ class RulesTests(unittest.TestCase):
                 self.assertIn(f"exec python3 -B -m scripts.check_boundaries {name}\n", text)
 
 
+class SameLineTestTests(unittest.TestCase):
+    """A top-level test and production code on one line, which zig fmt
+    keeps out of src/: FieldSwitchScan skips only what Zig's parser puts
+    inside the test (#5165)."""
+
+    def test_the_turn_settings_field_rule_skips_only_the_field_inside_a_test(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/agent/worker_runtime.zig": "fn fastMode(self: *W) bool {\n    return self.agent_turn_settings.fast_mode;\n}\n",
+                "src/core/session/speed.zig": (
+                    'fn before(w: anytype) void { _ = @field(w, "agent_turn_settings"); } test "t" {}\n'
+                    'test "t2" {} fn after(w: anytype) void { _ = @field(w, "agent_turn_settings"); }\n'
+                    'test "t3" { _ = @field(w, "agent_turn_settings"); } fn mixed(w: anytype) void { _ = @field(w, "agent_turn_settings"); }\n'
+                    'test "t4" { _ = @field(w, "agent_turn_settings"); }\n'
+                ),
+            }
+        )
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (1, 2, 3):
+            self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
+        self.assertNotIn(b"speed.zig:4:", result.stderr)
+
+    def test_the_session_store_switch_rule_skips_only_the_switch_inside_a_test(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/acp/new.zig": (
+                    'fn before(s: anytype) void { switch (s.sink) {} } test "t" {}\n'
+                    'test "t2" {} fn after(s: anytype) void { switch (s.sink) {} }\n'
+                    'test "t3" { switch (s.sink) {} } fn mixed(s: anytype) void { switch (s.sink) {} }\n'
+                    'test "t4" { switch (s.sink) {} }\n'
+                ),
+                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n",
+            }
+        )
+        result = repo.check("session-store")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (1, 2, 3):
+            self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
+        self.assertNotIn(b"new.zig:4:", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
