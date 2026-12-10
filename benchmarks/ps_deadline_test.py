@@ -299,7 +299,9 @@ def has_deadline(call: str) -> bool:
 def string_end(text: str, start: int) -> int:
     """The index just after the string that opens at `text[start]`. In a
     template, each `${...}` is read through its matching `}`, with any
-    string or template inside it, so a nested backtick does not end it."""
+    string or template inside it, so a nested backtick does not end it. A
+    string that the text ends in, also after a final backslash, ends at the
+    end of the text."""
     quote = text[start]
     index = start + 1
     while index < len(text):
@@ -325,7 +327,7 @@ def string_end(text: str, start: int) -> int:
                 index += 1
         else:
             index += 1
-    return index
+    return min(index, len(text))
 
 
 def shell_command(text: str, start: int) -> str:
@@ -529,6 +531,23 @@ class PsDeadlineTests(unittest.TestCase):
             value = chooser.choice(("", "-", "+", "(", "- (")) + chooser.choice(("0x", "0X", "0o", "0b", "0", "1", ".", "")) + body
             with self.subTest(value=value):
                 gives_no_deadline(value)
+
+    def test_file_text_never_ends_the_scan(self) -> None:
+        # The #5309 gate: a string that the file ends in, after a final
+        # backslash, made string_end step past the end, and shell_command
+        # raised IndexError.
+        for text in ('spawnSync("sh","-c","\\', 'execSync(`\\', 'spawnSync("sh", ["-c", `${"\\', "execSync('\\", 'spawnSync("sh","-c",`a ${`b\\'):
+            with self.subTest(text=text):
+                ps_calls_without_a_deadline(text)
+        # Hostile file text built from the scan's own tokens.
+        import random
+
+        parts = ("spawnSync(", "execSync(", "Bun.spawnSync([", '"sh"', '"-c"', '"ps"', "`", "${", "}", '"', "'", "\\", "/", "/*", "*/", "//", "\n", ",", "(", ")", "[", "]", "{", "timeout:", "0", "ps -p 1", " ")
+        chooser = random.Random(5309)
+        for _ in range(20_000):
+            text = "".join(chooser.choice(parts) for _ in range(chooser.randint(1, 12)))
+            with self.subTest(text=text):
+                ps_calls_without_a_deadline(text)
 
     def test_every_helper_in_the_scan_has_a_caller(self) -> None:
         # The deep review of #5163: masked() was left with no caller after
