@@ -4,6 +4,7 @@ bytes, resolves it to the file Zig reads, and prints every finding safely."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import pathlib
@@ -71,6 +72,8 @@ NAMED_FILES = (
     ),
     # The files whose raw thread starts the thread-start rule lists.
     *dict.fromkeys(path for path, _function in check_boundaries.THREAD_STARTS_BEFORE),
+    # The files whose test fixtures a rule allows by their declaration.
+    *dict.fromkeys(path for rules in check_boundaries.RULES.values() for rule in rules for path, _name in getattr(rule, "allowed_decls", ())),
     # A file of src/acp, the folder the session-store rule scans.
     "src/acp/server.zig",
     # The transcript's write door and the files the transcript-write rule allows.
@@ -1481,6 +1484,87 @@ class WorkerWaitTests(unittest.TestCase):
         self.assertIn(b"src/core/subagent/owner.zig:3:", result.stderr)
         for line in (b"worker_runtime.zig:3:", b"worker_runtime.zig:6:", b"worker_runtime.zig:9:", b"worker_runtime.zig:15:", b"owner.zig:4:", b"owner.zig:5:"):
             self.assertNotIn(line, result.stderr)
+
+
+class CallRulesBelowTheFirstTestTests(unittest.TestCase):
+    """#5335's review: request-door, session-log-writer, and worker-wait read
+    only the calls above each file's first test, so production code after it
+    was never checked."""
+
+    def test_a_request_after_the_first_test_is_found_but_not_in_a_fixture_the_rule_lists(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/gateway/client.zig": (
+                    "fn open(client: *Client) !void {\n"
+                    "    _ = try client.request(.GET, uri, .{});\n"
+                    "}\n"
+                    'test "first" {\n'
+                    "    _ = try client.request(.GET, uri, .{});\n"
+                    "}\n"
+                    "const RequestOpenProbe = struct {\n"
+                    "    fn open(self: *@This(), client: *Client) !void {\n"
+                    "        _ = try client.request(.GET, uri, .{});\n"
+                    "    }\n"
+                    "};\n"
+                    "fn later(client: *Client) !void {\n"
+                    "    _ = try client.request(.GET, uri, .{});\n"
+                    "}\n"
+                ),
+            }
+        )
+        result = repo.check("request-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/gateway/client.zig:13:     _ = try client.request(.GET, uri, .{});", result.stderr)
+        # The listed fixture's method shares a name with the file's own open,
+        # which the rule still checks.
+        self.assertIn(b"src/gateway/client.zig:2:     _ = try client.request(.GET, uri, .{});", result.stderr)
+        self.assertNotIn(b"client.zig:5:", result.stderr)
+        self.assertNotIn(b"client.zig:9:", result.stderr)
+
+    def test_a_session_log_append_after_the_first_test_is_found(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/session/importer.zig": (
+                    'test "first" {}\n'
+                    "fn importLater(handle: *sm.Session, events: []const Event) !u64 {\n"
+                    "    return handle.append(events);\n"
+                    "}\n"
+                ),
+            }
+        )
+        result = repo.check("session-log-writer")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/importer.zig:3:     return handle.append(events);", result.stderr)
+
+    def test_a_worker_wait_after_the_first_test_is_found_but_not_in_a_helper_the_rule_lists(self) -> None:
+        wait = "    worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch {};\n"
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/subagent/owner.zig": 'test "first" {}\nfn waitLater(worker: *W) void {\n' + wait + "}\n",
+                "src/core/subagent/tool_host.zig": 'test "first" {}\nfn waitForBlockedOnUser(worker: *W) void {\n' + wait + "}\n",
+            }
+        )
+        result = repo.check("worker-wait")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/subagent/owner.zig:3:     worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch {};", result.stderr)
+        self.assertNotIn(b"tool_host.zig", result.stderr)
+
+    def test_a_rule_that_reads_only_calls_reads_no_code_view(self) -> None:
+        # #5335's review: the thread-start check read the code view of every
+        # file of src/ and never used it, about 2 s and 175 MB on fx's tree.
+        repo = Repo(self)
+        repo.write({"src/core/worker.zig": 'const std = @import("std");\nfn f() void {}\n'})
+        git(repo.path, "add", "-A")
+        rule = check_boundaries.RULES["thread-start"][0]
+        tree = check_boundaries.Tree(repo.path)
+        self.assertEqual([], check_boundaries.door_scan(tree, rule))
+        self.assertIsNone(tree.facts["src/core/worker.zig"].code)
+        with_pattern = check_boundaries.Tree(repo.path)
+        check_boundaries.door_scan(with_pattern, dataclasses.replace(rule, patterns=(r"never_here",)))
+        self.assertIsNotNone(with_pattern.facts["src/core/worker.zig"].code)
 
 
 class StartDoorTests(unittest.TestCase):
