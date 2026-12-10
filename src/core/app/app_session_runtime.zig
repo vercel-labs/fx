@@ -2070,6 +2070,10 @@ pub fn Runtime(comptime App: type) type {
                     .{},
                 );
                 try continueWithFreshJsHostSession(app, agent);
+                // A bare --resume names no session, so its first prompt goes
+                // to this session's composer, unsent, as when a picker closes
+                // without opening one (D112).
+                launchPromptWaitsForPick(agent);
                 try app.writeDomainNotice(.{
                     .topic = "session",
                     .tone = .neutral,
@@ -2328,7 +2332,12 @@ pub fn Runtime(comptime App: type) type {
                     debug_trace.logf("session", "event=picker_folder_restart session={s}", .{question.request.session_id});
                     if (comptime @hasField(App, "session_folder_relaunch")) {
                         if (takeWaitingLaunchPrompt(agent, question.request.session_id)) |prompt| {
-                            if (prompt.sends) relaunch.launch_prompt = prompt.text else relaunch.unsent_prompt = prompt.text;
+                            if (prompt.sends) {
+                                relaunch.launch_prompt = prompt.text;
+                            } else {
+                                relaunch.unsent_prompt = prompt.text;
+                                relaunch.unsent_named_session = prompt.named_session;
+                            }
                         }
                         if (app.session_folder_relaunch) |*old| old.deinit(app.alloc);
                         app.session_folder_relaunch = relaunch;
@@ -2368,8 +2377,9 @@ pub fn Runtime(comptime App: type) type {
             agent.submission.launch_prompt = null;
             agent.submission.launch_prompt_waits = false;
             const sends = agent.submission.launch_prompt_session.is(session_id);
-            debug_trace.logf("input", "event=launch_prompt_to_restart sends={} prompt_bytes={d}", .{ sends, prompt.len });
-            return .{ .text = prompt, .sends = sends };
+            const named_session = agent.submission.launch_prompt_session.named();
+            debug_trace.logf("input", "event=launch_prompt_to_restart sends={} named_session={} prompt_bytes={d}", .{ sends, named_session, prompt.len });
+            return .{ .text = prompt, .sends = sends, .named_session = named_session };
         }
 
         /// One loop turn of the picker's open: takes a finished worker

@@ -15,6 +15,7 @@ const termScripts = [
   "test-term-workspace.mjs",
   "test-term-agents-md.mjs",
   "test-term-usage.mjs",
+  "test-term-launch-prompt.mjs",
 ];
 const commands = [
   [process.execPath, ["--experimental-wasm-jspi", fileURLToPath(new URL("test-wasm-jspi-tier-up.mjs", import.meta.url))]],
