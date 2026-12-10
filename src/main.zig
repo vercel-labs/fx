@@ -11272,15 +11272,7 @@ test "terminal clipboard paste event closes the agents menu and pastes into comp
     try app.input_runtime.edit_state.setText(alloc, "search");
     try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
 
-    const deliver = struct {
-        fn packet(target: *App, body: []const u8) void {
-            const reader = &target.terminal_input_runtime.terminal_clipboard_reader;
-            reader.beginPacket(target.alloc, 10);
-            for (body) |byte| _ = reader.feedOwnedByte(target.alloc, byte, 10);
-            for ("\x1b\\") |byte| _ = reader.feedOwnedByte(target.alloc, byte, 10);
-        }
-    }.packet;
-
+    const deliver = deliverTestClipboardPacket;
     deliver(&app, "type=read:status=OK:pw=c2VjcmV0MTIz");
     deliver(&app, "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==");
     deliver(&app, "type=read:status=DONE");
@@ -11299,6 +11291,181 @@ test "terminal clipboard paste event closes the agents menu and pastes into comp
     try App.TerminalClipboardAppRuntime.collectFacts(&app);
 
     try std.testing.expectEqualStrings("draft!", app.input_runtime.edit_state.input.items);
+}
+
+/// Hands `app` one clipboard packet from the terminal: `body` and its end,
+/// `ESC \`.
+fn deliverTestClipboardPacket(app: *App, body: []const u8) void {
+    const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+    reader.beginPacket(app.alloc, 10);
+    for (body) |byte| _ = reader.feedOwnedByte(app.alloc, byte, 10);
+    for ("\x1b\\") |byte| _ = reader.feedOwnedByte(app.alloc, byte, 10);
+}
+
+/// The terminal's paste event with only text on its clipboard, then, once
+/// fx asks for it, the text `pasted_b64`.
+fn deliverTestPasteEvent(app: *App, pasted_b64: []const u8) !void {
+    deliverTestClipboardPacket(app, "type=read:status=OK:pw=c2VjcmV0MTIz");
+    deliverTestClipboardPacket(app, "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==");
+    deliverTestClipboardPacket(app, "type=read:status=DONE");
+    try App.TerminalClipboardAppRuntime.collectFacts(app);
+    if (!app.terminal_input_runtime.terminal_clipboard_reader.pending()) return;
+    deliverTestClipboardPacket(app, "type=read:status=OK");
+    var data_buf: [128]u8 = undefined;
+    var data: std.Io.Writer = .fixed(&data_buf);
+    try data.print("type=read:status=DATA:mime=dGV4dC9wbGFpbg==;{s}", .{pasted_b64});
+    deliverTestClipboardPacket(app, data.buffered());
+    deliverTestClipboardPacket(app, "type=read:status=DONE");
+    try App.TerminalClipboardAppRuntime.collectFacts(app);
+}
+
+/// A sign-in that waits on its browser step and also takes a pasted code.
+fn enterTestCodeSignIn(app: *App) !void {
+    const login_flow = @import("core/auth/login_flow.zig");
+    const oauth = @import("core/auth/oauth.zig");
+    const fake_sign_in = struct {
+        fn poll(
+            _: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: oauth_transport.Provider,
+            _: oauth.Metadata,
+            _: []const u8,
+            _: []const u8,
+            _: *std.atomic.Value(bool),
+            _: std.Io.Clock.Timestamp,
+        ) !oauth.PollResult {
+            return .pending;
+        }
+        fn accept(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !void {}
+    };
+    const alloc = app.alloc;
+    const prepared: login_flow.PreparedLogin = .{
+        .metadata = .{
+            .issuer = try alloc.dupe(u8, "https://issuer.test"),
+            .device_authorization_endpoint = try alloc.dupe(u8, "https://issuer.test/authorize"),
+            .token_endpoint = try alloc.dupe(u8, "https://issuer.test/token"),
+        },
+        .device = .{
+            .device_code = try alloc.dupe(u8, "device-code"),
+            .user_code = try alloc.dupe(u8, ""),
+            .verification_uri = try alloc.dupe(u8, "https://issuer.test/authorize"),
+            .expires_in = 300,
+            .interval = 1,
+        },
+        .client_id = try alloc.dupe(u8, "client-id"),
+    };
+    try std.testing.expect(try app.auth.sign_in_flow.startPrepared(alloc, prepared, .{
+        .poll = .{ .poll_device_token = fake_sign_in.poll },
+        .submit_manual_code = fake_sign_in.accept,
+    }));
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .sign_in;
+    app.auth.sign_in_source = .grok_subscription;
+}
+
+const TestPromptUnderList = enum { none, question, wait_card };
+
+/// Shows `prompt` on the main agent, then opens the agent list over it.
+fn openTestAgentListOver(app: *App, prompt: TestPromptUnderList) !void {
+    const listed = try addTestChildAgent(app, "listed-id");
+    listed.name = try app.alloc.dupe(u8, "listed");
+    switch (prompt) {
+        .none => {},
+        .wait_card => app.main_agent.wait_card_prompt.active = true,
+        .question => {
+            const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
+            const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
+            try app.main_agent.question_prompt.syncFrom(app.alloc, &entries);
+        },
+    }
+    try app.openAgentsMenu();
+}
+
+fn expectTestPromptShowing(app: *App, prompt: TestPromptUnderList) !void {
+    try std.testing.expect(switch (prompt) {
+        .none => true,
+        .wait_card => app.main_agent.wait_card_prompt.isActive(),
+        .question => app.main_agent.question_prompt.isActive(),
+    });
+}
+
+// The terminal's paste event goes where a bracketed paste goes: to the
+// surface on top (`composer_menu.Menus.top`), here the sign-in picker over
+// the agent list, which stays open under it.
+test "a terminal paste event on the sign-in picker over the agent list fills the picker's field, and the list and the prompt it covers stay" {
+    const alloc = std.testing.allocator;
+    const Field = enum { api_key, sign_in_code };
+    for (std.enums.values(TestPromptUnderList)) |prompt| {
+        for (std.enums.values(Field)) |field| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var write_buf: [512]u8 = undefined;
+            var write_sink: std.Io.Writer = .fixed(&write_buf);
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            app.terminal.test_write_sink = &write_sink;
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.terminal_input_runtime.deinit(alloc);
+            defer app.auth.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            defer app.main_agent.question_prompt.deinit(alloc);
+            app.rebindAfterInit(&app.main_agent);
+            try openTestAgentListOver(&app, prompt);
+            switch (field) {
+                .api_key => {
+                    app.auth.openPicker(alloc);
+                    app.auth.openApiKeyPickerFromRoot(alloc);
+                },
+                .sign_in_code => try enterTestCodeSignIn(&app),
+            }
+
+            // "vck_key"
+            try deliverTestPasteEvent(&app, "dmNrX2tleQ==");
+
+            switch (field) {
+                .api_key => try std.testing.expectEqualStrings("vck_key", app.auth.api_key_input.items),
+                .sign_in_code => try std.testing.expectEqualStrings("vck_key", app.auth.sign_in_code_input.items),
+            }
+            try std.testing.expect(app.auth.pickerView().active);
+            try std.testing.expect(app.instances.agents_menu.open);
+            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            try expectTestPromptShowing(&app, prompt);
+        }
+    }
+}
+
+// The list alone on top takes a paste event as it takes a bracketed paste:
+// it closes on the agent it shows, and the paste goes to that agent's prompt
+// or draft.
+test "a terminal paste event on the agent list over a prompt closes the list, and the prompt takes the paste" {
+    const alloc = std.testing.allocator;
+    for ([_]TestPromptUnderList{ .question, .wait_card }) |prompt| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var write_buf: [512]u8 = undefined;
+        var write_sink: std.Io.Writer = .fixed(&write_buf);
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        app.terminal.test_write_sink = &write_sink;
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer app.terminal_input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        defer app.main_agent.question_prompt.deinit(alloc);
+        app.rebindAfterInit(&app.main_agent);
+        try openTestAgentListOver(&app, prompt);
+
+        try deliverTestPasteEvent(&app, "dmNrX2tleQ==");
+
+        // The prompt takes no pasted text, so fx asks the terminal for none.
+        try std.testing.expect(!app.instances.agents_menu.open);
+        try std.testing.expectEqualStrings("", write_sink.buffered());
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try expectTestPromptShowing(&app, prompt);
+    }
 }
 
 test "a search edit that makes the agent list show another agent keeps the cursor and selection where they were in the search" {
