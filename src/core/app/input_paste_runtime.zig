@@ -363,6 +363,25 @@ pub fn PasteEditRuntime(comptime App: type) type {
             try rejectUnsupportedPaste(app, .{ .unsupported_bytes = owner }, render_reason);
         }
 
+        /// Removes the C1 controls from a text field's paste, which is valid
+        /// UTF-8 by now, as the paste's filter drops its other control bytes:
+        /// the field would draw them for the terminal to act on (R4.6). A
+        /// paste of only C1 controls is left empty, and its rejection traces
+        /// it once.
+        fn dropPastedC1Controls(app: *App) void {
+            const paste = &app.input_runtime.paste;
+            const before = paste.buffer.items.len;
+            paste.buffer.items.len = text_utils.removeC1ControlsInPlace(paste.buffer.items).len;
+            const dropped = before - paste.buffer.items.len;
+            if (dropped > 0 and paste.buffer.items.len > 0) {
+                debug_trace.logf(
+                    "input",
+                    "paste dropped c1 controls owner={s} bytes={d} kept={d}",
+                    .{ @tagName(paste.owner), dropped, paste.buffer.items.len },
+                );
+            }
+        }
+
         /// Resets the paste after `owner` failed to take it and returns `err`.
         fn failPaste(app: *App, owner: paste_framing.Owner, err: anytype) @TypeOf(err) {
             app.input_runtime.paste.resetWithTrace(.{ .finalize_failed = .{
@@ -420,6 +439,10 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 };
                 try rejectUnsupportedPaste(app, .invalid_utf8, render_reason);
                 return;
+            }
+            switch (app.input_runtime.paste.owner) {
+                .composer, .question_freeform, .approval_amendment => dropPastedC1Controls(app),
+                .none, .decision_prompt, .auth_code, .auth_picker => {},
             }
 
             switch (app.input_runtime.paste.owner) {

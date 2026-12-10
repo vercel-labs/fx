@@ -776,6 +776,63 @@ test "terminal-safe text keeps its lines and tabs and shows every other control 
     }
 }
 
+/// Whether `codepoint` is a C1 control, U+0080 to U+009F. A terminal acts on
+/// one as on ESC and the byte after it: U+009B starts a control sequence.
+pub fn isC1Control(codepoint: u21) bool {
+    return codepoint >= 0x80 and codepoint <= 0x9f;
+}
+
+/// Removes every C1 control from `text`, which is valid UTF-8, and returns
+/// the part of `text` that is left. Every other character stays, in its
+/// order. Typed and pasted text loses its C1 controls as it loses its other
+/// control bytes, so a field never draws one (R4.6).
+pub fn removeC1ControlsInPlace(text: []u8) []u8 {
+    std.debug.assert(std.unicode.utf8ValidateSlice(text));
+    var kept: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        // Valid UTF-8, so every lead byte gives its sequence's length.
+        const sequence_len = std.unicode.utf8ByteSequenceLength(text[index]) catch unreachable;
+        const sequence = text[index .. index + sequence_len];
+        index += sequence_len;
+        const codepoint = display_width.decodeUtf8Sequence(sequence) catch unreachable;
+        if (isC1Control(codepoint)) continue;
+        @memmove(text[kept .. kept + sequence_len], sequence);
+        kept += sequence_len;
+    }
+    return text[0..kept];
+}
+
+test "removing C1 controls keeps every other character of U+0000 to U+00FF and beyond" {
+    const alloc = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    var codepoint: u21 = 0;
+    while (codepoint <= 0xff) : (codepoint += 1) {
+        var buf: [4]u8 = undefined;
+        const len = try std.unicode.utf8Encode(codepoint, &buf);
+        try raw.appendSlice(alloc, buf[0..len]);
+        if (codepoint < 0x80 or codepoint > 0x9f) try expected.appendSlice(alloc, buf[0..len]);
+    }
+    // Text that only looks near a C1 control stays whole: a joined emoji, a
+    // CJK character, combining marks, a non-breaking space, U+0100, the
+    // largest two-byte character, and a supplementary character whose
+    // continuation bytes are in the range 0x80 to 0x9F.
+    const others = "\u{1F469}\u{200D}\u{1F4BB} \u{6F22}\u{5B57} e\u{0301}\u{0308} \u{00A0}\u{0100}\u{07FF}\u{10080}\u{1F48B}";
+    try raw.appendSlice(alloc, others);
+    try expected.appendSlice(alloc, others);
+
+    const kept = removeC1ControlsInPlace(raw.items);
+    try std.testing.expectEqualSlices(u8, expected.items, kept);
+
+    var c1_only = "\u{0080}\u{009B}\u{009F}".*;
+    try std.testing.expectEqualStrings("", removeC1ControlsInPlace(&c1_only));
+    var around = "free \u{009b}31m \u{1F469}\u{200D}\u{1F4BB} tail".*;
+    try std.testing.expectEqualStrings("free 31m \u{1F469}\u{200D}\u{1F4BB} tail", removeC1ControlsInPlace(&around));
+}
+
 /// Returns true when `url` can be an OSC 8 link target as it is: printable
 /// ASCII with no space, so nothing in it can end the sequence. Show any other
 /// address as text instead.
@@ -2745,7 +2802,7 @@ fn escapedToken(
     };
     const escape = switch (codepoints) {
         .non_printing => isNonPrintingCodepoint(codepoint),
-        .controls => codepoint >= 0x80 and codepoint <= 0x9f,
+        .controls => isC1Control(codepoint),
     };
     if (escape) {
         return .{ .source_len = sequence_len, .bytes = writeCodepointEscape(buf, codepoint) };
@@ -2793,7 +2850,7 @@ fn writeCodepointEscape(buf: *[12]u8, codepoint: u21) []const u8 {
 /// Arabic letter mark (U+061C) is a bidirectional control like the marks
 /// from U+200E, so it shows as an escape with them.
 fn isNonPrintingCodepoint(codepoint: u21) bool {
-    return (codepoint >= 0x80 and codepoint <= 0x9f) or
+    return isC1Control(codepoint) or
         codepoint == 0x061c or
         (codepoint >= 0x200b and codepoint <= 0x200f) or
         (codepoint >= 0x2028 and codepoint <= 0x202e) or

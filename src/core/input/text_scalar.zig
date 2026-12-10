@@ -1,5 +1,6 @@
 const std = @import("std");
 const display_width = @import("../shared/display_width.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 pub const Owner = enum {
     composer,
@@ -20,6 +21,9 @@ pub const Scalar = struct {
 pub const DropReason = enum {
     invalid_utf8,
     owner_changed,
+    /// A typed C1 control, which a field would draw for the terminal to act
+    /// on, as a pasted one is removed (`text_utils.removeC1ControlsInPlace`).
+    c1_control,
 };
 
 pub const Drop = struct {
@@ -128,7 +132,7 @@ pub fn advance(state: State, owner: Owner, byte: u8) Transition {
     next.len += 1;
     if (next.len < next.expected_len) return .{ .next = next, .step = .{} };
 
-    _ = display_width.decodeUtf8Sequence(next.bytes[0..next.len]) catch {
+    const codepoint = display_width.decodeUtf8Sequence(next.bytes[0..next.len]) catch {
         return .{
             .next = .{},
             .step = .{ .dropped = .{
@@ -138,6 +142,16 @@ pub fn advance(state: State, owner: Owner, byte: u8) Transition {
             } },
         };
     };
+    if (text_utils.isC1Control(codepoint)) {
+        return .{
+            .next = .{},
+            .step = .{ .dropped = .{
+                .reason = .c1_control,
+                .owner = owner,
+                .bytes = next.len,
+            } },
+        };
+    }
     return .{
         .next = .{},
         .step = .{ .scalar = .{ .owner = owner, .bytes = next.bytes, .len = next.len } },
@@ -168,6 +182,47 @@ test "text scalar admission rejects invalid utf8 without retaining bytes" {
     try std.testing.expectEqual(DropReason.invalid_utf8, transition.step.dropped.?.reason);
     try std.testing.expectEqual(@as(usize, 1), transition.step.dropped.?.bytes);
     try std.testing.expect(!hasPending(transition.next));
+}
+
+/// Feeds the bytes of one character and returns the step of its last byte.
+/// The bytes before the last one only wait for the rest.
+fn admitWhole(owner: Owner, bytes: []const u8) !Step {
+    var state = State{};
+    for (bytes[0 .. bytes.len - 1]) |byte| {
+        const transition = advance(state, owner, byte);
+        try std.testing.expect(transition.step.scalar == null and transition.step.dropped == null);
+        state = transition.next;
+    }
+    const last = advance(state, owner, bytes[bytes.len - 1]);
+    try std.testing.expect(!hasPending(last.next));
+    return last.step;
+}
+
+test "text scalar admission drops a typed C1 control and keeps every other character" {
+    for ([_]Owner{ .composer, .question_freeform, .approval_amendment }) |owner| {
+        var codepoint: u21 = 0x80;
+        while (codepoint <= 0xff) : (codepoint += 1) {
+            var buf: [4]u8 = undefined;
+            const len = try std.unicode.utf8Encode(codepoint, &buf);
+            const step = try admitWhole(owner, buf[0..len]);
+            if (codepoint <= 0x9f) {
+                try std.testing.expect(step.scalar == null);
+                try std.testing.expectEqual(DropReason.c1_control, step.dropped.?.reason);
+                try std.testing.expectEqual(owner, step.dropped.?.owner);
+                try std.testing.expectEqual(@as(usize, 2), step.dropped.?.bytes);
+            } else {
+                try std.testing.expect(step.dropped == null);
+                try std.testing.expectEqualSlices(u8, buf[0..len], step.scalar.?.slice());
+            }
+        }
+        // A joiner, a CJK character, a combining mark, U+07FF, and a
+        // character whose continuation bytes are in 0x80 to 0x9F all stay.
+        for ([_][]const u8{ "\u{200D}", "\u{6F22}", "\u{0301}", "\u{07FF}", "\u{10080}", "\u{1F469}" }) |bytes| {
+            const step = try admitWhole(owner, bytes);
+            try std.testing.expect(step.dropped == null);
+            try std.testing.expectEqualStrings(bytes, step.scalar.?.slice());
+        }
+    }
 }
 
 test "text scalar admission drops an incomplete scalar when its owner changes" {

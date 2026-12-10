@@ -5020,16 +5020,17 @@ fn readAskMcpAnswers(
         // Checked before each prompt, so a terminal that hung up writes no prompt (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
         if (ctx.deps.stdin_hung_up(ctx.deps.stdin_ctx)) return error.TerminalHungUp;
         try ctx.writeStderr("\n");
-        try ctx.writeStderr(entry.question);
+        try writeStderrTerminalSafe(ctx, alloc, text_utils.terminalSafeText(entry.question));
         try ctx.writeStderr("\n");
         for (entry.options, 0..) |option, index| {
             var number_buffer: [32]u8 = undefined;
             const prefix = try std.mem.print(&number_buffer, "  {d}. ", .{index + 1});
             try ctx.writeStderr(prefix);
-            try ctx.writeStderr(option.label);
+            // One line each, so a label cannot draw a row that looks like the next option.
+            try writeStderrTerminalSafe(ctx, alloc, text_utils.terminalSafeTextLine(option.label));
             if (option.description) |description| {
                 try ctx.writeStderr(" — ");
-                try ctx.writeStderr(description);
+                try writeStderrTerminalSafe(ctx, alloc, text_utils.terminalSafeTextLine(description));
             }
             try ctx.writeStderr("\n");
         }
@@ -5053,6 +5054,15 @@ fn readAskMcpAnswers(
         answered.* += 1;
     }
     return true;
+}
+
+/// Writes `shown`, the `text_utils.terminalSafeText` or `terminalSafeTextLine`
+/// form of an MCP server's text, to stderr (R4.6). The answer still matches
+/// the server's own text.
+fn writeStderrTerminalSafe(ctx: *AskContext, alloc: Allocator, shown: anytype) !void {
+    const text = try alloc.print("{f}", .{shown});
+    defer alloc.free(text);
+    try ctx.writeStderr(text);
 }
 
 fn mapTerminalAnswer(
@@ -12581,6 +12591,46 @@ test "an MCP question answered in full returns every answer to its caller" {
     try std.testing.expectEqualStrings("eu", answers[1]);
     try std.testing.expectEqualStrings("fx", answers[2]);
     try std.testing.expectEqual(@as(usize, 3), stdin.next);
+}
+
+test "an MCP question draws its server's text terminal-safe and answers with that text unchanged" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var stdin: ScriptedStdin = .{ .lines = &.{ "1", "fx" } };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    // Raw text, as a caller that skips the elicitation's own cleaning would pass it.
+    const options = [_]types.QuestionOption{
+        .{ .label = "red\x1b[2J \u{1F469}\u{200D}\u{1F4BB}", .description = "warm\xc2\x9b31m\nfake" },
+        .{ .label = "blue\x1b]0;title\x07", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Pick\xc2\x9b2J one\nof two\x1b[1A", .options = &options },
+        .{ .question = "Name?", .options = &.{} },
+    };
+    const answers = (try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null)) orelse return error.TestExpectedAnswers;
+    defer {
+        for (answers) |answer| alloc.free(answer);
+        alloc.free(answers);
+    }
+
+    const shown = stderr_capture.bytes.items;
+    try std.testing.expect(std.mem.findScalar(u8, shown, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, shown, 0x07) == null);
+    try std.testing.expect(std.mem.find(u8, shown, "\xc2\x9b") == null);
+    try std.testing.expect(std.mem.find(u8, shown, "\nPick\\u{009b}2J one\nof two\\x1b[1A\n") != null);
+    try std.testing.expect(std.mem.find(u8, shown, "  1. red\\x1b[2J \u{1F469}\u{200D}\u{1F4BB} — warm\\u{009b}31m\\x0afake\n") != null);
+    try std.testing.expect(std.mem.find(u8, shown, "  2. blue\\x1b]0;title\\x07\n") != null);
+    // The answers are the server's own text, not the drawn copy.
+    try std.testing.expectEqualStrings(options[0].label, answers[0]);
+    try std.testing.expectEqualStrings("fx", answers[1]);
 }
 
 const RecordingTree = struct {

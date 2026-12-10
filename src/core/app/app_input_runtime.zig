@@ -16212,6 +16212,163 @@ test "app_input_runtime approval amendment empty paste adds nothing and shows no
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "unsupported_bytes"));
 }
 
+/// The text fields whose typed and pasted text loses its C1 controls.
+const C1Field = enum { composer, question_freeform, approval_amendment };
+
+/// Text with two C1 controls (U+009B, U+0085) among characters that stay:
+/// a joined emoji, a CJK character, a combining mark, U+00A0, and U+00FF.
+const c1_mixed_text = "free \u{009b}31m \u{1F469}\u{200D}\u{1F4BB} \u{6F22}e\u{0301}\u{00A0}\u{00FF}\u{0085}x";
+const c1_mixed_kept = "free 31m \u{1F469}\u{200D}\u{1F4BB} \u{6F22}e\u{0301}\u{00A0}\u{00FF}x";
+
+fn openC1Field(app: *RoutingFakeApp, field: C1Field) !void {
+    switch (field) {
+        .composer => {},
+        .question_freeform => {
+            const opts = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
+            const entries = [_]types.QuestionBatchEntry{.{ .question = "Continue?", .options = &opts }};
+            try app.agent().question_prompt.syncFrom(std.testing.allocator, &entries);
+            app.agent().question_prompt.moveChoice(-1);
+            try std.testing.expect(app.agent().question_prompt.isFreeformSelected());
+        },
+        .approval_amendment => {
+            try std.testing.expect(try app.agent().approval_prompt.syncRequest(std.testing.allocator, .{ .label = "shell.run npm test" }));
+            try feedRoutingBytes(app, "\t");
+            try std.testing.expect(app.agent().approval_prompt.isAmending());
+        },
+    }
+}
+
+fn c1FieldText(app: *RoutingFakeApp, field: C1Field) []const u8 {
+    return switch (field) {
+        .composer => app.input_runtime.edit_state.input.items,
+        .question_freeform => app.agent().question_prompt.entries.items[0].freeform_buffer.items,
+        .approval_amendment => app.agent().approval_prompt.decision.selectedDraft(),
+    };
+}
+
+fn traceC1ForTest(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []const u8) ![]u8 {
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, name });
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+    return trace_path;
+}
+
+test "app_input_runtime a bracketed paste puts no C1 control in the composer, a question's answer, or an approval amendment" {
+    const alloc = std.testing.allocator;
+    for ([_]C1Field{ .composer, .question_freeform, .approval_amendment }) |field| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const trace_path = try traceC1ForTest(alloc, &tmp, "c1-paste.log");
+        defer alloc.free(trace_path);
+        defer debug_trace.resetForTest();
+
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openC1Field(&app, field);
+        const notices_before = app.notice_write_count;
+
+        try feedRoutingBytes(&app, "\x1b[200~" ++ c1_mixed_text ++ "\x1b[201~");
+
+        try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+        try std.testing.expectEqualStrings(c1_mixed_kept, c1FieldText(&app, field));
+        try std.testing.expectEqual(notices_before, app.notice_write_count);
+        debug_trace.shutdown();
+
+        const trace = try readTraceFileForTest(alloc, trace_path);
+        defer alloc.free(trace);
+        const line = try alloc.print("paste dropped c1 controls owner={s} bytes=4 kept={d}\n", .{ @tagName(field), c1_mixed_kept.len });
+        defer alloc.free(line);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line));
+        // The trace names the size, never the text.
+        try std.testing.expect(std.mem.find(u8, trace, "free 31m") == null);
+    }
+}
+
+test "app_input_runtime typed C1 controls never reach the composer, a question's answer, or an approval amendment" {
+    const alloc = std.testing.allocator;
+    for ([_]C1Field{ .composer, .question_freeform, .approval_amendment }) |field| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const trace_path = try traceC1ForTest(alloc, &tmp, "c1-typed.log");
+        defer alloc.free(trace_path);
+        defer debug_trace.resetForTest();
+
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openC1Field(&app, field);
+
+        try feedRoutingBytes(&app, c1_mixed_text);
+
+        try std.testing.expectEqualStrings(c1_mixed_kept, c1FieldText(&app, field));
+        debug_trace.shutdown();
+
+        const trace = try readTraceFileForTest(alloc, trace_path);
+        defer alloc.free(trace);
+        const line = try alloc.print("text scalar dropped owner={s} bytes=2 reason=c1_control\n", .{@tagName(field)});
+        defer alloc.free(line);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, line));
+    }
+}
+
+test "app_input_runtime a paste of only C1 controls shows the unsupported notice and traces one drop" {
+    const alloc = std.testing.allocator;
+    for ([_]C1Field{ .composer, .question_freeform, .approval_amendment }) |field| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const trace_path = try traceC1ForTest(alloc, &tmp, "c1-only-paste.log");
+        defer alloc.free(trace_path);
+        defer debug_trace.resetForTest();
+
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openC1Field(&app, field);
+        const notices_before = app.notice_write_count;
+
+        try feedRoutingBytes(&app, "\x1b[200~\u{009b}\u{0085}\x1b[201~");
+
+        try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+        try std.testing.expectEqualStrings("", c1FieldText(&app, field));
+        try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
+        try std.testing.expectEqualStrings(
+            "Pasted text contains unsupported bytes and was not added to the draft.",
+            app.notice_body.items,
+        );
+        if (field == .composer) try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
+        debug_trace.shutdown();
+
+        const trace = try readTraceFileForTest(alloc, trace_path);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped bytes=4 reason=unsupported_bytes"));
+        // One dropped paste writes one drop trace.
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
+    }
+}
+
+test "app_input_runtime clipboard text puts no C1 control in the composer, a question's answer, or an approval amendment" {
+    const alloc = std.testing.allocator;
+    const paste_rt = input_paste_runtime.PasteEditRuntime(RoutingFakeApp);
+    for ([_]C1Field{ .composer, .question_freeform, .approval_amendment }) |field| {
+        // Clipboard text from the terminal (OSC 52) or from Ctrl+V comes as decoded text.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openC1Field(&app, field);
+
+        const target = paste_rt.pasteCaptureTarget(&app, (&app).agent(), RoutingFakeApp.input_byte_limit);
+        try paste_rt.pasteDecodedText(&app, (&app).agent(), target, c1_mixed_text, RoutingFakeApp.input_byte_limit);
+
+        try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+        try std.testing.expectEqualStrings(c1_mixed_kept, c1FieldText(&app, field));
+    }
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.clipboard_text = c1_mixed_text;
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expectEqualStrings(c1_mixed_kept, app.input_runtime.edit_state.input.items);
+}
+
 test "app_input_runtime control-only paste under the model picker traces its dropped bytes" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
