@@ -6453,7 +6453,7 @@ test "deferred session input stops replay after quit" {
     try std.testing.expect(!app.screenAgent().worker.session_transition_held);
     try std.testing.expect(app.should_exit);
     try std.testing.expect(app.terminal_input_runtime.takeDeferredSessionInput() == null);
-    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "* status:") == null);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "» status:") == null);
 }
 
 /// Fills the native clear probe with `/exit` and a tail, so the next byte
@@ -8408,8 +8408,8 @@ test "a close does not count the prompts the off-screen pass already queued as n
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, transcript, "had not started"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued prompts were not sent.") != null);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 }
 
@@ -8444,7 +8444,7 @@ test "/new does not count the prompts the off-screen pass already queued for a s
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, transcript, "had not started"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued subagent prompts were not sent.") != null);
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued subagent prompts were not sent.") != null);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 }
 
@@ -8548,8 +8548,8 @@ test "closing an instance counts the queued prompts its session could not save" 
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued prompts were not sent.") != null);
 }
 
 test "closing an instance counts the queued prompts whose accepted-input write failed" {
@@ -8579,8 +8579,8 @@ test "closing an instance counts the queued prompts whose accepted-input write f
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued prompts were not sent.") != null);
 }
 
 test "/new says which of the main agent's queued prompts come back and which were not saved, in one notice" {
@@ -8600,8 +8600,8 @@ test "/new says which of the main agent's queued prompts come back and which wer
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: Your last prompt had not started, so it was not sent. " ++
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: Your last prompt had not started, so it was not sent. " ++
         "1 queued prompt was not sent. It comes back when you reopen the session you left. " ++
         "2 more queued prompts were not sent. They were not saved, so they cannot come back. " ++
         "1 queued subagent prompt was not sent.") != null);
@@ -8621,7 +8621,7 @@ test "closing an instance says in one notice how many of its prompts had not sta
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
     try std.testing.expect(std.mem.find(u8, transcript, "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent.") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "queued prompt"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "had not started"));
@@ -8679,7 +8679,7 @@ test "a batch close of subagents says once how many prompts the whole batch drop
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "had not started"));
     try std.testing.expect(std.mem.find(u8, transcript, "Your last 3 prompts had not started, so they were not sent. 1 queued prompt was not sent.") != null);
 }
@@ -8699,8 +8699,8 @@ test "/new says in the new session how many prompts its subagents' workers had q
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     // A subagent's session does not come back, and its prompts are named as its own.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued subagent prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued subagent prompts were not sent.") != null);
     try std.testing.expect(std.mem.find(u8, transcript, "come back") == null);
 }
 
@@ -8720,8 +8720,8 @@ test "/new says in one notice the prompts that had not started, the root's queue
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen the session you left. 1 queued subagent prompt was not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen the session you left. 1 queued subagent prompt was not sent.") != null);
 }
 
 test "/new with only the root's queued prompts says they come back" {
@@ -8737,8 +8737,8 @@ test "/new with only the root's queued prompts says they come back" {
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 1 queued prompt was not sent. It comes back when you reopen the session you left.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 1 queued prompt was not sent. It comes back when you reopen the session you left.") != null);
     try std.testing.expect(std.mem.find(u8, transcript, "subagent") == null);
 }
 
@@ -8821,7 +8821,7 @@ test "a batch close says the exact total of the prompts it dropped when an alloc
             var queued_buf: [64]u8 = undefined;
             const prompts_text = try std.mem.print(&prompts_buf, "prompts={d} ", .{unsent});
             const queued_text = try std.mem.print(&queued_buf, " queued={d} err=OutOfMemory", .{queued});
-            const said = std.mem.count(u8, transcript, expected) == 1 and std.mem.count(u8, transcript, "* session:") == 1;
+            const said = std.mem.count(u8, transcript, expected) == 1 and std.mem.count(u8, transcript, "» session:") == 1;
             const traced = std.mem.find(u8, trace, "unstarted prompt notice dropped") != null and
                 std.mem.find(u8, trace, prompts_text) != null and std.mem.find(u8, trace, queued_text) != null;
             if (!said and !traced) {

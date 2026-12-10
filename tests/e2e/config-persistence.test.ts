@@ -421,20 +421,20 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         );
         expect(beforeModelCommit).not.toHaveProperty("model");
         await session.sendKeys("Enter");
-        await session.waitForText("* Switched to anthropic/claude-opus-4.7", TIMEOUT);
+        await session.waitForText("» Switched to anthropic/claude-opus-4.7", TIMEOUT);
         await session.sendText("/fast");
-        await session.waitForText("* fast: on", TIMEOUT);
+        await session.waitForText("» fast: on", TIMEOUT);
         await session.sendText("/fast off");
-        await session.waitForText("* fast: off", TIMEOUT);
+        await session.waitForText("» fast: off", TIMEOUT);
         await session.sendText("/fast on");
         await session.sendText("/fast sometimes");
         await session.waitForText("usage: /fast [on|off]", TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("* statusline: context:", TIMEOUT);
+        await session.waitForText("» statusline: context:", TIMEOUT);
         await session.sendText("/statusline session");
-        await session.waitForText("* statusline: session:", TIMEOUT);
+        await session.waitForText("» statusline: session:", TIMEOUT);
         await session.sendText("/statusline workspace");
-        await session.waitForText("* statusline: workspace:", TIMEOUT);
+        await session.waitForText("» statusline: workspace:", TIMEOUT);
         await disablePromptHistory(session, join(home, ".fx", "settings.json"));
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -602,13 +602,13 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendText("/allowlist view workspace");
         await session.waitForText(
-          "* allowlist: workspace persistent allow rules: (none)",
+          "» allowlist: workspace persistent allow rules: (none)",
           TIMEOUT,
         );
         await session.sendText("/allowlist view global");
         await session.waitForText("user *", TIMEOUT);
         await session.sendText('/allowlist global remove command "padded *"');
-        await session.waitForText("* allowlist: removed command", TIMEOUT);
+        await session.waitForText("» allowlist: removed command", TIMEOUT);
         await session.sendText("/clear");
         await session.waitForPane(
           clearedPaneWithoutAllowlistRules,
@@ -616,7 +616,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         );
         await session.sendText("/allowlist view effective");
         const inherited = await session.waitForText("user *", TIMEOUT);
-        expect(inherited).toContain("* allowlist: effective persistent allow rules:");
+        expect(inherited).toContain("» allowlist: effective persistent allow rules:");
 
         await session.sendText('/allowlist add command "local-b *"');
         await session.waitForText("(scope=workspace)", TIMEOUT);
@@ -636,7 +636,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(localEffective).not.toContain("user *");
 
         await session.sendText('/allowlist global remove command "user *"');
-        await session.waitForText("* allowlist: removed command", TIMEOUT);
+        await session.waitForText("» allowlist: removed command", TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
         session = null;
@@ -709,7 +709,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendKeys("C-u");
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("* statusline: context:", TIMEOUT);
+        await session.waitForText("» statusline: context:", TIMEOUT);
         await session.waitForStableComposer(TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -1452,7 +1452,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         const pickerPane = await session.waitForText("xai/grok-build-0.1", TIMEOUT);
         expect(pickerPane).toContain("xai/grok-build-0.1");
         await session.sendKeys("Enter");
-        await session.waitForText("* Switched to xai/grok-build-0.1", TIMEOUT);
+        await session.waitForText("» Switched to xai/grok-build-0.1", TIMEOUT);
         await session.waitForPane(
           (pane) =>
             hasEmptyComposer(pane) &&
@@ -1469,7 +1469,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
 
         const scrollback = await session.captureFullScrollbackEscapes();
         expect(scrollback).toContain("grok-build-0.1");
-        expect(scrollback).toContain("* Switched to xai/grok-build-0.1");
+        expect(scrollback).toContain("» Switched to xai/grok-build-0.1");
         expect(gateway.requests).toHaveLength(0);
 
         await session.sendText("/quit");
@@ -1532,7 +1532,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         });
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("* statusline: context: on", TIMEOUT);
+        await session.waitForText("» statusline: context: on", TIMEOUT);
         await session.sendLiteral("/model new-reasoning");
         await session.waitForText("provider/new-reasoning-model", TIMEOUT);
         await session.sendKeys("Enter");
@@ -1540,7 +1540,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(autoEffortPicker).toContain("future-tier");
         expect(autoEffortPicker).toContain("high");
         await session.sendKeys("Enter");
-        await session.waitForText("* Switched to provider/new-reasoning-model", TIMEOUT);
+        await session.waitForText("» Switched to provider/new-reasoning-model", TIMEOUT);
 
         let stored = JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8"));
         expect(stored.models.gateway).toBe("provider/new-reasoning-model");
@@ -1644,7 +1644,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         });
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("* statusline: context:", TIMEOUT);
+        await session.waitForText("» statusline: context:", TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
         session = null;
@@ -1920,8 +1920,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           secondSession.sendText("/statusline context"),
         ]);
         await Promise.all([
-          session.waitForText("* statusline: session:", TIMEOUT),
-          secondSession.waitForText("* statusline: context:", TIMEOUT),
+          session.waitForText("» statusline: session:", TIMEOUT),
+          secondSession.waitForText("» statusline: context:", TIMEOUT),
         ]);
         await Promise.all([
           session.sendText("/quit"),

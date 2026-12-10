@@ -965,7 +965,7 @@ test.skipIf(!tmuxAvailable())("Ctrl+P over the open /effort menu closes it with 
   await session.sendLiteral("plain");
   await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 1, 5_000);
   await session.sendKeys("Enter");
-  await session.waitForText(`* Switched to ${PLAIN_MODEL}`, 5_000);
+  await session.waitForText(`» Switched to ${PLAIN_MODEL}`, 5_000);
   // The effort query is not given back as a draft when the /model menu closes.
   await session.waitForPane((pane) => /^┃ *$/m.test(pane) && catalogMenuItemCount(pane.split("\n"), "models") === null, 5_000);
   expect(savedEffort(current)).toBeUndefined();

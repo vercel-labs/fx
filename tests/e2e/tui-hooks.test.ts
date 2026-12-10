@@ -1097,7 +1097,7 @@ test.skipIf(!tmuxAvailable())(
 
     await session.sendText("/fast");
     await session.waitForText("A hook refused this setting change: no fast", TIMEOUT);
-    expect(await session.capturePane()).not.toContain("* fast: on");
+    expect(await session.capturePane()).not.toContain("» fast: on");
     expect(savedFastMode(fixture)).not.toBe(true);
   },
   TEST_TIMEOUT,
@@ -1722,11 +1722,11 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("Checking hooks for the setting change", 5_000);
     await session.sendLiteralText("typed while the statusline check runs");
     await session.waitForText("typed while the statusline check runs", 3_000);
-    expect(await session.capturePane()).not.toContain("* statusline: session:");
+    expect(await session.capturePane()).not.toContain("» statusline: session:");
 
     // The hook allows the change once its gate file exists, and the item then reports its new value.
     writeFileSync(gate, "");
-    await session.waitForText("* statusline: session:", 10_000);
+    await session.waitForText("» statusline: session:", 10_000);
   },
   TEST_TIMEOUT,
 );

@@ -18,7 +18,7 @@ const color_slot_docs = [_]SlotDoc{
     .{ .name = "statusline", .about = "The status line and detail rows in approval panels." },
     .{ .name = "tag", .about = "Titles in approval panels. Bold by default." },
     .{ .name = "subtitle", .about = "Subtitles in menus. Bold by default." },
-    .{ .name = "system_notice_label", .about = "The label of a system notice. Bold by default." },
+    .{ .name = "system_notice_label", .about = "The label of an information or neutral system notice, which notices draw without bold, and labels in menu and info panel rows. Bold by default." },
     .{ .name = "system_notice_text", .about = "The text of a system notice." },
     .{ .name = "dim", .about = "Secondary text, such as unchanged lines in a diff." },
     .{ .name = "warning", .about = "Warnings, and cancelled or deferred tool calls." },
