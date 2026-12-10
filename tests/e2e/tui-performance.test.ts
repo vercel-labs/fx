@@ -1235,21 +1235,25 @@ describe("tape helpers", () => {
     return Buffer.concat([head, payload]);
   }
 
-  // What `promise` settles to, its value or its error, or "still waiting"
-  // once `ms` pass. A read that never stops then fails its test instead of
-  // holding the run: Bun reports a timed-out test only once its body ends.
-  async function settledWithin(promise: Promise<unknown>, ms: number): Promise<unknown> {
+  // What `promise` settles to, its value or its error. When it has not
+  // settled once `ms` pass, this throws, naming `what`: a read that never
+  // stops then fails its test instead of holding the run, since Bun reports
+  // a timed-out test only once its body ends.
+  async function settledWithin(what: string, promise: Promise<unknown>, ms: number): Promise<unknown> {
+    const late = new Error(`${what} did not settle within ${ms} ms`);
     let guard: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await Promise.race([
+      const outcome = await Promise.race([
         promise.then(
           (value) => value,
           (error: unknown) => error,
         ),
         new Promise((resolve) => {
-          guard = setTimeout(() => resolve("still waiting"), ms);
+          guard = setTimeout(() => resolve(late), ms);
         }),
       ]);
+      if (outcome === late) throw late;
+      return outcome;
     } finally {
       clearTimeout(guard);
     }
@@ -1287,6 +1291,7 @@ describe("tape helpers", () => {
         writeFileSync(tapePath, Buffer.concat([tapeHeader(), paint.subarray(0, cut)]));
         const started = Date.now();
         const outcome = await settledWithin(
+          `readWholeTape of a tape whose last frame stays cut at byte ${cut}`,
           readWholeTape(tapePath, TAPE_FRAME_WAIT_TIMEOUT_MS),
           TAPE_FRAME_WAIT_TIMEOUT_MS * 20,
         );
@@ -1312,7 +1317,7 @@ describe("tape helpers", () => {
       ] as const) {
         const tapePath = join(dir, `${name}.fxtape`);
         if (bytes !== undefined) writeFileSync(tapePath, bytes);
-        const outcome = await settledWithin(readWholeTape(tapePath, limit), limit / 2);
+        const outcome = await settledWithin(`readWholeTape of the ${name} tape`, readWholeTape(tapePath, limit), limit / 2);
         expect(outcome).toBeInstanceOf(Error);
         expect((outcome as Error).message).toContain(error);
       }
@@ -1357,6 +1362,7 @@ describe("tape helpers", () => {
       let acted = false;
       const started = Date.now();
       const outcome = await settledWithin(
+        "measureAction with a frame that stays half-written before the action",
         measureAction(
           tapePath,
           () => {
