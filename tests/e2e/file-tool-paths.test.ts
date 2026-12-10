@@ -609,6 +609,38 @@ describe("filesystem path handling", () => {
   );
 
   test(
+    "an out-of-credits refusal of a request with a new image is not sent again without it",
+    async () => {
+      const root = createIsolatedRoot();
+      const pngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+      const outOfCredits = new Response(
+        JSON.stringify({ error: { message: "Add a credit card to keep using this model.", code: "credit_card_required", type: "invalid_request_error" } }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+      const gateway = startFakeGateway(
+        [toolCall("read_png", "read_file", { path: "pixel.png" }), outOfCredits],
+        { modelTags: ["tool-use", "vision", "file-input"] },
+      );
+      try {
+        writeFileSync(join(root.workspace, "pixel.png"), Buffer.from(pngBase64, "base64"));
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Read pixel.png, then stop."],
+          { cwd: root.workspace, env: gatewayEnv(root, gateway, root.home), timeoutMs: TIMEOUT },
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stdout + result.stderr).not.toContain("sent it again without");
+        expect(gateway.requests).toHaveLength(2);
+        expect(requestFiles(gateway.requests[1]!.body).map((file) => file.mediaType)).toEqual(["image/png"]);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a request refused again without its new images is not sent a third time",
     async () => {
       const root = createIsolatedRoot();
