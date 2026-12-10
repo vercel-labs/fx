@@ -325,8 +325,15 @@ case "$op" in
     fi
 
     run_dir="$cwd"
-    if [ ! -d "$run_dir" ] && [ -n "$top" ] && [ -d "$top" ]; then
-      run_dir="$top"
+    if [ "$no_copy" = "0" ]; then
+      if [ -n "$run_dir" ] && [ ! -d "$run_dir" ]; then
+        printf 'fxerr:%s:working directory does not exist in the sandbox copy (it may be gitignored or empty): %s\n' "$nonce" "$cwd_raw" >&2
+        exit 125
+      fi
+    else
+      if [ ! -d "$run_dir" ] && [ -n "$top" ] && [ -d "$top" ]; then
+        run_dir="$top"
+      fi
     fi
     if [ -n "$run_dir" ] && [ -d "$run_dir" ]; then
       CDPATH='' cd -- "$run_dir" 2>/dev/null || true
@@ -661,7 +668,7 @@ case "$op" in
       printf 'fxtardone:%s:\n' "$nonce" >&2
       exit 0
     fi
-    if ! (CDPATH='' cd -- "$base_dir" && tar -chzf "$out_path" -T "$list_file" 2>/dev/null); then
+    if ! (CDPATH='' cd -- "$base_dir" && tar -czf "$out_path" -T "$list_file" 2>/dev/null); then
       rm -f "$list_file" "$out_path"
       printf 'fxerr:%s:failed to create archive\n' "$nonce" >&2
       exit 125

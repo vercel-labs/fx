@@ -1039,4 +1039,188 @@ describe("fx sandbox run (PR 3)", () => {
     // Remote edit must NOT appear on the Mac worktree.
     expect(existsSync(join(env.workspace, "agent-out.txt"))).toBe(false);
   }, TIMEOUT);
+
+  test("PR4 regressions (test-review-1 F1-F7 & ship-gate Finding 1): symlinks, overwrite, concurrency, cwd, TMPDIR, nested repo, conflict lines", async () => {
+    // F1: pull refuses a sandbox symlink pointing outside the worktree.
+    {
+      const env = createSandboxEnv();
+      const outsideDir = join(env.root, "outside-target");
+      mkdirSync(outsideDir, { recursive: true });
+      const s = spawnFxSync(["sandbox", "run", "--", `ln -s "${outsideDir}" evil-link`], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(s.status).toBe(0);
+      const p = spawnFxSync(["sandbox", "pull"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(p.status).toBe(125);
+      expect(p.stderr).toContain("symlink");
+      expect(existsSync(join(env.workspace, "evil-link"))).toBe(false);
+    }
+
+    // F2: pull <path> rejects symlinks inside the sandbox instead of dereferencing them.
+    {
+      const env = createSandboxEnv();
+      const s = spawnFxSync(
+        ["sandbox", "run", "--", "printf 'SB-SECRET\\n' > ../sb-secret.txt && mkdir -p zig-out/bin && ln -s ../../../sb-secret.txt zig-out/bin/link"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(s.status).toBe(0);
+      const dest = join(env.root, "dest-f2");
+      const p = spawnFxSync(["sandbox", "pull", "zig-out/bin", "--to", dest], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(p.status).toBe(125);
+      expect(existsSync(join(dest, "zig-out", "bin", "link"))).toBe(false);
+    }
+
+    // F3: pull <path> refuses to silently overwrite a differing Mac file unless --force is passed.
+    {
+      const env = createSandboxEnv();
+      const s = spawnFxSync(["sandbox", "run", "--", "echo sb-version > out17.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(s.status).toBe(0);
+      writeFileSync(join(env.workspace, "out17.txt"), "mac-version\n");
+
+      const refused = spawnFxSync(["sandbox", "pull", "out17.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(refused.status).toBe(125);
+      expect(readFileSync(join(env.workspace, "out17.txt"), "utf8")).toBe("mac-version\n");
+
+      const forced = spawnFxSync(["sandbox", "pull", "--force", "out17.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(forced.status).toBe(0);
+      expect(readFileSync(join(env.workspace, "out17.txt"), "utf8")).toBe("sb-version\n");
+    }
+
+    // F4: concurrent pull and run must never overwrite sandbox work with a stale Mac snapshot.
+    {
+      const env = createSandboxEnv();
+      const s = spawnFxSync(["sandbox", "run", "--", "echo sb-new > a15.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(s.status).toBe(0);
+
+      const spawnAsync = (args: string[]) =>
+        new Promise<{ code: number; stdout: string; stderr: string }>((resolveRun) => {
+          const c = spawnFx(args, {
+            cwd: env.workspace,
+            env: buildEnv(env),
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let stdout = "";
+          let stderr = "";
+          c.stdout?.on("data", (d: Buffer) => {
+            stdout += d.toString("utf8");
+          });
+          c.stderr?.on("data", (d: Buffer) => {
+            stderr += d.toString("utf8");
+          });
+          c.on("close", (code) => resolveRun({ code: code ?? -1, stdout, stderr }));
+        });
+
+      const [pullRes, runA, runB] = await Promise.all([
+        spawnAsync(["sandbox", "pull"]),
+        spawnAsync(["sandbox", "run", "--", "cat a15.txt"]),
+        spawnAsync(["sandbox", "run", "--", "cat a15.txt"]),
+      ]);
+      expect(pullRes.code).toBe(0);
+      // Each concurrent run must either block cleanly (125) if it arrived before pull,
+      // or succeed seeing `sb-new` (0) if it arrived after pull; NEVER exit 1 with missing file!
+      for (const r of [runA, runB]) {
+        expect([0, 125]).toContain(r.code);
+        if (r.code === 0) expect(r.stdout).toBe("sb-new\n");
+      }
+    }
+
+    // F5: --cwd into an ignored/missing folder fails clearly instead of silently running in root.
+    {
+      const env = createSandboxEnv();
+      mkdirSync(join(env.workspace, "zig-out", "bin"), { recursive: true });
+      const res = spawnFxSync(["sandbox", "run", "--cwd", join(env.workspace, "zig-out", "bin"), "--", "pwd"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(res.stderr).toContain("working directory does not exist");
+    }
+
+    // F6: TMPDIR unset works cleanly (even when /tmp is a symlink on macOS).
+    {
+      const env = createSandboxEnv();
+      const res = spawnFxSync(["sandbox", "run", "--", "echo no-tmpdir-ok"], {
+        cwd: env.workspace,
+        env: buildEnv(env, { TMPDIR: undefined }),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain("no-tmpdir-ok");
+    }
+
+    // F7: nested git repo with a commit produces a clear error naming it.
+    {
+      const env = createSandboxEnv();
+      const nested = join(env.workspace, "nested");
+      mkdirSync(nested, { recursive: true });
+      initGitWorktree(nested);
+      const res = spawnFxSync(["sandbox", "run", "--", "echo nested-ok"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(res.stderr).toContain("nested");
+      expect(res.stderr).toContain("nested git repository");
+    }
+
+    // ship-gate Finding 1: pull conflict stderr preserves real newlines (no literal \x0a).
+    {
+      const env = createSandboxEnv();
+      const s = spawnFxSync(["sandbox", "run", "--", "printf 'sb\\nbase-line-2\\n' > tracked.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(s.status).toBe(0);
+      writeFileSync(join(env.workspace, "tracked.txt"), "mac\nbase-line-2\n");
+      const conflict = spawnFxSync(["sandbox", "pull"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(conflict.status).toBe(125);
+      expect(conflict.stderr).not.toContain("\\x0a");
+      expect(conflict.stderr).toContain("\nfx: the patch does not apply cleanly");
+    }
+  }, TIMEOUT);
 });

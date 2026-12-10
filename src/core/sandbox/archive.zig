@@ -251,8 +251,15 @@ pub fn parseTarEntries(
 }
 
 /// Extracts a gzipped tar buffer safely into `dest_dir_path`, creating
-/// `dest_dir_path` if absent. Returns the number of extracted regular files.
-pub fn extractGzipTarSafe(alloc: Allocator, gzip_bytes: []const u8, dest_dir_path: []const u8) !usize {
+/// `dest_dir_path` if absent. When `allow_overwrite` is false, checks before
+/// writing any file and returns `error.FileAlreadyExists` if any target file
+/// already exists with different bytes. Returns the number of extracted regular files.
+pub fn extractGzipTarSafe(
+    alloc: Allocator,
+    gzip_bytes: []const u8,
+    dest_dir_path: []const u8,
+    allow_overwrite: bool,
+) !usize {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -265,6 +272,13 @@ pub fn extractGzipTarSafe(alloc: Allocator, gzip_bytes: []const u8, dest_dir_pat
     const real_dest = try io_mod.realpathAlloc(arena, dest_dir_path);
     var root_dir = try io_mod.openDirAbsoluteNoFollow(real_dest, .{ .iterate = false });
     defer root_dir.close(zio);
+
+    // Pre-check pass before mutating any destination file so a conflict or
+    // symlink target leaves the host directory completely untouched.
+    for (entries) |entry| {
+        if (entry.kind != .file) continue;
+        try checkDestinationBeforeWrite(arena, zio, root_dir, entry.path, entry.data, allow_overwrite);
+    }
 
     var file_count: usize = 0;
     for (entries) |entry| {
@@ -283,6 +297,50 @@ pub fn extractGzipTarSafe(alloc: Allocator, gzip_bytes: []const u8, dest_dir_pat
         }
     }
     return file_count;
+}
+
+fn checkDestinationBeforeWrite(
+    arena: Allocator,
+    zio: std.Io,
+    root_dir: std.Io.Dir,
+    rel_path: []const u8,
+    new_data: []const u8,
+    allow_overwrite: bool,
+) !void {
+    var parent_dir = root_dir;
+    var owned_parent = false;
+    defer if (owned_parent) parent_dir.close(zio);
+
+    const base_name = if (std.Io.Dir.path.dirname(rel_path)) |parent_rel| blk: {
+        var it = std.mem.splitScalar(u8, parent_rel, '/');
+        while (it.next()) |seg| {
+            if (seg.len == 0) continue;
+            const next_dir = parent_dir.openDir(zio, seg, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return,
+                error.NotDir, error.SymLinkLoop => return error.UnsafePath,
+                else => return err,
+            };
+            if (owned_parent) parent_dir.close(zio);
+            parent_dir = next_dir;
+            owned_parent = true;
+        }
+        break :blk std.Io.Dir.path.basename(rel_path);
+    } else rel_path;
+
+    const st = parent_dir.statFile(zio, base_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (st.kind == .sym_link) return error.UnsafePath;
+    if (st.kind != .file) return error.UnsafePath;
+    if (allow_overwrite) return;
+
+    // Allow idempotent re-pull of identical bytes; refuse overwriting differing host edits.
+    if (st.size != new_data.len) return error.FileAlreadyExists;
+    var existing = parent_dir.openFile(zio, base_name, .{ .mode = .read_only }) catch return error.FileAlreadyExists;
+    defer existing.close(zio);
+    const existing_bytes = io_mod.readFileToEnd(arena, &existing, new_data.len + 1) catch return error.FileAlreadyExists;
+    if (!std.mem.eql(u8, existing_bytes, new_data)) return error.FileAlreadyExists;
 }
 
 fn ensureRelativeDirSafe(zio: std.Io, root_dir: std.Io.Dir, rel_path: []const u8) !void {
@@ -525,14 +583,20 @@ test "extractGzipTarSafe extracts regular files safely" {
     defer std.testing.allocator.free(gz);
 
     const out_dir = try std.Io.Dir.path.join(arena, &.{ dir_path, "out" });
-    const count = try extractGzipTarSafe(std.testing.allocator, gz, out_dir);
+    const count = try extractGzipTarSafe(std.testing.allocator, gz, out_dir, false);
     try std.testing.expectEqual(@as(usize, 1), count);
 
     const extracted = try std.Io.Dir.path.join(arena, &.{ out_dir, "zig-out", "bin", "tool" });
     var ef = try std.Io.Dir.openFileAbsolute(zio, extracted, .{});
-    defer ef.close(zio);
     const body = try io_mod.readFileToEnd(arena, &ef, 1024);
+    ef.close(zio);
     try std.testing.expectEqualStrings("#!/bin/sh\necho ok\n", body);
+
+    // Modify destination file; without allow_overwrite extraction must refuse and preserve edit.
+    try io_mod.writeFileAtomic(arena, extracted, "local-edit\n");
+    try std.testing.expectError(error.FileAlreadyExists, extractGzipTarSafe(std.testing.allocator, gz, out_dir, false));
+    // With allow_overwrite=true it overwrites cleanly.
+    try std.testing.expectEqual(@as(usize, 1), try extractGzipTarSafe(std.testing.allocator, gz, out_dir, true));
 }
 
 fn fuzzSandboxPullArchive(_: void, smith: *std.testing.Smith) !void {

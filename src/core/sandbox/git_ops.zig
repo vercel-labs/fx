@@ -38,6 +38,7 @@ pub const InspectResult = union(enum) {
     ok: WorktreeInfo,
     not_git,
     no_commits: []const u8,
+    nested_git_repo: []const u8,
     includes_too_large: []const u8,
     refused: safe_git.Refusal,
     git_failed: []const u8,
@@ -46,6 +47,7 @@ pub const InspectResult = union(enum) {
 pub const ApplyPatchResult = union(enum) {
     applied,
     conflict: []const u8,
+    unsafe_patch: []const u8,
     refused: safe_git.Refusal,
     git_failed: []const u8,
 };
@@ -139,6 +141,7 @@ pub fn inspectWorktree(
     const tree_res = try computeWorktreeTree(arena, ready, top, index_path, includes, limits);
     const tree_oid = switch (tree_res) {
         .ok => |oid| oid,
+        .nested_git_repo => |path| return .{ .nested_git_repo = path },
         .failed => |msg| return .{ .git_failed = msg },
     };
 
@@ -208,8 +211,20 @@ fn expandIncludes(
 
 const TreeResult = union(enum) {
     ok: []const u8,
+    nested_git_repo: []const u8,
     failed: []const u8,
 };
+
+fn findGitlinkInStageOutput(stage_out: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, stage_out, '\n');
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "160000 ")) continue;
+        const tab = std.mem.findScalar(u8, line, '\t') orelse continue;
+        const path = line[tab + 1 ..];
+        if (path.len > 0) return path;
+    }
+    return null;
+}
 
 fn computeWorktreeTree(
     arena: Allocator,
@@ -243,6 +258,26 @@ fn computeWorktreeTree(
     switch (add_run.result) {
         .ok => {},
         .failed => return .{ .failed = if (add_run.stderr.len > 0) add_run.stderr else "git add -A failed" },
+    }
+
+    // Detect nested git repositories recorded as 160000 gitlinks (not reproducible as plain files).
+    const stage_run = try safe_git.runHardened(
+        arena,
+        ready,
+        top,
+        &.{ "ls-files", "--stage" },
+        &env_override,
+        null,
+        scratch_dir,
+        limits,
+    );
+    switch (stage_run.result) {
+        .ok => |stage_out| {
+            if (findGitlinkInStageOutput(stage_out)) |nested_path| {
+                return .{ .nested_git_repo = nested_path };
+            }
+        },
+        .failed => {},
     }
 
     if (includes.len > 0) {
@@ -479,8 +514,137 @@ fn findDefaultRemoteRef(arena: Allocator, wt: WorktreeInfo, limits: safe_git.Lim
     return null;
 }
 
+/// Validates a git patch from the sandbox before `git apply`:
+/// - Rejects any target path leaving the worktree (`..`, leading `/`, `.git`).
+/// - Rejects any added or modified symlink (`120000`) whose target is absolute,
+///   escapes above the worktree root, targets `.git`, or uses a binary patch
+///   where the target cannot be verified.
+/// Returns `null` when safe, or a short reason string when refused.
+pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
+    var current_path: []const u8 = "";
+    var creates_or_edits_symlink = false;
+    var deleting_file = false;
+    var in_hunk = false;
+
+    var it = std.mem.splitScalar(u8, patch_bytes, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.startsWith(u8, line, "diff --git ")) {
+            current_path = "";
+            creates_or_edits_symlink = false;
+            deleting_file = false;
+            in_hunk = false;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "+++ ")) {
+            const p = line[4..];
+            if (std.mem.eql(u8, p, "/dev/null")) {
+                deleting_file = true;
+                current_path = "";
+            } else {
+                const rel = stripGitDiffPrefix(p, "b/");
+                if (!isSafeRelativePatchPath(rel)) return "patch targets an unsafe path outside the worktree or inside .git";
+                current_path = rel;
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "--- ")) {
+            const p = line[4..];
+            if (!std.mem.eql(u8, p, "/dev/null")) {
+                const rel = stripGitDiffPrefix(p, "a/");
+                if (!isSafeRelativePatchPath(rel)) return "patch references an unsafe path outside the worktree or inside .git";
+            }
+            continue;
+        }
+        if (!in_hunk) {
+            if (std.mem.startsWith(u8, line, "new file mode 120000") or
+                std.mem.startsWith(u8, line, "new mode 120000") or
+                (std.mem.startsWith(u8, line, "index ") and std.mem.endsWith(u8, line, " 120000")))
+            {
+                creates_or_edits_symlink = true;
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "deleted file mode ")) {
+                deleting_file = true;
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "GIT binary patch")) {
+                if (creates_or_edits_symlink and !deleting_file) {
+                    return "patch contains a binary symlink entry whose target cannot be verified";
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "@@ ")) {
+                in_hunk = true;
+                continue;
+            }
+        } else if (creates_or_edits_symlink and !deleting_file) {
+            if (std.mem.startsWith(u8, line, "+") and !std.mem.startsWith(u8, line, "+++ ")) {
+                const target = line[1..];
+                if (!isSafeSymlinkTarget(current_path, target)) {
+                    return "patch creates or modifies a symlink pointing outside the worktree or into .git";
+                }
+            } else if (std.mem.startsWith(u8, line, "@@ ")) {
+                continue;
+            }
+        }
+    }
+    return null;
+}
+
+fn stripGitDiffPrefix(raw: []const u8, prefix: []const u8) []const u8 {
+    // Strip optional quotes git adds around paths containing special characters.
+    var s = raw;
+    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') {
+        s = s[1 .. s.len - 1];
+    }
+    if (std.mem.startsWith(u8, s, prefix)) return s[prefix.len..];
+    return s;
+}
+
+fn isSafeRelativePatchPath(rel: []const u8) bool {
+    if (rel.len == 0 or rel[0] == '/' or rel[0] == '\\') return false;
+    if (std.mem.findScalar(u8, rel, 0) != null) return false;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) return false;
+        if (std.ascii.eqlIgnoreCase(seg, ".git")) return false;
+    }
+    return true;
+}
+
+fn isSafeSymlinkTarget(link_rel_path: []const u8, target: []const u8) bool {
+    if (target.len == 0 or target[0] == '/' or target[0] == '\\') return false;
+    if (std.mem.findScalar(u8, target, 0) != null) return false;
+
+    // Count directory depth of the symlink's parent within the worktree.
+    var depth: isize = 0;
+    if (std.Io.Dir.path.dirname(link_rel_path)) |parent| {
+        var pit = std.mem.splitScalar(u8, parent, '/');
+        while (pit.next()) |seg| {
+            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+            depth += 1;
+        }
+    }
+
+    var tit = std.mem.splitScalar(u8, target, '/');
+    while (tit.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.ascii.eqlIgnoreCase(seg, ".git")) return false;
+        if (std.mem.eql(u8, seg, "..")) {
+            depth -= 1;
+            if (depth < 0) return false;
+        } else {
+            depth += 1;
+        }
+    }
+    return true;
+}
+
 /// Applies `patch_bytes` to the Mac worktree using hardened `safe_git.zig`:
-/// runs `git apply --check --binary -` FIRST, and only if clean runs
+/// validates patch safety (no escaping symlinks or `.git` writes), runs
+/// `git apply --check --binary -` FIRST, and only if clean runs
 /// `git apply --binary -` (working tree only, never `--index`).
 /// Repository hooks, fsmonitor, and filters are disabled.
 pub fn applyPatchHardened(
@@ -488,6 +652,10 @@ pub fn applyPatchHardened(
     worktree_root: []const u8,
     patch_bytes: []const u8,
 ) Allocator.Error!ApplyPatchResult {
+    if (validatePullPatch(patch_bytes)) |reason| {
+        return .{ .unsafe_patch = reason };
+    }
+
     const prep = try safe_git.prepare(arena, worktree_root);
     const ready = switch (prep) {
         .ready => |r| r,
@@ -538,8 +706,17 @@ pub fn applyPatchHardened(
 pub fn createPrivateTempDir(arena: Allocator) ![]const u8 {
     const zio = io_mod.getIo();
     const tmp_base = io_mod.getenv("TMPDIR") orelse "/tmp";
-    const base_clean = std.mem.trimEnd(u8, tmp_base, "/");
-    try std.Io.Dir.cwd().createDirPath(zio, base_clean);
+    const resolved_base = io_mod.realpathAlloc(arena, tmp_base) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => tmp_base,
+    };
+    const base_clean = std.mem.trimEnd(u8, resolved_base, "/");
+    if (std.Io.Dir.openDirAbsolute(zio, base_clean, .{})) |d| {
+        var dir = d;
+        dir.close(zio);
+    } else |_| {
+        try std.Io.Dir.cwd().createDirPath(zio, base_clean);
+    }
     const nonce = state.generateNonce();
     const dir_path = try arena.print("{s}/fx-sandbox-tmp-{s}", .{ base_clean, nonce[0..16] });
     try std.Io.Dir.cwd().createDir(zio, dir_path, .fromMode(0o700));
@@ -648,4 +825,36 @@ test "applyPatchHardened refuses conflicting patch without modifying worktree an
     defer a_file.close(zio);
     const after = try io_mod.readFileToEnd(arena, &a_file, 1024);
     try std.testing.expectEqualStrings("patched\ntwo\n", after);
+}
+
+test "validatePullPatch rejects escaping symlinks and .git paths while allowing safe relative symlinks" {
+    const abs_symlink =
+        "diff --git a/evil b/evil\n" ++
+        "new file mode 120000\n" ++
+        "index 0000000..1111111\n" ++
+        "--- /dev/null\n" ++
+        "+++ b/evil\n" ++
+        "@@ -0,0 +1 @@\n" ++
+        "+/etc/passwd\n";
+    try std.testing.expect(validatePullPatch(abs_symlink) != null);
+
+    const escape_symlink =
+        "diff --git a/sub/evil b/sub/evil\n" ++
+        "new file mode 120000\n" ++
+        "index 0000000..1111111\n" ++
+        "--- /dev/null\n" ++
+        "+++ b/sub/evil\n" ++
+        "@@ -0,0 +1 @@\n" ++
+        "+../../outside\n";
+    try std.testing.expect(validatePullPatch(escape_symlink) != null);
+
+    const safe_symlink =
+        "diff --git a/sub/ok b/sub/ok\n" ++
+        "new file mode 120000\n" ++
+        "index 0000000..1111111\n" ++
+        "--- /dev/null\n" ++
+        "+++ b/sub/ok\n" ++
+        "@@ -0,0 +1 @@\n" ++
+        "+../tracked.txt\n";
+    try std.testing.expectEqual(@as(?[]const u8, null), validatePullPatch(safe_symlink));
 }

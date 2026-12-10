@@ -171,6 +171,14 @@ pub fn reportGitInspectFailure(
                 .{text_utils.terminalSafe(top)},
             );
         },
+        .nested_git_repo => |nested_path| {
+            writeErrFmt(
+                arena,
+                cb,
+                "fx: nested git repository '{f}' cannot be copied automatically; add it to .gitignore or remove its .git folder.\n",
+                .{text_utils.terminalSafe(nested_path)},
+            );
+        },
         .includes_too_large => |msg| {
             writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(msg)});
         },
@@ -401,7 +409,14 @@ pub fn copyWorktree(
         if (!built) continue;
 
         const bundle_bytes = git_ops.readBundleFile(arena, bundle_local) catch |err| {
-            writeErrFmt(arena, cb, "fx: could not read git bundle: {s}\n", .{@errorName(err)});
+            if (err == error.StreamTooLong) {
+                writeErr(
+                    cb,
+                    "fx: git copy bundle exceeds the 256 MiB limit; exclude large files with .gitignore or push commits to origin first.\n",
+                );
+            } else {
+                writeErrFmt(arena, cb, "fx: could not read git bundle: {s}\n", .{@errorName(err)});
+            }
             return .failed;
         };
 
@@ -966,20 +981,22 @@ pub fn executePull(
 
     link.deleteEnvLocal(fx_home);
 
+    var force = false;
     var root_opt: ?[]const u8 = null;
     var to_opt: ?[]const u8 = null;
     var pull_paths: std.ArrayList([]const u8) = .empty;
 
     var parser: cli_flags.Parser = .init(builtin_commands.sandbox_options, rest);
     while (parser.next() catch {
-        writeErr(cb, "fx sandbox pull: unknown flag\nusage: fx sandbox pull [--to <dir>] [<path>...]\n");
+        writeErr(cb, "fx sandbox pull: unknown flag\nusage: fx sandbox pull [--force] [--to <dir>] [<path>...]\n");
         return 2;
     }) |item| switch (item) {
         .positional => |pos| try pull_paths.append(arena, pos),
         .option => |match| switch (sandbox_flag_ids[match.index].?) {
+            .force => force = true,
             .root => {
                 const val = match.value orelse {
-                    writeErr(cb, "fx sandbox pull: --root requires a value\nusage: fx sandbox pull [--to <dir>] [<path>...]\n");
+                    writeErr(cb, "fx sandbox pull: --root requires a value\nusage: fx sandbox pull [--force] [--to <dir>] [<path>...]\n");
                     return 2;
                 };
                 if (val.len == 0) {
@@ -990,7 +1007,7 @@ pub fn executePull(
             },
             .to => {
                 const val = match.value orelse {
-                    writeErr(cb, "fx sandbox pull: --to requires a value\nusage: fx sandbox pull [--to <dir>] [<path>...]\n");
+                    writeErr(cb, "fx sandbox pull: --to requires a value\nusage: fx sandbox pull [--force] [--to <dir>] [<path>...]\n");
                     return 2;
                 };
                 if (val.len == 0) {
@@ -1000,14 +1017,14 @@ pub fn executePull(
                 to_opt = val;
             },
             else => {
-                writeErr(cb, "fx sandbox pull: unsupported flag\nusage: fx sandbox pull [--to <dir>] [<path>...]\n");
+                writeErr(cb, "fx sandbox pull: unsupported flag\nusage: fx sandbox pull [--force] [--to <dir>] [<path>...]\n");
                 return 2;
             },
         },
     };
 
     if (to_opt != null and pull_paths.items.len == 0) {
-        writeErr(cb, "fx sandbox pull: --to requires at least one path\nusage: fx sandbox pull [--to <dir>] [<path>...]\n");
+        writeErr(cb, "fx sandbox pull: --to requires at least one path\nusage: fx sandbox pull [--force] [--to <dir>] [<path>...]\n");
         return 2;
     }
 
@@ -1029,13 +1046,13 @@ pub fn executePull(
     };
     defer lock.release();
 
-    // Path pull mode: `fx sandbox pull <path>... [--to <dir>]` (works for git and non-git).
+    // Path pull mode: `fx sandbox pull [--force] <path>... [--to <dir>]` (works for git and non-git).
     if (pull_paths.items.len > 0) {
         const dest_dir = if (to_opt) |d|
             if (std.Io.Dir.path.isAbsolute(d)) d else try std.Io.Dir.path.join(arena, &.{ ctx.real_cwd, d })
         else
             ctx.real_cwd;
-        const ok = try pullArchivePaths(alloc, arena, &state_dir, ctx, ctx.real_cwd, dest_dir, pull_paths.items, false, cb);
+        const ok = try pullArchivePaths(alloc, arena, &state_dir, ctx, ctx.real_cwd, dest_dir, pull_paths.items, false, force, cb);
         return if (ok) 0 else 125;
     }
 
@@ -1071,15 +1088,26 @@ pub fn executePull(
                 }
             },
             .conflict => |stderr_text| {
-                if (stderr_text.len > 0) {
-                    writeErrFmt(arena, cb, "{f}", .{text_utils.terminalSafe(stderr_text)});
-                    if (stderr_text[stderr_text.len - 1] != '\n') writeErr(cb, "\n");
+                var line_it = std.mem.splitScalar(u8, stderr_text, '\n');
+                while (line_it.next()) |raw_line| {
+                    const line = std.mem.trimEnd(u8, raw_line, "\r");
+                    if (line.len == 0) continue;
+                    writeErrFmt(arena, cb, "{f}\n", .{text_utils.terminalSafe(line)});
                 }
                 writeErrFmt(
                     arena,
                     cb,
                     "fx: the patch does not apply cleanly to {f}; nothing changed. See it with fx sandbox diff.\n",
                     .{text_utils.terminalSafe(wt.top)},
+                );
+                return 125;
+            },
+            .unsafe_patch => |reason| {
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: refused unsafe sandbox patch ({s}); nothing changed. See it with fx sandbox diff.\n",
+                    .{reason},
                 );
                 return 125;
             },
@@ -1154,7 +1182,7 @@ pub fn executePull(
     // Also copy configured `bring_back` paths (never copied automatically after runs, D10).
     const bring_back = try ctx.policy.bringBackFor(arena, wt.top);
     if (bring_back.len > 0) {
-        if (!try pullArchivePaths(alloc, arena, &state_dir, ctx, wt.top, wt.top, bring_back, true, cb)) {
+        if (!try pullArchivePaths(alloc, arena, &state_dir, ctx, wt.top, wt.top, bring_back, true, true, cb)) {
             return 125;
         }
     }
@@ -1170,6 +1198,7 @@ fn pullArchivePaths(
     local_dest_dir: []const u8,
     paths: []const []const u8,
     optional: bool,
+    allow_overwrite: bool,
     cb: IoCallbacks,
 ) !bool {
     const existing_box = (try state.readBoxRecord(arena, state_dir)) orelse {
@@ -1293,8 +1322,15 @@ fn pullArchivePaths(
         return false;
     };
 
-    const count = archive.extractGzipTarSafe(alloc, gz_bytes, local_dest_dir) catch |err| {
-        writeErrFmt(arena, cb, "fx: refused unsafe or corrupt archive from sandbox ({s}).\n", .{@errorName(err)});
+    const count = archive.extractGzipTarSafe(alloc, gz_bytes, local_dest_dir, allow_overwrite) catch |err| {
+        if (err == error.FileAlreadyExists) {
+            writeErr(
+                cb,
+                "fx: refusing to overwrite existing files on this machine; nothing changed. Re-run with fx sandbox pull --force <path> to overwrite.\n",
+            );
+        } else {
+            writeErrFmt(arena, cb, "fx: refused unsafe or corrupt archive from sandbox ({s}).\n", .{@errorName(err)});
+        }
         return false;
     };
     writeErrFmt(

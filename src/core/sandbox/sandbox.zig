@@ -71,7 +71,7 @@ const usage_text =
     "usage: fx sandbox run [--force] [--no-copy] -- <command>\n" ++
     "       fx sandbox push [--force]\n" ++
     "       fx sandbox diff\n" ++
-    "       fx sandbox pull [--to <dir>] [<path>...]\n";
+    "       fx sandbox pull [--force] [--to <dir>] [<path>...]\n";
 
 /// Dispatches `fx sandbox <subcommand> ...`. Returns exit code `0..255`.
 pub fn runCli(

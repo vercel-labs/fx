@@ -314,21 +314,6 @@ pub fn execute(
     var sig_guard = SignalGuard.install();
     defer sig_guard.uninstall();
 
-    // Inspect local git worktree when copying (PR 4 supports git worktrees; PR 5 adds plain folders).
-    var wt_opt: ?git_ops.WorktreeInfo = null;
-    if (!args.no_copy) {
-        const include_specs = try policy.includeFor(arena, real_root);
-        const wt_res = try git_ops.inspectWorktree(arena, real_cwd, include_specs);
-        switch (wt_res) {
-            .ok => |info| wt_opt = info,
-            else => {
-                sync.reportGitInspectFailure(arena, cb, real_root, wt_res, null);
-                return 125;
-            },
-        }
-    }
-    const effective_root = if (wt_opt) |wt| wt.top else real_root;
-
     // Build combined env var allowlist from config `env` + CLI `--env`.
     var env_names: std.ArrayList([]const u8) = .empty;
     for (policy.envNames()) |name| {
@@ -346,6 +331,7 @@ pub fn execute(
         sync.writeErrFmt(arena, cb, "fx: could not initialize sandbox host-id: {s}\n", .{@errorName(err)});
         return 125;
     };
+    const effective_root = real_root;
     const key = state.computeStateKey(&host_id, owner, effective_root);
     const box_name_arr = state.computeBoxName(key);
     const box_name: []const u8 = &box_name_arr;
@@ -361,8 +347,8 @@ pub fn execute(
     };
     defer state_dir.close();
 
-    // Acquire shared lock first for the 1-call warm path; upgrade to exclusive only
-    // when creating/recreating the box, uploading the helper, or copying the worktree.
+    // Acquire shared lock BEFORE inspecting the Mac git worktree so a concurrent
+    // `fx sandbox pull` (exclusive lock) finishes before we compute the Mac tree.
     var lock = state.StateLock.acquire(&state_dir, false) catch |err| {
         sync.writeErrFmt(arena, cb, "fx: could not acquire sandbox lock: {s}\n", .{@errorName(err)});
         return 125;
@@ -370,6 +356,20 @@ pub fn execute(
     defer lock.release();
 
     if (g_stop_requested.load(.acquire)) return 143;
+
+    const include_specs = if (!args.no_copy) try policy.includeFor(arena, effective_root) else &.{};
+    var wt_opt: ?git_ops.WorktreeInfo = null;
+    if (!args.no_copy) {
+        const wt_res = try git_ops.inspectWorktree(arena, real_cwd, include_specs);
+        switch (wt_res) {
+            .ok => |info| wt_opt = info,
+            else => {
+                sync.reportGitInspectFailure(arena, cb, effective_root, wt_res, null);
+                return 125;
+            },
+        }
+    }
+    const copy_root = if (wt_opt) |wt| wt.top else effective_root;
 
     var existing_box = try state.readBoxRecord(arena, &state_dir);
     var expected_gen: u64 = 0;
@@ -398,10 +398,21 @@ pub fn execute(
         try lock.switchMode(true);
         if (g_stop_requested.load(.acquire)) return 143;
 
-        // Re-read after taking exclusive lock in case a sibling prepared or copied it.
+        // Re-read box and Mac worktree after taking exclusive lock in case a sibling
+        // `pull` or `copy` completed while we waited to upgrade the lock.
         existing_box = try state.readBoxRecord(arena, &state_dir);
+        if (!args.no_copy) {
+            const fresh_wt = try git_ops.inspectWorktree(arena, real_cwd, include_specs);
+            switch (fresh_wt) {
+                .ok => |info| wt_opt = info,
+                else => {
+                    sync.reportGitInspectFailure(arena, cb, effective_root, fresh_wt, null);
+                    return 125;
+                },
+            }
+        }
         if (existing_box == null) {
-            if (!try sync.prepareFreshBox(alloc, arena, &state_dir, vercel_dir, box_name, owner, effective_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+            if (!try sync.prepareFreshBox(alloc, arena, &state_dir, vercel_dir, box_name, owner, copy_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                 return if (g_stop_requested.load(.acquire)) 143 else 125;
             }
             existing_box = try state.readBoxRecord(arena, &state_dir);
@@ -443,7 +454,7 @@ pub fn execute(
                     vercel_dir,
                     box_name,
                     owner,
-                    effective_root,
+                    copy_root,
                     vcpus,
                     helper_script,
                     helper_sha,
@@ -493,7 +504,7 @@ pub fn execute(
                 .helper_path = remote_helper_path,
                 .nonce = nonce,
                 .expected_gen = expected_gen,
-                .top = effective_root,
+                .top = copy_root,
                 .remote_cwd = real_cwd,
                 .want_sha = if (wt_opt) |wt| wt.head_sha else "-",
                 .want_tree = if (wt_opt) |wt| wt.tree_oid else "-",
