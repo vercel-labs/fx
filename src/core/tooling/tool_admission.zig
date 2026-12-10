@@ -2011,7 +2011,10 @@ fn requestPermissionOutcomeResolved(
         // A call with no key goes on without its saved rule, so a key lost to
         // out of memory, which a failed write into memory also is, would skip a saved deny.
         const saved: ?session_permission_state.StateDecision = if (mcp_names) |names|
-            try mcpSavedDecision(arena, call, state.*, names)
+            mcpSavedDecision(arena, call, state.*, names) catch |err| switch (err) {
+                error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+                else => null,
+            }
         else saved: {
             const key = permissionStateKeyForCall(input, arena, call) catch |err| switch (err) {
                 error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
