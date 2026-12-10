@@ -358,8 +358,7 @@ pub noinline fn displayUnitAt(text: []const u8, index: usize) DisplayUnit {
     if (index >= text.len) return .{ .byte_len = 0, .cell_width = 0 };
 
     const first_byte = text[index];
-    const may_start_keycap = (first_byte == '#' or first_byte == '*' or
-        (first_byte >= '0' and first_byte <= '9')) and
+    const may_start_keycap = isKeycapBase(first_byte) and
         hasRgiKeycapSuffix(text, index + 1);
     if (first_byte < 0x80 and !may_start_keycap) {
         const cell_width: usize = if (first_byte == 0 or first_byte < 32 or first_byte == 0x7f) 0 else 1;
@@ -383,6 +382,51 @@ pub noinline fn displayUnitAt(text: []const u8, index: usize) DisplayUnit {
     }
 
     return .{ .byte_len = first.len, .cell_width = runeWidth(first.codepoint) };
+}
+
+fn isKeycapBase(byte: u8) bool {
+    return byte == '#' or byte == '*' or (byte >= '0' and byte <= '9');
+}
+
+/// The most bytes `displayUnitAt` reads for one unit: the longest RGI emoji
+/// sequence, at four bytes a codepoint.
+pub const max_unit_bytes: usize = unicode_data.max_rgi_sequence_codepoints * 4;
+
+/// The end of the units of `text` that no text after it can change. A text
+/// handed over in pieces is measured in pieces: when the next piece starts
+/// with a keycap's zero-width rest, the keycap's base in this one is a
+/// different unit alone. No unit takes in an ASCII byte other than a keycap's
+/// base, so the units up to the last such byte are final, and so is each
+/// unit after it that starts `max_unit_bytes` or more before the end. The
+/// bytes from the returned index on are fewer than `max_unit_bytes`.
+pub fn finalUnitsEnd(text: []const u8) usize {
+    var start = text.len;
+    while (start > 0 and (text[start - 1] >= 0x80 or isKeycapBase(text[start - 1]))) start -= 1;
+    while (text.len - start >= max_unit_bytes) start += displayUnitAt(text, start).byte_len;
+    return start;
+}
+
+test "a text's units are final up to its last unit that more text could still change" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "1\u{fe0f}\u{20e3}", "\u{2764}\u{fe0f}", "\u{1f1ef}\u{1f1f5}", "\u{1f469}\u{200d}\u{1f4bb}", "日" }) |unit| {
+        for (1..unit.len + 1) |cut| {
+            const text = try std.mem.concat(alloc, u8, &.{ "ab ", unit[0..cut] });
+            defer alloc.free(text);
+            try std.testing.expectEqual(@as(usize, 3), finalUnitsEnd(text));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), finalUnitsEnd("ab 12"));
+    try std.testing.expectEqual(@as(usize, 4), finalUnitsEnd("ab x"));
+    try std.testing.expectEqual(@as(usize, 8), finalUnitsEnd("ab x\x1b[2m"));
+    try std.testing.expectEqual(@as(usize, 0), finalUnitsEnd(""));
+    // A run of wide characters with no ASCII byte holds fewer than
+    // `max_unit_bytes`, and hands on only whole characters.
+    var run: std.ArrayList(u8) = .empty;
+    defer run.deinit(alloc);
+    for (0..40) |_| try run.appendSlice(alloc, "日");
+    const end = finalUnitsEnd(run.items);
+    try std.testing.expect(run.items.len - end < max_unit_bytes);
+    try std.testing.expectEqual(@as(usize, 0), end % "日".len);
 }
 
 fn hasRgiKeycapSuffix(text: []const u8, suffix_start: usize) bool {
