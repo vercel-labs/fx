@@ -1189,27 +1189,50 @@ pub fn markUnfitCharacters(alloc: Allocator, text: []const u8, cols: u16) Alloca
             index = display_width.ansiSequenceEnd(text, index);
             continue;
         }
-        if (text[index] < 0x80) {
-            index += 1;
-            continue;
+        if (text[index] >= 0x20 and text[index] <= 0x7e) {
+            const run_end = transcript_measure.asciiRunEnd(text, index);
+            if (run_end > index) {
+                index = run_end;
+                continue;
+            }
         }
         const unit = display_width.displayUnitAt(text, index);
         if (unit.byte_len == 0) break;
-        if (unit.cell_width > cols) {
+        const drawn = unitOnRow(text, index, unit, cols);
+        if (drawn.replaced) {
             try out.appendSlice(alloc, text[copied..index]);
-            try out.append(alloc, '?');
-            // A mark is never ASCII, so a line break or a tab after it stays.
-            const marks_end = display_width.zeroWidthMarksEnd(text, index + unit.byte_len);
-            copied = index + unit.byte_len;
-            while (copied < marks_end and text[copied] >= 0x80) copied += 1;
-            index = copied;
-            continue;
+            try out.appendSlice(alloc, drawn.bytes);
+            copied = drawn.end;
         }
-        index += unit.byte_len;
+        index = drawn.end;
     }
     if (copied == 0) return null;
     try out.appendSlice(alloc, text[copied..]);
     return try out.toOwnedSlice(alloc);
+}
+
+/// What a row `cols` wide draws for `unit`, the character at `text[index..]`.
+pub const UnitOnRow = struct {
+    /// The character, or `?` in its place when it is wider than the row.
+    bytes: []const u8,
+    cell_width: usize,
+    /// Where the text after it starts.
+    end: usize,
+    replaced: bool,
+};
+
+/// How a row `cols` wide draws `unit`, the character at `text[index..]`: as it
+/// is, or as `?` when it is wider than the row, since no row holds it. The
+/// `?` takes the character's place in its style and link, and its zero-width
+/// marks go with it; a mark is never ASCII, so a line break or a tab after it
+/// stays. `markUnfitCharacters` and the full transcript's rows draw one so.
+pub fn unitOnRow(text: []const u8, index: usize, unit: display_width.DisplayUnit, cols: u16) UnitOnRow {
+    const unit_end = index + unit.byte_len;
+    if (unit.cell_width <= cols) return .{ .bytes = text[index..unit_end], .cell_width = unit.cell_width, .end = unit_end, .replaced = false };
+    const marks_end = display_width.zeroWidthMarksEnd(text, unit_end);
+    var end = unit_end;
+    while (end < marks_end and text[end] >= 0x80) end += 1;
+    return .{ .bytes = "?", .cell_width = 1, .end = end, .replaced = true };
 }
 
 /// Reflows logical diff rows for the current terminal width. The caller owns
@@ -9252,7 +9275,9 @@ fn expectRowsDrawAsMeasured(bytes: []const u8, cols: u16) !void {
 // frame ended fx with AnsiBandOverflow.
 test "rows with a character that no row holds draw on as many rows as they measure" {
     const alloc = std.testing.allocator;
-    for ([_][]const u8{ "日", "a日", "     日", "ab 日本" }) |text| {
+    // From #5268's deep review: a keycap starts with an ASCII byte, which the
+    // scan stepped over, so the keycap stayed, two columns wide.
+    for ([_][]const u8{ "日", "a日", "     日", "ab 日本", "1\u{fe0f}\u{20e3}", "a #\u{fe0f}\u{20e3}", "*\u{fe0f}\u{20e3} b" }) |text| {
         errdefer std.debug.print("text '{s}'\n", .{text});
         var entries: std.ArrayList(TranscriptEntry) = .empty;
         defer deinitTestEntries(&entries, alloc);
@@ -9303,6 +9328,13 @@ test "only a character that no row holds draws as ?" {
     const rows = (try markUnfitCharacters(alloc, "日\n本\u{0301}\r\nx\t漢\t", 1)).?;
     defer alloc.free(rows);
     try std.testing.expectEqualStrings("?\n?\r\nx\t?\t", rows);
+    // From #5268's deep review: a keycap, which starts with an ASCII byte,
+    // is one character; a digit or a `#` that no keycap follows stays.
+    const keycaps = "1\u{fe0f}\u{20e3} \x1b[1m#\u{fe0f}\u{20e3}\x1b[0m*\u{fe0f}\u{20e3}9 #x";
+    for ([_]u16{ 0, 2, 80 }) |cols| try std.testing.expect(try markUnfitCharacters(alloc, keycaps, cols) == null);
+    const marked_keycaps = (try markUnfitCharacters(alloc, keycaps, 1)).?;
+    defer alloc.free(marked_keycaps);
+    try std.testing.expectEqualStrings("? \x1b[1m?\x1b[0m?9 #x", marked_keycaps);
 
     // Rows that draw their own `?` have nothing left for the mark to change.
     var own: std.ArrayList(TranscriptEntry) = .empty;

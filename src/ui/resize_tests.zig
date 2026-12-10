@@ -4375,74 +4375,85 @@ fn expectNarrowResizeRoundTrip(h: *Harness, cols: u16, row_text: []const u8) !vo
 }
 
 // From #5194's review (FXC-3620): at one column no row holds `日`, and a
-// resize there ended fx with AnsiBandOverflow.
+// resize there ended fx with AnsiBandOverflow. From #5268's deep review: nor
+// a keycap, which starts with an ASCII byte, and the rows still held it.
+const one_column_wide_texts = .{ "日本", "1\u{fe0f}\u{20e3}#\u{fe0f}\u{20e3}" };
+
 test "an answered question with a wide character survives a resize to one column" {
-    var cols: u16 = 1;
-    while (cols <= 3) : (cols += 1) {
-        var h = try Harness.init(std.testing.allocator, 80, 24, 4);
-        defer h.deinit();
-        try h.shell.initViewport(&h.metrics, 1);
+    inline for (one_column_wide_texts) |wide| {
+        var cols: u16 = 1;
+        while (cols <= 3) : (cols += 1) {
+            var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+            defer h.deinit();
+            try h.shell.initViewport(&h.metrics, 1);
 
-        const answers = [_]types.QuestionAnswer{.{ .question = "Pick 日本", .answer = "日本" }};
-        _ = try h.shell.appendQuestionAnswers(h.alloc, &answers);
-        try h.renderTranscriptFrame();
-        try h.flush();
+            const answers = [_]types.QuestionAnswer{.{ .question = "Pick " ++ wide, .answer = wide }};
+            _ = try h.shell.appendQuestionAnswers(h.alloc, &answers);
+            try h.renderTranscriptFrame();
+            try h.flush();
 
-        try expectNarrowResizeRoundTrip(&h, cols, "  1) Pick 日本");
+            try expectNarrowResizeRoundTrip(&h, cols, "  1) Pick " ++ wide);
+        }
     }
 }
 
 test "a raw row with a wide character survives a resize to one column" {
-    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
-    defer h.deinit();
-    try h.shell.initViewport(&h.metrics, 1);
+    inline for (one_column_wide_texts) |wide| {
+        var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
 
-    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "  ab 日本\n", .unknown_raw);
-    try h.renderTranscriptFrame();
-    try h.flush();
+        _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "  ab " ++ wide ++ "\n", .unknown_raw);
+        try h.renderTranscriptFrame();
+        try h.flush();
 
-    try expectNarrowResizeRoundTrip(&h, 1, "  ab 日本");
+        try expectNarrowResizeRoundTrip(&h, 1, "  ab " ++ wide);
+    }
 }
 
 test "a notice with a wide character survives a resize to one column" {
-    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
-    defer h.deinit();
-    try h.shell.initViewport(&h.metrics, 1);
+    inline for (one_column_wide_texts) |wide| {
+        var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
 
-    _ = try h.shell.appendSemanticNotice(h.alloc, .{ .topic = "system", .tone = .warning, .body = "Saved 日本.txt" });
-    try h.renderTranscriptFrame();
-    try h.flush();
+        _ = try h.shell.appendSemanticNotice(h.alloc, .{ .topic = "system", .tone = .warning, .body = "Saved " ++ wide ++ ".txt" });
+        try h.renderTranscriptFrame();
+        try h.flush();
 
-    try expectNarrowResizeRoundTrip(&h, 1, "Saved 日本.txt");
+        try expectNarrowResizeRoundTrip(&h, 1, "Saved " ++ wide ++ ".txt");
+    }
 }
 
 test "a diff with a wide character in Ctrl+O survives a resize to one column" {
     const app_lifecycle = @import("../core/app/app_lifecycle.zig");
     const alloc = std.testing.allocator;
-    var h = try Harness.init(alloc, 80, 24, 4);
-    defer h.deinit();
-    var terminal = shell_runtime.TerminalState{};
-    try h.shell.initViewport(&h.metrics, 1);
+    inline for (one_column_wide_texts) |wide| {
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+        var terminal = shell_runtime.TerminalState{};
+        try h.shell.initViewport(&h.metrics, 1);
 
-    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "● Wrote note.txt +2\n", .tool_status);
-    const diff = try diff_mod.wrapWithMarkers(
-        alloc,
-        1,
-        "\x1b[38;5;252m  │ \x1b[38;5;77m1 +\x1b[38;5;252m 日本\x1b[0m\n" ++
-            "\x1b[38;5;252m  │ \x1b[38;5;77m2 +\x1b[38;5;252m ab 日本\x1b[0m\n",
-    );
-    defer alloc.free(diff);
-    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, diff, .diff_block);
-    try h.renderTranscriptFrame();
-    try h.flush();
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "● Wrote note.txt +2\n", .tool_status);
+        const diff = try diff_mod.wrapWithMarkers(
+            alloc,
+            1,
+            "\x1b[38;5;252m  │ \x1b[38;5;77m1 +\x1b[38;5;252m " ++ wide ++ "\x1b[0m\n" ++
+                "\x1b[38;5;252m  │ \x1b[38;5;77m2 +\x1b[38;5;252m ab " ++ wide ++ "\x1b[0m\n",
+        );
+        defer alloc.free(diff);
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, diff, .diff_block);
+        try h.renderTranscriptFrame();
+        try h.flush();
 
-    try app_lifecycle.openFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
-    try h.renderTranscriptFrame();
-    try h.flush();
-    try std.testing.expect(h.shell.fullTranscriptActive());
+        try app_lifecycle.openFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        try std.testing.expect(h.shell.fullTranscriptActive());
 
-    try expectNarrowResizeRoundTrip(&h, 1, "2 + ab 日本");
-    try app_lifecycle.closeFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+        try expectNarrowResizeRoundTrip(&h, 1, "2 + ab " ++ wide);
+        try app_lifecycle.closeFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+    }
 }
 
 test "settled cancel projection keeps the retained transcript aligned with the footer" {
