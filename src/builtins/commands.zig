@@ -517,7 +517,8 @@ const top_level_specs_src = [_]TopLevelSpec{
         .details = &.{
             "Sandbox execution is experimental. Enable it with: fx config set experimental.sandbox_execution true.",
             "Every Vercel step runs through the Vercel Sandbox CLI with --cwd ~/.fx/sandbox/vercel.",
-            "A changed sandbox copy blocks the next run or push until you run fx sandbox pull or fx sandbox run --force.",
+            "In a git worktree, a changed sandbox copy blocks the next run or push until you run fx sandbox pull or fx sandbox run --force.",
+            "In a plain folder, sandbox changes stay unless a Mac edit or delete conflicts with a file changed in the sandbox (use fx sandbox pull <path> or --force).",
         },
     },
     .{

@@ -199,6 +199,21 @@ https_origin() {
   case "$u" in
     git@github.com:*) u="https://github.com/${u#git@github.com:}" ;;
     ssh://git@github.com/*) u="https://github.com/${u#ssh://git@github.com/}" ;;
+    http://*@*|https://*@*)
+      scheme="${u%%://*}"
+      rest="${u#*://}"
+      auth="${rest%%/*}"
+      path_part=""
+      case "$rest" in
+        */*) path_part="/${rest#*/}" ;;
+      esac
+      host="${auth##*@}"
+      if [ -n "$host" ]; then
+        u="${scheme}://${host}${path_part}"
+      else
+        u=""
+      fi
+      ;;
   esac
   printf '%s' "$u"
 }
@@ -644,37 +659,36 @@ case "$op" in
       printf 'fxerr:%s:cannot create archive directory\n' "$nonce" >&2
       exit 125
     }
-    list_file="$(dirname -- "$out_path")/list-$nonce.txt"
-    : > "$list_file"
-    found=0
-    for rel in "$@"; do
+    # Filter requested paths in positional parameters so filenames with spaces,
+    # leading dashes, or literal newlines are passed intact to tar without -T splitting.
+    arg_count=$#
+    arg_idx=0
+    while [ "$arg_idx" -lt "$arg_count" ]; do
+      rel="$1"
+      shift
+      arg_idx=$((arg_idx + 1))
       case "$rel" in
-        ''|/*|*../*|*/..|..)
-          rm -f "$list_file"
-          printf 'fxerr:%s:unsafe path %s\n' "$nonce" "$rel" >&2
+        ''|/*|..|../*|*/..|*/../*)
+          printf 'fxerr:%s:unsafe path %s\n' "$nonce" "$(printf '%s' "$rel" | tr '\n\r' '  ')" >&2
           exit 125
           ;;
       esac
-      if [ -e "$base_dir/$rel" ]; then
-        printf '%s\n' "$rel" >> "$list_file"
-        found=1
+      if [ -e "$base_dir/$rel" ] || [ -L "$base_dir/$rel" ]; then
+        set -- "$@" "$rel"
       elif [ "$optional" != "1" ]; then
-        rm -f "$list_file"
-        printf 'fxerr:%s:%s does not exist in the sandbox\n' "$nonce" "$rel" >&2
+        printf 'fxerr:%s:%s does not exist in the sandbox\n' "$nonce" "$(printf '%s' "$rel" | tr '\n\r' '  ')" >&2
         exit 125
       fi
     done
-    if [ "$found" -eq 0 ]; then
-      rm -f "$list_file"
+    if [ "$#" -eq 0 ]; then
       printf 'fxtardone:%s:\n' "$nonce" >&2
       exit 0
     fi
-    if ! (CDPATH='' cd -- "$base_dir" && tar -czf "$out_path" -T "$list_file" 2>/dev/null); then
-      rm -f "$list_file" "$out_path"
+    if ! (CDPATH='' cd -- "$base_dir" && tar -czf "$out_path" -- "$@" 2>/dev/null); then
+      rm -f "$out_path"
       printf 'fxerr:%s:failed to create archive\n' "$nonce" >&2
       exit 125
     fi
-    rm -f "$list_file"
     printf 'fxtardone:%s:%s\n' "$nonce" "$out_raw" >&2
     exit 0
     ;;
@@ -797,6 +811,239 @@ case "$op" in
     [ -f "$changed_meta" ] || : > "$changed_meta"
     [ -f "$deleted_meta" ] || : > "$deleted_meta"
     [ -f "$dirs_meta" ] || : > "$dirs_meta"
+
+    # Fast batch path for large plain copies (>200 files) avoids per-file shell forks
+    # while enforcing the exact same path validation, symlink guard, and SHA-256 check.
+    changed_count=$(wc -l < "$changed_meta" | awk '{print $1}')
+    deleted_count=$(wc -l < "$deleted_meta" | awk '{print $1}')
+    if [ $((changed_count + deleted_count)) -gt 200 ] && command -v python3 >/dev/null 2>&1; then
+      ensure_dir "$top" || {
+        printf 'fxerr:%s:cannot create sandbox plain folder\n' "$nonce" >&2
+        exit 125
+      }
+      python3 - "$nonce" "$top" "$unpack_dir" "$pman" "$pmf" "$pm_gen" "$want_digest" "$base_digest" "$force" <<'PYEOF'
+import hashlib, os, shutil, stat, sys
+
+nonce, top, unpack_dir, pman, pmf, pm_gen_s, want_digest, base_digest, force_s = sys.argv[1:10]
+force = force_s == "1"
+pm_gen = int(pm_gen_s)
+
+def decode_helper_path(enc):
+    out = bytearray()
+    i = 0
+    n = len(enc)
+    while i < n:
+        ch = enc[i]
+        if ch == "\\":
+            if i + 4 >= n or enc[i + 1] != "0":
+                return None
+            val = int(enc[i + 2 : i + 5], 8)
+            if val == 0:
+                return None
+            out.append(val)
+            i += 5
+        else:
+            out.append(ord(ch))
+            i += 1
+    return os.fsdecode(bytes(out))
+
+def is_safe_rel(rel):
+    if not rel or rel.startswith("/"):
+        return False
+    for seg in rel.split("/"):
+        if seg in ("", ".", "..", ".git"):
+            return False
+    return True
+
+def has_symlink_ancestor(base, rel):
+    parts = rel.split("/")[:-1]
+    cur = base
+    for seg in parts:
+        cur = os.path.join(cur, seg)
+        if os.path.islink(cur):
+            return True
+    return False
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(65536)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+manifest = {}
+if os.path.isfile(pman):
+    with open(pman, "r", encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            parts = line.rstrip("\n").split(" ")
+            if len(parts) >= 2:
+                manifest[parts[0]] = parts[1]
+
+changed = []
+with open(os.path.join(unpack_dir, "meta", "changed.txt"), "r", encoding="utf-8", errors="surrogateescape") as f:
+    for line in f:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        idx, new_sha, exec_bit, enc = line.split(" ", 3)
+        rel = decode_helper_path(enc)
+        if rel is None or not is_safe_rel(rel):
+            sys.stderr.write(f"fxerr:{nonce}:unsafe path in plain copy payload\n")
+            sys.exit(125)
+        changed.append((idx, new_sha, exec_bit == "1", enc, rel))
+
+deleted = []
+with open(os.path.join(unpack_dir, "meta", "deleted.txt"), "r", encoding="utf-8", errors="surrogateescape") as f:
+    for line in f:
+        enc = line.rstrip("\n")
+        if not enc:
+            continue
+        rel = decode_helper_path(enc)
+        if rel is None or not is_safe_rel(rel):
+            sys.stderr.write(f"fxerr:{nonce}:unsafe delete path in plain copy payload\n")
+            sys.exit(125)
+        deleted.append((enc, rel))
+
+dirs = []
+with open(os.path.join(unpack_dir, "meta", "dirs.txt"), "r", encoding="utf-8", errors="surrogateescape") as f:
+    for line in f:
+        enc = line.rstrip("\n")
+        if not enc:
+            continue
+        rel = decode_helper_path(enc)
+        if rel is not None and is_safe_rel(rel):
+            dirs.append(rel)
+
+if not force:
+    dirty = []
+    dirty_total = 0
+    for _idx, new_sha, _ex, enc, rel in changed:
+        old_sha = manifest.get(enc)
+        target = os.path.join(top, rel)
+        conflict = None
+        if has_symlink_ancestor(top, rel):
+            conflict = "M"
+        else:
+            try:
+                st = os.lstat(target)
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                mode = st.st_mode
+                if stat.S_ISLNK(mode) or stat.S_ISDIR(mode) or not stat.S_ISREG(mode):
+                    conflict = "M"
+                else:
+                    cur_sha = sha256_file(target)
+                    if old_sha is not None:
+                        if cur_sha != old_sha and cur_sha != new_sha:
+                            conflict = "M"
+                    elif cur_sha != new_sha:
+                        conflict = "A"
+        if conflict:
+            dirty_total += 1
+            if len(dirty) < 20:
+                safe = rel.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+                dirty.append(f"{conflict}\t{safe}")
+
+    for enc, rel in deleted:
+        old_sha = manifest.get(enc)
+        target = os.path.join(top, rel)
+        conflict = None
+        if has_symlink_ancestor(top, rel):
+            conflict = "M"
+        else:
+            try:
+                st = os.lstat(target)
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                mode = st.st_mode
+                if stat.S_ISLNK(mode) or stat.S_ISDIR(mode) or not stat.S_ISREG(mode):
+                    conflict = "M"
+                else:
+                    cur_sha = sha256_file(target)
+                    if old_sha is None or cur_sha != old_sha:
+                        conflict = "M"
+        if conflict:
+            dirty_total += 1
+            if len(dirty) < 20:
+                safe = rel.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+                dirty.append(f"{conflict}\t{safe}")
+
+    if dirty_total > 0:
+        for d in dirty:
+            sys.stderr.write(f"fxdirty:{nonce}:{d}\n")
+        sys.stderr.write(f"fxdirtycount:{nonce}:{dirty_total}\n")
+        sys.exit(125)
+
+tmp_pmf = f"{pmf}.tmp.{os.getpid()}"
+with open(tmp_pmf, "w", encoding="utf-8") as f:
+    f.write(f"pm_gen={pm_gen}\npm_digest={want_digest}\npm_applying=1\n")
+os.replace(tmp_pmf, pmf)
+
+for rel in dirs:
+    dtarget = os.path.join(top, rel)
+    if os.path.islink(dtarget):
+        if force:
+            os.unlink(dtarget)
+        else:
+            continue
+    os.makedirs(dtarget, exist_ok=True)
+
+created_parents = set()
+for idx, _new_sha, is_exec, _enc, rel in changed:
+    target = os.path.join(top, rel)
+    parent = os.path.dirname(target)
+    if parent not in created_parents:
+        cur = top
+        for seg in rel.split("/")[:-1]:
+            cur = os.path.join(cur, seg)
+            if os.path.islink(cur):
+                os.unlink(cur)
+        os.makedirs(parent, exist_ok=True)
+        created_parents.add(parent)
+    if os.path.islink(target):
+        os.unlink(target)
+    elif os.path.isdir(target):
+        shutil.rmtree(target)
+    src = os.path.join(unpack_dir, "files", idx)
+    try:
+        os.replace(src, target)
+    except OSError:
+        shutil.move(src, target)
+    os.chmod(target, 0o755 if is_exec else 0o644)
+
+for _enc, rel in deleted:
+    target = os.path.join(top, rel)
+    if os.path.islink(target) or os.path.isfile(target):
+        os.unlink(target)
+
+if base_digest == "-" and force:
+    new_manifest = {enc: new_sha for _idx, new_sha, _ex, enc, _rel in changed}
+else:
+    new_manifest = dict(manifest)
+    for enc, _rel in deleted:
+        new_manifest.pop(enc, None)
+    for _idx, new_sha, _ex, enc, _rel in changed:
+        new_manifest[enc] = new_sha
+
+tmp_pman = f"{pman}.tmp.{os.getpid()}"
+with open(tmp_pman, "w", encoding="utf-8", errors="surrogateescape") as f:
+    for k, v in new_manifest.items():
+        f.write(f"{k} {v}\n")
+os.replace(tmp_pman, pman)
+
+new_gen = pm_gen + 1
+with open(tmp_pmf, "w", encoding="utf-8") as f:
+    f.write(f"pm_gen={new_gen}\npm_digest={want_digest}\npm_applying=0\n")
+os.replace(tmp_pmf, pmf)
+sys.stderr.write(f"fxapplied:{nonce}:{new_gen}:{want_digest}:1\n")
+PYEOF
+      exit $?
+    fi
 
     # Join existing sandbox manifest once with changed and deleted lists.
     check_changed="$unpack_dir/check_changed.txt"

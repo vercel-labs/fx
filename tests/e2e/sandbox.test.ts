@@ -1706,4 +1706,189 @@ describe("fx sandbox run (PR 3)", () => {
       expect(exactRes.stdout.trim()).toBe(String(exact200MiB));
     }
   }, 90_000);
+
+  test("PR5 regressions (test-review-1 & fx/77): broken .git refuses push/run, pull <path> handles newlines, batch apply handles 500 files, origin strips credentials", () => {
+    // 1. Empty `.git` dir and unreadable `.git/HEAD` MUST refuse both `push` and `run` (never fall back to plain copy).
+    {
+      const env = createSandboxEnv({ initGit: false });
+      mkdirSync(join(env.workspace, ".git"), { recursive: true });
+      writeFileSync(join(env.workspace, "a.txt"), "hello\n");
+
+      const pushRes = spawnFxSync(["sandbox", "push"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(pushRes.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+
+      const runRes = spawnFxSync(["sandbox", "run", "--", "true"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(runRes.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    {
+      const env = createSandboxEnv();
+      const headPath = join(env.workspace, ".git", "HEAD");
+      rmSync(headPath, { force: true });
+      mkdirSync(headPath);
+      const pushRes = spawnFxSync(["sandbox", "push"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(pushRes.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+
+      const runRes = spawnFxSync(["sandbox", "run", "--", "true"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(runRes.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    {
+      const env = createSandboxEnv();
+      const headPath = join(env.workspace, ".git", "HEAD");
+      chmodSync(headPath, 0o000);
+      try {
+        let actuallyDenied = false;
+        try {
+          readFileSync(headPath);
+        } catch {
+          actuallyDenied = true;
+        }
+        if (actuallyDenied) {
+          const pushRes = spawnFxSync(["sandbox", "push"], {
+            cwd: env.workspace,
+            env: buildEnv(env),
+            encoding: "utf8",
+            timeout: TIMEOUT,
+          });
+          expect(pushRes.status).toBe(125);
+          expect(readCalls(env)).toEqual([]);
+        }
+      } finally {
+        chmodSync(headPath, 0o644);
+      }
+    }
+
+    // 2. `fx sandbox pull <path>` handles filenames with embedded and trailing newlines.
+    {
+      const env = createSandboxEnv({ initGit: false });
+      writeFileSync(join(env.workspace, "seed.txt"), "ok\n");
+      const mk = spawnFxSync(
+        [
+          "sandbox",
+          "run",
+          "--",
+          "printf 'mid-nl\\n' > \"$(printf 'pull\\nmid.txt')\" && t=$(printf 'trail\\nx') && t=${t%x} && printf 'trail-nl\\n' > \"$t\"",
+        ],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(mk.status).toBe(0);
+
+      const dest = join(env.root, "nl-pulled");
+      const p1 = spawnFxSync(["sandbox", "pull", "pull\nmid.txt", "trail\n", "--to", dest], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(p1.status).toBe(0);
+      expect(readFileSync(join(dest, "pull\nmid.txt"), "utf8")).toBe("mid-nl\n");
+      expect(readFileSync(join(dest, "trail\n"), "utf8")).toBe("trail-nl\n");
+    }
+
+    // 3. Batch plain-copy path (> 200 files): 400 files copy cleanly, detect conflict, and --force overwrite.
+    {
+      const env = createSandboxEnv({ initGit: false });
+      for (let i = 0; i < 400; i++) {
+        writeFileSync(join(env.workspace, `f-${String(i).padStart(4, "0")}.txt`), `v0-${i}\n`);
+      }
+      const pushRes = spawnFxSync(["sandbox", "push"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(pushRes.status).toBe(0);
+
+      const sbEdit = spawnFxSync(["sandbox", "run", "--", "echo sb-edit > f-0123.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(sbEdit.status).toBe(0);
+
+      // Modify 250 files including f-0123.txt to trigger the batch (>200) path with a conflict.
+      for (let i = 0; i < 250; i++) {
+        writeFileSync(join(env.workspace, `f-${String(i).padStart(4, "0")}.txt`), `v1-${i}\n`);
+      }
+      const blocked = spawnFxSync(["sandbox", "push"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(blocked.status).toBe(125);
+      expect(blocked.stderr).toContain("f-0123.txt");
+
+      // Nothing in the sandbox was mutated on conflict: f-0000.txt is still v0-0 and f-0123.txt is still sb-edit.
+      const checkUnchanged = spawnFxSync(["sandbox", "run", "--no-copy", "--", "cat f-0000.txt f-0123.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(checkUnchanged.status).toBe(0);
+      expect(checkUnchanged.stdout).toBe("v0-0\nsb-edit\n");
+
+      const forced = spawnFxSync(["sandbox", "push", "--force"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(forced.status).toBe(0);
+
+      const checkAfterForce = spawnFxSync(["sandbox", "run", "--", "cat f-0000.txt f-0123.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(checkAfterForce.status).toBe(0);
+      expect(checkAfterForce.stdout).toBe("v1-0\nv1-123\n");
+    }
+
+    // 4. fx/77: embedded HTTPS credentials in local git remote.origin.url never cross into the sandbox or CLI argv.
+    {
+      const env = createSandboxEnv();
+      const secretToken = "ghp_FAKE_CREDENTIAL_CANARY_999";
+      execFileSync(
+        "git",
+        ["-C", env.workspace, "remote", "add", "origin", `https://user:${secretToken}@github.com/example/repo.git`],
+      );
+      const res = spawnFxSync(
+        ["sandbox", "run", "--", "git -C \"$(git rev-parse --git-common-dir)\" config --get remote.origin.url 2>/dev/null || true"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(res.status).toBe(0);
+      expect(res.stdout).not.toContain(secretToken);
+      const allArgv = JSON.stringify(readCalls(env));
+      expect(allArgv).not.toContain(secretToken);
+    }
+  }, 60_000);
 });

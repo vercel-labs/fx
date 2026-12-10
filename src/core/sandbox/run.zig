@@ -414,6 +414,15 @@ pub fn execute(
                     }
                     wt_opt = info;
                 },
+                .not_git => {
+                    sync.writeErrFmt(
+                        arena,
+                        cb,
+                        "fx: {f} has a broken or unreadable .git entry, so fx did not fall back to a plain copy.\n",
+                        .{text_utils.terminalSafe(effective_root)},
+                    );
+                    return 125;
+                },
                 else => {
                     sync.reportGitInspectFailure(arena, cb, effective_root, wt_res, null);
                     return 125;
@@ -489,6 +498,15 @@ pub fn execute(
                             return 125;
                         }
                         wt_opt = info;
+                    },
+                    .not_git => {
+                        sync.writeErrFmt(
+                            arena,
+                            cb,
+                            "fx: {f} has a broken or unreadable .git entry, so fx did not fall back to a plain copy.\n",
+                            .{text_utils.terminalSafe(effective_root)},
+                        );
+                        return 125;
                     },
                     else => {
                         sync.reportGitInspectFailure(arena, cb, effective_root, fresh_wt, null);

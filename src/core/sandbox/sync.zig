@@ -962,6 +962,15 @@ pub fn executePush(
             wt_opt = info;
         },
         .not_git => {
+            if (state.isGitWorktree(ctx.real_root)) {
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: {f} has a broken or unreadable .git entry, so fx did not fall back to a plain copy.\n",
+                    .{text_utils.terminalSafe(ctx.real_root)},
+                );
+                return 125;
+            }
             const plain_res = try plain.inspectPlainDir(alloc, arena, ctx.real_root, home, &state_dir);
             switch (plain_res) {
                 .ok => |snap| plain_opt = snap,
@@ -1004,8 +1013,11 @@ pub fn executePush(
             try copyPlainDir(alloc, arena, &state_dir, ctx.vercel_dir, box_name, ctx.remote_helper_path, plain_opt.?, force, cb);
         switch (res) {
             .copied => {
-                const label = if (wt_opt) |wt| wt.top else plain_opt.?.root;
-                writeErrFmt(arena, cb, "fx: the sandbox copy of {f} matches this machine.\n", .{text_utils.terminalSafe(label)});
+                if (wt_opt) |wt| {
+                    writeErrFmt(arena, cb, "fx: the sandbox copy of {f} matches this machine.\n", .{text_utils.terminalSafe(wt.top)});
+                } else {
+                    writeErrFmt(arena, cb, "fx: copied {f} to the sandbox (one way).\n", .{text_utils.terminalSafe(plain_opt.?.root)});
+                }
                 return 0;
             },
             .dirty, .busy, .failed => return 125,
