@@ -1718,9 +1718,20 @@ test "a lookup answers without a permission check, and a forged token gets none"
     try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
 }
 
+/// The session the core keeps for `registration`'s command.
+fn sessionOf(registration: *const Registration) !mcp_call.SessionId {
+    const io = std.testing.io;
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    const view = mcp_call.abstract(&bridge_state);
+    for (view.owners()) |owner| {
+        if (owner.id == registration.owner) return owner.session;
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "two chats in one process get two sessions, and a chat keeps its own" {
     if (!supported) return error.SkipZigTest;
-    const io = std.testing.io;
     var tool: FakeTool = .{};
     const first = try register(tool.agentCapability(), null, "", "chat-a");
     defer endCommandAndUnfollow(first);
@@ -1728,17 +1739,22 @@ test "two chats in one process get two sessions, and a chat keeps its own" {
     defer endCommandAndUnfollow(second);
     const again = try register(tool.agentCapability(), null, "", "chat-a");
     defer endCommandAndUnfollow(again);
-    bridge.mutex.lockUncancelable(io);
-    const view = mcp_call.abstract(&bridge_state);
-    bridge.mutex.unlock(io);
-    var sessions: [3]mcp_call.SessionId = undefined;
-    for (&sessions, [_]*Registration{ first, second, again }) |*session, registration| {
-        session.* = for (view.owners()) |owner| {
-            if (owner.id == registration.owner) break owner.session;
-        } else return error.TestUnexpectedResult;
-    }
-    try std.testing.expectEqual(sessions[0], sessions[2]);
-    try std.testing.expect(sessions[0] != sessions[1]);
+    try std.testing.expectEqual(try sessionOf(first), try sessionOf(again));
+    try std.testing.expect(try sessionOf(first) != try sessionOf(second));
+}
+
+test "a bridge that stopped numbers the chats from 1 again" {
+    if (!supported) return error.SkipZigTest;
+    var tool: FakeTool = .{};
+    const first = try register(tool.agentCapability(), null, "", "chat-a");
+    const second = try register(tool.agentCapability(), null, "", "chat-b");
+    try std.testing.expectEqual(@as(u32, 2), @backingInt(try sessionOf(second)));
+    endCommandAndUnfollow(first);
+    // The last command's end stops the bridge, which forgets its chats.
+    endCommandAndUnfollow(second);
+    const later = try register(tool.agentCapability(), null, "", "chat-b");
+    defer endCommandAndUnfollow(later);
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(try sessionOf(later)));
 }
 
 test "a call after its command ended says why" {
