@@ -24,6 +24,7 @@ const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const session_mod = @import("../session/session.zig");
+const input_interrupt_runtime = @import("input_interrupt_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const input_submit_runtime = @import("input_submit_runtime.zig");
 const app_process_runtime = @import("app_process_runtime.zig");
@@ -1857,10 +1858,12 @@ pub fn Runtime(comptime App: type) type {
         /// Cancels the waiting subagent's turn with the steps its own screen
         /// takes and none of the app-level ones: `cancelActiveOperation` also
         /// clears the screen's tool rows and its provider preparation, which
-        /// belong to the view's agent (`R2.4`).
+        /// belong to the view's agent (`R2.4`). The subagent's status shows
+        /// here, so its turn's saved end keeps the line its own screen's
+        /// cancel would ask.
         fn cancelInContext(_: void, app: *App, agent: *AppAgent) anyerror!void {
             noteUserStop(app, agent);
-            agent.worker.requestInteractiveCancel();
+            agent.worker.requestInteractiveCancel(input_interrupt_runtime.InterruptRuntime(App).cancelQuestion(app));
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "wait_card_cancel");
         }
 
