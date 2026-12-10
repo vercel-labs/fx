@@ -871,8 +871,48 @@ pub fn suspendToJobControl(
     if (!shell_runtime.supports_resize_signal) return;
 
     suspendTerminalForJobControl(terminal, shell, metrics);
-    _ = std.c.raise(std.posix.SIG.TSTP);
+    stopForJobControl();
     try resumeTerminalAfterJobControl(terminal, shell, metrics, footer_rows, paste_events_enabled);
+}
+
+/// What a raised SIGTSTP did to fx. A stop always ends in a SIGCONT, so a
+/// raise that returns with no SIGCONT seen never stopped fx.
+const StopOutcome = enum { stopped, ignored, process_group_orphaned };
+
+var continues_seen = std.atomic.Value(u32).init(0);
+
+fn countContinue(_: std.posix.SIG) callconv(.c) void {
+    _ = continues_seen.fetchAdd(1, .monotonic);
+}
+
+/// Raises SIGTSTP and says whether it stopped fx. The kernel discards the
+/// stop when SIGTSTP is ignored, or when fx's process group is orphaned, as
+/// when fx leads a session of its own: no process in its session could
+/// continue it. Async-signal-safe, so a forked child can call it in tests.
+fn raiseStop() StopOutcome {
+    var stop_action: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, null, &stop_action);
+    const counting: std.posix.Sigaction = .{
+        .handler = .{ .handler = countContinue },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESTART,
+    };
+    var continue_action: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.CONT, &counting, &continue_action);
+    defer std.posix.sigaction(std.posix.SIG.CONT, &continue_action, null);
+    const before = continues_seen.load(.monotonic);
+    _ = std.c.raise(std.posix.SIG.TSTP);
+    if (continues_seen.load(.monotonic) != before) return .stopped;
+    if (stop_action.handler.handler == std.posix.SIG.IGN) return .ignored;
+    return .process_group_orphaned;
+}
+
+/// Stops fx for Ctrl+Z. A stop the kernel discards still leads to the
+/// resume's redraw, so the person's key did nothing: trace why (R3.8).
+fn stopForJobControl() void {
+    const outcome = raiseStop();
+    if (outcome == .stopped) return;
+    debug_trace.logf("app", "event=suspend_not_stopped dropped=ctrl_z_stop reason={s}", .{@tagName(outcome)});
 }
 
 fn leaveAlternateScreens(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) void {
@@ -2006,6 +2046,68 @@ test "every exit and suspend gives the terminal its own background back" {
     }) |restore| {
         try std.testing.expect(std.mem.find(u8, restore, ui_terminal.background_reset_sequence) != null);
     }
+}
+
+test "a Ctrl+Z stop that an ignored SIGTSTP discards is traced, never taken for a stop" {
+    if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "app");
+
+    const ignore: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, &ignore, &previous);
+    defer std.posix.sigaction(std.posix.SIG.TSTP, &previous, null);
+    stopForJobControl();
+
+    const trace_text = switch (io_mod.readRegularFile(alloc, trace_path, 64 * 1024)) {
+        .bytes => |bytes| bytes,
+        else => return error.TestExpectedBytes,
+    };
+    defer alloc.free(trace_text);
+    try std.testing.expect(std.mem.find(u8, trace_text, "[app] event=suspend_not_stopped dropped=ctrl_z_stop reason=ignored") != null);
+}
+
+test "a stop raised in an orphaned process group is named as one, and the process goes on" {
+    if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        // A session of its own orphans the child's process group, as when
+        // fx leads its session; the kernel then discards a stop.
+        _ = std.c.setsid();
+        const default_stop: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.DFL },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.TSTP, &default_stop, null);
+        std.c._exit(@backingInt(raiseStop()));
+    }
+    var status: c_int = undefined;
+    while (true) {
+        const waited = std.c.waitpid(pid, &status, std.c.W.UNTRACED);
+        if (waited != -1) break;
+        if (std.posix.errno(waited) != .INTR) return error.WaitFailed;
+    }
+    if (std.c.W.IFSTOPPED(@bitCast(status))) {
+        _ = std.c.kill(pid, std.posix.SIG.KILL);
+        _ = std.c.waitpid(pid, &status, 0);
+        return error.TestChildStopped;
+    }
+    try std.testing.expect(std.c.W.IFEXITED(@bitCast(status)));
+    try std.testing.expectEqual(@as(u32, @backingInt(StopOutcome.process_group_orphaned)), std.c.W.EXITSTATUS(@bitCast(status)));
 }
 
 test "a suspend gives the terminal its own colors back and the shadow forgets them, so resume sets them again" {
