@@ -2397,6 +2397,53 @@ test "the turns a provider block kept send another model's reasoning as text, th
     try std.testing.expectEqualStrings("anthropic/claude-fable-5.2", messages.items[6].provider_replay.?.source.model);
 }
 
+test "the turns a provider block kept send the block model's reasoning from another provider as text, the last one too" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const elsewhere: core_types.ProviderReplay = .{ .source = .{ .provider = .codex, .model = "openai/gpt-6.1-sol" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"x\"}]" };
+    const named = [_]HistoryTurn{
+        .{ .compacted_summary = .{
+            .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\",\"provider\":{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2}}"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+        } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept one") }, .assistant = @constCast("a"), .provider_replay = elsewhere } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept two") }, .assistant = @constCast("b"), .provider_replay = elsewhere } },
+    };
+    // A block whose provider fx cannot name goes as fx's text and keeps
+    // nothing, so the turns after it keep their own reasoning.
+    const unnamed = [_]HistoryTurn{
+        .{ .compacted_summary = .{
+            .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\",\"provider\":{\"provider\":\"no such\\u001bprovider\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2}}"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+        } },
+        named[1],
+        named[2],
+    };
+    const Projection = enum { whole, steering };
+    // A closed history goes in one range from its start. A steering
+    // continuation sends the newest turn in its own range, which starts
+    // after the block, so the block's kept turns are counted from before it.
+    for ([_]Projection{ .whole, .steering }) |projection| {
+        for ([_][]const HistoryTurn{ &named, &unnamed }, [_]bool{ false, true }) |history, keeps| {
+            var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+            switch (projection) {
+                .whole => try appendHistoryChatMessages(arena, &messages, history),
+                .steering => try appendSteeringActiveContextHistoryChatMessages(arena, &messages, history, 0),
+            }
+            try std.testing.expectEqual(keeps, messages.items[0].provider_replay == null);
+            for ([_][]const u8{ "a", "b" }) |reply| {
+                const sent = for (messages.items) |item| {
+                    if (item.role == .assistant and item.content != null and std.mem.eql(u8, item.content.?, reply)) break item;
+                } else return error.TestExpectedReply;
+                try std.testing.expectEqual(keeps, sent.provider_replay != null);
+            }
+        }
+    }
+}
+
 test "active context rejects corrupt retained-tail accounting" {
     const history = [_]HistoryTurn{
         .{ .assistant = .{

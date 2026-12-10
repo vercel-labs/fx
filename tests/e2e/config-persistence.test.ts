@@ -2294,7 +2294,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendText("/workspace list");
         await session.waitForText(unseenBeforeRoot, TIMEOUT);
         await session.waitForText(unseenAfterRoot, TIMEOUT);
-        const pane = await session.capturePaneGrid();
+        const pane = await session.capturePane();
         expect(pane).not.toContain(targetRoot);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -2411,7 +2411,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await secondSession.waitForText(unseenBeforeRoot, TIMEOUT);
         await secondSession.waitForText(survivorRoot, TIMEOUT);
         await secondSession.waitForText(unseenAfterRoot, TIMEOUT);
-        const pane = await secondSession.capturePaneGrid();
+        const pane = await secondSession.capturePane();
         expect(pane).not.toContain(retargetRoot);
         await secondSession.sendText("/quit");
         await secondSession.waitForSessionEnd(TIMEOUT);
@@ -2569,7 +2569,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await secondSession.sendText("/workspace list");
         await secondSession.waitForText(firstRoot, TIMEOUT);
         await secondSession.waitForText(addedRoot, TIMEOUT);
-        const pane = await secondSession.capturePaneGrid();
+        const pane = await secondSession.capturePane();
         expect(pane).not.toContain(secondRoot);
         await secondSession.sendText("/quit");
         await secondSession.waitForSessionEnd(TIMEOUT);
@@ -2851,7 +2851,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           "the primary workspace cannot be added or removed",
           TIMEOUT,
         );
-        let pane = await session.capturePaneGrid();
+        let pane = await session.capturePane();
         expect(pane).not.toContain("PrimaryDirectory");
 
         await session.sendText(`/workspace remove ${sharedRoot}`);
@@ -2865,7 +2865,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           TIMEOUT,
         );
         await session.waitForText("additional directories: (none)", TIMEOUT);
-        pane = await session.capturePaneGrid();
+        pane = await session.capturePane();
         expect(pane).not.toContain("PrimaryDirectory");
 
         await session.sendText("/quit");

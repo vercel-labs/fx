@@ -9,7 +9,7 @@ import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, create
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { makePrivateCa } from "./fixtures/private-ca";
-import { endedLogLines, holdChildAnswer, rootSessionIds, savedText } from "./saved-sessions";
+import { endedLogLines, holdChildAnswer, rebuildLog, rootSessionIds, savedText } from "./saved-sessions";
 import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
@@ -3361,6 +3361,221 @@ describe("a custom connection as a run's choice", () => {
       const back = await ask(["--resume", "last", "--provider", "local", "--model", "shared-model", "third question"]);
       expect(back.decisions[0]).toBe("decision=compact");
       expect(back.providers).toEqual(["local"]);
+    } finally { f.close(); }
+  }, 120_000);
+
+  // Two providers that name the same model, each counting input tokens its
+  // own way: by default `local` many more than fx estimates. Each reply names
+  // the question it answers, and a summary request gets a summary.
+  function twoCountingProviders(options: { inflates?: (provider: string, question?: string) => boolean; reasoning?: boolean; contextWindow?: number } = {}) {
+    const inflates = options.inflates ?? ((provider: string) => provider === "local");
+    const f = fixture((body) => {
+      const provider = f.requests.at(-1)!.authorization === null ? "local" : "remote";
+      const last = String((body.messages as Array<{ content?: unknown }>).at(-1)?.content ?? "");
+      const question = /question \d/.exec(last)?.[0];
+      const reply = completion(body.model, question ? `ANSWERED ${question}` : "SUMMARY", inflates(provider, question) ? 15_000 : 100);
+      return options.reasoning ? withReasoning(reply, { reasoning_content: `${provider.toUpperCase()}_REASONING ${question ?? "summary"}` }) : reply;
+    });
+    for (const name of ["local", "remote"] as const) {
+      (f.settings.providers[name] as any).model_metadata = { "shared-model": { context_window: options.contextWindow ?? 16384, max_output_tokens: 1024, supports_tool_use: true } };
+    }
+    f.settings.models = { local: "shared-model", remote: "shared-model" };
+    f.save();
+    return f;
+  }
+
+  // The trace lines a TUI session wrote while `step` ran.
+  async function traceDuring(tracePath: string, step: () => Promise<void>): Promise<string> {
+    const before = existsSync(tracePath) ? readFileSync(tracePath, "utf8").length : 0;
+    await step();
+    return readFileSync(tracePath, "utf8").slice(before);
+  }
+
+  // A switch back to a provider in the same session takes that provider's
+  // calibration from the history again, as a resume on it does.
+  test.skipIf(!tmuxAvailable())("a switch back to a provider in the same session takes its token calibration again", async () => {
+    const f = twoCountingProviders();
+    const tracePath = join(f.home, "trace.log");
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --provider local`,
+        cwd: f.workspace,
+        env: { ...f.env, TMPDIR: f.home, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context_compaction" },
+        width: 160,
+        height: 40,
+      });
+      const session = tui;
+      await session.waitForComposer(30000);
+      const ask = (question: string) => traceDuring(tracePath, async () => {
+        await session.sendText(question);
+        await session.waitForReplyAndTurnEnd(`ANSWERED ${question}`, 20000);
+      });
+      const decisions = (trace: string) => trace.match(/decision=\w+/g) ?? [];
+      expect(decisions(await ask("question 1"))).toEqual(["decision=no_op"]);
+
+      await session.sendText("/provider remote");
+      await session.waitForText("Switched to remote", 10000);
+      expect(decisions(await ask("question 2"))).toEqual(["decision=no_op"]);
+
+      await session.sendText("/provider local");
+      await session.waitForText("Switched to local", 10000);
+      // Back on `local`, its own calibration from question 1 makes the
+      // request due.
+      expect(decisions(await ask("question 3"))[0]).toBe("decision=compact");
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 90_000);
+
+  // `/compact` sizes its result with the part of the last request that it
+  // cannot shrink, as the provider and model that measured it count it:
+  // another provider that names the same model has measured none yet.
+  test.skipIf(!tmuxAvailable())("a /compact on another provider that names the same model uses no fixed request size from the first", async () => {
+    // No count runs high, so only `/compact` compacts.
+    const f = twoCountingProviders({ inflates: () => false });
+    const tracePath = join(f.home, "trace.log");
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --provider local`,
+        cwd: f.workspace,
+        env: { ...f.env, TMPDIR: f.home, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context_compaction" },
+        width: 160,
+        height: 40,
+      });
+      const session = tui;
+      await session.waitForComposer(30000);
+      const fixedTokens = async (step: () => Promise<void>) => {
+        const trace = await traceDuring(tracePath, step);
+        return /room after compaction .*?fixed_tokens=(\S+)/.exec(trace)?.[1];
+      };
+      // A short history needs no summary request, so the trace says when
+      // the compaction is saved.
+      const commits = () => (readFileSync(tracePath, "utf8").match(/event=committed /g) ?? []).length;
+      const compact = async () => {
+        const before = commits();
+        await session.sendText("/compact");
+        expect(await waitForCondition(() => commits() > before, 15000)).toBe(true);
+        await session.waitForComposer(15000);
+      };
+      // `/compact` keeps the newest turn, so each one follows a few.
+      const askAll = async (questions: number[]) => {
+        for (const question of questions) {
+          await session.sendText(`question ${question}`);
+          await session.waitForReplyAndTurnEnd(`ANSWERED question ${question}`, 20000);
+        }
+      };
+      await askAll([1, 2, 3]);
+      await session.sendText("/provider remote");
+      await session.waitForText("Switched to remote", 10000);
+      expect(await fixedTokens(compact)).toBe("null");
+
+      // Once `remote` measured its own request, `/compact` uses that.
+      await askAll([4, 5, 6]);
+      expect(Number(await fixedTokens(compact))).toBeGreaterThan(0);
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 90_000);
+
+  // `/compact` runs outside a turn, so it takes the calibration the history
+  // saved for its provider and model itself, as a turn's first request does:
+  // after a resume, and after a switch back from another provider.
+  test.skipIf(!tmuxAvailable())("a /compact after a resume or a switch back scales its room by the provider's own token count", async () => {
+    // A window large enough that `local`'s count never makes a turn due.
+    const f = twoCountingProviders({ contextWindow: 262144 });
+    const tracePath = join(f.home, "trace.log");
+    let tui: TmuxSession | null = null;
+    try {
+      const launch = async (args: string) => {
+        const session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} ${args}`,
+          cwd: f.workspace,
+          env: { ...f.env, TMPDIR: f.home, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context_compaction" },
+          width: 160,
+          height: 40,
+        });
+        await session.waitForComposer(30000);
+        return session;
+      };
+      const askAll = async (session: TmuxSession, questions: number[]) => {
+        for (const question of questions) {
+          await session.sendText(`question ${question}`);
+          await session.waitForReplyAndTurnEnd(`ANSWERED question ${question}`, 20000);
+        }
+      };
+      const commits = () => (readFileSync(tracePath, "utf8").match(/event=committed /g) ?? []).length;
+      // The token count the compaction scaled its room by.
+      const measuredBy = async (session: TmuxSession) => {
+        const trace = await traceDuring(tracePath, async () => {
+          const before = commits();
+          await session.sendText("/compact");
+          expect(await waitForCondition(() => commits() > before, 15000)).toBe(true);
+          await session.waitForComposer(15000);
+        });
+        return /room after compaction .*?measured_tokens=(\S+)/.exec(trace)?.[1];
+      };
+
+      tui = await launch("--provider local");
+      await askAll(tui, [1, 2, 3]);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      await tui.kill();
+
+      tui = await launch("--resume last");
+      expect(await measuredBy(tui)).toBe("15000");
+
+      await askAll(tui, [4, 5, 6]);
+      await tui.sendText("/provider remote");
+      await tui.waitForText("Switched to remote", 10000);
+      await askAll(tui, [7]);
+      await tui.sendText("/provider local");
+      await tui.waitForText("Switched to local", 10000);
+      expect(await measuredBy(tui)).toBe("15000");
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 120_000);
+
+  // Turns a provider's compaction block kept right after it keep their
+  // reasoning only for the provider and model that wrote the block: another
+  // provider reads fx's text of the compacted turns instead, so reasoning
+  // there would follow a start it was never written after
+  // (tests/tla/compaction/ProviderCompaction.tla KeptAfterBlock).
+  test("a resume on another provider that names the block's model sends the kept turn's reasoning as text", async () => {
+    // Only question 1 counts high, so question 2 compacts and question 3 does not.
+    const f = twoCountingProviders({ inflates: (_provider, question) => question === "question 1", reasoning: true });
+    const reasoning = (body: any) => (body.messages as Array<Record<string, unknown>>).map((message) => message.reasoning_content).filter(Boolean);
+    try {
+      const ask = async (args: string[]) => {
+        const result = await runFx(["ask", "--auto", ...args], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
+        if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      };
+      await ask(["--provider", "local", "question 1"]);
+      // Question 1's count makes this request due, so fx compacts first.
+      await ask(["--resume", "last", "question 2"]);
+      expect(reasoning(f.requests.at(-1)!.body)).toEqual([]);
+      const [id] = rootSessionIds(f.home);
+      // The compaction becomes a block that `remote` wrote and that kept
+      // question 2's turn right after it.
+      const block = { provider: "remote", model: "shared-model", text: "REMOTE_BLOCK", parts_json: "[]", kept_turns: 1 };
+      let edited = 0;
+      rebuildLog(f.home, id, (line) => {
+        if (line.kind !== "compacted") return line;
+        edited += 1;
+        return { ...line, data: { ...line.data, summary: line.data.summary.replace('"provider":null', `"provider":${JSON.stringify(block)}`) } };
+      });
+      expect(edited).toBe(1);
+
+      await ask(["--resume", "last", "question 3"]);
+      const sent = f.requests.at(-1)!.body;
+      expect(sent.messages.at(-1).content).toBe("question 3");
+      expect(sent.messages.some((message: any) => message.role === "assistant" && message.content === "ANSWERED question 2")).toBe(true);
+      expect(reasoning(sent)).toEqual([]);
     } finally { f.close(); }
   }, 120_000);
 

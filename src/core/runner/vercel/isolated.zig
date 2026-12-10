@@ -13,7 +13,6 @@ const api = @import("api.zig");
 const reply = @import("reply.zig");
 const sandbox = @import("sandbox.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
-const sync = @import("sync.zig");
 const transport = @import("transport.zig");
 const credentials = @import("credentials.zig");
 const test_server = @import("test_server.zig");
@@ -354,7 +353,7 @@ pub fn pruneRuns(arena: Allocator, state_dir: *io_mod.VerifiedDir) void {
         if (entry.kind != .directory) continue;
         const stat = runs.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
         const name = arena.dupe(u8, entry.name) catch return;
-        const mtime_ms = @divFloor(sync.mtimeNs(stat), 1_000_000);
+        const mtime_ms = io_mod.fileTimeMs(stat.mtime);
         found.append(arena, .{ .name = name, .mtime_ms = mtime_ms }) catch return;
     }
     // I1: a failed delete is not an error. The next run's sweep lists the folder again.
@@ -468,6 +467,34 @@ test "the newest twenty runs are kept, and the older ones are returned for delet
     try testing.expectEqual(@as(i64, 0), old[1].mtime_ms);
     var few: [3]RunEntry = .{ .{ .name = "a", .mtime_ms = 1 }, .{ .name = "b", .mtime_ms = 2 }, .{ .name = "c", .mtime_ms = 3 } };
     try testing.expectEqual(@as(usize, 0), runsToDelete(&few).len);
+}
+
+test "a run folder with a time far in the future is kept as the newest, and one far in the past goes first (I1)" {
+    const testing_tmpfs = @import("../../shared/testing_tmpfs.zig");
+    const io = testing.io;
+    var home = try testing_tmpfs.TmpfsDir.make(testing.allocator, io, "fx-runs-mtime");
+    defer home.deinit(testing.allocator, io);
+    try home.dir.createDirPath(io, runs_dir);
+    var names: [kept_runs + 2][16]u8 = undefined;
+    for (&names, 0..) |*name, index| {
+        const path = try std.mem.print(name, runs_dir ++ "/run-{d:0>2}", .{index});
+        try home.dir.createDirPath(io, path);
+        const ns: i96 = switch (index) {
+            0 => testing_tmpfs.far_future_ns,
+            1 => testing_tmpfs.far_past_ns,
+            else => (1_800_000_000 + @as(i96, @intCast(index))) * std.time.ns_per_s,
+        };
+        try home.setTimes(io, path, ns);
+    }
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var state_dir = io_mod.VerifiedDir{ .dir = home.dir };
+    pruneRuns(arena_state.allocator(), &state_dir);
+
+    const gone = [_][]const u8{ runs_dir ++ "/run-01", runs_dir ++ "/run-02" };
+    for (gone) |path| try testing.expectError(error.FileNotFound, home.dir.statFile(io, path, .{}));
+    try testing.expectEqual(std.Io.File.Kind.directory, (try home.dir.statFile(io, runs_dir ++ "/run-00", .{})).kind);
+    try testing.expectEqual(std.Io.File.Kind.directory, (try home.dir.statFile(io, runs_dir ++ "/run-03", .{})).kind);
 }
 
 // --- Wiped reply parses (R4.8) ------------------------------------------------

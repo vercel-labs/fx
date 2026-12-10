@@ -461,11 +461,6 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         if (comptime @hasDecl(App, "clearProgramResume")) {
             if (folder_relaunch == null) app.clearProgramResume();
         }
-        // The same quit leaves no monitors to restart, and so does a restart
-        // into another session's folder, which leaves this session as a quit
-        // does. An upgrade relaunch and a crash keep the record, so the
-        // resumed session can tell the agent.
-        if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
     }
     app_needs_deinit = false;
     const shutdown: app_session_runtime.ShutdownOutcome = if (comptime cooperative) blk: {
@@ -674,15 +669,18 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
 }
 
 /// The launch's first prompt was for another session than the one the
-/// restart opens (D112), so the restart does not send it. It goes to stderr,
-/// which stays in the terminal's scrollback, so it is not lost (R3.8).
+/// restart opens, or for none (D112), so the restart does not send it. It
+/// goes to stderr, which stays in the terminal's scrollback, so it is not
+/// lost (R3.8).
 fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
     const prompt = relaunch.unsent_prompt orelse return;
-    debug_trace.logf("input", "event=launch_prompt_unsent_on_restart prompt_bytes={d}", .{prompt.len});
-    const message = alloc.print(
-        "fx: the first prompt of the launch was for another session, so it was not sent:\n{f}\n",
-        .{text_utils.terminalSafe(prompt)},
-    ) catch return writeStderr(deps, "fx: the first prompt of the launch was for another session, so it was not sent.\n");
+    debug_trace.logf("input", "event=launch_prompt_unsent_on_restart named_session={} prompt_bytes={d}", .{ relaunch.unsent_named_session, prompt.len });
+    const reason = relaunch.unsentReason();
+    const message = alloc.print("fx: {s}:\n{f}\n", .{ reason, text_utils.terminalSafe(prompt) }) catch {
+        writeStderr(deps, "fx: ");
+        writeStderr(deps, reason);
+        return writeStderr(deps, ".\n");
+    };
     defer alloc.free(message);
     writeStderr(deps, message);
 }

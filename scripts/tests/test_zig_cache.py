@@ -55,6 +55,23 @@ def runs_on_main(workflow: str) -> bool:
     return re.search(r"(?m)^  (?:push|schedule|workflow_run):", triggers) is not None
 
 
+CALLED_WORKFLOW = re.compile(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)[ \t]*(?:#.*)?$")
+
+
+def workflows_main_runs(workflows: dict[str, str]) -> set[str]:
+    """The names of the workflows in `workflows` that main runs: each one that
+    runs_on_main finds, and each reusable workflow that one of those calls,
+    since a called workflow runs with its caller's github.ref."""
+    found = {name for name, text in workflows.items() if runs_on_main(text)}
+    pending = list(found)
+    while pending:
+        for called in CALLED_WORKFLOW.findall(workflows[pending.pop()]):
+            if called in workflows and called not in found:
+                found.add(called)
+                pending.append(called)
+    return found
+
+
 def saved_key_matches(saved: str, key: str) -> bool:
     """Whether restoring `key` finds the cache a job saves under `saved`. Each
     expression in `saved`, such as `${{ matrix.shard }}`, stands for any value."""
@@ -73,8 +90,9 @@ def zig_cache_problems(workflows: dict[str, str]) -> list[str]:
     found = []
     saved = []
     restored = []
+    main_runs = workflows_main_runs(workflows)
     for file_name, workflow in workflows.items():
-        on_main = runs_on_main(workflow)
+        on_main = file_name in main_runs
         for job_name, job in workflow_jobs(workflow).items():
             steps = job_steps(job)
             setups = [step for step in steps if step_key(step, "uses") == SETUP_ZIG]
@@ -164,6 +182,30 @@ class ZigCacheTests(unittest.TestCase):
                 saver = f"on:\n{triggers}jobs:\n" + job(SETUP.format(key="dev-release-${{ matrix.name }}") + SAVE, "build")
                 restorer = "on:\n  pull_request:\njobs:\n" + job(SETUP.format(key="dev-release-linux-x86_64"))
                 self.assertEqual([], zig_cache_problems({"dev-release.yml": saver, "tla.yml": restorer}))
+
+    def test_a_key_saved_by_a_workflow_a_main_run_calls_passes(self) -> None:
+        build = "on:\n  workflow_call:\njobs:\n" + job(SETUP.format(key="dev-release-${{ matrix.name }}") + SAVE, "build")
+        caller = '  schedule:\n    - cron: "7,37 * * * *"\n'
+        dev_release = f"on:\n{caller}jobs:\n  build:\n    uses: ./.github/workflows/dev-build.yml\n"
+        restorer = "on:\n  pull_request:\njobs:\n" + job(SETUP.format(key="dev-release-linux-x86_64"))
+        self.assertEqual(
+            [], zig_cache_problems({"dev-release.yml": dev_release, "dev-build.yml": build, "tla.yml": restorer})
+        )
+
+    def test_a_key_saved_only_by_a_workflow_no_main_run_calls_fails(self) -> None:
+        build = "on:\n  workflow_call:\njobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
+        for caller in ("  pull_request:\n", "  workflow_dispatch:\n"):
+            with self.subTest(caller=caller):
+                dev_release = f"on:\n{caller}jobs:\n  build:\n    uses: ./.github/workflows/dev-build.yml\n"
+                self.assertEqual(
+                    ["dev-build.yml: build restores Zig cache ci-build, which no job saves on main"],
+                    zig_cache_problems({"dev-release.yml": dev_release, "dev-build.yml": build}),
+                )
+        uncalled = "on:\n  workflow_call:\njobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
+        self.assertEqual(
+            ["dev-build.yml: build restores Zig cache ci-build, which no job saves on main"],
+            zig_cache_problems({"dev-build.yml": uncalled}),
+        )
 
     def test_a_save_step_without_setup_zig_id_zig_fails(self) -> None:
         no_id = SETUP.format(key="ci-build").replace("        id: zig\n", "")

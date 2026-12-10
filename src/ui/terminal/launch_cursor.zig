@@ -28,9 +28,16 @@
 //! rest of it is in the terminal, and the input loop reads it next. So bytes
 //! in the same write as a paste's end, after a reply-shaped sequence, stay
 //! that paste's suffix (vercel-labs/fx/28).
+//!
+//! A launch read that stops at a full hold leaves the replies still to come
+//! in the terminal, behind the bytes that filled it. The launch cursor keeps
+//! which ones the terminal owes (`owed`), so the paste guard does not count
+//! them as input it ignored when they come right after a paste's end
+//! (`owed_replies.zig`).
 
 const std = @import("std");
 const cursor_probe = @import("cursor_probe.zig");
+const owed_replies = @import("owed_replies.zig");
 
 pub const Position = cursor_probe.Position;
 
@@ -42,9 +49,10 @@ pub const cursor_reply_deadline_ms: i64 = 1000;
 const held_capacity = 4096;
 /// The most bytes one byte fed to the parser can release.
 const max_release = @typeInfo(@FieldType(cursor_probe.ForwardBytes, "storage")).array.len;
-/// The most bytes another launch reader hands over (`feedBytes`). Theme
-/// detection, the one that does, reads at most 192.
-pub const max_handed_bytes = 256;
+/// The most bytes another launch reader hands over (`feedBytes`): as many as
+/// always fit, whatever the parser holds. Theme detection, the one that does,
+/// reads this much at most.
+pub const max_handed_bytes = held_capacity - 2 * max_release;
 
 comptime {
     // The bytes handed over always fit, whatever the parser holds.
@@ -85,6 +93,11 @@ pub const LaunchCursor = struct {
     /// terminal still had bytes ready, so the last held delivery goes on in
     /// the terminal (`continuesInTerminal`). Any byte fed after clears it.
     continues_in_terminal: bool = false,
+    /// The replies to fx's launch queries that the terminal still owes after
+    /// a launch read stopped at a full hold. The input loop matches them
+    /// after a paste's end marker until the delivery that the hold left open
+    /// is over.
+    owed: owed_replies.Owed = .{},
 
     /// The query went out at `now_ms`; the wait ends
     /// `cursor_reply_deadline_ms` later.
@@ -182,6 +195,8 @@ pub const LaunchCursor = struct {
         if (self.position != null or self.miss != null) return;
         self.miss = miss;
         if (!self.asked) return;
+        // The answer waits in the terminal behind the bytes that filled the hold.
+        if (miss == .hold_full) self.owed.oweAnswer();
         self.probe.cancel();
         while (self.probe.takeDeferredByte()) |byte| {
             std.debug.assert(self.probe.consumeDeferredInputDispatch());
@@ -418,6 +433,21 @@ test "keys that fill the hold end the wait, and every key read is held" {
     try testing.expectEqual(Miss.hold_full, launch.miss.?);
     try testing.expectEqual(fed, launch.heldBytes().len);
     for (launch.heldBytes()) |byte| try testing.expectEqual(@as(u8, 'x'), byte);
+}
+
+test "only a wait that stops at a full hold leaves the terminal owing the answer" {
+    for ([_]Miss{ .not_asked, .no_answer, .hold_full, .terminal_closed }) |miss| {
+        var launch: LaunchCursor = .{};
+        launch.noteAsked(0);
+        launch.giveUp(miss);
+        try testing.expectEqual(miss == .hold_full, launch.owed.answer);
+    }
+    // A wait that has the answer owes nothing.
+    var answered: LaunchCursor = .{};
+    answered.noteAsked(0);
+    feedAll(&answered, answer_row_3);
+    answered.giveUp(.hold_full);
+    try testing.expect(!answered.owed.any());
 }
 
 test "a fresh surface starts at the top without asking" {

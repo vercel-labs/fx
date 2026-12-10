@@ -1,6 +1,7 @@
 // Renders submitted user turns and owns their row collection and wrapping.
 const std = @import("std");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
+const link_rows = @import("../render_engine/link_rows.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
@@ -780,8 +781,17 @@ fn collectLogicalLinesWithFirstPrefix(
             }
             row_buf.clearRetainingCapacity();
             try writeRowPrefix(&row_buf.writer, styles);
-            if (active_hyperlink) |opener| try row_buf.writer.writeAll(opener);
-            try row_buf.writer.writeAll(fragment);
+            // The row takes the link back only when its first cell is in
+            // it, and leaves out each close that then closes nothing.
+            var held: ?[]const u8 = null;
+            if (active_hyperlink) |opener| {
+                const first = link_rows.rowFirstCell(fragment, 0, fragment.len);
+                if (link_rows.rowTakesLinkBack(opener, fragment[0..first], first < fragment.len)) {
+                    try row_buf.writer.writeAll(opener);
+                    held = opener;
+                }
+            }
+            try link_rows.writeWithoutLoneLinkCloses(&row_buf.writer, fragment, &held);
             active_hyperlink = if (hyperlinkStateAfter(fragment, active_hyperlink)) |opener| copied: {
                 // An opener the fragment did not change is the copy already.
                 if (opener.ptr != opener_copy.items.ptr) {
@@ -790,7 +800,7 @@ fn collectLogicalLinesWithFirstPrefix(
                 }
                 break :copied opener_copy.items;
             } else null;
-            if (active_hyperlink != null) try row_buf.writer.writeAll(osc8_close);
+            if (held != null) try row_buf.writer.writeAll(osc8_close);
             try appendVisibleRow(alloc, rows, row_buf.written(), max_rows);
             line_rows += 1;
             remaining = remaining[used..];
@@ -801,6 +811,41 @@ fn collectLogicalLinesWithFirstPrefix(
             row_buf.clearRetainingCapacity();
             try writeRowPrefix(&row_buf.writer, styles);
             try appendVisibleRow(alloc, rows, row_buf.written(), max_rows);
+        }
+    }
+}
+
+test "a card row takes its link back only when its first cell is in it, at every width" {
+    // From #5305's deep review (FXC-3693): a row after a wrap opened the
+    // link again before its text whatever that text's first cell was in,
+    // so a zero-width character before a close or another link held the
+    // link with no cell in it. A card's links come from its image badges.
+    const alloc = std.testing.allocator;
+    for (link_rows.test_texts ++ link_rows.test_cut_mark_texts) |case| {
+        const text = case.text;
+        // Each line of a card starts with no link, so the texts that go on
+        // past a line break are left out.
+        if (std.mem.findAny(u8, text, "\r\n\t") != null) continue;
+        for (1..33) |cols_usize| {
+            const cols: u16 = @intCast(cols_usize);
+            var styles = currentStyles();
+            if (cardTextWidth(cols, true) == 0) styles.filled = false;
+            const window = cardTextWidth(cols, styles.filled);
+            if (window == 0) continue;
+            var rows: std.ArrayList([]const u8) = .empty;
+            defer {
+                for (rows.items) |row| alloc.free(row);
+                rows.deinit(alloc);
+            }
+            var row_buf: std.Io.Writer.Allocating = .init(alloc);
+            defer row_buf.deinit();
+            try collectLogicalLinesWithFirstPrefix(alloc, &rows, &row_buf, text, cols, window, &styles, null, null);
+            var card: std.Io.Writer.Allocating = .init(alloc);
+            defer card.deinit();
+            for (rows.items) |content| try emitRow(&card.writer, content, cols, &styles);
+            errdefer std.debug.print("{d} columns: text {any}\nrows: {any}\n", .{ cols, text, card.written() });
+            if (case.row_rule) try link_rows.expectRowsLinkTheirOwnText(card.written());
+            try link_rows.expectCellsLinkedAsTheirText(alloc, card.written(), cols, .{ .linked_spaces = case.linked_spaces });
         }
     }
 }

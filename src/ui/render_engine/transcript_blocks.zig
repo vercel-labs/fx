@@ -21,6 +21,7 @@ const code_highlight = @import("../../core/agent/presentation/code_highlight.zig
 const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
 const ui_render = @import("../render.zig");
 const table_layout = @import("table_layout.zig");
+const link_rows = @import("link_rows.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -649,8 +650,11 @@ fn scanToolStatusLine(text: []const u8, start: usize, max_width: usize) ToolStat
         }
         const cut = sequences_start orelse index;
         sequences_start = null;
+        // The openers right before a line break are for the text after it,
+        // so the row ends before them, and the next row takes back the
+        // state they set (FXC-3686).
         if (byte == '\n' or byte == '\r') {
-            return .{ .end = index, .next = lineBreakEnd(text, index), .hard_break = true };
+            return .{ .end = cut, .next = lineBreakEnd(text, index), .hard_break = true };
         }
         if (byte == ' ' or byte == '\t') {
             const run: SpaceRun = space_run orelse .{ .start = cut, .width = width };
@@ -800,7 +804,7 @@ fn nextToolStatusSgr(text: []const u8, index: *usize) ?[]const u8 {
 /// again after the indent. `before` is the text up to the row's end, and
 /// `through` holds it and the bytes the break skips. Returns the opener of
 /// the link open after `through`, which the caller writes again before the
-/// next row's text when that row takes it back (`rowTakesLinkBack`).
+/// next row's text when that row takes it back (`link_rows.rowTakesLinkBack`).
 fn appendToolStatusRowBreak(
     alloc: Allocator,
     out: *std.ArrayList(u8),
@@ -1023,57 +1027,10 @@ fn leadingSequencesEnd(text: []const u8, start: usize, end: usize) usize {
     return index;
 }
 
-/// Where the first cell that `text[start..end]` draws starts: past the
-/// escape sequences and the zero-width characters before it, which draw no
-/// cell, as `display_width.visibleWidthIgnoringAnsi` counts them. `end` when
-/// the row draws no cell.
-fn rowFirstCell(text: []const u8, start: usize, end: usize) usize {
-    var index = start;
-    while (index < end) {
-        if (text[index] == 0x1b) {
-            index = @min(@max(display_width.ansiSequenceEnd(text, index), index + 1), end);
-            continue;
-        }
-        const unit = display_width.displayUnitAt(text, index);
-        if (unit.byte_len == 0 or unit.cell_width > 0) return index;
-        index += unit.byte_len;
-    }
-    return end;
-}
-
-/// Copies `bytes`, leaving out each link close that closes nothing: a row
-/// that took no link back can start with one. It changes no cell, and no row
-/// writes one (FXC-3653). `held` is the link the terminal holds before
-/// `bytes`, and after them on return.
-fn appendWithoutLoneLinkCloses(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8, held: *?[]const u8) !void {
-    var copied: usize = 0;
-    var offset: usize = 0;
-    while (std.mem.findPos(u8, bytes, offset, notice_osc8_prefix)) |start| {
-        const end = display_width.ansiSequenceEnd(bytes, start);
-        if (end <= start or end > bytes.len) break;
-        offset = end;
-        if (held.* == null and isLinkClose(bytes[start..end])) {
-            try out.appendSlice(alloc, bytes[copied..start]);
-            copied = end;
-            continue;
-        }
-        updateNoticeHyperlinkState(bytes[start..end], held);
-    }
-    try out.appendSlice(alloc, bytes[copied..]);
-}
-
-/// Whether `sequence` is a complete OSC 8 link close: an OSC 8 with no
-/// address, whether a link is open or not.
-fn isLinkClose(sequence: []const u8) bool {
-    var link: ?[]const u8 = "";
-    updateNoticeHyperlinkState(sequence, &link);
-    return link == null;
-}
-
 /// Whether `sequence` only ends what the text before it opened: a link close
 /// or an SGR that ends styles.
 fn sequenceEndsStyles(sequence: []const u8) bool {
-    return isLinkClose(sequence) or sgrEndsStyles(sequence);
+    return link_rows.isLinkClose(sequence) or sgrEndsStyles(sequence);
 }
 
 fn appendSgrTransitions(
@@ -1114,7 +1071,11 @@ fn reflowDiffRow(
     defer sgr_transitions.deinit(alloc);
     try appendSgrTransitions(alloc, &sgr_transitions, line[0..prefix.text_start]);
     var link: ?[]const u8 = null;
-    updateNoticeHyperlinkState(line[0..prefix.text_start], &link);
+    link_rows.updateLink(line[0..prefix.text_start], &link);
+    // The link the terminal holds on the row being written. A row that takes
+    // no link back holds none, so a close among its sequences closes nothing
+    // and is left out, as is a close the text has with no link open.
+    var held = link;
 
     // The next column a character draws in, as a u32, so it can count past
     // the last column of even the widest terminal with no overflow.
@@ -1139,9 +1100,9 @@ fn reflowDiffRow(
             const sequence = line[index..end];
             if (sequences_start == null) {
                 var link_after = link;
-                updateNoticeHyperlinkState(sequence, &link_after);
+                link_rows.updateLink(sequence, &link_after);
                 if ((link != null and link_after == null) or sgrEndsStyles(sequence)) {
-                    try out.appendSlice(alloc, sequence);
+                    try link_rows.appendWithoutLoneLinkCloses(alloc, out, sequence, &held);
                     try appendSgrTransitions(alloc, &sgr_transitions, sequence);
                     link = link_after;
                 } else {
@@ -1163,31 +1124,32 @@ fn reflowDiffRow(
             // wraps, as `display_width.shouldWrapAt` reads it.
             if (col > text_start_col and col + cell_width - 1 > cols) {
                 const run = if (sequences_start) |start| line[start..index] else "";
-                try appendDiffContinuation(alloc, out, gutter_sgr.items, prefix.width, sgr_transitions.items, link, run);
+                try appendDiffContinuation(alloc, out, gutter_sgr.items, prefix.width, sgr_transitions.items, link, run, &held);
                 col = text_start_col;
             }
             col += cell_width;
         }
         if (sequences_start) |start| {
             const sequences = line[start..index];
-            try out.appendSlice(alloc, sequences);
+            try link_rows.appendWithoutLoneLinkCloses(alloc, out, sequences, &held);
             try appendSgrTransitions(alloc, &sgr_transitions, sequences);
-            updateNoticeHyperlinkState(sequences, &link);
+            link_rows.updateLink(sequences, &link);
             sequences_start = null;
         }
         try out.appendSlice(alloc, line[index .. index + unit.byte_len]);
         index += unit.byte_len;
     }
-    if (sequences_start) |start| try out.appendSlice(alloc, line[start..]);
+    if (sequences_start) |start| try link_rows.appendWithoutLoneLinkCloses(alloc, out, line[start..], &held);
 }
 
-/// Ends a diff row inside its text and starts the next: the text's link
-/// closes, the bar draws in the gutter's own styles `gutter_sgr` with the
-/// indent to the text's column, and the text's styles `text_sgr` and link
-/// take back after it. The link opens again only when `run`, the sequences
-/// right before the character that wraps, leaves it as it is
-/// (`rowTakesLinkBack`); a run that closes it or opens another writes that
-/// itself, so the row holds no link with no text.
+/// Ends a diff row inside its text and starts the next: the link the row
+/// holds, `held`, closes, the bar draws in the gutter's own styles
+/// `gutter_sgr` with the indent to the text's column, and the text's styles
+/// `text_sgr` and link take back after it. The link opens again only when
+/// `run`, the sequences right before the character that wraps, leaves it as
+/// it is (`link_rows.rowTakesLinkBack`); a run that closes it or opens
+/// another writes that itself, so the row holds no link with no text.
+/// `held` is the link the new row holds on return.
 fn appendDiffContinuation(
     alloc: Allocator,
     out: *std.ArrayList(u8),
@@ -1196,8 +1158,10 @@ fn appendDiffContinuation(
     text_sgr: []const u8,
     link: ?[]const u8,
     run: []const u8,
+    held: *?[]const u8,
 ) !void {
-    if (link != null) try out.appendSlice(alloc, link_close);
+    if (held.* != null) try out.appendSlice(alloc, link_close);
+    held.* = null;
     try out.appendSlice(alloc, "\x1b[0m\n");
     try out.appendSlice(alloc, gutter_sgr);
     try out.appendSlice(alloc, diff_bar);
@@ -1206,7 +1170,10 @@ fn appendDiffContinuation(
     try out.appendSlice(alloc, text_sgr);
     if (link) |opener| {
         // The character that wraps is the row's first cell.
-        if (rowTakesLinkBack(opener, run, true)) try out.appendSlice(alloc, opener);
+        if (link_rows.rowTakesLinkBack(opener, run, true)) {
+            try out.appendSlice(alloc, opener);
+            held.* = opener;
+        }
     }
 }
 
@@ -1308,14 +1275,15 @@ pub fn reflowDiffBlock(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
         const newline = std.mem.findScalarPos(u8, text, start, '\n');
         const end = newline orelse text.len;
         const line = text[start..end];
-        if (diffPrefix(line)) |prefix| {
-            if (prefix.width < cols) {
-                try reflowDiffRow(alloc, &out, line, prefix, cols);
-            } else {
-                try out.appendSlice(alloc, line);
-            }
+        const prefix = diffPrefix(line);
+        if (prefix != null and prefix.?.width < cols) {
+            try reflowDiffRow(alloc, &out, line, prefix.?, cols);
         } else {
-            try out.appendSlice(alloc, line);
+            // A line the writer cannot fit goes out as it came, with no link
+            // open at its start, as `reflowDiffRow` starts a line, but
+            // without a close that closes nothing.
+            var held: ?[]const u8 = null;
+            try link_rows.appendWithoutLoneLinkCloses(alloc, &out, line, &held);
         }
         if (newline) |_| {
             try out.append(alloc, '\n');
@@ -1346,7 +1314,7 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
         return out.toOwnedSlice(alloc);
     }
     var first_link: ?[]const u8 = null;
-    try appendWithoutLoneLinkCloses(alloc, &out, text[0..first.end], &first_link);
+    try link_rows.appendWithoutLoneLinkCloses(alloc, &out, text[0..first.end], &first_link);
     if (!lineLeavesToolStatusContent(text, first)) {
         if (first.hard_break) try out.append(alloc, '\n');
         return out.toOwnedSlice(alloc);
@@ -1375,17 +1343,17 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
     const has_text = display_width.visibleWidthIgnoringAnsi(second_text) > 0;
     // The bytes the row break skips, its spaces and the openers before
     // them, count toward the state the next row takes back, and the row
-    // takes it back only when its first cell is in it (`rowTakesLinkBack`).
+    // takes it back only when its first cell is in it (`link_rows.rowTakesLinkBack`).
     var held: ?[]const u8 = if (!has_text) blk: {
         try appendPlainToolStatusRowBreak(alloc, &out, text[0..first.end], first_link != null, continuation_indent);
         break :blk null;
     } else blk: {
         const opener = (try appendToolStatusRowBreak(alloc, &out, text[0..first.end], text[0..first.next], first_link != null, continuation_indent)) orelse break :blk null;
-        if (!rowTakesLinkBack(opener, second_text[0..rowFirstCell(second_text, 0, second_text.len)], true)) break :blk null;
+        if (!link_rows.rowTakesLinkBack(opener, second_text[0..link_rows.rowFirstCell(second_text, 0, second_text.len)], true)) break :blk null;
         try out.appendSlice(alloc, opener);
         break :blk opener;
     };
-    if (has_text) try appendWithoutLoneLinkCloses(alloc, &out, second_text, &held);
+    if (has_text) try link_rows.appendWithoutLoneLinkCloses(alloc, &out, second_text, &held);
     if (second_fits) {
         if (second.hard_break) try out.append(alloc, '\n');
         return out.toOwnedSlice(alloc);
@@ -1442,7 +1410,7 @@ pub fn formatCompactCommandStatus(
     // A link that the cut leaves open would take in the marker and whatever
     // the terminal draws after it, so it closes first.
     var link: ?[]const u8 = null;
-    updateNoticeHyperlinkState(prefix, &link);
+    link_rows.updateLink(prefix, &link);
     if (link != null) try out.appendSlice(alloc, notice_osc8_close);
     try out.appendSlice(alloc, "…");
     if (std.mem.findScalar(u8, prefix, 0x1b) != null) {
@@ -1472,7 +1440,7 @@ fn formatFullToolStatus(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
             const link = try appendToolStatusRowBreak(alloc, &out, text[0..row_end], text[0..start], held != null, indent);
             held = null;
             if (link) |opener| {
-                if (rowTakesLinkBack(opener, text[start..rowFirstCell(text, start, line.end)], toolStatusRowDraws(text, start, line))) {
+                if (link_rows.rowTakesLinkBack(opener, text[start..link_rows.rowFirstCell(text, start, line.end)], toolStatusRowDraws(text, start, line))) {
                     try out.appendSlice(alloc, opener);
                     held = opener;
                 }
@@ -1503,11 +1471,11 @@ const ToolStatusRowEnd = struct { state_end: usize, next: usize };
 /// terminal holds at the row's start, and after the text up to `state_end`
 /// on return; a close while it holds none is left out.
 fn appendToolStatusRowText(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, start: usize, line: ToolStatusLine, held: *?[]const u8) !ToolStatusRowEnd {
-    try appendWithoutLoneLinkCloses(alloc, out, text[start..line.end], held);
+    try link_rows.appendWithoutLoneLinkCloses(alloc, out, text[start..line.end], held);
     if (line.omitted_rune) {
         try out.append(alloc, '?');
         try appendLeftOutEnds(alloc, out, text[line.end..line.next], held.*);
-        updateNoticeHyperlinkState(text[line.end..line.next], held);
+        link_rows.updateLink(text[line.end..line.next], held);
         return .{ .state_end = line.next, .next = line.next };
     }
     if (line.next > start) return .{ .state_end = @max(line.end, start), .next = line.next };
@@ -1536,7 +1504,7 @@ fn appendLeftOutEnds(alloc: Allocator, out: *std.ArrayList(u8), taken: []const u
         index = end;
         const sequence = taken[escape..end];
         if (!sequenceEndsStyles(sequence)) continue;
-        if (isLinkClose(sequence)) {
+        if (link_rows.isLinkClose(sequence)) {
             if (link == null) continue;
             link = null;
         }
@@ -1585,7 +1553,7 @@ pub fn wrapFullToolStatus(
                 try out.appendSlice(alloc, reopen[0..style.writeOpens(reopen[0..])]);
             }
             const opener = link orelse break :held null;
-            if (!rowTakesLinkBack(opener, text[start..rowFirstCell(text, start, line.end)], toolStatusRowDraws(text, start, line))) break :held null;
+            if (!link_rows.rowTakesLinkBack(opener, text[start..link_rows.rowFirstCell(text, start, line.end)], toolStatusRowDraws(text, start, line))) break :held null;
             try out.appendSlice(alloc, opener);
             break :held opener;
         } else null;
@@ -1594,7 +1562,7 @@ pub fn wrapFullToolStatus(
         // still set what the next row takes back.
         const row = try appendToolStatusRowText(alloc, &out, text, start, line, &held);
         if (trackToolStatusStyle(&style, text[start..row.next])) styled = true;
-        updateNoticeHyperlinkState(text[start..row.next], &link);
+        link_rows.updateLink(text[start..row.next], &link);
         start = row.next;
         continuation = true;
 
@@ -2198,9 +2166,8 @@ const TableCellLine = struct {
     /// Styles and link still open from earlier lines of the cell.
     style: assistant_pacer.SgrState = .{},
     hyperlink: ?[]const u8 = null,
-    /// Whether the line must reset styles or close a link before its padding.
+    /// Whether the line must reset styles before its padding.
     close_style: bool = false,
-    close_hyperlink: bool = false,
 };
 
 /// Splits a rendered cell into lines no wider than `width`, breaking at
@@ -2236,7 +2203,6 @@ fn wrapTableCell(alloc: Allocator, cell: []const u8, width: usize, lines: *std.A
         };
         const styled = trackTableCellEscapes(text, &style, &hyperlink);
         line.close_style = styled or style.isActive();
-        line.close_hyperlink = hyperlink != null;
         try lines.append(alloc, line);
         remaining = skipTableCellBreak(remaining[text.len..], &style, &hyperlink);
     }
@@ -2357,7 +2323,7 @@ fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyp
         const sequence = text[start..end];
         if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') styled = true;
         style.apply(sequence);
-        updateNoticeHyperlinkState(sequence, hyperlink);
+        link_rows.updateLink(sequence, hyperlink);
         index = end;
     }
     return styled;
@@ -2369,14 +2335,30 @@ fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCel
         const len = line.style.writeOpens(reopen[0..]);
         try out.appendSlice(alloc, reopen[0..len]);
     }
-    if (line.hyperlink) |open| try out.appendSlice(alloc, open);
+    // The line takes the cell's link back only when its first cell is in it,
+    // and leaves out each close that closes nothing (`link_rows`).
+    var held: ?[]const u8 = null;
+    if (line.hyperlink) |open| {
+        const first = link_rows.rowFirstCell(line.text, 0, line.text.len);
+        if (link_rows.rowTakesLinkBack(open, line.text[0..first], first < line.text.len)) {
+            try out.appendSlice(alloc, open);
+            held = open;
+        }
+    }
+    var kept: std.ArrayList(u8) = .empty;
+    defer kept.deinit(alloc);
+    const text = if (std.mem.find(u8, line.text, notice_osc8_prefix) == null) line.text else text: {
+        try link_rows.appendWithoutLoneLinkCloses(alloc, &kept, line.text, &held);
+        break :text kept.items;
+    };
     if (header) {
-        try assistant_presentation.writeTableHeaderCell(alloc, out, line.text);
+        try assistant_presentation.writeTableHeaderCell(alloc, out, text);
     } else {
-        try out.appendSlice(alloc, line.text);
+        try out.appendSlice(alloc, text);
     }
     if (line.close_style) try out.appendSlice(alloc, "\x1b[0m");
-    if (line.close_hyperlink) try out.appendSlice(alloc, notice_osc8_close);
+    // The padding after the line stays out of the link the line holds.
+    if (held != null) try out.appendSlice(alloc, notice_osc8_close);
 }
 
 /// Cells a card's value lines sit in from its label.
@@ -2499,10 +2481,14 @@ fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, wi
 const NoticeLine = struct {
     end: usize,
     next: usize,
+    /// At a line break, the end of the escapes right before it, which the
+    /// row ends before (`end`): the row still writes their styles, and the
+    /// next row takes back their link.
+    break_escapes_end: ?usize = null,
 };
 
-const notice_osc8_prefix = "\x1b]8;";
-const notice_osc8_close = "\x1b]8;;\x1b\\";
+const notice_osc8_prefix = link_rows.osc8_prefix;
+const notice_osc8_close = link_rows.link_close;
 
 /// Whether an OSC 8 link is still open at the end of `text`. A cut that adds
 /// an omission marker after such text writes `link_close` first, so the
@@ -2516,28 +2502,15 @@ pub fn linkOpenAfter(text: []const u8) bool {
 /// opened stays open.
 pub fn linkOpenAfterParts(parts: []const []const u8) bool {
     var link: ?[]const u8 = null;
-    for (parts) |part| updateNoticeHyperlinkState(part, &link);
+    for (parts) |part| link_rows.updateLink(part, &link);
     return link != null;
 }
 
 /// The OSC 8 sequence that opened the link still open after `text`, or null.
 pub fn openLinkAfter(text: []const u8) ?[]const u8 {
     var link: ?[]const u8 = null;
-    updateNoticeHyperlinkState(text, &link);
+    link_rows.updateLink(text, &link);
     return link;
-}
-
-/// Whether a wrapped row takes back `opener`, the link the row above leaves
-/// open: only when the row draws a cell, `draws_text`, and its first cell is
-/// still in that link, after `lead`, the bytes before that cell
-/// (`rowFirstCell`). A lead that closes the link or opens another writes
-/// that itself. So no row holds a link with no cell in it, and a row that
-/// takes nothing back closes nothing at its end.
-fn rowTakesLinkBack(opener: []const u8, lead: []const u8, draws_text: bool) bool {
-    if (!draws_text) return false;
-    var after_lead: ?[]const u8 = opener;
-    updateNoticeHyperlinkState(lead, &after_lead);
-    return after_lead != null and after_lead.?.ptr == opener.ptr;
 }
 
 pub const link_close = notice_osc8_close;
@@ -2555,12 +2528,12 @@ fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8,
         const end = display_width.ansiSequenceEnd(text, start);
         if (end <= start or end > text.len) break;
         const was = link != null;
-        if (!was and isLinkClose(text[start..end])) {
+        if (!was and link_rows.isLinkClose(text[start..end])) {
             try out.appendSlice(alloc, text[copied..start]);
             copied = end;
             continue;
         }
-        updateNoticeHyperlinkState(text[start..end], &link);
+        link_rows.updateLink(text[start..end], &link);
         if (was and link == null) {
             try out.appendSlice(alloc, text[copied..start]);
             try out.appendSlice(alloc, notice_link_underline_off);
@@ -2572,30 +2545,6 @@ fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8,
         copied = end;
     }
     try out.appendSlice(alloc, text[copied..]);
-}
-
-fn updateNoticeHyperlinkState(fragment: []const u8, active: *?[]const u8) void {
-    var offset: usize = 0;
-    while (std.mem.findPos(u8, fragment, offset, notice_osc8_prefix)) |start| {
-        const sequence_end = display_width.ansiSequenceEnd(fragment, start);
-        if (sequence_end <= start or sequence_end > fragment.len) return;
-        offset = sequence_end;
-        const sequence = fragment[start..sequence_end];
-        // A sequence that the terminal reads as no link, with no terminator
-        // or no second `;`, changes nothing, and the links after it still count.
-        const terminator_len: usize = if (sequence[sequence.len - 1] == 0x07)
-            1
-        else if (sequence.len >= 2 and sequence[sequence.len - 2] == 0x1b and sequence[sequence.len - 1] == '\\')
-            2
-        else
-            continue;
-        const payload = sequence[notice_osc8_prefix.len .. sequence.len - terminator_len];
-        const separator = std.mem.findScalar(u8, payload, ';') orelse continue;
-        active.* = if (separator + 1 == payload.len)
-            null
-        else
-            sequence;
-    }
 }
 
 /// A bare URL up to this wide shows whole in the compact view; a longer one shows its host.
@@ -2648,7 +2597,7 @@ fn appendLinkedNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []con
                 continue;
             }
             const opener = link;
-            updateNoticeHyperlinkState(text[index..sequence_end], &link);
+            link_rows.updateLink(text[index..sequence_end], &link);
             if (opener == null and link != null) label_start = sequence_end;
             if (opener != null and link == null and presentation == .full) {
                 const url = noticeOpenerUrl(opener.?);
@@ -2705,7 +2654,7 @@ pub fn noticeLinksAsText(alloc: Allocator, text: []const u8) ![]u8 {
             continue;
         }
         const opener = link;
-        updateNoticeHyperlinkState(text[index..sequence_end], &link);
+        link_rows.updateLink(text[index..sequence_end], &link);
         try out.appendSlice(alloc, text[copied..index]);
         copied = sequence_end;
         if (opener == null and link != null) label_start = sequence_end;
@@ -2760,7 +2709,7 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
             const sequence_end = display_width.ansiSequenceEnd(text, index);
             if (sequence_end <= index) return .{ .end = index, .next = index + 1 };
             const sequence = text[index..sequence_end];
-            updateNoticeHyperlinkState(sequence, &link);
+            link_rows.updateLink(sequence, &link);
             space_run = null;
             // An end starts no run, so one right after the text stays with
             // it; after an opener it is part of that opener's run. A close
@@ -2780,12 +2729,16 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
         }
         const cut = sequences_start orelse index;
         sequences_start = null;
+        // A link that opens right before a line break opens on the next row,
+        // as at a space where the row breaks (FXC-3686), so the row ends
+        // before the escapes there. It still writes their styles, which the
+        // text after the break keeps (`break_escapes_end`).
         if (byte == '\n' or byte == '\r') {
             const next = if (byte == '\r' and index + 1 < text.len and text[index + 1] == '\n')
                 index + 2
             else
                 index + 1;
-            return .{ .end = index, .next = next };
+            return .{ .end = cut, .next = next, .break_escapes_end = index };
         }
         if (byte == ' ' or byte == '\t') {
             // Openers right before the space go to the next row with the word
@@ -2867,6 +2820,7 @@ fn appendNoticeRow(
     label_end: usize,
     start: usize,
     end: usize,
+    break_escapes: []const u8,
     indent: usize,
     styles: Styles,
     tone: types.NoticeTone,
@@ -2880,8 +2834,8 @@ fn appendNoticeRow(
         // The sequences at the row's start are the ones the cut above left
         // to it. A blank line inside the link, or one of only zero-width
         // characters, opens nothing.
-        const first_cell = rowFirstCell(logical, start, end);
-        if (rowTakesLinkBack(opener, logical[start..first_cell], first_cell < end)) {
+        const first_cell = link_rows.rowFirstCell(logical, start, end);
+        if (link_rows.rowTakesLinkBack(opener, logical[start..first_cell], first_cell < end)) {
             try out.appendSlice(alloc, opener);
             on_row = opener;
         }
@@ -2891,20 +2845,34 @@ fn appendNoticeRow(
         try out.appendSlice(alloc, logical[start..@min(end, label_end)]);
         try out.appendSlice(alloc, styles.reset_style);
     }
-    if (end > label_end) {
+    if (end > label_end or break_escapes.len > 0) {
         try out.appendSlice(alloc, styles.system_notice_text_style);
         // The text goes on in the link only when this row opened it again,
         // so a row that does not, such as a blank line or one that resets
         // and opens another link first, turns no underline on for it.
-        try appendNoticeText(out, alloc, logical[@max(start, label_end)..end], on_row != null);
+        if (end > label_end) try appendNoticeText(out, alloc, logical[@max(start, label_end)..end], on_row != null);
+        try appendBreakStyles(out, alloc, break_escapes);
         try out.appendSlice(alloc, styles.reset_style);
     }
     if (start == end) try out.appendSlice(alloc, styles.reset_style);
-    updateNoticeHyperlinkState(logical[start..end], active_hyperlink);
-    updateNoticeHyperlinkState(logical[start..end], &on_row);
+    link_rows.updateLink(logical[start..end], active_hyperlink);
+    link_rows.updateLink(logical[start..end], &on_row);
     if (on_row != null) {
         try out.appendSlice(alloc, notice_link_underline_off);
         try out.appendSlice(alloc, notice_osc8_close);
+    }
+}
+
+/// Writes `escapes`, the escapes right before a line break that the row ends
+/// before (`scanNoticeLine`), but their links, which open on the next row.
+/// So the text after the break keeps the styles they set.
+fn appendBreakStyles(out: *std.ArrayList(u8), alloc: Allocator, escapes: []const u8) !void {
+    var index: usize = 0;
+    while (index < escapes.len) {
+        const end = @max(display_width.ansiSequenceEnd(escapes, index), index + 1);
+        const sequence = escapes[index..end];
+        if (!std.mem.startsWith(u8, sequence, notice_osc8_prefix)) try out.appendSlice(alloc, sequence);
+        index = end;
     }
 }
 
@@ -2972,6 +2940,7 @@ pub fn renderSemanticNoticeForPresentation(
             label_end,
             cursor,
             line.end,
+            if (line.break_escapes_end) |escapes_end| logical.items[line.end..escapes_end] else "",
             indent,
             row_styles,
             notice.tone,
@@ -2979,7 +2948,7 @@ pub fn renderSemanticNoticeForPresentation(
         );
         // The spaces where the row breaks, and the openers before them,
         // which no row writes, still set the link the next row takes back.
-        updateNoticeHyperlinkState(logical.items[line.end..line.next], &active_hyperlink);
+        link_rows.updateLink(logical.items[line.end..line.next], &active_hyperlink);
         std.debug.assert(line.next > cursor);
         cursor = line.next;
     }
@@ -4902,7 +4871,7 @@ test "a notice row that breaks at a space leaves an opener before it to the next
         .body = text ++ " cc",
     }, .{}, 6);
     defer alloc.free(rendered);
-    expectRowsLinkTheirOwnText(rendered) catch |err| {
+    link_rows.expectRowsLinkTheirOwnText(rendered) catch |err| {
         std.debug.print("rows: {s}\n", .{rendered});
         return err;
     };
@@ -4932,14 +4901,14 @@ const notice_link_test_styles = [_]Styles{
 };
 
 /// Renders a warning notice of `body` in `styles` at 20 columns and checks
-/// its link: each row links only text of its own (`expectRowsLinkTheirOwnText`),
+/// its link: each row links only text of its own (`link_rows.expectRowsLinkTheirOwnText`),
 /// and on a VT grid the six linked cells are letters from `a` to `f` and the
 /// only underlined ones. Returns the rendered notice, which the caller owns.
 fn expectNoticeLinksAtoF(alloc: Allocator, styles: Styles, body: []const u8) ![]u8 {
     const rendered = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .warning, .body = body }, styles, 20);
     errdefer alloc.free(rendered);
     errdefer std.debug.print("rows: {any}\n", .{rendered});
-    try expectRowsLinkTheirOwnText(rendered);
+    try link_rows.expectRowsLinkTheirOwnText(rendered);
     const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
     defer alloc.free(fed);
     var grid = try vt_emulator.Grid.init(alloc, 20, 6);
@@ -5699,63 +5668,6 @@ test "a tool status line keeps a link close or a style end on the row it ends" {
     }
 }
 
-/// Checks each row of `rendered`: every link it opens draws a cell before
-/// the row closes it, opens another, or ends, and every close ends a link
-/// the row holds, since each row writes again the link it takes back. An
-/// OSC 8 sequence that is no link, with no terminator, counts as neither.
-fn expectRowsLinkTheirOwnText(rendered: []const u8) !void {
-    var rows = std.mem.splitScalar(u8, rendered, '\n');
-    while (rows.next()) |row| {
-        // Where the bytes in the link the row holds start.
-        var linked_from: ?usize = null;
-        var offset: usize = 0;
-        while (std.mem.findPos(u8, row, offset, notice_osc8_prefix)) |start| {
-            const end = display_width.ansiSequenceEnd(row, start);
-            if (end <= start or end > row.len) break;
-            offset = end;
-            var link: ?[]const u8 = "";
-            updateNoticeHyperlinkState(row[start..end], &link);
-            const closes = link == null;
-            if (!closes and link.?.ptr != row[start..end].ptr) continue;
-            if (linked_from) |from| try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row[from..start]) > 0);
-            if (closes) try std.testing.expect(linked_from != null);
-            linked_from = if (closes) null else end;
-        }
-        if (linked_from) |from| try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row[from..]) > 0);
-    }
-}
-
-test "expectRowsLinkTheirOwnText flags each empty link span and each lone close" {
-    // From #5286's deep review: the check read only a row's last opener, so
-    // an empty span before a later close or opener passed.
-    const link = "\x1b]8;;https://a.example\x1b\\";
-    const other = "\x1b]8;;https://b.example\x1b\\";
-    const close = "\x1b]8;;\x1b\\";
-    for ([_][]const u8{
-        link ++ close ++ "def",
-        link ++ other ++ "def" ++ close,
-        link ++ "\u{200b}" ++ close ++ "def",
-        close ++ "def",
-        link ++ "abc" ++ close ++ close,
-        "abc" ++ link,
-        "abc\n" ++ link ++ "\x1b[1m",
-    }) |rows| {
-        errdefer std.debug.print("rows: {any}\n", .{rows});
-        try std.testing.expectError(error.TestUnexpectedResult, expectRowsLinkTheirOwnText(rows));
-    }
-    for ([_][]const u8{
-        "abc",
-        link ++ "abc" ++ close ++ "def",
-        link ++ "a" ++ other ++ "b" ++ close,
-        link ++ "\x1b[1mabc" ++ close,
-        link ++ "abc\n" ++ link ++ "def" ++ close,
-        "\x1b]8;;https://no-terminator" ++ "abc",
-    }) |rows| {
-        errdefer std.debug.print("rows: {any}\n", .{rows});
-        try expectRowsLinkTheirOwnText(rows);
-    }
-}
-
 test "wrapped tool status rows open no empty link and close no link they do not hold" {
     // From #4701's review: the closer rule and the space break, through each
     // writer that wraps a tool status.
@@ -5775,7 +5687,7 @@ test "wrapped tool status rows open no empty link and close no link they do not 
         defer alloc.free(wrapped);
         const preview = try formatToolStatusPreview(alloc, case.text, cols);
         defer alloc.free(preview);
-        for ([_][]const u8{ full, wrapped, preview }) |rendered| expectRowsLinkTheirOwnText(rendered) catch |err| {
+        for ([_][]const u8{ full, wrapped, preview }) |rendered| link_rows.expectRowsLinkTheirOwnText(rendered) catch |err| {
             std.debug.print("rows: {s}\n", .{rendered});
             return err;
         };
@@ -5844,7 +5756,7 @@ test "a wrapped tool status row takes its link back only on a row that draws tex
         defer alloc.free(wrapped);
         for ([_][]const u8{ full, wrapped }) |rendered| {
             errdefer std.debug.print("text: {any}\nrows: {any}\n", .{ case.text, rendered });
-            try expectRowsLinkTheirOwnText(rendered);
+            try link_rows.expectRowsLinkTheirOwnText(rendered);
             // The rows draw the same cells: their text, and the link on its
             // letters only.
             const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
@@ -5871,35 +5783,6 @@ test "a wrapped tool status row takes its link back only on a row that draws tex
     }
 }
 
-const test_link_a = "\x1b]8;;https://a.example\x1b\\";
-const test_link_b = "\x1b]8;;https://b.example\x1b\\";
-
-/// Checks each cell of `rendered` on a VT grid of `cols` columns against the
-/// link its character stands for in the link tests' texts: `a` and `漢` are
-/// in `test_link_a`, `b` in `test_link_b`, and `o`, a space, a bar, and the
-/// omission marker in no link. Other cells, such as a `?` that stands for a
-/// character or a notice's glyph, are not checked. With `underlined`, every
-/// linked cell is underlined, and no other, as a notice draws its links.
-fn expectCellsLinkedAsTheirText(alloc: Allocator, rendered: []const u8, cols: u16, underlined: bool) !void {
-    const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
-    defer alloc.free(fed);
-    const rows: u16 = @intCast(2 * std.mem.count(u8, rendered, "\n") + 4);
-    var grid = try vt_emulator.Grid.init(alloc, cols, rows);
-    defer grid.deinit();
-    try grid.feed(fed);
-    for (1..@as(usize, rows) + 1) |row| for (1..@as(usize, cols) + 1) |col| {
-        const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
-        if (underlined) try std.testing.expectEqual(cell.style.hyperlink_id != 0, cell.style.flags.underline);
-        const want: ?[]const u8 = switch (cell.codepoint) {
-            'a', '漢' => "https://a.example",
-            'b' => "https://b.example",
-            'o', ' ', '│', '…' => null,
-            else => continue,
-        };
-        try std.testing.expectEqualStrings(want orelse "no link", grid.hyperlinkUrl(cell.style.hyperlink_id) orelse "no link");
-    };
-}
-
 test "a wrapped row takes its link back only when its first cell is in it, and closes no link it does not hold" {
     // From #5286's deep review (FXC-3666) and ship gate (FXC-3653): a row
     // decided by the sequences at its start alone, so a zero-width character
@@ -5909,13 +5792,13 @@ test "a wrapped row takes its link back only when its first cell is in it, and c
     const alloc = std.testing.allocator;
     const close = "\x1b]8;;\x1b\\";
     const texts = [_][]const u8{
-        test_link_a ++ "aaa\n" ++ close ++ "ooo",
-        test_link_a ++ "aaa\n" ++ test_link_b ++ "bbb" ++ close,
-        test_link_a ++ "aaa\n\u{200b}" ++ close ++ "ooo",
-        test_link_a ++ "aaa\n\u{200b}" ++ test_link_b ++ "bbb" ++ close,
-        test_link_a ++ "aaa\n\x1b[1m\u{200b}" ++ close ++ "ooo\x1b[0m",
-        test_link_a ++ "aaa\n\u{200b}\u{0301}" ++ test_link_b ++ "bbb" ++ close,
-        test_link_a ++ "aaa\n\x1b[0m" ++ test_link_b ++ "bbb" ++ close,
+        link_rows.test_link_a ++ "aaa\n" ++ close ++ "ooo",
+        link_rows.test_link_a ++ "aaa\n" ++ link_rows.test_link_b ++ "bbb" ++ close,
+        link_rows.test_link_a ++ "aaa\n\u{200b}" ++ close ++ "ooo",
+        link_rows.test_link_a ++ "aaa\n\u{200b}" ++ link_rows.test_link_b ++ "bbb" ++ close,
+        link_rows.test_link_a ++ "aaa\n\x1b[1m\u{200b}" ++ close ++ "ooo\x1b[0m",
+        link_rows.test_link_a ++ "aaa\n\u{200b}\u{0301}" ++ link_rows.test_link_b ++ "bbb" ++ close,
+        link_rows.test_link_a ++ "aaa\n\x1b[0m" ++ link_rows.test_link_b ++ "bbb" ++ close,
     };
     for (texts) |text| {
         errdefer std.debug.print("text: {any}\n", .{text});
@@ -5927,15 +5810,15 @@ test "a wrapped row takes its link back only when its first cell is in it, and c
         defer alloc.free(preview);
         for ([_][]const u8{ full, wrapped, preview }) |rendered| {
             errdefer std.debug.print("rows: {any}\n", .{rendered});
-            try expectRowsLinkTheirOwnText(rendered);
-            try expectCellsLinkedAsTheirText(alloc, rendered, 20, false);
+            try link_rows.expectRowsLinkTheirOwnText(rendered);
+            try link_rows.expectCellsLinkedAsTheirText(alloc, rendered, 20, .{});
         }
         for (notice_link_test_styles) |styles| {
             const notice = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .warning, .body = text }, styles, 20);
             defer alloc.free(notice);
             errdefer std.debug.print("notice rows: {any}\n", .{notice});
-            try expectRowsLinkTheirOwnText(notice);
-            try expectCellsLinkedAsTheirText(alloc, notice, 20, true);
+            try link_rows.expectRowsLinkTheirOwnText(notice);
+            try link_rows.expectCellsLinkedAsTheirText(alloc, notice, 20, .{ .underlined = true });
         }
     }
 }
@@ -5948,12 +5831,12 @@ test "an assistant row opens its link only on a row that draws a cell" {
     const alloc = std.testing.allocator;
     const close = "\x1b]8;;\x1b\\";
     const texts = [_][]const u8{
-        test_link_a ++ "aaa\n\naaa" ++ close,
-        test_link_a ++ "aaa\n\n\naaa" ++ close,
-        test_link_a ++ "aaa\n\u{200b}\naaa" ++ close,
-        test_link_a ++ "aaa\n\u{200b}aaa" ++ close,
-        test_link_a ++ "aaa\n\u{200b}" ++ close ++ "ooo",
-        test_link_a ++ "aaa\n\n",
+        link_rows.test_link_a ++ "aaa\n\naaa" ++ close,
+        link_rows.test_link_a ++ "aaa\n\n\naaa" ++ close,
+        link_rows.test_link_a ++ "aaa\n\u{200b}\naaa" ++ close,
+        link_rows.test_link_a ++ "aaa\n\u{200b}aaa" ++ close,
+        link_rows.test_link_a ++ "aaa\n\u{200b}" ++ close ++ "ooo",
+        link_rows.test_link_a ++ "aaa\n\n",
     };
     for (texts) |text| {
         errdefer std.debug.print("text: {any}\n", .{text});
@@ -5965,17 +5848,49 @@ test "an assistant row opens its link only on a row that draws a cell" {
         defer alloc.free(tool);
         for ([_][]const u8{ prose, command, tool }) |rendered| {
             errdefer std.debug.print("rows: {any}\n", .{rendered});
-            try expectRowsLinkTheirOwnText(rendered);
-            try expectCellsLinkedAsTheirText(alloc, rendered, 20, false);
+            try link_rows.expectRowsLinkTheirOwnText(rendered);
+            try link_rows.expectCellsLinkedAsTheirText(alloc, rendered, 20, .{});
         }
     }
 }
 
+test "a blank command output row leaves no style or link on the next row's rail" {
+    // From #5305's deep review (FXC-3693): a blank row of command output
+    // drew its rail with the styles the text had on, and never ended them,
+    // so the next row's rail drew in them too.
+    const alloc = std.testing.allocator;
+    const texts = [_][]const u8{
+        link_rows.test_link_a ++ "aaa\n\x1b[1m\naaa" ++ link_rows.link_close ++ "\x1b[0m",
+        "\x1b[1maaa\n\n\naaa\x1b[0m",
+        "\x1b[4;31maaa\r\n\r\naaa\x1b[0m",
+    };
+    for (texts) |text| for ([_]u16{ 6, 20 }) |cols| {
+        const rendered = try assistant_wrap.wrapLiteralCommandOutput(alloc, text, cols);
+        defer alloc.free(rendered);
+        errdefer std.debug.print("{d} columns: text {any}\nrows: {any}\n", .{ cols, text, rendered });
+        const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
+        defer alloc.free(fed);
+        var grid = try vt_emulator.Grid.init(alloc, cols, 8);
+        defer grid.deinit();
+        try grid.feed(fed);
+        var rails: usize = 0;
+        for (1..9) |row| {
+            const cell = grid.cellAt(@intCast(row), 1).?;
+            if (cell.codepoint != '│') continue;
+            rails += 1;
+            try std.testing.expect(cell.style.eql(.{}));
+        }
+        // One rail on each of the text's rows, the blank ones too.
+        try std.testing.expectEqual(std.mem.count(u8, text, "\n") + 1, rails);
+    };
+}
+
 /// The writers that draw a link's text over more than one row.
-const LinkRowWriter = enum { full, wrapped, preview, notice_plain, notice_styled, diff, assistant, literal_command, literal_tool };
+const LinkRowWriter = enum { full, wrapped, preview, notice_plain, notice_styled, diff, table, assistant, literal_command, literal_tool };
 
 /// `text` drawn at `cols` by `writer`, or null when the writer takes no such
-/// text: a diff row holds one line. The caller owns the result.
+/// text: a diff row and a table cell hold one line. The caller owns the
+/// result.
 fn renderLinkRows(alloc: Allocator, writer: LinkRowWriter, text: []const u8, cols: u16) !?[]u8 {
     return switch (writer) {
         .full => try formatFullToolStatus(alloc, text, cols),
@@ -5993,6 +5908,18 @@ fn renderLinkRows(alloc: Allocator, writer: LinkRowWriter, text: []const u8, col
             defer alloc.free(row);
             break :blk try reflowDiffBlock(alloc, row, cols);
         },
+        .table => blk: {
+            if (std.mem.findAny(u8, text, "\r\n\t") != null) break :blk null;
+            const header = try alloc.dupe(u8, "h");
+            defer alloc.free(header);
+            const cell = try alloc.dupe(u8, text);
+            defer alloc.free(cell);
+            var header_cells = [_][]u8{header};
+            var body_cells = [_][]u8{cell};
+            var rows = [_]assistant_presentation.TableRow{ .{ .cells = &header_cells }, .{ .cells = &body_cells } };
+            var alignments = [_]assistant_presentation.TableColumnAlign{.left};
+            break :blk try renderTableForTranscript(alloc, .{ .rows = &rows, .alignments = &alignments, .column_count = 1 }, cols);
+        },
         .assistant => try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null),
         .literal_command => try assistant_wrap.wrapLiteralCommandOutput(alloc, text, cols),
         .literal_tool => try assistant_wrap.wrapLiteralToolOutput(alloc, text, cols),
@@ -6003,35 +5930,16 @@ test "every writer links each cell as its text does, and opens no link it draws 
     // From #5286's deep review (FXC-3666): each writer that breaks a link's
     // text into rows, on a VT grid, at each width from 1 to 32 columns.
     const alloc = std.testing.allocator;
-    const close = "\x1b]8;;\x1b\\";
-    const texts = [_][]const u8{
-        test_link_a ++ "aaaa\naaa" ++ close ++ " ooo",
-        test_link_a ++ "aaa\n\naaa" ++ close,
-        test_link_a ++ "aaa\r\n\r\naaa" ++ close,
-        test_link_a ++ "aaa\n\x1b[1m\naaa" ++ close ++ "\x1b[0m",
-        test_link_a ++ "aaa\n\u{200b}\naaa" ++ close,
-        test_link_a ++ "aaa\n" ++ close ++ "ooo",
-        test_link_a ++ "aaa\n" ++ test_link_b ++ "bbb" ++ close,
-        test_link_a ++ "aaa\n\u{200b}" ++ close ++ "ooo",
-        test_link_a ++ "aaa\n\u{200b}" ++ test_link_b ++ "bbb" ++ close,
-        test_link_a ++ "aaa\n\x1b[0m" ++ test_link_b ++ "bbb" ++ close,
-        test_link_a ++ "aaaaaaaaaaaaaaaa" ++ close ++ " oo " ++ test_link_b ++ "bbbbbbbbbb" ++ close,
-        "oo " ++ test_link_a ++ "aa\u{0301}aa\u{200b}aaaa" ++ close ++ " oo",
-        test_link_a ++ "aa漢漢aa" ++ close ++ " oo",
-        test_link_a ++ "aaa" ++ close ++ "\n" ++ close ++ "ooo",
-        "oooo " ++ test_link_a ++ "aaaaaaaaaa\n\u{200b}\n\naaaaaaaa" ++ close ++ " oooo",
-    };
-    // FXC-3672: a cut right before a link's zero-width first character keeps
-    // the link's opener on the row above with the mark, so that row holds
-    // the link with no cell in it. Its cells are checked until that lands.
-    const cut_before_zero_width_link = test_link_a ++ "aaa\x1b[1m\u{200b}" ++ close ++ "ooo" ++ test_link_b ++ "\u{200b}bbb" ++ close;
-    for (std.enums.values(LinkRowWriter)) |writer| for (texts ++ [_][]const u8{cut_before_zero_width_link}) |text| for (1..33) |cols_usize| {
+    for (std.enums.values(LinkRowWriter)) |writer| for (link_rows.test_texts ++ link_rows.test_cut_mark_texts) |case| for (1..33) |cols_usize| {
         const cols: u16 = @intCast(cols_usize);
-        const rendered = (try renderLinkRows(alloc, writer, text, cols)) orelse continue;
+        const rendered = (try renderLinkRows(alloc, writer, case.text, cols)) orelse continue;
         defer alloc.free(rendered);
-        errdefer std.debug.print("{s} at {d} columns: text {any}\nrows: {any}\n", .{ @tagName(writer), cols, text, rendered });
-        if (text.ptr != cut_before_zero_width_link.ptr) try expectRowsLinkTheirOwnText(rendered);
-        try expectCellsLinkedAsTheirText(alloc, rendered, cols, writer == .notice_plain or writer == .notice_styled);
+        errdefer std.debug.print("{s} at {d} columns: text {any}\nrows: {any}\n", .{ @tagName(writer), cols, case.text, rendered });
+        if (case.row_rule) try link_rows.expectRowsLinkTheirOwnText(rendered);
+        try link_rows.expectCellsLinkedAsTheirText(alloc, rendered, cols, .{
+            .underlined = writer == .notice_plain or writer == .notice_styled,
+            .linked_spaces = case.linked_spaces,
+        });
     };
 }
 
@@ -6155,8 +6063,9 @@ test "tool status preview draws a row that holds only its marker plain" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, want: []const u8 };
     const cases = [_]Case{
-        // A style that the first row opens at its end, for the text after it.
-        .{ .text = "first\x1b[7m\n\nthird", .want = "first\x1b[7m\n\x1b[0m  ...\x1b[0m" },
+        // A style that the first row opens at its end is for the text after
+        // it, so it stays off the row (FXC-3686).
+        .{ .text = "first\x1b[7m\n\nthird", .want = "first\n  ...\x1b[0m" },
         // A style that the second line closes before its end.
         .{ .text = "\x1b[7mfirst\n\x1b[0m\nthird", .want = "\x1b[7mfirst\n\x1b[0m  ...\x1b[0m" },
     };
@@ -6364,7 +6273,7 @@ test "a left-out wide character's style and link ends end its row, also when the
             const out = try form.render(alloc, text);
             defer alloc.free(out);
             errdefer std.debug.print("{t} at {d}: \"{f}\" -> \"{f}\"\n", .{ form, form.cols(), std.zig.fmtString(text), std.zig.fmtString(out) });
-            try expectRowsLinkTheirOwnText(out);
+            try link_rows.expectRowsLinkTheirOwnText(out);
             try expectNextEntryPlain(alloc, out, form.cols());
         };
     };
@@ -6747,6 +6656,45 @@ test "tool status preview puts its marker after the last word before a long word
     const out = try formatToolStatusPreview(alloc, "first\naaaa  bbbbbbb", 11);
     defer alloc.free(out);
     try std.testing.expectEqualStrings("first\n  aaaa...", out);
+}
+
+// From #5352's gate: a row ended before the escapes right before a line
+// break, so that a link opening there opened on the next row (FXC-3686), but
+// no row wrote the styles among them, and the text after the break lost them.
+test "a notice keeps a style that opens right before a line break for the text after it" {
+    const alloc = std.testing.allocator;
+    const Case = struct { body: []const u8, after: []const u8, bold: bool, underline: bool };
+    const cases = [_]Case{
+        .{ .body = "abc\x1b[1m\ndef", .after = "def", .bold = true, .underline = false },
+        // The sweep's inputs 4 and 94. A link's text is underlined.
+        .{ .body = link_rows.test_link_a ++ "abc\n\x1b[1m\ndef" ++ link_rows.link_close, .after = "def", .bold = true, .underline = true },
+        .{ .body = "f\x1b[4m\x1b]8;;\x07\n\n\u{4e2d}wordy", .after = "\u{4e2d}wordy", .bold = false, .underline = true },
+    };
+    for (cases) |case| for ([_]u16{ 4, 8, 12, 40 }) |cols| {
+        errdefer std.debug.print("body {f} at {d} columns\n", .{ std.zig.fmtString(case.body), cols });
+        const rendered = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .warning, .body = case.body }, .{}, cols);
+        defer alloc.free(rendered);
+        const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
+        defer alloc.free(fed);
+        var grid = try vt_emulator.Grid.init(alloc, cols, 12);
+        defer grid.deinit();
+        try grid.feed(fed);
+
+        var drawn: std.ArrayList(vt_emulator.Cell) = .empty;
+        defer drawn.deinit(alloc);
+        for (1..grid.rows + 1) |row| for (1..grid.cols + 1) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            if (cell.width > 0 and cell.codepoint != ' ') try drawn.append(alloc, cell);
+        };
+        const count = try std.unicode.utf8CountCodepoints(case.after);
+        try std.testing.expect(drawn.items.len >= count);
+        var codepoints = (try std.unicode.Utf8View.init(case.after)).iterator();
+        for (drawn.items[drawn.items.len - count ..]) |cell| {
+            try std.testing.expectEqual(codepoints.nextCodepoint().?, cell.codepoint);
+            try std.testing.expectEqual(case.bold, cell.style.flags.bold);
+            try std.testing.expectEqual(case.underline, cell.style.flags.underline);
+        }
+    };
 }
 
 test "a notice line cut at a run of spaces ends at its last word" {
@@ -7267,7 +7215,7 @@ test "a tool status preview whose first character does not fit draws only a plai
         const preview = try formatToolStatusPreview(alloc, text, 1);
         defer alloc.free(preview);
         errdefer std.debug.print("preview: {s}\n", .{preview});
-        try expectRowsLinkTheirOwnText(preview);
+        try link_rows.expectRowsLinkTheirOwnText(preview);
         const fed = try std.mem.replaceOwned(u8, alloc, preview, "\n", "\r\n");
         defer alloc.free(fed);
         var grid = try vt_emulator.Grid.init(alloc, 1, 2);
@@ -7474,7 +7422,7 @@ test "the expanded tool row marks a wide character that cannot fit as the full t
         const full = try wrapFullToolStatus(alloc, text, 1, "");
         defer alloc.free(full);
         errdefer std.debug.print("{any}: expanded {any}, full {any}\n", .{ text, expanded, full });
-        try expectRowsLinkTheirOwnText(expanded);
+        try link_rows.expectRowsLinkTheirOwnText(expanded);
         var got = try oneColumnGridForTest(alloc, expanded, height);
         defer got.deinit();
         var want = try oneColumnGridForTest(alloc, full, height);
@@ -8578,7 +8526,7 @@ test "renderTableForTranscript closes and reopens inline styles across wrapped c
             if (line[index] == 0x1b) {
                 const end = display_width.ansiSequenceEnd(line, index);
                 style.apply(line[index..end]);
-                updateNoticeHyperlinkState(line[index..end], &hyperlink);
+                link_rows.updateLink(line[index..end], &hyperlink);
                 index = end;
                 continue;
             }
@@ -8873,9 +8821,10 @@ fn tableOfCellsForTest(alloc: Allocator, rows: []const []const []const u8) !assi
     return .{ .rows = owned_rows, .alignments = alignments, .column_count = rows[0].len };
 }
 
-/// `out` is UTF-8, every escape in it is a style or a link with no control
-/// between its introducer and its end, and no other control is in it but
-/// the line breaks between rows.
+/// `out` is UTF-8, every escape in it is a style with only parameter and
+/// intermediate bytes between `ESC [` and `m`, or a link with no control
+/// between its introducer and its end, as `styleEscapeEnd` keeps them, and
+/// no other control is in it but the line breaks between rows.
 fn expectOnlyTableEscapes(out: []const u8) !void {
     try std.testing.expect(std.unicode.utf8ValidateSlice(out));
     var index: usize = 0;
@@ -8890,6 +8839,11 @@ fn expectOnlyTableEscapes(out: []const u8) !void {
             const link = std.mem.startsWith(u8, sequence, "\x1b]8;") and terminator > 0;
             try std.testing.expect(sgr or link);
             const body = if (sgr) sequence[2 .. sequence.len - 1] else sequence[2 .. sequence.len - terminator];
+            if (sgr) {
+                for (body) |body_byte| try std.testing.expect(body_byte >= 0x20 and body_byte <= 0x3f);
+                index = end;
+                continue;
+            }
             var body_index: usize = 0;
             while (body_index < body.len) {
                 const rune = display_width.decodeNextRune(body, body_index);
@@ -8931,6 +8885,7 @@ test "a table writes no control from its cells at any width, and keeps its own s
         "\x1b]8;;https://a\x1bcb\x07K",
         "\x1b]8;;https://a\x00b\x1b\\K",
         "\x1b[1\u{85}mK",
+        "\x1b[1\u{e4}mK",
         "\x1b]8;;https://a\u{9b}b\x1b\\K",
         "\x1b]8;;https://a\x9cb\x1b\\K",
     };
@@ -9114,7 +9069,7 @@ fn expectLinesClose(out: []const u8) !void {
         while (std.mem.findScalarPos(u8, line, index, 0x1b)) |start| {
             const end = display_width.ansiSequenceEnd(line, start);
             style.apply(line[start..end]);
-            updateNoticeHyperlinkState(line[start..end], &hyperlink);
+            link_rows.updateLink(line[start..end], &hyperlink);
             index = end;
         }
         try std.testing.expect(!style.isActive());

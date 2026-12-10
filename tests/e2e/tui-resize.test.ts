@@ -13,6 +13,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
@@ -5382,7 +5383,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           expect(drawn).toContain(`${want.code}${marker}`);
         }
         for (const marker of ["PROSE_LINK", "TABLE_LINK"]) {
-          expect(drawn).toMatch(new RegExp(`${want.link.replace(/[[\]]/g, "\\$&")}(\\x1b\\[[0-9;]*m)*${marker}`));
+          expect(drawn).toMatch(new RegExp(`${want.link.replace(/[[\]]/g, "\\$&")}(?:\\x1b\\[[0-9;]*m|\\x1b\\]8;[^\\x1b\\x07]*(?:\\x1b\\\\|\\x07))*${marker}`));
         }
         expect(drawn).not.toContain(other.code);
         expect(drawn).not.toContain(other.link);
@@ -5742,5 +5743,190 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(grid[footer!.input]).toBe("┃");
     },
     TIMEOUT,
+  );
+});
+
+// 52,429 x 5 is one cell past the 262,144 that fx's grids hold, and 4 x 65,535
+// one row past the 65,534 they hold. tmux cannot make a pane either size, so
+// these tests set the size of the pane's terminal itself.
+const PAST_THE_CAP = [{ cols: 52_429, rows: 5 }, { cols: 4, rows: 65_535 }] as const;
+const TOO_LARGE_SENTENCE =
+  "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows or columns.\n";
+const SET_TTY_SIZE =
+  "import fcntl, os, struct, sys, termios; fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK); " +
+  "fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', int(sys.argv[3]), int(sys.argv[2]), 0, 0)); os.close(fd)";
+
+/** Sets the size of a terminal, and the kernel signals its foreground process group. */
+function setTtySize(tty: string, cols: number, rows: number) {
+  execFileSync("python3", ["-c", SET_TTY_SIZE, tty, String(cols), String(rows)]);
+}
+
+function paneTtyOf(active: TmuxSession): string {
+  return active.run(["display-message", "-p", "-t", active.name, "#{pane_tty}"], { encoding: "utf8" }).trim();
+}
+
+function traceLength(path: string): number {
+  return readFileSync(path, "utf8").length;
+}
+
+/** Waits, as the pane's own waits do, until the trace from `from` on matches `pattern`. */
+async function waitForTraceAfter(active: TmuxSession, path: string, from: number, pattern: RegExp, label: string): Promise<void> {
+  try {
+    await active.waitForPane(() => pattern.test(readFileSync(path, "utf8").slice(from)), TIMEOUT);
+  } catch (err) {
+    throw new Error(`No ${label} in the trace:\n${readFileSync(path, "utf8").slice(from).slice(-4000)}\n${err}`);
+  }
+}
+
+const COMMITTED_FRAME = /\[frame_schedule\] attempt_end outcome=committed/;
+const HELD_FOR_SIZE = /\[resize\] invalid_dimensions err=TerminalTooLarge/;
+
+function pastCapRoot(label: string) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-resize-${label}-`)));
+  tempDirs.push(root);
+  const home = join(root, "home");
+  const tracePath = join(root, "trace.log");
+  const stderrPath = join(root, "stderr.log");
+  writeFileSync(tracePath, "");
+  writeFileSync(stderrPath, "");
+  return {
+    home,
+    tracePath,
+    stderrPath,
+    env: { HOME: home, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "app,resize,frame_schedule" },
+    crashReport: () => existsSync(join(home, ".fx", "diagnostics", "last-crash.jsonl")),
+  };
+}
+
+/** fx under an interactive shell, so Ctrl+Z stops it and `fg` continues it
+ * with no resize signal, as a person's shell does. */
+async function launchUnderJobControl(root: ReturnType<typeof pastCapRoot>): Promise<TmuxSession> {
+  const active = await createResizeSession({
+    cmd: "/bin/sh -i",
+    env: { ...root.env, PS1: "RESIZE_SHELL> " },
+    width: 120,
+    height: 30,
+    remainOnExit: true,
+  });
+  session = active;
+  await active.waitForText("RESIZE_SHELL>", TIMEOUT);
+  await active.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(root.stderrPath)}`);
+  await active.waitForComposer(TIMEOUT);
+  await active.sendLiteral("draft-across-stop");
+  await active.waitForText("draft-across-stop", TIMEOUT);
+  return active;
+}
+
+describe.skipIf(SKIP)("tui: a terminal larger than fx draws", () => {
+  test(
+    "a launch in a terminal larger than fx draws says what fits and ends as a launch that is too small does",
+    async () => {
+      for (const size of PAST_THE_CAP) {
+        const root = pastCapRoot(`launch-${size.cols}x${size.rows}`);
+        const launcher = `python3 -c ${shellQuote(SET_TTY_SIZE)} /dev/tty ${size.cols} ${size.rows} && exec ${shellQuote(FX_BIN)}`;
+        const launch = await createResizeSession({
+          cmd: `/bin/sh -c ${shellQuote(launcher)}`,
+          env: root.env,
+          stderrPath: root.stderrPath,
+          remainOnExit: true,
+        });
+        session = launch;
+        await launch.waitForPane(() => launch.paneStatus().dead, TIMEOUT);
+        expect(paneExitMatches(launch.paneStatus(), 0)).toBe(true);
+        expect(readFileSync(root.stderrPath, "utf8")).toBe(TOO_LARGE_SENTENCE);
+        expect(root.crashReport()).toBe(false);
+        await launch.kill();
+        session = null;
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a live resize past what fx draws holds frames, and fx paints again once the terminal fits",
+    async () => {
+      const root = pastCapRoot("live-past-cap");
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        env: root.env,
+        stderrPath: root.stderrPath,
+        width: 120,
+        height: 30,
+      });
+      const active = session;
+      await active.waitForComposer(TIMEOUT);
+      await active.sendLiteral("kept-across-resize");
+      await active.waitForText("kept-across-resize", TIMEOUT);
+      const tty = paneTtyOf(active);
+
+      const heldFrom = traceLength(root.tracePath);
+      for (const size of PAST_THE_CAP) {
+        const at = traceLength(root.tracePath);
+        setTtySize(tty, size.cols, size.rows);
+        await waitForTraceAfter(active, root.tracePath, at, HELD_FOR_SIZE, `the hold at ${size.cols}x${size.rows}`);
+      }
+      const fits = traceLength(root.tracePath);
+      expect(readFileSync(root.tracePath, "utf8").slice(heldFrom, fits)).not.toMatch(COMMITTED_FRAME);
+      expect(active.isAlive()).toBe(true);
+
+      setTtySize(tty, 120, 30);
+      await waitForTraceAfter(active, root.tracePath, fits, /\[resize\] settled_reset_committed/, "the reset of the size that fits");
+      await waitForTraceAfter(active, root.tracePath, fits, COMMITTED_FRAME, "a frame at the size that fits");
+      const grid = await active.capturePaneGrid();
+      expect(findFooterBlocks(grid)).toHaveLength(1);
+      expect(grid.join("\n")).toContain("kept-across-resize");
+      expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+      expect(root.crashReport()).toBe(false);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "fx continued after Ctrl+Z in a terminal that grew past what it draws holds frames until the terminal fits",
+    async () => {
+      const root = pastCapRoot("resume-past-cap");
+      const active = await launchUnderJobControl(root);
+      const tty = paneTtyOf(active);
+      await active.sendKeys("C-z");
+      await active.waitForPane((pane) => /stopped|suspended/i.test(pane), TIMEOUT);
+      // The shell holds the terminal now, so the resize signal goes to it.
+      setTtySize(tty, 4, 65_535);
+      const resumed = traceLength(root.tracePath);
+      await active.sendText("fg");
+      await waitForTraceAfter(active, root.tracePath, resumed, /event=job_control_resume_redraw/, "the resume");
+      await waitForTraceAfter(active, root.tracePath, resumed, HELD_FOR_SIZE, "the hold after the resume");
+      const fits = traceLength(root.tracePath);
+      expect(readFileSync(root.tracePath, "utf8").slice(resumed, fits)).not.toMatch(COMMITTED_FRAME);
+
+      setTtySize(tty, 120, 30);
+      await waitForTraceAfter(active, root.tracePath, fits, COMMITTED_FRAME, "a frame at the size that fits");
+      await active.waitForText("draft-across-stop", TIMEOUT);
+      expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+      expect(root.crashReport()).toBe(false);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "fx stopped while it held frames paints again when it continues in a terminal that fits",
+    async () => {
+      const root = pastCapRoot("resume-fits");
+      const active = await launchUnderJobControl(root);
+      const tty = paneTtyOf(active);
+      const grown = traceLength(root.tracePath);
+      setTtySize(tty, 4, 65_535);
+      await waitForTraceAfter(active, root.tracePath, grown, HELD_FOR_SIZE, "the hold at 4x65535");
+      await active.sendKeys("C-z");
+      await active.waitForPane((pane) => /stopped|suspended/i.test(pane), TIMEOUT);
+      // The terminal fits again while fx is stopped, and fx gets no signal of it.
+      setTtySize(tty, 120, 30);
+      const resumed = traceLength(root.tracePath);
+      await active.sendText("fg");
+      await waitForTraceAfter(active, root.tracePath, resumed, COMMITTED_FRAME, "a frame after the resume");
+      await active.waitForText("draft-across-stop", TIMEOUT);
+      expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+      expect(root.crashReport()).toBe(false);
+    },
+    TIMEOUT * 3,
   );
 });

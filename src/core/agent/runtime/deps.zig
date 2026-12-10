@@ -290,6 +290,17 @@ pub const AgentRuntimeDeps = struct {
     /// same way through the prompt's `attached_files`.
     image_folder_rules: bool = false,
     live_tool_authority: ?LiveToolAuthorityProvider = null,
+    /// Whether the permission policy allows a `read_file` of `path` with no
+    /// prompt and no review (`tool_admission.instructionReadAllowed`). A
+    /// context selection asks it before it loads an `AGENTS.md` outside the
+    /// workspace; a host that leaves it null loads none of them.
+    instruction_read_allowed: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        permission_mode: PermissionMode,
+        local_grants: []const PermissionGrant,
+    ) anyerror!bool = null,
     /// Samples host-owned root permission mode at an action boundary.
     snapshot_root_permission_mode: ?*const fn (ctx: *anyopaque) PermissionMode = null,
     tool_activity_recorder: ?ToolActivityRecorder = null,
