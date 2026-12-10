@@ -935,7 +935,7 @@ const OuterAccess = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
-    const kept_name = "FX_DOOR_TEST_KEPT";
+    const kept_name = "PROCESS_DOOR_TEST_KEPT";
     view: std.process.Environ.Map,
 
     fn set() !OuterAccess {
@@ -959,7 +959,7 @@ const OuterAccess = struct {
     }
 };
 
-const show_access = "printf '%s|%s|%s' \"$FX_MCP_CALL_SOCKET\" \"$FX_MCP_CALL_TOKEN\" \"$FX_DOOR_TEST_KEPT\"";
+const show_access = "printf '%s|%s|%s' \"$FX_MCP_CALL_SOCKET\" \"$FX_MCP_CALL_TOKEN\" \"$PROCESS_DOOR_TEST_KEPT\"";
 
 test "a child with no environment of its own gets none of the fx mcp call access fx inherited, and the rest" {
     if (comptime !can_start) return error.SkipZigTest;
