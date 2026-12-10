@@ -97,14 +97,14 @@ pub fn classifyReplyStart(candidate: []const u8) ReplyStart {
     } };
 }
 
-/// Whether a candidate that `classifyReplyStart` holds as pending can only be
-/// a clipboard reply, so the theme monitor drops it when it stops matching:
-/// `ESC ] 55` and on, or a mode report through its `$`. A shorter start may
-/// still be a key, such as Escape or Alt+], or another reply, which the theme
-/// monitor reads like any other partial reply: OSC 52, the primary device
-/// attributes, or a cursor position report (`CSI ? row ; column ; page R`),
-/// which on row 55 starts `ESC [ ? 55 ;` and on row 5522 shares every byte
-/// of a mode report before the `$`.
+/// Whether `candidate` can only be a clipboard reply. The theme monitor drops
+/// a certain start when the next byte breaks the match. It reads any other
+/// start as keys or as another reply.
+///
+/// A packet is certain from `ESC ] 55`. A mode report is certain only from
+/// its `$`, because a cursor position report can match it up to there:
+/// `ESC [ ? 55 ; 1 R` on row 55 shares its first five bytes, and
+/// `ESC [ ? 5522 ; 1 R` on row 5522 shares all of them.
 pub fn replyStartIsCertain(candidate: []const u8) bool {
     if (candidate.len >= 4 and std.mem.startsWith(u8, packet_prefix, candidate[0..4])) return true;
     return candidate.len == mode_report_prefix.len + 2 and
@@ -114,10 +114,10 @@ pub fn replyStartIsCertain(candidate: []const u8) bool {
 
 /// Whether the theme monitor holds a partial clipboard reply through a stall
 /// of up to `packet_idle_timeout_ms`, then drops it, instead of typing it
-/// after its short timeout. A certain start is always held, and so is
-/// `ESC [ ? 55` and on, which starts a mode report or a cursor position
-/// report and no key. While a request is open, `ESC ]`, `ESC [ ?`, and
-/// longer starts are held too, so Alt+] pressed then is lost. A lone ESC and
+/// after its short timeout. A certain start is always held. So is
+/// `ESC [ ? 55` and on: it may be a cursor position report, but no key
+/// starts with it. While a request is open, `ESC ]`, `ESC [ ?`, and longer
+/// starts are held too, so Alt+] pressed then is lost. A lone ESC and
 /// `ESC [`, which start the Escape and arrow keys, are never held.
 pub fn holdsReplyStart(candidate: []const u8, request_open: bool) bool {
     if (classifyReplyStart(candidate) != .pending) return false;
