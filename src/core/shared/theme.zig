@@ -239,8 +239,10 @@ fn offParams(comptime slot: []const u8) []const u8 {
 }
 
 /// Each slot's escape from `offParams`, with leading zeros on its last
-/// parameter for each earlier slot that has the same one. Terminals read
-/// `\x1b[090m` as `\x1b[90m`, and the retint can tell every slot apart.
+/// parameter for each earlier slot that has the same one, and one more for a
+/// slot that would otherwise be a close (`isPlainClose`). Terminals read
+/// `\x1b[090m` as `\x1b[90m`, and the retint can tell every slot apart, also
+/// from the closes after spans.
 const off_palette: Theme = blk: {
     @setEvalBranchQuota(200_000);
     var theme: Theme = fx_dark;
@@ -257,8 +259,9 @@ const off_palette: Theme = blk: {
             if (std.mem.eql(u8, earlier, params)) repeats += 1;
         }
         seen[index] = params;
+        const zeros = repeats + @intFromBool(isPlainClose("\x1b[" ++ params ++ "m"));
         const last_start = if (std.mem.findScalarLast(u8, params, ';')) |at| at + 1 else 0;
-        const escape = "\x1b[" ++ params[0..last_start] ++ zeroRun(repeats) ++ params[last_start..] ++ "m";
+        const escape = "\x1b[" ++ params[0..last_start] ++ zeroRun(zeros) ++ params[last_start..] ++ "m";
         setSlotByName(&theme, slot, escape);
         index += 1;
     }
@@ -322,6 +325,17 @@ pub fn styleSlot(theme: Theme, index: usize) []const u8 {
     return styleSlotPtr(&copy, index).*;
 }
 
+/// Whether `escape` is the whole escape of one of `theme`'s slots. An
+/// empty one is none, though a slot that a theme leaves out is empty.
+pub fn hasSlotEscape(theme: Theme, escape: []const u8) bool {
+    if (escape.len == 0) return false;
+    var copy = theme;
+    for (0..style_slot_count) |index| {
+        if (std.mem.eql(u8, styleSlotPtr(&copy, index).*, escape)) return true;
+    }
+    return false;
+}
+
 /// Keep field dispatch out of callers' loops so each slot does not expand
 /// another copy of their bodies.
 noinline fn styleSlotPtr(theme: *Theme, index: usize) *[]const u8 {
@@ -347,14 +361,16 @@ noinline fn styleSlotPtr(theme: *Theme, index: usize) *[]const u8 {
 /// paced block boundary (`SgrState` in `src/ui/assistant/pacer.zig`).
 pub const max_restorable_open_bytes: usize = 24;
 
-/// Most leading zeros one padded escape adds: nine distinct forms for a
-/// three-value color, two for a palette color.
-const max_added_zeros: usize = 2;
+/// The leading zeros `max_slot_escape_bytes` leaves room for on the longest
+/// escape `slotEscape` writes. Shorter escapes take more, up to the same
+/// limit (`zeroPaddedEscape`).
+const longest_escape_padding_zeros: usize = 2;
 
 /// The longest escape a loaded theme gives a slot: bold, italic, and a
-/// truecolor foreground and background (`slotEscape`), with the most zeros
-/// `zeroPaddedEscape` adds.
-pub const max_slot_escape_bytes: usize = "\x1b[1;3;38;2;255;255;255;48;2;255;255;255m".len + max_added_zeros;
+/// truecolor foreground and background (`slotEscape`), with room for
+/// `longest_escape_padding_zeros` zeros. `zeroPaddedEscape` pads no escape
+/// past it.
+pub const max_slot_escape_bytes: usize = "\x1b[1;3;38;2;255;255;255;48;2;255;255;255m".len + longest_escape_padding_zeros;
 
 /// Gives every escape slot a loaded theme sets its own bytes. Theme files
 /// often use one color for several slots, and the transcript keeps text as
@@ -404,10 +420,12 @@ fn giveSlotsDistinctEscapes(alloc: std.mem.Allocator, theme: *Theme) ParseError!
 
 /// `escape` with leading zeros on the values of its last color, as the
 /// `repeat`th distinct form. Null when the escape is not one SGR sequence
-/// that ends with a color, when the form needs more than `max_added_zeros`
-/// zeros, or when it would grow a restorable open past
-/// `max_restorable_open_bytes`. Forms are ordered by how many zeros they add.
-/// Caller owns the returned slice.
+/// that ends with a color, when the form would grow it past
+/// `max_slot_escape_bytes`, or when it would grow a restorable open past
+/// `max_restorable_open_bytes`. So a palette color, whose one value takes
+/// every zero, has one form for each zero that fits, and a truecolor color,
+/// whose three values share them, has many more. Forms are ordered by how
+/// many zeros they add. Caller owns the returned slice.
 fn zeroPaddedEscape(alloc: std.mem.Allocator, escape: []const u8, repeat: usize) ParseError!?[]u8 {
     var starts: [3]usize = undefined;
     const values = lastColorValueStarts(escape, &starts) orelse return null;
@@ -415,7 +433,7 @@ fn zeroPaddedEscape(alloc: std.mem.Allocator, escape: []const u8, repeat: usize)
     distinctZeroCounts(repeat, zeros[0..values]);
     var added: usize = 0;
     for (zeros[0..values]) |count| added += count;
-    if (added > max_added_zeros) return null;
+    if (escape.len + added > max_slot_escape_bytes) return null;
     if (escape.len <= max_restorable_open_bytes and escape.len + added > max_restorable_open_bytes) return null;
 
     var out: std.ArrayList(u8) = .empty;
@@ -862,6 +880,28 @@ pub fn closingFor(open: []const u8) []const u8 {
     if (has_bold) return "\x1b[39m\x1b[22m";
     if (has_italic) return "\x1b[39m\x1b[23m";
     return "\x1b[39m";
+}
+
+/// True for one SGR that only ends styles, written as fx and programs write a
+/// close, such as `ESC[39m`, `ESC[0m`, `ESC[m`, or `ESC[22;23m`. Text holds
+/// such a close after every span, so a slot with its bytes cannot be told
+/// apart from it. A parameter with a leading zero, as `off_palette` pads its
+/// slots, is never such a close.
+pub fn isPlainClose(escape: []const u8) bool {
+    if (escape.len < 3 or !std.mem.startsWith(u8, escape, "\x1b[") or escape[escape.len - 1] != 'm') return false;
+    var parameters = std.mem.splitScalar(u8, escape[2 .. escape.len - 1], ';');
+    while (parameters.next()) |parameter| {
+        if (parameter.len > 1 and parameter[0] == '0') return false;
+        for (parameter) |byte| {
+            if (!std.ascii.isDigit(byte)) return false;
+        }
+        const value = if (parameter.len == 0) 0 else std.fmt.parseUnsigned(u16, parameter, 10) catch return false;
+        switch (value) {
+            0, 22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
+            else => return false,
+        }
+    }
+    return true;
 }
 
 /// Renders a slot style as one SGR escape. Caller owns the returned slice.
@@ -1893,6 +1933,40 @@ test "off draws every slot in the terminal's own colors, each with its own escap
     try std.testing.expectEqualStrings("\x1b[090m", theme.statusline_style);
     try std.testing.expectEqualStrings("\x1b[1;39m", theme.tag_style);
     try std.testing.expectEqualStrings("\x1b[39m\x1b[22m", closingFor(theme.tag_style));
+    // The first `39` slot is one zero apart from the foreground close.
+    try std.testing.expectEqualStrings("\x1b[039m", theme.hint_style);
+    try std.testing.expectEqualStrings("\x1b[0039m", theme.system_notice_text_style);
+}
+
+test "a plain close is an SGR that only ends styles, with no padded parameter" {
+    for ([_][]const u8{ "\x1b[39m", "\x1b[49m", "\x1b[0m", "\x1b[m", "\x1b[22m", "\x1b[23m", "\x1b[24m", "\x1b[29m", "\x1b[22;23m" }) |close| {
+        errdefer std.debug.print("close {s}\n", .{close[1..]});
+        try std.testing.expect(isPlainClose(close));
+    }
+    for ([_][]const u8{ "\x1b[039m", "\x1b[00m", "\x1b[1;39m", "\x1b[38;5;0m", "\x1b[36m", "\x1b[39m\x1b[49m", "\x1b[?25m", "\x1b[39", "39m", "" }) |other| {
+        errdefer std.debug.print("not a close {s}\n", .{other});
+        try std.testing.expect(!isPlainClose(other));
+    }
+}
+
+test "no builtin or shipped theme gives a slot the bytes of a close" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var themes: std.ArrayList(Theme) = .empty;
+    try themes.appendSlice(arena.allocator(), &.{ fx_dark, fx_light, off(false), off(true) });
+    for (named_themes) |named| {
+        for ([_]bool{ false, true }) |light| {
+            for ([_]bool{ false, true }) |truecolor| {
+                try themes.append(arena.allocator(), try parse(arena.allocator(), named.bytes(light), .{ .truecolor = truecolor }));
+            }
+        }
+    }
+    for (themes.items) |theme| {
+        for (0..style_slot_count) |index| {
+            errdefer std.debug.print("{s} slot {d}\n", .{ theme.name, index });
+            try std.testing.expect(!isPlainClose(styleSlot(theme, index)));
+        }
+    }
 }
 
 test "builtin selects the variant matching the light flag" {
@@ -1939,6 +2013,16 @@ test "every theme slot is populated" {
             }
         }
     }
+}
+
+test "hasSlotEscape finds a slot's whole escape, a syntax slot's too, and no part of one" {
+    var theme = fx_dark;
+    theme.heading_open = "\x1b[1;38;2;255;0;0m";
+    theme.syntax.keyword_style = "\x1b[3;38;2;1;2;3m";
+    try std.testing.expect(hasSlotEscape(theme, "\x1b[1;38;2;255;0;0m"));
+    try std.testing.expect(hasSlotEscape(theme, "\x1b[3;38;2;1;2;3m"));
+    try std.testing.expect(!hasSlotEscape(theme, "\x1b[38;2;255;0;0m"));
+    try std.testing.expect(!hasSlotEscape(theme, ""));
 }
 
 test "builtin themes pin the historical fx palette bytes" {
@@ -2435,9 +2519,15 @@ test "repeated escapes get zero padded forms of the same color" {
         // Ends with an attribute, or holds several escapes: left alone.
         .{ .escape = "\x1b[38;5;235;1m", .repeat = 1, .want = null },
         .{ .escape = "\x1b[48;5;255m\x1b[38;5;235m\x1b[1m", .repeat = 1, .want = null },
-        // Past two added zeros: the slot keeps the shared escape.
-        .{ .escape = "\x1b[1;38;5;23m", .repeat = 3, .want = null },
-        .{ .escape = "\x1b[38;2;20;20;20m", .repeat = 10, .want = null },
+        // More repeats take more zeros, up to the restore limit: a 12-byte
+        // open has room for twelve.
+        .{ .escape = "\x1b[1;38;5;23m", .repeat = 3, .want = "\x1b[1;38;5;00023m" },
+        .{ .escape = "\x1b[1;38;5;23m", .repeat = 12, .want = "\x1b[1;38;5;00000000000023m" },
+        .{ .escape = "\x1b[1;38;5;23m", .repeat = 13, .want = null },
+        .{ .escape = "\x1b[38;2;20;20;20m", .repeat = 10, .want = "\x1b[38;2;20;20;00020m" },
+        // An open too long to restore pads up to `max_slot_escape_bytes`.
+        .{ .escape = "\x1b[1;3;38;2;255;255;255;48;2;255;255;255m", .repeat = 9, .want = "\x1b[1;3;38;2;255;255;255;48;2;00255;255;255m" },
+        .{ .escape = "\x1b[1;3;38;2;255;255;255;48;2;255;255;255m", .repeat = 10, .want = null },
         // A 23-byte open has room for one zero before the restore limit.
         .{ .escape = "\x1b[1;3;38;2;255;255;255m", .repeat = 1, .want = "\x1b[1;3;38;2;255;255;0255m" },
         .{ .escape = "\x1b[1;3;38;2;255;255;255m", .repeat = 4, .want = null },
@@ -2456,19 +2546,30 @@ test "repeated escapes get zero padded forms of the same color" {
     }
 }
 
-test "a truecolor escape has nine distinct padded forms within two extra bytes" {
+test "padded forms of an escape stay distinct and the same color until the restore limit" {
     const alloc = std.testing.allocator;
-    var seen: [10][]u8 = undefined;
-    var count: usize = 0;
-    defer for (seen[0..count]) |value| alloc.free(value);
-    for (1..10) |repeat| {
-        const padded = (try zeroPaddedEscape(alloc, "\x1b[38;2;240;240;240m", repeat)).?;
-        seen[count] = padded;
-        count += 1;
-        try std.testing.expect(padded.len <= "\x1b[38;2;240;240;240m".len + 2);
-        for (seen[0 .. count - 1]) |earlier| try std.testing.expect(!std.mem.eql(u8, earlier, padded));
+    // A 19-byte truecolor open has room for five zeros, spread over its
+    // three values in 55 ways; a 10-byte palette open for fourteen, one way
+    // each.
+    for ([_]struct { escape: []const u8, forms: usize }{
+        .{ .escape = "\x1b[38;2;240;240;240m", .forms = 55 },
+        .{ .escape = "\x1b[38;5;29m", .forms = 14 },
+    }) |case| {
+        var seen: [55][]u8 = undefined;
+        var count: usize = 0;
+        defer for (seen[0..count]) |value| alloc.free(value);
+        for (1..case.forms + 1) |repeat| {
+            const padded = (try zeroPaddedEscape(alloc, case.escape, repeat)).?;
+            seen[count] = padded;
+            count += 1;
+            try std.testing.expect(padded.len <= max_restorable_open_bytes);
+            const plain = try withoutPadding(alloc, padded);
+            defer alloc.free(plain);
+            try std.testing.expectEqualStrings(case.escape, plain);
+            for (seen[0 .. count - 1]) |earlier| try std.testing.expect(!std.mem.eql(u8, earlier, padded));
+        }
+        try std.testing.expect(try zeroPaddedEscape(alloc, case.escape, case.forms + 1) == null);
     }
-    try std.testing.expect(try zeroPaddedEscape(alloc, "\x1b[38;2;240;240;240m", 10) == null);
 }
 
 test "every foreground slot of a loaded theme stays restorable" {
@@ -2531,6 +2632,63 @@ test "a set slot that quantizes onto inherited slots takes one padded form" {
     try std.testing.expectEqualStrings("\x1b[38;5;00252m", theme.dim_style);
     try std.testing.expectEqualStrings(fx_dark.warning_style, theme.warning_style);
     try std.testing.expectEqualStrings("\x1b[38;5;252m", theme.warning_style);
+}
+
+test "every shipped theme's slots fit the slot and restore byte limits in either color depth" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for (named_themes) |named| {
+        for ([_]bool{ false, true }) |light| {
+            for ([_]bool{ false, true }) |truecolor| {
+                const theme = try parse(alloc, named.bytes(light), .{ .truecolor = truecolor });
+                for (0..style_slot_count) |index| {
+                    const slot = styleSlot(theme, index);
+                    errdefer std.debug.print("{s} light={} truecolor={} slot {d}: {f}\n", .{ named.name, light, truecolor, index, std.ascii.hexEscape(slot, .lower) });
+                    try std.testing.expect(slot.len <= max_slot_escape_bytes);
+                    // A pacer restores a slot whose color has no background.
+                    if (!sgrHasParam(slot, "48")) try std.testing.expect(slot.len <= max_restorable_open_bytes);
+                }
+            }
+        }
+    }
+}
+
+test "every slot a shipped theme sets has its own bytes in either color depth" {
+    // From FXC-3660: a palette color had three forms, and geist-light draws
+    // eleven set slots in palette 29 in 256 colors, so from the fourth on a
+    // slot kept another slot's bytes and a live switch gave it that slot's
+    // new color.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for (named_themes) |named| {
+        for ([_]bool{ false, true }) |light| {
+            for ([_]bool{ false, true }) |truecolor| {
+                const theme = try parse(alloc, named.bytes(light), .{ .truecolor = truecolor });
+                for (0..style_slot_count) |index| {
+                    const slot = styleSlot(theme, index);
+                    if (slot.len == 0) continue;
+                    // Slots the file leaves to the builtin keep its bytes, so
+                    // they share them only as the builtin's own slots do
+                    // (FXC-3677).
+                    const inherited = std.mem.eql(u8, slot, styleSlot(builtin(light), index));
+                    for (0..style_slot_count) |other| {
+                        if (other == index or !std.mem.eql(u8, styleSlot(theme, other), slot)) continue;
+                        errdefer std.debug.print("{s} light={} truecolor={}: slots {d} and {d} share {f}\n", .{ named.name, light, truecolor, index, other, std.ascii.hexEscape(slot, .lower) });
+                        try std.testing.expect(inherited);
+                        try std.testing.expectEqualStrings(slot, styleSlot(builtin(light), other));
+                    }
+                }
+            }
+        }
+    }
+    // The fourth slot in geist-light's palette 29, past the three forms a
+    // palette color had: the color of the first, in bytes of its own.
+    const geist_light = try parse(alloc, namedTheme("geist").?.bytes(true), .{ .truecolor = false });
+    try std.testing.expectEqualStrings("\x1b[38;5;29m", geist_light.green_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;29m", try withoutPadding(alloc, geist_light.permission_auto_style));
+    try std.testing.expect(!std.mem.eql(u8, geist_light.green_style, geist_light.permission_auto_style));
 }
 
 test "builtin themes pin the new slot bytes" {
