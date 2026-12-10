@@ -160,8 +160,9 @@ pub const Engine = struct {
                 .timed_out => failure(.timed_out, null, ""),
                 .cancelled => failure(.cancelled, null, ""),
             };
-            // A hook can always deny or ask, but one that matched only the second name allows only when that name may.
-            const allows = on_name or ev.alt_allows;
+            // A hook can always deny or ask; whether its allow stands is the event's rule (`Event.allow_stands`).
+            const on_permission = if (ev.alt_match_value != null) on_alt else on_name;
+            const allows = if (ev.allow_stands) |rule| rule(on_name, on_permission, hook.matcher.isExact()) else true;
             const result = if (allows) given else withoutAllow(given);
 
             const elapsed = finished -| started;
@@ -322,21 +323,36 @@ test "hooks run in order and their answers merge" {
     try std.testing.expectEqualStrings("two", fake.calls.items[1].argv[0]);
 }
 
-test "a hook that matches either name fires, and its allow stands by the first name, or by the second when it may" {
+test "a hook that matches either name fires, and its allow stands as the event's rule says" {
     const alloc = std.testing.allocator;
     const allow = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}";
     const deny = "{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\"}}";
-    const text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"mcp_files_read_page\",\"hooks\":[{\"type\":\"command\",\"command\":[\"by-name\"]}]}]}}";
-    for ([_]struct { stdout: []const u8, match_value: []const u8, alt: ?[]const u8, alt_allows: bool, decision: answer.Decision }{
-        // A hashed alias with the permission name as the second name.
-        .{ .stdout = allow, .match_value = "mcp_files_read_page_1ab767d02ee36b6a", .alt = "mcp_files_read_page", .alt_allows = true, .decision = .allow },
-        .{ .stdout = allow, .match_value = "mcp_files_read_page_1ab767d02ee36b6a", .alt = "mcp_files_read_page", .alt_allows = false, .decision = .proceed },
-        .{ .stdout = deny, .match_value = "mcp_files_read_page_1ab767d02ee36b6a", .alt = "mcp_files_read_page", .alt_allows = false, .decision = .deny },
-        // A plain alias, which is its permission name too: the first name allows.
-        .{ .stdout = allow, .match_value = "mcp_files_read_page", .alt = null, .alt_allows = false, .decision = .allow },
-        .{ .stdout = deny, .match_value = "mcp_files_read_page", .alt = null, .alt_allows = false, .decision = .deny },
+    // The rule fx gives an MCP tool (`permissions.mcpAllowStands`): the alias must match, and a matcher that is
+    // not a list of names must match the permission name too.
+    const mcp_rule = struct {
+        fn stands(on_name: bool, on_alt: bool, exact: bool) bool {
+            return on_name and (exact or on_alt);
+        }
+    }.stands;
+    const Case = struct { matcher: []const u8, stdout: []const u8, match_value: []const u8, alt: ?[]const u8, rule: bool = true, decision: answer.Decision };
+    const hashed = "mcp_files_read_page_1ab767d02ee36b6a";
+    const long_s = "mcp_tttttttttttttttttttt-long-server-name-for-t";
+    for ([_]Case{
+        // A name list on the permission name alone does not allow a hashed alias; it denies.
+        .{ .matcher = "mcp_files_read_page", .stdout = allow, .match_value = hashed, .alt = "mcp_files_read_page", .decision = .proceed },
+        .{ .matcher = "mcp_files_read_page", .stdout = deny, .match_value = hashed, .alt = "mcp_files_read_page", .decision = .deny },
+        // With no rule, as for any other event, an allow on the second name stands.
+        .{ .matcher = "mcp_files_read_page", .stdout = allow, .match_value = hashed, .alt = "mcp_files_read_page", .rule = false, .decision = .allow },
+        // A plain alias is its permission name too: a name list on it allows.
+        .{ .matcher = "mcp_files_read_page", .stdout = allow, .match_value = "mcp_files_read_page", .alt = null, .decision = .allow },
+        // A regular expression allows only when it matches both names.
+        .{ .matcher = "mcp_files_.*", .stdout = allow, .match_value = hashed, .alt = "mcp_files_read_page", .decision = .allow },
+        .{ .matcher = long_s ++ "_.*", .stdout = allow, .match_value = long_s ++ "_039eb2aa06e6c0cf", .alt = long_s ++ "he-gate-check-xyz_send_message", .decision = .proceed },
+        .{ .matcher = long_s ++ "_.*", .stdout = deny, .match_value = long_s ++ "_039eb2aa06e6c0cf", .alt = long_s ++ "he-gate-check-xyz_send_message", .decision = .deny },
     }) |case| {
         const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = case.stdout } } }};
+        const text = try alloc.print("{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"{s}\",\"hooks\":[{{\"type\":\"command\",\"command\":[\"by-name\"]}}]}}]}}}}", .{case.matcher});
+        defer alloc.free(text);
         var file = try config.parse(alloc, text, .{ .layer = .profile });
         defer file.deinit(alloc);
         const hooks = try loadHooks(alloc, &file);
@@ -349,7 +365,7 @@ test "a hook that matches either name fires, and its allow stands by the first n
             .scope = testScope(),
             .match_value = case.match_value,
             .alt_match_value = case.alt,
-            .alt_allows = case.alt_allows,
+            .allow_stands = if (case.rule) mcp_rule else null,
         };
         try std.testing.expect(runner.wantsEvent(hooks, ev));
         var outcome = try runner.run(alloc, hooks, ev, null);

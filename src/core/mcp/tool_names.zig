@@ -10,6 +10,8 @@ pub const max_alias_bytes = 64;
 /// A hashed alias ends in `_` and 16 lowercase hex digits.
 const hash_hex_digits = 16;
 const hash_end_bytes = 1 + hash_hex_digits;
+/// How many bytes of its plain name a hashed alias keeps before `_` and the hex.
+pub const hashed_start_bytes = max_alias_bytes - hash_end_bytes;
 
 /// One alias authority for a session. Retired names remain reserved so a later
 /// catalog cannot silently assign an advertised name to a different tool.
@@ -221,7 +223,7 @@ fn hashedAlias(alloc: Allocator, base: []const u8, identity: []const u8) Allocat
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(identity, &digest, .{});
     const hex = std.fmt.bytesToHex(digest[0 .. hash_hex_digits / 2].*, .lower);
-    const start = base[0..@min(base.len, max_alias_bytes - hash_end_bytes)];
+    const start = base[0..@min(base.len, hashed_start_bytes)];
     return std.mem.concat(alloc, u8, &.{ start, "_", &hex });
 }
 
@@ -307,6 +309,26 @@ pub fn namesNoAlias(name: []const u8, servers: []const []const u8) bool {
         if (!hashed_all) return false;
     }
     return owners > 0;
+}
+
+/// Whether `pattern`, an MCP rule's name with a wildcard, spells out more
+/// than `hashed_start_bytes` before its first wildcard, so it can match no
+/// hashed alias: those keep only that many bytes of the plain name before
+/// `_` and the hex. An allow written so covers no tool whose name is hashed,
+/// and fx asks for those.
+pub fn wildcardMissesHashed(pattern: []const u8) bool {
+    if (!core_types.isMcpToolName(pattern)) return false;
+    const first = std.mem.findAny(u8, pattern, "*?") orelse return false;
+    return first > hashed_start_bytes;
+}
+
+test "a wildcard that spells out more than a hashed alias keeps can match no hashed alias" {
+    try std.testing.expectEqual(@as(usize, 47), hashed_start_bytes);
+    try std.testing.expect(wildcardMissesHashed("mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_*"));
+    try std.testing.expect(!wildcardMissesHashed("mcp_files_*"));
+    try std.testing.expect(!wildcardMissesHashed("mcp_tttttttttttttttttttt-long-server-name-for-t*"));
+    try std.testing.expect(!wildcardMissesHashed("mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_send"));
+    try std.testing.expect(!wildcardMissesHashed("shell"));
 }
 
 /// The names of the rules in `rules` that allow an MCP tool by one exact

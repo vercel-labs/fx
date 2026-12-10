@@ -1490,6 +1490,33 @@ describe("fx ask with hooks on MCP tools", () => {
     expect(called()).toEqual(["write", "read.page"]);
   }, TIMEOUT);
 
+  test("a PreToolUse allow hook whose matcher is a regular expression for one server doesn't approve another server's tool whose hashed alias starts the same (W1-hook)", async () => {
+    const shortS = "t".repeat(20) + "-long-server-name-for-t";
+    const longT = shortS + "he-gate-check-xyz";
+    const tAlias = hashedAlias(longT, "send_message");
+    const logs: Record<string, string> = {};
+    const setUp = () => {
+      const root = createRoot({ experimental: { hooks: true } });
+      const mcp: Record<string, unknown> = {};
+      for (const [index, [server, tools]] of ([[shortS, ["x"]], [longT, ["send_message"]]] as Array<[string, string[]]>).entries()) {
+        const toolsFile = join(root.workspace, "..", `w1-tools-${index}.json`);
+        writeFileSync(toolsFile, JSON.stringify(tools));
+        logs[server] = join(root.workspace, "..", `w1-calls-${index}.jsonl`);
+        mcp[server] = { type: "local", command: [process.execPath, LISTED_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: toolsFile, FX_MCP_CALL_LOG: logs[server] } };
+      }
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
+      return root;
+    };
+    const called = (server: string) => existsSync(logs[server]!) ? readFileSync(logs[server]!, "utf8").split("\n").filter(Boolean).map((line) => String(JSON.parse(line).tool)) : [];
+    const other = await askWithAllowHook(setUp(), `mcp_${shortS}_.*`, [["t_hook", tAlias]]);
+    expect(other.result.code).toBe(1);
+    expect(askJson(other.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    expect(called(longT)).toEqual([]);
+    const own = await askWithAllowHook(setUp(), `mcp_${shortS}_.*`, [["s_hook", `mcp_${shortS}_x`]]);
+    expect(own.result.code, own.result.stderr).toBe(0);
+    expect(called(shortS)).toEqual(["x"]);
+  }, TIMEOUT);
+
   test("a PostToolUse hook whose matcher is a hashed tool's permission name runs for it, and gets both names (post)", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     const called = serveFiles(root, ["del.ete"]);

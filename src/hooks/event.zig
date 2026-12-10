@@ -208,11 +208,13 @@ pub const Event = struct {
     /// A second name matchers test, such as an MCP tool's permission name
     /// beside its alias; null when the event has one name.
     alt_match_value: ?[]const u8 = null,
-    /// Whether an allow from a hook that matched only `alt_match_value`
-    /// stands. False for an MCP tool's permission name, which more than one
-    /// tool can have: such an allow counts as no decision, and a deny or ask
-    /// still stands.
-    alt_allows: bool = true,
+    /// Whether an allow from a hook stands, for an MCP tool: given whether
+    /// the hook matched `match_value` (the alias), whether it matched the
+    /// permission name (`alt_match_value`, or `match_value` when that is
+    /// null), and whether its matcher names values one by one. An allow that
+    /// does not stand counts as no decision; a deny or ask still stands.
+    /// Null for any other event, where every allow stands.
+    allow_stands: ?*const fn (on_name: bool, on_alt: bool, exact: bool) bool = null,
     /// Event-specific data, such as tool_input; borrowed for one run.
     fields: []const Field = &.{},
     /// The deepest `updatedInput` a PreToolUse answer may give for this call. A call that

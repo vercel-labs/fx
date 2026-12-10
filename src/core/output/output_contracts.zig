@@ -3319,6 +3319,10 @@ pub const PermissionsSnapshot = struct {
                 try w.writeAll("[permissions] warning: ");
                 try writePermissionOnlyAllowWarning(w, "the", rule);
                 try w.writeByte('\n');
+            } else if (allowsLongWildcard(rule)) {
+                try w.writeAll("[permissions] warning: ");
+                try writeLongWildcardWarning(w, "the", rule);
+                try w.writeByte('\n');
             }
         }
         if (self.grants.len == 0) {
@@ -3358,6 +3362,8 @@ pub const PermissionsSnapshot = struct {
                 try writeOlderAliasWarning(&warning.writer, "The", rule);
             } else if (self.allowsByPermissionOnly(rule)) {
                 try writePermissionOnlyAllowWarning(&warning.writer, "The", rule);
+            } else if (allowsLongWildcard(rule)) {
+                try writeLongWildcardWarning(&warning.writer, "The", rule);
             } else continue;
             try rows.append(alloc, .{ .label = "Warning", .value = warning.written() });
         }
@@ -3393,6 +3399,12 @@ pub const PermissionsSnapshot = struct {
         if (rule.action != .allow) return false;
         for (self.mcp_permission_only_names) |name| if (std.mem.eql(u8, name, rule.permission)) return true;
         return false;
+    }
+
+    /// Whether a configured rule allows MCP tools by a wildcard that spells
+    /// out more than a hashed alias keeps (`tool_names.wildcardMissesHashed`).
+    fn allowsLongWildcard(rule: types.PermissionRule) bool {
+        return rule.action == .allow and tool_names.wildcardMissesHashed(rule.permission);
     }
 
     pub fn renderJson(self: PermissionsSnapshot, alloc: Allocator) ![]u8 {
@@ -4997,6 +5009,10 @@ fn writePermissionOnlyAllowWarning(writer: *std.Io.Writer, article: []const u8, 
     try writer.print("{s} rule allow {f} names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.", .{ article, text_utils.terminalSafe(rule.permission) });
 }
 
+fn writeLongWildcardWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
+    try writer.print("{s} rule allow {f} has more than {d} characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name toolbox search shows for it keeps only its first {d} characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name toolbox search shows for it.", .{ article, text_utils.terminalSafe(rule.permission), tool_names.hashed_start_bytes, tool_names.hashed_start_bytes });
+}
+
 fn writePermissionRulesText(writer: *std.Io.Writer, rules: types.PermissionRuleSet) !void {
     if (rules.rules.len == 0) {
         try writer.writeAll("[permissions] configured rules: (none)\n");
@@ -5992,6 +6008,8 @@ test "a rule that names an MCP tool the way an older fx did, or an exact allow o
         .{ .permission = @constCast("mcp_fixture_get_item"), .pattern = @constCast("*"), .action = .allow },
         .{ .permission = @constCast("mcp_fixture_get_item_8010c6f790f03b57"), .pattern = @constCast("*"), .action = .allow },
         .{ .permission = @constCast("mcp_a_*"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_*"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_*"), .pattern = @constCast("*"), .action = .deny },
     };
     const snapshot = PermissionsSnapshot{
         .workspace_root = "/Users/example/w",
@@ -6006,14 +6024,15 @@ test "a rule that names an MCP tool the way an older fx did, or an exact allow o
     try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow " ++ cut ++ words) != null);
     try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny mcp_a_b_c_2" ++ words) != null);
     try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.\n") != null);
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, text, "[permissions] warning:"));
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_* has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name toolbox search shows for it keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name toolbox search shows for it.\n") != null);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, text, "[permissions] warning:"));
     const rows = try snapshot.panelRows(arena);
     var warned: usize = 0;
     for (rows) |row| if (std.mem.eql(u8, row.label, "Warning")) {
         warned += 1;
         try std.testing.expect(std.mem.startsWith(u8, row.value, "The rule "));
     };
-    try std.testing.expectEqual(@as(usize, 3), warned);
+    try std.testing.expectEqual(@as(usize, 4), warned);
     try std.testing.expect(std.mem.find(u8, try snapshot.renderJson(arena), "arning") == null);
 }
 

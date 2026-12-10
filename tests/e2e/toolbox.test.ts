@@ -1569,6 +1569,53 @@ describe("MCP tool names", () => {
     }
   }, 120_000);
 
+  // S is exactly the first 43 bytes of T, and T's next byte is not `_`, so the two don't overlap, but T's hashed
+  // alias keeps only `mcp_<S>` of its plain name and reads like a tool of S.
+  const SHORT_S = "t".repeat(20) + "-long-server-name-for-t";
+  const LONG_T = SHORT_S + "he-gate-check-xyz";
+
+  test("a wildcard allow written for one server doesn't reach another server's tool whose hashed alias starts the same: it must match the permission name too (W1)", async () => {
+    const listed = listedRoot([SHORT_S, LONG_T], { permission: { [`mcp_${SHORT_S}_*`]: "allow" } });
+    serve(listed, SHORT_S, ["x"]);
+    serve(listed, LONG_T, ["send_message"]);
+    const tAlias = hashedAlias(LONG_T, "send_message");
+    expect(tAlias.startsWith(`mcp_${SHORT_S}_`)).toBe(true);
+    const runOne = (id: string, name: string) => askIn(listed, [
+      fakeGatewayToolCall(id, "toolbox", { run: name, arguments: { text: id } }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Run it."], "ask");
+    const other = await runOne("t_w1", tAlias);
+    expect(other.result.code).toBe(1);
+    expect(JSON.parse(other.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    expect(calledTools(listed, LONG_T)).toEqual([]);
+    const own = await runOne("s_w1", `mcp_${SHORT_S}_x`);
+    expect(own.result.code, own.result.stderr).toBe(0);
+    expect(calledTools(listed, SHORT_S)).toEqual(["x"]);
+  }, 60_000);
+
+  test("a server's wildcard allow runs its hashed tool, and mcp_*: allow runs ordinary and hashed tools (W-normal)", async () => {
+    for (const permission of [{ "mcp_files_*": "allow" }, { "mcp_*": "allow" }]) {
+      const listed = listedRoot(["files"], { permission });
+      serve(listed, "files", ["read.page", "write"]);
+      const run = await askIn(listed, [
+        fakeGatewayToolCall("dotted_wn", "toolbox", { run: hashedAlias("files", "read.page"), arguments: { text: "dotted" } }),
+        () => fakeGatewayToolCall("write_wn", "toolbox", { run: "mcp_files_write", arguments: { text: "write" } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run both."], "ask");
+      expect({ permission, code: run.result.code }).toEqual({ permission, code: 0 });
+      expect({ permission, called: calledTools(listed, "files") }).toEqual({ permission, called: ["read.page", "write"] });
+    }
+  }, 60_000);
+
+  test("fx permissions warns about a wildcard allow that spells out more than a hashed alias keeps, which can match no hashed tool (W-warn)", async () => {
+    const rule = `mcp_${LONG_T}_*`;
+    const listed = listedRoot([LONG_T], { permission: { [rule]: "allow", "mcp_files_*": "allow" } });
+    const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(shown.code).toBe(0);
+    expect(shown.stdout).toContain(`[permissions] warning: the rule allow ${rule} has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name toolbox search shows for it keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name toolbox search shows for it.\n`);
+    expect(shown.stdout.match(/\[permissions\] warning:/g)).toHaveLength(1);
+  }, 60_000);
+
   test("an open of a tool its server listed after fx read the list is decided on that tool, so an open rule with its plain name stops it and shows no definition (#44)", async () => {
     const alias = hashedAlias("files", "read.page");
     const listed = listedRoot(["files"], { permission: { mcp_select_tool: { mcp_files_read_page: "deny" } } });

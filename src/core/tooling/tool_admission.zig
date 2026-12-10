@@ -3649,7 +3649,8 @@ fn mcpSavedDecision(arena: Allocator, call: ToolCall, state: session_permission_
         built += 1;
         switch (session_permission_state.decide(state, key)) {
             .deny => return .deny,
-            .allow => if (candidate.on_alias) {
+            // A saved key is one exact name, never a wildcard.
+            .allow => if (permissions.mcpAllowStands(candidate.on_alias, !candidate.on_alias, true)) {
                 allowed = true;
             } else {
                 asked = true;

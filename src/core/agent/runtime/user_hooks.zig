@@ -9,6 +9,7 @@ const json_depth = @import("../../shared/json_depth.zig");
 const runtime_lifecycle = @import("lifecycle.zig");
 const deps_mod = @import("deps.zig");
 const types = @import("../../shared/types.zig");
+const permissions = @import("../../permissions/permissions.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const host_target = @import("../../hosts/target.zig");
 const old_hooks = @import("../../hooks/hooks.zig");
@@ -152,7 +153,7 @@ pub const TurnHooks = struct {
 
     /// `dispatch` for an event whose hooks may answer `updatedInput`, nested at most `updated_input_max_depth` levels.
     /// For an MCP tool, `mcp` holds its names: a matcher on its permission name fires too, but an allow from a hook
-    /// that matched only that name counts as no decision (`hooks_engine.Event.alt_allows`).
+    /// stands only as `permissions.mcpAllowStands` says (`hooks_engine.Event.allow_stands`).
     fn dispatchWithInputDepth(
         self: *const TurnHooks,
         arena: std.mem.Allocator,
@@ -179,7 +180,7 @@ pub const TurnHooks = struct {
             .match_value = match_value,
             .alt_match_value = alt,
             // The alias names one tool; the permission name can be several tools', so it only denies or asks.
-            .alt_allows = mcp == null,
+            .allow_stands = if (mcp != null) permissions.mcpAllowStands else null,
             .fields = fields,
             .updated_input_max_depth = updated_input_max_depth,
         };

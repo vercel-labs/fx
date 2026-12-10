@@ -1324,22 +1324,37 @@ pub const McpNames = struct {
 /// an MCP tool uses. `select` is the permission an open is decided as,
 /// `mcp_select_tool`, whose target is the tool; null for a call, which the
 /// rules name by the tool itself. A deny or ask applies when it matches
-/// either name. An allow applies only when it matches the alias; one that
-/// matches only the permission name asks. The last rule that applies
-/// decides, as for every other tool.
+/// either name. An allow applies only as `mcpAllowStands` says; otherwise
+/// it asks. The last rule that applies decides, as for every other tool.
 pub fn mcpRuleDecision(rules: types.PermissionRuleSet, select: ?[]const u8, names: McpNames) RuleDecision {
     var decided: RuleDecision = .none;
     for (rules.rules) |rule| {
         const on_alias = mcpRuleMatches(rule, select, names.alias);
         const on_permission = mcpRuleMatches(rule, select, names.permission);
         if (!on_alias and !on_permission) continue;
+        // A call names the tool in the rule's name; an open, in its pattern.
+        const exact = !hasWildcard(if (select != null) rule.pattern else rule.permission);
         decided = switch (rule.action) {
             .deny => .deny,
             .ask => .ask,
-            .allow => if (on_alias) .allow else .ask,
+            .allow => if (mcpAllowStands(on_alias, on_permission, exact)) .allow else .ask,
         };
     }
     return decided;
+}
+
+/// Whether an allow stands for an MCP tool, the one rule every MCP allow
+/// keeps: rules, saved session rules, and hook matchers. It must match the
+/// tool's alias, which names one tool. An allow written to match many names
+/// (`exact` false: a wildcard, or a hook matcher that is not a list of names)
+/// must match the permission name too, since a hashed alias keeps only the
+/// start of its plain name and can read like another server's tool.
+pub fn mcpAllowStands(on_alias: bool, on_permission: bool, exact: bool) bool {
+    return on_alias and (exact or on_permission);
+}
+
+fn hasWildcard(pattern: []const u8) bool {
+    return std.mem.findAny(u8, pattern, "*?") != null;
 }
 
 fn mcpRuleMatches(rule: types.PermissionRule, select: ?[]const u8, name: []const u8) bool {
@@ -1413,6 +1428,14 @@ test "an MCP rule denies or asks by either name and allows only by the alias" {
     try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule(long.permission, "*", .allow)}, null, long));
     try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_prefix-repro-server-whose-name-is-long-enough-to-hash-each-tool_*", "*", .allow)}, null, long));
     try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_prefix-*", "*", .allow)}, null, long));
+    // A wildcard that matches the alias but not the permission name asks (W1): T's hashed alias reads like S's tool.
+    const server_s = "tttttttttttttttttttt-long-server-name-for-t";
+    const w1: McpNames = .{ .alias = "mcp_" ++ server_s ++ "_039eb2aa06e6c0cf", .permission = "mcp_" ++ server_s ++ "he-gate-check-xyz_send_message" };
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_" ++ server_s ++ "_*", "*", .allow)}, null, w1));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule(w1.alias, "*", .allow)}, null, w1));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_*", "*", .allow)}, null, w1));
+    try std.testing.expectEqual(RuleDecision.deny, decide(&.{ rule("mcp_*", "*", .allow), rule("mcp_" ++ server_s ++ "_*", "*", .deny) }, null, w1));
+    try std.testing.expect(mcpAllowStands(true, false, true) and !mcpAllowStands(true, false, false) and !mcpAllowStands(false, true, true) and mcpAllowStands(true, true, false));
     // Opens are decided as mcp_select_tool with either name as the target.
     try std.testing.expectEqual(RuleDecision.deny, decide(&.{rule("mcp_select_tool", "mcp_files_read_page", .deny)}, "mcp_select_tool", hashed));
     try std.testing.expectEqual(RuleDecision.none, decide(&.{rule("mcp_files_read_page", "*", .deny)}, "mcp_select_tool", hashed));
