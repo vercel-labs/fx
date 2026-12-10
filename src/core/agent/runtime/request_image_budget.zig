@@ -198,7 +198,7 @@ fn prependNotice(arena: Allocator, notice: []const u8, content: []const u8, limi
 
 /// Names one image across requests: the same image, rebuilt from the same
 /// history, gets the same key in every request.
-pub fn attachmentKey(image: types.ImageAttachment) u64 {
+fn attachmentKey(image: types.ImageAttachment) u64 {
     var hasher = std.hash.Wyhash.init(0);
     hasher.update("attachment");
     hasher.update(image.media_type);
@@ -212,7 +212,7 @@ pub fn attachmentKey(image: types.ImageAttachment) u64 {
     return hasher.final();
 }
 
-pub fn toolImageKey(image: types.ToolImage) u64 {
+fn toolImageKey(image: types.ToolImage) u64 {
     var hasher = std.hash.Wyhash.init(0);
     hasher.update("tool");
     hasher.update(image.mime_type);
@@ -254,7 +254,7 @@ pub const ImageRefusals = struct {
     /// replaces the oldest.
     pub const max_refused_images = 64;
 
-    pub fn isRefused(self: *const ImageRefusals, key: u64) bool {
+    fn isRefused(self: *const ImageRefusals, key: u64) bool {
         return std.mem.findScalar(u64, self.refused[0..self.refused_len], key) != null;
     }
 
