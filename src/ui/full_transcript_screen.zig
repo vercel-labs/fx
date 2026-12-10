@@ -4503,7 +4503,7 @@ const ProjectionRowWalker = struct {
     ) !bool {
         var index: usize = 0;
         if (self.drops_marks) {
-            index = transcript_blocks.marksRunEnd(bytes, 0);
+            index = display_width.marksRunEnd(bytes, 0);
             // The marks go on into the next piece only when they fill this one.
             self.drops_marks = index == bytes.len;
         }
@@ -4927,6 +4927,10 @@ const PagedLiteralCommandRecord = struct {
     zero_width_run_bytes: usize = 0,
     /// The command decoder hands the text on one codepoint at a time.
     carry: UnitCarry = .{},
+    /// The last piece of the text ended with a character the row drew as
+    /// `?`, so the zero-width marks that start the next piece are that
+    /// character's, and go with it, as in the shared wrap.
+    drops_marks: bool = false,
 
     fn deinit(self: *PagedLiteralCommandRecord, alloc: Allocator) void {
         self.exact.deinit(alloc);
@@ -4955,6 +4959,10 @@ const PagedLiteralCommandRecord = struct {
 
     fn appendUnits(self: *PagedLiteralCommandRecord, alloc: Allocator, text: []const u8) !void {
         var offset: usize = 0;
+        if (self.drops_marks) {
+            offset = display_width.marksRunEnd(text, 0);
+            self.drops_marks = offset == text.len;
+        }
         while (offset < text.len) {
             const byte = text[offset];
             if (byte == '\n') {
@@ -4991,6 +4999,12 @@ const PagedLiteralCommandRecord = struct {
                 self.zero_width_run_bytes = 0;
                 const width: u16 = @intCast(width_usize);
                 try self.appendVisibleUnit(alloc, text[offset .. offset + unit.byte_len], width);
+                if (width > self.contentCols()) {
+                    // The row draws it as `?`, and its marks go with it.
+                    offset = display_width.marksRunEnd(text, offset + unit.byte_len);
+                    self.drops_marks = offset == text.len;
+                    continue;
+                }
             }
             offset += unit.byte_len;
         }
@@ -5316,6 +5330,8 @@ test "a paged command record measures a character that comes in pieces as one ch
         const actual = try walker.toOwnedSlice();
         defer alloc.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
+        // FXC-3646: a character drawn as `?` takes its marks with it.
+        if (cols == 1) try std.testing.expect(std.mem.find(u8, actual, "?\u{301}") == null);
     }
 }
 
