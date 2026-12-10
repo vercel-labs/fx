@@ -3188,8 +3188,9 @@ noinline fn writeGitLines(r: *Records, name: []const u8, text: ?[]const u8, max_
     }
 }
 
-/// The settings under `home`, the home the snapshot took on the terminal's thread: the job's thread reads no
-/// environment.
+/// The settings under `home`, the home the snapshot took on the terminal's thread, so the job's thread does not
+/// look up `HOME`. The `FX_*` overrides it lists come from `io_mod.getenv`, which reads the environment fx started
+/// with; fx sets that before any thread starts, and no thread changes it.
 fn writeSettings(r: *Records, home: ?[]const u8, workspace_root: []const u8) !void {
     var paths = config_runtime.discoverPathsFromHome(r.arena, home, workspace_root) catch |err| {
         return r.writeRecord("settings", .{ .@"error" = @errorName(err) });
@@ -9780,8 +9781,17 @@ test "a partial trace is stale only between 1970 and the cutoff, for any time th
     try std.testing.expect(partialTraceIsStale(std.math.maxInt(i64), std.math.maxInt(i64)));
 }
 
-fn writeTraceInTask(alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) anyerror!WrittenTrace {
-    return writeTraceIn(alloc, dir, contents);
+/// Waits for the test's cancel, then writes the trace with the cancel still pending, as a job's write that
+/// shutdown cancelled before it began (R7.3).
+fn writeTraceInTask(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) anyerror!WrittenTrace {
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            return writeTraceIn(alloc, dir, contents);
+        },
+    };
+    unreachable; // nothing sets `never_set`
 }
 
 test "a trace write that shutdown cancels before it starts writes no partial trace" {
@@ -9793,8 +9803,8 @@ test "a trace write that shutdown cancels before it starts writes no partial tra
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
 
-    var task = try io.concurrent(writeTraceInTask, .{ alloc, dir, "{\"type\":\"end\",\"records\":0}\n" });
-    // A task that has not started yet meets the cancel at its first wait: the scan for stale partial traces.
+    var task = try io.concurrent(writeTraceInTask, .{ io, alloc, dir, "{\"type\":\"end\",\"records\":0}\n" });
+    // The write begins with the cancel pending and meets it at its first wait: the scan for stale partial traces.
     if (task.cancel(io)) |written| {
         var left = written;
         discardTrace(&left);

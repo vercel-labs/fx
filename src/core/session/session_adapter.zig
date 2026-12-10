@@ -49,6 +49,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const write_test_controls = @import("write_test_controls.zig");
 const cancel_marker = @import("cancel_marker.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
 const recovery_rules = @import("../recovery/recovery.zig");
@@ -436,8 +437,7 @@ pub const Store = struct {
                 report.kept += 1;
                 continue;
             };
-            const changed_ms: i64 = @intCast(@divFloor(stat.mtime.toNanoseconds(), std.time.ns_per_ms));
-            if (now_ms - changed_ms < orphan_min_age_ms) {
+            if (io_mod.fileAgeMs(now_ms, stat.mtime) < orphan_min_age_ms) {
                 debug_trace.logf("session", "event=sessions_v2_orphan_files_young session={s} root={s}", .{ entry.name, root_name });
                 continue;
             }
@@ -22290,6 +22290,26 @@ test "doctor --fix told to halt removes no side folder after the halt, and one t
     defer stopped.deinit(alloc);
     try testing.expectEqual(@as(usize, 1), stopped.removed);
     try testing.expectError(error.FileNotFound, t.tmp.dir.access(io, files_orphan, .{}));
+}
+
+test "doctor takes a side folder's far time without a panic: one far past is old, one far future is young (R3.1)" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var home = try testing_tmpfs.TmpfsDir.make(alloc, io, "fx-doctor-mtime");
+    defer home.deinit(alloc, io);
+    const far_past = ".fx/" ++ files_dir_name ++ "/FarPast00001";
+    const far_future = ".fx/" ++ files_dir_name ++ "/FarFuture001";
+    for ([_][]const u8{ ".fx", ".fx/" ++ files_dir_name, far_past, far_future }) |dir| try home.dir.createDir(io, dir, .fromMode(0o700));
+    try home.setTimes(io, far_past, testing_tmpfs.far_past_ns);
+    try home.setTimes(io, far_future, testing_tmpfs.far_future_ns);
+    var store = try Store.open(alloc, home.path);
+    defer store.deinit(alloc);
+
+    var report = try doctorWith(&store, alloc, .{ .limit = 64, .now_ms = io_mod.milliTimestamp(), .orphans = .remove, .blobs = .exists });
+    defer report.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), report.removed);
+    try testing.expectError(error.FileNotFound, home.dir.access(io, far_past, .{}));
+    try home.dir.access(io, far_future, .{});
 }
 
 test "doctor counts sessions an older fx saved and names each that can't be converted with what recover copies (D73)" {
