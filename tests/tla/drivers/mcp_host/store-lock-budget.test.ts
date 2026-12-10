@@ -121,29 +121,46 @@ function start(s: Scene, label: string, args = ["mcp", "list", "--json"]): Proc 
  * lock; other children, such as `security`'s Keychain check, go untouched.
  * Resolves `first` with the first slowed call's pid and its fx parent.
  */
-/** How slowReads finds and tells apart the Keychain calls; a test can give its own. */
-interface CallProbes { children(pid: number): number[]; executable(pid: number): string | null; argv(pid: number): string }
+/**
+ * How slowReads and stopInKeychainCall find and tell apart the Keychain
+ * calls, and read a call's state once its stop lands or misses; a test can
+ * give its own.
+ */
+interface CallProbes { children(pid: number): number[]; executable(pid: number): string | null; argv(pid: number): string; stateAfterStop?(pid: number): string }
 const osProbes: CallProbes = {
   children,
   executable,
   argv: (pid) => answered(spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -ww -o args= -p ${pid}`).stdout,
+  stateAfterStop: (pid) => waitForStop(pid),
 };
 
-/// Stops `pid` with SIGSTOP and holds it in s.paused until it is let go
-/// after `ms`. A call that already ended is not held: its pid is not ours to
-/// SIGKILL in cleanup, since it can be reused. That is a call whose SIGSTOP
-/// fails, and also a zombie, which takes a SIGSTOP but stays a zombie. A
-/// call that runs on and is not stopped yet is still ours, so it is held.
-/// `stateAfterStop` reads the call's `ps` state once the stop lands or
-/// misses. Returns whether it is held.
-function holdStopped(s: Scene, pid: number, ms: number, stateAfterStop: (pid: number) => string = waitForStop): boolean {
+/// Stops `pid` with SIGSTOP and holds it in s.paused. A call that already
+/// ended is not held: its pid is not ours to SIGKILL in cleanup, since it
+/// can be reused. That is a call whose SIGSTOP fails, and also a zombie,
+/// which takes a SIGSTOP but stays a zombie. A call that runs on and is not
+/// stopped yet is still ours, so it is held. The pid joins s.paused as soon
+/// as the SIGSTOP goes through, so cleanup ends it also when
+/// `stateAfterStop`, which reads its `ps` state once the stop lands or
+/// misses, throws. Returns whether it is held.
+function stopHeld(s: Scene, pid: number, stateAfterStop: (pid: number) => string = waitForStop): boolean {
   try {
     process.kill(pid, "SIGSTOP");
   } catch {
     return false;
   }
-  if (stopLanded(stateAfterStop(pid)) === "missed") return false;
   s.paused.add(pid);
+  if (stopLanded(stateAfterStop(pid)) === "missed") {
+    s.paused.delete(pid);
+    return false;
+  }
+  return true;
+}
+
+/// stopHeld, and lets the call go after `ms`. Returns whether it is held.
+function holdStopped(s: Scene, pid: number, ms: number, stateAfterStop: (pid: number) => string = waitForStop): boolean {
+  if (!stopHeld(s, pid, stateAfterStop)) return false;
+  // The SIGCONT's empty catch: the call can be gone by then, as when the
+  // cleanup killed it first, and there is nothing left to continue.
   s.timers.push(setTimeout(() => { try { process.kill(pid, "SIGCONT"); } catch {} s.paused.delete(pid); }, ms));
   return true;
 }
@@ -161,13 +178,11 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
   first.catch(() => {});
   const halt = () => { stopped = true; };
   s.halts.push(halt);
-  // Each call this loop stops joins s.paused at once, so cleanup ends it on
-  // every path, also when a later step here throws, such as a ps that did
-  // not answer.
-  const stop = (pid: number) => {
-    process.kill(pid, "SIGSTOP");
-    s.paused.add(pid);
-  };
+  // Each call this loop stops is held by stopHeld's rule: it joins s.paused
+  // at once, so cleanup ends it on every path, also when a later step here
+  // throws, such as a ps that did not answer; and a call that ended, a
+  // zombie or one that is gone, is not held.
+  const stop = (pid: number) => stopHeld(s, pid, probes.stateAfterStop ?? waitForStop);
   const letGo = (pid: number) => {
     try { process.kill(pid, "SIGCONT"); } catch {}
     s.paused.delete(pid);
@@ -185,7 +200,7 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
             if (exe !== "/usr/bin/osascript") continue;
             if (only) {
               // Stopped before it reads its stdin, then told apart by its argv.
-              try { stop(pid); } catch { continue; }
+              if (!stop(pid)) continue;
               if (!probes.argv(pid).includes(` ${only} `)) {
                 letGo(pid);
                 continue;
@@ -194,7 +209,7 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
             const n = calls++;
             const ms = pauseFor(n);
             if (ms > 0) {
-              if (!only) try { stop(pid); } catch { continue; }
+              if (!only && !stop(pid)) continue;
               s.timers.push(setTimeout(() => letGo(pid), ms));
             } else if (only) letGo(pid);
             if (n === 0) resolveFirst({ pid, parent: p.child.pid });
@@ -280,21 +295,24 @@ function waitForStop(pid: number): string {
  * otherwise throws the reason; such a run never reaches TLC. Returns the
  * child's pid.
  */
-async function stopInKeychainCall(s: Scene, p: Proc, opts: { pauseMs: number; freeze?: boolean }): Promise<number> {
+async function stopInKeychainCall(s: Scene, p: Proc, opts: { pauseMs: number; freeze?: boolean }, probes: CallProbes = osProbes): Promise<number> {
   const passed = new Set<number>();
   const deadline = Date.now() + 10_000;
+  const stateAfterStop = probes.stateAfterStop ?? waitForStop;
   while (Date.now() < deadline) {
-    for (const pid of children(p.child.pid)) {
+    for (const pid of probes.children(p.child.pid)) {
       if (passed.has(pid)) continue;
-      const exe = executable(pid);
+      const exe = probes.executable(pid);
       // Forked but not yet exec'd: still fx; look again next time.
       if (exe === null || exe === binary || exe.endsWith("/fx")) continue;
       passed.add(pid);
       if (exe !== "/usr/bin/osascript") continue;
-      holdStopped(s, pid, opts.pauseMs);
+      // A call that ended before its stop holds nothing, so fx is not frozen
+      // after it: fx could be letting the lock go.
+      if (!holdStopped(s, pid, opts.pauseMs, stateAfterStop)) throw new Error(`${p.label} was not stopped inside its Keychain call: the call ended before its stop`);
       if (opts.freeze) try { process.kill(p.child.pid, "SIGSTOP"); } catch {}
-      const state = waitForStop(opts.freeze ? p.child.pid : pid);
-      const reason = notInKeychainCall(state, children(p.child.pid).includes(pid));
+      const state = stateAfterStop(opts.freeze ? p.child.pid : pid);
+      const reason = notInKeychainCall(state, probes.children(p.child.pid).includes(pid));
       if (reason) throw new Error(`${p.label} was not stopped inside its Keychain call: ${reason}`);
       return pid;
     }
@@ -875,6 +893,99 @@ test("a Keychain call that runs on and is not stopped yet is still held", async 
   }
   await call.exited;
   expect(call.signalCode).toBe("SIGKILL");
+});
+
+test("a Keychain call whose state cannot be read after its stop stays held, and the cleanup ends it", async () => {
+  // The deep review of #5181, BLOCKING 1: holdStopped added the pid to
+  // s.paused only after it read the state, so a ps that did not answer left
+  // the call stopped and out of reach of the cleanup.
+  const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
+  openScenes.add(s);
+  const call = Bun.spawn(["sleep", "30"]);
+  const failed = new Error(`ps -o stat= -p ${call.pid} did not answer: ETIMEDOUT`);
+  let held = false;
+  try {
+    expect(() => holdStopped(s, call.pid, 60_000, () => { throw failed; })).toThrow(failed);
+    held = s.paused.has(call.pid);
+    expect(held).toBe(true);
+    // The call is stopped, so only the cleanup can end it.
+    expect(waitForStop(call.pid)).toStartWith("T");
+  } finally {
+    cleanupOpenScenes();
+    // Our own sleep, when the test failed before the cleanup could hold it.
+    if (!held) call.kill("SIGKILL");
+  }
+  await call.exited;
+  expect(call.signalCode).toBe("SIGKILL");
+});
+
+test("a Keychain call that slowReads stops after it ended is not held for the cleanup", async () => {
+  // The deep review of #5181, FOLLOW-UP 2: slowReads' own stop held every
+  // call whose SIGSTOP went through, also a zombie, whose pid its parent can
+  // reap and the system reuse before the cleanup's SIGKILL. It now holds by
+  // holdStopped's rule. The probe reads each call as a zombie.
+  for (const only of [undefined, "load"] as const) {
+    const fxStandIn = Bun.spawn(["sleep", "30"]);
+    const call = Bun.spawn(["sleep", "30"]);
+    const s = { procs: [{ child: fxStandIn }], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
+    openScenes.add(s);
+    let looks = 0;
+    let wasHeld = false;
+    const looked = Promise.withResolvers<void>();
+    let ended: Promise<void> | undefined;
+    try {
+      const slow = slowReads(s, () => 60_000, only, {
+        children: (pid) => {
+          wasHeld ||= s.paused.has(call.pid);
+          looks += 1;
+          if (looks === 5) looked.resolve();
+          return pid === fxStandIn.pid ? [call.pid] : [];
+        },
+        executable: () => "/usr/bin/osascript",
+        argv: () => "osascript -l JavaScript - load ",
+        stateAfterStop: () => "Z",
+      });
+      ended = slow.ended;
+      await looked.promise;
+      expect(wasHeld || s.paused.has(call.pid), `only=${only}`).toBe(false);
+      slow.stop();
+    } finally {
+      cleanup(s);
+      // Our own sleeps: the probe's zombie is a stopped sleep in truth.
+      call.kill("SIGKILL");
+      fxStandIn.kill("SIGKILL");
+    }
+    await ended;
+    await Promise.all([call.exited, fxStandIn.exited]);
+  }
+});
+
+test("stopInKeychainCall fails, and does not freeze fx, when the call ended before its stop", async () => {
+  // The deep review of #5181, FOLLOW-UP 1: stopInKeychainCall did not look
+  // at what holdStopped returned, so with `freeze` it stopped fx after a
+  // call that had already ended, and fx's listing of the zombie made the run
+  // look stopped inside its call. The probes read the call as a zombie.
+  const fxStandIn = Bun.spawn(["sleep", "30"]);
+  const call = Bun.spawn(["sleep", "30"]);
+  const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
+  openScenes.add(s);
+  const holder = { label: "holder", child: fxStandIn } as unknown as Proc;
+  try {
+    const stopped = stopInKeychainCall(s, holder, { pauseMs: 60_000, freeze: true }, {
+      children: (pid) => (pid === fxStandIn.pid ? [call.pid] : []),
+      executable: () => "/usr/bin/osascript",
+      argv: () => "osascript -l JavaScript - load ",
+      stateAfterStop: (pid) => (pid === call.pid ? "Z" : waitForStop(pid)),
+    });
+    expect(await stopped.then(() => null, (error: Error) => error.message)).toBe("holder was not stopped inside its Keychain call: the call ended before its stop");
+    expect(s.paused.size).toBe(0);
+    expect(processState(fxStandIn.pid)).not.toStartWith("T");
+  } finally {
+    cleanupOpenScenes();
+    call.kill("SIGKILL");
+    fxStandIn.kill("SIGKILL");
+  }
+  await Promise.all([call.exited, fxStandIn.exited]);
 });
 
 test("a loop failure seen only through stop() is not also an unhandled rejection", async () => {
