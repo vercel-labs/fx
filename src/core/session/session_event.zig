@@ -292,6 +292,10 @@ pub const ConversationInterruption = struct {
     /// (D102).
     cancelled_wait_call_id: ?[]const u8 = null,
     cancelled_wait_subagents: ?[]const u8 = null,
+    /// What the turn's "Cancelled" line asked. The piece never holds it: a
+    /// v2 session saves `none` as a `cancel_question` item right before the
+    /// piece, which older fx versions skip.
+    cancel_question: types.CancelQuestion = .ask,
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationInterruption {
         const Wire = struct {
@@ -831,6 +835,7 @@ pub fn appendHistoryTurnConversationEvents(
                 .cancelled_command_call_id = cancelledCommandWithoutOutput(entry),
                 .cancelled_wait_call_id = cancelledWaitCall(entry),
                 .cancelled_wait_subagents = if (entry.cancelled_wait) |wait| wait.waited_for else null,
+                .cancel_question = entry.cancel_question,
             } });
         },
         .compacted_summary => return error.ConversationCheckpointRequiresSequence,

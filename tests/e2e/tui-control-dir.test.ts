@@ -1115,7 +1115,9 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
     test(
       "with no control dir the upgrade relaunch is unchanged",
       async () => {
-        root = mkdtempSync(join(tmpdir(), "fx-control-dir-n-"));
+        // fx relaunches itself by its resolved path, and macOS's temp folder
+        // is a symlink into /private, so the install path is resolved first.
+        root = realpathSync(mkdtempSync(join(tmpdir(), "fx-control-dir-n-")));
         const home = join(root, "home");
         const workspace = join(root, "ws");
         const stderrPath = join(root, "stderr.log");

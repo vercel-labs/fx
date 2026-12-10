@@ -260,6 +260,15 @@ class PollProcessGoneTests(unittest.TestCase):
     def test_this_process_is_not_gone(self) -> None:
         self.assertFalse(poll_process_gone(os.getpid(), deadline_s=0.2))
 
+    def test_a_process_that_its_reaper_takes_is_gone(self) -> None:
+        # FXC-3651: /proc shows a zombie as dead ("X") while its reaper takes
+        # it, and running() took that for a process that still ran.
+        from unittest import mock
+
+        for state in ("X", "x"):
+            with self.subTest(state=state), mock.patch.object(os, "kill"), mock.patch.object(process_state, "process_state", return_value=state):
+                self.assertFalse(process_state.running(12345))
+
 
 class ProcessStateWithoutProcTests(unittest.TestCase):
     # CI runs on Linux, where /proc/self/stat is there: these run the `ps`

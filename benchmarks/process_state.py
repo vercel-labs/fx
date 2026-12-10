@@ -11,6 +11,10 @@ import subprocess
 # How long `ps` may take to print one state (RULES.md R2.3).
 PS_TIMEOUT_SECONDS = 10
 
+# The states of a process that has exited: a zombie, and a dead one that
+# its reaper takes (running()).
+STOPPED_STATES = ("Z", "X", "x")
+
 
 def process_state(pid: int) -> str | None:
     """The state letter of `pid`, such as "S", "R" or "Z", from
@@ -40,16 +44,18 @@ def running(pid: int) -> bool:
     child stays a zombie until whoever reaps orphans waits for it. Under a
     subreaper that reaps late, such as a container's init or a tool that
     runs the tests, a stopped process can stay one until the test command
-    ends. A zombie is stopped. A process whose state cannot be read, such
-    as a pid that /proc hides or one that `ps` prints nothing for, is asked
-    once more: only one that is gone by then, reaped since the first check,
-    is stopped."""
+    ends. A zombie is stopped, and so is a dead one: /proc shows a zombie
+    as "X" (or "x" on older kernels) while its reaper takes it, so a check
+    right after one that saw "Z" can see "X" (FXC-3651). A process whose
+    state cannot be read, such as a pid that /proc hides or one that `ps`
+    prints nothing for, is asked once more: only one that is gone by then,
+    reaped since the first check, is stopped."""
     if not exists(pid):
         return False
     state = process_state(pid)
     if state is None:
         return exists(pid)
-    return state != "Z"
+    return state not in STOPPED_STATES
 
 
 def exists(pid: int) -> bool:
