@@ -28,7 +28,7 @@ case "$op" in
       exit 143
     fi
     if [ -n "$cwd" ] && [ -d "$cwd" ]; then
-      cd "$cwd" 2>/dev/null || true
+      CDPATH='' cd -- "$cwd" 2>/dev/null || true
     fi
     uptime_s=""
     boot_id=""
