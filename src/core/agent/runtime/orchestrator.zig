@@ -2394,6 +2394,7 @@ fn repair_builtin_tool_calls(
     attempt_eligible: bool,
     model: []const u8,
     trace_ctx: debug_trace.TraceContext,
+    decode_ctx: tool_dispatch.DispatchContext,
     source: []const ToolCall,
 ) Allocator.Error![]const ToolCall {
     if (!attempt_eligible) return source;
@@ -2402,7 +2403,7 @@ fn repair_builtin_tool_calls(
         if (call.argument_integrity != .valid) continue;
         const tool = registry.lookup(call.name) orelse continue;
         if (!tool_input_repair.checksTool(tool.executor_kind)) continue;
-        const outcome = try tool_input_repair.validateThenRepair(alloc, tool.model_schema, tool.input_rules, call.arguments_json);
+        const outcome = try tool_input_repair.validateThenRepair(alloc, tool.*, decode_ctx, call.arguments_json);
         switch (outcome) {
             .valid => {},
             .invalid => debug_trace.eventfDynamic("tool", "tool_input_invalid", trace_ctx, "model={s} tool={s}", .{ model, call.name }),
@@ -3414,6 +3415,16 @@ fn testInferRunAction(object: std.json.ObjectMap) ?[]const u8 {
     return "run";
 }
 
+/// The probe tool's own check: a string path, and an integer limit if any.
+fn testProbeAccepts(_: ?*const anyopaque, scratch: Allocator, arguments_json: []const u8) Allocator.Error!bool {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, scratch, arguments_json, .{}) catch return false;
+    if (value != .object) return false;
+    const path = value.object.get("path") orelse return false;
+    if (path != .string) return false;
+    if (value.object.get("limit")) |limit| if (limit != .integer) return false;
+    return true;
+}
+
 test "intake repairs only a built-in call that fails its check, before it is stored" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -3429,6 +3440,7 @@ test "intake repairs only a built-in call that fails its check, before it is sto
             .required = &.{"path"},
             .additional_properties = false,
         }) },
+        .input_rules = .{ .accepts_fn = testProbeAccepts },
         .decode = undefined,
         .call = undefined,
         .reads_only_fn = undefined,
@@ -3445,12 +3457,12 @@ test "intake repairs only a built-in call that fails its check, before it is sto
         .{ .id = "mcp", .name = "mcp_probe", .arguments_json = "{\"path\":\"a\",\"limit\":null}" },
         .{ .id = "unknown", .name = "other", .arguments_json = "{\"limit\":null}" },
     };
-    const result = try repair_builtin_tool_calls(arena, registry, true, "test-model", .{}, &calls);
+    const result = try repair_builtin_tool_calls(arena, registry, true, "test-model", .{}, .{ .allocator = arena }, &calls);
     try std.testing.expectEqualStrings("{\"path\":\"a.md\",\"limit\":3}", result[1].arguments_json);
     for ([_]usize{ 0, 2, 3, 4 }) |index| {
         try std.testing.expectEqual(calls[index].arguments_json.ptr, result[index].arguments_json.ptr);
     }
-    const ineligible = try repair_builtin_tool_calls(arena, registry, false, "test-model", .{}, &calls);
+    const ineligible = try repair_builtin_tool_calls(arena, registry, false, "test-model", .{}, .{ .allocator = arena }, &calls);
     try std.testing.expectEqual(calls[0..].ptr, ineligible.ptr);
 }
 
@@ -12221,6 +12233,7 @@ fn processQueuedPromptLoop(
                     request_unwrap,
                     gateway_model,
                     step_ctx,
+                    .{ .allocator = arena, .workspace_root = config.workspace_root, .access_scope = config.access_scope },
                     completion.tool_calls,
                 );
             }
