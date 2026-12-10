@@ -51,7 +51,8 @@ pub fn detectTheme(
 
 /// The terminal's mode that its environment gives when no probe answers:
 /// `COLORFGBG`'s, or null. Startup takes it after its probe (`detectTheme`),
-/// and a switch out of a pinned theme before the terminal answers
+/// and a switch out of a pinned theme when the terminal answers neither its
+/// background query nor with a color-scheme report
 /// (`app_render_runtime.zig` `watchTerminalMode`).
 pub fn environmentMode() ?bool {
     return terminal_env.colorFgBgLightFromEnv();

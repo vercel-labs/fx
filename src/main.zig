@@ -4200,8 +4200,10 @@ const App = struct {
 
     /// The theme monitor decides on a report, a deadline, or a query by
     /// whether the terminal holds fx's background, so it reads the committed
-    /// shadow first (`tests/tla/theme/TerminalColors.tla` Observe).
-    fn noteOwnBackground(self: *App) void {
+    /// shadow first (`tests/tla/theme/TerminalColors.tla` Observe), and so
+    /// does a switch that writes its query at once
+    /// (`app_render_runtime.zig` `watchTerminalMode`).
+    pub fn noteOwnBackground(self: *App) void {
         const own_background = if (self.shell.shadow_vt) |shadow| shadow.default_background != null else false;
         self.terminal_input_runtime.terminal_theme_monitor.noteOwnBackground(own_background);
     }
