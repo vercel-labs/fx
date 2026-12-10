@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import { endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -1189,6 +1190,66 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         expect(scrollback).not.toContain("comes back when you reopen");
         expect(scrollback).not.toContain("had not started");
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/close on an instance with a running subagent stops the instance's worker before it waits for the subagent, so its queued prompt is never sent",
+    async () => {
+      // The subagent's command ignores SIGTERM, so the close waits for its thread for a while. The instance's own
+      // command ends just after /close begins, and its turn would then go on to the queued prompt unless the close
+      // stopped the instance's worker first (R3.8).
+      const markers = mkdtempSync(join(tmpdir(), "fx-host-close-race-"));
+      const marker = join(markers, "release");
+      let instanceWaits = false;
+      let subagentHolds = false;
+      let queuedSent = false;
+      const respond = (body: string) => {
+        const letter = letterOf(body);
+        if (letter === "C") {
+          queuedSent = true;
+          return answerByLetter(body);
+        }
+        if (letter === "S") {
+          if (body.includes("hold_s")) return answerByLetter(body);
+          subagentHolds = true;
+          return shellRun("hold_s", "trap '' TERM; sleep 3");
+        }
+        if (letter === "B") {
+          if (body.includes("wait_b")) return answerByLetter(body);
+          if (body.includes("sub_b")) {
+            instanceWaits = true;
+            return shellRun("wait_b", `while [ ! -f ${JSON.stringify(marker)} ]; do sleep 0.1; done`);
+          }
+          return call("sub_b", "subagent", { request: { action: "message", agent: "helper", message: "HOST_S hold the close" } });
+        }
+        return answerByLetter(body);
+      };
+      try {
+        await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access" } }, async ({ session }) => {
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B start the subagent");
+          expect(await waitForCondition(() => instanceWaits && subagentHolds, 15_000)).toBe(true);
+          session.sendLiteralImmediate("HOST_C behind the turn");
+          session.sendKeysImmediate(["Enter"]);
+          await session.waitForPane(
+            (pane) => pane.split("\n").some((line) => line.includes("HOST_C behind the turn") && line.trimStart().startsWith("┋")),
+            15_000,
+          );
+
+          await session.sendText("/close");
+          writeFileSync(marker, "go");
+          await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 queued prompt was not sent."), 20_000);
+          const scrollback = await session.captureFullScrollback();
+          expect(scrollback.split("1 queued prompt was not sent.").length - 1).toBe(1);
+          expect(queuedSent).toBe(false);
+        });
+      } finally {
+        rmSync(markers, { recursive: true, force: true });
+      }
     },
     TIMEOUT,
   );
