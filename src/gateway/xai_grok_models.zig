@@ -567,6 +567,7 @@ test "Grok catalog uses the subscription inventory when modality metadata is abs
         ,
     };
     for (cases) |modalities| {
+        errdefer std.debug.print("failed case: modalities {?s}\n", .{modalities});
         var catalog = try parseCatalog(alloc, subscription, modalities);
         defer model_catalog.freeModelCatalog(alloc, &catalog);
         try std.testing.expectEqual(@as(usize, 1), catalog.items.len);
@@ -586,6 +587,7 @@ test "Grok catalog rejects malformed subscription data without requiring modalit
         ,
     };
     for (cases) |subscription| {
+        errdefer std.debug.print("failed case: {s}\n", .{subscription});
         try expectCatalogParseError(error.InvalidGrokModelCatalog, subscription, modalities);
     }
     const valid_subscription =
@@ -606,6 +608,7 @@ test "Grok catalog rejects malformed subscription data without requiring modalit
         ,
     };
     for (malformed_modalities) |metadata| {
+        errdefer std.debug.print("failed case: {s}\n", .{metadata});
         var catalog = try parseCatalog(std.testing.allocator, valid_subscription, metadata);
         defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
         try std.testing.expectEqual(@as(usize, 1), catalog.items.len);

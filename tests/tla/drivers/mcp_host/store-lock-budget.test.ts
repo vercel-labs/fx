@@ -128,6 +128,25 @@ const osProbes: CallProbes = {
   argv: (pid) => answered(spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -ww -o args= -p ${pid}`).stdout,
 };
 
+/// Stops `pid` with SIGSTOP and holds it in s.paused until it is let go
+/// after `ms`. A call that already ended is not held: its pid is not ours to
+/// SIGKILL in cleanup, since it can be reused. That is a call whose SIGSTOP
+/// fails, and also a zombie, which takes a SIGSTOP but stays a zombie. A
+/// call that runs on and is not stopped yet is still ours, so it is held.
+/// `stateAfterStop` reads the call's `ps` state once the stop lands or
+/// misses. Returns whether it is held.
+function holdStopped(s: Scene, pid: number, ms: number, stateAfterStop: (pid: number) => string = waitForStop): boolean {
+  try {
+    process.kill(pid, "SIGSTOP");
+  } catch {
+    return false;
+  }
+  if (stopLanded(stateAfterStop(pid)) === "missed") return false;
+  s.paused.add(pid);
+  s.timers.push(setTimeout(() => { try { process.kill(pid, "SIGCONT"); } catch {} s.paused.delete(pid); }, ms));
+  return true;
+}
+
 function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "store", probes: CallProbes = osProbes) {
   const seen = new Set<number>();
   let calls = 0;
@@ -136,6 +155,9 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
   let resolveFirst: (v: { pid: number; parent: number }) => void = () => {};
   let rejectFirst: (error: unknown) => void = () => {};
   const first = new Promise<{ pid: number; parent: number }>((resolve, reject) => { resolveFirst = resolve; rejectFirst = reject; });
+  // A test that only calls stop() still sees a loop failure there; this
+  // keeps that failure from also being an unhandled rejection of `first`.
+  first.catch(() => {});
   const halt = () => { stopped = true; };
   s.halts.push(halt);
   // Each call this loop stops joins s.paused at once, so cleanup ends it on
@@ -267,9 +289,7 @@ async function stopInKeychainCall(s: Scene, p: Proc, opts: { pauseMs: number; fr
       if (exe === null || exe === binary || exe.endsWith("/fx")) continue;
       passed.add(pid);
       if (exe !== "/usr/bin/osascript") continue;
-      try { process.kill(pid, "SIGSTOP"); } catch {}
-      s.paused.add(pid);
-      s.timers.push(setTimeout(() => { try { process.kill(pid, "SIGCONT"); } catch {} s.paused.delete(pid); }, opts.pauseMs));
+      holdStopped(s, pid, opts.pauseMs);
       if (opts.freeze) try { process.kill(p.child.pid, "SIGSTOP"); } catch {}
       const state = waitForStop(opts.freeze ? p.child.pid : pid);
       const reason = notInKeychainCall(state, children(p.child.pid).includes(pid));
@@ -762,4 +782,123 @@ test("a Keychain call that the loop lets go at once leaves paused, and the loop 
   await ended;
   call.kill("SIGKILL");
   await call.exited;
+});
+
+test("a Keychain call that ended before its SIGSTOP is not held for the cleanup", async () => {
+  // The deep review of #5132: stopInKeychainCall held a call in s.paused also
+  // when its SIGSTOP failed, so cleanup would SIGKILL a pid that was gone.
+  const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
+  openScenes.add(s);
+  const gone = Bun.spawn(["true"]);
+  await gone.exited;
+  const call = Bun.spawn(["sleep", "30"]);
+  try {
+    expect(holdStopped(s, gone.pid, 1_000)).toBe(false);
+    expect(s.paused.has(gone.pid)).toBe(false);
+    expect(holdStopped(s, call.pid, 60_000)).toBe(true);
+    expect([...s.paused]).toEqual([call.pid]);
+    expect(processState(call.pid)).toStartWith("T");
+  } finally {
+    cleanupOpenScenes();
+  }
+  await call.exited;
+  expect(call.signalCode).toBe("SIGKILL");
+});
+
+test("a Keychain call that has ended but is not reaped yet is not held for the cleanup", async () => {
+  // The #5181 gate: a zombie takes a SIGSTOP, so it was held, and cleanup
+  // would SIGKILL its pid after its parent reaped it. The parent forks a
+  // child that ends at once, prints its pid, and never reaps it. (An sh that
+  // does `true &` and then `exec sleep` can reap the child before the exec,
+  // and a macOS runner's python3 can be a stub that prints nothing; perl is
+  // on every runner.)
+  const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
+  openScenes.add(s);
+  const parent = Bun.spawn(["perl", "-MPOSIX", "-e", "$| = 1; my $pid = fork() // die; POSIX::_exit(0) if $pid == 0; print \"$pid\\n\"; POSIX::pause();"], { stdout: "pipe" });
+  const call = Bun.spawn(["sleep", "30"]);
+  try {
+    const reader = parent.stdout.getReader();
+    let printed = "";
+    while (!printed.includes("\n")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      printed += new TextDecoder().decode(value);
+    }
+    reader.releaseLock();
+    const zombie = Number(printed.trim());
+    expect(Number.isInteger(zombie) && zombie > 0, `the zombie's parent printed ${JSON.stringify(printed)}`).toBe(true);
+    // waitForStop polls until the state is a stop or a miss. Here it is a
+    // miss: Z on Linux and on most Macs, and no process at all on CI's macOS
+    // runner, where the ended child does not stay a zombie that ps shows.
+    expect(stopLanded(waitForStop(zombie))).toBe("missed");
+    expect(holdStopped(s, zombie, 60_000)).toBe(false);
+    expect(s.paused.has(zombie)).toBe(false);
+    // The zombie case on every system: a call whose state after the stop is Z
+    // is not held, though its SIGSTOP went through.
+    expect(holdStopped(s, call.pid, 60_000, () => "Z")).toBe(false);
+    expect(s.paused.has(call.pid)).toBe(false);
+    process.kill(call.pid, "SIGCONT");
+    // A live call is still held and stopped, so the cleanup ends it.
+    expect(holdStopped(s, call.pid, 60_000)).toBe(true);
+    expect([...s.paused]).toEqual([call.pid]);
+  } finally {
+    cleanupOpenScenes();
+    parent.kill("SIGKILL");
+    // Our own sleep, also when it was not held because the test failed.
+    call.kill("SIGKILL");
+  }
+  await Promise.all([parent.exited, call.exited]);
+  expect(call.signalCode).toBe("SIGKILL");
+});
+
+test("a Keychain call that runs on and is not stopped yet is still held", async () => {
+  // The #5181 gate: only a call that ended is let go. A live call whose stop
+  // has not landed, as a traced one shows "t", is still ours, so it is held
+  // and the cleanup ends it.
+  const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
+  openScenes.add(s);
+  const call = Bun.spawn(["sleep", "30"]);
+  try {
+    for (const state of ["S", "R", "t"]) {
+      s.paused.clear();
+      expect(holdStopped(s, call.pid, 60_000, () => state)).toBe(true);
+      expect([...s.paused]).toEqual([call.pid]);
+    }
+  } finally {
+    cleanupOpenScenes();
+    // Our own sleep, also when it was not held because the test failed.
+    call.kill("SIGKILL");
+  }
+  await call.exited;
+  expect(call.signalCode).toBe("SIGKILL");
+});
+
+test("a loop failure seen only through stop() is not also an unhandled rejection", async () => {
+  // The deep review of #5132: a test that only calls stop() left `first`
+  // rejected with no handler, so the same failure was also an unhandled
+  // rejection.
+  const fxStandIn = Bun.spawn(["sleep", "30"]);
+  const call = Bun.spawn(["sleep", "30"]);
+  const s = { procs: [{ child: fxStandIn }], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
+  openScenes.add(s);
+  const failed = new Error(`ps -ww -o args= -p ${call.pid} did not answer: ETIMEDOUT`);
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const slow = slowReads(s, () => 1_000, "load", {
+      children: (pid) => (pid === fxStandIn.pid ? [call.pid] : []),
+      executable: () => "/usr/bin/osascript",
+      argv: () => { throw failed; },
+    });
+    await slow.ended;
+    expect(() => slow.stop()).toThrow(failed);
+    // An unhandled rejection is reported after the current turn ends.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    cleanupOpenScenes();
+  }
+  await Promise.all([call.exited, fxStandIn.exited]);
 });

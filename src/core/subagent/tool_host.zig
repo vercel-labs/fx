@@ -2265,18 +2265,47 @@ pub const Runtime = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const lines = (parent.pendingReportLines(a) catch |err| {
+        const log = (parent.pendingReportLines(a) catch |err| {
             debug_trace.eventf("mailbox", "resume_reports_failed", .{}, "session={s} err={s}", .{ parent.id(), @errorName(err) });
+            // The reports stay owed in the log; the user hears that none came.
+            if (err == error.InvalidSessionFormat) tellReportsUnread(parent);
             return;
         }) orelse return;
-        const pending = reports.pendingReports(a, lines) catch |err| {
+        const pending = reports.pendingReports(a, log.lines) catch |err| {
             debug_trace.eventf("mailbox", "resume_reports_failed", .{}, "session={s} err={s}", .{ parent.id(), @errorName(err) });
             return;
         };
+        keepReportsQuiet(parent, a, log);
         for (pending) |item| {
             debug_trace.eventf("mailbox", "report_resumed", .{}, "session={s} child={s} work_id={s} outcome={s}", .{ parent.id(), item.child_id, item.work_id, @tagName(item.outcome) });
             self.postReport(.{ .child_id = item.child_id, .work_id = item.work_id, .outcome = item.outcome, .failure = item.failure, .report_owed = true, .end = item.end });
         }
+    }
+
+    /// Tells the user, through the session store's notice, that a damaged
+    /// line in the session's log hides its subagents' report lines, so this
+    /// open delivered none of them. A host with no notice only traces it.
+    fn tellReportsUnread(parent: *session_adapter.Session) void {
+        const notice = parent.store.notice orelse {
+            debug_trace.logf("subagent", "reports unread notice not shown session={s}: the host shows no session notices", .{parent.id()});
+            return;
+        };
+        notice.emit(notice.context, reports_unread_notice);
+    }
+
+    /// Keeps the last place in the report lines where no work this fx
+    /// started is open and no report is owed, so the next open reads them
+    /// from there (D115). A cache: a failure only costs the next open a
+    /// longer read.
+    fn keepReportsQuiet(parent: *session_adapter.Session, a: Allocator, log: session_adapter.ReportLog) void {
+        const point = (reports.lastQuietPoint(a, log.lines) catch return) orelse return;
+        const from = switch (point) {
+            .before => |index| log.at[index],
+            .after_last => log.after[log.lines.len - 1] orelse return,
+        };
+        parent.keepReportsFrom(from) catch |err| {
+            debug_trace.logf("mailbox", "event=reports_from_not_kept session={s} err={s}", .{ parent.id(), @errorName(err) });
+        };
     }
 
     /// Tells the user of the children the registry's first load left out
@@ -6723,6 +6752,65 @@ test "an open tells the user once of a child whose saved lines fx can't read, wa
     defer registry.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), registry.children.len);
     try std.testing.expectEqualStrings("writer", registry.children[0].agentName().?);
+}
+
+test "an open whose report lines a damaged line hides posts no report and tells the user once" {
+    const alloc = std.testing.allocator;
+    const digest = "abababababababababababababababababababababababababababababababab";
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    try parent.parent.appendChildLines(&.{
+        .{ .spawned = .{ .child = "1786460757753-reviewer", .work_id = "w1", .data = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ digest ++ "\",\"report\":\"final\"}" } },
+        .{ .finished = .{ .child = "1786460757753-reviewer", .work_id = "w1", .outcome = .ok, .data = "{\"report\":true}" } },
+    });
+    // The compaction's snapshot lets the next open skip the damaged line
+    // behind it (D37).
+    try parent.parent.commitCompaction(.{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+    const id = try alloc.dupe(u8, parent.parent.id());
+    defer alloc.free(id);
+    parent.parent.close();
+    {
+        const io = io_mod.getIo();
+        const path = try alloc.print(".fx/sessions/v2/{s}/log.jsonl", .{id});
+        defer alloc.free(path);
+        const bytes = try parent.tmp.dir.readFileAlloc(io, path, alloc, .limited(1 << 24));
+        defer alloc.free(bytes);
+        // The first turn's prompt, behind the snapshot.
+        const at = std.mem.find(u8, bytes, "\"text\":\"delegate\"") orelse return error.TestUnexpectedResult;
+        bytes[at + 9] ^= 0x01;
+        try parent.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+    }
+    parent.parent = try session_adapter.Session.resumeSession(alloc, &parent.store, .{ .id = id }, parent.home, .ask);
+
+    var children = child_state.V2Children.init(alloc, parent.parent, parent.home);
+    defer children.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try Runtime.create(alloc, &children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
+    defer runtime.deinit();
+    runtime.report_sink = .{ .context = &fixture, .post_fn = MailboxFixture.post };
+    const Told = struct {
+        texts: std.ArrayList([]u8) = .empty,
+        fn emit(context: ?*anyopaque, text: []const u8) void {
+            const told: *@This() = @ptrCast(@alignCast(context.?));
+            const copy = std.testing.allocator.dupe(u8, text) catch return;
+            told.texts.append(std.testing.allocator, copy) catch std.testing.allocator.free(copy);
+        }
+    };
+    var told: Told = .{};
+    defer {
+        for (told.texts.items) |text| alloc.free(text);
+        told.texts.deinit(alloc);
+    }
+    parent.store.notice = .{ .context = &told, .emit = Told.emit };
+    runtime.resumeReports(parent.parent);
+    try std.testing.expectEqual(@as(usize, 0), fixture.reportCount());
+    try std.testing.expectEqual(@as(usize, 1), told.texts.items.len);
+    try std.testing.expectEqualStrings(reports_unread_notice, told.texts.items[0]);
+    // Once per open.
+    runtime.resumeReports(parent.parent);
+    try std.testing.expectEqual(@as(usize, 1), told.texts.items.len);
 }
 
 test "an open that leaves out more children than its notice lines names the first ones and counts the rest in one line" {
@@ -12035,6 +12123,10 @@ fn startFailedReport(a: Allocator, cause: []const u8, messages: usize, held: boo
 /// A failed start's report when fx cannot build `startFailedReport`'s text: it
 /// names no cause and no count, and is true for any of them.
 const start_failed_report_fallback = "The subagent could not start the work you sent it. It never ran. Call status before you send it again.";
+
+/// What the user hears when a damaged line in the session's log hides its
+/// subagents' report lines (`Runtime.tellReportsUnread`).
+const reports_unread_notice = "fx can't read this session's subagent reports because a line of its log is damaged, so it delivered none of them. Run 'fx doctor sessions' to check the session.";
 
 /// The most lines an open tells the user of the children it left out
 /// (`Runtime.tellUnread`), so that a log with many of them does not fill the

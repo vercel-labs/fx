@@ -1142,5 +1142,213 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                         self.assertIn("is not the qualified", result.stderr)
 
 
+SIGN_FROM_RUN_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "sign-macos-arm64-from-run.yml"
+RELEASE_ARM64_COPIED_STEPS = (
+    "      - name: Require native arm64 host\n",
+    "      - name: Restore executable mode\n",
+    "      - name: Package stable release candidate\n",
+    "      - name: Upload stable release artifact\n",
+)
+SIGN_FROM_RUN_GUARD_STEP = "      - name: Confirm the run is a Release push run on main\n"
+SIGN_FROM_RUN_HASH_STEP = "      - name: Confirm the candidate is the expected binary\n"
+SIGN_FROM_RUN_CANDIDATE = '"$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'
+GOOD_RUN_FIELDS = (
+    ".github/workflows/release.yml",
+    "push",
+    "main",
+    "vercel-labs/fx",
+    "vercel-labs/fx",
+    "1da8221cafc4df7893d5afd78ede6b93f1413837",
+)
+
+
+def step_code(step: str) -> list[str]:
+    """The step's lines without whole-line comments or blank lines, so a
+    comment before the next step does not count as part of this one."""
+    return [line for line in step.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def step_script(step: str) -> str:
+    return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+
+class SignFromRunWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.release_job = workflow_job(release, "sign-macos-arm64")
+        self.workflow = SIGN_FROM_RUN_WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.job = workflow_job(self.workflow, "sign-macos-arm64")
+
+    def test_copied_steps_are_release_copies(self) -> None:
+        for name_line in RELEASE_ARM64_COPIED_STEPS:
+            with self.subTest(step=name_line.strip()):
+                self.assertEqual(
+                    step_code(workflow_step(self.release_job, name_line)),
+                    step_code(workflow_step(self.job, name_line)),
+                )
+        for line in (
+            "    runs-on: macos-15\n",
+            "    environment: apple-signing\n",
+            "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n",
+        ):
+            self.assertIn(line, self.release_job)
+            self.assertIn(line, self.job)
+
+    def test_signing_runs_release_publish_command_with_the_same_secrets(self) -> None:
+        name_line = "      - name: Sign and notarize stable release candidate\n"
+        release_step = step_code(workflow_step(self.release_job, name_line))
+        step = step_code(workflow_step(self.job, name_line))
+        command = f"scripts/sign-and-notarize-macos.sh {SIGN_FROM_RUN_CANDIDATE}"
+        self.assertIn("            " + command, release_step)
+        self.assertEqual(
+            ["        env:"]
+            + [line for line in release_step if "secrets.APPLE_" in line]
+            + ["        run: " + command],
+            step,
+        )
+
+    def test_runs_only_on_main_outside_the_release_queue(self) -> None:
+        self.assertTrue(has_line(self.workflow, "  workflow_dispatch:"))
+        self.assertNotIn("\n  push:", self.workflow)
+        self.assertTrue(has_line(self.job, "    if: github.ref == 'refs/heads/main'"))
+        self.assertTrue(has_line(self.workflow, "  group: sign-macos-arm64-from-run"))
+        self.assertNotIn("stable-release", self.workflow)
+        self.assertIn("python3 -m scripts.pgso report", self.release_job)
+        self.assertNotIn("scripts.pgso report", self.job)
+
+    def test_the_run_guard_comes_before_checkout_and_download(self) -> None:
+        guard = self.job.index(SIGN_FROM_RUN_GUARD_STEP)
+        self.assertEqual(-1, self.job.find("      - ", 0, guard))
+        self.assertLess(guard, self.job.index("actions/checkout@"))
+        self.assertLess(guard, self.job.index("actions/download-artifact@"))
+        step = workflow_step(self.job, SIGN_FROM_RUN_GUARD_STEP)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", step)
+        self.assertIn("RUN_ID: ${{ inputs.run_id }}", step)
+        self.assertIn("run-id: ${{ inputs.run_id }}", self.job)
+
+    def run_guard(self, fields: tuple[str, ...], run_id: str = "48386029908") -> subprocess.CompletedProcess[str]:
+        script = step_script(workflow_step(self.job, SIGN_FROM_RUN_GUARD_STEP))
+        with tempfile.TemporaryDirectory(prefix="fx-sign-from-run-") as tmp:
+            root = pathlib.Path(tmp)
+            calls = root / "gh-calls"
+            fake_gh = root / "bin/gh"
+            fake_gh.parent.mkdir()
+            # The fake answers the guard's jq query with the fields in order;
+            # the test of the query text below pins which fields it reads.
+            fake_gh.write_text(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GH_CALLS\"\nprintf '%s' \"$FAKE_RUN_FIELDS\"\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o755)
+            result = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", script],
+                cwd=root,
+                env=dict(
+                    os.environ,
+                    PATH=f"{fake_gh.parent}:{os.environ['PATH']}",
+                    GH_CALLS=str(calls),
+                    GH_TOKEN="token",
+                    FAKE_RUN_FIELDS="\n".join(fields),
+                    RUN_ID=run_id,
+                    REPOSITORY="vercel-labs/fx",
+                    EXPECTED_HEAD_SHA=GOOD_RUN_FIELDS[-1],
+                ),
+                capture_output=True,
+                text=True,
+            )
+            result.gh_calls = calls.read_text(encoding="utf-8") if calls.exists() else ""  # type: ignore[attr-defined]
+            return result
+
+    def test_the_run_guard_reads_each_field_it_checks(self) -> None:
+        step = workflow_step(self.job, SIGN_FROM_RUN_GUARD_STEP)
+        self.assertIn(
+            "[.path, .event, .head_branch, .repository.full_name, .head_repository.full_name, .head_sha]",
+            step,
+        )
+        self.assertIn('gh api "repos/$REPOSITORY/actions/runs/$RUN_ID"', step)
+        self.assertIn("REPOSITORY: ${{ github.repository }}", step)
+        self.assertIn("EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}", step)
+
+    def test_the_run_guard_accepts_only_a_release_push_run_on_main(self) -> None:
+        result = self.run_guard(GOOD_RUN_FIELDS)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("api repos/vercel-labs/fx/actions/runs/48386029908", result.gh_calls)  # type: ignore[attr-defined]
+        bad_values = (
+            ".github/workflows/ci.yml",
+            "pull_request",
+            "feature",
+            "someone/fx",
+            "someone/fx",
+            "0" * 40,
+        )
+        for index, bad in enumerate(bad_values):
+            fields = GOOD_RUN_FIELDS[:index] + (bad,) + GOOD_RUN_FIELDS[index + 1 :]
+            with self.subTest(field=index, value=bad):
+                result = self.run_guard(fields)
+                self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        result = self.run_guard(GOOD_RUN_FIELDS[:4] + ("",) + GOOD_RUN_FIELDS[5:])
+        self.assertEqual(1, result.returncode)
+
+    def test_the_run_guard_refuses_a_run_id_that_is_not_a_number(self) -> None:
+        for run_id in ("", "../../pulls/1", "48386029908/attempts/1"):
+            with self.subTest(run_id=run_id):
+                result = self.run_guard(GOOD_RUN_FIELDS, run_id=run_id)
+                self.assertEqual(1, result.returncode)
+                self.assertEqual("", result.gh_calls)  # type: ignore[attr-defined]
+
+    def test_the_maintainer_hash_decides_not_the_manifest(self) -> None:
+        step = workflow_step(self.job, SIGN_FROM_RUN_HASH_STEP)
+        self.assertIn("EXPECTED_SHA256: ${{ inputs.expected_sha256 }}", step)
+        self.assertNotIn("manifest", step)
+        self.assertLess(self.job.index(SIGN_FROM_RUN_HASH_STEP), self.job.index("scripts/sign-and-notarize-macos.sh"))
+        script = step_script(step)
+        expected = hashlib.sha256(b"qualified").hexdigest()
+        for shipped, given, expected_exit in (
+            (b"qualified", expected, 0),
+            (b"rebuilt", expected, 1),
+            (b"qualified", expected.upper(), 1),
+            (b"qualified", "", 1),
+        ):
+            with self.subTest(shipped=shipped, given=given):
+                with tempfile.TemporaryDirectory(prefix="fx-sign-from-run-") as tmp:
+                    root = pathlib.Path(tmp)
+                    candidate = root / "fx-pgso-aggregate/candidate/fx"
+                    candidate.parent.mkdir(parents=True)
+                    candidate.write_bytes(shipped)
+                    result = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", script],
+                        cwd=root,
+                        env=dict(os.environ, RUNNER_TEMP=str(root), EXPECTED_SHA256=given),
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(expected_exit, result.returncode, result.stdout + result.stderr)
+
+    def test_no_step_runs_the_downloaded_candidate(self) -> None:
+        code_lines = step_code(self.job)
+        code = "\n".join(code_lines)
+        self.assertNotIn("--version", code)
+        self.assertNotIn(" help", code)
+        self.assertNotIn("validate_only", "\n".join(step_code(self.workflow)))
+        self.assertNotIn('"$binary"', code)
+        self.assertNotIn("codesign --verify", code)
+        for line in code_lines:
+            code = line.strip().removeprefix("run: ")
+            with self.subTest(line=code):
+                self.assertFalse(code.startswith('"$RUNNER_TEMP/fx-pgso-aggregate'), code)
+                self.assertNotIn('$("$RUNNER_TEMP', code)
+
+    def test_the_signing_script_never_runs_the_binary(self) -> None:
+        # Join continued lines, so an argument on its own line stays part of
+        # the command that takes it.
+        script = SCRIPT_PATH.read_text(encoding="utf-8").replace("\\\n", " ")
+        uses = [line.strip() for line in script.splitlines() if "${binary_path}" in line]
+        self.assertTrue(uses)
+        for line in uses:
+            with self.subTest(line=line):
+                self.assertFalse(line.startswith('"${binary_path}"'), line)
+                self.assertFalse(line.startswith("${binary_path}"), line)
+
+
 if __name__ == "__main__":
     unittest.main()

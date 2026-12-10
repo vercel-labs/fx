@@ -372,6 +372,7 @@ test "non-object provider-owned arguments retain their Responses representation"
 
 test "non-object function arguments cannot enter a Responses request" {
     for ([_][]const u8{ "[]", "42", "null", "true", "\"text\"", "{]" }) |arguments| {
+        errdefer std.debug.print("failed case: {s}\n", .{arguments});
         const calls = [_]types.ToolCall{.{ .id = "call", .name = "read_file", .arguments_json = arguments }};
         const messages = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &calls }};
         var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -476,13 +477,15 @@ test "Responses images remain on their owning users across tools and later promp
 test "Responses preverified image input rejects ambiguous message ownership" {
     const images = [_]image_attachments.VerifiedSnapshot{.{ .bytes = @constCast("verified"), .media_type = "image/png" }};
     const attachment = types.ImageAttachment{ .path = @constCast("must-not-read"), .media_type = @constCast("image/png") };
-    const cases = [_][]const types.ChatMessage{
-        &.{},
-        &.{.{ .role = .assistant, .content = "not a user" }},
-        &.{ .{ .role = .user, .content = "first" }, .{ .role = .user, .content = "second" } },
-        &.{.{ .role = .user, .content = "mixed", .images = &.{attachment} }},
+    const cases = [_]struct { name: []const u8, messages: []const types.ChatMessage }{
+        .{ .name = "no messages", .messages = &.{} },
+        .{ .name = "an assistant message", .messages = &.{.{ .role = .assistant, .content = "not a user" }} },
+        .{ .name = "two user messages", .messages = &.{ .{ .role = .user, .content = "first" }, .{ .role = .user, .content = "second" } } },
+        .{ .name = "a user message with an image of its own", .messages = &.{.{ .role = .user, .content = "mixed", .images = &.{attachment} }} },
     };
-    for (cases) |messages| {
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const messages = case.messages;
         var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer out.deinit();
         try std.testing.expectError(error.InvalidVerifiedImagePlacement, ImageInputTest.write(std.testing.allocator, &out.writer, messages, &images));
@@ -1472,6 +1475,7 @@ const ToolRecordTest = struct {
 
 test "Responses absent final snapshot preserves completed stream evidence" {
     for ([_][]const u8{ "", ",\"output\":[]", ",\"output\":null" }) |snapshot| {
+        errdefer std.debug.print("failed case: {s}\n", .{snapshot});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(
@@ -1693,6 +1697,7 @@ test "Responses message replay rejects ambiguous or invalid spans" {
         ,
     };
     for (cases) |parts_json| {
+        errdefer std.debug.print("failed case: {s}\n", .{parts_json});
         var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer out.deinit();
         const messages = [_]types.ChatMessage{.{ .role = .assistant, .content = "a\n\nbc", .provider_replay = .{ .source = .{ .provider = .codex, .model = "fixture-model" }, .parts_json = parts_json } }};
@@ -1745,6 +1750,7 @@ test "Responses message replay binds item identity before text and across conten
         \\{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"changed","content":[]}}
         ,
     }) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = TextRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(
@@ -1843,6 +1849,7 @@ test "Responses reasoning replay rejects conflicting final evidence and invalid 
         "{\"id\":\"different\",\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}",
         "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"different\"}",
     }) |item| {
+        errdefer std.debug.print("failed case: {s}\n", .{item});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}}");
@@ -1856,6 +1863,7 @@ test "Responses reasoning replay rejects conflicting final evidence and invalid 
         "{\"id\":\"\",\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}",
         "{\"type\":\"reasoning\",\"encrypted_content\":42}",
     }) |item| {
+        errdefer std.debug.print("failed case: {s}\n", .{item});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         const event = try stream.alloc.print("{{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[{s}]}}}}", .{item});
@@ -1940,6 +1948,7 @@ test "Responses terminal failures retain provider diagnostics as outcomes" {
         "{\"type\":\"response.failed\",\"response\":{\"id\":\"resp_failed\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"temporarily unavailable\"}}}",
         "{\"type\":\"error\",\"code\":\"server_error\",\"message\":\"temporarily unavailable\"}",
     }) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(event);
@@ -2074,6 +2083,7 @@ test "Responses terminal metadata rejects contradictions before publishing final
         "{\"type\":\"response.failed\",\"response\":{\"status\":42}}",
         "{\"type\":\"response.done\",\"response\":{\"status\":\"in_progress\"}}",
     }) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = TextRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try std.testing.expectError(error.InvalidEvent, stream.apply(event));
@@ -2220,6 +2230,7 @@ test "Responses text finalization rejects contradictory content identity and fin
         "{\"type\":\"response.output_text.done\",\"text\":\"hello\",\"item_id\":\"b\"}",
         "{\"type\":\"response.refusal.done\",\"refusal\":\"hello\",\"item_id\":\"a\"}",
     }) |final_record| {
+        errdefer std.debug.print("failed case: {s}\n", .{final_record});
         var stream = TextRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         stream.capture_limit = 1;
@@ -2246,6 +2257,7 @@ test "Responses text finalization rejects malformed supplied correlation" {
         "{\"type\":\"response.output_text.done\",\"text\":7}",
         "{\"type\":\"response.content_part.done\",\"part\":null}",
     }) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = TextRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try std.testing.expectError(error.InvalidEvent, stream.apply(event));
@@ -2559,6 +2571,7 @@ test "Responses rejects malformed supplied output indexes without requiring omit
         "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0.0,\"delta\":\"{}\"}",
     };
     for (cases) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(ToolRecordTest.start);

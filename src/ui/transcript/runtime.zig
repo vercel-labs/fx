@@ -1380,11 +1380,8 @@ fn lifecycleTerminalLineAsking(
     return lifecycleLine(alloc, normalized);
 }
 
-/// Whether a turn's "Cancelled" line asks what fx can do differently. It
-/// asks when the cancel stopped fx's own work. A cancel that stopped a
-/// request fx was sending again, or that waited for the user, asks nothing:
-/// the request failed, and fx did nothing that the person can correct.
-pub const CancelQuestion = enum { ask, none };
+/// Whether a turn's "Cancelled" line asks what fx can do differently.
+pub const CancelQuestion = types.CancelQuestion;
 
 /// The turn's "Cancelled" line, as a resume shows it. The caller owns the
 /// returned line.
@@ -6945,7 +6942,8 @@ pub const TranscriptRuntime = struct {
             missing_detail_count,
             null,
         );
-        self.notebook.lifecycle_state.markTurnCancellationPresented(focused.id.turn_id);
+        self.notebook.lifecycle_state.markTurnCancellationPresented(focused.id.turn_id, true);
+        self.notebook.lifecycle_state.noteCancelShown(focused.id.turn_id);
         for (active, detail_starts.items) |entry, *detail_start| {
             entry.record.cancellation_presentation = .tool_status;
             self.commitToolDetailStart(
@@ -7511,7 +7509,7 @@ pub const TranscriptRuntime = struct {
         const append_turn_cancellation = shown_kind != .cancelled and
             self.notebook.lifecycle_state.needsTurnCancellationNoticeAfterTerminal(id);
         const turn_cancellation_line = if (append_turn_cancellation)
-            try lifecycleTerminalLine(alloc, .cancelled, "Cancelled")
+            try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", self.notebook.lifecycle_state.turnCancellationAsks(id.turn_id))
         else
             null;
         defer if (turn_cancellation_line) |value| alloc.free(value);
@@ -7557,6 +7555,7 @@ pub const TranscriptRuntime = struct {
             .replaced
         else
             .none;
+        if (shown_kind == .cancelled) self.notebook.lifecycle_state.noteCancelShown(id.turn_id);
         if (append_turn_cancellation) {
             self.notebook.lifecycle_state.markTurnCancellationNoticePresented(id.turn_id);
         }
@@ -7743,7 +7742,7 @@ pub const TranscriptRuntime = struct {
                 finished.turn_id,
             );
         const turn_cancellation_line = if (append_turn_cancellation)
-            try lifecycleTerminalLine(alloc, .cancelled, "Cancelled")
+            try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", self.notebook.lifecycle_state.turnCancellationAsks(finished.turn_id))
         else
             null;
         defer if (turn_cancellation_line) |value| alloc.free(value);
@@ -7777,6 +7776,9 @@ pub const TranscriptRuntime = struct {
                 finished.outcome,
                 fallback.was_provisional,
             ));
+        }
+        if (fallback_outcome == .cancelled and fallbacks.len > 0) {
+            self.notebook.lifecycle_state.noteCancelShown(finished.turn_id);
         }
         if (finished.outcome == .interrupted) {
             self.notebook.lifecycle_state.markTurnInterrupted(finished.turn_id);
@@ -11690,22 +11692,33 @@ pub const TranscriptRuntime = struct {
             accepted_semantic_progress_rows < scroll_facts.semantic_progress_rows;
     }
 
+    /// Whether a painted frame's view may be held at a floor: on the same
+    /// terminal geometry, outside the full transcript and a resize, whose
+    /// replay owns its own rows.
+    fn historyFloorApplies(self: *const TranscriptRuntime, target: TransitionTarget) bool {
+        return !self.fullTranscriptActive() and
+            target.body_disposition == .paint and
+            self.committed_frame_layout.terminal_cols == self.layout.cols and
+            self.committed_frame_layout.terminal_rows == self.layout.rows and
+            self.resize_history_row_delta == null;
+    }
+
+    /// The visual row a view that starts above the rows scrollback holds
+    /// must start at instead: from such a view a later scroll would write
+    /// its top rows to scrollback again (`tests/tla/flow_ledger/FlowLedger.tla`
+    /// ScrollbackOrdered).
+    fn viewHistoryFloor(self: *const TranscriptRuntime, target: TransitionTarget) ?u32 {
+        if (!self.historyFloorApplies(target)) return null;
+        return if (target.visual_offset < target.history_visual_offset) target.history_visual_offset else null;
+    }
+
     fn stableHistoryFloor(
         self: *const TranscriptRuntime,
         target: TransitionTarget,
         anchor: CommittedTranscriptAnchor,
         scroll_facts: TranscriptScrollFacts,
     ) ?u32 {
-        const stable_terminal_geometry =
-            self.committed_frame_layout.terminal_cols == self.layout.cols and
-            self.committed_frame_layout.terminal_rows == self.layout.rows;
-        if (self.fullTranscriptActive() or
-            target.body_disposition != .paint or
-            !stable_terminal_geometry or
-            self.resize_history_row_delta != null)
-        {
-            return null;
-        }
+        if (!self.historyFloorApplies(target)) return null;
         if (target.visual_offset < target.history_visual_offset) {
             return target.history_visual_offset;
         }
@@ -11947,6 +11960,25 @@ pub const TranscriptRuntime = struct {
                         );
                         target.usePreparedProjection(prepared);
                     }
+                }
+                // A receipt that does not move its view, such as one from a
+                // replay of rows owed behind the view, keeps the view where
+                // the source puts it, which can be above the rows the replay
+                // already wrote to scrollback.
+                if (self.viewHistoryFloor(target)) |history_floor| {
+                    try target.stagePreparedProjection(
+                        alloc,
+                        self.layout,
+                        prepared,
+                        projection_area,
+                        history_floor,
+                    );
+                    target.source_endpoint_visual_offset = history_floor;
+                    debug_trace.logf(
+                        "scroll",
+                        "transcript_recovery_hold_history_floor history_visual_offset={d} target_visual_offset={d}",
+                        .{ history_floor, scroll_facts.target_visual_offset },
+                    );
                 }
                 // A receipt can commit stable with rows it owed still unwritten:
                 // a source rewrite zeroed its debt before this frame
@@ -13672,6 +13704,30 @@ pub const TranscriptRuntime = struct {
 
     pub const cancelling_label = "Cancelling\u{2026}";
 
+    /// Says "Cancelled" for a cancel whose turn's running rows said
+    /// "Cancelling…", once the cancel is kept: on each row that still runs,
+    /// or, when each ended on its own first, on the turn's own line after
+    /// its rows, which the turn's end writes when it is still to come. A
+    /// turn that already shows its cancel gets nothing more
+    /// (`tests/tla/cancel_notice/CancelNotice.tla` ShownAfterEnd,
+    /// NoDoubleNotice, LineLast).
+    pub fn finishToolCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, turn_id: u64, question: CancelQuestion) !void {
+        if (try self.presentActiveToolCancellation(alloc)) return;
+        const state = &self.notebook.lifecycle_state;
+        if (state.cancelShown(turn_id)) return;
+        // A cancel that names no turn cannot tell whether the turn's end is
+        // still to come, so it writes no line rather than one above the
+        // turn's later rows (`tests/tla/cancel_notice/CancelNotice.tla`
+        // LineLast, race-unknown-turn.cfg).
+        if (turn_id == 0) return;
+        if (state.shouldApplyTurnFinished(turn_id)) {
+            state.markTurnCancellationPresented(turn_id, question == .ask);
+            return;
+        }
+        try self.writeTurnCancellation(alloc, metrics, true, question);
+        state.noteCancelShown(turn_id);
+    }
+
     pub fn writeTurnCancellation(
         self: *TranscriptRuntime,
         alloc: Allocator,
@@ -13743,29 +13799,12 @@ pub const TranscriptRuntime = struct {
         };
     }
 
-    pub fn appendReplaceableSemanticNotice(
-        self: *TranscriptRuntime,
-        alloc: Allocator,
-        notice: types.SemanticNotice,
-    ) !u32 {
-        return transcript_store.appendReplaceableSemanticNoticeAtomic(self, alloc, notice);
-    }
-
     pub fn appendSemanticNotice(
         self: *TranscriptRuntime,
         alloc: Allocator,
         notice: types.SemanticNotice,
     ) !u32 {
         return transcript_store.appendSemanticNoticeAtomic(self, alloc, notice);
-    }
-
-    pub fn replaceSemanticNotice(
-        self: *TranscriptRuntime,
-        alloc: Allocator,
-        entry_id: u32,
-        notice: types.SemanticNotice,
-    ) !bool {
-        return transcript_store.replaceSemanticNoticeAtomic(self, alloc, entry_id, notice);
     }
 
     pub fn setCommandOutputRenderPolicy(self: *TranscriptRuntime, styles: Styles) void {
