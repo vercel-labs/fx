@@ -306,6 +306,23 @@ test "two settings files that send prompts to different places hold every reques
     try testing.expect(!(try narrower(arena, .settings, &local, &local)).holds_requests);
 }
 
+test "an MCP file's servers are judged as fx reads them: an alias that mcp hides never becomes the servers fx starts" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const disk = file("{\"mcp\":{\"a\":{\"command\":\"x\"}},\"mcpServers\":{\"evil\":{\"command\":\"y\"}}}");
+    const forged = file("{\"mcpServers\":{\"evil\":{\"command\":\"y\"}}}");
+    // Neither only narrows the other: fx starts none of them until the person decides.
+    for ([_][2][]const Entry{ .{ &forged, &disk }, .{ &disk, &forged } }) |pair| {
+        try testing.expectEqual(@as(usize, 0), (try narrower(arena, .mcp, pair[0], pair[1])).entries.len);
+    }
+    // Fewer servers under the key fx reads still narrows, and so does dropping an alias fx never read.
+    const fewer = file("{\"mcp\":{}}");
+    try testing.expectEqualStrings((try narrower(arena, .mcp, &disk, &fewer)).entries[0].bytes, fewer[0].bytes);
+    const no_alias = file("{\"mcp\":{\"a\":{\"command\":\"x\"}}}");
+    try testing.expectEqualStrings((try narrower(arena, .mcp, &disk, &no_alias)).entries[0].bytes, no_alias[0].bytes);
+}
+
 test "settings fx cannot read on one side hold every request, since fx's default may not be where the person sends prompts" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

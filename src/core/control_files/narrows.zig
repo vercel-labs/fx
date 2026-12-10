@@ -317,22 +317,32 @@ fn isTrustList(name: []const u8) bool {
     return false;
 }
 
-/// An MCP file narrows when each server it holds now was there before, unchanged.
+/// An MCP file narrows when each server fx reads from it now was read before, unchanged. fx reads `mcp` when the file
+/// has it and `mcpServers` only otherwise (`mcp/project_config.zig` parseProfileDocument), so servers under an alias
+/// that `mcp` hides count for neither side.
 fn serversNarrow(arena: std.mem.Allocator, old_text: ?[]const u8, new_text: ?[]const u8) std.mem.Allocator.Error!bool {
     const old = objectOrEmpty(arena, old_text) orelse return false;
     const new = objectOrEmpty(arena, new_text) orelse return false;
-    for (new.keys(), new.values()) |name, value| {
-        const before = old.get(name) orelse return false;
-        if (value == .object and before == .object and isServersKey(name)) {
-            for (value.object.keys(), value.object.values()) |server, entry| {
+    if (readServers(new)) |now| {
+        const before = readServers(old) orelse return false;
+        if (now == .object and before == .object) {
+            for (now.object.keys(), now.object.values()) |server, entry| {
                 const accepted = before.object.get(server) orelse return false;
                 if (!std.mem.eql(u8, try keys.canonical(arena, accepted), try keys.canonical(arena, entry))) return false;
             }
-            continue;
-        }
+        } else if (!std.mem.eql(u8, try keys.canonical(arena, before), try keys.canonical(arena, now))) return false;
+    }
+    for (new.keys(), new.values()) |name, value| {
+        if (isServersKey(name)) continue;
+        const before = old.get(name) orelse return false;
         if (!std.mem.eql(u8, try keys.canonical(arena, before), try keys.canonical(arena, value))) return false;
     }
     return true;
+}
+
+/// The servers fx reads from an MCP file: `mcp` when present, else `mcpServers`.
+fn readServers(object: std.json.ObjectMap) ?Value {
+    return object.get("mcp") orelse object.get("mcpServers");
 }
 
 fn isServersKey(name: []const u8) bool {
