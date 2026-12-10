@@ -40,8 +40,11 @@ const ImageBlocks = kill_ring.ImageBlocks;
 /// A model picker that borrows the composer as its query box: Ctrl+P, whose
 /// flow runs through the catalog and its inline effort and fast stages, or
 /// the `/model` picker opened for one agent's model, from a card's "Change
-/// model" or that agent's worker (`model_choice_target`).
-pub const ModelPicker = enum { ctrl_p, agent_choice };
+/// model" or that agent's worker (`model_choice_target`). The Gemini API key
+/// prompt a worker opens once its Google plan's allowance runs out borrows it
+/// the same way for its `/provider google api-key` line
+/// (`provider_picker_runtime.openGoogleApiKeyPrompt`).
+pub const ModelPicker = enum { ctrl_p, agent_choice, google_api_key };
 
 /// The person's draft a model picker set aside, and that picker.
 pub const ModelPickerDraft = struct {

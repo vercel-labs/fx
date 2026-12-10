@@ -508,10 +508,10 @@ pub const FailingDiscovery = struct {
     }
 };
 
-/// Tests only: makes the next refresh thread fail to start.
+/// Tests only: makes the next refresh task fail to start.
 var test_fail_refresh_start: bool = false;
 
-/// Tests only: the next refresh's thread fails to start, as when the system
+/// Tests only: the next refresh's task fails to start, as when the system
 /// has no thread to give.
 pub fn failNextRefreshStartForTest() void {
     comptime std.debug.assert(@import("builtin").is_test);
@@ -2285,7 +2285,7 @@ fn traceRefreshDrop(reason: RefreshDrop, dropped_generation: u64, kept_generatio
 
 const CatalogRefreshTask = struct {
     alloc: Allocator,
-    thread: ?std.Thread = null,
+    future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workspace_root: []u8,
@@ -2372,7 +2372,9 @@ const CatalogRefreshTask = struct {
             self.run();
             return;
         }
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        // An Io task reuses a worker of the process Io instead of starting a
+        // thread for each refresh (R3.9).
+        self.future = try io_mod.getIo().concurrent(run, .{self});
     }
 
     fn run(self: *CatalogRefreshTask) void {
@@ -2552,8 +2554,8 @@ const CatalogRefreshTask = struct {
         if (comptime @import("builtin").is_test) {
             if (test_slow_discovery) |slow| if (slow.release_on_cancel) slow.release();
         }
-        if (self.thread) |thread| thread.join();
-        self.thread = null;
+        if (self.future) |*future| future.await(io_mod.getIo());
+        self.future = null;
     }
 
     fn deinit(self: *CatalogRefreshTask) void {
@@ -2713,12 +2715,17 @@ pub const Runtime = struct {
     retired_catalogs: std.ArrayList(*CatalogGeneration) = .empty,
     next_refresh_generation: u64 = 0,
     fresh_through_generation: u64 = 0,
-    failed_refresh_generation: ?u64 = null,
+    /// The newest generation whose scan failed since the last adopted
+    /// catalog. Scans end in the order they were asked for, so it answers
+    /// every older generation that no later scan made current too.
+    newest_failed_generation: ?u64 = null,
     pending_refresh_action: ?PendingRefreshAction = null,
     refresh_task: ?*CatalogRefreshTask = null,
     refresh_pending: ?PendingRefresh = null,
     /// The refresh that began while the person wrote the prompt in the
-    /// composer, after every turn that could change a skill had ended. The
+    /// composer, after every turn that could change a skill had ended and
+    /// after every refresh anyone else asked for, such as a `/mods` change
+    /// (`requestRefresh` forgets it). The
     /// prompt waits on it when it is sent, in place of a scan of its own,
     /// which would hold the send for a whole scan of the skill folders.
     draft_refresh_generation: ?u64 = null,
@@ -2752,6 +2759,9 @@ pub const Runtime = struct {
         home: ?[]const u8,
         root_policy: skill_contract.RootPolicy,
     ) !u64 {
+        // First, before any step can fail: whoever asks for a refresh knows
+        // the skills may have changed since the draft refresh read them.
+        self.forgetDraftRefresh();
         const configured_home = home orelse {
             const generation = self.nextGeneration();
             self.fresh_through_generation = @max(
@@ -2795,6 +2805,7 @@ pub const Runtime = struct {
         home: ?[]const u8,
         root_policy: skill_contract.RootPolicy,
     ) !u64 {
+        self.forgetDraftRefresh();
         const configured_home = home orelse return self.requestRefresh(alloc, workspace_root, null, root_policy);
         const generation = self.nextGeneration();
         if (self.refresh_task) |task| {
@@ -2860,9 +2871,9 @@ pub const Runtime = struct {
             return .none;
         };
         if (!task.done.load(.acquire)) return .none;
-        if (task.thread) |thread| {
-            thread.join();
-            task.thread = null;
+        if (task.future) |*future| {
+            future.await(io_mod.getIo());
+            task.future = null;
         }
         // The task stays until its result is taken, so an adoption that fails
         // loses nothing: the next poll takes the same result again.
@@ -2877,7 +2888,7 @@ pub const Runtime = struct {
     /// differs. On failure the task and the active catalog are unchanged.
     fn takeRefreshResult(self: *Runtime, alloc: Allocator, task: *CatalogRefreshTask) Allocator.Error!RefreshCompletion {
         if (task.failure != null) {
-            self.failed_refresh_generation = task.generation;
+            self.newest_failed_generation = @max(self.newest_failed_generation orelse 0, task.generation);
             return .failed;
         }
         if (!task.unchanged) {
@@ -2903,9 +2914,9 @@ pub const Runtime = struct {
     ) !RefreshCompletion {
         if (self.refresh_task == null) try self.startPendingRefresh(alloc, workspace_root, root_policy);
         const task = self.refresh_task orelse return .none;
-        if (task.thread) |thread| {
-            thread.join();
-            task.thread = null;
+        if (task.future) |*future| {
+            future.await(io_mod.getIo());
+            task.future = null;
         }
         return self.pollRefresh(alloc, workspace_root, root_policy);
     }
@@ -2931,14 +2942,14 @@ pub const Runtime = struct {
         self.refresh_pending = null;
     }
 
-    /// Tests only: waits for the running refresh's thread, leaving its result
+    /// Tests only: waits for the running refresh's task, leaving its result
     /// for the next poll.
     pub fn joinRefreshForTest(self: *Runtime) void {
         comptime std.debug.assert(@import("builtin").is_test);
         const task = self.refresh_task orelse return;
-        if (task.thread) |thread| {
-            thread.join();
-            task.thread = null;
+        if (task.future) |*future| {
+            future.await(io_mod.getIo());
+            task.future = null;
         }
     }
 
@@ -2957,8 +2968,8 @@ pub const Runtime = struct {
 
     pub fn generationStatus(self: *const Runtime, generation: u64) GenerationStatus {
         if (self.fresh_through_generation >= generation) return .current;
-        if (self.failed_refresh_generation) |failed| {
-            if (failed == generation) return .failed;
+        if (self.newest_failed_generation) |failed| {
+            if (failed >= generation) return .failed;
         }
         return .pending;
     }
@@ -2979,8 +2990,8 @@ pub const Runtime = struct {
         self.draft_refresh_generation = generation;
     }
 
-    /// A turn ended, and it may have changed a skill after the draft refresh
-    /// read it.
+    /// A turn ended, or a refresh was asked for: a skill may have changed
+    /// after the draft refresh read it.
     pub fn forgetDraftRefresh(self: *Runtime) void {
         self.draft_refresh_generation = null;
     }
@@ -3179,7 +3190,7 @@ pub const Runtime = struct {
             self.fresh_through_generation,
             generation,
         );
-        self.failed_refresh_generation = null;
+        self.newest_failed_generation = null;
         // The index lists the rows for the composer text, which this runtime
         // never sees; until the next `menuTextChanged` the readers filter
         // the new catalog themselves.
@@ -4708,13 +4719,115 @@ test "a sent prompt takes the draft refresh once, unless an agent works or the r
     try std.testing.expectEqual(@as(?u64, null), runtime.draft_refresh_generation);
 
     runtime.noteDraftRefresh(6);
-    runtime.failed_refresh_generation = 6;
+    runtime.newest_failed_generation = 6;
     try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
 
     // One still running is the prompt's to wait on.
     runtime.noteDraftRefresh(8);
     try std.testing.expectEqual(Runtime.GenerationStatus.pending, runtime.generationStatus(8));
     try std.testing.expectEqual(@as(?u64, 8), runtime.takeDraftRefresh(false));
+}
+
+test "a refresh asked for after the draft refresh began makes the sent prompt ask for its own" {
+    const alloc = std.testing.allocator;
+    const policy: skill_contract.RootPolicy = .{ .managed_root_source = .global_fx };
+    var runtime = Runtime{};
+    runtime.noteDraftRefresh(try runtime.requestRefresh(alloc, "/tmp", null, policy));
+    // Such as the refresh that `/mods enable` or `/skills create` asks for once it changed a skill.
+    _ = try runtime.requestRefresh(alloc, "/tmp", null, policy);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    runtime.noteDraftRefresh(try runtime.requestRefresh(alloc, "/tmp", null, policy));
+    _ = try runtime.requestWorkspaceRefresh(alloc, "/tmp", null, policy);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+}
+
+test "a refresh asked for whose scan cannot start still forgets the draft refresh" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    defer resetRefreshStartFailureForTest();
+
+    runtime.noteDraftRefresh(3);
+    failNextRefreshStartForTest();
+    try std.testing.expectError(error.SystemResources, runtime.requestRefresh(alloc, home, home, test_root_policy));
+    try std.testing.expect(!runtime.refreshActive());
+    // The prompt sent next asks for a refresh of its own, not the one from before the request.
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+}
+
+/// How the scan that `finishedRefreshForTest` hands over ended.
+const FinishedScanForTest = enum { failed, unchanged };
+
+/// Tests only: hands `runtime` a refresh of `generation` whose scan already
+/// ended as `outcome` says, for `pollRefresh` to take as a real scan's result.
+/// The poll frees it.
+fn finishedRefreshForTest(runtime: *Runtime, alloc: Allocator, home: []const u8, generation: u64, outcome: FinishedScanForTest) !void {
+    std.debug.assert(runtime.refresh_task == null);
+    var base_catalog = runtime.acquireCatalog();
+    errdefer base_catalog.deinit();
+    const task = try CatalogRefreshTask.create(alloc, home, home, runtime.dir, test_root_policy, generation, base_catalog);
+    switch (outcome) {
+        .failed => task.failure = error.AccessDenied,
+        .unchanged => task.unchanged = true,
+    }
+    task.done.store(true, .release);
+    runtime.refresh_task = task;
+}
+
+test "two scans that fail in a row answer both prompts at once, and a later scan makes every generation current" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    const first = runtime.nextGeneration();
+    try finishedRefreshForTest(&runtime, alloc, home, first, .failed);
+    try std.testing.expectEqual(RefreshCompletion.failed, try runtime.pollRefresh(alloc, home, test_root_policy));
+    const second = runtime.nextGeneration();
+    try finishedRefreshForTest(&runtime, alloc, home, second, .failed);
+    try std.testing.expectEqual(RefreshCompletion.failed, try runtime.pollRefresh(alloc, home, test_root_policy));
+    // A prompt that waited on the first scan reads it failed, also after the second one failed.
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(first));
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(second));
+    runtime.noteDraftRefresh(first);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    const third = runtime.nextGeneration();
+    try finishedRefreshForTest(&runtime, alloc, home, third, .unchanged);
+    try std.testing.expectEqual(RefreshCompletion.unchanged, try runtime.pollRefresh(alloc, home, test_root_policy));
+    for ([_]u64{ first, second, third }) |generation| {
+        try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(generation));
+    }
+    // A generation no scan read yet still waits for one.
+    try std.testing.expectEqual(Runtime.GenerationStatus.pending, runtime.generationStatus(runtime.nextGeneration()));
+}
+
+test "a generation reads failed once any scan as new as it failed, also when a newer one failed after it" {
+    var runtime = Runtime{ .next_refresh_generation = 6, .fresh_through_generation = 4 };
+    runtime.newest_failed_generation = 6;
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(4));
+    // Its own scan failed, and a newer one failed before anyone read it.
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(5));
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(6));
+    try std.testing.expectEqual(Runtime.GenerationStatus.pending, runtime.generationStatus(7));
+
+    // So the sent prompt asks for a refresh of its own, and never waits out the limit on one that ended.
+    runtime.noteDraftRefresh(5);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
 }
 
 /// Tests only: whether the active catalog holds a skill named `name`.

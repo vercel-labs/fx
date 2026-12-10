@@ -4,7 +4,7 @@ const build_options = @import("build_options");
 const browser_callback = @import("browser_callback.zig");
 const credentials = @import("credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const experiments = @import("../config/experiments.zig");
+const signal_disposition = @import("../shared/signal_disposition.zig");
 const dpop = @import("dpop.zig");
 const google_refresh = @import("google_refresh.zig");
 const google_session = @import("google_session.zig");
@@ -545,7 +545,9 @@ const LoginInterrupt = if (supports_cli_interrupt) struct {
     }
 
     const Scope = struct {
-        old_sigint: std.posix.Sigaction = undefined,
+        /// Null when SIGINT started ignored, as in a shell's background job,
+        /// and the install left it so (`signal_disposition.zig`).
+        old_sigint: ?std.posix.Sigaction = null,
         installed: bool = false,
 
         fn install() Scope {
@@ -556,14 +558,14 @@ const LoginInterrupt = if (supports_cli_interrupt) struct {
                 .flags = 0,
             };
             var scope = Scope{};
-            std.posix.sigaction(std.posix.SIG.INT, &action, &scope.old_sigint);
+            scope.old_sigint = signal_disposition.installUnlessIgnored(std.posix.SIG.INT, &action);
             scope.installed = true;
             return scope;
         }
 
         fn deinit(self: *Scope) void {
             if (!self.installed) return;
-            std.posix.sigaction(std.posix.SIG.INT, &self.old_sigint, null);
+            if (self.old_sigint) |old| std.posix.sigaction(std.posix.SIG.INT, &old, null);
             self.installed = false;
         }
 
@@ -1363,14 +1365,12 @@ pub fn disconnectAccount(
     };
 }
 
-/// Revokes kept Google sign-outs queued in `pending_revocation`. While
-/// `experimental.google` is off they stay queued and nothing reaches Google.
+/// Revokes kept Google sign-outs queued in `pending_revocation`.
 pub fn retryKeptSignOuts(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     before_revocation: ?oauth.BeforeRevocation,
 ) pending_revocation.RetryOutcome {
-    if (!experiments.on(.google)) return .{};
     return pending_revocation.retry(alloc, .google, .{ .context = &transport, .run = revokeKept }, before_revocation);
 }
 

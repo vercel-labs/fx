@@ -2944,7 +2944,10 @@ class UnreadablePathTests(unittest.TestCase):
         not for the items before it. Each Path is_file(), is_dir() and
         exists() counts even inside a handler: on 3.14 they say False for a
         path in a folder that cannot be searched, and raise nothing, so a
-        handler cannot name it (model.checked_is_file does). PipelinePaths.open opens no file. A
+        handler cannot name it (model.checked_is_file does). Each glob() and
+        rglob() counts even inside a handler too: they give no names for a
+        folder they cannot list, and raise nothing (model.matching_names
+        and raw_profiles_under do). PipelinePaths.open opens no file. A
         replace with one positional argument and no keywords is
         Path.replace: str.replace takes two or three, and dataclasses.replace
         takes keywords. `Path(__file__).resolve()` (own_file_path) names
@@ -2992,6 +2995,7 @@ class UnreadablePathTests(unittest.TestCase):
             return named and any(isinstance(kind, ast.Name) and kind.id in catching for kind in call.args)
 
         checks = ("is_file", "is_dir", "exists")
+        listings = ("glob", "rglob")
         found: list[str] = []
 
         def visit(node: ast.AST, guarded: bool, function: str) -> None:
@@ -3020,6 +3024,8 @@ class UnreadablePathTests(unittest.TestCase):
                     visit(child, inner, function)
                 return
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in checks and not node.args:
+                found.append(f"{function}: {ast.unparse(node)}")
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in listings:
                 found.append(f"{function}: {ast.unparse(node)}")
             if not guarded:
                 if isinstance(node, ast.Call) and is_file_call(node):
@@ -3088,6 +3094,23 @@ class UnreadablePathTests(unittest.TestCase):
         ):
             with self.subTest(body=body):
                 self.assertEqual(wanted, self.bare_file_calls_in(f"def f(path):\n    {body}\n"))
+
+    def test_the_scan_finds_each_glob_also_inside_a_handler(self) -> None:
+        # The deep review of #5154, FOLLOW-UP 1: the stale-profile cleanup's
+        # probe_dir.glob(...) gave no names for a folder it could not list,
+        # so the old profiles stayed and the probe ran before the error.
+        for body, wanted in (
+            ("for stale in path.glob('a-*.profraw'):\n        pass", ["f: path.glob('a-*.profraw')"]),
+            ("found = sorted(path.rglob('*.profraw'))", ["f: path.rglob('*.profraw')"]),
+            ("try:\n        found = list(path.glob('*'))\n    except OSError:\n        pass", ["f: path.glob('*')"]),
+            ("with contextlib.suppress(OSError):\n        path.rglob('*')", ["f: path.rglob('*')"]),
+            ("glob.glob(pattern)", ["f: glob.glob(pattern)"]),
+            ("matching_names(path, 'a-*.profraw')", []),
+            ("raw_profiles_under(path, 'raw profile folder')", []),
+            ("fnmatch.fnmatchcase(name, 'a-*')", []),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(wanted, self.bare_file_calls_in(f"def f(path, name, pattern):\n    {body}\n"))
 
     def test_the_scan_knows_the_modules_own_file_by_its_meaning(self) -> None:
         # The #5081 gate: only the text `pathlib.Path(__file__)` was taken
