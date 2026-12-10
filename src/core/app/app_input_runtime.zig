@@ -2846,12 +2846,15 @@ pub fn Runtime(comptime App: type) type {
             return app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, action);
         }
 
-        /// Whether a question, an approval, or a wait card shows on
-        /// `agent`'s screen. Each one hides the sign-in or key picker behind
-        /// it (`surface_frame`), so it takes the keys before the picker does.
-        /// The open agent list covers them all, as in `routeActiveModalInput`.
+        /// Whether a question, an approval, a wait card, or `/fork`'s
+        /// question shows on `agent`'s screen. Each one hides the sign-in or
+        /// key picker behind it (`surface_frame`), so it takes the keys
+        /// before the picker does. The open agent list covers the first
+        /// three, as in `routeActiveModalInput`, and `/fork`'s question is
+        /// on top of the footer's menu block (`composer_menu.Surface`).
         pub fn modalPromptShows(app: *App, agent: *AppAgent) bool {
-            return decisionPromptShows(app, agent) or waitCardHoldsKeys(app, agent);
+            return decisionPromptShows(app, agent) or waitCardHoldsKeys(app, agent) or
+                composer_menus.top(app, agent) == .fork_question;
         }
 
         /// Whether a question or an approval shows on `agent`'s screen: the
@@ -5950,7 +5953,7 @@ test "every composer menu answers every key and closes" {
 /// (`App.closeComposerMenusOf`). True when `surface` stays open under it.
 fn openRoutingSurfaceUnderSignIn(app: *RoutingFakeApp, surface: composer_menu.Surface) !bool {
     switch (surface) {
-        .sign_in => unreachable,
+        .fork_question, .sign_in => unreachable,
         .fork => {
             const points = try app.alloc.alloc(session_adapter.Session.ForkPoint, 2);
             points[0] = .{ .turn = 1, .prompt = try app.alloc.dupe(u8, "first") };
@@ -5967,6 +5970,7 @@ fn openRoutingSurfaceUnderSignIn(app: *RoutingFakeApp, surface: composer_menu.Su
 fn routingSurfaceOpen(app: *RoutingFakeApp, surface: composer_menu.Surface) bool {
     return switch (surface) {
         .sign_in => app.auth.pickerView().active,
+        .fork_question => app.agent().session_persistence.fork_menu.asking(),
         .fork => app.agent().session_persistence.fork_menu.active(),
         else => routingComposerMenuActive(app, surface.composerMenu().?),
     };
@@ -5984,6 +5988,7 @@ test "the keys read each surface of the footer's menu block as composer_menu nam
         try std.testing.expectEqual(@as(?composer_menu.Surface, null), composer_menu.Menus(RoutingFakeApp).top(&app, app.agent()));
         switch (surface) {
             .sign_in => try openRoutingAuthPicker(&app),
+            .fork_question => try askRoutingForkQuestion(&app),
             .fork => {
                 const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
                 points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
@@ -5995,11 +6000,33 @@ test "the keys read each surface of the footer's menu block as composer_menu nam
     }
 }
 
+/// Opens `/fork` on one prompt, asking whether the fork takes a copy of one
+/// subagent (D97).
+fn askRoutingForkQuestion(app: *RoutingFakeApp) !void {
+    const alloc = app.alloc;
+    const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+    points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+    app.agent().session_persistence.fork_menu = .{ .points = points, .selected = 0 };
+    const children = try alloc.alloc(session_adapter.Child, 1);
+    children[0] = .{
+        .id = try alloc.dupe(u8, "kid"),
+        .work_id = try alloc.dupe(u8, "w1"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = try alloc.dupe(u8, "{}"),
+        .finish_data = null,
+        .seq = 2,
+    };
+    app.agent().session_persistence.fork_menu.question = children;
+}
+
 test "the sign-in picker the footer draws over a surface takes every key, and the surface stays under it" {
     const alloc = std.testing.allocator;
     const Key = enum { enter, escape, tab, shift_tab, down, ctrl_c, ctrl_d, typed, shift_enter, ctrl_r };
     for (std.enums.values(composer_menu.Surface)) |surface| {
-        if (surface == .sign_in) continue;
+        // `/fork`'s question covers the picker instead (the test "the sign-in
+        // picker's key field under /fork's question takes no key").
+        if (surface == .sign_in or surface == .fork_question) continue;
         for (std.enums.values(Key)) |key| {
             errdefer std.debug.print("surface={t} key={t}\n", .{ surface, key });
             var app = try RoutingFakeApp.init(alloc);
@@ -13354,6 +13381,23 @@ test "app_input_runtime blocks shift+tab, Super+R, and stray edits while fork me
 
     // Ctrl+X must not open the agent list behind the fork question.
     _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_agent_list, null, null, null, false, RoutingFakeApp.input_byte_limit);
+    try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+}
+
+test "the sign-in picker's key field under /fork's question takes no key: the question shows over it" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try askRoutingForkQuestion(&app);
+    // A background step opens the key field while the question asks.
+    app.auth.openApiKeyPicker(alloc);
+
+    // `n` answers the question, and the field under it stays empty.
+    try feedRoutingBytes(&app, "n");
+    try std.testing.expectEqualStrings("", app.auth.api_key_input.items);
+    // An arrow moves nothing under the question.
+    try feedRoutingBytes(&app, "\x1b[B");
+    try std.testing.expect(app.auth.apiKeyEntryActive());
     try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
 }
 
