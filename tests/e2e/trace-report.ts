@@ -105,10 +105,11 @@ export async function waitForNewTraceReport(
   throw new Error(`no finished fx-trace-*.jsonl file appeared in ${dir}`);
 }
 
-/** What `runTrace` needs of a terminal session: a way to type and the whole scrollback. */
+/** What `runTrace` needs of a terminal session (`TmuxSession`): a way to type, and the whole scrollback. */
 export type TraceSession = {
   sendText(text: string): Promise<unknown>;
   captureFullScrollback(): Promise<string>;
+  waitForStableScrollback(predicate: (scrollback: string) => boolean, timeoutMs?: number): Promise<string>;
 };
 
 /**
@@ -136,12 +137,7 @@ async function sendTraceAndWaitForNotice(session: TraceSession, timeoutMs: numbe
   const before = traceEndNoticeCount(await session.captureFullScrollback());
   await session.sendText("/trace");
   if (onSent) await onSent();
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (traceEndNoticeCount(await session.captureFullScrollback()) > before) return;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error(`/trace showed no notice that it ended within ${timeoutMs} ms`);
+  await session.waitForStableScrollback((scrollback) => traceEndNoticeCount(scrollback) > before, timeoutMs);
 }
 
 /**
