@@ -49,6 +49,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const write_test_controls = @import("write_test_controls.zig");
 const cancel_marker = @import("cancel_marker.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
 const recovery_rules = @import("../recovery/recovery.zig");
@@ -436,8 +437,7 @@ pub const Store = struct {
                 report.kept += 1;
                 continue;
             };
-            const changed_ms: i64 = @intCast(@divFloor(stat.mtime.toNanoseconds(), std.time.ns_per_ms));
-            if (now_ms - changed_ms < orphan_min_age_ms) {
+            if (io_mod.fileAgeMs(now_ms, stat.mtime) < orphan_min_age_ms) {
                 debug_trace.logf("session", "event=sessions_v2_orphan_files_young session={s} root={s}", .{ entry.name, root_name });
                 continue;
             }
@@ -5238,6 +5238,41 @@ pub const Session = struct {
         return damaged;
     }
 
+    /// `visitHistory` for a caller that holds the session's history in
+    /// memory, `held`, as fx's history holds it (`turn_numbers`). When a
+    /// damaged line stops the read, the turns of `held` that come after the
+    /// newest turn it handed on follow, so each turn shows once, and it
+    /// returns true (D39). Takes the lock only to copy the turn numbers, so
+    /// the visitor may call back into this session, as `visitHistory`'s may.
+    pub fn visitHistoryWithHeld(self: *Session, alloc: Allocator, held: []const types.HistoryTurn, visitor: anytype) !bool {
+        var damaged = false;
+        var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
+        var replay_sink = ReplaySink.init(&sink);
+        replay_sink.damaged = &damaged;
+        var pages = std.heap.ArenaAllocator.init(self.alloc);
+        defer pages.deinit();
+        try replay(self.source(), alloc, pages.allocator(), .start, null, replay_sink);
+        if (!damaged) return false;
+        const numbers = blk: {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            break :blk try pages.allocator().dupe(?u64, self.turn_numbers.items);
+        };
+        if (numbers.len != held.len) {
+            // Without the numbers, a held turn can't be told from one the
+            // read handed on: only a read that handed on none adds them.
+            debug_trace.logf("session", "event=sessions_v2_held_turns_unnumbered session={s} held={d} numbers={d} replayed={d}", .{ self.id(), held.len, numbers.len, sink.turns });
+            if (sink.turns == 0) for (held) |turn| try visitor.append(turn);
+            return true;
+        }
+        for (held, numbers) |turn, number| {
+            const n = number orelse continue;
+            if (sink.last_number) |last| if (n <= last) continue;
+            try visitor.append(turn);
+        }
+        return true;
+    }
+
     /// Where a paged load's pages end.
     pub const HistoryEnd = union(enum) {
         /// No line yet: a new session that no turn has written, which fx
@@ -5283,10 +5318,13 @@ pub const Session = struct {
             alloc: Allocator,
             visitor: Visitor,
             turns: usize = 0,
+            /// The log number of the newest turn handed on.
+            last_number: ?u64 = null,
 
-            fn turn(sink: *@This(), value: types.HistoryTurn, _: ?u64) !void {
+            fn turn(sink: *@This(), value: types.HistoryTurn, number: ?u64) !void {
                 defer types.freeHistoryTurn(sink.alloc, value);
                 sink.turns += 1;
+                if (number) |n| sink.last_number = n;
                 try sink.visitor.append(value);
             }
 
@@ -5317,12 +5355,9 @@ pub const Session = struct {
         };
         const compaction: sm.Cursor = .{ .offset = offset, .seq = state.last_compaction_seq orelse return error.InvalidSessionFormat };
         // A damaged line can hide where a turn the compaction splits starts:
-        // the window shows the turns from the compaction line on.
-        const newest_start = self.source().cycleStart(compaction) catch |err| switch (err) {
-            error.InvalidSessionFormat => compaction,
-            else => |other| return other,
-        };
-        try replay(self.source(), alloc, alloc, .{ .at = newest_start }, offset, ReplaySink.init(&sink));
+        // the window shows the turns after that turn.
+        const newest = try self.source().cycleStart(compaction);
+        if (newest.at) |at| try replay(self.source(), alloc, alloc, .{ .at = at }, offset, ReplaySink.init(&sink));
         if (sink.turns > 0) return false;
         // The newest cycle has no turn yet: the cycle before it, read across
         // the newest compaction line, whose summary this sink ignores. A
@@ -5331,10 +5366,14 @@ pub const Session = struct {
         const found = try self.previousCompactionCursor(compaction);
         if (found.damaged) return false;
         const previous = found.cursor;
-        const from: sm.From = if (previous) |cursor| .{ .at = self.source().cycleStart(cursor) catch |err| switch (err) {
-            error.InvalidSessionFormat => return false,
-            else => |other| return other,
-        } } else .start;
+        const from: sm.From = if (previous) |cursor| blk: {
+            const start = self.source().cycleStart(cursor) catch |err| switch (err) {
+                error.InvalidSessionFormat => return false,
+                else => |other| return other,
+            };
+            if (start.hidden) return false;
+            break :blk .{ .at = start.at.? };
+        } else .start;
         try replay(self.source(), alloc, alloc, from, if (previous) |cursor| cursor.offset else null, ReplaySink.init(&sink));
         return sink.turns > 0;
     }
@@ -5979,29 +6018,68 @@ const Source = struct {
         return src.store.manager.read(sa, src.id, from, direction, limit);
     }
 
+    /// Where a replay of the display cycle opened by a compaction line
+    /// starts (`Source.cycleStart`).
+    const CycleStart = struct {
+        /// Null when nothing of the cycle is left to show.
+        at: ?sm.Cursor,
+        /// The log does not show where the turn the compaction splits
+        /// starts, so the cycle leaves that turn out.
+        hidden: bool = false,
+    };
+
     /// Where the display cycle opened by the compaction line `compaction`
     /// starts: the `turn_started` of the turn the line names as open when it
     /// was written, so a turn the compaction splits (an overflow compacts
     /// after the prompt) shows whole, or the compaction line itself. It reads
-    /// back only for a split turn, and fails with
-    /// `error.InvalidSessionFormat` when a damaged line hides that turn's
-    /// start. Each page it reads goes back to the store's allocator before
-    /// the next.
-    fn cycleStart(src: Source, compaction: sm.Cursor) !sm.Cursor {
+    /// back only for a split turn. When a damaged line hides that turn's
+    /// start, the cycle starts where the turn ends, since its pieces after
+    /// the compaction line make no turn alone. It fails with
+    /// `error.InvalidSessionFormat` when the compaction line can't be read.
+    /// Each page it reads goes back to the store's allocator before the next.
+    fn cycleStart(src: Source, compaction: sm.Cursor) !CycleStart {
         const split = blk: {
             var line = try src.read(src.store.manager.gpa, .{ .at = compaction }, 1);
             defer line.deinit();
             if (line.damaged or line.entries.len != 1) return error.InvalidSessionFormat;
             const body = line.entries[0].body orelse return error.InvalidSessionFormat;
             if (body != .compacted) return error.InvalidSessionFormat;
-            break :blk body.compacted.turn orelse return compaction;
+            break :blk body.compacted.turn orelse return .{ .at = compaction };
         };
-        return src.findTurnStart(compaction, split) catch |err| switch (err) {
-            // A split turn whose start the log does not hold starts the
-            // cycle at the compaction line.
-            error.InvalidConversationFrame => compaction,
-            else => |other| other,
+        const start = src.findTurnStart(compaction, split) catch |err| switch (err) {
+            // A damaged line hides the start, or the log does not hold it.
+            error.InvalidSessionFormat, error.InvalidConversationFrame => return .{ .at = try src.splitTurnEnd(compaction, split), .hidden = true },
+            else => |other| return other,
         };
+        return .{ .at = start };
+    }
+
+    /// The line after the compaction line `compaction` where the split turn
+    /// `turn` ends, or the next turn starts. A replay that starts there
+    /// passes over the end with no turn open. Null when the turn is still
+    /// open at the cycle's end: the next compaction line, a damaged line, or
+    /// the log's end. Each page it reads goes back to the store's allocator
+    /// before the next.
+    fn splitTurnEnd(src: Source, compaction: sm.Cursor, turn: u64) !?sm.Cursor {
+        var from: sm.From = .{ .at = compaction };
+        while (true) {
+            var page = try src.read(src.store.manager.gpa, from, replay_page_lines);
+            defer page.deinit();
+            for (page.entries) |entry| {
+                if (entry.offset <= compaction.offset) continue;
+                const here: sm.Cursor = .{ .offset = entry.offset, .seq = entry.seq };
+                const body = entry.body orelse continue;
+                switch (body) {
+                    .turn_committed => |ended| if (ended.turn == turn) return here,
+                    .turn_interrupted => |ended| if (ended.turn == turn) return here,
+                    .turn_started => return here,
+                    .compacted => return null,
+                    else => {},
+                }
+            }
+            if (page.damaged) return null;
+            from = .{ .at = page.next orelse return null };
+        }
     }
 
     /// The cursor of `turn`'s `turn_started`, reading back from `before` a
@@ -6277,17 +6355,14 @@ pub fn formatPendingRestoreFailedNotice(alloc: Allocator, err: anyerror) Allocat
 fn visitCycle(src: Source, alloc: Allocator, start: ?sm.Cursor, visitor: anytype) !bool {
     var sink: Session.VisitorSink(@TypeOf(visitor), .end_cycle) = .{ .alloc = alloc, .visitor = visitor };
     var damaged = false;
-    const from: sm.From = if (start) |cursor| .{
-        .at = src.cycleStart(cursor) catch |err| switch (err) {
-            // A damaged line hides where the turn the compaction splits starts:
-            // the cycle shows from the compaction line on, and says so.
-            error.InvalidSessionFormat => hidden: {
-                damaged = true;
-                break :hidden cursor;
-            },
-            else => |other| return other,
-        },
-    } else .start;
+    var from: sm.From = .start;
+    if (start) |cursor| {
+        // A damaged line can hide where the turn the compaction splits
+        // starts: the cycle shows the turns after it, and says so.
+        const cycle = try src.cycleStart(cursor);
+        damaged = cycle.hidden;
+        from = .{ .at = cycle.at orelse return damaged };
+    }
     const skip_offset: ?u64 = if (start) |cursor| cursor.offset else null;
     var replay_sink = ReplaySink.init(&sink);
     replay_sink.damaged = &damaged;
@@ -11866,7 +11941,7 @@ fn compactionCursorAt(t: *TestHome, a: Allocator, id: []const u8, nth: usize) !s
     return error.TestUnexpectedResult;
 }
 
-test "a damaged line before the start of the turn a compaction splits fails the read of the cycle's start, and the cycle shows from the compaction on, marked damaged" {
+test "a damaged line before the start of the turn a compaction splits starts the cycle after that turn, marked damaged" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -11882,14 +11957,87 @@ test "a damaged line before the start of the turn a compaction splits fails the 
     const at = try compactionCursorAt(&t, a, id, 1);
     const src: Source = .{ .store = &t.store, .id = id };
     const start = try src.cycleStart(at);
-    try testing.expectEqual(@as(u64, 2), start.seq);
+    try testing.expectEqual(@as(u64, 2), start.at.?.seq);
+    try testing.expect(!start.hidden);
     try damageLineWith(&t, id, "DAMAGE_ME");
-    try testing.expectError(error.InvalidSessionFormat, src.cycleStart(at));
-    // Ctrl+O still shows the cycle from the compaction line on, and says a
-    // line is damaged, instead of failing every retry.
+    const after = try src.cycleStart(at);
+    try testing.expect(after.hidden);
+    try testing.expect(after.at.?.offset > at.offset);
+    // Ctrl+O still shows the cycle after the split turn, and says a line is
+    // damaged, instead of failing every retry.
     var shown: TurnLines = .{};
     defer shown.deinit();
     try testing.expect(try visitCycle(src, testing.allocator, at, &shown));
+}
+
+test "a split turn whose start a damaged line hides drops out of its cycle, and the turns after it show" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const turn_end: sm.Event = .{ .item = .{ .type = "turn_end", .data = try encodePiece(a, .{ .turn_completed = .{} }) } };
+    const Turn = struct {
+        fn user(alloc: Allocator, text: []const u8) !sm.Event {
+            return .{ .item = .{ .type = "user", .data = try encodePiece(alloc, .{ .user = .{ .text = text } }) } };
+        }
+        fn answer(alloc: Allocator, text: []const u8) !sm.Event {
+            return .{ .item = .{ .type = "assistant", .data = try encodePiece(alloc, .{ .assistant = .{ .text = text } }) } };
+        }
+    };
+    // As an overflow compaction writes it: the split turn's reply and end
+    // follow the compaction line.
+    const id = "1786460757753-split-hidden";
+    const imported = try t.store.manager.openImport(.{ .id = id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
+    _ = try imported.appendAt(&.{
+        .turn_started,
+        try Turn.user(a, "first"),
+        try Turn.answer(a, "first answer"),
+        turn_end,
+        .turn_committed,
+        .turn_started,
+        try Turn.user(a, "DAMAGE_ME split"),
+        .{ .compacted = try jsonValue(a, CompactedData{ .summary = .{ .text = "the first turn" }, .removed_turn_count = 1, .compaction_count = 1 }) },
+        try Turn.answer(a, "split answer"),
+        turn_end,
+        .turn_committed,
+        .turn_started,
+        try Turn.user(a, "after"),
+        try Turn.answer(a, "after answer"),
+        turn_end,
+        .turn_committed,
+    }, 2000);
+    try imported.publishImport();
+    imported.release();
+    // A turn longer than `snapshot_every_bytes` writes a snapshot after the
+    // damage, so the open skips it (D37), as a live session's does.
+    {
+        const live = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+        const long = try a.alloc(u8, (64 << 10) + 1024);
+        @memset(long, 'x');
+        try commitPlainTurn(live, long);
+        live.close();
+    }
+    const at = try compactionCursorAt(&t, a, id, 1);
+    try damageLineWith(&t, id, "DAMAGE_ME");
+
+    // Ctrl+O: the cycle the compaction opens, without the split turn, and
+    // marked damaged.
+    const src: Source = .{ .store = &t.store, .id = id };
+    var cycle: TurnLines = .{};
+    defer cycle.deinit();
+    try testing.expect(try visitCycle(src, testing.allocator, at, &cycle));
+    try testing.expectEqual(@as(usize, 2), cycle.lines.items.len);
+    try testing.expect(std.mem.find(u8, cycle.lines.items[0], "user=after") != null);
+    // Resume: the window holds the same turns.
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    var shown: TurnLines = .{};
+    defer shown.deinit();
+    try testing.expect(!try r.visitHistorySinceCompaction(testing.allocator, &shown));
+    try testing.expectEqual(@as(usize, 2), shown.lines.items.len);
+    try testing.expect(std.mem.find(u8, shown.lines.items[0], "user=after") != null);
 }
 
 test "a damaged line right before a compaction that splits no turn leaves the cycle's start at the compaction" {
@@ -11915,7 +12063,8 @@ test "a damaged line right before a compaction that splits no turn leaves the cy
     const src: Source = .{ .store = &t.store, .id = id };
     // The line names no open turn: the damage behind it hides nothing.
     const start = try src.cycleStart(first);
-    try testing.expectEqual(first.offset, start.offset);
+    try testing.expectEqual(first.offset, start.at.?.offset);
+    try testing.expect(!start.hidden);
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     defer r.close();
     var shown: TurnLines = .{};
@@ -22141,6 +22290,26 @@ test "doctor --fix told to halt removes no side folder after the halt, and one t
     defer stopped.deinit(alloc);
     try testing.expectEqual(@as(usize, 1), stopped.removed);
     try testing.expectError(error.FileNotFound, t.tmp.dir.access(io, files_orphan, .{}));
+}
+
+test "doctor takes a side folder's far time without a panic: one far past is old, one far future is young (R3.1)" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var home = try testing_tmpfs.TmpfsDir.make(alloc, io, "fx-doctor-mtime");
+    defer home.deinit(alloc, io);
+    const far_past = ".fx/" ++ files_dir_name ++ "/FarPast00001";
+    const far_future = ".fx/" ++ files_dir_name ++ "/FarFuture001";
+    for ([_][]const u8{ ".fx", ".fx/" ++ files_dir_name, far_past, far_future }) |dir| try home.dir.createDir(io, dir, .fromMode(0o700));
+    try home.setTimes(io, far_past, testing_tmpfs.far_past_ns);
+    try home.setTimes(io, far_future, testing_tmpfs.far_future_ns);
+    var store = try Store.open(alloc, home.path);
+    defer store.deinit(alloc);
+
+    var report = try doctorWith(&store, alloc, .{ .limit = 64, .now_ms = io_mod.milliTimestamp(), .orphans = .remove, .blobs = .exists });
+    defer report.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), report.removed);
+    try testing.expectError(error.FileNotFound, home.dir.access(io, far_past, .{}));
+    try home.dir.access(io, far_future, .{});
 }
 
 test "doctor counts sessions an older fx saved and names each that can't be converted with what recover copies (D73)" {

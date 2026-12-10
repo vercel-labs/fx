@@ -1920,14 +1920,14 @@ fn sendActiveHistoryUpdates(
         };
         var visitor = Visitor{ .state = state, .alloc = alloc, .session_id = session_id, .sources = sources };
         // The session is already active, so a damaged line must not fail
-        // the load (D41). The replay stops at it, and the restore read only
-        // lines after it, so the turns the session holds follow (D39).
-        if (!try active.sink.visitHistoryRange(alloc, null, null, &visitor)) return false;
+        // the load (D41). The replay stops at it, and the turns the session
+        // holds after it follow, each once (D39).
+        return active.sink.visitHistoryWithHeld(alloc, active.session_rt.agent.history.items, &visitor);
     }
     for (active.session_rt.agent.history.items) |turn| {
         try sendHistoryTurnAsUpdates(.{ .state = state }, alloc, session_id, sources, turn);
     }
-    return active.sink.keeps(.saved_history);
+    return false;
 }
 
 /// Where replayed history goes: to the client as each update is made, or

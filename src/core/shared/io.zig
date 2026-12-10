@@ -1498,6 +1498,35 @@ pub fn addMillis(now_ms: i64, duration_ms: i64) i64 {
     return std.math.add(i64, now_ms, duration_ms) catch std.math.maxInt(i64);
 }
 
+/// How long before `now_ms`, on the real clock, a file was last changed at
+/// `modified`, in milliseconds, held at the ends of `i64`. A file system can
+/// report any time, also one whose milliseconds do not fit an `i64`, so the
+/// difference is taken in nanoseconds, where it always fits (R3.1). A time
+/// after `now_ms` gives a negative age.
+pub fn fileAgeMs(now_ms: i64, modified: std.Io.Timestamp) i64 {
+    const age_ns = @as(i128, now_ms) * std.time.ns_per_ms - modified.nanoseconds;
+    const age_ms = @divFloor(age_ns, std.time.ns_per_ms);
+    return std.math.cast(i64, age_ms) orelse if (age_ms < 0) std.math.minInt(i64) else std.math.maxInt(i64);
+}
+
+test "a file's age holds at the ends of i64 for any time the file system gives" {
+    const now_ms: i64 = 1_800_000_000_000;
+    const at = struct {
+        fn ns(value: i96) std.Io.Timestamp {
+            return .{ .nanoseconds = value };
+        }
+    };
+    try std.testing.expectEqual(@as(i64, 0), fileAgeMs(now_ms, at.ns(@as(i96, now_ms) * std.time.ns_per_ms)));
+    try std.testing.expectEqual(@as(i64, 60_000), fileAgeMs(now_ms, at.ns(@as(i96, now_ms - 60_000) * std.time.ns_per_ms)));
+    try std.testing.expectEqual(@as(i64, -1), fileAgeMs(now_ms, at.ns(@as(i96, now_ms) * std.time.ns_per_ms + 1)));
+    try std.testing.expectEqual(now_ms, fileAgeMs(now_ms, at.ns(0)));
+    const far_ns = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s;
+    try std.testing.expectEqual(std.math.minInt(i64), fileAgeMs(now_ms, at.ns(far_ns)));
+    try std.testing.expectEqual(std.math.maxInt(i64), fileAgeMs(now_ms, at.ns(-far_ns)));
+    try std.testing.expectEqual(std.math.minInt(i64), fileAgeMs(std.math.minInt(i64), at.ns(std.math.maxInt(i96))));
+    try std.testing.expectEqual(std.math.maxInt(i64), fileAgeMs(std.math.maxInt(i64), at.ns(std.math.minInt(i96))));
+}
+
 /// Milliseconds on the awake clock, which every process on the machine shares
 /// and which stops while the machine sleeps (mach uptime on macOS). For
 /// timeouts one process sets and another reads.

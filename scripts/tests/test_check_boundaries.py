@@ -1412,6 +1412,33 @@ class ThreadStartTests(unittest.TestCase):
         self.assertNotIn(b"worker.zig:16:", result.stderr)
         self.assertNotIn(listed_path.encode(), result.stderr)
 
+    def test_a_start_after_the_first_test_is_found_unless_a_test_holds_it(self) -> None:
+        # FXC-3695: the rule read only the code above a file's first test, so
+        # a start in a function after it, outside every test, was never seen.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/worker.zig": (
+                    'const std = @import("std");\n'
+                    'test "first" {}\n'
+                    "fn later() !void {\n"
+                    "    const thread = try std.Thread.spawn(.{}, run, .{});\n"
+                    "    thread.detach();\n"
+                    "}\n"
+                    'test "second" {\n'
+                    "    const thread = try std.Thread.spawn(.{}, run, .{});\n"
+                    "    thread.detach();\n"
+                    "}\n"
+                ),
+            }
+        )
+        result = repo.check("thread-start")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/worker.zig:4:     const thread = try std.Thread.spawn(.{}, run, .{});", result.stderr)
+        self.assertIn(b"src/core/worker.zig:5:     thread.detach();", result.stderr)
+        self.assertNotIn(b"worker.zig:8:", result.stderr)
+        self.assertNotIn(b"worker.zig:9:", result.stderr)
+
 
 class WorkerWaitTests(unittest.TestCase):
     def test_a_wait_on_the_worker_condition_outside_its_wait_methods_is_found(self) -> None:

@@ -508,10 +508,10 @@ pub const FailingDiscovery = struct {
     }
 };
 
-/// Tests only: makes the next refresh thread fail to start.
+/// Tests only: makes the next refresh task fail to start.
 var test_fail_refresh_start: bool = false;
 
-/// Tests only: the next refresh's thread fails to start, as when the system
+/// Tests only: the next refresh's task fails to start, as when the system
 /// has no thread to give.
 pub fn failNextRefreshStartForTest() void {
     comptime std.debug.assert(@import("builtin").is_test);
@@ -2285,7 +2285,7 @@ fn traceRefreshDrop(reason: RefreshDrop, dropped_generation: u64, kept_generatio
 
 const CatalogRefreshTask = struct {
     alloc: Allocator,
-    thread: ?std.Thread = null,
+    future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workspace_root: []u8,
@@ -2372,7 +2372,9 @@ const CatalogRefreshTask = struct {
             self.run();
             return;
         }
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        // An Io task reuses a worker of the process Io instead of starting a
+        // thread for each refresh (R3.9).
+        self.future = try io_mod.getIo().concurrent(run, .{self});
     }
 
     fn run(self: *CatalogRefreshTask) void {
@@ -2552,8 +2554,8 @@ const CatalogRefreshTask = struct {
         if (comptime @import("builtin").is_test) {
             if (test_slow_discovery) |slow| if (slow.release_on_cancel) slow.release();
         }
-        if (self.thread) |thread| thread.join();
-        self.thread = null;
+        if (self.future) |*future| future.await(io_mod.getIo());
+        self.future = null;
     }
 
     fn deinit(self: *CatalogRefreshTask) void {
@@ -2869,9 +2871,9 @@ pub const Runtime = struct {
             return .none;
         };
         if (!task.done.load(.acquire)) return .none;
-        if (task.thread) |thread| {
-            thread.join();
-            task.thread = null;
+        if (task.future) |*future| {
+            future.await(io_mod.getIo());
+            task.future = null;
         }
         // The task stays until its result is taken, so an adoption that fails
         // loses nothing: the next poll takes the same result again.
@@ -2912,9 +2914,9 @@ pub const Runtime = struct {
     ) !RefreshCompletion {
         if (self.refresh_task == null) try self.startPendingRefresh(alloc, workspace_root, root_policy);
         const task = self.refresh_task orelse return .none;
-        if (task.thread) |thread| {
-            thread.join();
-            task.thread = null;
+        if (task.future) |*future| {
+            future.await(io_mod.getIo());
+            task.future = null;
         }
         return self.pollRefresh(alloc, workspace_root, root_policy);
     }
@@ -2940,14 +2942,14 @@ pub const Runtime = struct {
         self.refresh_pending = null;
     }
 
-    /// Tests only: waits for the running refresh's thread, leaving its result
+    /// Tests only: waits for the running refresh's task, leaving its result
     /// for the next poll.
     pub fn joinRefreshForTest(self: *Runtime) void {
         comptime std.debug.assert(@import("builtin").is_test);
         const task = self.refresh_task orelse return;
-        if (task.thread) |thread| {
-            thread.join();
-            task.thread = null;
+        if (task.future) |*future| {
+            future.await(io_mod.getIo());
+            task.future = null;
         }
     }
 
@@ -4738,6 +4740,71 @@ test "a refresh asked for after the draft refresh began makes the sent prompt as
     runtime.noteDraftRefresh(try runtime.requestRefresh(alloc, "/tmp", null, policy));
     _ = try runtime.requestWorkspaceRefresh(alloc, "/tmp", null, policy);
     try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+}
+
+test "a refresh asked for whose scan cannot start still forgets the draft refresh" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    defer resetRefreshStartFailureForTest();
+
+    runtime.noteDraftRefresh(3);
+    failNextRefreshStartForTest();
+    try std.testing.expectError(error.SystemResources, runtime.requestRefresh(alloc, home, home, test_root_policy));
+    try std.testing.expect(!runtime.refreshActive());
+    // The prompt sent next asks for a refresh of its own, not the one from before the request.
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+}
+
+/// Tests only: hands `runtime` a refresh of `generation` whose scan already
+/// ended, failed or with the catalog unchanged, for `pollRefresh` to take as a
+/// real scan's result. The poll frees it.
+fn finishedRefreshForTest(runtime: *Runtime, alloc: Allocator, home: []const u8, generation: u64, failed: bool) !void {
+    const task = try CatalogRefreshTask.create(alloc, home, home, runtime.dir, test_root_policy, generation, runtime.acquireCatalog());
+    if (failed) task.failure = error.AccessDenied else task.unchanged = true;
+    task.done.store(true, .release);
+    runtime.refresh_task = task;
+}
+
+test "two scans that fail in a row answer both prompts at once, and a later scan makes every generation current" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    const first = runtime.nextGeneration();
+    try finishedRefreshForTest(&runtime, alloc, home, first, true);
+    try std.testing.expectEqual(RefreshCompletion.failed, try runtime.pollRefresh(alloc, home, test_root_policy));
+    const second = runtime.nextGeneration();
+    try finishedRefreshForTest(&runtime, alloc, home, second, true);
+    try std.testing.expectEqual(RefreshCompletion.failed, try runtime.pollRefresh(alloc, home, test_root_policy));
+    // A prompt that waited on the first scan reads it failed, also after the second one failed.
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(first));
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(second));
+    runtime.noteDraftRefresh(first);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    const third = runtime.nextGeneration();
+    try finishedRefreshForTest(&runtime, alloc, home, third, false);
+    try std.testing.expectEqual(RefreshCompletion.unchanged, try runtime.pollRefresh(alloc, home, test_root_policy));
+    for ([_]u64{ first, second, third }) |generation| {
+        try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(generation));
+    }
+    // A generation no scan read yet still waits for one.
+    try std.testing.expectEqual(Runtime.GenerationStatus.pending, runtime.generationStatus(runtime.nextGeneration()));
 }
 
 test "a generation reads failed once any scan as new as it failed, also when a newer one failed after it" {
