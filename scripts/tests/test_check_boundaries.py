@@ -15,7 +15,7 @@ import time
 import unittest
 from unittest import mock
 
-from scripts import check_boundaries
+from scripts import check_boundaries, zig_facts
 from scripts.tests.git_env import PlainGitModule
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -124,6 +124,26 @@ RIGHT_NESTED_CAT = "".join(f'"{part}" ++ (' for part in ["agent_", "turn_"] + ["
 # Two names, one of them the field's, joined with 300 parts that each give
 # the same empty name twice: 2^300 joinings, two of them distinct.
 REPEATED_CAT = '(if (c) "x" else "agent_turn_settings")' + ' ++ (if (c) "" else "")' * 300
+
+def test_only_declarations(facts: zig_facts.Facts) -> set[str]:
+    """The names of the file's private top-level declarations that only its
+    tests reach: each use of one is in a test or in another such
+    declaration, a fixture or a helper of the tests."""
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for first, last, is_test, public, name in facts.decls:
+        if not is_test and not public and name is not None:
+            spans.setdefault(name, []).append((first, last))
+    tests = [(first, last) for first, last, _ in facts.tests]
+    changed = True
+    while changed:
+        changed = False
+        held = tests + [span for kept in spans.values() for span in kept]
+        for name in list(spans):
+            if any(used == name and not any(first <= line <= last for first, last in held) for line, used in facts.uses):
+                del spans[name]
+                changed = True
+    return set(spans)
+
 
 class Repo:
     """A repository with the boundary checks and the files a case writes."""
@@ -791,12 +811,25 @@ class ScanTests(unittest.TestCase):
                     result = repo.check(name)
                     self.assertEqual(1, result.returncode, result.stderr)
                     self.assertIn(f"\n{folder}/plan.zig:{text.count(chr(10))}: {shown}\n".encode(), result.stderr)
-            # Code in the test or after it on that line is the test's. The
-            # test starts at a byte, so text of many bytes for each character
-            # before it moves it on no further.
+            # Code after the test on its last line is the module's too (the
+            # deep review of #5368: under `// zig fmt: off`, a test's span
+            # that ran to the end of its last line hid it).
+            for text, shown in (
+                ('const std = @import("std");\ntest "t" { _ = std.Io; } const io = std.Io;\n', 'test "t" { _ = std.Io; } const io = std.Io;'),
+                ('test "t" {} var late: u8 = 0;\n', 'test "t" {} var late: u8 = 0;'),
+            ):
+                with self.subTest(name, text=text):
+                    self.assertTrue(zig_accepts(text.encode()), text)
+                    repo = Repo(self)
+                    repo.write({f"{folder}/plan.zig": text})
+                    result = repo.check(name)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f"\n{folder}/plan.zig:{text.count(chr(10))}: {shown}\n".encode(), result.stderr)
+            # Code in the test is the test's. The test starts at a byte, so
+            # text of many bytes for each character before it moves it on no
+            # further.
             for text in (
-                'const std = @import("std");\ntest "t" { _ = std.Io; } const io = std.Io;\n',
-                'test "t" {} var late: u8 = 0;\n',
+                'const std = @import("std");\ntest "t" { _ = std.Io; }\n',
                 'const std = @import("std");\nconst s = "' + "\u00e9" * 30 + '"; test "t" { _ = std.Io; }\n',
             ):
                 with self.subTest(name, text=text):
@@ -1593,6 +1626,55 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
         self.assertIn(b"src/gateway/client.zig:2:     _ = try client.request(.GET, uri, .{});", result.stderr)
         self.assertNotIn(b"client.zig:5:", result.stderr)
         self.assertNotIn(b"client.zig:9:", result.stderr)
+
+    def test_a_call_or_a_pattern_beside_a_test_on_its_line_is_the_module_s(self) -> None:
+        # The deep review of #5368: a door scan took a test's whole first and
+        # last lines as the test's, so a call before the test on its first
+        # line, or after it on its last, went unchecked.
+        request = "_ = try client.request(.GET, uri, .{});"
+        for text in (
+            f'fn open(client: *Client) !void {{ {request} }} test "t" {{}}\n',
+            f'test "t" {{}} fn late(client: *Client) !void {{ {request} }}\n',
+        ):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/gateway/client.zig": text})
+                result = repo.check("request-door")
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f"src/gateway/client.zig:1: {text.rstrip()}".encode(), result.stderr)
+        repo = Repo(self)
+        repo.write({"src/gateway/client.zig": f'test "t" {{ {request} }}\n'})
+        result = repo.check("request-door")
+        self.assertEqual(0, result.returncode, result.stderr)
+        # A rule's line patterns read the code outside the tests the same way.
+        remove = "var removed = shell.notebook.entries.orderedRemove(index); _ = &removed;"
+        for text, code in (
+            (f'fn drop(shell: *S, index: usize) void {{ {remove} }} test "t" {{}}\n', 1),
+            (f'test "t" {{}} fn drop(shell: *S, index: usize) void {{ {remove} }}\n', 1),
+            (f'test "t" {{ {remove} }}\n', 0),
+        ):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/ui/transcript/painter.zig": text})
+                result = repo.check("transcript-write")
+                self.assertEqual(code, result.returncode, result.stderr)
+
+    def test_each_declaration_a_door_scan_lists_is_a_private_one_that_only_tests_use(self) -> None:
+        # The deep review of #5354: a listed declaration that is gone, made
+        # pub, or used by production code would let its rule pass code it
+        # must check, and the checker itself only needs the file to exist.
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                if not isinstance(rule, check_boundaries.DoorScan) or not rule.allowed_decls:
+                    continue
+                read = zig_facts.read(ROOT, sorted({path for path, _ in rule.allowed_decls}))
+                for path, decl in rule.allowed_decls:
+                    with self.subTest(name, path=path, decl=decl):
+                        facts = read[path]
+                        found = [entry for entry in facts.decls if entry[4] == decl and not entry[2]]
+                        self.assertTrue(found, f"{path} declares no {decl} at its top level")
+                        self.assertFalse(any(entry[3] for entry in found), f"{path}: {decl} is pub")
+                        self.assertIn(decl, test_only_declarations(facts), f"{path}: code outside the tests uses {decl}")
 
     def test_a_session_log_append_after_the_first_test_is_found(self) -> None:
         repo = Repo(self)
