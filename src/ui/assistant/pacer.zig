@@ -3559,9 +3559,11 @@ test "a live flip into an open that sets only a color the old one did not still 
 test "the restore log, the SGR tracker, and the terminal engine read an SGR's reset alike" {
     // From #5375's deep review: the log read `ESC[38;05;0m` as a reset and
     // dropped the style the tracker kept, and read a color cut short, as in
-    // `ESC[38;0m`, as no reset, though the tracker and the terminal reset
-    // there. The engine reads a colon as a semicolon, so for a colon form
-    // the tracker, which reads one as tmux does, is the reference.
+    // `ESC[38;0m`, as no reset, though the tracker and fx's terminal engine
+    // reset there. tmux 3.6 does not reset at `ESC[38;0m`: it takes the 0
+    // as the color's mode and keeps the style (FXC-3778). The engine reads
+    // a colon as a semicolon, so for a colon form the tracker, which reads
+    // one as tmux does, is the reference.
     const alloc = std.testing.allocator;
     const prefix = "\x1b[1;3;38;5;9;48;5;10m";
     const Case = struct { escape: []const u8, resets: bool };
