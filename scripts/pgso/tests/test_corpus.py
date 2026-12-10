@@ -127,6 +127,7 @@ VERIFICATION_E2E_TESTS = (
 EXCLUDED_E2E_TESTS = (
     "ci-shards.test.ts",
     "context-limits-live.test.ts",
+    "file-wait-helpers.test.ts",
     "notifications.test.ts",
     "preloaded-libraries.test.ts",
     "tmux-helpers.test.ts",
