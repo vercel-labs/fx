@@ -4564,6 +4564,14 @@ test "the password and cookie rules read at most max_field_line_bytes of a line"
     var reader: SegmentReader = .init("{\"a\":\"ab\\ncd\"}");
     try std.testing.expect(reader.advanceTo(11));
     try std.testing.expectEqual(@as(?usize, 10), reader.ruleAt().?.line_start);
+    // A field's end is read at most max_field_line_bytes on, so a value that
+    // a longer line follows is not a field that ends its line.
+    const value: SecretSpan = .{ .prefix_end = 0, .value_len = 1, .kind = "test" };
+    const long_tail = "x" ++ repeat(" ", max_field_line_bytes + 8) ++ "y";
+    try std.testing.expect(!fieldEndsAfter(.plain(long_tail), value, null));
+    try std.testing.expect(fieldEndsAfter(.plain("x" ++ repeat(" ", max_field_line_bytes - 1) ++ "\ny"), value, null));
+    try std.testing.expect(fieldEndsAfter(.plain("x  \\ny"), value, null));
+    try std.testing.expect(!fieldEndsAfter(.plain("x  y"), value, null));
 }
 
 test "maskSecrets masks a long line of password and cookie words in one pass" {
