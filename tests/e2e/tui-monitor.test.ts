@@ -103,8 +103,10 @@ function monitorRequests(profile: Profile): string[] {
   return profile.gateway.requests.map((request) => request.body).filter((body) => body.includes('\\"source\\":\\"monitor\\"'));
 }
 
+const MONITOR_MENU_LINE = "- monitor: Watch CI, PRs, logs, or deploys: run a command, get new output as messages, or stop on a match.";
+
 for (const enabled of [false, true]) {
-  test.skipIf(!tmuxAvailable())(`the monitor tool is ${enabled ? "offered with" : "absent without"} experimental.monitor`, async () => {
+  test.skipIf(!tmuxAvailable())(`the monitor tool is ${enabled ? "listed behind toolbox by default with" : "absent without"} experimental.monitor`, async () => {
     const profile = new Profile(`flag-${enabled ? "on" : "off"}`, FX_BIN);
     let passed = false;
     try {
@@ -115,8 +117,11 @@ for (const enabled of [false, true]) {
       await shell.session.sendText("Say hello.");
       await shell.session.waitForText("HELLO_FLAG", 30_000);
       const tools = offeredTools(profile);
+      const menu = toolboxMenu(profile);
       expect(tools).toContain("shell");
-      expect(tools.includes("monitor")).toBe(enabled);
+      // Default placement puts monitor behind toolbox, never in the direct tool list.
+      expect(tools).not.toContain("monitor");
+      expect(menu.includes(MONITOR_MENU_LINE)).toBe(enabled);
       // Off, nothing of a monitor ran or was kept.
       if (!enabled) {
         expect(monitorTrace(profile, "event=")).toHaveLength(0);
@@ -128,6 +133,52 @@ for (const enabled of [false, true]) {
     }
   }, TIMEOUT);
 }
+
+test.skipIf(!tmuxAvailable())("with default settings toolbox run monitor starts mon-1, delivers events, and returns until guidance", async () => {
+  const profile = new Profile("default-toolbox-run", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings(ON);
+    profile.script("Watch the poller via toolbox.", [
+      () => fakeGatewayToolCall("bad_until", "toolbox", { run: "monitor", arguments: { action: "start", command: GATED_POLLER, label: "poll", until: "(?i)tick" } }),
+      () => fakeGatewayToolCall("run_start", "toolbox", { run: "monitor", arguments: { action: "start", command: GATED_POLLER, label: "poll" } }),
+      () => fakeGatewayFinalText("TOOLBOX_STARTED"),
+      () => fakeGatewayFinalText("TOOLBOX_SAW_TICK"),
+    ]);
+    const shell = await profile.launch({ env: TRACED });
+    await shell.session.sendText("Watch the poller via toolbox.");
+    await shell.session.waitForReplyAndTurnEnd("TOOLBOX_STARTED", 30_000);
+    expect(offeredTools(profile)).not.toContain("monitor");
+    expect(toolboxMenu(profile)).toContain(MONITOR_MENU_LINE);
+    const badResult = (JSON.parse(toolResult(profile, "bad_until")) as { value: string }).value;
+    expect(badResult).toContain('"(?i)" at byte 0');
+    expect(badResult).toContain("[Ee]rror");
+    expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
+    openGate(profile);
+    await shell.session.waitForText("TOOLBOX_SAW_TICK", 30_000);
+    expect(monitorRequests(profile).at(-1)).toContain("tick-1");
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("tool_placement.monitor direct restores the direct monitor tool", async () => {
+  const profile = new Profile("direct-override", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ ...ON, tool_placement: { monitor: "direct" } });
+    profile.answer("Say hello.", "HELLO_DIRECT");
+    const shell = await profile.launch({ env: TRACED });
+    await shell.session.sendText("Say hello.");
+    await shell.session.waitForText("HELLO_DIRECT", 30_000);
+    expect(offeredTools(profile)).toContain("monitor");
+    expect(toolboxMenu(profile)).not.toContain("- monitor:");
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);
 
 scenario("a monitor's output wakes an idle agent, at most once every ten seconds, and stop ends it", async (profile) => {
   profile.script("Watch the poller.", [
@@ -339,10 +390,10 @@ scenario("a crashed session opened from the /resume picker tells the agent which
 });
 
 for (const [name, settings, listed] of [
-  ["with the experiment off", { tool_placement: { monitor: "toolbox" } }, false],
-  ["with the shell tool denied", { ...ON, tool_placement: { monitor: "toolbox" }, permission: { shell: "deny" } }, false],
-  ["with the monitor tool denied", { ...ON, tool_placement: { monitor: "toolbox" }, permission: { monitor: "deny" } }, false],
-  ["with the experiment on", { ...ON, tool_placement: { monitor: "toolbox" } }, true],
+  ["with the experiment off", {}, false],
+  ["with the shell tool denied", { ...ON, permission: { shell: "deny" } }, false],
+  ["with the monitor tool denied", { ...ON, permission: { monitor: "deny" } }, false],
+  ["with the experiment on", ON, true],
 ] as const) {
   test.skipIf(!tmuxAvailable())(`toolbox placement lists the monitor tool only where it is offered: ${name}`, async () => {
     const profile = new Profile(`toolbox-${listed ? "on" : name.length}`, FX_BIN);
@@ -366,11 +417,11 @@ for (const [name, settings, listed] of [
       // The menu is there, with the default tool behind it, so a missing
       // monitor line is a real absence.
       expect(menu).toContain("- install_skill:");
-      expect(menu.includes("- monitor:")).toBe(listed);
+      expect(menu.includes(MONITOR_MENU_LINE)).toBe(listed);
       expect(offeredTools(profile)).not.toContain("monitor");
       // Open gives its definition and run lists the monitors only where the
       // tool is offered.
-      expect(toolResult(profile, "open_monitor").includes("Watch something that takes time")).toBe(listed);
+      expect(toolResult(profile, "open_monitor").includes("Watch CI, PRs, logs, or deploys")).toBe(listed);
       expect(toolResult(profile, "run_monitor").includes("No monitors")).toBe(listed);
       passed = true;
     } finally {
@@ -383,7 +434,7 @@ test.skipIf(!tmuxAvailable())("a monitor start through toolbox is refused by a b
   const profile = new Profile("toolbox-bash-deny", FX_BIN);
   let passed = false;
   try {
-    profile.settings({ ...ON, tool_placement: { monitor: "toolbox" }, permission: { bash: "deny" } });
+    profile.settings({ ...ON, permission: { bash: "deny" } });
     profile.script("Start it.", [
       () => fakeGatewayToolCall("run_start", "toolbox", { run: "monitor", arguments: { action: "start", command: POLLER, label: "poller" } }),
       () => fakeGatewayFinalText("START_TRIED"),

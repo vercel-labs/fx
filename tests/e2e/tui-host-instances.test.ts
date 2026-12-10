@@ -896,8 +896,11 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
       });
       // Title requests carry the marker too, but no tools.
       const requestFor = (marker: string) => bodies.find((body) => toolNames(body).length > 0 && userTexts(body).at(-1)?.includes(marker))!;
-      expect(toolNames(requestFor("MONITOR_FIRST"))).toContain("monitor");
+      // Default placement puts monitor behind toolbox on the first instance only.
+      expect(toolNames(requestFor("MONITOR_FIRST"))).not.toContain("monitor");
+      expect(requestFor("MONITOR_FIRST")).toContain("- monitor:");
       expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("monitor");
+      expect(requestFor("MONITOR_SECOND")).not.toContain("- monitor:");
       expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("shell");
     },
     120_000,
@@ -906,11 +909,12 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
   test(
     "/close on the first instance removes its monitor record, so a later resume reports no restart",
     async () => {
-      // The model starts one long monitor, then answers once the start is back.
+      // The model starts one long monitor through toolbox (its default placement),
+      // then answers once the start is back.
       const startThenAnswer = (body: string): Response =>
         answered(body)
           ? text("monitor_started", "MONITOR_CLOSE_STARTED")
-          : call("start_monitor", "monitor", { action: "start", command: "sleep 600", label: "sleeper" });
+          : call("start_monitor", "toolbox", { run: "monitor", arguments: { action: "start", command: "sleep 600", label: "sleeper" } });
       await withHost(startThenAnswer, {
         instances: 2,
         settings: { experimental: { monitor: true } },

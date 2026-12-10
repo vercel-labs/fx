@@ -731,8 +731,8 @@ describe("toolbox", () => {
       fakeGatewayToolCall("find_monitor", "toolbox", { search: "watch command output monitor" }),
       fakeGatewayFinalText("TOOLBOX_MONITOR_DONE"),
     ]);
-    // fx ask has no monitors, so the placement must have no effect there.
-    const result = await runFx(["--tool-placement", "monitor=toolbox", "ask", "--json", "--auto", "--no-save", "Watch the build."], {
+    // fx ask has no monitors, so default toolbox placement has no effect there.
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Watch the build."], {
       cwd: root.workspace,
       env: env(root, active),
       timeoutMs: 30_000,
@@ -744,7 +744,7 @@ describe("toolbox", () => {
     expect(menu).toContain("- install_skill:");
     expect(menu).not.toContain("- monitor:");
     const last = body(raws.at(-1)!);
-    expect(resultValue(last, "open_monitor")).not.toContain("Watch something that takes time");
+    expect(resultValue(last, "open_monitor")).not.toContain("Watch CI, PRs, logs, or deploys");
     const found = JSON.parse(resultValue(last, "find_monitor") || "{}") as { tools?: Array<{ name: string }> };
     expect((found.tools ?? []).map((tool) => tool.name)).not.toContain("monitor");
   }, 40_000);

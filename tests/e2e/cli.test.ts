@@ -5546,6 +5546,8 @@ describe("cli: status", () => {
 
         const defaults = await runFx(["config", "get", "tool_placement.install_skill"], { cwd, env });
         expect([defaults.code, defaults.stdout]).toEqual([0, "toolbox\n"]);
+        const monitorDefault = await runFx(["config", "get", "tool_placement.monitor"], { cwd, env });
+        expect([monitorDefault.code, monitorDefault.stdout]).toEqual([0, "toolbox\n"]);
         const set = await runFx(["config", "set", "tool_placement.web_search", "Toolbox"], { cwd, env });
         expect([set.code, set.stdout, set.stderr]).toEqual([0, "tool_placement.web_search set to toolbox in ~/.fx/settings.json.\n", ""]);
         const direct = await runFx(["config", "set", "tool_placement.install_skill", "direct"], { cwd, env });
