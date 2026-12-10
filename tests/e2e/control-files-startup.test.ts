@@ -417,6 +417,8 @@ describe("control files at startup: a held hook change makes a review-free step 
   const reviewFreeStep = (_root: Root) => "bun run dev";
   const clearEveryReview = { classifierResponses: Array.from({ length: 32 }, () => fakeGatewayPermissionDecision("clear")) };
   const hookRunCount = (root: Root) => (existsSync(root.hookRan) ? readFileSync(root.hookRan, "utf8").trim().split("\n").filter(Boolean).length : 0);
+  // The PreToolUse runs alone: the SessionStart hook writes its own line.
+  const preToolUseRuns = (root: Root) => (existsSync(root.hookRan) ? readFileSync(root.hookRan, "utf8").split("\n").filter((line) => line === "pre").length : 0);
 
   // The two hook changes a held start must hold. Each prepares the profile before the first run and changes it after.
   const changes = [
@@ -525,6 +527,24 @@ describe("control files at startup: a held hook change makes a review-free step 
       } finally { gw.stop(); }
     }, TIMEOUT * 3);
 
+    test(`ACP after kill -9 and ${change.name}: the person keeps the change, and the review-free step runs with the kept hook`, async () => {
+      const root = await heldStart(change);
+      const gw = startDynamicFakeGateway((body) => {
+        if (!body.includes('"role":"user"')) return fakeGatewayFinalText("title");
+        return body.includes('"step_1"') ? fakeGatewayFinalText("ACP_DONE") : fakeShellRun("step_1", reviewFreeStep(root));
+      }, clearEveryReview);
+      try {
+        // The person keeps the change. Keep ends the hold, so the step is not asked; it runs only once the hooks are
+        // loaded from the kept state, so the person's hook sees it.
+        const hooksBefore = preToolUseRuns(root);
+        const asked = await acpPrompt(root, gw, () => "allow_once");
+        expect(asked.some((params) => ASKED.test(params)), JSON.stringify(asked)).toBe(true);
+        expect(asked.some((params) => params.includes("bun run dev")), JSON.stringify(asked)).toBe(false);
+        expect(existsSync(markPath(root))).toBe(true);
+        expect(preToolUseRuns(root) - hooksBefore, existsSync(root.hookRan) ? readFileSync(root.hookRan, "utf8") : "").toBe(1);
+      } finally { gw.stop(); }
+    }, TIMEOUT * 3);
+
     test(`ACP subagent after kill -9 and ${change.name}: the person allows the subagent, and the child's review-free step is still asked and does not run`, async () => {
       const root = await heldStart(change);
       const gw = startDynamicFakeGateway((body) => {
@@ -543,6 +563,27 @@ describe("control files at startup: a held hook change makes a review-free step 
         expect(asked.some((params) => params.includes("bun run dev")), JSON.stringify(asked)).toBe(true);
         expect(existsSync(markPath(root))).toBe(false);
         expect(hookRunCount(root)).toBe(0);
+      } finally { gw.stop(); }
+    }, TIMEOUT * 3);
+
+    test(`ACP subagent after kill -9 and ${change.name}: the person keeps the change, and the child's review-free step runs with the kept hook`, async () => {
+      const root = await heldStart(change);
+      const gw = startDynamicFakeGateway((body) => {
+        if (body.includes("CHILD_TASK") && !body.includes('"sub_1"')) {
+          return body.includes('"child_1"') ? fakeGatewayFinalText("CHILD_DONE") : fakeShellRun("child_1", reviewFreeStep(root));
+        }
+        if (!body.includes('"role":"user"')) return fakeGatewayFinalText("title");
+        if (body.includes('"sub_1"')) return fakeGatewayFinalText("ACP_DONE");
+        return fakeGatewayToolCall("sub_1", "subagent", { request: { action: "message", agent: "helper", message: "CHILD_TASK run the step." } });
+      }, clearEveryReview);
+      try {
+        const hooksBefore = preToolUseRuns(root);
+        const asked = await acpPrompt(root, gw, () => "allow_once");
+        expect(asked.some((params) => ASKED.test(params)), JSON.stringify(asked)).toBe(true);
+        expect(asked.some((params) => params.includes("bun run dev")), JSON.stringify(asked)).toBe(false);
+        expect(existsSync(markPath(root))).toBe(true);
+        // Only the child's shell step matches the person's PreToolUse hook.
+        expect(preToolUseRuns(root) - hooksBefore, existsSync(root.hookRan) ? readFileSync(root.hookRan, "utf8") : "").toBe(1);
       } finally { gw.stop(); }
     }, TIMEOUT * 3);
 

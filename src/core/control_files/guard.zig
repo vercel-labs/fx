@@ -76,6 +76,7 @@ pub fn allowRulesPaused() bool {
 pub fn resumeAllowRules() void {
     allow_rules_paused.store(false, .release);
     actions_need_person.store(false, .release);
+    hooks_load_pending.store(false, .release);
     requests_held.store(false, .release);
 }
 
@@ -99,8 +100,19 @@ pub fn setRequestsHeldForTest(value: bool) void {
 /// has not decided yet: every action needs their approval, so no action evades a hook that fx may not load.
 var actions_need_person = std.atomic.Value(bool).init(false);
 
+/// The person's answer changed what fx applies from a hook item, and the hooks are not loaded from the accepted state
+/// yet: actions stay held until the surface's re-apply loaded them (`hooksLoaded`), so no action runs between an answer
+/// that lifts a start's hold and the hooks it now has (`tests/tla/control_files/ControlGuard.tla`
+/// KeptHooksGuardActions).
+var hooks_load_pending = std.atomic.Value(bool).init(false);
+
 pub fn actionsNeedPerson() bool {
-    return actions_need_person.load(.acquire);
+    return actions_need_person.load(.acquire) or hooks_load_pending.load(.acquire);
+}
+
+/// The surface loaded the hooks from the accepted state after an answer: the answer's hold, if any, ends.
+pub fn hooksLoaded() void {
+    if (hooks_load_pending.swap(false, .acq_rel)) debug_trace.logf("control_files", "hooks loaded after the answer: actions go on", .{});
 }
 
 /// Tests only: sets what a held start sets, so callers' handling of it can be tested alone.
@@ -1088,6 +1100,10 @@ pub const Guard = struct {
             }
         }
         self.forgetPastIfAnswered();
+        // Set before the start's hold can lift, so no moment lets an action through without the hooks the answer gave.
+        if (out.reapply.contains(.hooks) and !hooks_load_pending.swap(true, .acq_rel)) {
+            debug_trace.logf("control_files", "actions wait for the hooks to load after the answer", .{});
+        }
         self.noteBlockedActions();
         return out.outcome();
     }
@@ -2581,8 +2597,50 @@ test "a start beside another run or after an unclean exit with the trust file ch
     const asked = try guard.check(arena);
     try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
     try std.testing.expect(actionsNeedPerson());
-    _ = try guard.answer(arena, asked.questions[0].id, true);
+    const kept = try guard.answer(arena, asked.questions[0].id, true);
+    // The kept trust file changes the hooks, so actions stay held until the surface loaded them from it.
+    try std.testing.expect(kept.reapply.contains(.hooks));
+    try std.testing.expect(actionsNeedPerson());
+    hooksLoaded();
     try std.testing.expect(!actionsNeedPerson());
+}
+
+test "a Not now answer keeps the start's hold after the hooks load again" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = "{\"version\":1,\"folders\":[\"/w\"]}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        const first = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+        try first.checkAndKeep(arena);
+        actedOnce(first);
+        first.deinit();
+    }
+    const stale = try record.writeMarker(alloc, try record.folder(arena, root), .{ .pid = 999_999_999, .start = 9 });
+    defer alloc.free(stale);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = "{\"version\":1,\"folders\":[]}" });
+
+    const guard = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+    defer guard.deinit();
+    defer resumeAllowRules();
+    try guard.checkAndKeep(arena);
+    const asked = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
+    // Not now keeps the file held for this run: the surface loads the same held hooks again, and every action still
+    // waits for the person.
+    _ = try guard.answer(arena, asked.questions[0].id, false);
+    try std.testing.expect(actionsNeedPerson());
+    hooksLoaded();
+    try std.testing.expect(actionsNeedPerson());
 }
 
 test "a start after an unclean exit with the provider changed sends no prompt for the whole run, and says so in its question" {

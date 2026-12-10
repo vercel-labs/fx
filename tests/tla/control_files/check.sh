@@ -61,6 +61,8 @@
 #                              which has no hooks                        NeverWritesMeet
 #   uncertain-no-action-hold   the uncertain start serves no hooks but
 #                              holds no action                           HooksWithheldHoldsActions
+#   keep-lifts-before-hooks-load the person's keep ends the start's hold
+#                              before the surface loaded the kept hooks  KeptHooksGuardActions
 #   person-step-accepts-undecided a person's step on an item the
 #                              uncertain start left undecided reads the
 #                              held disk, writes it merged, and is
@@ -150,6 +152,7 @@ ControlGuard mutant-record-is-authority NoAgentGrantHonored
 ControlGuard mutant-uncertain-loads-hook NoAgentGrantHonored
 ControlGuard mutant-not-now-writes-meet NeverWritesMeet
 ControlGuard mutant-uncertain-no-action-hold HooksWithheldHoldsActions
+ControlGuard mutant-keep-lifts-before-hooks-load KeptHooksGuardActions
 ControlGuard mutant-person-step-accepts-undecided NoAgentGrantHonored
 ControlGuard gap-escape-after-exit NoAgentGrantHonored
 ControlGuard gap-record-forged NoAgentGrantHonored

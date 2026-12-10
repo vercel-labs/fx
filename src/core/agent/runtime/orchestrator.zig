@@ -10599,9 +10599,15 @@ fn guardControlFiles(deps: *const AgentRuntimeDeps, point: control_files.Point, 
         null;
     if (settings) |now| {
         if (reapply.contains(.permission_mode)) control_files.applyAcceptedMode(types.PermissionMode, now.permission_mode, person_kept.contains(.permission_mode));
-        if (reapply.contains(.hooks) and !now.experimental_hooks) if (user_hooks) |runtime| runtime.turnOff();
+        // A start that held `experimental.hooks` started the hooks off; the person's "keep" turns them on.
+        if (reapply.contains(.hooks)) if (user_hooks) |runtime| {
+            if (now.experimental_hooks) runtime.turnOn() else runtime.turnOff();
+        };
     }
-    if (reapply.contains(.hooks)) if (user_hooks) |runtime| runtime.reload();
+    if (reapply.contains(.hooks)) {
+        if (user_hooks) |runtime| runtime.reload();
+        control_files.hooksLoaded();
+    }
     // The permission rules need nothing here: a narrowing paused the allow rules in the guard (`control_files.allowRulesPaused`).
     if (deps.reapply_control_files) |host| host(deps.ctx, reapply, person_kept);
 }

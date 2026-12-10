@@ -23,6 +23,9 @@ const testing_pid = @import("../shared/testing_pid.zig");
 pub const Options = struct {
     /// The `experimental.hooks` setting. When false, fx reads no hook file and only builtins run.
     enabled: bool,
+    /// Whether the control-file guard may turn the hooks on while fx runs (`Runtime.turnOn`). False where this
+    /// surface never runs the person's hooks, such as ACP's minimal kernel.
+    may_turn_on: bool = true,
     home: ?[]const u8,
     workspace_root: []const u8,
     /// fx's own in-process handlers. Borrowed; they must outlive the runtime.
@@ -100,9 +103,9 @@ const session_end_exit_budget_ms: i64 = 1500;
 pub const Runtime = struct {
     alloc: std.mem.Allocator,
     enabled: bool,
-    /// 1 once `experimental.hooks` was turned off outside this session while fx runs: no hook runs from then on. A
-    /// word, so it leaves no padding byte in the app (main.zig `checkNoPointerIntoInitLocal`).
-    off: std.atomic.Value(usize) = .init(0),
+    /// How the control-file guard switched `experimental.hooks` while fx runs, one of the `switch_*` values. A word,
+    /// so it leaves no padding byte in the app (main.zig `checkNoPointerIntoInitLocal`).
+    switched: std.atomic.Value(usize) = .init(switch_none),
     home: ?[]u8,
     workspace_root: []u8,
     builtins: []const hooks.Builtin,
@@ -143,8 +146,18 @@ pub const Runtime = struct {
             .workspace_root = workspace_root,
             .builtins = options.builtins,
             .native = .{ .owner = live_groups.newOwner() },
+            .switched = .init(if (options.may_turn_on) switch_none else switch_never),
         };
     }
+
+    /// Not switched: hooks run as `enabled` says.
+    const switch_none: usize = 0;
+    /// Turned off while fx runs: no hook runs from then on, until a turn on.
+    const switch_off: usize = 1;
+    /// Turned on while fx runs: hooks run, as if fx had started with them on.
+    const switch_on: usize = 2;
+    /// This surface never runs the person's hooks: a switch changes nothing.
+    const switch_never: usize = 3;
 
     /// The awake-clock time an exit's SessionEnd hooks must finish by, or null for a session that does not end
     /// at exit. The first exit sets the deadline, and every later exit of this runtime uses it, so the runtime
@@ -276,15 +289,35 @@ pub const Runtime = struct {
         self.refresh();
     }
 
-    /// Whether hooks run: on at the start, and not turned off since.
-    fn on(self: *const Runtime) bool {
-        return self.enabled and self.off.load(.acquire) == 0;
+    /// Whether hooks run: on at the start or turned on since, and not turned off since.
+    pub fn on(self: *const Runtime) bool {
+        return switch (self.switched.load(.acquire)) {
+            switch_none => self.enabled,
+            switch_on => true,
+            else => false,
+        };
     }
 
     /// `experimental.hooks` was turned off outside this session: no hook runs from the next event on, as if fx had
     /// started with it off. The control-file guard's re-apply calls it.
     pub fn turnOff(self: *Runtime) void {
-        if (self.off.swap(1, .acq_rel) == 0 and self.enabled) debug_trace.logf("hooks", "hooks turned off: experimental.hooks changed outside this session", .{});
+        self.switchTo(switch_off, "hooks turned off: experimental.hooks changed outside this session");
+    }
+
+    /// The accepted `experimental.hooks` is on, such as after the person kept a change that a held start did not
+    /// load: hooks run from the next event on, as if fx had started with it on. The caller reloads the hook files
+    /// next (`reload`). The control-file guard's re-apply calls it.
+    pub fn turnOn(self: *Runtime) void {
+        self.switchTo(switch_on, "hooks turned on: the accepted experimental.hooks is on");
+    }
+
+    fn switchTo(self: *Runtime, to: usize, trace: []const u8) void {
+        const was_on = self.on();
+        var current = self.switched.load(.acquire);
+        while (current != switch_never) {
+            current = self.switched.cmpxchgWeak(current, to, .acq_rel, .acquire) orelse break;
+        }
+        if (was_on != self.on()) debug_trace.logf("hooks", "{s}", .{trace});
     }
 
     /// Points the runtime at another workspace; the next refresh reloads.
@@ -1323,6 +1356,57 @@ test "a disabled runtime still runs its builtins" {
     defer outcome.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
     try std.testing.expectEqualStrings("ding", outcome.notices[0].text);
+}
+
+test "a runtime that started off runs the person's hooks once turned on, and stops once turned off" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeProfile(alloc, &fixture, profile_deny_text);
+    try trustFolderNow(alloc, &fixture);
+
+    var env = try testEnv(alloc);
+    defer env.deinit();
+    var runtime = try Runtime.init(alloc, .{ .enabled = false, .home = fixture.home, .workspace_root = fixture.workspace });
+    defer runtime.deinit();
+    runtime.native.base_env = &env;
+    const fields = [_]hooks.Field{
+        .{ .key = "tool_name", .value = .{ .string = "shell" } },
+    };
+    const event = testEvent(fixture.workspace, &fields);
+
+    // A start that held `experimental.hooks` started the runtime off, and a reload alone keeps it off.
+    runtime.reload();
+    try std.testing.expect(!runtime.on());
+    try std.testing.expect((try runtime.dispatch(alloc, event, true, null)) == null);
+
+    // The person kept the change: the re-apply turns the hooks on and reloads, and the next event runs the hook.
+    runtime.turnOn();
+    runtime.reload();
+    try std.testing.expect(runtime.on());
+    var outcome = (try runtime.dispatch(alloc, event, true, null)).?;
+    defer outcome.deinit(alloc);
+    try std.testing.expectEqual(hooks.Decision.deny, outcome.decision);
+    try std.testing.expectEqual(@as(usize, 1), outcome.ran);
+
+    runtime.turnOff();
+    try std.testing.expect(!runtime.on());
+    try std.testing.expect((try runtime.dispatch(alloc, event, true, null)) == null);
+}
+
+test "a runtime that may not turn on stays off when the guard turns the hooks on" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeProfile(alloc, &fixture, profile_deny_text);
+    try trustFolderNow(alloc, &fixture);
+
+    var runtime = try Runtime.init(alloc, .{ .enabled = false, .may_turn_on = false, .home = fixture.home, .workspace_root = fixture.workspace });
+    defer runtime.deinit();
+    runtime.turnOn();
+    runtime.reload();
+    try std.testing.expect(!runtime.on());
+    try std.testing.expectEqual(@as(usize, 0), runtime.summary().hooks);
 }
 
 test "held hooks name each waiting file once, in any layer" {

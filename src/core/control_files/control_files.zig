@@ -105,6 +105,13 @@ pub fn actionsNeedPerson() bool {
     return guard_mod.actionsNeedPerson();
 }
 
+/// The surface's re-apply loaded the hooks from the accepted state. An answer that changed a hook item keeps actions
+/// held until this call.
+pub fn hooksLoaded() void {
+    if (comptime is_wasm) return;
+    guard_mod.hooksLoaded();
+}
+
 /// Whether this run sends no model request: its start could not tell which place to send prompts the person chose
 /// (`meet.Narrower.holds_requests`). It lasts for the run, since fx picks its provider once.
 pub fn requestsHeld() bool {

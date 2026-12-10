@@ -4261,6 +4261,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         if (state.user_hooks) |*old| old.deinit();
         state.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
             .enabled = startup.experimental_hooks and !state.cfg.minimalKernel(),
+            .may_turn_on = !state.cfg.minimalKernel(),
             .home = state.cfg.home_override orelse io_mod.homeDir(),
             .workspace_root = state.workspace_root,
         }) catch |err| blk: {

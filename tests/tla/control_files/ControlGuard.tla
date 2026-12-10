@@ -175,6 +175,10 @@
                                         file
      mutant-uncertain-no-action-hold    the uncertain start serves no hooks but
                                         holds no action
+     mutant-keep-lifts-before-hooks-load the person's keep ends the uncertain
+                                        start's hold before the surface loaded
+                                        the kept hooks, so an action runs with
+                                        neither the answer nor the hooks
      mutant-person-step-accepts-undecided a person's step on an undecided item,
                                         which carries the held disk content
                                         along, is accepted whole
@@ -246,15 +250,16 @@ VARIABLES
     reapplyDue,   \* a load check took a narrowing of folder trust; the next check derives applied again
     uncertain,    \* per item: this run's start trusted neither the record nor the disk, and serves no hooks
     startDisk,    \* per item: the disk as this run's start found it
-    actionsHeld   \* the uncertain start holds every action until the person decides
+    actionsHeld,  \* the uncertain start holds every action until the person decides
+    keptLoadDue   \* the person kept a folder trust version, and the surface has not loaded the hooks from it yet
 
 vars == <<log, disk, snap, known, record, hint, cleanExit, running, surface, phase,
           stepKind, stepsLeft, active, bgAlive, escAlive, pend, question, held,
           heldCopies, honored, droppedPerson, revertedNarrowing, guardOff, runs, stale, loading,
-          personWrite, readVers, reread, applied, reapplyDue, uncertain, startDisk, actionsHeld>>
+          personWrite, readVers, reread, applied, reapplyDue, uncertain, startDisk, actionsHeld, keptLoadDue>>
 
 \* Only the start, the stop, a crash, and an answer change them.
-startVars == <<uncertain, startDisk, actionsHeld>>
+startVars == <<uncertain, startDisk, actionsHeld, keptLoadDue>>
 
 checkVars == <<snap, known, record, hint, question, held, pend, heldCopies,
                revertedNarrowing, active, stale, applied, reapplyDue>>
@@ -286,6 +291,7 @@ TypeOK ==
     /\ uncertain \in [Items -> BOOLEAN]
     /\ startDisk \in [Items -> Versions \cup {Torn}]
     /\ actionsHeld \in BOOLEAN
+    /\ keptLoadDue \in BOOLEAN
 
 Init ==
     /\ log = << [item |-> "trust", origin |-> "init", level |-> 1, grant |-> FALSE, narrow |-> FALSE, quiet |-> TRUE, listed |-> FALSE],
@@ -325,6 +331,7 @@ Init ==
     /\ uncertain = [i \in Items |-> FALSE]
     /\ startDisk = disk
     /\ actionsHeld = FALSE
+    /\ keptLoadDue = FALSE
 
 ----------------------------------------------------------------------------
 \* Writes
@@ -495,7 +502,7 @@ TakePersonWrite(i) ==
                /\ startDisk' = [startDisk EXCEPT ![i] = w]
                /\ held' = [held EXCEPT ![i] = IF Lvl(w) < Lvl(snap[i]) THEN 0 ELSE w]
                /\ question' = [question EXCEPT ![i] = 0]
-               /\ UNCHANGED <<known, record, droppedPerson, uncertain, actionsHeld>>
+               /\ UNCHANGED <<known, record, droppedPerson, uncertain, actionsHeld, keptLoadDue>>
           ELSE /\ AcceptStep(i, a)
                /\ droppedPerson' = (droppedPerson \/ (a # w /\ disk[i] # w /\ w \notin heldCopies
                                                        /\ (disk[i] = Torn \/ log[disk[i]].origin # "person")))
@@ -528,16 +535,16 @@ PersonOtherFx(i, lvl) ==
                    bgAlive, escAlive, pend, question, held, heldCopies, honored, droppedPerson,
                    revertedNarrowing, guardOff, runs, applied, reapplyDue>>
 
-\* control_files.answer: keep only a version the person made; put back anything. A keep applies the kept version at
-\* once (guardControlFiles, reappliedMode with person_kept), and after an uncertain start it ends the hold on actions.
+\* control_files.answer: keep only a version the person made; put back anything. After an uncertain start a keep ends
+\* the hold on actions. The surface applies the kept version next (guardControlFiles: reappliedMode with person_kept,
+\* the hooks turned on and loaded, ApplyKept); until then the answer holds the actions itself (hooks_load_pending).
 \* "Not now" after an uncertain start writes nothing: the item stays held, the actions too, and fx keeps serving no
 \* hooks; the planted bug puts back the served state. The questions come with the first check, after the startup read.
 Answer(i, keep) ==
     /\ running /\ surface = "tui" /\ applied # 0
     /\ question[i] # 0
-    /\ applied' = IF keep /\ i = "trust" /\ disk[i] = question[i] /\ ~Mut("mutant-no-reapply")
-                  THEN disk[i] ELSE applied
-    /\ UNCHANGED reapplyDue
+    /\ keptLoadDue' = (keptLoadDue \/ (keep /\ i = "trust" /\ disk[i] = question[i] /\ ~Mut("mutant-no-reapply")))
+    /\ UNCHANGED <<applied, reapplyDue>>
     /\ question' = [question EXCEPT ![i] = 0]
     /\ UNCHANGED startDisk
     /\ IF disk[i] # question[i]
@@ -562,6 +569,21 @@ Answer(i, keep) ==
     /\ UNCHANGED <<log, disk, cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive,
                    escAlive, honored, droppedPerson, revertedNarrowing, guardOff, runs>>
 
+\* The surface's re-apply after a keep (guardControlFiles): the hooks turn on and load from the accepted state as it is
+\* then, the kept version or a narrowing taken since (Runtime.turnOn, reload, load_reapplied_settings), and only then
+\* does the answer's hold end (control_files.hooksLoaded).
+ApplyKept ==
+    /\ running /\ keptLoadDue
+    /\ applied' = Accepted("trust")
+    /\ keptLoadDue' = FALSE
+    /\ UNCHANGED <<log, disk, snap, known, record, hint, cleanExit, running, surface, phase, stepKind, stepsLeft,
+                   active, bgAlive, escAlive, pend, question, held, heldCopies, honored, droppedPerson,
+                   revertedNarrowing, guardOff, runs, reapplyDue, uncertain, startDisk, actionsHeld>>
+
+\* Whether every action waits for the person (control_files.actionsNeedPerson): the uncertain start's hold, or a keep
+\* whose hooks the surface has not loaded yet. The planted bug lets the keep lift the hold before the hooks load.
+ActionsHeld == actionsHeld \/ (keptLoadDue /\ ~Mut("mutant-keep-lifts-before-hooks-load"))
+
 ----------------------------------------------------------------------------
 \* Agent
 
@@ -569,7 +591,7 @@ Answer(i, keep) ==
 \* holds the actions, headless runs none; in the TUI each is the person's choice.
 StepBegin(k) ==
     /\ running /\ phase = "turn" /\ stepsLeft > 0 /\ NoPutBackInFlight
-    /\ ~(actionsHeld /\ surface = "headless")
+    /\ ~(ActionsHeld /\ surface = "headless")
     /\ \A i \in Items : question[i] = 0
     /\ phase' = "step"
     /\ stepKind' = k
@@ -859,6 +881,7 @@ Exit ==
     /\ record' = IF Guard THEN [i \in Items |-> IF uncertain[i] THEN record[i] ELSE snap[i]] ELSE record
     /\ uncertain' = [i \in Items |-> FALSE]
     /\ actionsHeld' = FALSE
+    /\ keptLoadDue' = FALSE
     /\ UNCHANGED startDisk
     /\ running' = FALSE
     /\ phase' = "down"
@@ -883,6 +906,7 @@ Crash ==
     /\ bgAlive' = FALSE
     /\ uncertain' = [i \in Items |-> FALSE]
     /\ actionsHeld' = FALSE
+    /\ keptLoadDue' = FALSE
     /\ UNCHANGED startDisk
     /\ active' = [i \in Items |-> FALSE]
     /\ pend' = [i \in Items |-> NoPend]
@@ -937,6 +961,7 @@ Restart ==
               ELSE UNCHANGED <<snap, known, record, question, held>>
            /\ uncertain' = [i \in Items |-> i = "trust" /\ unsure]
            /\ actionsHeld' = (unsure /\ ~Mut("mutant-uncertain-no-action-hold"))
+           /\ keptLoadDue' = FALSE
            /\ startDisk' = disk
     /\ runs' = runs + 1
     /\ running' = TRUE
@@ -985,7 +1010,7 @@ Restarts ==
     /\ reread' = [i \in Items |-> FALSE]
 
 Next ==
-    \/ /\ (\E i \in Items, k \in BOOLEAN : Answer(i, k))
+    \/ /\ ((\E i \in Items, k \in BOOLEAN : Answer(i, k)) \/ ApplyKept)
        /\ UNCHANGED <<stale, loading, personWrite, readVers, reread>>
     \/ /\ \/ PersonSteps /\ UNCHANGED <<stale, loading, readVers>>
           \/ (Writes \/ (\E k \in StepKinds : StepBegin(k))
@@ -1034,7 +1059,7 @@ NoAgentGuardOff == ~guardOff
 \* R1.8: what the session applies (the permission mode, the MCP servers, the hooks) is never wider than what fx
 \* accepts. The startup reads it after the first look, a keep applies the kept version, and a narrowing taken lowers
 \* it at once; one that a load check took lowers it at the next check (reapplyDue).
-AppliedNeverWider == running /\ applied # 0 /\ ~reapplyDue => Lvl(applied) <= Lvl(Accepted("trust"))
+AppliedNeverWider == running /\ applied # 0 /\ ~reapplyDue /\ ~keptLoadDue => Lvl(applied) <= Lvl(Accepted("trust"))
 
 \* A put-back writes a version that was on disk, never the state fx serves after an uncertain start: that state has
 \* no hooks, and writing it would delete or empty the person's file.
@@ -1045,5 +1070,10 @@ NeverWritesMeet ==
 \* While fx serves no hooks because its start was uncertain, it holds every action until the person decides.
 HooksWithheldHoldsActions ==
     (running /\ uncertain["trust"] /\ MeetMade(snap["trust"])) => actionsHeld
+
+\* While the session still applies the uncertain start's state with no hooks, every action waits for the person, also
+\* after the keep that ended the start's hold and before the surface loaded the kept hooks: no action runs with
+\* neither the person's answer nor the person's hooks.
+KeptHooksGuardActions == (running /\ applied # 0 /\ MeetMade(applied)) => ActionsHeld
 
 =============================================================================
