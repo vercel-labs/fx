@@ -43,13 +43,16 @@ def step_input(step: str, name: str) -> str | None:
     return None if found is None else unquoted(found.group(1))
 
 
-def runs_on_push(workflow: str) -> bool:
-    """Whether a push starts `workflow`, which is how main runs it."""
+def runs_on_main(workflow: str) -> bool:
+    """Whether main runs `workflow`: on a push, on a schedule, or after another
+    workflow ends. GitHub runs a scheduled workflow and a workflow_run workflow
+    on the default branch, so their github.ref is main."""
     block = header_line("", "on").search(workflow)
     if block is None:
         return False
     end = TOP_LEVEL_KEY.search(workflow, block.end())
-    return re.search(r"(?m)^  push:", workflow[block.end() : None if end is None else end.start()]) is not None
+    triggers = workflow[block.end() : None if end is None else end.start()]
+    return re.search(r"(?m)^  (?:push|schedule|workflow_run):", triggers) is not None
 
 
 def saved_key_matches(saved: str, key: str) -> bool:
@@ -71,7 +74,7 @@ def zig_cache_problems(workflows: dict[str, str]) -> list[str]:
     saved = []
     restored = []
     for file_name, workflow in workflows.items():
-        on_main = runs_on_push(workflow)
+        on_main = runs_on_main(workflow)
         for job_name, job in workflow_jobs(workflow).items():
             steps = job_steps(job)
             setups = [step for step in steps if step_key(step, "uses") == SETUP_ZIG]
@@ -144,11 +147,23 @@ class ZigCacheTests(unittest.TestCase):
                 )
 
     def test_a_key_saved_only_by_a_workflow_main_never_runs_fails(self) -> None:
-        saver = "on:\n  pull_request:\njobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
-        self.assertEqual(
-            ["ci.yml: build restores Zig cache ci-build, which no job saves on main"],
-            zig_cache_problems({"ci.yml": saver}),
-        )
+        for triggers in ("  pull_request:\n", "  workflow_dispatch:\n", "  pull_request:\n    branches: [main]\n"):
+            with self.subTest(triggers=triggers):
+                saver = f"on:\n{triggers}jobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
+                self.assertEqual(
+                    ["ci.yml: build restores Zig cache ci-build, which no job saves on main"],
+                    zig_cache_problems({"ci.yml": saver}),
+                )
+
+    def test_a_key_saved_by_a_scheduled_or_workflow_run_workflow_passes(self) -> None:
+        for triggers in (
+            '  schedule:\n    - cron: "7,37 * * * *"\n  workflow_dispatch:\n',
+            "  workflow_run:\n    workflows: [CI]\n    types: [completed]\n    branches: [main]\n",
+        ):
+            with self.subTest(triggers=triggers):
+                saver = f"on:\n{triggers}jobs:\n" + job(SETUP.format(key="dev-release-${{ matrix.name }}") + SAVE, "build")
+                restorer = "on:\n  pull_request:\njobs:\n" + job(SETUP.format(key="dev-release-linux-x86_64"))
+                self.assertEqual([], zig_cache_problems({"dev-release.yml": saver, "tla.yml": restorer}))
 
     def test_a_save_step_without_setup_zig_id_zig_fails(self) -> None:
         no_id = SETUP.format(key="ci-build").replace("        id: zig\n", "")
