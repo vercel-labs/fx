@@ -2064,7 +2064,16 @@ def _refine_cold_pre_minsize(
         )
         k_roots = base_hot | base_opt | protected
         keep_cone = compute_keep_cone(k_roots, prep_callees, prep_insns)
-        cold_reachable = compute_cold_reachable(base_min, prep_callees)
+        startup_cold_callees = {
+            callee
+            for fn in base_opt
+            for callee in prep_callees.get(fn, ())
+            if callee not in keep_cone
+        }
+        cold_reachable = compute_cold_reachable(
+            base_min | startup_cold_callees,
+            prep_callees,
+        )
         cold_mark = (cold_reachable & all_defined) - keep_cone
         if not cold_mark:
             summary_record = {
