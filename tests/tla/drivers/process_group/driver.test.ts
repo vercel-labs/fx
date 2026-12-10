@@ -130,6 +130,12 @@ async function drive(c: Case): Promise<Observation> {
       if (c.send === "close") session.killPane();
       else process.kill(fxPid, c.send);
       if (!(await waitFor(() => !processRuns(fxPid), 10000))) throw new Error(`${c.name}: fx did not end`);
+      // fx stops running before the pane's shell reaps it and writes its
+      // status, so a signal case also waits for that status.
+      const pane = session;
+      if (c.send !== "close" && !(await waitFor(() => pane.recordedExitStatus() !== null, 10000))) {
+        throw new Error(`${c.name}: the pane recorded no exit status for fx`);
+      }
       const status = c.send === "close" ? null : session.recordedExitStatus();
       // A closed window ends the pane's shell too, so nothing records fx's
       // status; fx ended by the hang-up.
