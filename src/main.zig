@@ -1884,6 +1884,8 @@ const App = struct {
         // A command's `fx mcp call` asks the loop to build its context, so it
         // wakes the loop instead of waiting for its idle poll.
         agents.setMcpCallWake(shell_runtime.wakeLoop);
+        // An MCP config reload that ends off the loop wakes it the same way.
+        self.mcp.wakeLoopOnReload(shell_runtime.wakeLoop);
         while (true) {
             const exit_cause = try event_loop.run(
                 self.terminal,
@@ -2730,7 +2732,7 @@ const App = struct {
     }
 
     pub fn refreshMcpCompletion(self: *App) void {
-        self.mcp.refreshCompletion();
+        self.mcp.refreshCompletion(io_mod.milliTimestamp());
     }
 
     pub fn openMcpHostMenu(self: *App) void {
@@ -2776,7 +2778,7 @@ const App = struct {
         // The refresh keeps the selection in the lines drawn now.
         input_completion_runtime.CompletionRuntime(App).syncMcpHostMenuWindow(self, self.screenAgent());
         const was = self.mcp.host_menu.screen;
-        const changed = self.mcp.refreshHostMenu(self.input_runtime.edit_state.input.items);
+        const changed = self.mcp.refreshHostMenu(self.input_runtime.edit_state.input.items, io_mod.milliTimestamp());
         self.mcp.swapHostMenuFilter(was, self.alloc, &self.input_runtime.edit_state) catch |err|
             debug_trace.logf("mcp", "MCP menu kept the tool filter in the composer err={s}", .{@errorName(err)});
         if (changed) self.shell.render_requests.request(.footer);
@@ -2790,6 +2792,9 @@ const App = struct {
     pub fn applyMcpHostReload(self: *App, agent: *agents.Agent) void {
         self.mcp.gateReload(self.noTurnGoing());
         if (self.mcp.takeReload()) {
+            // Every view built from the host is out of date: the open ones rebuild in this pass.
+            self.refreshMcpCompletion();
+            self.refreshMcpHostMenu();
             self.refreshMcpHostStatus();
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
