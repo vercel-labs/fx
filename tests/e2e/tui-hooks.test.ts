@@ -1954,16 +1954,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
 
     const markLines = () => (existsSync(marks) ? readFileSync(marks, "utf8").split("\n").filter(Boolean) : []);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), COMPACT_HOOK_MARKS_MS);
-    });
-    const marked = await Promise.race([
-      untilChange(fixture.workspace, () => markLines().length >= 2).then(() => true),
-      deadline,
-    ]);
-    clearTimeout(timer);
-    expect(marked).toBe(true);
+    await untilChange(fixture.workspace, () => markLines().length >= 2, COMPACT_HOOK_MARKS_MS);
     expect(markLines()).toEqual(["pre", "post"]);
   },
   TEST_TIMEOUT,
@@ -2334,13 +2325,7 @@ async function steerDuringStep1PreCompact(extraEnv: Record<string, string>): Pro
       const lines = () => existsSync(log) ? parseCompleteJsonlLines<SavedLine>(readFileSync(log, "utf8")) : [];
       const steeredTurn = () => lines().find((line) =>
         line.kind === "item" && line.type === "steering" && JSON.stringify(line).includes("STEER_FOCUS_NOW"))?.turn;
-      const savedWithin = (ready: () => boolean) => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const bounded = new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(false), TIMEOUT);
-        });
-        return Promise.race([untilChange(dir, ready).then(() => true), bounded]).finally(() => clearTimeout(timer));
-      };
+      const savedWithin = (ready: () => boolean) => untilChange(dir, ready, TIMEOUT).then(() => true);
       expect(await savedWithin(() => steeredTurn() !== undefined)).toBe(true);
       const turn = steeredTurn();
       expect(await savedWithin(() => lines().some((line) => line.kind === "turn_committed" && line.turn === turn))).toBe(true);

@@ -306,8 +306,24 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         pub fn handleActivePasteByte(app: *App, byte: u8) !void {
-            try app.input_runtime.paste.consumeByte(app.alloc, byte);
+            const paste = &app.input_runtime.paste;
+            const in_suffix = paste.afterEndMarker();
+            try paste.consumeByte(app.alloc, byte);
+            if (comptime !has_launch_cursor) return;
+            // A reply that the terminal still owes fx's launch queries can come
+            // right after a paste's end: it stays dropped, as the whole suffix
+            // does, but it is not input the person typed (`owed_replies.zig`).
+            const owed = &app.terminal_input_runtime.terminal_launch_cursor.owed;
+            if (!owed.any() or !paste.afterEndMarker()) return;
+            if (!in_suffix) return owed.restart();
+            const reply_len = owed.take(byte);
+            if (reply_len > 0) paste.noteSuffixReply(reply_len);
         }
+
+        const has_launch_cursor = blk: {
+            if (!@hasField(App, "terminal_input_runtime")) break :blk false;
+            break :blk @hasField(@FieldType(App, "terminal_input_runtime"), "terminal_launch_cursor");
+        };
 
         pub fn settlePasteDeliveryEpoch(app: *App, agent: *AppAgent, max_input_len: usize) !bool {
             const finish = switch (app.input_runtime.paste.settleDeliveryEpoch()) {
@@ -328,6 +344,13 @@ pub fn PasteEditRuntime(comptime App: type) type {
                     "input",
                     "paste suffix dropped owner={s} bytes={d} reason=same_delivery_as_end_marker",
                     .{ @tagName(owner), finish.dropped_suffix_bytes },
+                );
+            }
+            if (finish.reply_bytes > 0) {
+                debug_trace.logf(
+                    "input",
+                    "paste suffix replies dropped owner={s} bytes={d} reason=owed_launch_reply",
+                    .{ @tagName(owner), finish.reply_bytes },
                 );
             }
             try finishPaste(app, agent, max_input_len);
@@ -731,10 +754,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                         token,
                     ) catch |err| switch (err) {
                         error.OutOfMemory => return err,
-                        error.ImageTooLarge => blk: {
-                            try reportImageTooLarge(app);
-                            break :blk null;
-                        },
                         else => null,
                     };
                     if (maybe_img) |img| {
@@ -884,15 +903,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 structured_start + stage.replacement.items.len,
             );
             if (image_count > 0) app.input_runtime.picker.resetFilePickerIndex();
-        }
-
-        fn reportImageTooLarge(app: *App) !void {
-            if (comptime !@hasDecl(App, "writeDomainNotice")) return error.ImageTooLarge;
-            try app.writeDomainNotice(.{
-                .topic = "images",
-                .tone = .@"error",
-                .body = image_attachments.image_too_large_notice,
-            }, true);
         }
 
         fn maybeOpenPastedSkillMenu(app: *App, start: usize, end: usize) void {

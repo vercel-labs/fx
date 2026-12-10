@@ -85,6 +85,7 @@ const recovery_rules = @import("../../recovery/recovery.zig");
 const runtime_parallel_execution = @import("parallel_execution.zig");
 const runtime_tool_batch = @import("tool_batch.zig");
 const runtime_user_hooks = @import("user_hooks.zig");
+const InstructionReadCheck = @import("instruction_read_check.zig").InstructionReadCheck;
 const observation = @import("observation.zig");
 const model_call_record = @import("model_call_record.zig");
 const resend_strategy = @import("resend_strategy.zig");
@@ -4058,6 +4059,7 @@ fn lateTargetResolution(
     tool_call: ToolCall,
     maybe_preparation: ?tool_preparation.Result,
     instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
     stale_freshness: PreparedCallFreshness,
 ) !LateTargetResolution {
     const stale = staleLateTargetResolution(stale_freshness);
@@ -4088,6 +4090,7 @@ fn lateTargetResolution(
         context_delivery_state,
         resolved_candidate,
         instructions,
+        read_check,
     )) {
         debug_trace.eventf(
             "tool",
@@ -4246,6 +4249,7 @@ fn queueAttachedFolderRules(
     remind_sources: *std.ArrayList([]const u8),
     pending_notes: *std.ArrayList(ChatMessage),
     instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
 ) !void {
     if (images.len == 0 and attached.isEmpty()) return;
     const targets = try std.mem.concat(arena, context_contract.ApplicableTarget, &.{
@@ -4263,6 +4267,7 @@ fn queueAttachedFolderRules(
         .omission_summary = attached.omission_summary,
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
+        .outside_read_policy = read_check.policy(),
     });
     defer selected.deinit(arena);
     for (selected.notices) |notice| try deps.pushContextNotice(notice);
@@ -4338,6 +4343,7 @@ fn candidateHasApplicableContextDelta(
     context_delivery_state: *const context_contract.DeliveryState,
     candidate: tool_preparation.Candidate,
     instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
 ) !bool {
     switch (candidate.kind) {
         .advertised_dynamic, .deferred_dynamic, .legacy_target_resolution => return true,
@@ -4352,6 +4358,7 @@ fn candidateHasApplicableContextDelta(
         .evaluated_endpoints = context_delivery_state.evaluated_endpoints.items,
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
+        .outside_read_policy = read_check.policy(),
     });
     defer selected.deinit(arena);
     return selected.content != null;
@@ -9722,7 +9729,7 @@ pub const BeforeSummary = struct {
 /// far fx's token estimate ran from the provider's count.
 pub fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
     var size = compactor.Size.of(capabilities, percent);
-    size.fixed_tokens = agent.request_fixed_tokens;
+    size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
         if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null) {
@@ -10661,6 +10668,13 @@ fn processQueuedPromptLoop(
     var pending_context_notes: std.ArrayList(ChatMessage) = .empty;
     // The user's InstructionsLoaded hooks decide each folder file that a context selection would load.
     var instruction_filter_state: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = lifecycle };
+    // The permission policy decides each rule file outside the workspace that a selection would load.
+    var instruction_read_check: InstructionReadCheck = .{
+        .deps = deps,
+        .arena = arena,
+        .captured_permission_mode = job.permission_mode,
+        .local_grants = &local_grants,
+    };
     // The rules of the folders the turn's attachments come from join the
     // turn's own message at its first boundary.
     if (deps.context_enabled) if (deps.context_registry) |registry| try queueAttachedFolderRules(
@@ -10675,6 +10689,7 @@ fn processQueuedPromptLoop(
         &remind_sources,
         &pending_context_notes,
         &instruction_filter_state,
+        &instruction_read_check,
     );
     const root_user_intent_context = try turnRootUserContext(arena, config, job);
     var active_api_key: []const u8 = job.api_key;
@@ -11512,14 +11527,14 @@ fn processQueuedPromptLoop(
                 // way: the part compaction cannot shrink.
                 var fixed_request = request_data;
                 fixed_request.messages = &.{};
-                agent.request_fixed_tokens = if (deps.agent_stream_provider.buildRequest(overlay_arena, fixed_request) catch |err| {
+                agent.storeRequestFixedTokens(attempt_route, if (deps.agent_stream_provider.buildRequest(overlay_arena, fixed_request) catch |err| {
                     if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
                     return err;
                 }) |fixed_body| fixed: {
                     const measured = try runtime_prompt_context.measureProviderRequest(std.heap.c_allocator, fixed_body, fixed_request);
                     const fixed = if (applicable_calibration) |calibration| runtime_prompt_context.calibrateProviderRequest(measured, calibration) else measured;
                     break :fixed fixed.estimated_input_tokens;
-                } else null;
+                } else null);
                 var size = compactionSize(agent, request_capabilities, job.agent_settings.auto_compact_percent, job.provider, gateway_model);
                 size.request_tokens = request_cost.estimated_input_tokens;
                 size.overflow = overflow_pending;
@@ -14323,6 +14338,7 @@ fn processQueuedPromptLoop(
                 .remind_sources = remind_sources.items,
                 .context_limits = config.context_limits,
                 .instruction_filter = instruction_filter_state.filter(),
+                .outside_read_policy = instruction_read_check.policy(),
             }) catch |err| {
                 return settleFailedContextGate(
                     deps,
@@ -14366,6 +14382,7 @@ fn processQueuedPromptLoop(
                             &context_delivery_state,
                             candidate,
                             &instruction_filter_state,
+                            &instruction_read_check,
                         ) catch |err| {
                             if (config.cancel_flag.load(.seq_cst)) break :context_probes;
                             return settleFailedContextGate(
@@ -15529,6 +15546,7 @@ fn processQueuedPromptLoop(
                     tool_call,
                     preparation_batch.preparations[tool_call_index],
                     &instruction_filter_state,
+                    &instruction_read_check,
                     call_freshness,
                 ) catch |err| {
                     return settleFailedContextGate(
@@ -16270,7 +16288,7 @@ fn processQueuedPromptLoop(
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 if (err == error.TerminalHungUp) return error.TerminalHungUp;
-                if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) {
+                if (err == error.Cancelled and try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                     break :blk ToolExecutionResult{
                         .status = .failure,
                         .cancelled = true,
@@ -16282,7 +16300,11 @@ fn processQueuedPromptLoop(
             };
             tool_scope.result_commit = execution.result_commit;
 
-            if (execution.cancelled and config.cancel_flag.load(.seq_cst)) {
+            // A tool the host cancelled, such as a browser workspace `shell.run`
+            // that `abort()` ended, comes back before a one-thread host has
+            // pulsed, so the pulse runs before the turn decides whether the
+            // step's next tool call, or the next request's checkpoint, comes.
+            if (execution.cancelled and try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
                 if (execution.result_commit) |commit| {
                     try commit.commit();

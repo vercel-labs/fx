@@ -1805,7 +1805,7 @@ test "streamed tab indented fence closes and releases the following prose" {
     const prose_row = try findRowContaining(&h, "prose after");
     try std.testing.expect(prose_row > code_row);
     const prose_cell = h.vt.cellAt(prose_row, 2) orelse return error.TestMissingCell;
-    try std.testing.expect(prose_cell.style.fg.eql(.default));
+    try std.testing.expect(prose_cell.style.eql(.{}));
     try expectGridNotContains(&h, "│ ```");
     try expectGridNotContains(&h, "│ prose");
 }
@@ -2190,8 +2190,7 @@ test "streamed link with parenthesized destination keeps the full URL" {
         h.vt.hyperlinkUrl(link_cell.style.hyperlink_id) orelse return error.TestMissingHyperlink,
     );
     const tail_cell = h.vt.cellAt(row, 13) orelse return error.TestMissingTailCell;
-    try std.testing.expectEqual(@as(u32, 0), tail_cell.style.hyperlink_id);
-    try std.testing.expect(!tail_cell.style.flags.underline);
+    try std.testing.expect(tail_cell.style.eql(.{}));
 }
 
 test "streamed double backtick span and entities render as plain characters" {
@@ -2217,7 +2216,7 @@ test "streamed double backtick span and entities render as plain characters" {
     const inner_tick = h.vt.cellAt(row, 9) orelse return error.TestMissingInlineCodeCell;
     try std.testing.expect(inner_tick.style.fg.eql(.{ .indexed = 255 }));
     const prose_cell = h.vt.cellAt(row, 17) orelse return error.TestMissingProseCell;
-    try std.testing.expect(prose_cell.style.fg.eql(.default));
+    try std.testing.expect(prose_cell.style.eql(.{}));
     try expectGridNotContains(&h, "``");
     try expectGridNotContains(&h, "&amp;");
 }
@@ -2273,7 +2272,7 @@ test "streamed unmatched emphasis markers stay literal and unstyled" {
     const code_row = try findRowContaining(&h, "zig build");
     try expectRowTrimmedEquals(&h, code_row, "  run `zig build");
     const code_cell = h.vt.cellAt(code_row, 8) orelse return error.TestMissingCell;
-    try std.testing.expect(code_cell.codepoint == 'z' and code_cell.style.fg.eql(.default));
+    try std.testing.expect(code_cell.codepoint == 'z' and code_cell.style.eql(.{}));
 }
 
 test "streamed nested and mixed emphasis pairs resolve on the grid" {
@@ -2301,7 +2300,7 @@ test "streamed nested and mixed emphasis pairs resolve on the grid" {
     const d_cell = h.vt.cellAt(under_row, 13) orelse return error.TestMissingCell;
     try std.testing.expect(d_cell.codepoint == 'd' and d_cell.style.flags.italic);
     const end_cell = h.vt.cellAt(under_row, 15) orelse return error.TestMissingCell;
-    try std.testing.expect(end_cell.codepoint == 'e' and !end_cell.style.flags.italic);
+    try std.testing.expect(end_cell.codepoint == 'e' and end_cell.style.eql(.{}));
 
     const both_row = try findRowContaining(&h, "both and");
     try expectRowTrimmedEquals(&h, both_row, "  both and **** literal x");
@@ -2317,7 +2316,7 @@ test "streamed nested and mixed emphasis pairs resolve on the grid" {
     const italic_cell = h.vt.cellAt(plain_row, 7) orelse return error.TestMissingCell;
     try std.testing.expect(italic_cell.codepoint == 'i' and italic_cell.style.flags.italic);
     const plain_cell = h.vt.cellAt(plain_row, 15) orelse return error.TestMissingCell;
-    try std.testing.expect(plain_cell.codepoint == 'p' and !plain_cell.style.flags.italic);
+    try std.testing.expect(plain_cell.codepoint == 'p' and plain_cell.style.eql(.{}));
 }
 
 test "streamed inline code color survives shrink and grow" {
@@ -2569,7 +2568,7 @@ test "a provisional tail draws an open bold run only once it closes, formatted b
     try std.testing.expect(bold_cell.codepoint == 'b' and bold_cell.style.flags.bold);
     const plain_index = std.mem.find(u8, buf.items, "Streaming") orelse return error.TestMissingPlainWord;
     const plain_cell = h.vt.cellAt(row, @intCast(plain_index + 1)) orelse return error.TestMissingCell;
-    try std.testing.expect(plain_cell.codepoint == 'S' and !plain_cell.style.flags.bold);
+    try std.testing.expect(plain_cell.codepoint == 'S' and plain_cell.style.eql(.{}));
 }
 
 test "a cancelled tail freezes into the same bold row it showed" {
@@ -4454,6 +4453,129 @@ test "a diff with a wide character in Ctrl+O survives a resize to one column" {
         try expectNarrowResizeRoundTrip(&h, 1, "2 + ab " ++ wide);
         try app_lifecycle.closeFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
     }
+}
+
+/// Appends a two-column table: `first` starts both rows, the header's second
+/// cell is `k`, and the body's is `second`.
+fn appendTwoColumnTable(h: *Harness, first: []const u8, second: []const u8) !void {
+    const rows = try h.alloc.alloc(assistant_presentation.TableRow, 2);
+    for (rows, [_][]const u8{ "k", second }) |*row, last| {
+        const cells = try h.alloc.alloc([]u8, 2);
+        cells[0] = try h.alloc.dupe(u8, first);
+        cells[1] = try h.alloc.dupe(u8, last);
+        row.* = .{ .cells = cells };
+    }
+    const alignments = try h.alloc.dupe(assistant_presentation.TableColumnAlign, &.{ .left, .right });
+    _ = try h.shell.appendAssistantTableOwned(h.alloc, .{ .rows = rows, .alignments = alignments, .column_count = 2 });
+}
+
+/// The rows of the table on the grid, from its top border on.
+fn appendTableRows(h: *Harness, out: *std.ArrayList(u8)) !void {
+    const top = try findRowContaining(h, "┌");
+    try appendRows(h, top, try nonBlankRunLength(h, top), out);
+}
+
+/// Draws the table at 80 columns with `drawn` on a row, then resizes to each
+/// width in `narrow` and back: the table's rows read as they did before.
+fn expectTableRoundTrips(first: []const u8, second: []const u8, drawn: []const u8, narrow: []const u16) !void {
+    for (narrow) |cols| {
+        errdefer std.debug.print("cell {f} at {d} columns\n", .{ std.zig.fmtString(first), cols });
+        var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+        try appendTwoColumnTable(&h, first, second);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        _ = try findRowContaining(&h, drawn);
+        var before: std.ArrayList(u8) = .empty;
+        defer before.deinit(h.alloc);
+        try appendTableRows(&h, &before);
+
+        try h.driveResize(cols, 160, 4, true);
+        try std.testing.expect(h.shell.terminalHoldsCommittedFrame());
+        try h.driveResize(80, 24, 4, true);
+        var after: std.ArrayList(u8) = .empty;
+        defer after.deinit(h.alloc);
+        try appendTableRows(&h, &after);
+        try std.testing.expectEqualStrings(before.items, after.items);
+    }
+}
+
+// From #5291's gate (FXC-3668): a carriage return in a cell took no cell in
+// the layout but sent the cursor to the row's start, so the rest of the row
+// drew over the cell's text, and a narrow resize and back did not bring it.
+test "a table cell with a carriage return keeps its text through a resize to one, two or three columns" {
+    try expectTableRoundTrips("MK 日\r", "日\r", "│ MK 日\\x0d │", &.{ 1, 2, 3 });
+}
+
+test "a table cell draws a control in any place as text, the same before and after a narrow resize" {
+    const Case = struct { cell: []const u8, drawn: []const u8 };
+    const cases = [_]Case{
+        .{ .cell = "\rMK 日", .drawn = "\\x0dMK 日" },
+        .{ .cell = "MK\r日", .drawn = "MK\\x0d日" },
+        .{ .cell = "\r", .drawn = "\\x0d" },
+        .{ .cell = "MK 日\r\n", .drawn = "MK 日\\x0d\\x0a" },
+        .{ .cell = "MK\n日", .drawn = "MK\\x0a日" },
+        .{ .cell = "MK\t日", .drawn = "MK 日" },
+        .{ .cell = "MK\x00\x07\x08日", .drawn = "MK\\x00\\x07\\x08日" },
+        .{ .cell = "MK\x0b\x0c\x7f日", .drawn = "MK\\x0b\\x0c\\x7f日" },
+        .{ .cell = "MK\x1bc日", .drawn = "MK\\x1bc日" },
+        .{ .cell = "MK\u{85}\u{9b}2J日", .drawn = "MK\\u{0085}\\u{009b}2J日" },
+        // A control inside what would be a style or a link.
+        .{ .cell = "\x1b[1\rmK", .drawn = "\\x1b[1\\x0dmK" },
+        .{ .cell = "\x1b[1\tmK", .drawn = "\\x1b[1 mK" },
+        .{ .cell = "\x1b[1\x07mK", .drawn = "\\x1b[1\\x07mK" },
+        .{ .cell = "\x1b[1\x1bmK", .drawn = "\\x1b[1\\x1bmK" },
+        .{ .cell = "\x1b]8;;https://a\rb\x07K", .drawn = "\\x1b]8;;https://a\\x0db\\x07K" },
+        .{ .cell = "\x1b]8;;https://a\tb\x1b\\K", .drawn = "\\x1b]8;;https://a b\\x1b\\K" },
+        .{ .cell = "\x1b]8;;https://a\x1bcb\x07K", .drawn = "\\x1b]8;;https://a\\x1bcb\\x07K" },
+        .{ .cell = "\x1b]8;;https://a\x00b\x1b\\K", .drawn = "\\x1b]8;;https://a\\x00b\\x1b\\K" },
+        .{ .cell = "\x1b[1\u{85}mK", .drawn = "\\x1b[1\\u{0085}mK" },
+        .{ .cell = "\x1b]8;;https://a\u{9b}b\x1b\\K", .drawn = "\\x1b]8;;https://a\\u{009b}b\\x1b\\K" },
+        .{ .cell = "\x1b]8;;https://a\x9cb\x1b\\K", .drawn = "\\x1b]8;;https://a\\x9cb\\x1b\\K" },
+        // A link whose address holds UTF-8 text stays a link.
+        .{ .cell = "\x1b]8;;https://de.wikipedia.org/wiki/Zürich\x1b\\Zürich\x1b]8;;\x1b\\", .drawn = "│ Zürich │" },
+        .{ .cell = "\x1b]8;;https://例え.jp\x07例え\x1b]8;;\x07", .drawn = "│ 例え │" },
+    };
+    for (cases) |case| try expectTableRoundTrips(case.cell, case.cell, case.drawn, &.{ 1, 2, 3, 4, 5, 6 });
+}
+
+test "a tab in a table cell keeps the table's borders in their columns" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    var doc = DocumentStream{ .h = &h };
+    defer doc.deinit();
+    try doc.push("| name | value |\n| --- | --- |\n| tab\there | x |\n\nDone.\n");
+    try doc.finish();
+
+    var rows: std.ArrayList(u8) = .empty;
+    defer rows.deinit(h.alloc);
+    try appendTableRows(&h, &rows);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, rows.items, "\n"), '\n');
+    const top = try borderColumns(h.alloc, lines.next().?);
+    defer h.alloc.free(top);
+    while (lines.next()) |line| {
+        errdefer std.debug.print("row '{s}'\n", .{line});
+        const columns = try borderColumns(h.alloc, line);
+        defer h.alloc.free(columns);
+        try std.testing.expectEqualSlices(usize, top, columns);
+    }
+}
+
+/// The columns of the box-drawing glyphs that divide a table row.
+fn borderColumns(alloc: std.mem.Allocator, row: []const u8) ![]usize {
+    var columns: std.ArrayList(usize) = .empty;
+    errdefer columns.deinit(alloc);
+    var view = (try std.unicode.Utf8View.init(row)).iterator();
+    var column: usize = 0;
+    while (view.nextCodepoint()) |codepoint| : (column += 1) {
+        switch (codepoint) {
+            '│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼' => try columns.append(alloc, column),
+            else => {},
+        }
+    }
+    return columns.toOwnedSlice(alloc);
 }
 
 test "settled cancel projection keeps the retained transcript aligned with the footer" {
@@ -8132,7 +8254,7 @@ test "slash main page renders title categories selection and a more row" {
     try expectGridContains(&h, "General");
     try expectGridContains(&h, "↑↓ navigate     enter use     esc close");
 
-    input.picker.slash_completion_index = 6;
+    input.picker.draft.slash_completion_index = 6;
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();

@@ -142,6 +142,17 @@ pub const State = struct {
         self.selection_missing = false;
     }
 
+    /// The draft this binding belongs to leaves the composer
+    /// (`picker_state.State.takeDraft`). Its folder request ends with it, so
+    /// the binding lists again when the draft comes back, and it keeps its
+    /// rows, so its highlight finds the same path among the new ones. No
+    /// row is accepted until a frame shows the new rows.
+    pub fn park(self: *State) void {
+        self.directory_request = null;
+        self.lookup_dirty = true;
+        self.trusted = false;
+    }
+
     pub fn searchesIndex(self: *const State) bool {
         return self.indexed or self.folder_missing;
     }

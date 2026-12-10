@@ -341,6 +341,43 @@ describe("a terminal that answers fx's launch cursor query late", () => {
     TIMEOUT * 2,
   );
 
+  // A paste made while fx starts, then the terminal's answers to fx's launch queries, in one write. A 600-byte paste
+  // fits the background probe's buffer, so the probe takes its answers out. A 6000-byte paste fills the probe's
+  // buffer and the launch hold, so the input loop reads the answers right after the paste's end: the terminal owed
+  // them, so they are no input the paste guard ignored.
+  for (const size of [600, 6000]) {
+    test.skipIf(!tmuxAvailable())(
+      `a ${size}-byte paste that came in one burst with the terminal's answers shows no notice, and keys typed after it arrive`,
+      async () => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-long-burst-paste-")));
+        const gateway = startFakeGateway([fakeGatewayFinalText("LONG_BURST_PASTE_ANSWER")]);
+        const body = "p".repeat(size);
+        let session: TmuxSession | null = null;
+        try {
+          const launched = await launchWithBurst(root, gateway, `\x1b[200~${body}\x1b[201~`);
+          session = launched.session;
+          // The paste and a notice would show in the same frame, once the paste's delivery settles.
+          const pane = await session.waitForPane((p) => p.includes("pppppppppp") || p.includes("[Pasted text") || p.includes(PASTE_SUFFIX_DROPPED), TIMEOUT);
+          expect(pane).not.toContain(PASTE_SUFFIX_DROPPED);
+          await session.sendLiteralText("world");
+          await session.waitForPane((p) => p.includes("world"), TIMEOUT);
+          await session.sendKeys("Enter");
+          await session.waitForText("LONG_BURST_PASTE_ANSWER", TIMEOUT);
+          expect(await session.capturePane()).not.toContain(PASTE_SUFFIX_DROPPED);
+          const prompts = promptsSent(gateway);
+          expect(prompts).toHaveLength(1);
+          expect(prompts[0]!.slice(0, size + "world".length)).toBe(`${body}world`);
+          expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT * 2,
+    );
+  }
+
   // vercel-labs/fx/28: a clipboard pasted while fx starts holds a paste end, then bytes shaped like one of the
   // terminal's launch answers, then Enter. Only the terminal's reads end a delivery, so the Enter stays part of the
   // paste's write, which the paste guard drops, and nothing is sent.

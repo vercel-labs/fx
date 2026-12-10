@@ -70,6 +70,7 @@ import {
   writeUsageClock,
 } from "./usage-fakes";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
+import { waitForFileState } from "./fixtures/shared-helpers";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -117,20 +118,10 @@ const MODERN_MCP_FIXTURE = join(
 
 const KEYCHAIN_SERVICE = "FX_AI_GATEWAY_API_KEY";
 
-/** Resolves once `path` exists. It waits on a file-system event; the test's own timeout ends a wait that never sees one. */
-function fileAppears(path: string): Promise<boolean> {
-  if (existsSync(path)) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    const watcher = watch(dirname(path), () => {
-      if (!existsSync(path)) return;
-      watcher.close();
-      resolve(true);
-    });
-    if (existsSync(path)) {
-      watcher.close();
-      resolve(true);
-    }
-  });
+/** Resolves true once `path` exists, and fails with what is there when it does not appear within `waitForFileState`'s limit. */
+async function fileAppears(path: string): Promise<boolean> {
+  await waitForFileState(path, (state) => state !== null, { describe: "the file" });
+  return true;
 }
 
 function maxLineWidth(text: string): number {
@@ -3992,13 +3983,11 @@ describe("cli: closed terminal", () => {
         servers[`s${index}`] = { command: ["/bin/sh", "-c", `echo $$ > '${pid}.tmp' && mv '${pid}.tmp' '${pid}.pid'; exec /bin/sleep 600`] };
       }
       writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: servers }));
-      const childStarted = new Promise<void>((resolve) => {
-        const watcher = watch(pids, () => {
-          if (!readdirSync(pids).some((name) => name.endsWith(".pid"))) return;
-          watcher.close();
-          resolve();
-        });
-      });
+      // A server's PID file appears only by its rename, once its whole PID is written.
+      const childStarted = waitForFileState(pids, (names) => (names ?? "").split("\n").some((name) => name.endsWith(".pid")), {
+        timeoutMs: 10_000,
+        describe: "a server's .pid file",
+      }).then(() => {});
       const vercel = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
