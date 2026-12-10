@@ -907,20 +907,20 @@ pub fn Runtime(comptime App: type) type {
                 provider_picker_annotations = provider_picker_column.annotations[0..count];
                 switch (picker_query.stage) {
                     .provider => {
-                        provider_picker_index = app.input_runtime.picker.provider_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.provider_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.provider_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.provider_column_window_start;
                     },
                     .method => {
-                        provider_picker_index = app.input_runtime.picker.method_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.method_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.method_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.method_column_window_start;
                     },
                     .team => {
-                        provider_picker_index = app.input_runtime.picker.team_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.team_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.team_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.team_column_window_start;
                     },
                     .key_source => {
-                        provider_picker_index = app.input_runtime.picker.key_source_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.key_source_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.key_source_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.key_source_column_window_start;
                     },
                     .api_key => {},
                 }
@@ -941,7 +941,7 @@ pub fn Runtime(comptime App: type) type {
             const file_anchor = if (file_query) |fq| fq.at_offset else 0;
             const file_selection = if (file_view.receipt) |receipt| receipt.selected else null;
             const file_status: ?[]const u8 = switch (file_view.status) {
-                .unavailable => app.input_runtime.picker.file_completion.unavailableNotice(),
+                .unavailable => app.input_runtime.picker.draft.file_completion.unavailableNotice(),
                 .stale => "Selection unavailable. navigate to choose; tab to retry.",
                 .loading, .ready, .empty => null,
             };
@@ -1061,7 +1061,7 @@ pub fn Runtime(comptime App: type) type {
                 .copy_query_active = copy_query != null,
                 .model_picker_stage = model_picker_stage,
                 .model_completions_loading = if (model_query != null and model_picker_stage == .model) app.isModelCacheLoading() else false,
-                .model_completions_failed = copy_picker_failed or (copy_query != null and app.input_runtime.picker.copy_snapshot_stale) or (if (model_query != null and model_picker_stage == .model) app.isModelCacheFailed() else false),
+                .model_completions_failed = copy_picker_failed or (copy_query != null and app.input_runtime.picker.draft.copy_snapshot_stale) or (if (model_query != null and model_picker_stage == .model) app.isModelCacheFailed() else false),
                 .model_completions = picker_items,
                 .model_completion_index = picker_index,
                 .model_completion_window_start = picker_window_start,
@@ -1079,7 +1079,7 @@ pub fn Runtime(comptime App: type) type {
                 .file_completion_index = file_selection orelse 0,
                 .file_completion_has_selection = file_selection != null,
                 .file_completion_status = file_status,
-                .file_completion_window_start = app.input_runtime.picker.file_completion_window_start,
+                .file_completion_window_start = app.input_runtime.picker.draft.file_completion_window_start,
                 .file_completion_anchor = file_anchor,
                 .file_completions_loading = file_view.status == .loading,
                 .file_completions_failed = file_view.status == .unavailable,
@@ -5292,26 +5292,26 @@ test "file picker receipt aborts preserve authority and uncertain writes revoke 
         defer app.input_runtime.deinit(alloc);
         try app.input_runtime.textReplacementState().replace(alloc, "@file");
         const picker = &app.input_runtime.picker;
-        _ = picker.file_completion.reconcile(picker.activeFilePickerQuery(&app.input_runtime.edit_state), 0, true);
+        _ = picker.draft.file_completion.reconcile(picker.activeFilePickerQuery(&app.input_runtime.edit_state), 0, true);
         const values = [_]file_index.SearchResult{.{ .path = "file.txt", .kind = .file, .matched_spans = &.{} }};
-        picker.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
-        app.file_picker_receipt = picker.file_completion.view(0, 0).receipt;
+        picker.draft.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
+        app.file_picker_receipt = picker.draft.file_completion.view(0, 0).receipt;
         app.shell.render_requests.request(.footer);
         try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
-        try std.testing.expect(picker.file_completion.selected(0) != null);
-        picker.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
-        app.file_picker_receipt = picker.file_completion.view(0, 0).receipt;
+        try std.testing.expect(picker.draft.file_completion.selected(0) != null);
+        picker.draft.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
+        app.file_picker_receipt = picker.draft.file_completion.view(0, 0).receipt;
         app.fault = fault;
         app.shell.render_requests.request(.footer);
         if (fault == .preparation_error) {
             try std.testing.expectError(error.TestPreparationFailure, Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent()));
         } else try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
-        try std.testing.expect(picker.file_completion.prepared != null);
-        try std.testing.expectEqual(fault == .preparation_error or fault == .input_pending, picker.file_completion.selected(0) != null);
+        try std.testing.expect(picker.draft.file_completion.prepared != null);
+        try std.testing.expectEqual(fault == .preparation_error or fault == .input_pending, picker.draft.file_completion.selected(0) != null);
         app.fault = .committed;
         try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
-        try std.testing.expect(picker.file_completion.prepared == null);
-        try std.testing.expectEqualStrings("file.txt", picker.file_completion.selected(0).?.path);
+        try std.testing.expect(picker.draft.file_completion.prepared == null);
+        try std.testing.expectEqualStrings("file.txt", picker.draft.file_completion.selected(0).?.path);
     }
 }
 
@@ -5887,7 +5887,7 @@ const CoordinatorTestApp = struct {
 
     pub fn prepareDirectoryCompletion(self: *CoordinatorTestApp) void {
         const completion = @import("../input/file_completion_state.zig");
-        const state = &self.input_runtime.picker.file_completion;
+        const state = &self.input_runtime.picker.draft.file_completion;
         const rows = completion.Rows.copy(self.alloc, self.file_completion_values) catch {
             state.stage(self.alloc, .{ .state = .ready }, .unavailable, null);
             return;
@@ -6269,33 +6269,33 @@ test "file picker real frame receipt promotes only visible rows and preserves pr
     app.file_completion_values = &first;
     try app.input_runtime.textReplacementState().replace(alloc, "@txt");
     completion.prepareFilePicker(&app, (&app).agent());
-    try std.testing.expect(app.input_runtime.picker.file_completion.selected(0) == null);
+    try std.testing.expect(app.input_runtime.picker.draft.file_completion.selected(0) == null);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
-    try std.testing.expectEqualStrings("b.txt", app.input_runtime.picker.file_completion.selected(0).?.path);
+    try std.testing.expectEqualStrings("b.txt", app.input_runtime.picker.draft.file_completion.selected(0).?.path);
     var grid: std.ArrayList(u8) = .empty;
     defer grid.deinit(alloc);
     try app.shell.shadow_vt.?.snapshot(&grid);
     try std.testing.expect(std.mem.find(u8, grid.items, "c.txt") != null);
     const picker = &app.input_runtime.picker;
-    picker.file_completion.navigate(&picker.file_completion_index, &picker.file_completion_window_start, 1);
+    picker.draft.file_completion.navigate(&picker.draft.file_completion_index, &picker.draft.file_completion_window_start, 1);
     const next = [_]file_index.SearchResult{.{ .path = "a.txt", .kind = .file, .matched_spans = &.{} }} ++ first;
     app.file_completion_values = &next;
-    picker.file_completion.retry();
+    picker.draft.file_completion.retry();
     completion.prepareFilePicker(&app, (&app).agent());
-    try std.testing.expectEqualStrings("c.txt", picker.file_completion.selected(picker.file_completion_index).?.path);
+    try std.testing.expectEqualStrings("c.txt", picker.draft.file_completion.selected(picker.draft.file_completion_index).?.path);
     // A catalog owns the frame while the completion stays staged.
     app.input_runtime.help_menu.active = true;
     completion.reconcileFilePicker(&app, (&app).agent());
     const prepared_revision = completion.filePickerView(&app).receipt.?.revision;
     app.shell.render_requests.request(.footer);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
-    try std.testing.expect(picker.file_completion.prepared != null);
-    try std.testing.expect(picker.file_completion.selected(picker.file_completion_index) == null);
+    try std.testing.expect(picker.draft.file_completion.prepared != null);
+    try std.testing.expect(picker.draft.file_completion.selected(picker.draft.file_completion_index) == null);
     app.input_runtime.help_menu.active = false;
     app.shell.render_requests.request(.footer);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expectEqual(prepared_revision, completion.filePickerView(&app).receipt.?.revision);
-    try std.testing.expectEqualStrings("c.txt", picker.file_completion.selected(picker.file_completion_index).?.path);
+    try std.testing.expectEqualStrings("c.txt", picker.draft.file_completion.selected(picker.draft.file_completion_index).?.path);
     try std.testing.expectEqual(@as(usize, 2), app.file_completion_calls);
 }
 
