@@ -48,14 +48,17 @@ fn characterScanStart(text: []const u8, end: usize) usize {
 
 /// True when a scan from the text start always begins a character at `index`.
 /// An ASCII byte does, since none is a zero width continuation and only a
-/// keycap, which an ASCII byte begins, groups one with others. Another
-/// codepoint does when it has width and does not join the one before it.
+/// keycap, which an ASCII byte begins, groups one with others. So does a
+/// standalone character, which nothing before it joins. Another codepoint
+/// does when it has width and no emoji sequence from before covers it, since
+/// a character takes in only zero width units and the rest of its sequence.
 fn startsWholeCharacter(text: []const u8, index: usize) bool {
     const byte = text[index];
     if (byte < 0x80) return true;
     if (byte & 0xC0 == 0x80) return false;
-    if (display_width.joinsPrevious(text, index)) return false;
-    return display_width.displayUnitAt(text, index).cell_width != 0;
+    if (isStandaloneCharacter(text, index)) return true;
+    if (display_width.displayUnitAt(text, index).cell_width == 0) return false;
+    return !display_width.isInsideEmojiSequence(text, index);
 }
 
 pub fn previousWordStart(text: []const u8, cursor: usize) usize {
@@ -371,7 +374,9 @@ test "the character scan starts at the nearest whole character before the cursor
     try std.testing.expectEqual(@as(usize, wide.len - "é".len), characterScanStart(wide, wide.len));
     try std.testing.expectEqual(@as(usize, "日本".len), characterScanStart("日本語", "日本語".len));
     try std.testing.expectEqual(@as(usize, "’’".len), characterScanStart("’’’", "’’’".len));
-    try std.testing.expectEqual(@as(usize, 0), characterScanStart("👨\u{200d}👩", "👨\u{200d}👩".len));
+    try std.testing.expectEqual(@as(usize, "👨\u{200d}".len), characterScanStart("👨\u{200d}👩", "👨\u{200d}👩".len));
+    try std.testing.expectEqual(@as(usize, 0), characterScanStart("👨\u{200d}👩\u{200d}👧", "👨\u{200d}👩\u{200d}👧".len));
+    try std.testing.expectEqual(@as(usize, 0), previousCharacterStart("👨\u{200d}👩\u{200d}👧", "👨\u{200d}👩\u{200d}👧".len));
     try std.testing.expectEqual(@as(usize, 0), characterScanStart("👍🏽", "👍🏽".len));
     try std.testing.expectEqual(@as(usize, "é".len), characterScanStart("éé\u{301}\u{302}", "éé\u{301}\u{302}".len));
     try std.testing.expectEqual(@as(usize, 0), characterScanStart("", 0));
@@ -389,6 +394,29 @@ fn previousCharacterStartFromTextStart(text: []const u8, end: usize) usize {
         current = next;
     }
     return previous;
+}
+
+test "the character scan starts at a standalone character" {
+    for ([_][]const u8{ "\u{85}", "\u{9f}", "\u{200b}", "\u{feff}" }) |mark| {
+        const run = try std.mem.concat(std.testing.allocator, u8, &.{ "foo", mark, mark, mark });
+        defer std.testing.allocator.free(run);
+        try std.testing.expectEqual(run.len - mark.len, characterScanStart(run, run.len));
+        try std.testing.expectEqual(run.len - mark.len, previousCharacterStart(run, run.len));
+    }
+}
+
+test "the character scan starts at the character before the cursor in runs that do not join" {
+    const runs = [_][]const u8{
+        "か\u{3099}\u{3099}\u{3099}\u{3099}",
+        "가\u{1161}\u{1161}\u{1161}\u{1161}",
+        "🇺🇸🇺🇸🇺🇸🇺🇸",
+        "日\u{200d}日\u{200d}日\u{200d}日",
+    };
+    for (runs) |run| {
+        const previous = previousCharacterStartFromTextStart(run, run.len);
+        try std.testing.expect(previous > 0);
+        try std.testing.expectEqual(previous, characterScanStart(run, run.len));
+    }
 }
 
 test "a character scan from the nearest whole character finds what a scan from the text start finds" {
@@ -430,8 +458,14 @@ test "a character scan from the nearest whole character agrees with a full scan 
         "ア",
         "\u{3099}",
         "ᄀ",
-        "\u{1161}",  "\u{85}",    "\u{9f}",   "\x80",     "\xe2\x80",
-        "\xf0\x9f",  "\xff",
+        "\u{1161}",
+        "か",
+        "가",
+        "\u{309a}",
+        "👨\u{200d}👩\u{200d}👧\u{200d}👦",
+        "🏳\u{fe0f}\u{200d}🌈",
+        "\u{85}",    "\u{9f}",    "\x80",     "\xe2\x80", "\xf0\x9f",
+        "\xff",
     };
     var prng = std.Random.DefaultPrng.init(0x5216);
     const random = prng.random();

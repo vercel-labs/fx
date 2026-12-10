@@ -12124,11 +12124,11 @@ fn startFailedReport(a: Allocator, cause: []const u8, messages: usize, held: boo
 /// names no cause and no count, and is true for any of them.
 const start_failed_report_fallback = "The subagent could not start the work you sent it. It never ran. Call status before you send it again.";
 
-/// The most lines an open tells the user of the children it left out
 /// What the user hears when a damaged line in the session's log hides its
 /// subagents' report lines (`Runtime.tellReportsUnread`).
 const reports_unread_notice = "fx can't read this session's subagent reports because a line of its log is damaged, so it delivered none of them. Run 'fx doctor sessions' to check the session.";
 
+/// The most lines an open tells the user of the children it left out
 /// (`Runtime.tellUnread`), so that a log with many of them does not fill the
 /// screen on each open.
 const max_unread_notices = 5;

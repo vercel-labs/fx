@@ -5319,8 +5319,12 @@ pub const Session = struct {
         try replay(self.source(), alloc, alloc, .{ .at = try self.source().cycleStart(compaction) }, offset, ReplaySink.init(&sink));
         if (sink.turns > 0) return false;
         // The newest cycle has no turn yet: the cycle before it, read across
-        // the newest compaction line, whose summary this sink ignores.
-        const previous = (try self.previousCompactionCursor(compaction)).cursor;
+        // the newest compaction line, whose summary this sink ignores. A
+        // damaged line hides where it starts, so the window holds none, and
+        // Ctrl+O says the older cycles are damaged.
+        const found = try self.previousCompactionCursor(compaction);
+        if (found.damaged) return false;
+        const previous = found.cursor;
         const from: sm.From = if (previous) |cursor| .{ .at = try self.source().cycleStart(cursor) } else .start;
         try replay(self.source(), alloc, alloc, from, if (previous) |cursor| cursor.offset else null, ReplaySink.init(&sink));
         return sink.turns > 0;
@@ -5969,8 +5973,9 @@ const Source = struct {
     /// Where the display cycle opened by the compaction line `compaction`
     /// starts: the `turn_started` of a turn still open at that line, so a turn
     /// the compaction splits (an overflow compacts after the prompt) shows
-    /// whole, or the compaction line itself.
-    /// Each page it reads goes back to the store's allocator before the next.
+    /// whole, or the compaction line itself; `error.InvalidSessionFormat`
+    /// when a damaged line hides which. Each page it reads goes back to the
+    /// store's allocator before the next.
     fn cycleStart(src: Source, compaction: sm.Cursor) !sm.Cursor {
         var from: sm.From = .{ .at = compaction };
         while (true) {
@@ -5984,6 +5989,12 @@ const Source = struct {
                     .turn_committed, .turn_interrupted => return compaction,
                     else => {},
                 }
+            }
+            // A damaged line hides whether a turn the compaction splits
+            // starts before it (D39).
+            if (page.damaged) {
+                debug_trace.logf("session", "event=sessions_v2_cycle_start_unreadable session={s} compaction={d} reason=damaged_line", .{ src.id, compaction.offset });
+                return error.InvalidSessionFormat;
             }
             from = .{ .at = page.next orelse return compaction };
         }
@@ -7642,7 +7653,8 @@ const ReplaySink = struct {
     turn_fn: *const fn (*anyopaque, types.HistoryTurn, ?u64) anyerror!void,
     summary_fn: *const fn (*anyopaque, []const u8) anyerror!void,
     /// Set when reading stopped at a damaged line, so the turns after it
-    /// are missing. Null when the caller does not need to know.
+    /// are missing, for a caller that shows the turns before it and says so.
+    /// Null fails such a replay with `error.InvalidSessionFormat`.
     damaged: ?*bool = null,
     /// Counts the turns the skipped compaction kept. Null when the caller
     /// does not need to know.
@@ -8453,10 +8465,14 @@ noinline fn replay(
             }
         }
         // Only a replay that reads past the last good line loses lines: one
-        // that ends at a compaction first never reaches the damage.
+        // that ends at a compaction first never reaches the damage. A caller
+        // that shows what it read and says a line is damaged asks for the
+        // turns before it (`ReplaySink.damaged`); for any other, such as a
+        // resume, the turns after it would be lost unseen (D39).
         if (page.damaged) {
             debug_trace.logf("session", "event=sessions_v2_replay_damaged session={s} dropped=lines_after_damage", .{src.id});
-            if (sink.damaged) |flag| flag.* = true;
+            const flag = sink.damaged orelse return error.InvalidSessionFormat;
+            flag.* = true;
         }
         from = .{ .at = page.next orelse break };
     }
@@ -11722,6 +11738,143 @@ fn damageLineWith(t: *TestHome, id: []const u8, marker: []const u8) !void {
     const at = std.mem.find(u8, bytes, marker) orelse return error.TestUnexpectedResult;
     bytes[at] ^= 0x01;
     try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+}
+
+/// A session whose first turn's prompt holds `DAMAGE_ME`, behind the
+/// snapshot that a later turn of more than `snapshot_every_bytes` writes, so
+/// an open skips the damaged line (D37) and the replays that read the whole
+/// log meet it. Returns its id, which the caller frees.
+fn sessionDamagedBehindSnapshot(t: *TestHome) ![]u8 {
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "DAMAGE_ME first");
+    const long = try testing.allocator.alloc(u8, (64 << 10) + 1024);
+    defer testing.allocator.free(long);
+    @memset(long, 'x');
+    try commitPlainTurn(s, long);
+    try commitPlainTurn(s, "third");
+    const id = try closeForId(s);
+    errdefer testing.allocator.free(id);
+    try damageLineWith(t, id, "DAMAGE_ME");
+    return id;
+}
+
+test "a replay that meets a damaged line behind the snapshot fails, so no resume, view, or fork list loses the turns after it" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const id = try sessionDamagedBehindSnapshot(&t);
+    defer testing.allocator.free(id);
+    // The open reads only the snapshot and the lines after it.
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    // The resume would give the model the turns before the damage only (D39).
+    try testing.expectError(error.InvalidSessionFormat, r.restore(testing.allocator));
+    var shown: TurnLines = .{};
+    defer shown.deinit();
+    try testing.expectError(error.InvalidSessionFormat, r.visitHistory(testing.allocator, &shown));
+    try testing.expectError(error.InvalidSessionFormat, r.forkPoints(testing.allocator));
+    // A paged read still shows what it can, and says a line is damaged.
+    var paged: TurnLines = .{};
+    defer paged.deinit();
+    try testing.expect(try r.visitHistoryRange(testing.allocator, null, null, &paged));
+}
+
+test "a damaged line before the start of the turn a compaction splits fails the read of the cycle's start" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hidden: sm.Event = .{ .item = .{ .type = model_recovery_type, .data = "{\"x\":\"DAMAGE_ME\"}" } };
+    const later: sm.Event = .{ .item = .{ .type = model_recovery_type, .data = "{}" } };
+    const id = "1786460757753-cycle-start-damaged";
+    try importTurn(&t, id, &.{ .turn_started, try userItem(a), hidden, later, later, .{ .turn_interrupted = .failed } });
+    // The read starts at the turn's end, as it does at a compaction line.
+    var newest = try t.store.manager.read(a, id, .end, .backward, 2);
+    defer newest.deinit();
+    const at: sm.Cursor = .{ .offset = newest.entries[1].offset, .seq = newest.entries[1].seq };
+    const src: Source = .{ .store = &t.store, .id = id };
+    const start = try src.cycleStart(at);
+    try testing.expectEqual(@as(u64, 2), start.seq);
+    try damageLineWith(&t, id, "DAMAGE_ME");
+    try testing.expectError(error.InvalidSessionFormat, src.cycleStart(at));
+}
+
+test "a damaged line before the newest compaction shows no earlier cycle in its place" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    try s.commitCompaction(.{ .summary = @constCast("one"), .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+    try commitPlainTurn(s, "DAMAGE_ME second");
+    // No turn ends after the newest compaction, so the window would show
+    // the cycle before it, which the damage hides.
+    try s.commitCompaction(.{ .summary = @constCast("two"), .removed_turn_count = 1, .compaction_count = 2 }, false, null);
+    const id = try closeForId(s);
+    defer testing.allocator.free(id);
+    try damageLineWith(&t, id, "DAMAGE_ME");
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var shown: TurnLines = .{};
+    defer shown.deinit();
+    // Not the session's first cycle in place of the hidden one.
+    try testing.expect(!try r.visitHistorySinceCompaction(testing.allocator, &shown));
+    try testing.expectEqual(@as(usize, 0), shown.lines.items.len);
+}
+
+test "report lines read from a kept place fail when a damaged line lies at it or after it" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const child = "1786460757753-reviewer";
+    for ([_]bool{ true, false }) |at_kept| {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try commitPlainTurn(s, "delegate");
+        try s.appendChildLines(&.{.{ .spawned = .{ .child = child, .work_id = "w1", .data = "{\"fingerprint\":\"ab\",\"report\":\"final\"}" } }});
+        try s.appendChildLines(&.{.{ .finished = .{ .child = child, .work_id = "w1", .outcome = .ok, .data = "{\"report\":true,\"x\":\"DAMAGE_ME\"}" } }});
+        try commitPlainTurn(s, "noted");
+        var lines = try t.store.manager.read(a, s.id(), .start, .forward, 64);
+        defer lines.deinit();
+        // The finish line, or the spawn line before it.
+        const kept_index = for (lines.entries, 0..) |entry, index| {
+            if (entry.kind == .child_finished) break if (at_kept) index else index - 1;
+        } else return error.TestUnexpectedResult;
+        const kept: sm.Cursor = .{ .offset = lines.entries[kept_index].offset, .seq = lines.entries[kept_index].seq };
+        try damageLineWith(&t, s.id(), "DAMAGE_ME");
+        // At the kept place the read falls back to line 1, and meets the
+        // damage there too.
+        try testing.expectError(error.InvalidSessionFormat, s.reportLog(a, kept));
+    }
+}
+
+test "a damaged line that hides the marker of the copy a given-up continuation wrote again fails the read of its history start" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The first log turn closes as superseded with no start; its copy opens
+    // with the marker and names the start (D106).
+    const closed: sm.Event = .{ .item = .{ .type = superseded_type, .data = "{}" } };
+    const marker: sm.Event = .{ .item = .{ .type = continued_type, .data = "{\"x\":\"DAMAGE_ME\"}" } };
+    const given_up: sm.Event = .{ .item = .{ .type = superseded_type, .data = "{\"keep_from_turn\":1,\"keep_tool_steps\":0,\"keep_steering\":0}" } };
+    const id = "1786460757753-given-up-copy-damaged";
+    try importTurn(&t, id, &.{ .turn_started, try userItem(a), closed, .{ .turn_interrupted = .failed }, .turn_started, marker, given_up, .{ .turn_interrupted = .failed } });
+    const src: Source = .{ .store = &t.store, .id = id };
+    const line_one: sm.Cursor = .{ .offset = 0, .seq = 1 };
+    try testing.expectEqual(@as(?u64, 1), (try src.givenUpStart(a, line_one, 1)).?.keep_from_turn);
+    try damageLineWith(&t, id, "DAMAGE_ME");
+    try testing.expectError(error.InvalidSessionFormat, src.givenUpStart(a, line_one, 1));
 }
 
 test "a damaged line before a given-up continuation's superseded item fails the read of its history start" {

@@ -656,6 +656,40 @@ pub fn appendTerminalSafeText(
     };
 }
 
+/// Appends `raw` for a layout that gives a control no cell and an invalid
+/// UTF-8 byte one, such as the composer's: every C0 control, DEL, and C1
+/// control is left out, and each invalid byte becomes U+FFFD. So nothing in
+/// it can start a terminal escape, and every column stays where the layout
+/// put it. The text itself, such as the draft fx sends, keeps every byte.
+pub fn appendWithoutControls(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    raw: []const u8,
+) error{OutOfMemory}!void {
+    var index: usize = 0;
+    while (index < raw.len) {
+        const rune = display_width.decodeNextRune(raw, index);
+        const bytes = raw[index .. index + rune.len];
+        index += rune.len;
+        if (rune.codepoint < 0x20 or (rune.codepoint >= 0x7F and rune.codepoint < 0xA0)) continue;
+        if (rune.codepoint == replacement_character and bytes.len == 1) {
+            try out.appendSlice(alloc, "\u{fffd}");
+            continue;
+        }
+        try out.appendSlice(alloc, bytes);
+    }
+}
+
+const replacement_character: u21 = 0xFFFD;
+
+test "text drawn without controls keeps its columns and starts no escape" {
+    const alloc = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try appendWithoutControls(alloc, &out, "pre\u{85}\x1b[31m\x7f\u{9b}2Jpost\xff\xc2 \u{fffd}é\u{301}");
+    try std.testing.expectEqualStrings("pre[31m2Jpost\u{fffd}\u{fffd} \u{fffd}é\u{301}", out.items);
+}
+
 /// `appendTerminalSafeText` as an owned copy, for outside text that goes
 /// into a notice, such as a saved session's title. Caller owns it.
 pub fn dupeTerminalSafeText(alloc: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]u8 {
