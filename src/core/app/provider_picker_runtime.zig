@@ -583,15 +583,33 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Opens `/provider google api-key` directly on the masked key field.
+        /// Opens `/provider google api-key` directly on the masked key field,
+        /// for a worker. The line borrows the composer, so the person's draft
+        /// waits aside until the prompt closes, saved or not (`closeKeyColumn`,
+        /// `app_commands.giveBackModelPickerDraft`).
         pub fn openGoogleApiKeyPrompt(app: *App) !void {
             if (comptime !supported(App)) return;
+            // First: opening the field closes the menus that set a draft
+            // aside (`auth.picker_opening`), and so would give this one back.
+            app.auth.openGoogleApiKeyPickerInline(app.alloc);
+            app.input_runtime.setDraftAsideForModelPicker(.google_api_key);
+            errdefer {
+                abandon(app);
+                _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key);
+            }
             const provider_slug = provider_catalog.find(.google).slug;
             const method_slug = provider_picker_catalog.methodSlug(.api_key);
             try setComposerText(app, "{s}{s} {s} ", .{ picker_state.provider_prefix, provider_slug, method_slug });
             app.input_runtime.picker.key_field_open = true;
-            app.auth.openGoogleApiKeyPickerInline(app.alloc);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Whether the key column's `/provider ... api-key` line still holds
+        /// the composer.
+        pub fn keyLineHoldsComposer(app: *App) bool {
+            if (comptime !supported(App)) return false;
+            const picker = &app.input_runtime.picker;
+            return picker.key_field_open and picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) == .provider;
         }
 
         /// Opens one of the api-key stages under the `api-key` argument: the
@@ -675,6 +693,12 @@ pub fn Runtime(comptime App: type) type {
             // column stays to say "saving the key..." until the result lands.
             if (app.auth.apiKeySaveInFlight()) return;
             picker.key_field_open = false;
+            // A worker's key prompt set the person's draft aside, and it
+            // comes back in place of the line.
+            if (app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key)) {
+                app.shell.render_requests.request(.footer);
+                return;
+            }
             // Text that replaced the breadcrumb while the key saved stays.
             if (picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .provider) return;
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
