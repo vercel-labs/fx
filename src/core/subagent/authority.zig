@@ -858,7 +858,7 @@ fn cloneIntegrations(
 }
 
 /// `values`, MCP tool names, without the ones a deny rule names by the
-/// tool's permission name in `view`, except for an agent in full access
+/// alias or by the tool's permission name in `view`, except for an agent in full access
 /// (`permissions.mcpRules`). The hosts list every loaded tool, so this is the
 /// one place the rules cut a subagent's integrations.
 fn cloneWithoutDeniedMcp(
@@ -873,7 +873,7 @@ fn cloneWithoutDeniedMcp(
     defer kept.deinit(alloc);
     for (values) |name| {
         const permission_name = if (view) |known| if (known.tool(name)) |tool| tool.permissionName() else name else name;
-        if (permissions.rulesDenyAllTargetsForPermission(used, permission_name)) continue;
+        if (permissions.mcpRulesHide(used, .{ .alias = name, .permission = permission_name, .unique = false })) continue;
         try kept.append(alloc, name);
     }
     return cloneStrings(alloc, kept.items);

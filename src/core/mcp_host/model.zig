@@ -395,6 +395,9 @@ pub const Catalog = struct {
         };
         if (!c.allowsLocked(access, found.server, name)) return null;
         if (try tool_search.rulesHide(alloc, permission_rules, c.servers[found.server].name, found.tool)) return null;
+        // Admission decided the open on the tool it found then; the list may have changed since, so the open rules
+        // are read again on the tool this list holds before its definition is shown.
+        if (try tool_search.rulesDenyOpen(alloc, permission_rules, c.servers[found.server].name, found.tool)) return null;
         const instructions = try c.runtime.instructions(alloc, c.servers[found.server].name);
         defer if (instructions) |text| alloc.free(text);
         var projection = try selected_schema.project(alloc, found.tool.*, instructions, limits);
@@ -723,48 +726,72 @@ pub const Catalog = struct {
         return .{ .server = server, .tool = tool, .title = try catalog_state.displayTitle(alloc, found.tool.*) };
     }
 
-    /// The permission name of the tool `name` calls (`tool_names.permissionNameOf`), from its server and its own
-    /// name, never from `name`, and whether another tool of a loaded list has the same one. With `load_lists`, the list
-    /// that could hold `name` and the lists of the other servers that could have a tool of that name load first, if
-    /// fx never asked for them, so the answer does not depend on which lists loaded before. Null when no list has
-    /// `name`. The name is owned by `alloc`.
-    pub fn permissionOf(c: *Catalog, alloc: Allocator, name: []const u8, load_lists: bool) Allocator.Error!?types.McpPermission {
-        if (load_lists) c.ensureTried(name) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-        const permission_name = found: {
+    /// What the catalog knows of the tool alias `name` names, for its permission checks: its permission name
+    /// (`tool_names.permissionNameOf`) from its server and its own name, never from `name`, its exact identity, and
+    /// whether that name is only its own (`types.McpPermission.unique`). A list that could hold `name` and does not
+    /// is read again first, unless its server failed or needs a login, so no lookup waits on a server that is down.
+    /// The lists fx never read of the other servers that could have a tool of that name load too, so the answer
+    /// does not depend on which lists loaded before. A trusted server that could have such a tool and whose list fx
+    /// has not read, because it failed, needs a login, or is held, makes the name not unique. A missing tool carries
+    /// the words a toolbox open of it gives: why its server is unavailable, or none when `access` may not hear it.
+    /// Everything is owned by `alloc`.
+    pub fn permissionOf(c: *Catalog, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, access: Access) Allocator.Error!tool_mcp_runtime.PermissionLookup {
+        c.ensureResolvable(name) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        const own = found: {
             c.mutex.lockUncancelable(c.io);
             defer c.mutex.unlock(c.io);
-            const found = c.findLocked(name) orelse return null;
-            break :found try tool_names.permissionNameOf(alloc, c.servers[found.server].name, found.tool.original_name);
+            const found = c.findLocked(name) orelse {
+                if (access != .unrestricted and permissions.rulesDenyAllTargetsForPermission(rules, name)) return .{ .missing = null };
+                const why = try c.whyUnavailableLocked(alloc, name, access);
+                return .{ .missing = if (why) |answer| answer.rejected.model_output else null };
+            };
+            const server = c.servers[found.server].name;
+            const permission_name = try tool_names.permissionNameOf(alloc, server, found.tool.original_name);
+            errdefer alloc.free(permission_name);
+            const identity = try fmt_rt.allocPrint(alloc, "{d}:{s}{s}", .{ server.len, server, found.tool.original_name });
+            break :found .{ .name = permission_name, .identity = identity };
         };
-        errdefer alloc.free(permission_name);
-        if (load_lists) for (c.currentServers()) |s| {
-            if (s.held != null or !tool_names.matchesServer(permission_name, s.name)) continue;
+        for (c.currentServers()) |s| {
+            if (s.held != null or !tool_names.matchesServer(own.name, s.name)) continue;
             if (!c.listUntried(s.name)) continue;
             c.refresh(s.name, null) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-        };
+        }
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        // The tool itself is one; any other makes the name shared.
-        var holders: usize = 0;
-        for (c.lists, c.servers) |l, s| {
-            if (l.state != .loaded) continue;
-            for (l.tools) |tool| {
-                if (tool_names.permissionNameIs(permission_name, s.name, tool.original_name)) holders += 1;
-            }
-        }
-        return .{ .name = permission_name, .shared = holders > 1 };
+        return .{ .found = .{
+            .name = own.name,
+            .alias = try alloc.dupe(u8, name),
+            .identity = own.identity,
+            .unique = c.permissionNameUniqueLocked(own.name),
+        } };
     }
 
-    /// `ensure`, but only for lists never asked for: a list that failed or needs a login is not asked again here,
-    /// so naming a tool's permission costs no wait on a server that is down.
-    fn ensureTried(c: *Catalog, name: []const u8) !void {
+    /// Whether only one tool could have permission name `permission_name`: one listed tool has it, and every other
+    /// trusted server that could have a tool of that name has a list fx read.
+    fn permissionNameUniqueLocked(c: *const Catalog, permission_name: []const u8) bool {
+        var holders: usize = 0;
+        for (c.lists, c.servers) |l, s| {
+            if (l.state == .loaded) {
+                for (l.tools) |tool| {
+                    if (tool_names.permissionNameIs(permission_name, s.name, tool.original_name)) holders += 1;
+                }
+                continue;
+            }
+            if (!shapesNames(s)) continue;
+            if (tool_names.matchesServer(permission_name, s.name)) return false;
+        }
+        return holders == 1;
+    }
+
+    /// Reads again each list that could hold `name` and does not, unless its server failed or needs a login.
+    fn ensureResolvable(c: *Catalog, name: []const u8) !void {
         if (c.known(name)) return;
         const servers = c.currentServers();
         switch (c.ownerOf(servers, name)) {
-            .server => |i| if (servers[i].held == null and c.listUntried(servers[i].name)) try c.refresh(servers[i].name, null),
+            .server => |i| if (servers[i].held == null and c.listAnswers(servers[i].name)) try c.refresh(servers[i].name, null),
             .gone => {},
             .unknown => for (servers) |s| {
-                if (s.held != null or !tool_names.couldOwn(name, s.name) or !c.listUntried(s.name)) continue;
+                if (s.held != null or !tool_names.couldOwn(name, s.name) or !c.listAnswers(s.name)) continue;
                 try c.refresh(s.name, null);
                 if (c.known(name)) return;
             },
@@ -777,6 +804,14 @@ pub const Catalog = struct {
         defer c.mutex.unlock(c.io);
         const i = c.indexLocked(server) orelse return false;
         return c.lists[i].state == .unknown;
+    }
+
+    /// Whether server `server`'s list was never asked for or came back: its server neither failed nor needs a login.
+    fn listAnswers(c: *Catalog, server: []const u8) bool {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        const i = c.indexLocked(server) orelse return false;
+        return c.lists[i].state == .unknown or c.lists[i].state == .loaded;
     }
 
     /// `allowsLocked` for a tool in a loaded list; false when none has it.
@@ -973,7 +1008,7 @@ pub const Catalog = struct {
 fn trustedServerNames(out: [][]const u8, servers: []const config.Server) []const []const u8 {
     var count: usize = 0;
     for (servers) |s| {
-        if (s.held) |held| if (held == .waiting_for_approval or held == .rejected) continue;
+        if (!shapesNames(s)) continue;
         out[count] = s.name;
         count += 1;
     }
@@ -1006,6 +1041,12 @@ test "a workspace server nobody approved, or one rejected, never shapes a truste
     const alias = try registry.name(testing.allocator, .{}, "files", "delete");
     defer testing.allocator.free(alias);
     try testing.expectEqualStrings("mcp_files_delete", alias);
+}
+
+/// Whether `s` is trusted: every server but a workspace server nobody approved or the person rejected.
+fn shapesNames(s: config.Server) bool {
+    const held = s.held orelse return true;
+    return held != .waiting_for_approval and held != .rejected;
 }
 
 /// What a search page says to do about a server that needs a login. A command prints the page's message as it is,
@@ -1226,11 +1267,11 @@ fn Operations(comptime Source: type) type {
             return .{ .server = identity.server, .tool = identity.tool };
         }
 
-        fn permission(raw: *anyopaque, alloc: Allocator, name: []const u8, load: bool) Allocator.Error!?types.McpPermission {
+        fn permission(raw: *anyopaque, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, access: Access) Allocator.Error!tool_mcp_runtime.PermissionLookup {
             const source = sourceOf(raw);
-            const c = source.acquireCatalog() orelse return null;
+            const c = source.acquireCatalog() orelse return .no_catalog;
             defer source.releaseCatalog(c);
-            return c.permissionOf(alloc, name, load);
+            return c.permissionOf(alloc, name, rules, access);
         }
 
         fn accessChanged(raw: *anyopaque, access: Access) bool {

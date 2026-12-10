@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, runFx } from "../evals/eval-helpers";
@@ -1430,6 +1431,95 @@ describe("MCP tool names", () => {
     const last = run.requests.at(-1)!;
     expect(resultValue(last, "open_page")).not.toContain(`"name":"${names["read.page"]}"`);
     expect(resultValue(last, "open_write")).toContain(`"name":"${names.write}"`);
+  }, 60_000);
+
+  // The alias fx gives a tool it has to hash, as src/core/mcp/tool_names.zig
+  // writes it for ASCII names.
+  function hashedAlias(server: string, tool: string): string {
+    const spell = (text: string) => text.replace(/[^A-Za-z0-9_-]/g, "_");
+    const hash = createHash("sha256").update(`${Buffer.byteLength(server)}:${server}${tool}`).digest("hex").slice(0, 16);
+    return `${`mcp_${spell(server)}_${spell(tool)}`.slice(0, 47)}_${hash}`;
+  }
+
+  test("a wildcard allow and an exact deny with the plain name stop a hashed tool (#37)", async () => {
+    const listed = listedRoot(["files"], { permission: { "mcp_files_*": "allow", mcp_files_read_page: "deny" } });
+    serve(listed, "files", ["read.page", "write"]);
+    let names: Record<string, string> = {};
+    const run = await askIn(listed, [
+      fakeGatewayToolCall("list_37", "toolbox", { search: "", server: "files" }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list_37");
+        return fakeGatewayToolCall("page_37", "toolbox", { run: hashedAlias("files", "read.page"), arguments: { text: "denied" } });
+      },
+      () => fakeGatewayToolCall("write_37", "toolbox", { run: names.write, arguments: { text: "allowed" } }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Run both tools."]);
+    expect(run.result.code).toBe(0);
+    // The deny hides read.page from the search and stops a run of its hashed alias.
+    expect(names).toEqual({ write: "mcp_files_write" });
+    const last = run.requests.at(-1)!;
+    expect(resultValue(last, "page_37")).not.toContain("RAN_read.page");
+    expect(resultValue(last, "write_37")).toContain("RAN_write");
+    expect(calledTools(listed, "files")).toEqual(["write"]);
+  }, 60_000);
+
+  test("a rule written with a hashed alias, the name toolbox search shows, covers that tool: a deny beside mcp_*: allow stops it, and an allow runs it", async () => {
+    const alias = hashedAlias("files", "read.page");
+    for (const action of ["deny", "allow"] as const) {
+      const listed = listedRoot(["files"], { permission: action === "deny" ? { "mcp_*": "allow", [alias]: "deny" } : { [alias]: "allow" } });
+      serve(listed, "files", ["read.page"]);
+      const run = await askIn(listed, [
+        fakeGatewayToolCall(`page_${action}`, "toolbox", { run: alias, arguments: { text: action } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run read.page."], action === "deny" ? "auto" : "ask");
+      expect({ action, code: run.result.code }).toEqual({ action, code: 0 });
+      expect({ action, called: calledTools(listed, "files") }).toEqual({ action, called: action === "allow" ? ["read.page"] : [] });
+    }
+  }, 60_000);
+
+  test("an open of a tool its server listed after fx read the list is decided on that tool, so an open rule with its plain name stops it and shows no definition (#44)", async () => {
+    const alias = hashedAlias("files", "read.page");
+    const listed = listedRoot(["files"], { permission: { mcp_select_tool: { mcp_files_read_page: "deny" } } });
+    serve(listed, "files", ["write"]);
+    const run = await askIn(listed, [
+      fakeGatewayToolCall("list_44", "toolbox", { search: "", server: "files" }),
+      () => {
+        // The server lists read.page now; fx's copy of the list does not have it.
+        serve(listed, "files", ["write", "read.page"]);
+        return fakeGatewayToolCall("open_44", "toolbox", { open: alias });
+      },
+      () => fakeGatewayToolCall("open_write_44", "toolbox", { open: "mcp_files_write" }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Open read.page."]);
+    expect(run.result.code).toBe(0);
+    const last = run.requests.at(-1)!;
+    expect(resultValue(last, "open_44")).not.toContain(`"name":"${alias}"`);
+    expect(resultValue(last, "open_44")).not.toContain("The read.page tool of the listed-tools fixture");
+    expect(resultValue(last, "open_write_44")).toContain(`"name":"mcp_files_write"`);
+  }, 60_000);
+
+  test("an exact allow of mcp_a_b_c doesn't run a's b_c while a_b's list fails, since a_b could have a tool of that name (#39)", async () => {
+    const alias = hashedAlias("a", "b_c");
+    for (const a_b of ["failing", "listed"] as const) {
+      const listed = listedRoot(["a", "a_b"], { permission: { mcp_a_b_c: "allow" } });
+      serve(listed, "a", ["b_c"]);
+      // A list that is not JSON makes the fixture fail its tools/list.
+      if (a_b === "failing") writeFileSync(serverFiles(listed, "a_b").tools, "not json");
+      else serve(listed, "a_b", ["x"]);
+      const run = await askIn(listed, [
+        fakeGatewayToolCall(`b_c_${a_b}`, "toolbox", { run: alias, arguments: { text: "for a" } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run b_c."], "ask");
+      if (a_b === "failing") {
+        expect({ a_b, code: run.result.code }).toEqual({ a_b, code: 1 });
+        expect(JSON.parse(run.result.stdout).error).toBe("NonInteractivePermissionRequired");
+        expect(calledTools(listed, "a")).toEqual([]);
+      } else {
+        // With a_b's list read and no c in it, mcp_a_b_c can be only a's b_c.
+        expect({ a_b, code: run.result.code }).toEqual({ a_b, code: 0 });
+        expect(calledTools(listed, "a")).toEqual(["b_c"]);
+      }
+    }
   }, 60_000);
 
   test("when a's b_c and a_b's c share the permission name mcp_a_b_c, an exact allow for it asks, a wildcard allow covers both, and a deny stops both", async () => {

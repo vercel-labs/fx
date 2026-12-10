@@ -250,9 +250,18 @@ pub fn suggestedSessionGrantsForCall(
     target_path: []const u8,
     shell_epoch: u64,
 ) ![]PermissionGrant {
-    // A grant for a name two tools share would cover both.
-    if (call.mcp_permission) |permission| if (permission.shared) return &.{};
     const permission_name = try permissionNameForCallWithRegistry(tool_registry, arena, call);
+    // An MCP tool's grant names its exact identity, so it covers that tool
+    // and no other that has the same permission name.
+    if (call.mcp_permission) |permission| {
+        const grants = try arena.alloc(PermissionGrant, 1);
+        grants[0] = .{
+            .shell_epoch = shell_epoch,
+            .tool_name = try arena.dupe(u8, permission_name),
+            .target_path = try arena.dupe(u8, permissions.mcpGrantTarget(permission, mcpCallAlias(call, permission))),
+        };
+        return grants;
+    }
     const target_kind = try permissionTargetKindForCallWithRegistry(tool_registry, arena, call);
     return permissions.suggestedSessionGrants(
         arena,
@@ -1724,34 +1733,46 @@ fn resolveFileMutationPreflightAdmission(
     };
 }
 
-/// `call` with the permission name of the MCP tool it runs, or a toolbox
-/// open opens, from the catalog's identity of the tool and never from its
-/// alias (`tool_mcp_runtime.callPermission`). This is the one place
-/// admission learns an MCP tool's permission name: the rules, the session
-/// grants, the saved session rules, and the safety review's targets all read
-/// it from here. A call that has one already, and a call of no MCP tool,
-/// stays as it is. Lives in `arena`.
+/// `call` with the names and identity of the MCP tool it runs, or a toolbox
+/// open opens, from the catalog (`tool_mcp_runtime.lookupPermission`), never
+/// from its alias alone. This is the one place admission learns an MCP
+/// tool's names: the rules, the session grants, the saved session rules, and
+/// the safety review's targets all read them from here. A tool the catalog
+/// does not know keeps only its alias (`tool_mcp_runtime.fallbackPermission`).
+/// A call that has them already, and a call of no MCP tool, stays as it is.
+/// Lives in `arena`.
 pub fn withMcpPermission(input: Input, arena: Allocator, call: ToolCall) Allocator.Error!ToolCall {
     if (call.mcp_permission != null) return call;
-    const alias = mcpAliasOfCall(input, call) orelse return call;
-    // A call or run found its tool, so its list is loaded. An open is
-    // decided as `mcp_select_tool`, and fx loads the opened tool's list for
-    // it only when a rule could name that permission; else a list fx has not
-    // loaded yet gives the alias, and the open itself loads the list and
-    // hides a tool a rule denies by its permission name.
-    const load = call.toolbox_lookup == null or permissions.rulesNamePermission(input.permission_rules, "mcp_select_tool");
+    const alias = (try mcpAliasOfCall(input, arena, call)) orelse return call;
     var resolved = call;
-    resolved.mcp_permission = try tool_mcp_runtime.callPermission(input.mcp_runtime, arena, alias, call.mcp_tool, load);
+    resolved.mcp_permission = switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, alias, input.permission_rules)) {
+        .found => |permission| permission,
+        .missing, .no_catalog => try tool_mcp_runtime.fallbackPermission(arena, alias, call.mcp_tool),
+    };
     return resolved;
 }
 
-/// The alias of the MCP tool `call` runs or opens; null for any other call.
-fn mcpAliasOfCall(input: Input, call: ToolCall) ?[]const u8 {
+/// The alias of the MCP tool `call` runs or opens; null for any other call,
+/// such as an open of a server.
+fn mcpAliasOfCall(input: Input, arena: Allocator, call: ToolCall) Allocator.Error!?[]const u8 {
     if (call.toolbox_lookup) |lookup| {
         if (!std.mem.eql(u8, lookup.permission, "mcp_select_tool")) return null;
-        return if (types.isMcpToolName(lookup.target)) lookup.target else null;
+        if (!types.isMcpToolName(lookup.target)) return null;
+        const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        const kind = tool_args.optionalStringArg(args, "kind") orelse return lookup.target;
+        return if (std.mem.eql(u8, kind, "mcp_server")) null else lookup.target;
     }
     return if (isAvailableDynamicTool(input, call.name)) call.name else null;
+}
+
+/// The alias of the MCP tool `call` runs or opens, whose names are `permission`.
+fn mcpCallAlias(call: ToolCall, permission: types.McpPermission) []const u8 {
+    if (permission.alias.len > 0) return permission.alias;
+    if (call.toolbox_lookup) |lookup| return lookup.target;
+    return call.name;
 }
 
 pub fn requestPermissionOutcome(
@@ -1761,7 +1782,22 @@ pub fn requestPermissionOutcome(
     permission_mode: PermissionMode,
     local_grants: []const PermissionGrant,
 ) !command_admission.PermissionOutcome {
-    const call = try withMcpPermission(input, arena, raw_call);
+    var call = raw_call;
+    if (call.mcp_permission == null) if (try mcpAliasOfCall(input, arena, call)) |alias| {
+        call.mcp_permission = switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, alias, input.permission_rules)) {
+            .found => |permission| permission,
+            .missing => |why| missing: {
+                // An open of a tool no list has is never decided under its
+                // alias: fx refuses it, and the model searches again. Full
+                // access applies no rule, so the open goes on and says why.
+                if (call.toolbox_lookup != null and permission_mode != .yolo) return .{
+                    .tool_failure = why orelse try arena.print("Nothing named {s} is in the toolbox menu. Use toolbox search to find it.", .{alias}),
+                };
+                break :missing try tool_mcp_runtime.fallbackPermission(arena, alias, call.mcp_tool);
+            },
+            .no_catalog => try tool_mcp_runtime.fallbackPermission(arena, alias, call.mcp_tool),
+        };
+    };
     var outcome = try requestPermissionOutcomeWithName(input, arena, call, permission_mode, local_grants);
     outcome.mcp_permission = call.mcp_permission;
     return outcome;
@@ -1828,17 +1864,14 @@ fn permissionTargetRefusal(arena: Allocator, call: ToolCall, err: anyerror) !?co
 }
 
 fn requestPermissionOutcomeResolved(
-    given_input: Input,
+    input: Input,
     arena: Allocator,
     call: ToolCall,
     permission_mode: PermissionMode,
     local_grants: []const PermissionGrant,
 ) !command_admission.PermissionOutcome {
-    // Two known tools share this permission name: an allow that names it
-    // exactly can't say which one it meant, so it asks.
-    const shared_name = if (call.mcp_permission) |permission| permission.shared else false;
-    var input = given_input;
-    if (shared_name) input.permission_rules = try permissions.rulesForSharedMcpName(arena, input.permission_rules, call.mcp_permission.?.name);
+    // An MCP tool's two names, which its rules match (`permissions.mcpRuleDecision`).
+    const mcp_names: ?permissions.McpNames = if (call.mcp_permission) |permission| permissions.McpNames.of(permission, mcpCallAlias(call, permission)) else null;
     if (file_mutation_contract.isToolName(call.name) and
         // A host tool that reuses a reserved name executes through the host
         // executor, not the builtin file mutation, so it follows the ordinary
@@ -1873,10 +1906,13 @@ fn requestPermissionOutcomeResolved(
     // call too, by name or through toolbox: a shell or monitor call is
     // otherwise judged only as `bash` or `terminal`, which a rule keyed
     // `shell` never names (FXC-2496).
-    // An MCP tool's call is hidden by its permission name; a toolbox open
-    // of one is decided below as `mcp_select_tool` with that name.
-    const hidden_name = if (call.toolbox_lookup == null) if (call.mcp_permission) |permission| permission.name else call.name else call.name;
-    if (permission_mode != .yolo and permissions.rulesHideTool(input.permission_rules, hidden_name)) {
+    // An MCP tool's call is hidden by either of its names; a toolbox open of
+    // one is decided below as `mcp_select_tool` with them.
+    const hidden = if (call.toolbox_lookup == null) if (mcp_names) |names|
+        permissions.mcpRulesHide(input.permission_rules, names)
+    else
+        permissions.rulesHideTool(input.permission_rules, call.name) else permissions.rulesHideTool(input.permission_rules, call.name);
+    if (permission_mode != .yolo and hidden) {
         return .{ .decision = .policy_denied };
     }
     if (!toolHasPermissionContract(input, call.name) and
@@ -1926,12 +1962,26 @@ fn requestPermissionOutcomeResolved(
     if (shell_grant_call) shell_snapshot.processOwner().checkStartupFiles();
     // A reload changes what the command means, so earlier approvals do not
     // cover it.
-    const grants_apply = !shared_name and !(shell_grant_call and try shellCallRequestsReload(arena, call));
+    const grants_apply = !(shell_grant_call and try shellCallRequestsReload(arena, call));
     var configured_ask = false;
     var all_targets_authorized_by_rule = true;
     var used_session_grant = false;
     var grant_epoch: ?u64 = null;
-    for (policy_targets) |target| {
+    // An MCP tool's grant names its exact identity.
+    const mcp_grant_target: ?[]const u8 = if (call.mcp_permission) |permission| permissions.mcpGrantTarget(permission, mcp_names.?.alias) else null;
+    if (mcp_names) |names| {
+        const select: ?[]const u8 = if (call.toolbox_lookup != null) "mcp_select_tool" else null;
+        switch (permissions.mcpRuleDecision(input.permission_rules, select, names)) {
+            .deny => return .{ .decision = .policy_denied },
+            .allow => {},
+            .ask => {
+                if (grants_apply and permissions.mcpGrantMatch(local_grants, permission_name, mcp_grant_target.?) != null) {
+                    used_session_grant = true;
+                } else configured_ask = true;
+            },
+            .none => all_targets_authorized_by_rule = false,
+        }
+    } else for (policy_targets) |target| {
         switch (try permissions.ruleDecisionFor(arena, input.permission_rules, input.workspace_root, permission_name, target.path, target_kind)) {
             .deny => return .{ .decision = .policy_denied },
             .allow => {},
@@ -1952,19 +2002,23 @@ fn requestPermissionOutcomeResolved(
     if (input.session_permission_state) |state| {
         // A call with no key goes on without its saved rule, so a key lost to
         // out of memory, which a failed write into memory also is, would skip a saved deny.
-        const key = permissionStateKeyForCall(input, arena, call) catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-            else => null,
+        const saved: ?session_permission_state.StateDecision = if (mcp_names) |names|
+            try mcpSavedDecision(arena, call, state.*, names)
+        else saved: {
+            const key = permissionStateKeyForCall(input, arena, call) catch |err| switch (err) {
+                error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+                else => null,
+            };
+            break :saved if (key) |resolved_key| session_permission_state.decide(state.*, resolved_key) else null;
         };
-        if (key) |resolved_key| switch (session_permission_state.decide(state.*, resolved_key)) {
+        if (saved) |decided| switch (decided) {
             .deny => return .{
                 .decision = .policy_denied,
                 .denial_reason = .policy_denied,
             },
             .allow => {
-                // A hook that asks for a person overrides a saved approval,
-                // and a saved approval of a shared name covers neither tool.
-                if (hook_permission != .ask and !shared_name) return bindVisionPathExecutionAuthority(
+                // A hook that asks for a person overrides a saved approval.
+                if (hook_permission != .ask) return bindVisionPathExecutionAuthority(
                     try permissionOutcomeForDecision(
                         input,
                         arena,
@@ -2011,7 +2065,12 @@ fn requestPermissionOutcomeResolved(
             if (used_session_grant) .session_grant else .configured_rule,
         ), grant_epoch), vision_path_authority);
     }
-    const all_allowed_epoch: ?u64 = if (grants_apply) sessionGrantsAllowAll(local_grants, permission_name, policy_targets) else null;
+    const all_allowed_epoch: ?u64 = if (!grants_apply)
+        null
+    else if (mcp_grant_target) |target|
+        if (permissions.mcpGrantMatch(local_grants, permission_name, target)) |grant| grant.shell_epoch else null
+    else
+        sessionGrantsAllowAll(local_grants, permission_name, policy_targets);
     if (all_allowed_epoch) |allowed_epoch| {
         if (shell_grant_call and policy_targets.len > 0) {
             grant_epoch = allowed_epoch;
@@ -2203,6 +2262,18 @@ fn exactApprovalLocalGrants(
             return appendGrants(arena, with_offer, authorization.approved_always_read_grants);
         },
         .ordinary, .run_command => {
+            // An MCP tool's approval names its exact identity, as its grants do.
+            const resolved = try withMcpPermission(input, arena, call);
+            if (resolved.mcp_permission) |permission| {
+                const grants = try arena.alloc(PermissionGrant, local_grants.len + 1);
+                @memcpy(grants[0..local_grants.len], local_grants);
+                grants[local_grants.len] = .{
+                    .shell_epoch = human_approval.shell_epoch,
+                    .tool_name = try arena.dupe(u8, try permissionNameForCall(input, arena, resolved)),
+                    .target_path = try arena.dupe(u8, permissions.mcpGrantTarget(permission, mcpCallAlias(resolved, permission))),
+                };
+                return grants;
+            }
             var targets = try permissionTargetsForCall(input, arena, call);
             defer targets.deinit(arena);
             const permission_name = try permissionNameForCall(input, arena, call);
@@ -3479,9 +3550,8 @@ fn placementDestination(command: command_admission.CommandContext) command_envir
 pub fn permissionStateKeyForCall(
     input: Input,
     arena: Allocator,
-    raw_call: ToolCall,
+    call: ToolCall,
 ) !session_permission_state.RuleKey {
-    const call = try withMcpPermission(input, arena, raw_call);
     if (file_mutation_contract.isToolName(call.name)) {
         return error.PreparedFileMutationRequired;
     }
@@ -3505,8 +3575,7 @@ pub fn permissionStateKeyForCall(
     try writeIdentityField(&canonical.writer, "fx-permission-state-v1");
     var targets = try permissionTargetsForCall(input, arena, call);
     defer targets.deinit(arena);
-    // An MCP tool's saved rule keys on its permission name, as its rules do.
-    try writeIdentityField(&canonical.writer, if (call.mcp_permission) |permission| permission.name else call.name);
+    try writeIdentityField(&canonical.writer, call.name);
     try writeIdentityField(&canonical.writer, call.arguments_json);
     for (targets.items) |target| {
         try writeIdentityField(&canonical.writer, target.role);
@@ -3514,6 +3583,36 @@ pub fn permissionStateKeyForCall(
     }
     const bytes = try canonical.toOwnedSlice();
     return session_permission_state.RuleKey.init(.structured_tool, bytes);
+}
+
+/// A saved session rule's key for an MCP tool named `name`: its call's
+/// name, its arguments, and `target`, as `permissionStateKeyForCall` writes
+/// for a call of `name` whose target is `target`.
+fn mcpStateKey(arena: Allocator, name: []const u8, arguments_json: []const u8, target: []const u8) !session_permission_state.RuleKey {
+    var canonical: std.Io.Writer.Allocating = .init(arena);
+    defer canonical.deinit();
+    try writeIdentityField(&canonical.writer, "fx-permission-state-v1");
+    try writeIdentityField(&canonical.writer, name);
+    try writeIdentityField(&canonical.writer, arguments_json);
+    try writeIdentityField(&canonical.writer, "target");
+    try writeIdentityField(&canonical.writer, target);
+    return session_permission_state.RuleKey.init(.structured_tool, try canonical.toOwnedSlice());
+}
+
+/// What the saved session rules decide for an MCP call, by the matcher of
+/// its rules: a saved deny for either of its names denies, and a saved allow
+/// stands for its alias, or for its permission name when that name is only
+/// its own. An open keys on `toolbox` with either name as its target.
+fn mcpSavedDecision(arena: Allocator, call: ToolCall, state: session_permission_state.State, names: permissions.McpNames) !session_permission_state.StateDecision {
+    const open = call.toolbox_lookup != null;
+    const by_alias = session_permission_state.decide(state, try mcpStateKey(arena, if (open) call.name else names.alias, call.arguments_json, names.alias));
+    const by_permission = if (std.mem.eql(u8, names.alias, names.permission))
+        by_alias
+    else
+        session_permission_state.decide(state, try mcpStateKey(arena, if (open) call.name else names.permission, call.arguments_json, names.permission));
+    if (by_alias == .deny or by_permission == .deny) return .deny;
+    if (by_alias == .allow or (by_permission == .allow and names.unique)) return .allow;
+    return .unresolved;
 }
 
 fn commandPermissionIdentityForContext(
@@ -3908,8 +4007,7 @@ fn targetPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
 fn permissionTargetsForCall(input: Input, arena: Allocator, call: ToolCall) !permissions.PermissionCallTargets {
     if (call.toolbox_lookup) |lookup| {
         const items = try arena.alloc(permissions.PermissionCallTarget, 1);
-        const target = if (call.mcp_permission) |permission| permission.name else lookup.target;
-        items[0] = .{ .role = "target", .path = try arena.dupe(u8, target) };
+        items[0] = .{ .role = "target", .path = try arena.dupe(u8, lookup.target) };
         return .{ .items = items };
     }
     if (call.mcp_permission) |permission| {
@@ -5048,17 +5146,22 @@ test "dynamic MCP admission checks built-in and advertised names before runtime 
     try std.testing.expectEqual(@as(usize, 1), mcp.calls);
 }
 
-test "an MCP call is judged by the permission name its catalog gives, never its alias, and a shared name's exact allow does not run it" {
+test "an MCP call is judged by either of its names, an allow by a name another tool could share asks, and a grant names the exact identity" {
     const Catalog = struct {
-        shared: bool,
+        unique: bool,
 
         fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access) bool {
             return true;
         }
 
-        fn permission(raw_ctx: *anyopaque, arena: Allocator, _: []const u8, _: bool) Allocator.Error!?types.McpPermission {
+        fn permission(raw_ctx: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access) Allocator.Error!tool_mcp_runtime.PermissionLookup {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
-            return .{ .name = try arena.dupe(u8, "mcp_files_delete"), .shared = self.shared };
+            return .{ .found = .{
+                .name = try arena.dupe(u8, "mcp_files_delete"),
+                .alias = try arena.dupe(u8, alias),
+                .identity = try arena.dupe(u8, "5:filesdelete"),
+                .unique = self.unique,
+            } };
         }
     };
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -5069,7 +5172,7 @@ test "an MCP call is judged by the permission name its catalog gives, never its 
     const alias = "mcp_files_delete_0123456789abcdef";
     const advertised = [_][]const u8{alias};
     const call: ToolCall = .{ .id = "delete", .name = alias, .arguments_json = "{}" };
-    var catalog = Catalog{ .shared = false };
+    var catalog = Catalog{ .unique = true };
     var input: Input = .{
         .workspace_root = "/tmp/workspace",
         .permission_grants = &.{},
@@ -5081,32 +5184,39 @@ test "an MCP call is judged by the permission name its catalog gives, never its 
     };
     try std.testing.expectEqualStrings("mcp_files_delete", try permissionTargetForCall(input, arena, call));
 
-    // A broad allow and an exact deny: the deny holds though the alias is hashed.
-    var deny_rules = [_]types.PermissionRule{
-        .{ .permission = @constCast("mcp_files_*"), .pattern = @constCast("*"), .action = .allow },
-        .{ .permission = @constCast("mcp_files_delete"), .pattern = @constCast("*"), .action = .deny },
-    };
-    input.permission_rules = .{ .rules = &deny_rules };
-    const denied = try requestPermissionOutcome(input, arena, call, .ask, &.{});
-    try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, denied.decision);
-    try std.testing.expectEqualStrings("mcp_files_delete", denied.mcp_permission.?.name);
+    // A broad allow and an exact deny by either name: the deny holds.
+    for ([_][]const u8{ "mcp_files_delete", alias }) |denied_name| {
+        var deny_rules = [_]types.PermissionRule{
+            .{ .permission = @constCast("mcp_files_*"), .pattern = @constCast("*"), .action = .allow },
+            .{ .permission = @constCast(denied_name), .pattern = @constCast("*"), .action = .deny },
+        };
+        input.permission_rules = .{ .rules = &deny_rules };
+        const denied = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+        try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, denied.decision);
+        try std.testing.expectEqualStrings("mcp_files_delete", denied.mcp_permission.?.name);
+    }
 
-    // A rule for the alias itself covers nothing.
-    var alias_rules = [_]types.PermissionRule{.{ .permission = @constCast(alias), .pattern = @constCast("*"), .action = .deny }};
-    input.permission_rules = .{ .rules = &alias_rules };
-    const by_alias = try requestPermissionOutcome(input, arena, call, .yolo, &.{});
-    try std.testing.expect(!by_alias.decision.isDenied());
-
-    // An exact allow runs the tool, unless another tool shares its name.
-    var allow_rules = [_]types.PermissionRule{.{ .permission = @constCast("mcp_files_delete"), .pattern = @constCast("*"), .action = .allow }};
-    input.permission_rules = .{ .rules = &allow_rules };
-    const allowed = try requestPermissionOutcome(input, arena, call, .ask, &.{});
-    try std.testing.expect(!allowed.decision.isDenied());
-    catalog.shared = true;
+    // An exact allow by the alias runs; by the permission name it runs only while the name is the tool's alone.
+    var alias_allow = [_]types.PermissionRule{.{ .permission = @constCast(alias), .pattern = @constCast("*"), .action = .allow }};
+    var name_allow = [_]types.PermissionRule{.{ .permission = @constCast("mcp_files_delete"), .pattern = @constCast("*"), .action = .allow }};
+    input.permission_rules = .{ .rules = &name_allow };
+    try std.testing.expect(!(try requestPermissionOutcome(input, arena, call, .ask, &.{})).decision.isDenied());
+    catalog.unique = false;
     const shared = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, shared.decision);
     try std.testing.expectEqual(@as(?command_admission.PermissionRequirement, .configured_rule), shared.requirement);
-    try std.testing.expectEqual(@as(usize, 0), (try suggestedSessionGrantsForCall("/tmp/workspace", test_admission_registry, arena, try withMcpPermission(input, arena, call), "mcp_files_delete", 0)).len);
+    input.permission_rules = .{ .rules = &alias_allow };
+    try std.testing.expect(!(try requestPermissionOutcome(input, arena, call, .ask, &.{})).decision.isDenied());
+
+    // A grant names the identity; one for another identity with the same name covers nothing.
+    const grants = try suggestedSessionGrantsForCall("/tmp/workspace", test_admission_registry, arena, try withMcpPermission(input, arena, call), "mcp_files_delete", 0);
+    try std.testing.expectEqual(@as(usize, 1), grants.len);
+    try std.testing.expectEqualStrings("mcp_files_delete", grants[0].tool_name);
+    try std.testing.expectEqualStrings("5:filesdelete", grants[0].target_path);
+    input.permission_rules = .{ .rules = &name_allow };
+    const other = [_]PermissionGrant{.{ .tool_name = @constCast("mcp_files_delete"), .target_path = @constCast("mcp_files_delete"), .shell_epoch = 0 }};
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, call, .ask, &other)).decision);
+    try std.testing.expect(!(try requestPermissionOutcome(input, arena, call, .ask, grants)).decision.isDenied());
 }
 
 test "interactive dynamic MCP approval projects bounded terminal-safe arguments only" {

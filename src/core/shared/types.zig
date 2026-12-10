@@ -296,15 +296,26 @@ pub const McpToolName = struct {
     tool: []const u8,
 };
 
-/// The name an MCP tool's permission rules, session grants, hooks, and
-/// safety review match: `mcp_<server>_<tool>` from its identity
-/// (`src/core/mcp/tool_names.zig` `permissionNameOf`), never its alias.
-/// `shared` when another tool the host knows has the same name, as `a`'s
-/// `b_c` and `a_b`'s `c` do: a deny or ask for the name covers both, and an
-/// exact allow or grant covers neither.
+/// The two names an MCP tool's rules and hooks match, and its exact
+/// identity, which its session grants match
+/// (`src/core/permissions/permissions.zig` `mcpRuleDecision`). A rule or a
+/// hook that denies or asks applies when it matches either name. One that
+/// allows applies when it matches the alias, which names only this tool, or
+/// the permission name when `unique` says no other tool could have it.
 pub const McpPermission = struct {
+    /// `mcp_<server>_<tool>` from the tool's identity
+    /// (`src/core/mcp/tool_names.zig` `permissionNameOf`), never cut or hashed.
     name: []const u8,
-    shared: bool = false,
+    /// The name the model calls the tool by; empty when the host has no
+    /// catalog, and then `name` is the call's own name.
+    alias: []const u8 = "",
+    /// `{server byte length}:{server}{tool}`; empty when the host does not
+    /// know the server and tool.
+    identity: []const u8 = "",
+    /// No other tool the host lists has `name`, and no other trusted server
+    /// that could have a tool of that name has a list fx has not read: one
+    /// whose list is not loaded, failed, needs a login, or is held.
+    unique: bool = false,
 };
 
 /// Where an admitted shell command runs: on this machine (`local`), in the

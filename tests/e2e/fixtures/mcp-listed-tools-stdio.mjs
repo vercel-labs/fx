@@ -1,11 +1,29 @@
 // A stdio MCP server whose tools are the names in FX_MCP_TOOLS_FILE, a JSON
 // array read at each tools/list, so a test can change the list, or its order,
 // between runs. Each tools/call goes to FX_MCP_CALL_LOG as one JSON line with
-// the tool's name and arguments, and answers `RAN_<name>`.
+// the tool's name and arguments, and answers `RAN_<name>`. With
+// FX_MCP_ANNOUNCE_ON_CHANGE set to 1, it says its list changed each time the
+// file's bytes change, so fx reads the list again.
 import { appendFileSync, readFileSync } from "node:fs";
 
 const toolsFile = process.env.FX_MCP_TOOLS_FILE;
 const callLog = process.env.FX_MCP_CALL_LOG;
+if (process.env.FX_MCP_ANNOUNCE_ON_CHANGE === "1") {
+  const read = () => {
+    try {
+      return readFileSync(toolsFile, "utf8");
+    } catch {
+      return "";
+    }
+  };
+  let last = read();
+  setInterval(() => {
+    const now = read();
+    if (now === last) return;
+    last = now;
+    send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+  }, 50).unref();
+}
 let buffer = "";
 
 function send(message) {

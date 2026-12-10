@@ -11536,6 +11536,69 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an Allow for this session on a_b's c covers only that tool: after a_b's list fails, a's b_c still asks (#39)",
+    async () => {
+      // a's b_c and a_b's c have the same permission name, mcp_a_b_c, but a
+      // grant names the exact tool it was given for.
+      const root = createIsolatedRoot("fx-acp-grant-identity-");
+      const listedFixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+      const files = (name: string) => ({ tools: join(root.root, `${name}-tools.json`), calls: join(root.root, `${name}-calls.jsonl`) });
+      writeFileSync(files("a").tools, JSON.stringify([]));
+      writeFileSync(files("a_b").tools, JSON.stringify(["c"]));
+      const servers = ["a", "a_b"].map((name) => ({
+        name,
+        command: process.execPath,
+        args: [listedFixture],
+        env: [
+          { name: "FX_MCP_TOOLS_FILE", value: files(name).tools },
+          { name: "FX_MCP_CALL_LOG", value: files(name).calls },
+          { name: "FX_MCP_ANNOUNCE_ON_CHANGE", value: "1" },
+        ],
+      }));
+      const called = (name: string) => existsSync(files(name).calls) ? readFileSync(files(name).calls, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool) : [];
+      const hashed = (server: string, tool: string) =>
+        `mcp_${server}_${tool}`.slice(0, 47) + "_" + createHash("sha256").update(`${server.length}:${server}${tool}`).digest("hex").slice(0, 16);
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("run_a_b", "toolbox", { run: hashed("a_b", "c"), arguments: { text: "granted" } }),
+        () => {
+          // a_b's list fails when fx reads it again, and a lists b_c now.
+          writeFileSync(files("a_b").tools, "not json");
+          writeFileSync(files("a").tools, JSON.stringify(["b_c"]));
+          // Each server sees its file change and says its list changed.
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+          client!.setPermissionOption("reject_once");
+          // A name no tool has makes fx read again each list that could have it: a_b's fails, and a's has b_c.
+          return fakeGatewayToolCall("run_unknown", "toolbox", { run: "mcp_a_b_zzz", arguments: {} });
+        },
+        fakeGatewayToolCall("run_a", "toolbox", { run: hashed("a", "b_c"), arguments: { text: "not granted" } }),
+        finalText("ACP_GRANT_IDENTITY_DONE"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: servers }, 2) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "ask" }, 3);
+        client.setPermissionOption("allow_always");
+        const prompt = await runPrompt(client, "Run c, then b_c.", TIMEOUT);
+        expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+        const asked = prompt.messages.filter((message) => message.method === "session/request_permission").map((message) => message.params.toolCall.toolCallId);
+        expect(asked).toContain("run_a_b");
+        expect(asked).toContain("run_a");
+        expect({ a: called("a"), a_b: called("a_b") }).toEqual({ a: [], a_b: ["c"] });
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "ACP names a toolbox run of an alias fx never had as an MCP tool, live and on session/load, and keeps a direct call's name as typed",
     async () => {
       // A toolbox run runs an MCP tool, so its card never shows the alias,
