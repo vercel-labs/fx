@@ -1887,11 +1887,10 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
             line_start = next;
             continue;
         }
-        // A line that starts a password or cookie field of its own is that
-        // field, as `joinLinesInsideSecrets` reads it, so its key is left for
-        // `maskSecrets` to find with its value.
-        const own_field = if (lineSecretSpan(text, next, lineEnd(text, next), max_cut_short_secret_len)) |own| own.structured else false;
-        if (!ends_secret or own_field) {
+        // A line that holds a password or cookie field of its own keeps its
+        // words, so `maskSecrets` finds that field with the key, flag, or
+        // command it needs, as the `mysql` of a second command.
+        if (!ends_secret or lineHasField(text, next, lineEnd(text, next))) {
             i += break_len;
             line_start = i;
             continue;
@@ -2291,6 +2290,16 @@ fn lineSecretSpan(text: []const u8, at: usize, end: usize, starts: usize) ?Secre
         if (findSecretSpan(line, start)) |span| return span;
     }
     return null;
+}
+
+/// Whether a password or cookie field starts in the line `text[from..to]`,
+/// read as `maskSecrets` reads it.
+fn lineHasField(text: []const u8, from: usize, to: usize) bool {
+    var spans: SecretSpans = .{ .text = text[from..to] };
+    while (spans.next()) |span| {
+        if (span.structured) return true;
+    }
+    return false;
 }
 
 /// The part of a secret that `maskSecretTailsAfterBreaks` masks,
@@ -4955,6 +4964,18 @@ test "a password value inside a string still open at its line's end masks the ne
         const tool_text = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input));
         try std.testing.expect(std.mem.find(u8, tool_text, "S3cret") == null);
         if (try std.json.validate(arena, input)) try std.testing.expect(try std.json.validate(arena, tool_text));
+    }
+    // A next line that holds a password field of its own keeps the words
+    // that field needs, as a second `mysql` command does.
+    for ([_][]const u8{
+        "sh -c \"mysql -pfirstS3cret\nmysql -psecondS3cret db\"",
+        "sh -c \"mysql -pfirstS3cret\necho ok; mysql -u root -psecondS3cret db\"",
+        "{\"command\":\"sh -c \\\"mysql -pfirstS3cret\\nmysql -psecondS3cret db\\\"\"}",
+    }) |input| {
+        const masked = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input));
+        try std.testing.expect(std.mem.find(u8, masked, "S3cret") == null);
+        try std.testing.expect(std.mem.count(u8, masked, "mysql") == 2);
+        if (try std.json.validate(arena, input)) try std.testing.expect(try std.json.validate(arena, masked));
     }
     // A field outside any string still ends with its line.
     try std.testing.expectEqualStrings(
