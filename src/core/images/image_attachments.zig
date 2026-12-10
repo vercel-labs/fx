@@ -4640,6 +4640,28 @@ test "capture refuses a source over 64 MiB, and a JPEG over 20 MiB, before stori
 
 const png_downscale_signature = "\x89PNG\r\n\x1a\n";
 
+test "the source plan keeps what a model takes, fits a larger PNG, and refuses only what fx cannot store" {
+    const fitting = image_data.max_raw_image_bytes;
+    const small: image_data.Dimensions = .{ .width = 100, .height = 100 };
+    const max_side = image_data.max_single_image_dimension;
+    const at_side: image_data.Dimensions = .{ .width = max_side, .height = 10 };
+    const past_side: image_data.Dimensions = .{ .width = max_side + 1, .height = 10 };
+    const cases = [_]struct { media_type: []const u8, size: usize, dimensions: ?image_data.Dimensions, plan: SourcePlan }{
+        .{ .media_type = "image/png", .size = fitting, .dimensions = small, .plan = .keep },
+        .{ .media_type = "image/png", .size = fitting + 1, .dimensions = small, .plan = .fit },
+        .{ .media_type = "image/png", .size = 1024, .dimensions = at_side, .plan = .keep },
+        .{ .media_type = "image/png", .size = 1024, .dimensions = past_side, .plan = .fit },
+        .{ .media_type = "image/png", .size = max_source_image_bytes, .dimensions = null, .plan = .fit },
+        .{ .media_type = "image/jpeg", .size = fitting, .dimensions = null, .plan = .keep },
+        .{ .media_type = "image/jpeg", .size = max_image_bytes, .dimensions = small, .plan = .keep },
+        .{ .media_type = "image/jpeg", .size = max_image_bytes + 1, .dimensions = small, .plan = .refuse },
+        .{ .media_type = "image/webp", .size = 1024, .dimensions = past_side, .plan = .keep },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.plan, sourcePlan(case.media_type, case.size, case.dimensions));
+    }
+}
+
 test "capture keeps the original PNG even above the absolute pixel limit" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
