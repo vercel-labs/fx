@@ -8005,6 +8005,8 @@ fn testWaitStatus(need: @FieldType(types.RouteRecoveryStatus, "need"), comptime 
 fn testLiveWait(app: *App, child: *app_agents_runtime.ChildAgent, status: types.RouteRecoveryStatus) void {
     child.screen.transcript.notebook.worker_status.set_route_recovery(status);
     child.agent.worker.worker_processing = true;
+    // A running turn has an id, which a cancel of it names.
+    if (child.agent.worker.active_turn_id == 0) child.agent.worker.active_turn_id = 7;
     App.AgentsAppRuntime.noteChildWaiting(app, &child.agent, status);
 }
 
