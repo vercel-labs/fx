@@ -2037,6 +2037,15 @@ test "the answer cursor shows on a control right after a full row" {
     }
 }
 
+test "the answer after a full row of many combining marks reads each unit about once" {
+    const answer = text_utils.repeat("a", 33) ++ text_utils.repeat("\u{301}", 2000) ++ "Z";
+    const reads_before = display_width.unitReadsForTest();
+    const text = try composeAnswerPanelForTest(answer, 0, 40);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "Z") != null);
+    try std.testing.expect(display_width.unitReadsForTest() - reads_before < 100 * answer.len);
+}
+
 test "the answer cursor on a long run of controls reads each unit about once" {
     const answer = text_utils.repeat("\u{85}", 2045) ++ "hello";
     const reads_before = display_width.unitReadsForTest();
