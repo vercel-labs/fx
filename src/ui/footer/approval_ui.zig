@@ -1780,17 +1780,17 @@ fn writeApprovalDraft(
     const window = approvalDraftWindow(draft, cursor, max_width);
     if (!window.cursor_visible) return;
 
-    try writer.writeAll(window.before);
+    try text_utils.writeWithoutControls(writer, window.before);
     try writer.writeAll("\x1b[7m");
     if (window.cursor_unit.len > 0) {
-        try writer.writeAll(window.cursor_unit);
+        try text_utils.writeWithoutControls(writer, window.cursor_unit);
     } else {
         try writer.writeByte(' ');
     }
     try writer.writeAll(ui_render.reset_style);
     if (window.after.len > 0) {
         try writer.writeAll(ui_render.tag_style);
-        try writer.writeAll(window.after);
+        try text_utils.writeWithoutControls(writer, window.after);
     }
 }
 
@@ -2879,6 +2879,29 @@ test "inline command panel never truncates the complete command" {
         panel.items,
         "INLINE_UNBOUNDED_COMMAND_END",
     ) != null);
+}
+
+test "an approval draft draws no control codepoint" {
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    try std.testing.expect(try prompt.syncRequest(std.testing.allocator, .{
+        .label = "shell.run printf done",
+    }));
+    _ = try prompt.decision.apply(std.testing.allocator, .tab, prompt.request.?.amendment_allowed, null);
+    _ = try prompt.decision.insertAmendmentSlice(std.testing.allocator, "a\u{85}b\u{9b}31m c\u{80}d", 256);
+
+    var row = try composeApprovalPanelRow(
+        std.testing.allocator,
+        prompt.projection().?,
+        120,
+        6,
+        interaction_state.approval_panel_rows_spacious,
+    );
+    defer row.deinit(std.testing.allocator);
+    for ([_][]const u8{ "\u{85}", "\u{9b}", "\u{80}" }) |control| {
+        try std.testing.expect(std.mem.find(u8, row.items, control) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, row.items, "ab31m c") != null);
 }
 
 test "approval panel renders typed amendment in the selected choice row" {

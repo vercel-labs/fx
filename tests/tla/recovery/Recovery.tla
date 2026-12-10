@@ -45,8 +45,12 @@
 (* error that Zig has no name for, in one request (ending the turn without *)
 (* reporting it to the module), or when a budgeted host (`fx ask`) spends  *)
 (* its retry budget (`BudgetEnds`, ending with done_failed). Non-budgeted  *)
-(* hosts (TUI, ACP, subagents, libfx) add no time cap, and NeverGivesUp    *)
-(* holds because `done_failed` happens only on unattended hosts.           *)
+(* hosts (TUI, ACP, subagents, libfx) add no time cap. A provider can name *)
+(* its own waits for its 5xx failures, as the Google AI Ultra plan does    *)
+(* for a 503 or 504 (`capped`): the module waits exactly those, and the    *)
+(* failure after the last one ends the request with done_failed on every  *)
+(* host (`ScheduleEnds`). NeverGivesUp holds because `done_failed` happens *)
+(* only on unattended hosts or for such a capped request.                 *)
 (* tests/tla/drivers/recovery/driver.ts walks recovery.zig along this      *)
 (* model.                                                                  *)
 (*                                                                         *)
@@ -75,6 +79,7 @@ Bugs == {"none", "stall_stop", "no_wake", "stale_socket", "frozen_status",
          "filter_unbounded", "filter_asks_early", "cannot_ask_resends",
          "asking_host_resends", "filter_answer_keeps_count",
          "budget_on_unbudgeted", "budget_never_ends", "updates_return",
+         "schedule_never_ends", "schedule_on_uncapped",
          \* Planted in RecoveryTimed.tla.
          "unbounded_wait", "frozen_countdown", "handoff", "poll_hot",
          "never_poll"}
@@ -99,6 +104,7 @@ MaxAttempt == 3   \* attempts saturate here; status only distinguishes 1 from >1
 FilterResends == 3   \* recovery.zig content_filter_resends
 CrashLoopAfter == 3   \* recovery.zig crash_loop_after
 Budget == 2          \* transient failures before a budgeted host (`fx ask`) ends
+Schedule == 2        \* a capped request's own waits (google_gemini.zig plan_unavailable_resend_waits_ms)
 
 VARIABLES
     phase,          \* the request's phase inside the module
@@ -124,6 +130,8 @@ VARIABLES
     unattended,     \* the host cannot ask the user (request_recovery.zig canAskUser)
     budgeted,       \* the host bounds transient retries (`fx ask`)
     budgetUsed,     \* transient failures counted toward `Budget`
+    capped,         \* the provider names its own waits for its 5xx (the Google AI Ultra plan)
+    capUsed,        \* a capped request's 5xx failures in this process
     filterRun,      \* blocks in a row the module counted (its streak)
     blocked,        \* world: the content filter blocks the request's reply
     yielded,        \* 0; 1 while fx is down after stopping the request for its own restart; 2 once it continued
@@ -134,12 +142,12 @@ VARIABLES
 vars == <<phase, status, inflight, flowing, attempt, sameFail, lastSendWaited,
           savedInflight, savedClean, hostCrashes, deaths, cleanExit, net,
           gateway, needUser, faults, alive, cancelled, askedSignIn, polling,
-          unattended, budgeted, budgetUsed, filterRun, blocked, yielded,
+          unattended, budgeted, budgetUsed, capped, capUsed, filterRun, blocked, yielded,
           dropped, drops, refuses>>
 
 \* The variables only the content filter's steps change.
 filterVars == <<unattended, filterRun, blocked>>
-budgetVars == <<budgeted, budgetUsed>>
+budgetVars == <<budgeted, budgetUsed, capped, capUsed>>
 \* The variables only the effort update refusal's steps change.
 updateVars == <<dropped, drops, refuses>>
 
@@ -171,6 +179,8 @@ TypeOK ==
     /\ budgeted \in BOOLEAN
     /\ (budgeted => unattended)
     /\ budgetUsed \in 0..Budget
+    /\ capped \in BOOLEAN
+    /\ capUsed \in 0..(Schedule + 2)
     /\ filterRun \in 0..(FilterResends + 1)
     /\ blocked \in BOOLEAN
     /\ yielded \in 0..2
@@ -204,6 +214,10 @@ Init ==
     /\ unattended \in BOOLEAN
     /\ budgeted \in (IF unattended THEN BOOLEAN ELSE {FALSE})
     /\ budgetUsed = 0
+    \* The plan's waits, six seconds in all, fit any budget a host sets, so
+    \* the cap ends a capped request first; the model leaves that pair out.
+    /\ capped \in (IF budgeted THEN {FALSE} ELSE BOOLEAN)
+    /\ capUsed = 0
     /\ filterRun = 0
     /\ blocked = FALSE
     /\ yielded = 0
@@ -247,20 +261,32 @@ OnFail(kind) ==
        THEN /\ phase' = "need_user" /\ status' = "need_user"
             /\ inflight' = FALSE /\ flowing' = FALSE /\ savedInflight' = FALSE
             /\ askedSignIn' = TRUE
-            /\ UNCHANGED <<attempt, sameFail, lastSendWaited, filterRun, budgetUsed>>
+            /\ UNCHANGED <<attempt, sameFail, lastSendWaited, filterRun, budgetUsed, capUsed>>
        ELSE LET counted    == kind # "offline"
                 nextFail   == IF counted THEN Min(sameFail + 1, Ladder) ELSE sameFail
                 nextBudget == Min(budgetUsed + 1, Budget)
+                scheduled  == (capped \/ Bug = "schedule_on_uncapped") /\ kind = "server"
+                nextCap    == IF scheduled THEN Min(capUsed + 1, Schedule + 2) ELSE capUsed
             IN /\ sameFail' = nextFail
                /\ filterRun' = IF counted THEN 0 ELSE filterRun
                /\ askedSignIn' = FALSE
                /\ budgetUsed' = nextBudget
+               /\ capUsed' = nextCap
                /\ IF Bug = "hot_retry"
                      \* Planted defect: resend at once, without waiting.
                      THEN SendNow(FALSE)
                   ELSE IF Bug = "stall_stop" /\ counted /\ nextFail >= Ladder
                      \* Planted defect: "kept failing at the same point".
                      THEN /\ phase' = "stopped" /\ status' = "stopped"
+                          /\ inflight' = FALSE /\ flowing' = FALSE
+                          /\ savedInflight' = FALSE
+                          /\ UNCHANGED <<attempt, lastSendWaited>>
+                  ELSE IF scheduled /\ Bug # "schedule_never_ends" /\ nextCap > Schedule
+                     \* A capped request's failure after its last own wait ends
+                     \* it with done_failed, on every host (recovery.zig
+                     \* waitOnSchedule). Planted defects: schedule_never_ends
+                     \* keeps waiting; schedule_on_uncapped caps every 5xx.
+                     THEN /\ phase' = "done_failed" /\ status' = "failed"
                           /\ inflight' = FALSE /\ flowing' = FALSE
                           /\ savedInflight' = FALSE
                           /\ UNCHANGED <<attempt, lastSendWaited>>
@@ -282,7 +308,7 @@ OnFail(kind) ==
 OnSuccess ==
     /\ phase' = "done_ok" /\ status' = "clear"
     /\ inflight' = FALSE /\ flowing' = FALSE /\ savedInflight' = FALSE
-    /\ askedSignIn' = FALSE /\ polling' = FALSE /\ budgetUsed' = 0
+    /\ askedSignIn' = FALSE /\ polling' = FALSE /\ budgetUsed' = 0 /\ capUsed' = 0
     /\ UNCHANGED <<attempt, sameFail, lastSendWaited, filterRun>>
 
 -----------------------------------------------------------------------------
@@ -331,7 +357,7 @@ Respond ==
          [] OTHER                -> flowing /\ ~blocked /\ OnSuccess
     /\ UNCHANGED <<savedClean, hostCrashes, deaths, cleanExit, net, gateway,
                    needUser, faults, alive, cancelled, unattended, blocked,
-                   budgeted>>
+                   budgeted, capped>>
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
 
@@ -369,7 +395,7 @@ Drop ==
     /\ faults' = faults + 1
     /\ OnFail("dropped")
     /\ UNCHANGED <<savedClean, hostCrashes, deaths, cleanExit, net, gateway,
-                   needUser, alive, cancelled, unattended, blocked, budgeted>>
+                   needUser, alive, cancelled, unattended, blocked, budgeted, capped>>
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
 
@@ -382,7 +408,7 @@ StaleSocket ==
     /\ OnFail("dropped")
     /\ UNCHANGED <<savedClean, hostCrashes, deaths, cleanExit, net, gateway,
                    needUser, faults, alive, cancelled, unattended, blocked,
-                   budgeted>>
+                   budgeted, capped>>
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
 
@@ -647,7 +673,7 @@ Relaunch ==
     /\ UNCHANGED filterVars
     \* A resume starts a new process whose monotonic clock does not carry
     \* across processes (`recovery.zig` resumeFrom).
-    /\ budgetUsed' = 0 /\ UNCHANGED budgeted
+    /\ budgetUsed' = 0 /\ capUsed' = 0 /\ UNCHANGED <<budgeted, capped>>
     /\ UNCHANGED yielded
     \* The new process builds the request again, with its updates.
     /\ dropped' = FALSE /\ drops' = 0 /\ UNCHANGED refuses
@@ -670,7 +696,7 @@ Yield ==
                    hostCrashes, deaths, net, gateway, needUser, faults,
                    cancelled, askedSignIn, polling>>
     /\ UNCHANGED filterVars
-    /\ budgetUsed' = 0 /\ UNCHANGED budgeted
+    /\ budgetUsed' = 0 /\ capUsed' = 0 /\ UNCHANGED <<budgeted, capped>>
     /\ UNCHANGED updateVars
 
 \* The new fx continues the stopped turn: start(record, crashes, continues).
@@ -709,7 +735,7 @@ Continue ==
     /\ UNCHANGED <<sameFail, hostCrashes, deaths, cleanExit, net, gateway,
                    needUser, faults, cancelled>>
     /\ UNCHANGED filterVars
-    /\ budgetUsed' = 0 /\ UNCHANGED budgeted
+    /\ budgetUsed' = 0 /\ capUsed' = 0 /\ UNCHANGED <<budgeted, capped>>
     /\ dropped' = FALSE /\ drops' = 0 /\ UNCHANGED refuses
 
 -----------------------------------------------------------------------------
@@ -815,15 +841,20 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 NeverGivesUp ==
     /\ phase # "stopped"
     /\ (phase = "done_cancel" => cancelled)
-    /\ (phase = "done_failed" => unattended)
+    /\ (phase = "done_failed" => unattended \/ capped)
     /\ (phase = "done_crash_loop" =>
            /\ ~inflight
            /\ hostCrashes >= CrashLoopAfter
            /\ (Bug # "no_closing" => deaths >= CrashLoopAfter))
 
-\* Only a budgeted host ends on transient failures before needing the user.
+\* Only a budgeted host, or a capped request past its own waits, ends on
+\* transient failures before needing the user.
 BudgetOnlyForBudgeted ==
-    [][(~budgeted /\ phase \in {"working", "waiting"}) => phase' # "done_failed"]_vars
+    [][(~budgeted /\ ~capped /\ phase \in {"working", "waiting"}) => phase' # "done_failed"]_vars
+
+\* A capped request sends again at most Schedule times after its 5xx
+\* failures in one process: the next one ends it.
+ScheduleEnds == capUsed <= Schedule + 1
 
 \* Once disruptions stop (or on a budgeted host, even when failures never
 \* stop), every request finishes.

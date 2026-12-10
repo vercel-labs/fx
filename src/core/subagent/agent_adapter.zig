@@ -369,6 +369,11 @@ pub fn run(
         return error.ProviderFailed;
     }
     defer turn.workerRuntime().finishProcessing();
+    // The run's worker runs only this work, and its begin spent the worker's
+    // own cancel: a stop that came first still holds the work's flag, so
+    // the turn begins stopped (R2.4). The child's session keeps the stop
+    // by the slot's flag (`watchChildCancel`).
+    if (cancel.load(.seq_cst)) turn.workerRuntime().requestCancel();
     var context = Context{
         .config = routed_config,
         .turn = turn,
@@ -1275,7 +1280,7 @@ fn pushLiveToolLifecycle(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     noteCallActivity(context, event);
-    context.turn.appendLiveEvent(.{ .tool_lifecycle = event });
+    context.turn.appendLiveEvent(.{ .tool_lifecycle = &event });
 }
 
 /// Keeps the turn's current call, with the label its own rows use, for the
@@ -1314,7 +1319,7 @@ fn pushLiveDiff(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
-    context.turn.appendLiveEvent(.{ .diff_block = payload });
+    context.turn.appendLiveEvent(.{ .diff_block = &payload });
 }
 
 fn pushLiveCommandOutputComplete(
@@ -1332,7 +1337,7 @@ fn pushLiveRouteRecoveryStatus(
     status: types.RouteRecoveryStatus,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveEvent(.{ .route_recovery_status = status });
+    context.turn.appendLiveEvent(.{ .route_recovery_status = &status });
 }
 
 fn captureHttpError(

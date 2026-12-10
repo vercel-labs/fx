@@ -25,6 +25,7 @@ import { binary, targetHelpers, testEnvironment, worktree } from "../lib/context
 // runFx runs FX_BIN, which defaults to the same zig-out/bin/fx as `binary`.
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 import { runTeardownSync } from "../../../evals/eval-helpers";
+import { processRuns } from "../../../e2e/tmux-helpers";
 
 const helpers = await targetHelpers();
 const { fakeGatewayFinalText, fakeGatewayToolCall, fakeShellRun, startFakeGateway, FAKE_GATEWAY_MODEL } = helpers;
@@ -146,11 +147,11 @@ async function waitForEvent(providerHome: string, ev: string, timeoutMs = 30_000
 
 // In a catch that reads a failed ps or pgrep as "no process": returns only
 // for the tool's own "nothing found", exit status 1. A run that timed out,
-// that a signal ended, or that failed any other way throws, so the orphan
-// check cannot pass on it.
+// also one that exited 1 on its deadline's SIGTERM, that a signal ended, or
+// that failed any other way throws, so the orphan check cannot pass on it.
 function rethrowUnlessNothingFound(error: unknown, label: string): void {
   const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
-  if (status === 1) return;
+  if (status === 1 && code === undefined && !signal) return;
   const reason = code === "ETIMEDOUT" ? "did not answer: ETIMEDOUT" : signal ? `did not answer: ended by ${signal}` : `failed: ${code ?? `exit status ${status}`}`;
   throw new Error(`${label} ${reason}`, { cause: error });
 }
@@ -174,17 +175,8 @@ function commandPids(events: Array<Record<string, unknown>>): number[] {
 }
 
 // Whether the process runs. A zombie has ended, but kill -0 still finds it, so
-// the process state is read instead.
-function alive(pid: number): boolean {
-  try {
-    const state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
-    return state !== "" && !state.startsWith("Z");
-  } catch (error) {
-    // ps exits 1 for a process that is gone.
-    rethrowUnlessNothingFound(error, `ps -o stat= -p ${pid}`);
-    return false;
-  }
-}
+// the process state is read instead (`processRuns`).
+const alive = processRuns;
 
 // The provider's log and the driver's steps as model events. The trace hides the
 // steps fx cannot see (a refused create, a stop before the start, a SIGKILL that

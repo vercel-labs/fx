@@ -12,6 +12,7 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
+const saved = @import("saved.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -79,6 +80,35 @@ fn openForAppend(path: []const u8) !Opened {
 /// A FIFO or another non-regular file fails with `error.DurablePathUnsafe` at once; the open never waits on it.
 fn createForAppend(path: []const u8) !std.Io.File {
     return io_mod.openRegularFileForAppendAbsolute(path, .follow);
+}
+
+/// Highest `N` from any `mon-N.log` or `mon-N.log.1` file in the session's
+/// folder, or 0 when the folder does not exist or holds none. Older `shell-N.log`
+/// files are ignored.
+pub fn maxMonitorNumber(alloc: Allocator, home: []const u8, session_id: []const u8) u64 {
+    const folder = folderPath(alloc, home, session_id) catch return 0;
+    defer alloc.free(folder);
+    const io = io_mod.getIo();
+    var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var max_num: u64 = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (logMonitorNumber(entry.name)) |num| {
+            if (num > max_num) max_num = num;
+        }
+    }
+    return max_num;
+}
+
+fn logMonitorNumber(file_name: []const u8) ?u64 {
+    const base = if (std.mem.endsWith(u8, file_name, ".log.1"))
+        file_name[0 .. file_name.len - ".log.1".len]
+    else if (std.mem.endsWith(u8, file_name, ".log"))
+        file_name[0 .. file_name.len - ".log".len]
+    else
+        return null;
+    return saved.parseMonitorNumber(base);
 }
 
 /// Removes a session's folder and every file in it. Nothing to remove is fine.
@@ -193,4 +223,18 @@ test "FXC-2664: a FIFO monitor log fails the append at once and the open never w
     const appended = append(alloc, home, "sess1", "shell-1", "one\n");
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
     try std.testing.expectError(error.DurablePathUnsafe, appended);
+}
+
+test "maxMonitorNumber reads mon-N logs and rolled files and ignores shell-N logs" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try std.testing.expectEqual(@as(u64, 0), maxMonitorNumber(alloc, home, "sess1"));
+    try append(alloc, home, "sess1", "shell-99", "old\n");
+    try std.testing.expectEqual(@as(u64, 0), maxMonitorNumber(alloc, home, "sess1"));
+    try append(alloc, home, "sess1", "mon-2", "a\n");
+    try append(alloc, home, "sess1", "mon-5", "b\n");
+    try std.testing.expectEqual(@as(u64, 5), maxMonitorNumber(alloc, home, "sess1"));
 }

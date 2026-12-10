@@ -430,7 +430,9 @@ jobs:
               .status == "completed" and .conclusion == "success" and
               (.path == ".github/workflows/pgso-macos-arm64.yml" or
                 ($lane == "control" and .path == ".github/workflows/release.yml" and
-                  .head_branch == "main" and (.event == "push" or .event == "workflow_dispatch"))) and
+                  .head_branch == "main" and (.event == "push" or .event == "workflow_dispatch")) or
+                ($lane == "control" and .path == ".github/workflows/release-dry-run.yml" and
+                  .head_branch == "main" and (.event == "schedule" or .event == "workflow_dispatch"))) and
               .repository.full_name == $repo and .head_repository.full_name == $repo
             ' "$FX_PGSO_COMPARE_INPUT/$lane-run.json"
             echo "${lane}_run=$run_id" >> "$GITHUB_OUTPUT"

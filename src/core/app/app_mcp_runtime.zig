@@ -251,7 +251,11 @@ pub const State = struct {
     }
 
     /// Rebuilds the status line's MCP text, at most every 250 ms since
-    /// servers change on their own; true when it changed.
+    /// servers change on their own; true when it changed. The text lives in
+    /// the hint row, which is one row whatever it says, so a change never
+    /// moves the footer (`src/ui/resize_tests.zig` "the MCP status line that
+    /// counts the servers fx connects goes from a full screen and leaves the
+    /// composer on the bottom row").
     pub fn refreshHostStatus(self: *State, now_ms: i64) bool {
         if (self.host_status_at_ms != 0 and now_ms - self.host_status_at_ms < 250) return false;
         self.host_status_at_ms = now_ms;
@@ -263,6 +267,9 @@ pub const State = struct {
         return true;
     }
 
+    /// The status line's MCP text, from the servers' statuses now: what
+    /// needs the user, else how many servers fx is connecting in their first
+    /// attempt (`status_words.connecting`).
     fn hostStatusLine(self: *State, buf: []u8, now_ms: i64) []const u8 {
         const sink = self.host_sink orelse return "";
         const lease = self.leaseHost() orelse return "";
@@ -272,6 +279,7 @@ pub const State = struct {
         const a = arena.allocator();
         // The status line never shows sign-in state, so it doesn't wait for it.
         const statuses = lease.host.runtime.statusesNow(a) catch return "";
+        const connecting = mcp_status_words.connectingCount(statuses);
         sink.mutex.lockUncancelable(io_mod.getIo());
         const news: ?[]const u8 = if (sink.news) |text|
             (if (now_ms - sink.news_at_ms < mcp_menu.news_ms) a.dupe(u8, text) catch null else null)
@@ -285,7 +293,7 @@ pub const State = struct {
         // While servers start, what needs the user waits so the count shows
         // once, not climbing; sign-in news still shows at once.
         if (self.host_started_ms != 0 and !mcp_menu.startupSettled(statuses, now_ms - self.host_started_ms))
-            return mcp_menu.statusLine(buf, &.{}, signing_in, news, 0);
+            return mcp_menu.statusLine(buf, &.{}, signing_in, news, 0, connecting);
         if (self.host_status_dismiss_requested) {
             var seen: mcp_menu.Seen = .{};
             seen.record(statuses);
@@ -295,9 +303,9 @@ pub const State = struct {
         // After a prompt, what the user already saw stays in /mcp.
         if (self.host_status_seen) |*seen| {
             const fresh = a.alloc(std.meta.Elem(@TypeOf(statuses)), statuses.len) catch return "";
-            return mcp_menu.statusLine(buf, mcp_menu.unseen(statuses, seen, fresh), signing_in, news, 0);
+            return mcp_menu.statusLine(buf, mcp_menu.unseen(statuses, seen, fresh), signing_in, news, 0, connecting);
         }
-        return mcp_menu.statusLine(buf, statuses, signing_in, news, lease.host.notes.len);
+        return mcp_menu.statusLine(buf, statuses, signing_in, news, lease.host.notes.len, connecting);
     }
 
     /// The user sent a prompt: what needs attention has been seen, so the

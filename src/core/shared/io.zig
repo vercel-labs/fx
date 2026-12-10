@@ -1498,6 +1498,35 @@ pub fn addMillis(now_ms: i64, duration_ms: i64) i64 {
     return std.math.add(i64, now_ms, duration_ms) catch std.math.maxInt(i64);
 }
 
+/// How long before `now_ms`, on the real clock, a file was last changed at
+/// `modified`, in milliseconds, held at the ends of `i64`. A file system can
+/// report any time, also one whose milliseconds do not fit an `i64`, so the
+/// difference is taken in nanoseconds, where it always fits (R3.1). A time
+/// after `now_ms` gives a negative age.
+pub fn fileAgeMs(now_ms: i64, modified: std.Io.Timestamp) i64 {
+    const age_ns = @as(i128, now_ms) * std.time.ns_per_ms - modified.nanoseconds;
+    const age_ms = @divFloor(age_ns, std.time.ns_per_ms);
+    return std.math.cast(i64, age_ms) orelse if (age_ms < 0) std.math.minInt(i64) else std.math.maxInt(i64);
+}
+
+test "a file's age holds at the ends of i64 for any time the file system gives" {
+    const now_ms: i64 = 1_800_000_000_000;
+    const at = struct {
+        fn ns(value: i96) std.Io.Timestamp {
+            return .{ .nanoseconds = value };
+        }
+    };
+    try std.testing.expectEqual(@as(i64, 0), fileAgeMs(now_ms, at.ns(@as(i96, now_ms) * std.time.ns_per_ms)));
+    try std.testing.expectEqual(@as(i64, 60_000), fileAgeMs(now_ms, at.ns(@as(i96, now_ms - 60_000) * std.time.ns_per_ms)));
+    try std.testing.expectEqual(@as(i64, -1), fileAgeMs(now_ms, at.ns(@as(i96, now_ms) * std.time.ns_per_ms + 1)));
+    try std.testing.expectEqual(now_ms, fileAgeMs(now_ms, at.ns(0)));
+    const far_ns = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s;
+    try std.testing.expectEqual(std.math.minInt(i64), fileAgeMs(now_ms, at.ns(far_ns)));
+    try std.testing.expectEqual(std.math.maxInt(i64), fileAgeMs(now_ms, at.ns(-far_ns)));
+    try std.testing.expectEqual(std.math.minInt(i64), fileAgeMs(std.math.minInt(i64), at.ns(std.math.maxInt(i96))));
+    try std.testing.expectEqual(std.math.maxInt(i64), fileAgeMs(std.math.maxInt(i64), at.ns(std.math.minInt(i96))));
+}
+
 /// Milliseconds on the awake clock, which every process on the machine shares
 /// and which stops while the machine sleeps (mach uptime on macOS). For
 /// timeouts one process sets and another reads.
@@ -2145,6 +2174,88 @@ fn tcsetattrErrno(fd: std.posix.fd_t, action: std.posix.TCSA, term: *const std.p
     return std.posix.errno(std.c.tcsetattr(fd, action, term));
 }
 
+/// Sets terminal `fd` to `term` at once and drops the input it has not read
+/// yet, as TCSAFLUSH does, without TCSAFLUSH's wait for the output already
+/// written to reach the terminal. A terminal that reads nothing, such as a
+/// stalled window or a slow link, holds that wait for as long as it reads
+/// nothing on macOS, whose pty queues the output, and with it fx's exit
+/// (FXC-3566). The output stays queued, in order, for when it reads again.
+/// Every change of fx's own terminal mode that drops unread input goes
+/// through here.
+pub fn setTerminalMode(fd: std.posix.fd_t, term: std.posix.termios) std.posix.TermiosSetError!void {
+    // A descriptor that cannot drop its input cannot take the mode either,
+    // and `tcsetattr` reports that.
+    while (dropUnreadInputErrno(fd) == .INTR) {}
+    return tcsetattr(fd, .NOW, term);
+}
+
+/// The queue selector of `tcflush(3)` that drops received input not read yet.
+const tciflush: c_int = if (builtin.target.os.tag == .linux) 0 else 1;
+extern "c" fn tcflush(fd: c_int, queue_selector: c_int) c_int;
+
+fn dropUnreadInputErrno(fd: std.posix.fd_t) std.posix.E {
+    if (builtin.target.os.tag == .linux) return std.os.linux.errno(std.os.linux.ioctl(fd, std.os.linux.T.CFLSH, @intCast(tciflush)));
+    return std.posix.errno(tcflush(fd, tciflush));
+}
+
+test "setting the terminal mode drops the input not read yet, as TCSAFLUSH did" {
+    const test_pty = @import("test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    var raw = try tcgetattr(pty.slave);
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    try tcsetattr(pty.slave, .NOW, raw);
+    try std.testing.expectEqual(@as(isize, 3), std.c.write(pty.master, "abc", 3));
+    var fds = [_]std.posix.pollfd{.{ .fd = pty.slave, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 5000));
+
+    try setTerminalMode(pty.slave, raw);
+    fds[0].revents = 0;
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 0));
+}
+
+test "setting the terminal mode never waits for output the terminal has not read, and keeps it" {
+    const test_pty = @import("test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const original = try tcgetattr(pty.slave);
+    var raw = original;
+    raw.oflag.OPOST = false;
+    try tcsetattr(pty.slave, .NOW, raw);
+    // Nothing reads the master: write until the terminal takes no more.
+    const nonblocking = @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }));
+    for ([_]std.posix.fd_t{ pty.slave, pty.master }) |fd| {
+        const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+        try std.testing.expect(flags >= 0);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.fcntl(fd, std.c.F.SETFL, flags | nonblocking));
+    }
+    const chunk: [512]u8 = @splat('x');
+    var queued: usize = 0;
+    while (true) {
+        const n = std.c.write(pty.slave, &chunk, chunk.len);
+        if (n <= 0) break;
+        queued += @intCast(n);
+    }
+    try std.testing.expect(queued > 0);
+
+    // TCSAFLUSH waited here until something read all of it.
+    try setTerminalMode(pty.slave, original);
+
+    var buf: [4096]u8 = undefined;
+    var read_back: usize = 0;
+    while (read_back < queued) {
+        var fds = [_]std.posix.pollfd{.{ .fd = pty.master, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&fds, 5000) == 0) break;
+        const n = std.c.read(pty.master, &buf, buf.len);
+        if (n <= 0) break;
+        read_back += @intCast(n);
+    }
+    try std.testing.expectEqual(queued, read_back);
+}
+
 test "terminal attributes of a regular file report not a terminal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2153,7 +2264,7 @@ test "terminal attributes of a regular file report not a terminal" {
     try std.testing.expectError(error.NotATerminal, tcgetattr(file.handle));
     try std.testing.expectError(
         error.NotATerminal,
-        tcsetattr(file.handle, .FLUSH, std.mem.zeroes(std.posix.termios)),
+        tcsetattr(file.handle, .NOW, std.mem.zeroes(std.posix.termios)),
     );
 }
 
@@ -2172,7 +2283,7 @@ test "terminal attributes of a closed descriptor are an error, not a panic" {
     try std.testing.expectError(error.NotATerminal, tcgetattr(closed));
     try std.testing.expectError(
         error.NotATerminal,
-        tcsetattr(closed, .FLUSH, std.mem.zeroes(std.posix.termios)),
+        tcsetattr(closed, .NOW, std.mem.zeroes(std.posix.termios)),
     );
 }
 
