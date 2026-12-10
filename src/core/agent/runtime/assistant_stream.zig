@@ -172,6 +172,10 @@ pub const StreamChunkContext = struct {
     alloc: Allocator = std.heap.c_allocator,
     saw_visible_text: bool = false,
     saw_tool_start: bool = false,
+    /// A tool with no row of its own, such as a provider's code execution,
+    /// started after text. That text stays buffered as it was; the next text
+    /// starts a new answer after it (`streamAssistantChunk`).
+    answer_after_tool_pending: bool = false,
     tool_starts: StreamedToolStarts = .{},
     saw_provider_tool_start: bool = false,
     /// A started tool may run at the provider and does more than read, so a
@@ -520,10 +524,7 @@ pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []cons
     const first_tool_in_step = !stream_ctx.saw_tool_start;
     recordStreamToolStart(ctx, tool_id, tool_name);
     const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(stream_ctx.hooks.tool_registry, tool_name) orelse {
-        // A tool with no row of its own, such as a provider's code
-        // execution, still ends the answer before it.
-        flushAssistantStream(stream_ctx) catch {};
-        startAnswerAfterTool(stream_ctx);
+        if (stream_ctx.raw_text.items.len > 0) stream_ctx.answer_after_tool_pending = true;
         publishTurnPhase(stream_ctx, .running);
         return;
     };
@@ -581,6 +582,11 @@ pub fn recordStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []
 
 fn streamAssistantChunk(stream_ctx: *StreamChunkContext, chunk: []const u8) !void {
     if (chunk.len == 0) return;
+    if (stream_ctx.answer_after_tool_pending) {
+        stream_ctx.answer_after_tool_pending = false;
+        try flushAssistantStream(stream_ctx);
+        startAnswerAfterTool(stream_ctx);
+    }
     const alloc = stream_ctx.alloc;
     try stream_ctx.raw_text.appendSlice(alloc, chunk);
     if (stream_ctx.response_language_staging()) {
