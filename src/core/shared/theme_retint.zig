@@ -3,7 +3,8 @@
 //! its own escape, within the padding limits of `theme.parse`, so each of those
 //! slots maps to its own new color. Slots left to the builtin variant, and
 //! repeats past the limits, share an escape: the first slot that has it
-//! decides its new color.
+//! decides its new color. The close after each span it rewrites becomes the
+//! close of the span's new open (`rewrite`).
 
 const std = @import("std");
 const shared_theme = @import("theme.zig");
@@ -98,32 +99,119 @@ fn sortLongestFirst(map: []Token) void {
 }
 
 /// `bytes` with each escape of `map` rewritten in one left-to-right pass, so
-/// a rewritten escape is never rewritten again. Null when nothing matched.
+/// a rewritten escape is never rewritten again, and with the close after
+/// each rewritten span made the new open's. Null when nothing changed.
 /// Caller owns the returned slice.
 pub fn rewrite(alloc: Allocator, bytes: []const u8, map: []const Token) !?[]u8 {
+    return rewriteWith(alloc, bytes, map, true);
+}
+
+/// `rewrite` that keeps every close as it is, for a paced reply's tail: the
+/// pacer's restore after a flip keeps the attributes a shown open set, so
+/// the old close after that span is the one that ends them, and a span the
+/// tail holds whole keeps the close it had, as the shown text's span does.
+pub fn rewriteOpens(alloc: Allocator, bytes: []const u8, map: []const Token) !?[]u8 {
+    return rewriteWith(alloc, bytes, map, false);
+}
+
+/// The most spans `rewrite` keeps open on one line. Past it, closes on
+/// that line stay as they are.
+const max_open_spans = 16;
+
+/// A span that `rewrite` saw open: the close fx drew after it
+/// (`closingFor` of its old open), and the close its new open needs.
+const OpenSpan = struct {
+    from_close: []const u8,
+    to_close: []const u8,
+};
+
+/// The spans open at a point in the text, innermost last.
+const OpenSpans = struct {
+    spans: [max_open_spans]OpenSpan = undefined,
+    len: usize = 0,
+    /// More spans opened than fit, so a close may belong to one not kept.
+    overflowed: bool = false,
+
+    fn push(self: *OpenSpans, from_open: []const u8, to_open: []const u8) void {
+        if (self.len == self.spans.len) {
+            self.overflowed = true;
+            return;
+        }
+        self.spans[self.len] = .{ .from_close = shared_theme.closingFor(from_open), .to_close = shared_theme.closingFor(to_open) };
+        self.len += 1;
+    }
+
+    /// The innermost span, when `rest` starts with its old close.
+    fn closing(self: *const OpenSpans, rest: []const u8) ?OpenSpan {
+        if (self.len == 0 or self.overflowed) return null;
+        const span = self.spans[self.len - 1];
+        return if (std.mem.startsWith(u8, rest, span.from_close)) span else null;
+    }
+
+    fn clear(self: *OpenSpans) void {
+        self.len = 0;
+        self.overflowed = false;
+    }
+};
+
+/// The rewrite of `rewrite` and `rewriteOpens`, with the closes after spans
+/// when `pair_closes` is set.
+///
+/// fx draws a span as its open, its text, and `closingFor(open)`. A new open
+/// that sets bold, italic, or a background the old one did not would carry
+/// it past the span, and one that drops them would end them for an outer
+/// span, so the close after a span that the map rewrites becomes
+/// `closingFor` of its new open. Every SGR that sets something opens a span
+/// here, rewritten or not, so a close ends the innermost one. A line break
+/// or a full reset ends them all, so a close that matches no open of its
+/// line stays as it is.
+fn rewriteWith(alloc: Allocator, bytes: []const u8, map: []const Token, pair_closes: bool) !?[]u8 {
     if (map.len == 0) return null;
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
 
+    var spans: OpenSpans = .{};
     var changed = false;
     var index: usize = 0;
     while (index < bytes.len) {
-        if (bytes[index] == 0x1b) {
-            for (map) |token| {
-                if (!std.mem.startsWith(u8, bytes[index..], token.from)) continue;
-                try out.writer.writeAll(token.to);
-                index += token.from.len;
-                changed = true;
-                break;
-            } else {
-                try out.writer.writeByte(bytes[index]);
-                index += 1;
-            }
+        const rest = bytes[index..];
+        if (rest[0] == '\n') {
+            spans.clear();
+            try out.writer.writeByte('\n');
+            index += 1;
             continue;
         }
-        const next = std.mem.findScalarPos(u8, bytes, index, 0x1b) orelse bytes.len;
-        try out.writer.writeAll(bytes[index..next]);
-        index = next;
+        if (rest[0] != 0x1b) {
+            const next = std.mem.findAnyPos(u8, bytes, index, "\x1b\n") orelse bytes.len;
+            try out.writer.writeAll(bytes[index..next]);
+            index = next;
+            continue;
+        }
+        if (if (pair_closes) spans.closing(rest) else null) |span| {
+            try out.writer.writeAll(span.to_close);
+            if (!std.mem.eql(u8, span.from_close, span.to_close)) changed = true;
+            index += span.from_close.len;
+            spans.len -= 1;
+            continue;
+        }
+        const token = for (map) |token| {
+            if (std.mem.startsWith(u8, rest, token.from)) break token;
+        } else null;
+        if (token) |hit| {
+            try out.writer.writeAll(hit.to);
+            spans.push(hit.from, hit.to);
+            index += hit.from.len;
+            changed = true;
+            continue;
+        }
+        const len = sgrLen(rest) orelse 1;
+        const escape = rest[0..len];
+        if (len > 1) {
+            if (startsWithReset(escape)) spans.clear();
+            if (!shared_theme.isPlainClose(escape)) spans.push(escape, escape);
+        }
+        try out.writer.writeAll(escape);
+        index += len;
     }
 
     if (!changed) {
@@ -131,6 +219,28 @@ pub fn rewrite(alloc: Allocator, bytes: []const u8, map: []const Token) !?[]u8 {
         return null;
     }
     return try out.toOwnedSlice();
+}
+
+/// Whether the SGR `escape` first resets every style: its first parameter
+/// is empty or 0, as in `ESC[m`, `ESC[0m`, or `ESC[0;1m`.
+fn startsWithReset(escape: []const u8) bool {
+    const parameters = escape[2 .. escape.len - 1];
+    const first = parameters[0 .. std.mem.findAny(u8, parameters, ";:") orelse parameters.len];
+    for (first) |byte| {
+        if (byte != '0') return false;
+    }
+    return true;
+}
+
+/// The length of the SGR that `rest` starts with, or null when it starts
+/// with another escape or an SGR without its end.
+fn sgrLen(rest: []const u8) ?usize {
+    if (!std.mem.startsWith(u8, rest, "\x1b[")) return null;
+    for (rest[2..], 2..) |byte, at| {
+        if (byte == 'm') return at + 1;
+        if (!std.ascii.isDigit(byte) and byte != ';' and byte != ':') return null;
+    }
+    return null;
 }
 
 /// The escape `escape` maps to, or null when the map does not rewrite it.
@@ -251,6 +361,141 @@ test "switching between two themes of the same variant maps their colors" {
     try std.testing.expectEqual(@as(usize, 0), tokens(shared_theme.fx_dark, shared_theme.fx_dark, &buf).len);
 }
 
+test "a live switch between shipped themes maps each slot a theme sets to its own new escape, in 256 colors too" {
+    // From FXC-3660: in 256 colors a shipped theme drew several slots in one
+    // escape, so the first of them decided the new color of all.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for ([_]bool{ true, false }) |truecolor| {
+        var themes: std.ArrayList(Theme) = .empty;
+        for ([_]bool{ false, true }) |light| {
+            try themes.append(alloc, shared_theme.off(light));
+            for (shared_theme.named_themes) |named| {
+                try themes.append(alloc, try shared_theme.parse(alloc, named.bytes(light), .{ .truecolor = truecolor }));
+            }
+        }
+        // Shipped theme files keep the builtin's name, so a pair is told
+        // apart by its place in the list.
+        for (themes.items, 0..) |from, from_index| {
+            for (themes.items, 0..) |to, to_index| {
+                if (from_index == to_index) continue;
+                var buf: [max_tokens]Token = undefined;
+                const map = tokens(from, to, &buf);
+                for (0..shared_theme.style_slot_count) |index| {
+                    const old = shared_theme.styleSlot(from, index);
+                    // An empty slot has no escape to map.
+                    if (old.len == 0) continue;
+                    errdefer std.debug.print("truecolor={} theme {d} -> {d}: slot {d}\n", .{ truecolor, from_index, to_index, index });
+                    const new = mapped(old, map) orelse old;
+                    // Slots a file leaves to the builtin share its bytes, so
+                    // the first of them that changes decides their new
+                    // escape (FXC-3677).
+                    if (!from.palette_only and std.mem.eql(u8, old, shared_theme.styleSlot(shared_theme.builtin(from.light), index))) {
+                        try std.testing.expectEqualStrings(firstChangedSlot(from, to, old), new);
+                        continue;
+                    }
+                    try std.testing.expectEqualStrings(shared_theme.styleSlot(to, index), new);
+                }
+            }
+        }
+    }
+    // The terminal's mode flips geist from light to dark in 256 colors:
+    // inline code takes dark's inline code color, not another slot's.
+    const light = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(true), .{ .truecolor = false });
+    const dark = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
+    var buf: [max_tokens]Token = undefined;
+    try std.testing.expectEqualStrings(dark.inline_code_open, mapped(light.inline_code_open, tokens(light, dark, &buf)).?);
+}
+
+/// The new escape of the first slot of `from` with the bytes `old` that
+/// changes in `to`, or `old` when none does or `old` is a close. Test helper.
+fn firstChangedSlot(from: Theme, to: Theme, old: []const u8) []const u8 {
+    if (shared_theme.isPlainClose(old)) return old;
+    for (0..shared_theme.style_slot_count) |index| {
+        const next = shared_theme.styleSlot(to, index);
+        if (std.mem.eql(u8, shared_theme.styleSlot(from, index), old) and !std.mem.eql(u8, next, old)) return next;
+    }
+    return old;
+}
+
+test "the close after a rewritten span is the new open's, so bold and italic end with the span" {
+    // From #5311's gate: in 256 colors beige-dark's comment color became
+    // breadbin's bold one, and the old close after it, ESC[39m, left the
+    // rest of the row bold.
+    const alloc = std.testing.allocator;
+    const map = [_]Token{
+        .{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" },
+        .{ .from = "\x1b[1;38;5;3m", .to = "\x1b[38;5;4m" },
+        .{ .from = "\x1b[1;38;5;5m", .to = "\x1b[1;3;38;5;6m" },
+    };
+    const Case = struct { name: []const u8, text: []const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .name = "a new open that adds bold", .text = "a \x1b[38;5;1mx\x1b[39m b", .want = "a \x1b[1;38;5;2mx\x1b[39m\x1b[22m b" },
+        .{ .name = "a new open that drops bold", .text = "\x1b[1;38;5;3mx\x1b[39m\x1b[22m y", .want = "\x1b[38;5;4mx\x1b[39m y" },
+        .{
+            .name = "a heading around code, with the heading drawn again after it",
+            .text = "\x1b[1;38;5;5mT \x1b[38;5;1mc\x1b[39m\x1b[1;38;5;5m u\x1b[39m\x1b[22m",
+            .want = "\x1b[1;3;38;5;6mT \x1b[1;38;5;2mc\x1b[39m\x1b[22m\x1b[1;3;38;5;6m u\x1b[39m\x1b[22m\x1b[23m",
+        },
+        .{
+            .name = "a span the map leaves alone, inside one it rewrites, keeps its own close",
+            .text = "\x1b[38;5;1ma \x1b[38;5;9mb\x1b[39m c\x1b[39m",
+            .want = "\x1b[1;38;5;2ma \x1b[38;5;9mb\x1b[39m c\x1b[39m\x1b[22m",
+        },
+        .{ .name = "a line break ends the spans", .text = "\x1b[38;5;1mspan\ntail\x1b[39m", .want = "\x1b[1;38;5;2mspan\ntail\x1b[39m" },
+        .{ .name = "a full reset ends the spans", .text = "\x1b[38;5;1ma\x1b[0m b\x1b[39m", .want = "\x1b[1;38;5;2ma\x1b[0m b\x1b[39m" },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        const out = (try rewrite(alloc, case.text, &map)).?;
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+
+    // A paced reply's tail maps its opens and keeps every close.
+    const tail = (try rewriteOpens(alloc, "a \x1b[38;5;1mx\x1b[39m b", &map)).?;
+    defer alloc.free(tail);
+    try std.testing.expectEqualStrings("a \x1b[1;38;5;2mx\x1b[39m b", tail);
+    // A span the map leaves alone changes nothing.
+    try std.testing.expect(try rewrite(alloc, "\x1b[38;5;9mx\x1b[39m", &map) == null);
+}
+
+test "every span a live switch between shipped themes rewrites closes as a render in the new theme does" {
+    // From #5311's gate: the close after a span stayed the old theme's.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for ([_]bool{ true, false }) |truecolor| {
+        var themes: std.ArrayList(Theme) = .empty;
+        for ([_]bool{ false, true }) |light| {
+            try themes.append(alloc, shared_theme.builtin(light));
+            try themes.append(alloc, shared_theme.off(light));
+            for (shared_theme.named_themes) |named| {
+                try themes.append(alloc, try shared_theme.parse(alloc, named.bytes(light), .{ .truecolor = truecolor }));
+            }
+        }
+        for (themes.items, 0..) |from, from_index| {
+            for (themes.items, 0..) |to, to_index| {
+                if (from_index == to_index) continue;
+                var buf: [max_tokens]Token = undefined;
+                const map = tokens(from, to, &buf);
+                for (0..shared_theme.style_slot_count) |index| {
+                    const old = shared_theme.styleSlot(from, index);
+                    if (old.len == 0 or shared_theme.isPlainClose(old)) continue;
+                    // What the open becomes: a builtin flip's map can rewrite
+                    // a part of a slot of two SGRs, such as its foreground.
+                    const new = (try rewrite(alloc, old, map)) orelse old;
+                    const text = try std.mem.concat(alloc, u8, &.{ "a ", old, "word", shared_theme.closingFor(old), " b" });
+                    const want = try std.mem.concat(alloc, u8, &.{ "a ", new, "word", shared_theme.closingFor(new), " b" });
+                    errdefer std.debug.print("truecolor={} theme {d} -> {d}: slot {d}\n", .{ truecolor, from_index, to_index, index });
+                    const out = (try rewrite(alloc, text, map)) orelse text;
+                    try std.testing.expectEqualStrings(want, out);
+                }
+            }
+        }
+    }
+}
+
 test "a loaded theme that kept a builtin name still retints on a flip" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -261,4 +506,65 @@ test "a loaded theme that kept a builtin name still retints on a flip" {
     var buf: [max_tokens]Token = undefined;
     const map = tokens(nameless, shared_theme.fx_light, &buf);
     try std.testing.expectEqualStrings(shared_theme.fx_light.hint_style, mapped(nameless.hint_style, map).?);
+}
+
+/// The most bytes one fuzzed text holds.
+const max_rewrite_fuzz_bytes = 256;
+
+test "a retint rewrites only SGRs of fuzzed text, and its closes after spans" {
+    try std.testing.fuzz({}, fuzzRewrite, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "a \x1b[38;5;1mx\x1b[39m b",
+            "\x1b[1;38;5;3mx\x1b[39m\x1b[22m y",
+            "\x1b[1;38;5;5mT \x1b[38;5;1mc\x1b[39m\x1b[1;38;5;5m u\x1b[39m\x1b[22m",
+            "\x1b[38;5;1ma\nb\x1b[39m",
+            "\x1b[38;5;1m\x1b[1m\x1b[2m\x1b[3m\x1b[4m\x1b[5m\x1b[7m\x1b[8m\x1b[9m\x1b[31m\x1b[32m\x1b[33m\x1b[34m\x1b[35m\x1b[36m\x1b[37mx\x1b[39m\x1b[39m",
+            "\x1b[0;1m\x1b[m\x1b[",
+            "\x1b[38;5;1",
+            "\x1b[38:5:1m\x1b[39m",
+            "\x1b]8;;\x1b\\",
+        }) ++ @import("fuzz_corpus").theme_retint_rewrite.*),
+    });
+}
+
+test "every saved input of the theme_retint_rewrite fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").theme_retint_rewrite, max_rewrite_fuzz_bytes);
+}
+
+/// Rewrites fuzzed text with a map that adds, drops, and keeps bold and
+/// italic, with and without the closes, and checks that the rewrite never
+/// fails and that it changes only SGRs: the bytes outside them stay, in
+/// order.
+fn fuzzRewrite(_: void, smith: *std.testing.Smith) !void {
+    var input: [max_rewrite_fuzz_bytes]u8 = undefined;
+    const bytes = input[0..smith.slice(&input)];
+    const map = [_]Token{
+        .{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" },
+        .{ .from = "\x1b[1;38;5;3m", .to = "\x1b[38;5;4m" },
+        .{ .from = "\x1b[1;38;5;5m", .to = "\x1b[1;3;38;5;6m" },
+    };
+    const alloc = std.testing.allocator;
+    const out = try rewriteWith(alloc, bytes, &map, smith.value(bool)) orelse return;
+    defer alloc.free(out);
+    var in_text: std.ArrayList(u8) = .empty;
+    defer in_text.deinit(alloc);
+    try appendWithoutSgrs(alloc, &in_text, bytes);
+    var out_text: std.ArrayList(u8) = .empty;
+    defer out_text.deinit(alloc);
+    try appendWithoutSgrs(alloc, &out_text, out);
+    try std.testing.expectEqualStrings(in_text.items, out_text.items);
+}
+
+/// Appends `bytes` without the SGRs in them. Fuzz helper.
+fn appendWithoutSgrs(alloc: Allocator, list: *std.ArrayList(u8), bytes: []const u8) !void {
+    var index: usize = 0;
+    while (index < bytes.len) {
+        if (sgrLen(bytes[index..])) |len| {
+            index += len;
+            continue;
+        }
+        try list.append(alloc, bytes[index]);
+        index += 1;
+    }
 }

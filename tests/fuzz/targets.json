@@ -214,6 +214,7 @@
     {"name": "zstd_decompress", "module": "fx", "test": "fuzz compact zstd decoder against std.compress.zstd without crashing", "iterations": 100000},
     {"name": "regex_compile", "module": "fx", "test": "a regex compiles or is refused, and a compiled regex answers any text for fuzzed bytes", "iterations": 200000},
     {"name": "sgr_state", "module": "fx", "test": "the SGR tracker's opens restore what it read from fuzzed text and fit their buffer, also after a theme flip", "iterations": 100000},
-    {"name": "sgr_ends_styles", "module": "fx", "test": "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule it states", "iterations": 1000000}
+    {"name": "sgr_ends_styles", "module": "fx", "test": "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule it states", "iterations": 1000000},
+    {"name": "theme_retint_rewrite", "module": "fx", "test": "a retint rewrites only SGRs of fuzzed text, and its closes after spans", "iterations": 200000}
   ]
 }
