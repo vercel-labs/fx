@@ -114,6 +114,7 @@ test {
     _ = @import("core/app/app_mcp_reload_job.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
     _ = @import("core/app/app_mods_runtime.zig");
+    _ = @import("core/app/app_monitor_runtime.zig");
     _ = @import("core/app/app_notification_runtime.zig");
     _ = @import("core/app/app_permission_runtime.zig");
     _ = @import("core/app/app_process_runtime.zig");
