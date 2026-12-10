@@ -1521,7 +1521,7 @@ test "the response language hold reads text the request still carries, and not t
     try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, handoff, &kept, 1)));
     // The durable history a compaction replaced is not in the request.
     try std.testing.expect(!responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&kept, &suffix, handoff, &.{}, 1)));
-    // fx's summary reaches the request as an assistant message, so a summary
+    // fx's summary reaches the request in the assistant role, so a summary
     // in another script holds the reply, as later turns already do.
     const assistant_summary: ChatMessage = .{ .role = .assistant, .content = han };
     try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, assistant_summary, &.{}, 1)));
