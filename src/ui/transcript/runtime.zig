@@ -5975,6 +5975,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "full_transcript_prepared_page_visible",
     "transcript_archive_request",
     "transcript_archive_failed",
+    "transcript_archive_unread_back",
     "transcript_archive_boundary",
     "transcript_archive_land_index",
     "collapse_tool_calls",
@@ -6160,6 +6161,12 @@ pub const TranscriptRuntime = struct {
     /// The last older cycle Ctrl+O asked the log for could not be read. The
     /// footer says so until a cycle loads or the view resets.
     transcript_archive_failed: bool = false,
+    /// The cycle whose read last ended with nothing to install, because it
+    /// failed or a damaged line hid it. The newest pages show the held
+    /// entries without it, so an opening Ctrl+O does not ask for it again
+    /// and again; closing Ctrl+O, a change of the cycles, or the cycle
+    /// loading clears it.
+    transcript_archive_unread_back: ?u32 = null,
     /// A Ctrl+O read stopped at a damaged session log line, so some older
     /// turns are missing; the viewer footer says so. The line stays damaged,
     /// so this lasts until the transcript is cleared, not only while Ctrl+O
@@ -9484,8 +9491,14 @@ pub const TranscriptRuntime = struct {
     /// The newest pages' entries, or null while the cycle they join is not
     /// loaded.
     fn joinedPageStore(self: *const TranscriptRuntime) ?JoinedPageStore {
-        if (!self.ctrlOJoinsPreviousCycle()) return .{ .archived = &.{}, .held = self.notebook.entries.items };
-        const previous = self.archiveFor(1) orelse return null;
+        const held_only: JoinedPageStore = .{ .archived = &.{}, .held = self.notebook.entries.items };
+        if (!self.ctrlOJoinsPreviousCycle()) return held_only;
+        const previous = self.archiveFor(1) orelse {
+            // Its read ended with nothing to install: the newest pages go
+            // on without it, and the footer says why.
+            if (self.transcript_archive_unread_back == 1) return held_only;
+            return null;
+        };
         return .{ .trimmed = previous.trimmed, .archived = previous.runtime.notebook.entries.items, .held = self.notebook.entries.items };
     }
 
@@ -9624,6 +9637,7 @@ pub const TranscriptRuntime = struct {
         self.transcript_archive = .{ .back = back, .has_older = has_older, .runtime = owned, .alloc = alloc };
         debug_trace.logf("full_transcript_cache", "archive_installed back={d} entries={d} has_older={} damaged={}", .{ back, owned.notebook.entries.items.len, has_older, damaged });
         self.transcript_archive_failed = false;
+        if (self.transcript_archive_unread_back == back) self.transcript_archive_unread_back = null;
         if (damaged) self.transcript_archive_damaged = true;
         if (self.transcript_archive_request == back) self.transcript_archive_request = null;
         // Read while Ctrl+O was closed: keep only what the newest page shows.
@@ -9664,6 +9678,7 @@ pub const TranscriptRuntime = struct {
     pub fn failTranscriptArchive(self: *TranscriptRuntime) void {
         if (self.fullTranscriptOpenOrOpening()) {
             self.transcript_archive_failed = true;
+            self.transcript_archive_unread_back = self.transcript_archive_request;
         } else {
             self.transcript_archive_prewarm_spent = self.transcript_archive_generation;
         }
@@ -9674,6 +9689,7 @@ pub const TranscriptRuntime = struct {
     /// entries it has, and its footer says older history couldn't be read.
     /// Asking again reads the same damage, so it does not offer a retry.
     pub fn damageTranscriptArchive(self: *TranscriptRuntime) void {
+        self.transcript_archive_unread_back = self.transcript_archive_request;
         self.transcript_archive_damaged = true;
         self.endTranscriptArchiveRequest();
     }
@@ -9701,6 +9717,7 @@ pub const TranscriptRuntime = struct {
     fn invalidateTranscriptArchive(self: *TranscriptRuntime, reason: []const u8) void {
         if (self.transcript_archive) |held| debug_trace.logf("full_transcript_cache", "archive_dropped back={d} reason={s}", .{ held.back, reason });
         self.discardTranscriptArchive();
+        self.transcript_archive_unread_back = null;
         self.transcript_archive_generation +%= 1;
     }
 
@@ -9778,6 +9795,16 @@ pub const TranscriptRuntime = struct {
         self.transcript_archive_boundary = null;
         self.transcript_archive_land_index = null;
         self.transcript_archive_failed = false;
+        if (self.transcript_archive_unread_back != null) {
+            // The page shown without the cycle that could not be read: the
+            // next open builds its page again and reads the cycle once more.
+            self.transcript_archive_unread_back = null;
+            if (self.full_transcript_window_load.busy()) {
+                self.full_transcript_installed_page_retired = self.full_transcript_installed_page != null;
+            } else {
+                self.discardInstalledFullTranscriptPage();
+            }
+        }
         self.full_transcript_prepared_page_visible = false;
         self.full_transcript_open_request = null;
         self.full_transcript_restore_open_pending = false;
