@@ -11,6 +11,7 @@ const elicitation = @import("../mcp/elicitation.zig");
 const workspace_config = @import("../mcp/workspace_config.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_reload_job = @import("app_mcp_reload_job.zig");
+const builtin_mcp = @import("../../builtins/mcp.zig");
 const mcp_config = @import("../mcp_host/config.zig");
 const catalog_state = @import("../mcp/catalog_state.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
@@ -47,61 +48,9 @@ fn typedLoginServer(arena: Allocator, args: []const []const u8) Allocator.Error!
     };
 }
 
-/// What decides the servers fx runs in `workspace_root`, hashed: the
-/// profile's `mcp.json`, the project's `.mcp.json`, and the project servers
-/// the user approved or rejected, read the way `loadNativeConfigs` in
-/// `src/builtins/mcp.zig` reads them. A file fx can't read hashes as its
-/// error, so a lasting problem changes the stamp once, not at every check.
-fn configStamp(alloc: Allocator, home: ?[]const u8, workspace_root: []const u8) u64 {
-    var h: std.hash.Wyhash = .init(0);
-    if (home) |dir| stampFile(alloc, &h, readProfileConfig(alloc, dir));
-    stampFile(alloc, &h, workspace_config.readFile(alloc, workspace_root));
-    if (home) |dir| {
-        if (config_runtime.loadProjectMcpChoicesFromHome(alloc, dir, workspace_root)) |loaded| {
-            var load = loaded;
-            defer load.deinit(alloc);
-            h.update(&.{ 1, @intFromBool(load.choices.enable_all) });
-            for ([_][]const []u8{ load.choices.approved, load.choices.rejected }) |names| {
-                h.update(std.mem.asBytes(&names.len));
-                for (names) |name| stampBytes(&h, name);
-            }
-        } else |err| stampError(&h, err);
-        if (comptime !build_options.libfx) mods: {
-            if (!experiments.on(.mods)) break :mods;
-            if (profile_paths.modsDir(alloc, dir)) |mods_dir| {
-                defer alloc.free(mods_dir);
-                const mods_stamp = mods_mod.mod_pins.computeStamp(io_mod.getIo(), mods_dir);
-                h.update(std.mem.asBytes(&mods_stamp));
-            } else |err| stampError(&h, err);
-        }
-    }
-    return h.final();
-}
-
-fn readProfileConfig(alloc: Allocator, home: []const u8) anyerror!?[]u8 {
-    const path = try profile_paths.mcpConfigPath(alloc, home);
-    defer alloc.free(path);
-    return config_file.read(alloc, path);
-}
-
-/// A config file read into `h`: its bytes, or that it's absent or unreadable.
-fn stampFile(alloc: Allocator, h: *std.hash.Wyhash, read: anyerror!?[]u8) void {
-    const text = read catch |err| return stampError(h, err);
-    const bytes = text orelse return h.update(&.{0});
-    defer alloc.free(bytes);
-    h.update(&.{1});
-    stampBytes(h, bytes);
-}
-
-fn stampBytes(h: *std.hash.Wyhash, bytes: []const u8) void {
-    h.update(std.mem.asBytes(&bytes.len));
-    h.update(bytes);
-}
-
-fn stampError(h: *std.hash.Wyhash, err: anyerror) void {
-    h.update(&.{2});
-    stampBytes(h, @errorName(err));
-}
+/// The stamp of the MCP config files as they are now, read the way the host's
+/// load reads them (`builtins/mcp.zig` `configStamp`).
+const configStamp = builtin_mcp.configStamp;
 
 /// How often a `/mcp` command that waits for a reload checks that fx is not
 /// closing, between the wakes a landed reload gives it.
@@ -134,8 +83,9 @@ pub const State = struct {
     host_completion_arena: ?std.heap.ArenaAllocator = null,
     host_completion_at_ms: i64 = 0,
     host_reload_requested: std.atomic.Value(bool) = .init(false),
-    /// The config files as the last reload read them (`configStamp`), or as
-    /// a check saw them while one runs, so a change made outside this
+    /// The stamp of the config the host was loaded from, as its load read
+    /// it, or of the files as the check that started a reload saw them,
+    /// until the reload lands (`configStamp`). A change made outside this
     /// session is noticed the next time it uses MCP.
     host_config_stamp: ?u64 = null,
     /// The reload of a changed config, which runs off the UI thread
@@ -218,10 +168,15 @@ pub const State = struct {
             sink.* = .{};
             self.host_sink = sink;
         }
-        // Read before the load, so a change between the two loads again at
-        // the next check instead of going unnoticed.
+        // Read before the load, for a load that stamps nothing, so a change
+        // between the two loads again at the next check.
         self.host_config_stamp = configStamp(alloc, home, workspace_root);
-        self.replaceHost(try load(alloc, workspace_root, registry, .{ .questions = questions, .notify = self.host_sink.?.notify(), .slash_commands = true }));
+        // The stamp of what the load read, also when it then failed on it.
+        var read: ?u64 = null;
+        defer if (read) |stamp| {
+            self.host_config_stamp = stamp;
+        };
+        self.replaceHost(try load(alloc, workspace_root, registry, .{ .questions = questions, .notify = self.host_sink.?.notify(), .slash_commands = true, .read_stamp = &read }));
     }
 
     pub const RefreshCheck = enum {
@@ -278,7 +233,7 @@ pub const State = struct {
         }
         const reason = if (requested) "mcp_command" else if (due != null) "changed_during_reload" else "config_files_changed";
         debug_trace.logf("mcp", "MCP config reload started reason={s} changes={s}", .{ reason, @tagName(changes) });
-        self.startReload(alloc, home, workspace_root, registry, changes);
+        self.startReload(alloc, workspace_root, registry, changes);
         return true;
     }
 
@@ -291,7 +246,7 @@ pub const State = struct {
     /// Starts the reload task, leasing the current host for it. A reload that
     /// cannot start, or none once exit began, counts as one that landed at
     /// once, so no `/mcp` command waits for it.
-    fn startReload(self: *State, alloc: Allocator, home: ?[]const u8, workspace_root: []const u8, registry: tool_dispatch.Registry, changes: mcp_reload_job.Changes) void {
+    fn startReload(self: *State, alloc: Allocator, workspace_root: []const u8, registry: tool_dispatch.Registry, changes: mcp_reload_job.Changes) void {
         self.host_reloads_started +%= 1;
         if (self.host_reload.stopped) return self.noteReloadLanded();
         const load = self.host_load orelse return self.noteReloadLanded();
@@ -303,8 +258,6 @@ pub const State = struct {
             .registry = registry,
             .extras = .{ .questions = self.host_questions, .notify = sink.notify(), .slash_commands = true, .reuse = if (lease) |l| l.host else null },
             .changes = changes,
-            .stamp = configStamp,
-            .home = home,
         }) catch |err| {
             if (lease) |l| l.deinit();
             debug_trace.logf("mcp", "MCP reload not started err={s}", .{@errorName(err)});
@@ -348,8 +301,11 @@ pub const State = struct {
     /// (`host_reload_due`). True when one ended.
     pub fn takeReload(self: *State) bool {
         const outcome = self.host_reload.finished() orelse return false;
-        // What the reload read: a change since, even one back to the files as the check saw them, loads at the next check.
-        if (self.host_reload.readStamp()) |stamp| self.host_config_stamp = stamp;
+        // The stamp of what the reload read: a change since it read a file, even one back to the files as the
+        // check saw them, loads at the next check. A cancelled reload changed no host, so it keeps no stamp.
+        if (outcome != .cancelled) if (self.host_reload.readStamp()) |stamp| {
+            self.host_config_stamp = stamp;
+        };
         self.host_reload.finish();
         self.applyReload(outcome, .start_servers);
         self.host_reload_due = self.host_reload_again;
@@ -1227,12 +1183,7 @@ pub const State = struct {
         defer lease.deinit();
         // Right after launch, waiting for saved logins would freeze the
         // shell; the next refresh shows them once they're in.
-        const statuses = try lease.host.runtime.statusesNow(a);
-        const rows = try a.alloc(mcp_menu.Row, statuses.len);
-        for (statuses, lease.host.runtime.servers(), rows) |status, server, *row| row.* = .{
-            .status = status,
-            .target = if (server.url orelse server.command) |target| try a.dupe(u8, target) else null,
-        };
+        const rows = try mcp_menu.rowsOf(a, try lease.host.runtime.statusesNow(a));
         self.host_menu_notes = lease.host.notes.len;
         return rows;
     }
@@ -2184,15 +2135,23 @@ const HeldReload = struct {
     var saw_cancel: std.atomic.Value(bool) = .init(false);
     /// The loads that got past the hook: those that would have changed the host.
     var changed: std.atomic.Value(u32) = .init(0);
+    /// The home folder the load reads the files of.
+    var home: ?[]const u8 = null;
+    /// The load reads the files before it waits, as `loadNativeConfigs` reads the profile before the mod pins; else
+    /// after, as it reads the project's file.
+    var reads_first = false;
 
-    fn reset() void {
+    fn reset(home_dir: []const u8) void {
         release.store(0, .release);
         started.store(0, .release);
         saw_cancel.store(false, .release);
         changed.store(0, .release);
+        home = home_dir;
+        reads_first = false;
     }
 
-    fn load(_: Allocator, _: []const u8, _: tool_dispatch.Registry, extras: mcp_host.Extras) anyerror!?*mcp_host.Host {
+    fn load(alloc: Allocator, workspace_root: []const u8, _: tool_dispatch.Registry, extras: mcp_host.Extras) anyerror!?*mcp_host.Host {
+        if (reads_first) stampRead(alloc, workspace_root, extras);
         _ = started.fetchAdd(1, .acq_rel);
         io_mod.getIo().futexWake(u32, &started.raw, std.math.maxInt(u32));
         while (release.load(.acquire) == 0) {
@@ -2201,6 +2160,7 @@ const HeldReload = struct {
                 error.Canceled => break,
             };
         }
+        if (!reads_first) stampRead(alloc, workspace_root, extras);
         // Then the hook, as `builtins/mcp.zig` `loadHost` calls it before it changes a host.
         const hook = extras.before_change.?;
         hook.wait(hook.context) catch |err| {
@@ -2209,6 +2169,12 @@ const HeldReload = struct {
         };
         _ = changed.fetchAdd(1, .acq_rel);
         return null;
+    }
+
+    /// Stamps the files as the load read them, as `builtins/mcp.zig` `loadNativeConfigsStamped` does.
+    fn stampRead(alloc: Allocator, workspace_root: []const u8, extras: mcp_host.Extras) void {
+        const out = extras.read_stamp orelse return;
+        out.* = configStamp(alloc, home, workspace_root);
     }
 
     fn waitStarted(count: u32) !void {
@@ -2254,7 +2220,7 @@ test "a change while the config loads loads once more after it, and the UI threa
     defer dirs.deinit(alloc);
     TestLoader.loads = 0;
     TestLoader.fail = false;
-    HeldReload.reset();
+    HeldReload.reset(dirs.home);
     const registry: tool_dispatch.Registry = .{ .tools = &.{} };
     var state: State = .{};
     defer state.deinit();
@@ -2296,7 +2262,7 @@ test "a reload a prompt started changes the host only between turns, or once a p
     defer dirs.deinit(alloc);
     TestLoader.loads = 0;
     TestLoader.fail = false;
-    HeldReload.reset();
+    HeldReload.reset(dirs.home);
     HeldReload.letGo();
     const registry: tool_dispatch.Registry = .{ .tools = &.{} };
     var state: State = .{};
@@ -2355,7 +2321,7 @@ test "a change during a reload loads at the next check, even when the files end 
     defer dirs.deinit(alloc);
     TestLoader.loads = 0;
     TestLoader.fail = false;
-    HeldReload.reset();
+    HeldReload.reset(dirs.home);
     const registry: tool_dispatch.Registry = .{ .tools = &.{} };
     var state: State = .{};
     defer state.deinit();
@@ -2382,13 +2348,46 @@ test "a change during a reload loads at the next check, even when the files end 
     try std.testing.expect(!state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
 }
 
+test "a profile server another session removes while a reload waits on the pins, after it read the profile, goes at the next check" {
+    const alloc = std.testing.allocator;
+    var dirs = try ReloadTestDirs.init(alloc);
+    defer dirs.deinit(alloc);
+    TestLoader.loads = 0;
+    TestLoader.fail = false;
+    HeldReload.reset(dirs.home);
+    const registry: tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(TestLoader.load, alloc, dirs.home, dirs.root, registry, .{});
+    state.host_load = HeldReload.load;
+    HeldReload.reads_first = true;
+
+    try writeTestFile(&dirs.tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"a":{"url":"https://a.example/mcp"},"b":{"url":"https://b.example/mcp"}}}
+    );
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+    // The reload read the profile, as `loadNativeConfigs` does first, and waits on a mod pin.
+    try HeldReload.waitStarted(1);
+    // Meanwhile `fx mcp remove b` in another session.
+    try writeTestFile(&dirs.tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"a":{"url":"https://a.example/mcp"}}}
+    );
+    HeldReload.letGo();
+    try landReload(&state);
+    // The host still runs `b`, which the files no longer hold: the next check loads the removal.
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+    try landReload(&state);
+    try std.testing.expectEqual(@as(u32, 2), HeldReload.started.load(.acquire));
+    try std.testing.expect(!state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+}
+
 test "a /mcp command waits on its own thread for the reload started before it, and the UI thread does not" {
     const alloc = std.testing.allocator;
     var dirs = try ReloadTestDirs.init(alloc);
     defer dirs.deinit(alloc);
     TestLoader.loads = 0;
     TestLoader.fail = false;
-    HeldReload.reset();
+    HeldReload.reset(dirs.home);
     const registry: tool_dispatch.Registry = .{ .tools = &.{} };
     var state: State = .{};
     defer state.deinit();
@@ -2428,7 +2427,7 @@ test "at exit, a reload that waits on a pin is cancelled at once, applies nothin
     defer dirs.deinit(alloc);
     TestLoader.loads = 0;
     TestLoader.fail = false;
-    HeldReload.reset();
+    HeldReload.reset(dirs.home);
     const registry: tool_dispatch.Registry = .{ .tools = &.{} };
     var state: State = .{};
     try state.loadHost(TestLoader.load, alloc, dirs.home, dirs.root, registry, .{});

@@ -58,6 +58,15 @@ pub const Row = struct {
     target: ?[]const u8 = null,
 };
 
+/// The menu's rows, one for each status of one snapshot (`Runtime.statusesNow`), in `a`. Each row's target comes
+/// with its status, so a reload that changes the server list between two reads never pairs a status with another
+/// server, or crashes on lists of unequal length.
+pub fn rowsOf(a: std.mem.Allocator, statuses: []const runtime.Status) std.mem.Allocator.Error![]const Row {
+    const out = try a.alloc(Row, statuses.len);
+    for (statuses, out) |status, *row| row.* = .{ .status = status, .target = status.target };
+    return out;
+}
+
 pub const max_choices = 4;
 
 /// The choices a server offers: its next step first, Remove last.

@@ -347,8 +347,11 @@ FileNext ==
 \* ---- The running terminal app's reload ----
 \* The terminal app reads the files' stamp at a check (`refreshHost`): before a prompt, when a person opens /mcp,
 \* runs a /mcp command, or /trust, and after a /mcp command changed the config. A changed stamp starts a reload,
-\* which runs as a task and never on the input loop: it reads the files, which waits on each mod pin another fx
-\* holds, takes the stamp of what it read, and changes the host once its gate lets it. A reload a prompt started
+\* which runs as a task and never on the input loop: it reads the profile, waits on each mod pin another fx holds,
+\* then reads the project's file, and changes the host once its gate lets it. The stamp it keeps is of the bytes it
+\* read, file by file (`builtins/mcp.zig` `loadNativeConfigs`, `config_stamp.zig`), never of a later read of the
+\* files, so a change after a file's read, such as a removal while the reload waits on a pin, always reads as a
+\* change at the next check. A reload a prompt started
 \* waits at its gate while any turn runs, so a turn keeps the servers it started with; a person's check opens the
 \* gate. Each pass of the loop opens a waiting gate while no turn runs and closes it again while one does. A prompt
 \* waits for the reload that runs, and the one more after it, so its turn has the change; it never starts one of its
@@ -362,19 +365,25 @@ On == TRUE
 Reload == FALSE
 
 \* What the terminal app's host loads from the files now: each file's servers, or Failed when the profile is not
-\* JSON, which fails the load, so the host keeps its servers. NoView is a reload that has read nothing yet.
+\* JSON, which fails the load, so the host keeps its servers. NoView is a reload that has read nothing yet, and a
+\* Partial view one that has read only the profile.
 NoServers == [f \in Files |-> {}]
 Failed == [kind |-> "failed", runs |-> NoServers]
 NoView == [kind |-> "none", runs |-> NoServers]
 DiskView == IF InspectFailed THEN Failed ELSE [kind |-> "loaded", runs |-> [f \in Files |-> LoadedNames(f)]]
 Views == {[kind |-> "loaded", runs |-> r] : r \in [Files -> SUBSET Names]} \cup {Failed}
+Partial == {[kind |-> "profile", runs |-> r] : r \in [Files -> SUBSET Names]}
+ProfileRead == [kind |-> "profile", runs |-> [f \in Files |-> IF f = "profile" THEN LoadedNames(f) ELSE {}]]
+ProjectRead(v) == [kind |-> "loaded", runs |-> [v.runs EXCEPT !["project"] = LoadedNames("project")]]
 
 VARIABLES
     host,          \* what the host runs
     stamp,         \* the files as fx last saw them: at a check that started or marked a reload, or as a reload read them
-    job,           \* the reload: "none"; "reading", while it waits on the mod pins; "read", at its gate; "changing",
-                   \* past its gate; "done", its outcome waiting for the input loop
+    job,           \* the reload: "none"; "reading", before it read the profile; "pinning", while it waits on the mod
+                   \* pins; "read", at its gate; "changing", past its gate; "done", its outcome waiting for the input
+                   \* loop
     snap,          \* what the reload read, or NoView
+    taken,         \* the stamp the reload keeps: of each file's bytes as it read them, or NoView
     gate,          \* "wait", "go", "passed" once the reload went on to change the host, or "cancelled"
     now,           \* the running reload changes the host at once: a person asked for MCP
     due,           \* "no", or "now" or "between": a change came while a reload ran, so one more runs after it
@@ -387,14 +396,15 @@ VARIABLES
     changedAtExit, \* ghost: a reload went on to change the host after exit began
     early          \* ghost: a prompt's turn started before its limit while a reload still ran or was due
 
-rvars == <<host, stamp, job, snap, gate, now, due, turn, waiting, late, closing, missed, changedInTurn, changedAtExit,
-           early>>
+rvars == <<host, stamp, job, snap, taken, gate, now, due, turn, waiting, late, closing, missed, changedInTurn,
+           changedAtExit, early>>
 
 RTypeOK ==
     /\ host \in [Files -> SUBSET Names]
     /\ stamp \in Views \cup {NoView}
-    /\ job \in {"none", "reading", "read", "changing", "done"}
-    /\ snap \in Views \cup {NoView}
+    /\ job \in {"none", "reading", "pinning", "read", "changing", "done"}
+    /\ snap \in Views \cup Partial \cup {NoView}
+    /\ taken \in Views \cup Partial \cup {NoView}
     /\ gate \in {"wait", "go", "passed", "cancelled"}
     /\ now \in BOOLEAN
     /\ due \in {"no", "now", "between"}
@@ -405,11 +415,14 @@ RTypeOK ==
 RInit ==
     /\ host = IF Reload THEN DiskView.runs ELSE NoServers
     /\ stamp = IF Reload THEN DiskView ELSE NoView
-    /\ job = "none" /\ snap = NoView /\ gate = "go" /\ now = TRUE /\ due = "no"
+    /\ job = "none" /\ snap = NoView /\ taken = NoView /\ gate = "go" /\ now = TRUE /\ due = "no"
     /\ turn = FALSE /\ waiting = FALSE /\ late = FALSE /\ closing = FALSE /\ missed = FALSE
     /\ changedInTurn = FALSE /\ changedAtExit = FALSE /\ early = FALSE
 
 Running == job # "none"
+
+\* The reload has not gone on to change the host: it reads the files, waits on the pins, or waits at its gate.
+Before == job \in {"reading", "pinning", "read"}
 
 \* What a waiting prompt waits for (`State.reloadPending`): the reload that runs, or the one more after it.
 Pending == Running \/ due # "no"
@@ -418,8 +431,13 @@ Pending == Running \/ due # "no"
 ReloadFiles == held = NoTypo /\ ~both /\ ~big
 
 \* A gate a reload still waits at opens, or closes again for a turn unless it went on or a person asked.
-Opened == IF job \in {"reading", "read"} /\ gate = "wait" THEN "go" ELSE gate
-Closed == IF job \in {"reading", "read"} /\ gate = "go" /\ ~now THEN "wait" ELSE gate
+Opened == IF Before /\ gate = "wait" THEN "go" ELSE gate
+Closed == IF Before /\ gate = "go" /\ ~now THEN "wait" ELSE gate
+
+\* The running reload read a file past a change: the profile, while it waits on the pins, or either file after.
+ReadPast ==
+    \/ job = "pinning" /\ (InspectFailed \/ snap.runs["profile"] # LoadedNames("profile"))
+    \/ job \in {"read", "done"} /\ snap # DiskView
 
 \* The input loop's check (`refreshHost`), from a person ("now": `.files`, or `.requested` after a /mcp command's
 \* own change, which is `force`) or from a prompt ("between": `.prompt`). The stamp is read before the reload
@@ -432,18 +450,18 @@ CheckSteps(mode, force) ==
     IN
     IF ~changed
     THEN /\ gate' = g /\ now' = n
-         /\ UNCHANGED <<stamp, job, snap, due, missed>>
+         /\ UNCHANGED <<stamp, job, snap, taken, due, missed>>
     ELSE /\ stamp' = DiskView
          /\ IF Running
             THEN /\ due' = kind
                  /\ gate' = g /\ now' = n
                  \* The running reload may have read the files before this change.
-                 /\ missed' = (missed \/ (job \in {"read", "done"} /\ snap # DiskView))
-                 /\ UNCHANGED <<job, snap>>
+                 /\ missed' = (missed \/ ReadPast)
+                 /\ UNCHANGED <<job, snap, taken>>
             ELSE IF closing
                  THEN /\ due' = "no"
-                      /\ UNCHANGED <<job, snap, gate, now, missed>>
-                 ELSE /\ job' = "reading" /\ snap' = NoView
+                      /\ UNCHANGED <<job, snap, taken, gate, now, missed>>
+                 ELSE /\ job' = "reading" /\ snap' = NoView /\ taken' = NoView
                       /\ gate' = IF kind = "now" THEN "go" ELSE "wait"
                       /\ now' = (kind = "now")
                       /\ due' = "no"
@@ -466,7 +484,7 @@ Prompt ==
 Limit ==
     /\ Reload /\ waiting /\ ~late
     /\ late' = TRUE
-    /\ UNCHANGED <<host, stamp, job, snap, gate, now, due, turn, waiting, closing, missed, changedInTurn,
+    /\ UNCHANGED <<host, stamp, job, snap, taken, gate, now, due, turn, waiting, closing, missed, changedInTurn,
                    changedAtExit, early>>
 
 \* The waiting prompt's turn starts (`collectPendingMcpReload`, then `holdMcpReloadPastTurn`): with the change once
@@ -481,19 +499,19 @@ PromptGoes ==
             /\ due' = due
             /\ early' = (early \/ ~late)
     /\ waiting' = FALSE /\ late' = FALSE /\ turn' = TRUE
-    /\ UNCHANGED <<host, stamp, job, snap, now, closing, missed, changedInTurn, changedAtExit>>
+    /\ UNCHANGED <<host, stamp, job, snap, taken, now, closing, missed, changedInTurn, changedAtExit>>
 
 \* Esc or Ctrl+C withdraws the waiting prompt (`cancelPendingSubmission`); the reload goes on.
 Withdraw ==
     /\ Reload /\ waiting
     /\ waiting' = FALSE /\ late' = FALSE
-    /\ UNCHANGED <<host, stamp, job, snap, gate, now, due, turn, closing, missed, changedInTurn, changedAtExit,
+    /\ UNCHANGED <<host, stamp, job, snap, taken, gate, now, due, turn, closing, missed, changedInTurn, changedAtExit,
                    early>>
 
 TurnEnds ==
     /\ Reload /\ turn
     /\ turn' = FALSE
-    /\ UNCHANGED <<host, stamp, job, snap, gate, now, due, waiting, late, closing, missed, changedInTurn,
+    /\ UNCHANGED <<host, stamp, job, snap, taken, gate, now, due, waiting, late, closing, missed, changedInTurn,
                    changedAtExit, early>>
 
 \* Each pass of the loop opens the gate while no turn runs and closes it while one does (`gateReload`). A waiting
@@ -502,27 +520,41 @@ PassGate ==
     /\ Reload
     /\ gate' = IF turn THEN Closed ELSE Opened
     /\ gate' # gate
-    /\ UNCHANGED <<host, stamp, job, snap, now, due, turn, waiting, late, closing, missed, changedInTurn,
+    /\ UNCHANGED <<host, stamp, job, snap, taken, now, due, turn, waiting, late, closing, missed, changedInTurn,
                    changedAtExit, early>>
 
-\* The reload reads the files once the mod pins let it, and takes the stamp of what it read. A config that does
-\* not load ends it at once, and the host keeps its servers.
-Read ==
+\* The reload reads the profile first (`loadNativeConfigsStamped`) and stamps the bytes it read. A profile that is
+\* not JSON fails the load at once, and the host keeps its servers. The stamp it keeps is of that profile, so a
+\* repair loads at the next check and the failure is said once.
+ReadProfile ==
     /\ Reload /\ job = "reading"
-    /\ snap' = DiskView
-    /\ job' = IF DiskView = Failed THEN "done" ELSE "read"
+    /\ IF InspectFailed
+       THEN /\ snap' = Failed /\ taken' = Failed /\ job' = "done"
+       ELSE /\ snap' = ProfileRead /\ taken' = ProfileRead /\ job' = "pinning"
     /\ missed' = FALSE
     /\ UNCHANGED <<host, stamp, gate, now, due, turn, waiting, late, closing, changedInTurn, changedAtExit, early>>
 
+\* Once the mod pins let it, it reads the project's file and stamps it too. Its stamp of the profile stays the one
+\* of the bytes it read before the wait.
+ReadProject ==
+    /\ Reload /\ job = "pinning"
+    /\ snap' = ProjectRead(snap)
+    /\ taken' = ProjectRead(taken)
+    /\ job' = "read"
+    /\ UNCHANGED <<host, stamp, gate, now, due, turn, waiting, late, closing, missed, changedInTurn, changedAtExit,
+                   early>>
+
 \* The reload's hook: it goes on to change the host once its gate lets it, and a cancel ends it with nothing
-\* changed.
+\* changed and no stamp kept.
 Pass ==
     /\ Reload /\ job = "read"
     /\ gate \in {"go", "cancelled"}
     /\ IF gate = "go"
        THEN /\ gate' = "passed" /\ job' = "changing"
             /\ changedAtExit' = (changedAtExit \/ closing)
+            /\ UNCHANGED taken
        ELSE /\ job' = "done"
+            /\ taken' = NoView
             /\ UNCHANGED <<gate, changedAtExit>>
     /\ UNCHANGED <<host, stamp, snap, now, due, turn, waiting, late, closing, missed, changedInTurn, early>>
 
@@ -532,14 +564,15 @@ Changed ==
     /\ host' = snap.runs
     /\ job' = "done"
     /\ changedInTurn' = (changedInTurn \/ (turn /\ ~now /\ snap.runs # host))
-    /\ UNCHANGED <<stamp, snap, gate, now, due, turn, waiting, late, closing, missed, changedAtExit, early>>
+    /\ UNCHANGED <<stamp, snap, taken, gate, now, due, turn, waiting, late, closing, missed, changedAtExit, early>>
 
-\* The pass takes the outcome (`takeReload`). The stamp becomes what the reload read, so a change since, even one
-\* back to the files as the check saw them, loads at the next check.
+\* The pass takes the outcome (`takeReload`). The stamp becomes the one the reload took of what it read, so a change
+\* since it read a file, even one back to the files as the check saw them, loads at the next check. A reload that
+\* kept no stamp leaves the check's.
 Take ==
     /\ Reload /\ job = "done"
-    /\ stamp' = IF snap = NoView THEN stamp ELSE snap
-    /\ job' = "none" /\ snap' = NoView /\ gate' = "go" /\ now' = TRUE
+    /\ stamp' = IF taken = NoView THEN stamp ELSE taken
+    /\ job' = "none" /\ snap' = NoView /\ taken' = NoView /\ gate' = "go" /\ now' = TRUE
     /\ UNCHANGED <<host, due, turn, waiting, late, closing, missed, changedInTurn, changedAtExit, early>>
 
 \* The pass after starts the one more reload a change during the last one asked for.
@@ -548,8 +581,8 @@ StartDue ==
     /\ stamp' = DiskView
     /\ due' = "no"
     /\ IF closing
-       THEN UNCHANGED <<job, snap, gate, now>>
-       ELSE /\ job' = "reading" /\ snap' = NoView
+       THEN UNCHANGED <<job, snap, taken, gate, now>>
+       ELSE /\ job' = "reading" /\ snap' = NoView /\ taken' = NoView
             /\ gate' = IF due = "now" THEN "go" ELSE "wait"
             /\ now' = (due = "now")
     /\ UNCHANGED <<host, turn, waiting, late, closing, missed, changedInTurn, changedAtExit, early>>
@@ -558,13 +591,13 @@ StartDue ==
 Exit ==
     /\ Reload /\ ~closing
     /\ closing' = TRUE
-    /\ gate' = IF job \in {"reading", "read"} /\ gate # "passed" THEN "cancelled" ELSE gate
-    /\ UNCHANGED <<host, stamp, job, snap, now, due, turn, waiting, late, missed, changedInTurn, changedAtExit,
+    /\ gate' = IF Before /\ gate # "passed" THEN "cancelled" ELSE gate
+    /\ UNCHANGED <<host, stamp, job, snap, taken, now, due, turn, waiting, late, missed, changedInTurn, changedAtExit,
                    early>>
 
 ReloadNext ==
     \/ Person(FALSE) \/ Person(TRUE) \/ Prompt \/ Limit \/ PromptGoes \/ Withdraw \/ TurnEnds \/ PassGate
-    \/ Read \/ Pass \/ Changed \/ Take \/ StartDue \/ Exit
+    \/ ReadProfile \/ ReadProject \/ Pass \/ Changed \/ Take \/ StartDue \/ Exit
 
 Next ==
     \/ FileNext /\ UNCHANGED rvars

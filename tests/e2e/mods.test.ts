@@ -2553,6 +2553,41 @@ describe("mods change a running fx", () => {
       f.close();
     }
   }, 90000);
+
+  // The reload reads the profile first, then waits on the mod pins. A server that another session removes during
+  // that wait is still in what the reload loads, so the stamp fx keeps must be of the profile it read: then the next
+  // check sees the removal and loads it, and the removed server is not left callable.
+  test.skipIf(!tmuxAvailable())("a profile server another session removes while a changed config waits on mod pin locks goes at the next check", async () => {
+    const f = fixture(body => completion(body.model, "unused"));
+    const tracePath = join(f.home, "fx-trace.log");
+    const mcpPath = join(f.home, ".fx", "mcp.json");
+    writeFileSync(mcpPath, mcpServersJson("first-srv"));
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const session = held.session;
+      writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
+      await session.sendText("/mcp");
+      expect(await waitForPane(session, p => p.includes(MCP_RELOADING), 15_000)).toContain(MCP_RELOADING);
+      // Closed, so no check runs while the reload waits.
+      await closeMenu(session);
+      // `fx mcp remove first-srv` in another session, while the reload waits on the pins.
+      writeFileSync(mcpPath, mcpServersJson("second-srv"));
+      held.locks.release();
+      expect(await waitForCondition(() => reloadsApplied(tracePath).length === 1, TIMEOUT_MS)).toBe(true);
+
+      await session.sendText("/mcp");
+      const menu = await waitForPane(session, p => p.includes("second-srv") && !p.includes("first-srv") && !p.includes(MCP_RELOADING), TIMEOUT_MS);
+      expect(menu).toContain("second-srv");
+      expect(menu).not.toContain("first-srv");
+      expect(reloadsApplied(tracePath)).toEqual(["MCP config reload applied outcome=loaded", "MCP config reload applied outcome=loaded"]);
+      await closeMenu(session);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
 });
 
 describe("mod threats in the installed store", () => {

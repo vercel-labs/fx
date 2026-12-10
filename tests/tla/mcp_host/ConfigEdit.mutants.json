@@ -97,8 +97,29 @@
   },
   {
     "description": "The stamp a reload leaves is the check's, not what it read: an edit during the reload, then one back to the files as the check saw them, never loads",
-    "old": "    /\\ stamp' = IF snap = NoView THEN stamp ELSE snap",
+    "old": "    /\\ stamp' = IF taken = NoView THEN stamp ELSE taken",
     "new": "    /\\ stamp' = stamp",
+    "invariant": "HostCurrent",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "The reload takes its stamp by reading the files again at its hook, after the mod pins: a server another session removed from the profile during the wait is never loaded, and stays callable",
+    "old": "            /\\ UNCHANGED taken\n       ELSE",
+    "new": "            /\\ taken' = DiskView\n       ELSE",
+    "invariant": "HostCurrent",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "The reload stamps the files as they are once the mod pins let it, not the profile it read before the wait: a server removed from the profile during the wait is never loaded",
+    "old": "    /\\ taken' = ProjectRead(taken)",
+    "new": "    /\\ taken' = DiskView",
+    "invariant": "HostCurrent",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A reload that fails on a profile that is not JSON keeps the check's stamp: a repair back to the config the check saw never loads",
+    "old": "       THEN /\\ snap' = Failed /\\ taken' = Failed /\\ job' = \"done\"",
+    "new": "       THEN /\\ snap' = Failed /\\ taken' = NoView /\\ job' = \"done\"",
     "invariant": "HostCurrent",
     "config": "ConfigEdit.reload.cfg"
   },
@@ -153,7 +174,7 @@
   },
   {
     "description": "Exit does not cancel the reload, which changes the host while fx closes",
-    "old": "    /\\ gate' = IF job \\in {\"reading\", \"read\"} /\\ gate # \"passed\" THEN \"cancelled\" ELSE gate",
+    "old": "    /\\ gate' = IF Before /\\ gate # \"passed\" THEN \"cancelled\" ELSE gate",
     "new": "    /\\ gate' = gate",
     "invariant": "ExitChangesNothing",
     "config": "ConfigEdit.reload.cfg"

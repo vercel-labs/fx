@@ -29,13 +29,7 @@ pub const Request = struct {
     registry: tool_dispatch.Registry,
     extras: mcp_host.Extras,
     changes: Changes = .now,
-    /// The config files' stamp (`app_mcp_runtime.configStamp`) and the home folder it reads, taken right after the
-    /// load read the files (`State.readStamp`).
-    stamp: ?StampFn = null,
-    home: ?[]const u8 = null,
 };
-
-pub const StampFn = *const fn (alloc: std.mem.Allocator, home: ?[]const u8, workspace_root: []const u8) u64;
 
 /// How a reload ended.
 pub const Outcome = union(enum) {
@@ -66,7 +60,7 @@ const Job = struct {
     /// Set by the job's task when it returns. The terminal's thread reads `outcome` only after this is set.
     done: std.atomic.Value(bool) = .init(false),
     outcome: Outcome = .cancelled,
-    /// The files' stamp right after the load read them, or null when it did not get that far.
+    /// The stamp the load wrote of the config it read (`Extras.read_stamp`), or null when it did not read it.
     read_stamp: ?u64 = null,
     future: ?std.Io.Future(void) = null,
 
@@ -79,28 +73,20 @@ const Job = struct {
         if (self.gate.load(.acquire) == gate_cancelled) return .cancelled;
         var extras = self.request.extras;
         extras.before_change = .{ .context = self, .wait = beforeChange };
+        // The load stamps the bytes it read, also when it then fails on them, so a config that does not load warns
+        // once for these bytes, not at every check.
+        extras.read_stamp = &self.read_stamp;
         const next = self.request.load(self.alloc, self.request.workspace_root, self.request.registry, extras) catch |err| {
             if (err == error.Canceled) return .cancelled;
-            // A config that does not load warns once for these bytes, not at every check.
-            self.noteRead();
             return .{ .failed = err };
         };
         return .{ .loaded = next };
-    }
-
-    /// Takes the files' stamp once, as close to the read as the load lets it: the next check then loads again what
-    /// changed after the read, even when the files end as they were when the reload started.
-    fn noteRead(self: *Job) void {
-        if (self.read_stamp != null) return;
-        const stamp = self.request.stamp orelse return;
-        self.read_stamp = stamp(self.alloc, self.request.home, self.request.workspace_root);
     }
 
     /// The load's hook: waits until the host may change, and fails once fx closes. The task's cancel also ends the
     /// wait.
     fn beforeChange(context: *anyopaque) error{Canceled}!void {
         const self: *Job = @ptrCast(@alignCast(context));
-        self.noteRead();
         if (self.gate.load(.acquire) == gate_wait) debug_trace.logf("mcp", "MCP config reload read; it changes the host once no turn runs", .{});
         while (true) switch (self.gate.load(.acquire)) {
             gate_go => if (self.gate.cmpxchgStrong(gate_go, gate_passed, .acq_rel, .acquire) == null) return,
@@ -112,7 +98,6 @@ const Job = struct {
 
     fn destroy(self: *Job) void {
         self.alloc.free(self.request.workspace_root);
-        if (self.request.home) |home| self.alloc.free(home);
         self.alloc.destroy(self);
     }
 };
@@ -138,8 +123,6 @@ pub const State = struct {
         job.* = .{ .alloc = alloc, .request = request, .gate = .init(if (go) gate_go else gate_wait) };
         job.request.workspace_root = try alloc.dupe(u8, request.workspace_root);
         errdefer alloc.free(job.request.workspace_root);
-        job.request.home = if (request.home) |home| try alloc.dupe(u8, home) else null;
-        errdefer if (job.request.home) |home| alloc.free(home);
         self.now = go;
         if (comptime builtin.single_threaded) {
             job.run();
@@ -189,8 +172,8 @@ pub const State = struct {
         return job.outcome;
     }
 
-    /// The files' stamp right after the finished reload read them, or null when it did not read them. Valid until
-    /// `finish`.
+    /// The stamp the finished reload's load wrote of the config it read, or null when it did not read it. Valid
+    /// until `finish`.
     pub fn readStamp(self: *const State) ?u64 {
         const job = self.job orelse return null;
         if (!job.done.load(.acquire)) return null;
@@ -249,6 +232,8 @@ const HeldLoad = struct {
     var read: std.atomic.Value(u32) = .init(0);
     var fails: bool = false;
     var saw_cancel: std.atomic.Value(bool) = .init(false);
+    /// The stamp the load writes of what it read.
+    const read_stamp: u64 = 0x5eed;
 
     fn reset() void {
         release.store(0, .release);
@@ -268,6 +253,7 @@ const HeldLoad = struct {
             };
         }
         if (fails) return error.FileNotFound;
+        if (extras.read_stamp) |out| out.* = read_stamp;
         read.store(1, .release);
         io_mod.getIo().futexWake(u32, &read.raw, 1);
         const hook = extras.before_change.?;
@@ -375,6 +361,27 @@ test "a prompt that stops waiting closes the gate for its turn, but waits while 
     HeldLoad.letGo();
     state.awaitForTest();
     try testing.expect(!state.closeForTurn());
+    state.finish();
+}
+
+test "a reload keeps the stamp its load wrote of what it read, and none for a load that read nothing" {
+    HeldLoad.reset();
+    HeldLoad.letGo();
+    var state: State = .{};
+    try state.start(testing.allocator, heldRequest(.now));
+    state.awaitForTest();
+    try testing.expect(state.finished().? == .loaded);
+    try testing.expectEqual(@as(?u64, HeldLoad.read_stamp), state.readStamp());
+    state.finish();
+
+    // It failed before it read the config: the stamp the check took stays.
+    HeldLoad.reset();
+    HeldLoad.fails = true;
+    HeldLoad.letGo();
+    try state.start(testing.allocator, heldRequest(.now));
+    state.awaitForTest();
+    try testing.expect(state.finished().? == .failed);
+    try testing.expectEqual(@as(?u64, null), state.readStamp());
     state.finish();
 }
 

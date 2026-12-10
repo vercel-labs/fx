@@ -44,6 +44,10 @@ pub const Extras = struct {
     /// change the host, and fails with `error.Canceled` once fx closes; the
     /// load then returns that error and has changed no host.
     before_change: ?BeforeChange = null,
+    /// Where the load writes the stamp of the config it read (`config_stamp.zig`), once it read it, also when it
+    /// then fails. The caller keeps it as the stamp of what its host serves, never one it reads again later, so a
+    /// change after the read reads as a change at the next check.
+    read_stamp: ?*?u64 = null,
 };
 
 pub const BeforeChange = struct {

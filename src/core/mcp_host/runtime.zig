@@ -145,6 +145,10 @@ pub const Status = struct {
     source: mcp_contract.ConfigSource,
     mod_name: ?[]const u8 = null,
     transport: mcp_contract.McpTransport,
+    /// What the server connects to or runs: its URL, or its command. `publish` takes it from the same server as the
+    /// rest of the status, so a reader of one snapshot never pairs a status with another server's target, even while
+    /// a reload changes the server list (`menu.rowsOf`).
+    target: ?[]const u8 = null,
     state: State,
     version: ?[]const u8 = null,
     tools: usize = 0,
@@ -1126,6 +1130,7 @@ pub const Runtime = struct {
             o.* = s;
             o.name = try alloc.dupe(u8, s.name);
             if (s.mod_name) |m| o.mod_name = try alloc.dupe(u8, m);
+            if (s.target) |t| o.target = try alloc.dupe(u8, t);
             if (s.version) |v| o.version = try alloc.dupe(u8, v);
             if (s.last_error) |e| o.last_error = try alloc.dupe(u8, e);
             if (s.tools_error) |t| o.tools_error = try alloc.dupe(u8, t);
@@ -2929,7 +2934,7 @@ pub const Runtime = struct {
         const a = next_arena.allocator();
         const out = try a.alloc(Status, r.resolved.servers.len);
         for (r.resolved.servers, out, 0..) |s, *o, i| {
-            o.* = .{ .name = s.name, .source = s.source, .mod_name = s.mod_name, .transport = s.transport, .state = .idle, .missing = s.missing };
+            o.* = .{ .name = s.name, .source = s.source, .mod_name = s.mod_name, .transport = s.transport, .target = s.url orelse s.command, .state = .idle, .missing = s.missing };
             if (s.held) |h| {
                 o.state = switch (h) {
                     .disabled => .disabled,
@@ -5129,6 +5134,44 @@ test "a call past the most calls its server's engine takes fails at once as Serv
     // A fixed window is the point: no event announces a refusal that never comes.
     try testing.io.sleep(.fromMilliseconds(200), .awake);
     try testing.expectEqual(@as(u32, 1), full.count.load(.acquire));
+}
+
+test "the /mcp menu's rows pair each status with its own server's target, also between a reload's new server list and the owner's next publish" {
+    const menu = @import("menu.zig");
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a_url = "https://a.example.invalid/mcp";
+    const b_url = "https://b.example.invalid/mcp";
+    const both = [_]mcp_contract.McpServerConfig{
+        .{ .name = "a", .transport = .http, .url = a_url },
+        .{ .name = "b", .transport = .http, .url = b_url },
+    };
+    const only_b = [_]mcp_contract.McpServerConfig{.{ .name = "b", .transport = .http, .url = b_url }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &both, &f.inherited, f.options(), false);
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The owner takes a reload that drops `a`: the server list changes at once, and the statuses only at the owner's
+    // next publish. The menu reads both in between, as a background reload lets it.
+    _ = try r.applyReload(&only_b, &f.inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+    try testing.expectEqual(@as(usize, 1), r.servers().len);
+    const held = try menu.rowsOf(a, try r.statusesNow(a));
+    try testing.expectEqual(@as(usize, 2), held.len);
+    for (held, [_][]const u8{ "a", "b" }, [_][]const u8{ a_url, b_url }) |row, name, url| {
+        try testing.expectEqualStrings(name, row.status.name);
+        try testing.expectEqualStrings(url, row.target orelse return error.TestExpectedTarget);
+    }
+
+    // The owner's next pass publishes: the menu has only `b`.
+    try r.publish();
+    const after = try menu.rowsOf(a, try r.statusesNow(a));
+    try testing.expectEqual(@as(usize, 1), after.len);
+    try testing.expectEqualStrings("b", after[0].status.name);
+    try testing.expectEqualStrings(b_url, after[0].target orelse return error.TestExpectedTarget);
 }
 
 test "a reload keeps a server whose config is the same on its process, and restarts the changed ones" {
