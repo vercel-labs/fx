@@ -379,7 +379,7 @@ test "an APNG cut inside its image data is unreadable, not a broken copy" {
     try std.testing.expectEqual(Still.unreadable, try pngFirstFrame(alloc, split[0 .. second_data_end - 3]));
     try std.testing.expectEqual(Still.unreadable, try pngFirstFrame(alloc, split[0..second_data_end]));
     // The next chunk's header is enough to show that the image data ended.
-    try expectFirstFrame(whole, try pngFirstFrame(alloc, split[0 .. second_data_end + 8]));
+    try expectFirstFrame(whole, try pngFirstFrame(alloc, split[0 .. second_data_end + png_chunk_header_bytes]));
 }
 
 test "an animated WebP becomes an extended WebP of its first frame" {

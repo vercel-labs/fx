@@ -126,9 +126,10 @@ pub fn toolCount(s: Status) ?usize {
 
 /// Whether the status line counts the server: its row says "connecting", in its first connect attempt since fx
 /// loaded its config (`Status.first_connect`). An idle server, which fx connects on demand, does not count, nor one
-/// that waits to retry, needs a login, or failed, nor an attempt after a failed one: `/mcp` shows those.
+/// that waits to retry, needs a login, failed, or keeps failing, nor an attempt after a failed one: `/mcp` shows
+/// those.
 pub fn connecting(s: Status) bool {
-    return s.first_connect and wordOf(s) == .connecting;
+    return s.first_connect and !s.keeps_failing and wordOf(s) == .connecting;
 }
 
 /// How many of `statuses` fx is connecting now (`connecting`), for the status line.
@@ -353,6 +354,12 @@ test "each status has one row, one JSON status, a login only when idle with one 
         later.first_connect = false;
         try testing.expect(!connecting(later));
     }
+}
+
+test "a server that keeps failing is not counted as connecting, also in an attempt marked first" {
+    const failing = with(stdio, .{ .state = .connecting, .first_connect = true, .keeps_failing = true });
+    try testing.expect(!connecting(failing));
+    try testing.expectEqual(@as(u16, 0), connectingCount(&.{failing}));
 }
 
 test "the servers in their first connect attempt are counted, and an idle one or a later attempt is not" {

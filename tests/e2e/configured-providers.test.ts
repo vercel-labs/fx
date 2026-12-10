@@ -13,6 +13,7 @@ import { endedLogLines, holdChildAnswer, rootSessionIds, savedText } from "./sav
 import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
+import { solidPng } from "./fixtures/image-encoding";
 import { bunSpawnFx } from "./fx-spawn";
 
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
@@ -411,6 +412,26 @@ describe("configured providers", () => {
       expect(f.requests).toHaveLength(1);
       expect(f.requests[0].authorization).toBe("Bearer own-provider-token");
       expect(f.requests[0].body.model).toBe("remote-model");
+    } finally { f.close(); }
+  }, 25000);
+
+  // --provider decides the run, so a stale default or an unknown FX_PROVIDER
+  // that it overrides fails nothing; an unknown --provider is named.
+  test("ask --provider runs with a stale settings provider or an unknown FX_PROVIDER, and names only an unknown --provider", async () => {
+    const f = fixture();
+    try {
+      f.settings.provider = "gone";
+      f.save();
+      for (const env of [f.env, { ...f.env, FX_PROVIDER: "missing" }]) {
+        const before = f.requests.length;
+        const ask = await runFx(["ask", "--no-save", "--provider", "remote", "hello"], { cwd: f.workspace, env, timeoutMs: 20000 });
+        if (ask.code !== 0) throw new Error(ask.stdout + ask.stderr);
+        expect(f.requests.slice(before).map((request) => `${request.body.model} ${request.authorization}`)).toEqual(["remote-model Bearer own-provider-token"]);
+      }
+      const unknown = await runFx(["ask", "--no-save", "--provider", "elsewhere", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(unknown.code).not.toBe(0);
+      expect(unknown.stderr).toContain("elsewhere");
+      expect(unknown.stderr).not.toContain("gone");
     } finally { f.close(); }
   }, 25000);
 
@@ -3295,6 +3316,60 @@ describe("a custom connection as a run's choice", () => {
       expect(last()).toEqual({ model: "local-model", authorization: null });
     } finally { f.close(); }
   });
+
+  // What a conversation learned about an image on one provider says nothing
+  // about another provider that names the same model: each counts tokens
+  // and takes images its own way.
+  test.skipIf(!tmuxAvailable())("a provider that names the same model as the one that took an image gets its own resend when it refuses the image", async () => {
+    const imagesIn = (body: any) =>
+      (body.messages as Array<{ content?: unknown }>)
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+        .filter((part) => part.type === "image_url").length;
+    const calls: Array<{ provider: string; images: number }> = [];
+    const f = fixture((body) => {
+      const provider = f.requests.at(-1)!.authorization === null ? "local" : "remote";
+      const images = imagesIn(body);
+      calls.push({ provider, images });
+      if (provider === "local") {
+        const read = (body.messages as Array<{ role?: string }>).some((message) => message.role === "tool");
+        return read ? completion(body.model, "LOCAL_LOOKED") : toolCompletion(body.model, "read_file", { path: "pixel.png" }, "read_png");
+      }
+      if (images > 0) {
+        return new Response(JSON.stringify({ error: { message: "This provider takes no images like this one.", type: "invalid_request_error" } }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return completion(body.model, "REMOTE_ANSWERED");
+    });
+    for (const name of ["local", "remote"] as const) {
+      (f.settings.providers[name] as any).model_metadata = { "shared-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true, supports_vision: true } };
+    }
+    f.settings.models = { local: "shared-model", remote: "shared-model" };
+    f.settings.permission_mode = "full-access";
+    f.save();
+    writeFileSync(join(f.workspace, "pixel.png"), solidPng(4, 4));
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --provider local`, cwd: f.workspace, env: { ...f.env, TMPDIR: f.home }, width: 160, height: 40 });
+      await tui.waitForComposer(30000);
+      await tui.sendText("Look at the image in this folder.");
+      await tui.waitForReplyAndTurnEnd("LOCAL_LOOKED", 15000);
+      expect(calls).toEqual([{ provider: "local", images: 0 }, { provider: "local", images: 1 }]);
+
+      await tui.sendText("/provider remote");
+      await tui.waitForText("Switched to remote", 10000);
+      await tui.sendText("And now?");
+      // The remote provider answers once fx leaves the image out, or the
+      // request waits for the person.
+      await tui.waitForPane((pane) => pane.includes("REMOTE_ANSWERED") || pane.includes("The provider rejected this request"), 15000);
+      expect(calls.slice(2)).toEqual([{ provider: "remote", images: 1 }, { provider: "remote", images: 0 }]);
+      await tui.waitForReplyAndTurnEnd("REMOTE_ANSWERED", 15000);
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 60_000);
 
   // `--provider local` wins over an inherited FX_PROVIDER, and a `/model`
   // choice since then is the person's own: FX_PROVIDER never moves a session

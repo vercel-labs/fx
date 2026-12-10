@@ -1,6 +1,7 @@
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const text_boundaries = @import("../../core/input/text_boundaries.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 pub const Direction = enum {
     up,
@@ -95,27 +96,24 @@ pub fn nextLine(buffer: []const u8, start: usize, content_width: usize) Line {
 /// Where a row that runs from `start` to `end` ends. A row that is full ends
 /// after its last unit with width and the zero width units that join it: a
 /// standalone character after it, such as a pasted control, starts the next
-/// row instead, so a cursor on it has a cell to show in.
+/// row instead, so a cursor on it has a cell to show in. Only zero width
+/// units follow the last one with width, so the character that it starts
+/// ends at the first standalone one, and one forward read finds it.
 fn fullRowEnd(buffer: []const u8, start: usize, end: usize, content_width: usize) usize {
     const row = buffer[0..end];
     var width: usize = 0;
-    var visible_end = start;
+    var visible_start: ?usize = null;
     var index = start;
     while (index < end) {
         const unit = display_width.displayUnitAt(row, index);
-        index += @max(unit.byte_len, 1);
         if (unit.cell_width > 0) {
             width += unit.cell_width;
-            visible_end = index;
+            visible_start = index;
         }
+        index += @max(unit.byte_len, 1);
     }
     if (width < content_width) return end;
-    var cut = visible_end;
-    while (cut < end) {
-        if (text_boundaries.isCharacterStart(buffer, cut)) return cut;
-        cut += @max(display_width.displayUnitAt(row, cut).byte_len, 1);
-    }
-    return end;
+    return text_boundaries.nextCharacterEnd(row, visible_start orelse return end);
 }
 
 pub fn lineCount(buffer: []const u8, cursor: usize, content_width: usize) usize {
@@ -314,4 +312,63 @@ test "a full row leaves a standalone character for the next row and keeps its ma
 
     const short = nextLine("ab\u{85}", 0, 3);
     try std.testing.expectEqual(@as(usize, "ab\u{85}".len), short.content_end);
+}
+
+test "a full row followed by many combining marks reads each unit about once" {
+    const answer = "aaa" ++ text_utils.repeat("\u{301}", 2000) ++ "Z";
+    const reads_before = display_width.unitReadsForTest();
+    const line = nextLine(answer, 0, 3);
+    try std.testing.expectEqual(@as(usize, answer.len - 1), line.content_end);
+    try std.testing.expect(display_width.unitReadsForTest() - reads_before < 10 * answer.len);
+}
+
+/// The cut that a scan from the text start finds at every unit after the
+/// last one with width, the rule `fullRowEnd` must keep.
+fn fullRowEndByCharacterStarts(buffer: []const u8, start: usize, end: usize, content_width: usize) usize {
+    const row = buffer[0..end];
+    var width: usize = 0;
+    var visible_end = start;
+    var index = start;
+    while (index < end) {
+        const unit = display_width.displayUnitAt(row, index);
+        index += @max(unit.byte_len, 1);
+        if (unit.cell_width > 0) {
+            width += unit.cell_width;
+            visible_end = index;
+        }
+    }
+    if (width < content_width) return end;
+    var cut = visible_end;
+    while (cut < end) {
+        if (text_boundaries.isCharacterStart(buffer, cut)) return cut;
+        cut += @max(display_width.displayUnitAt(row, cut).byte_len, 1);
+    }
+    return end;
+}
+
+test "a full row ends where a scan of character starts says, on mixed text" {
+    const units = [_][]const u8{
+        "a",         "\u{65e5}", "\u{301}", "\u{200d}", "\u{fe0f}",  "\u{85}",    "\u{9b}",
+        "\u{200b}",  "\u{feff}", "\x01",    "\x7f",     "\u{1F468}", "\u{1F469}", "\u{1F1EA}",
+        "\u{1F3FB}", "\u{20e3}", "#",       "\xff",     "\u{1100}",  "\u{1161}",  "\u{3099}",
+    };
+    var prng = std.Random.DefaultPrng.init(0x5338);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    for (0..3000) |_| {
+        text.clearRetainingCapacity();
+        const count = random.uintAtMost(usize, 12);
+        for (0..count) |_| try text.appendSlice(std.testing.allocator, units[random.uintLessThan(usize, units.len)]);
+        const start_unit = random.uintAtMost(usize, @min(text.items.len, 2));
+        var start: usize = 0;
+        for (0..start_unit) |_| start = text_boundaries.nextCharacterEnd(text.items, start);
+        for (1..6) |content_width| {
+            const end = start + display_width.prefixByWidth(text.items[start..], content_width).len;
+            try std.testing.expectEqual(
+                fullRowEndByCharacterStarts(text.items, start, end, content_width),
+                fullRowEnd(text.items, start, end, content_width),
+            );
+        }
+    }
 }

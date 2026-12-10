@@ -14,6 +14,9 @@
 //!                                          and its name as Zig names it,
 //!                                          HEX, or null for an unnamed test
 //!      "tests_start": START or null,     the byte the first one starts at
+//!      "test_bytes": [[START, END], ...],  each top-level test's bytes, from
+//!                                          its first byte to the byte after
+//!                                          its last token
 //!      "globals": [[LINE, START], ...],    each container-level var
 //!      "eql": [[LINE, IN_TEST, [VALUE, ...]], ...],
 //!      "decls": [[FIRST, LAST, TEST, PUB, HEX or null], ...],
@@ -487,6 +490,13 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     } else {
         try out.writeAll("null");
     }
+    try out.writeAll(",\"test_bytes\":[");
+    for (source.tests.items, 0..) |found, n| {
+        if (n > 0) try out.writeByte(',');
+        const end = tree.tokenStart(found.last) + tree.tokenSlice(found.last).len;
+        try out.print("[{d},{d}]", .{ tree.tokenStart(found.first), end });
+    }
+    try out.writeByte(']');
     try out.writeAll(",\"globals\":[");
     for (globals.items, 0..) |global, n| {
         if (n > 0) try out.writeByte(',');

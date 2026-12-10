@@ -423,7 +423,7 @@ test "a cancel drops the finished turn the pacer held, so a later report is not 
     // A turn finished and was committed and acknowledged at drain, while the
     // pacer still shows the answer.
     const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
-    try agent.worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try agent.worker.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
     var taken = agent.worker.takeEvents();
     for (taken.items) |event| worker_runtime.freeWorkerEvent(alloc, event);
     taken.deinit(alloc);
@@ -442,7 +442,7 @@ test "a cancel drops the finished turn the pacer held, so a later report is not 
     agent.worker.worker_processing = true;
     agent.worker.active_turn_id = 9;
     agent.worker.direct_steering_closed = true;
-    try agent.worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try agent.worker.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
     try agent.worker.postMail(alloc, .{
         .author = .child,
         .prompt = try alloc.dupe(u8, "a report"),

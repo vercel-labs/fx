@@ -497,7 +497,9 @@ pub const Client = struct {
             return .{ .status = status, .how = .rejected, .challenge = challenge.toOwnedSlice(c.gpa) catch return .{ .status = status, .how = .broken } };
         if (status == 202) return .{ .status = status, .how = .accepted };
         const content_type = response.head.content_type orelse "";
+        // An answer can quote the credential its request carried.
         var transfer: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer);
         const reader = response.reader(&transfer);
         if (std.ascii.startsWithIgnoreCase(content_type, "text/event-stream")) {
             if (status / 100 == 2) try c.put(.{ .opened = key });
@@ -705,7 +707,9 @@ pub const Client = struct {
         if (challenge.items.len > 0) got.challenge = challenge.toOwnedSlice(c.gpa) catch null;
         // The head's bytes don't outlive reading the body.
         if (response.head.content_type) |media| got.media = c.gpa.dupe(u8, media) catch null;
+        // A fetch's answer can be the tokens themselves.
         var transfer: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer);
         got.body = response.reader(&transfer).allocRemaining(c.wiping.allocator(), .limited(1 << 20)) catch |err| {
             if (err == error.ReadFailed and req.connection != null and connectionCanceled(req.connection.?)) return error.Canceled;
             return got;
