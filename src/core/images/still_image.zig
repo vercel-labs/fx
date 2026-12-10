@@ -108,7 +108,10 @@ pub fn gifFirstFrame(alloc: Allocator, bytes: []const u8) Allocator.Error!Still 
     offset = blocks_start;
     while (offset < first_end.?) {
         // The walk above read every block before the second image.
-        const block = gifBlockAt(bytes, offset) orelse return .unreadable;
+        const block = gifBlockAt(bytes, offset) orelse {
+            copy.deinit(alloc);
+            return .unreadable;
+        };
         if (block.kind != .application) try copy.appendSlice(alloc, bytes[block.start..block.end]);
         offset = block.end;
     }
@@ -119,7 +122,10 @@ pub fn gifFirstFrame(alloc: Allocator, bytes: []const u8) Allocator.Error!Still 
 // PNG and APNG
 
 const png_signature = "\x89PNG\r\n\x1a\n";
-const png_chunk_overhead = 12;
+/// A chunk's length and type.
+const png_chunk_header_bytes = 8;
+/// The header and the checksum after the data.
+const png_chunk_overhead = png_chunk_header_bytes + 4;
 const png_end_chunk = "\x00\x00\x00\x00IEND\xae\x42\x60\x82";
 
 const PngChunk = struct {
@@ -134,6 +140,13 @@ fn pngChunkAt(bytes: []const u8, offset: usize) ?PngChunk {
     const end = std.math.add(usize, offset + png_chunk_overhead, length) catch return null;
     if (end > bytes.len) return null;
     return .{ .kind = bytes[offset + 4 ..][0..4], .start = offset, .end = end };
+}
+
+/// The type of the chunk at `offset` when its header is in `bytes`, whole
+/// or not.
+fn pngChunkKindAt(bytes: []const u8, offset: usize) ?*const [4]u8 {
+    if (offset + png_chunk_header_bytes > bytes.len) return null;
+    return bytes[offset + 4 ..][0..4];
 }
 
 fn isApngChunk(kind: *const [4]u8) bool {
@@ -156,16 +169,24 @@ pub fn pngFirstFrame(alloc: Allocator, bytes: []const u8) Allocator.Error!Still 
     var copy: std.ArrayList(u8) = .empty;
     errdefer copy.deinit(alloc);
     try copy.appendSlice(alloc, png_signature);
+    // The IDAT chunks hold one zlib stream, so the image data is whole only
+    // when the header of a chunk after them shows that it ended.
     var saw_image_data = false;
+    var image_data_ended = false;
     offset = png_signature.len;
-    while (pngChunkAt(bytes, offset)) |chunk| : (offset = chunk.end) {
-        const image_data = std.mem.eql(u8, chunk.kind, "IDAT");
-        if (saw_image_data and !image_data) break;
-        if (std.mem.eql(u8, chunk.kind, "IEND")) break;
+    while (pngChunkKindAt(bytes, offset)) |kind| {
+        const image_data = std.mem.eql(u8, kind, "IDAT");
+        if (saw_image_data and !image_data) {
+            image_data_ended = true;
+            break;
+        }
+        if (std.mem.eql(u8, kind, "IEND")) break;
+        const chunk = pngChunkAt(bytes, offset) orelse break;
         saw_image_data = saw_image_data or image_data;
         if (!isApngChunk(chunk.kind)) try copy.appendSlice(alloc, bytes[chunk.start..chunk.end]);
+        offset = chunk.end;
     }
-    if (!saw_image_data) {
+    if (!image_data_ended) {
         copy.deinit(alloc);
         return .unreadable;
     }
@@ -343,6 +364,22 @@ test "an APNG keeps its default image without its animation chunks" {
     // Animation chunks with no image data after them.
     const no_data = png_signature ++ test_png_header ++ testPngChunk("acTL", "\x00\x00\x00\x02\x00\x00\x00\x00");
     try std.testing.expectEqual(Still.unreadable, try pngFirstFrame(alloc, no_data));
+}
+
+test "an APNG cut inside its image data is unreadable, not a broken copy" {
+    const alloc = std.testing.allocator;
+    // The default image's data spans two IDAT chunks, one zlib stream.
+    const split = png_signature ++ test_png_header ++ testPngChunk("acTL", "\x00\x00\x00\x02\x00\x00\x00\x00") ++
+        testPngChunk("fcTL", "frame0") ++ testPngChunk("IDAT", "first") ++ testPngChunk("IDAT", "second") ++
+        testPngChunk("fcTL", "frame1") ++ png_end_chunk;
+    const whole = png_signature ++ test_png_header ++ testPngChunk("IDAT", "first") ++ testPngChunk("IDAT", "second") ++ png_end_chunk;
+    try expectFirstFrame(whole, try pngFirstFrame(alloc, split));
+    const second_data_end = split.len - testPngChunk("fcTL", "frame1").len - png_end_chunk.len;
+    // A read limit that cuts the second IDAT, or ends the file right after it.
+    try std.testing.expectEqual(Still.unreadable, try pngFirstFrame(alloc, split[0 .. second_data_end - 3]));
+    try std.testing.expectEqual(Still.unreadable, try pngFirstFrame(alloc, split[0..second_data_end]));
+    // The next chunk's header is enough to show that the image data ended.
+    try expectFirstFrame(whole, try pngFirstFrame(alloc, split[0 .. second_data_end + 8]));
 }
 
 test "an animated WebP becomes an extended WebP of its first frame" {

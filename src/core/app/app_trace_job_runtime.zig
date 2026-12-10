@@ -129,9 +129,11 @@ const Job = struct {
         }
         // The last step: the whole file takes its final name at once.
         self.steps.publish_fn(self.steps.context, &written) catch |err| {
-            debug_trace.logf("core", "trace job could not publish the trace err={s}", .{@errorName(err)});
             self.steps.discard_fn(self.steps.context, &written);
             self.alloc.free(written.final_path);
+            // Shutdown cancelled the job during the rename: it published nothing.
+            if (err == error.Canceled) return .cancelled;
+            debug_trace.logf("core", "trace job could not publish the trace err={s}", .{@errorName(err)});
             return .write_failed;
         };
         const path = written.final_path;
@@ -252,6 +254,8 @@ const HeldSteps = struct {
     write_fails: bool = false,
     /// When set, `write` returns shutdown's cancel, as the real write does when the job's task is cancelled first.
     write_cancels: bool = false,
+    /// When set, `publish` returns shutdown's cancel, as the rename does when the job's task is cancelled first.
+    publish_cancels: bool = false,
     copies: bool = true,
     write_calls: std.atomic.Value(u32) = .init(0),
     copy_calls: std.atomic.Value(u32) = .init(0),
@@ -318,6 +322,7 @@ const HeldSteps = struct {
 
     fn publish(context: ?*anyopaque, written: *const trace_report.WrittenTrace) anyerror!void {
         const self: *HeldSteps = @ptrCast(@alignCast(context.?));
+        if (self.publish_cancels) return error.Canceled;
         if (self.write_dir != null) try trace_report.publishTrace(written);
     }
 
@@ -429,6 +434,16 @@ test "a trace job says when the trace could not be built or written, and when th
     {
         // A write that shutdown's cancel stopped is a cancelled job, not a failed write.
         var held: HeldSteps = .{ .write_cancels = true };
+        held.letGo();
+        var state: State = .{};
+        defer state.deinit();
+        try state.start(alloc, try emptySnapshot(alloc), held.steps());
+        try testing.expectEqual(Outcome.cancelled, (try waitDone(&state)).outcome);
+        try testing.expectEqual(@as(u32, 0), held.copy_calls.load(.acquire));
+    }
+    {
+        // A rename that shutdown's cancel stopped is a cancelled job too, not a failed write.
+        var held: HeldSteps = .{ .publish_cancels = true };
         held.letGo();
         var state: State = .{};
         defer state.deinit();

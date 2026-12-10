@@ -19,7 +19,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { solidGif } from "./fixtures/image-encoding";
+import { solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { FX_BIN, fxChildEnv, REPO_ROOT } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
@@ -2304,6 +2304,191 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.sendText("/quit");
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
   }, TIMEOUT);
+
+  test("a retry after the request without its new image was refused too sends the image again and keeps it", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-retry-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    writeFileSync(join(workspace, "pixel.png"), solidPng(4, 4));
+
+    const pngsIn = (body: string) =>
+      (JSON.parse(body).prompt as Array<{ content?: unknown }>)
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+        .filter((part) => part.type === "file" && part.mediaType === "image/png").length;
+    // The provider refuses the turn's second and third requests for a reason
+    // that is not the image: with the image, and again without it.
+    const refusal = () => new Response(
+      JSON.stringify({ error: { message: "The service refused this request for now.", type: "invalid_request_error" } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    );
+    let completions = 0;
+    const answers: FakeGatewayResponse[] = [
+      fakeGatewayToolCall("read_png", "read_file", { path: "pixel.png" }),
+      refusal(),
+      refusal(),
+      fakeGatewayFinalText("RETRY_TURN_DONE"),
+      fakeGatewayFinalText("CONTINUE_TURN_DONE"),
+    ];
+    const refusingGateway = startDynamicFakeGateway(async (body) => {
+      completions += 1;
+      const next = answers.shift();
+      if (!next) return new Response("unexpected request", { status: 500 });
+      return typeof next === "function" ? await next(body) : next;
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] }] });
+    gateway = refusingGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refused-retry-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: refusingGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: refusingGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: refusingGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${refusingGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    // A prompt that names the file would attach it too; the tool reads it.
+    await session.sendText("Look at the image in this folder.");
+    await session.waitForText("The provider rejected this request", TIMEOUT);
+    expect(completions).toBe(3);
+    const requests = refusingGateway.requests.map((request) => request.body);
+    expect(requests.map(pngsIn)).toEqual([0, 1, 0]);
+
+    await session.sendKeys("Enter");
+    await session.waitForReplyAndTurnEnd("RETRY_TURN_DONE", TIMEOUT);
+    // The resend without the image was refused too, so the image was not the
+    // cause: the retry sends it again, with no note in its place.
+    const retry = refusingGateway.requests[3]!.body;
+    expect(pngsIn(retry)).toBe(1);
+    expect(retry).not.toContain("not sent: the provider refused a request that carried it.");
+
+    await session.sendText("continue");
+    await session.waitForReplyAndTurnEnd("CONTINUE_TURN_DONE", TIMEOUT);
+    const later = refusingGateway.requests[4]!.body;
+    expect(pngsIn(later)).toBe(1);
+    expect(later).not.toContain("not sent: the provider refused a request that carried it.");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("a model the person picks for a waiting subagent gets its own resend without a refused image", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-switch-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    writeFileSync(join(workspace, "pixel.png"), solidPng(4, 4));
+
+    const picked = "openai/gpt-5-mini";
+    const pngsIn = (body: string) =>
+      (JSON.parse(body).prompt as Array<{ content?: unknown }>)
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+        .filter((part) => part.type === "file" && part.mediaType === "image/png").length;
+    const refusal = () => new Response(
+      JSON.stringify({ error: { message: "The service refused this request for now.", type: "invalid_request_error" } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    );
+    // Each model refuses the child's requests that carry the image. The first
+    // model also refuses the one without it, so the child waits for the
+    // person; the model they pick answers once the image is left out.
+    let switchGateway: ReturnType<typeof startDynamicFakeGateway>;
+    const childCalls: Array<{ model: string | null; pngs: number }> = [];
+    switchGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes('"main_call_1"')) return fakeGatewayFinalText("SWITCH_MAIN_DONE");
+      if (!body.includes("SWITCH_CHILD_TASK")) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "refuser", message: "SWITCH_CHILD_TASK: look at pixel.png" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      if (!body.includes('"read_png"')) return fakeGatewayToolCall("read_png", "read_file", { path: "pixel.png" });
+      const model = switchGateway.requests.at(-1)!.headers.get("ai-language-model-id");
+      childCalls.push({ model, pngs: pngsIn(body) });
+      if (pngsIn(body) > 0 || model !== picked) return refusal();
+      return fakeGatewayFinalText("SWITCH_CHILD_DONE");
+    }, {
+      models: [
+        { id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] },
+        { id: picked, type: "language", tags: ["tool-use", "vision", "file-input"] },
+      ],
+    });
+    gateway = switchGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refused-switch-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_GATEWAY_BASE_URL: switchGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: switchGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: switchGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${switchGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ask a subagent to look at the image.");
+    const card = await session.waitForPane(
+      (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+      TIMEOUT,
+    );
+    expect(childCalls).toEqual([{ model: MODEL, pngs: 1 }, { model: MODEL, pngs: 0 }]);
+    const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      .find((match) => match?.[2].includes("Change model"));
+    if (!option) throw new Error(`no Change model option in:\n${card}`);
+    await session.sendKeys(option[1]);
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ /model"), TIMEOUT);
+    await session.sendLiteral(picked);
+    await session.sendKeys("Enter");
+    // The child either answers on the picked model, or waits on the card again.
+    await session.waitForPane(
+      (pane) => childCalls.length >= 4 || (childCalls.length === 3 && pane.includes("refuser: The provider rejected this request")),
+      TIMEOUT,
+    );
+    // The picked model refused the image too, and got its own resend without it.
+    expect(childCalls).toEqual([
+      { model: MODEL, pngs: 1 },
+      { model: MODEL, pngs: 0 },
+      { model: picked, pngs: 1 },
+      { model: picked, pngs: 0 },
+    ]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
 
   test("a gif the provider refuses breaks no later turn of the session", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-gif-")));
@@ -12127,4 +12312,62 @@ test.skipIf(!tmuxAvailable())("an answer streamed after provider-run searches re
   const scrollback = await session.captureFullScrollback();
   expect(scrollback.split("Searched the web · 3 queries").length - 1).toBe(1);
   expect(scrollback.split("PROVIDER_QUERY_0").length - 1).toBe(1);
+}, 60_000);
+
+// A reply is refused whole when any call in it breaks admission, here a
+// call whose id is not a string. A valid provider-run search after it in
+// the same reply must not end early: its row would read as done, and its
+// large result would be stored, before fx refuses the reply (FXC-3544).
+test.skipIf(!tmuxAvailable())("a provider-run search after a refused call of the same reply never ends early", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-refused-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const encoder = new TextEncoder();
+  const frame = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Refused search title");
+    return new Response(new ReadableStream({
+      async start(controller) {
+        controller.enqueue(frame({ type: "tool-call", toolCallId: 123, toolName: "exa_search", input: { query: "REFUSED_FIRST" }, providerExecuted: true }));
+        const id = "valid_second", input = { query: "VALID_SECOND_QUERY" };
+        controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
+        controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
+        controller.enqueue(frame({ type: "tool-input-end", id }));
+        controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
+        controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: "big", text: "r".repeat(70 * 1024) }] } }));
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_REFUSED_SEARCH\n" }));
+        await released;
+        controller.enqueue(frame({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } }));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 100, height: 24, isolated: true,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-provider-search", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+    },
+  });
+  try {
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("search twice");
+    await session.waitForText("HELD_AFTER_REFUSED_SEARCH", TIMEOUT);
+    expect(await session.captureFullScrollback()).not.toContain("Searched the web");
+  } finally {
+    release();
+  }
+  await session.waitForText("Request failed", TIMEOUT);
+  expect(await session.captureFullScrollback()).not.toContain("Searched the web");
+  const sessionsRoot = join(home, ".fx", "sessions", "v2");
+  const stored = existsSync(sessionsRoot)
+    ? readdirSync(sessionsRoot, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile() && entry.parentPath.endsWith("blobs"))
+    : [];
+  expect(stored.filter((entry) => readFileSync(join(entry.parentPath, entry.name), "utf8").includes("r".repeat(1024)))).toEqual([]);
 }, 60_000);

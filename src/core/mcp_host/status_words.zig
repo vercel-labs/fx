@@ -124,14 +124,14 @@ pub fn toolCount(s: Status) ?usize {
     };
 }
 
-/// Whether the activity row counts the server: its row says "connecting", in its first connect attempt since fx
+/// Whether the status line counts the server: its row says "connecting", in its first connect attempt since fx
 /// loaded its config (`Status.first_connect`). An idle server, which fx connects on demand, does not count, nor one
 /// that waits to retry, needs a login, or failed, nor an attempt after a failed one: `/mcp` shows those.
 pub fn connecting(s: Status) bool {
     return s.first_connect and wordOf(s) == .connecting;
 }
 
-/// How many of `statuses` fx is connecting now (`connecting`), for the activity row.
+/// How many of `statuses` fx is connecting now (`connecting`), for the status line.
 pub fn connectingCount(statuses: []const Status) u16 {
     var count: u16 = 0;
     for (statuses) |s| {
@@ -141,16 +141,26 @@ pub fn connectingCount(statuses: []const Status) u16 {
 }
 
 /// The status line's words for a server that waits on the person: its row words, the reason a login is needed
-/// included. Null when it waits on no one.
+/// included, or `keeps failing` for one that retries and never got ready (`Status.keeps_failing`). Null when it
+/// waits on no one.
 pub fn attention(s: Status) ?Attention {
-    if (!wordOf(s).needsPerson()) return null;
+    if (!wordOf(s).needsPerson() and !keepsFailing(s)) return null;
     return .{ .status = s };
+}
+
+/// A server whose attempts since fx loaded its config failed and never made it ready, while fx waits to try
+/// again or tries again (`Status.keeps_failing`). Its row still says `retrying` or `connecting`; only the status
+/// line says it keeps failing. A login it needs, or config's hold on it, wins.
+fn keepsFailing(s: Status) bool {
+    const word = wordOf(s);
+    return s.keeps_failing and (word == .retrying or word == .connecting);
 }
 
 pub const Attention = struct {
     status: Status,
 
     pub fn format(a: Attention, w: *Writer) Writer.Error!void {
+        if (keepsFailing(a.status)) return w.writeAll("keeps failing");
         try writeWords(w, a.status, .whole);
     }
 };
@@ -335,7 +345,7 @@ test "each status has one row, one JSON status, a login only when idle with one 
         try testing.expectEqualStrings(case.token, token(case.s));
         try testing.expectEqual(case.login, login(case.s));
         try testing.expectEqual(case.tools, toolCount(case.s));
-        // The activity row counts a server exactly when its row says "connecting", in its first attempt only.
+        // The status line counts a server exactly when its row says "connecting", in its first attempt only.
         var first = case.s;
         first.first_connect = true;
         try testing.expectEqual(std.mem.eql(u8, case.row, "connecting"), connecting(first));
@@ -444,6 +454,11 @@ test "the status line says the row words of a server that waits on the person, w
         .{ .s = with(http, .{ .signed_in = true }), .want = null },
         .{ .s = with(stdio, .{ .state = .connecting }), .want = null },
         .{ .s = with(stdio, .{ .state = .retrying }), .want = null },
+        // It retries and no attempt made it ready since fx loaded its config.
+        .{ .s = with(stdio, .{ .state = .retrying, .keeps_failing = true }), .want = "keeps failing" },
+        .{ .s = with(http, .{ .state = .retrying, .keeps_failing = true, .needs_login = true }), .want = "needs login" },
+        .{ .s = with(stdio, .{ .state = .connecting, .keeps_failing = true }), .want = "keeps failing" },
+        .{ .s = with(stdio, .{ .state = .disabled, .keeps_failing = true }), .want = null },
         .{ .s = with(stdio, .{ .state = .disabled }), .want = null },
         .{ .s = with(stdio, .{ .state = .rejected }), .want = null },
         .{ .s = with(http, .{ .state = .unsupported }), .want = null },
@@ -455,7 +470,7 @@ test "the status line says the row words of a server that waits on the person, w
     }
 }
 
-test "the status line's words for a server are its row words" {
+test "the status line's words for a server are its row words, but for one that keeps failing" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();

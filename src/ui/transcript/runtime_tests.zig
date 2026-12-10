@@ -11086,6 +11086,57 @@ test "a live switch from off to each shipped theme draws the cells a render in t
     }
 }
 
+test "a live switch between shipped themes draws the cells a render in the new theme draws, in 256 colors too" {
+    // From FXC-3660: in 256 colors shipped themes drew several slots in one
+    // escape, so after a switch inline code, links, and list markers took
+    // another slot's new color. fx's own theme as either end is left out:
+    // its slots share bytes and leave headings, quotes, and lists without
+    // a color of their own (FXC-3677, FXC-3663).
+    const alloc = std.testing.allocator;
+    const previous = shared_theme.current();
+    defer ui_render.applyTheme(previous, null);
+    const samples = [_][]const u8{
+        "## Head one two\n\ntext `code a b` and [link c d](https://example.com/x) words\n",
+        "> quote `code q` end\n\n- item `code l`\n- [x] done\n\n1. one [link e](https://example.com/y)\n",
+    };
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    for ([_]bool{ true, false }) |truecolor| {
+        var themes: std.ArrayList(shared_theme.Theme) = .empty;
+        for ([_]bool{ false, true }) |light| {
+            try themes.append(arena.allocator(), shared_theme.off(light));
+            for (shared_theme.named_themes) |named| {
+                try themes.append(arena.allocator(), try shared_theme.parse(arena.allocator(), named.bytes(light), .{ .truecolor = truecolor }));
+            }
+        }
+        // Shipped theme files keep the builtin's name, so a pair is told
+        // apart by its place in the list.
+        for (themes.items, 0..) |from, from_index| {
+            for (themes.items, 0..) |to, to_index| {
+                if (from_index == to_index) continue;
+                for (samples) |markdown| {
+                    errdefer std.debug.print("truecolor={} theme {d} -> {d}\n", .{ truecolor, from_index, to_index });
+                    var switched = try gridAfterLiveSwitch(alloc, from, to, markdown);
+                    defer switched.deinit();
+                    var drawn = try gridAfterLiveSwitch(alloc, to, to, markdown);
+                    defer drawn.deinit();
+                    var row: u16 = 1;
+                    while (row <= 12) : (row += 1) {
+                        var col: u16 = 1;
+                        while (col <= 48) : (col += 1) {
+                            const got = switched.cellAt(row, col).?;
+                            const want = drawn.cellAt(row, col).?;
+                            errdefer std.debug.print("row {d} col {d} '{u}': {any}, want '{u}' {any}\n", .{ row, col, got.codepoint, got.style, want.codepoint, want.style });
+                            try std.testing.expectEqual(want.codepoint, got.codepoint);
+                            try std.testing.expect(got.style.eql(want.style));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn checkThemeRetintAllocationFailures(alloc: Allocator) !void {
     var runtime = TranscriptRuntime{
         .layout = transcriptTestLayout(48, 12, 8),

@@ -6916,22 +6916,29 @@ fn shouldRetryWithFewerImages(
         failure.kind == .request_too_large;
 }
 
+/// What decides whether a refused request goes again without its new images.
+const UntriedImagesResend = struct {
+    untried_images: usize,
+    /// This step already sent this model's request again without them.
+    already_resent: bool = false,
+    /// The refusal says the account is out of credits or quota.
+    out_of_credits: bool = false,
+    /// The refused request reached no model.
+    replay_safe: bool = true,
+    cancelled: bool = false,
+};
+
 /// Whether a refused request goes again once without the images its model
 /// has not taken before (`request_image_budget.ImageRefusals`). A refusal of
-/// the request's length, of the account, or for a used-up limit has its own
-/// handling, and a step resends this way once.
-fn shouldResendWithoutUntriedImages(
-    failure: agent_stream_provider.Failure,
-    untried_images: usize,
-    already_resent: bool,
-    replay_safe: bool,
-    cancelled: bool,
-) bool {
+/// the request's length, of the account, or for used-up credits or limits
+/// has its own handling, and a step resends this way once for each model.
+fn shouldResendWithoutUntriedImages(failure: agent_stream_provider.Failure, resend: UntriedImagesResend) bool {
     const refused = failure.kind == .invalid_request or failure.kind == .provider_error;
-    return !cancelled and
-        !already_resent and
-        replay_safe and
-        untried_images > 0 and
+    return !resend.cancelled and
+        !resend.already_resent and
+        !resend.out_of_credits and
+        resend.replay_safe and
+        resend.untried_images > 0 and
         refused and
         !failure.daily_limit and
         !failure.needs_account_change and
@@ -6940,19 +6947,20 @@ fn shouldResendWithoutUntriedImages(
 
 test "a refused request with new images goes again once without them" {
     const refusal: agent_stream_provider.Failure = .{ .kind = .invalid_request, .detail = @constCast("An image has more than one frame: animated images are not accepted. Send a single still image.") };
-    try std.testing.expect(shouldResendWithoutUntriedImages(refusal, 1, false, true, false));
-    try std.testing.expect(shouldResendWithoutUntriedImages(.{ .kind = .provider_error }, 2, false, true, false));
-    // Once per step, only with new images, and never after a cancel or a send that may have reached the model.
-    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, 1, true, true, false));
-    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, 0, false, true, false));
-    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, 1, false, false, false));
-    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, 1, false, true, true));
+    try std.testing.expect(shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1 }));
+    try std.testing.expect(shouldResendWithoutUntriedImages(.{ .kind = .provider_error }, .{ .untried_images = 2 }));
+    // Once per step and model, only with new images, and never after a cancel or a send that may have reached the model.
+    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .already_resent = true }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 0 }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .replay_safe = false }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .cancelled = true }));
     // Refusals with their own handling.
-    try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .detail = @constCast("prompt is too long: 1077372 tokens > 1000000 maximum") }, 1, false, true, false));
-    try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .needs_account_change = true }, 1, false, true, false));
-    try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .daily_limit = true }, 1, false, true, false));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .out_of_credits = true }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .detail = @constCast("prompt is too long: 1077372 tokens > 1000000 maximum") }, .{ .untried_images = 1 }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .needs_account_change = true }, .{ .untried_images = 1 }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .daily_limit = true }, .{ .untried_images = 1 }));
     for ([_]agent_stream_provider.FailureKind{ .unauthorized, .forbidden, .request_too_large, .rate_limited, .quota_exhausted, .server_error, .bad_gateway, .unavailable, .gateway_timeout }) |kind| {
-        try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = kind }, 1, false, true, false));
+        try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = kind }, .{ .untried_images = 1 }));
     }
 }
 
@@ -10991,7 +10999,10 @@ fn processQueuedPromptLoop(
         // without them, and a success keeps them out of the conversation.
         // Allocated in `arena`.
         var images_refused_in_step: []const u64 = &.{};
-        var image_refusal_resent = false;
+        // The model this step's resend without refused images went to. Each
+        // model gets its own, since another model has refused none of its
+        // images, however the step came to it. Allocated in `arena`.
+        var image_refusal_resent_for: ?[]const u8 = null;
         var recovery_has_unexecuted_tool_start = false;
         var successful_recovery_strategy: ?resend_strategy.Strategy = null;
         step_scope.recovery_has_unexecuted_tool_start = &recovery_has_unexecuted_tool_start;
@@ -12547,16 +12558,26 @@ fn processQueuedPromptLoop(
             // before, each replaced by a note; when that request succeeds,
             // they stay out of the conversation (`ImageRefusals`).
             if (response_failure) |failure| {
+                // The request without them failed too, for a reason fx does
+                // not wait out, so they were not shown to be the cause: the
+                // next send carries them again, and none is kept out.
+                if (images_refused_in_step.len > 0) {
+                    debug_trace.eventf("images", "refused_images_not_the_cause", step_ctx, "images={d} status={d}", .{
+                        images_refused_in_step.len,
+                        @backingInt(failureStatus(failure)),
+                    });
+                    images_refused_in_step = &.{};
+                }
                 const untried = try agent.image_refusals.untried(overlay_arena, gateway_model, try request_image_budget.imageKeys(overlay_arena, request_data.messages));
-                if (shouldResendWithoutUntriedImages(
-                    failure,
-                    untried.len,
-                    image_refusal_resent,
-                    attemptReplaySafe(&stream_ctx),
-                    config.cancel_flag.load(.seq_cst),
-                )) {
+                if (shouldResendWithoutUntriedImages(failure, .{
+                    .untried_images = untried.len,
+                    .already_resent = if (image_refusal_resent_for) |model| std.mem.eql(u8, model, gateway_model) else false,
+                    .out_of_credits = gateway_error_format.namesOutOfCredits(overlay_arena, failure.detail orelse ""),
+                    .replay_safe = attemptReplaySafe(&stream_ctx),
+                    .cancelled = config.cancel_flag.load(.seq_cst),
+                })) {
                     images_refused_in_step = try std.mem.concat(arena, u64, &.{ images_refused_in_step, untried });
-                    image_refusal_resent = true;
+                    image_refusal_resent_for = try arena.dupe(u8, gateway_model);
                     debug_trace.eventf("images", "refused_request_resent_without_images", step_ctx, "model={s} images={d} status={d}", .{
                         gateway_model,
                         untried.len,
