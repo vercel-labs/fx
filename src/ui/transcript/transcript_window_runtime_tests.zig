@@ -1071,6 +1071,58 @@ test "transcript window: when the held entries fill the newest page, the joined 
     try std.testing.expectEqual(@as(?u32, 1), runtime.transcript_archive_request);
 }
 
+/// A Ctrl+O open on held entries `held`, whose joined cycle of `older`
+/// entries was trimmed while it was closed, with a page above asking for the
+/// whole cycle again at `land_index`.
+fn trimmedCycleReload(alloc: Allocator, runtime: *TranscriptRuntime, held: usize, older: usize, land_index: usize) !void {
+    try runtime.enableTranscriptWindow(alloc, true);
+    var buf: [32]u8 = undefined;
+    for (0..held) |index| {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&buf, "held {d}\n", .{index}), .tool_status);
+    }
+    runtime.transcript_archive_available = true;
+    try runtime.installTranscriptArchive(alloc, 1, false, try numberedCycle(alloc, older), false);
+    try std.testing.expect(runtime.transcript_archive.?.trimmed > land_index);
+    _ = runtime.requestFullTranscriptOpen();
+    runtime.moveToFullTranscriptPage(.{ .entry_index = land_index }, .last);
+    try std.testing.expectEqual(@as(?u32, 1), runtime.transcript_archive_request);
+    try std.testing.expectEqual(@as(?usize, land_index), runtime.transcript_archive_land_index);
+}
+
+test "transcript window: a trimmed joined cycle whose whole read fails is not asked for again on every frame" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |damaged| {
+        var runtime = testRuntime(alloc);
+        defer runtime.deinit(alloc);
+        try trimmedCycleReload(alloc, &runtime, 5, 300, 28);
+        if (damaged) runtime.damageTranscriptArchive() else runtime.failTranscriptArchive();
+        try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
+        // The page shows what is held, and the next frame asks for nothing.
+        const shown = try pageTexts(alloc, &runtime, runtime.full_transcript_page_anchor);
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.endsWith(u8, shown, "held 4\n"));
+        try runtime.prewarmFullTranscriptPage(null, null);
+        try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
+    }
+}
+
+test "transcript window: a trimmed joined cycle that reloads shorter past a damaged line lands inside it" {
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 0, 3 }) |reloaded| {
+        var runtime = testRuntime(alloc);
+        defer runtime.deinit(alloc);
+        try trimmedCycleReload(alloc, &runtime, 5, 300, 28);
+        // A damaged line ends the read early: far fewer entries than the
+        // page asked to land on.
+        try runtime.installTranscriptArchive(alloc, 1, false, try numberedCycle(alloc, reloaded), true);
+        try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
+        try std.testing.expect(runtime.transcript_archive_damaged);
+        const shown = try pageTexts(alloc, &runtime, runtime.full_transcript_page_anchor);
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.endsWith(u8, shown, "held 4\n"));
+    }
+}
+
 test "transcript window: a joined cycle that cannot keep a clean newest page goes, and is not read again until it changes" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime(alloc);

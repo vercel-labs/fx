@@ -7258,6 +7258,45 @@ test "a footer surface closed after transcript growth leaves the composer on the
     }
 }
 
+test "the MCP status line that counts the servers fx connects goes from a full screen and leaves the composer on the bottom row" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 20, 4);
+    defer h.deinit();
+
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.shell.writeTranscript(alloc, &h.metrics, "line 01\nline 02\nline 03\nline 04\nline 05\nline 06\nline 07\nline 08\n" ++
+        "line 09\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n", true);
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try expectFooterBottomRow(&h, 20);
+
+    // The launch's count, then a server that keeps failing, then nothing: the
+    // hint row says each, and the footer keeps its rows. Before, an activity
+    // row above the composer said the count, and its removal left the footer
+    // two rows up with blank rows under it.
+    for ([_][]const u8{ "MCP: connecting 1", "broken keeps failing · /mcp", "" }) |status| {
+        var ctx = defaultFooterContext(&input);
+        ctx.transcript_depth = h.shell.transcriptPresentationDepth();
+        ctx.mcp_status = status;
+        h.frame_redraw = true;
+        try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
+        try h.flush();
+        if (status.len > 0) try expectGridContains(&h, status);
+        try expectFooterBottomRow(&h, 20);
+        const footer_top = h.shell.committed_frame_layout.footer_area.top;
+        try std.testing.expectEqual(h.shell.last_visible_transcript_last_row + 1, footer_top);
+        try expectRowPrefix(&h, footer_top - 1, "line 20");
+        for ([_][]const u8{ "line 16", "line 17", "line 18", "line 19", "line 20" }) |needle| {
+            try expectGridRowCount(&h, needle, 1);
+        }
+    }
+}
+
 /// The presentation states the committed anchor keeps.
 fn keptPresentationStates(h: *Harness) usize {
     return switch (h.shell.transcript_commit_state) {
