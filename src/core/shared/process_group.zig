@@ -60,6 +60,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
+const input_loop_guard = @import("input_loop_guard.zig");
 const io_mod = @import("io.zig");
 const close_latch = @import("close_latch.zig");
 const child_wait = @import("child_wait.zig");
@@ -79,6 +80,7 @@ pub const Options = struct {
 /// Like `std.process.run`: the caller owns the result's `stdout` and `stderr`.
 /// Fails with `error.Canceled`, and starts no child, once fx is ending.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.RunError!std.process.RunResult {
+    input_loop_guard.noteBlockingWork("process_run");
     const deadline = options.timeout.toDeadline(io);
     try enter(io);
     defer leave(io);
@@ -216,6 +218,7 @@ pub const SpawnError = std.process.SpawnError || error{
 /// after the save, or once a signal's stop began, is stopped at once; its
 /// caller reaps it as any other.
 pub fn spawn(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError!Spawned {
+    input_loop_guard.noteBlockingWork("process_spawn");
     return if (comptime can_start) spawnListed(io, options, how) else error.OperationUnsupported;
 }
 
@@ -326,6 +329,7 @@ pub const Outlives = enum {
 /// to its pid, and a reaped pid can belong to another process by then, while
 /// an unreaped zombie keeps its pid.
 pub fn spawnOutliving(io: std.Io, options: std.process.SpawnOptions, why: Outlives) std.process.SpawnError!std.process.Child {
+    input_loop_guard.noteBlockingWork("process_spawn_outliving");
     try takeStart();
     defer endStart();
     debug_trace.logf("process_group", "start kind=outliving reason={s}", .{@tagName(why)});
@@ -401,6 +405,7 @@ pub fn outlivingForTest(out: *[max_outliving]std.posix.pid_t) []std.posix.pid_t 
 /// same process group, same pipes, same limits. The caller owns the
 /// result's `stdout` and `stderr`.
 pub fn runChild(gpa: std.mem.Allocator, io: std.Io, options: std.process.RunOptions) (std.process.RunError || error{TooManyChildren})!std.process.RunResult {
+    input_loop_guard.noteBlockingWork("process_run_child");
     const spawned = try spawn(io, .{
         .exe = options.exe,
         .argv = options.argv,

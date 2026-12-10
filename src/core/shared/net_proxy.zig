@@ -21,6 +21,7 @@ const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const signal_storm = @import("testing_signal_storm.zig");
 const debug_trace = @import("debug_trace.zig");
+const input_loop_guard = @import("input_loop_guard.zig");
 const tls_roots = @import("tls_roots.zig");
 const net_connect = @import("net_connect.zig");
 const poll_once = @import("poll_once.zig");
@@ -364,6 +365,7 @@ pub fn open(
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
 ) OpenError!std.http.Client.Request {
+    input_loop_guard.noteBlockingWork("request_open");
     close_latch.holdWhileClosing("request");
     if (options.connection != null) return ipv6_loopback.request(client, method, uri, options);
     const protocol = Protocol.fromUri(uri) orelse return ipv6_loopback.request(client, method, uri, options);
