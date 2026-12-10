@@ -529,6 +529,7 @@ test {
     _ = @import("core/shared/input_loop_guard.zig");
     _ = @import("core/shared/io.zig");
     _ = @import("core/shared/ipv6_loopback.zig");
+    _ = @import("core/shared/job_stop.zig");
     _ = @import("core/shared/json_comparison.zig");
     _ = @import("core/shared/json_decode.zig");
     _ = @import("core/shared/json_depth.zig");
