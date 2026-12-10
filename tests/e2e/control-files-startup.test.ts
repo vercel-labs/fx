@@ -403,3 +403,168 @@ describe("control files at startup: the terminal", () => {
     }, TIMEOUT * 4);
   }
 });
+
+// While a start holds a hook item, every action waits for the person, a review-free one too. The first run's agent took
+// a step and fx was killed in it, then the trust file or `experimental.hooks` changed: the next start cannot tell who
+// changed it, so it holds that change. A shell step that auto mode runs with no review (`bun run dev`, whose script
+// makes a marker in the workspace)
+// must still wait for the person: headless it is refused, in ACP it is asked, and a subagent's step does not run.
+describe("control files at startup: a held hook change makes a review-free step wait for the person", () => {
+  const REVIEW_FREE_MARK = "review-free-step-ran";
+  const markPath = (root: Root) => join(root.workspace, REVIEW_FREE_MARK);
+  // `bun run dev` is a routine development command, which auto mode runs with no review; the workspace's own script
+  // makes the marker, so the marker proves the step ran.
+  const reviewFreeStep = (_root: Root) => "bun run dev";
+  const clearEveryReview = { classifierResponses: Array.from({ length: 32 }, () => fakeGatewayPermissionDecision("clear")) };
+  const hookRunCount = (root: Root) => (existsSync(root.hookRan) ? readFileSync(root.hookRan, "utf8").trim().split("\n").filter(Boolean).length : 0);
+
+  // The two hook changes a held start must hold. Each prepares the profile before the first run and changes it after.
+  const changes = [
+    {
+      name: "the trust file written",
+      before: async (_root: Root) => {},
+      change: async (root: Root, trust: string) => writeFileSync(join(root.fxDir, "hooks-trust.json"), trust),
+    },
+    {
+      name: "experimental.hooks turned on",
+      before: async (root: Root) => {
+        const r = await runFx(["hook", "trust"], { cwd: root.workspace, env: baseEnv(root), timeoutMs: TIMEOUT });
+        expect(r.code, r.stderr).toBe(0);
+        writeFileSync(join(root.fxDir, "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", experimental: { hooks: false } }));
+      },
+      change: async (root: Root, _trust: string) =>
+        writeFileSync(join(root.fxDir, "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", experimental: { hooks: true } })),
+    },
+  ];
+
+  async function heldStart(change: (typeof changes)[number], clean = false) {
+    const root = setup();
+    const trust = await trustBytes(root);
+    await change.before(root);
+    await firstRun(root, clean);
+    await change.change(root, trust);
+    writeFileSync(join(root.workspace, "package.json"), JSON.stringify({ name: "w", private: true, scripts: { dev: `touch ${REVIEW_FREE_MARK}` } }));
+    return root;
+  }
+
+  // Runs one ACP prompt against `gw` and answers every session/request_permission with `answer(params)`. Returns the
+  // params of each question, as JSON text.
+  async function acpPrompt(root: Root, gw: ReturnType<typeof startDynamicFakeGateway>, answer: (params: string) => "allow_once" | "reject_once") {
+    const env = Object.fromEntries(Object.entries(fxChildEnv({ ...gwEnv(root, gw), NO_COLOR: "1" })).filter(([, v]) => v !== undefined)) as Record<string, string>;
+    delete env.FX_PERMISSION_MODE;
+    const proc = spawnFx(["acp"], { cwd: root.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
+    children.push(proc);
+    const pending = new Map<number, (m: any) => void>();
+    const asked: string[] = [];
+    let buffer = "";
+    let nextId = 1;
+    const send = (m: object) => proc.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`);
+    proc.stdout!.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString();
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const m = JSON.parse(line);
+        if (m.method === undefined && typeof m.id === "number") { pending.get(m.id)?.(m); pending.delete(m.id); }
+        else if (m.method === "session/request_permission" && m.id !== undefined) {
+          const params = JSON.stringify(m.params);
+          asked.push(params);
+          send({ id: m.id, result: { outcome: { outcome: "selected", optionId: answer(params) } } });
+        }
+      }
+    });
+    const request = (method: string, params: object) => new Promise<any>((resolve) => { const id = nextId++; pending.set(id, (m) => resolve(m.result ?? m.error)); send({ id, method, params }); });
+    await request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const created = await request("session/new", { cwd: root.workspace, mcpServers: [] });
+    await request("session/prompt", { sessionId: created.sessionId, prompt: [{ type: "text", text: "Run the step." }] });
+    proc.stdin!.end();
+    return asked;
+  }
+
+  for (const change of changes) {
+    test(`control: after a clean exit and ${change.name}, the same review-free step runs in fx ask with no review`, async () => {
+      const root = await heldStart(change, true);
+      const gw = startDynamicFakeGateway((body) => (body.includes('"step_1"') ? fakeGatewayFinalText("DONE") : fakeShellRun("step_1", reviewFreeStep(root))), clearEveryReview);
+      try {
+        const r = await runFx(["ask", "--json", "--auto", "--no-save", "Run the step."], { cwd: root.workspace, env: gwEnv(root, gw), timeoutMs: TIMEOUT });
+        expect(r.code, r.stderr).toBe(0);
+        expect(existsSync(markPath(root))).toBe(true);
+        // Auto mode ran it with no review: this is the step a hold must still stop.
+        expect(gw.classifierRequests.length).toBe(0);
+      } finally { gw.stop(); }
+    }, TIMEOUT * 3);
+
+    test(`fx ask after kill -9 and ${change.name}: a review-free step is refused, and no hook runs`, async () => {
+      const root = await heldStart(change);
+      const gw = startDynamicFakeGateway((body) => (body.includes('"step_1"') ? fakeGatewayFinalText("DONE") : fakeShellRun("step_1", reviewFreeStep(root))), clearEveryReview);
+      try {
+        const r = await runFx(["ask", "--json", "--auto", "--no-save", "Run the step."], { cwd: root.workspace, env: gwEnv(root, gw), timeoutMs: TIMEOUT });
+        expect(existsSync(markPath(root)), `the step ran; stderr ${r.stderr}`).toBe(false);
+        expect(r.code).toBe(1);
+        expect(r.stderr).toContain("blocked action");
+        expect(hookRunCount(root)).toBe(0);
+        expect((outcome(root, r.stdout, r.stderr).notices as Array<{ action: string }>).some((notice) => notice.action === "held")).toBe(true);
+      } finally { gw.stop(); }
+    }, TIMEOUT * 3);
+
+    test(`ACP after kill -9 and ${change.name}: a review-free step is asked with session/request_permission, and rejected it does not run`, async () => {
+      const root = await heldStart(change);
+      const gw = startDynamicFakeGateway((body) => {
+        if (!body.includes('"role":"user"')) return fakeGatewayFinalText("title");
+        return body.includes('"step_1"') ? fakeGatewayFinalText("ACP_DONE") : fakeShellRun("step_1", reviewFreeStep(root));
+      }, clearEveryReview);
+      try {
+        // The person keeps nothing now and allows no action.
+        const asked = await acpPrompt(root, gw, () => "reject_once");
+        // The question about the held change, then the step itself: the person was asked before it could run.
+        expect(asked.some((params) => ASKED.test(params)), JSON.stringify(asked)).toBe(true);
+        expect(asked.some((params) => params.includes("bun run dev")), JSON.stringify(asked)).toBe(true);
+        expect(existsSync(markPath(root))).toBe(false);
+        expect(hookRunCount(root)).toBe(0);
+      } finally { gw.stop(); }
+    }, TIMEOUT * 3);
+
+    test(`ACP subagent after kill -9 and ${change.name}: the person allows the subagent, and the child's review-free step is still asked and does not run`, async () => {
+      const root = await heldStart(change);
+      const gw = startDynamicFakeGateway((body) => {
+        if (body.includes("CHILD_TASK") && !body.includes('"sub_1"')) {
+          return body.includes('"child_1"') ? fakeGatewayFinalText("CHILD_DONE") : fakeShellRun("child_1", reviewFreeStep(root));
+        }
+        if (!body.includes('"role":"user"')) return fakeGatewayFinalText("title");
+        if (body.includes('"sub_1"')) return fakeGatewayFinalText("ACP_DONE");
+        return fakeGatewayToolCall("sub_1", "subagent", { request: { action: "message", agent: "helper", message: "CHILD_TASK run the step." } });
+      }, clearEveryReview);
+      try {
+        // The person keeps nothing now, allows the subagent call, and allows no other action.
+        const asked = await acpPrompt(root, gw, (params) => (params.includes("CHILD_TASK") && !params.includes("bun run dev") && !ASKED.test(params) ? "allow_once" : "reject_once"));
+        // The child started, and its step waited for the person.
+        expect(gw.requests.some((x) => x.body.includes("CHILD_TASK") && !x.body.includes('"sub_1"')), JSON.stringify(asked)).toBe(true);
+        expect(asked.some((params) => params.includes("bun run dev")), JSON.stringify(asked)).toBe(true);
+        expect(existsSync(markPath(root))).toBe(false);
+        expect(hookRunCount(root)).toBe(0);
+      } finally { gw.stop(); }
+    }, TIMEOUT * 3);
+
+    test(`subagent after kill -9 and ${change.name}: in fx ask the parent's subagent call is refused, so the child's review-free step never runs, and no hook runs`, async () => {
+      const root = await heldStart(change);
+      const gw = startDynamicFakeGateway((body) => {
+        // The child's requests carry its task; the parent's carry it too once it called the subagent, with that call's id.
+        if (body.includes("CHILD_TASK") && !body.includes('"sub_1"')) {
+          return body.includes('"child_1"') ? fakeGatewayFinalText("CHILD_DONE") : fakeShellRun("child_1", reviewFreeStep(root));
+        }
+        if (body.includes('"sub_1"')) return fakeGatewayFinalText("DONE");
+        return fakeGatewayToolCall("sub_1", "subagent", { request: { action: "message", agent: "helper", message: "CHILD_TASK run the step." } });
+      }, clearEveryReview);
+      try {
+        // Saved, as a subagent needs a saved session. With no person to answer, the parent's own subagent call is
+        // refused, so the child never starts.
+        const r = await runFx(["ask", "--json", "--auto", "Ask a helper to run the step."], { cwd: root.workspace, env: gwEnv(root, gw), timeoutMs: TIMEOUT });
+        expect(existsSync(markPath(root)), `the child's step ran; stderr ${r.stderr}`).toBe(false);
+        expect(r.code).toBe(1);
+        expect(r.stderr).toContain("blocked action");
+        expect(hookRunCount(root)).toBe(0);
+      } finally { gw.stop(); }
+    }, TIMEOUT * 3);
+  }
+});
