@@ -4,8 +4,11 @@ name: Dev Release
 # waits for (the dev gate), and publish the commit to the dev channel when
 # they pass. The rest of CI, such as the durable-session model check and the
 # TLA+ models, still runs on every push to main, but a dev build does not wait
-# for it. A manual dispatch runs the gate and the builds on its own branch and
-# never publishes.
+# for it. When the gate fails on main's head, the run builds and publishes
+# main's newest commit whose CI push run passed every job instead, if it is
+# newer than the commit the channel names (scripts/green_main.py). The run
+# still fails, so the gate's failure stays visible. A manual dispatch runs the
+# gate and the builds on its own branch and never publishes.
 on:
   schedule:
     # GitHub can start a scheduled run some minutes late, and late more often
@@ -66,9 +69,61 @@ jobs:
     with:
       dev_gate: true
 
+  # Picks the commit that build, web, and publish use: main's head when its
+  # gate passed, or else main's newest green commit. It runs after a failed
+  # gate too, so success() cannot guard the jobs after it; each checks the
+  # results it needs by name.
+  select:
+    name: Select the commit to build
+    needs: [plan, gate]
+    if: ${{ !cancelled() && needs.plan.outputs.needed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      needed: ${{ steps.pick.outputs.needed }}
+      sha: ${{ steps.pick.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The pick walks main's first-parent history.
+          fetch-depth: 0
+
+      - name: Read the commit dev.json names
+        id: channel
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          CHANNEL_SHA=""
+          # A manual dispatch never publishes, so it builds its pick whatever
+          # the channel names.
+          if [ "$EVENT_NAME" = schedule ]; then
+            CHANNEL_SHA=$(curl -fsS --max-time 30 https://releases.fx.sh/dev.json | jq -r '.commit // empty') || CHANNEL_SHA=""
+          fi
+          echo "dev.json names ${CHANNEL_SHA:-no readable commit}."
+          echo "sha=${CHANNEL_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Pick the commit to build
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          GATE_RESULT: ${{ needs.gate.result }}
+          HEAD_SHA: ${{ github.sha }}
+          CHANNEL_SHA: ${{ steps.channel.outputs.sha }}
+        run: >-
+          python3 -m scripts.green_main pick
+          --repo "$REPO"
+          --gate-result "$GATE_RESULT"
+          --head "$HEAD_SHA"
+          --channel "$CHANNEL_SHA"
+
   build:
-    needs: plan
-    if: needs.plan.outputs.needed == 'true'
+    needs: select
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.needed == 'true' }}
     name: Build ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -87,6 +142,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.select.outputs.sha }}
           # The build number counts main's history (build.zig readBuildNumber).
           fetch-depth: 0
 
@@ -117,13 +173,15 @@ jobs:
             fx-${{ matrix.name }}.tar.gz.sha256
 
   web:
-    needs: plan
-    if: needs.plan.outputs.needed == 'true'
+    needs: select
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.needed == 'true' }}
     name: Build web artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select.outputs.sha }}
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
@@ -163,8 +221,11 @@ jobs:
             fx-term.wasm.sha256
 
   publish:
-    needs: [gate, build, web]
-    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    needs: [select, build, web]
+    if: ${{ !cancelled() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && needs.select.outputs.needed == 'true' && needs.build.result == 'success' && needs.web.result == 'success' }}
+    # The channel step of a later run reads the published commit from this
+    # name, since the commit can differ from the run's own.
+    name: publish ${{ needs.select.outputs.sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Gates for different commits can end in any order, so publishes go one at
@@ -180,10 +241,12 @@ jobs:
       actions: read
       contents: read
     env:
-      RELEASE_SHA: ${{ github.sha }}
+      RELEASE_SHA: ${{ needs.select.outputs.sha }}
       BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
       FX_WEB_DEPLOY_HOOK_URL: ${{ secrets.FX_WEB_DEPLOY_HOOK_URL }}
     steps:
+      # The scripts come from this workflow's commit, and the version from
+      # the commit it publishes.
       - uses: actions/checkout@v4
         with:
           # The forward-only rule compares this commit with the one the
@@ -257,7 +320,9 @@ jobs:
       # releases.fx.sh has served dev.json more than 5 minutes past its
       # 60-second cache age, so the commit the channel names comes from this
       # workflow's own runs: the newest publish, in any attempt, that pointed
-      # the channel at its commit. A scheduled run builds its own github.sha.
+      # the channel at its commit. A publish job named "publish <commit>"
+      # published that commit; one named "publish", from before the name
+      # carried it, published its run's own commit.
       # When GitHub cannot answer, the channel is left empty, so only main's
       # newest commit may replace it. dev.json is read only when the runs show
       # no such publish.
@@ -284,11 +349,23 @@ jobs:
             # gh reads nothing from the loop's input, and a job that has not
             # started has no steps; a missing time would print "null", which
             # sorts after every timestamp.
-            pointed_at=$(timeout 60 gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=all&per_page=100" --jq '.jobs[] | select(.name == "publish") | .steps[]? | select(.name == "Point dev channel at this commit" and .conclusion == "success" and .completed_at != null) | .completed_at' < /dev/null | sort | tail -n 1) ||
+            pointed=$(timeout 60 gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=all&per_page=100" --jq '.jobs[] | select(.name == "publish" or (.name | startswith("publish "))) | .name as $job | .steps[]? | select(.name == "Point dev channel at this commit" and .conclusion == "success" and .completed_at != null) | "\(.completed_at) \($job)"' < /dev/null | sort | tail -n 1) ||
               unknown "could not read the jobs of run ${id}"
-            if [ -n "$pointed_at" ] && [[ "$pointed_at" > "$latest" ]]; then
+            if [ -z "$pointed" ]; then
+              continue
+            fi
+            pointed_at=${pointed%% *}
+            job=${pointed#* }
+            published_sha=$sha
+            if [ "$job" != publish ]; then
+              published_sha=${job#publish }
+            fi
+            if ! [[ "$published_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              unknown "run ${id} published a commit its job does not name: ${job}"
+            fi
+            if [[ "$pointed_at" > "$latest" ]]; then
               latest=$pointed_at
-              channel_sha=$sha
+              channel_sha=$published_sha
             fi
           done <<< "$runs"
           if [ -z "$channel_sha" ]; then
@@ -315,7 +392,7 @@ jobs:
         if: steps.forward.outputs.move == 'true'
         run: |
           set -euo pipefail
-          VERSION=$(grep 'pub const version' src/version.zig | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          VERSION=$(git show "${RELEASE_SHA}:src/version.zig" | grep 'pub const version' | head -1 | sed 's/.*"\(.*\)".*/\1/')
           # The same number the binary carries (build.zig readBuildNumber).
           # fx installs a dev build only when this number is higher.
           BUILD=$(git rev-list --count --first-parent "$RELEASE_SHA")

@@ -17,6 +17,9 @@ DEV_RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
 CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 PLAN_STEP = "Decide whether this commit needs a dev build"
 CHANNEL_STEP = "Find the commit the dev channel names"
+SELECT_CHANNEL_STEP = "Read the commit dev.json names"
+PICK_STEP = "Pick the commit to build"
+SELECTED_SHA = "${{ needs.select.outputs.sha }}"
 RUNS_PATH = "repos/vercel-labs/fx/actions/workflows/dev-release.yml/runs?event=schedule&per_page=30"
 THIS_RUN = "900"
 BUILD_SHA = "1111111111111111111111111111111111111111"
@@ -223,13 +226,39 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertTrue(has_line(job_key(gate, "with"), "dev_gate: true"))
         self.assertEqual(needs(gate), {"plan"})
 
-    def test_publish_waits_for_the_gate_and_runs_only_from_the_schedule_on_main(self) -> None:
+    def test_publish_waits_for_the_pick_and_runs_only_from_the_schedule_on_main(self) -> None:
         publish = self.jobs["publish"]
-        self.assertEqual(needs(publish), {"gate", "build", "web"})
+        self.assertEqual(needs(publish), {"select", "build", "web"})
         condition = job_key(publish, "if")
         self.assertIn("github.event_name == 'schedule'", condition)
         self.assertIn("github.ref == 'refs/heads/main'", condition)
+        self.assertIn("needs.select.outputs.needed == 'true'", condition)
+        self.assertIn("needs.build.result == 'success'", condition)
+        self.assertIn("needs.web.result == 'success'", condition)
         self.assertNotIn("||", condition)
+        self.assertNotIn("always()", condition)
+
+    def test_the_pick_waits_for_the_gate_and_runs_after_a_failed_one(self) -> None:
+        select = self.jobs["select"]
+        self.assertEqual(needs(select), {"plan", "gate"})
+        condition = job_key(select, "if")
+        self.assertIn("!cancelled()", condition)
+        self.assertIn("needs.plan.outputs.needed == 'true'", condition)
+        self.assertNotIn("always()", condition)
+        self.assertTrue(has_line(select, "GATE_RESULT: ${{ needs.gate.result }}"))
+        self.assertTrue(has_line(select, "HEAD_SHA: ${{ github.sha }}"))
+        self.assertIn("python3 -m scripts.green_main pick", select)
+        self.assertTrue(has_line(job_key(select, "permissions"), "actions: read"))
+        self.assertIn("fetch-depth: 0", select)
+
+    def test_build_web_and_publish_wait_for_a_successful_pick(self) -> None:
+        # The pick runs after a failed gate, so success() would let nothing
+        # after it run; each job names the result it needs instead.
+        for name in ("build", "web"):
+            condition = job_key(self.jobs[name], "if")
+            self.assertIn("!cancelled()", condition, name)
+            self.assertIn("needs.select.result == 'success'", condition, name)
+            self.assertIn("needs.select.outputs.needed == 'true'", condition, name)
 
     def test_publishes_go_one_at_a_time(self) -> None:
         publish = self.jobs["publish"]
@@ -241,11 +270,19 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertTrue(has_line(concurrency, "queue: max"))
         self.assertNotIn("github.sha", concurrency)
 
-    def test_publish_builds_and_names_the_commit_the_gate_tested(self) -> None:
+    def test_build_web_and_publish_use_the_picked_commit(self) -> None:
         publish = self.jobs["publish"]
-        self.assertTrue(has_line(publish, "RELEASE_SHA: ${{ github.sha }}"))
-        for name in ("build", "web", "publish"):
-            self.assertNotRegex(self.jobs[name], r"ref: \$\{\{ (?!github\.sha)", name)
+        self.assertTrue(has_line(publish, f"RELEASE_SHA: {SELECTED_SHA}"))
+        self.assertEqual(job_key(publish, "name"), f"publish {SELECTED_SHA}")
+        for name in ("build", "web"):
+            self.assertTrue(has_line(self.jobs[name], f"ref: {SELECTED_SHA}"), name)
+            self.assertEqual(self.jobs[name].count("ref:"), 1, name)
+        # The publish job runs this workflow's own scripts and reads the
+        # version and the build number from the picked commit.
+        self.assertNotIn("ref:", publish)
+        point = step_script(publish, "Point dev channel at this commit")
+        self.assertIn('git show "${RELEASE_SHA}:src/version.zig"', point)
+        self.assertIn('git rev-list --count --first-parent "$RELEASE_SHA"', point)
 
     def test_publish_reads_the_channel_from_this_workflows_history(self) -> None:
         # releases.fx.sh served dev.json 335 s past its 60 s cache age, so the
@@ -279,10 +316,12 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertIsNotNone(download)
         self.assertTrue(has_line(download.group(1), "pattern: dev-*"))
 
-    def test_build_and_web_skip_when_the_plan_says_no(self) -> None:
-        for name in ("gate", "build", "web"):
+    def test_the_gate_and_the_pick_skip_when_the_plan_says_no(self) -> None:
+        for name in ("gate", "select"):
             self.assertIn("plan", needs(self.jobs[name]), name)
             self.assertIn("needs.plan.outputs.needed == 'true'", job_key(self.jobs[name], "if"), name)
+        for name in ("build", "web"):
+            self.assertEqual(needs(self.jobs[name]), {"select"}, name)
 
 
 class CiDevGateTests(unittest.TestCase):
@@ -391,9 +430,13 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertIn("needed=true", self.outputs())
         self.assertEqual(self.calls("curl"), 0)
 
-    def runs_answer(self, runs: dict[str, tuple[str, list[tuple[str | None, str]] | str]]) -> None:
+    def runs_answer(
+        self, runs: dict[str, tuple[str, list[tuple[str | None, str]] | str]], published: dict[str, str] | None = None,
+    ) -> None:
         """runs: id -> (head sha, the channel step of each attempt's publish
-        as (completed_at, conclusion), or "fail" for a jobs call that fails)."""
+        as (completed_at, conclusion), or "fail" for a jobs call that fails).
+        published: id -> the commit the run's publish job names, for a run
+        whose job is named "publish <commit>"; other runs name none."""
         answers: dict[str, object] = {
             RUNS_PATH: {"workflow_runs": [{"id": int(run_id), "head_sha": sha} for run_id, (sha, _) in runs.items()]},
         }
@@ -403,8 +446,9 @@ class DevReleaseStepTests(unittest.TestCase):
                 answers[path] = "fail"
                 continue
             jobs = [{"name": "Plan", "steps": []}]
+            job_name = "publish" if published is None or run_id not in published else f"publish {published[run_id]}"
             for completed_at, conclusion in attempts:
-                jobs.append({"name": "publish", "steps": [
+                jobs.append({"name": job_name, "steps": [
                     {"name": "Download artifacts", "conclusion": "success", "completed_at": "2026-11-28T10:00:00Z"},
                     {"name": "Point dev channel at this commit", "conclusion": conclusion, "completed_at": completed_at},
                 ]})
@@ -429,6 +473,49 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"sha={OLD_SHA}", self.outputs())
         self.assertEqual(self.calls("curl"), 0)
+
+    def test_channel_is_the_commit_a_publish_job_names(self) -> None:
+        # Run 803 published a green commit older than its own head; run 802,
+        # from before the name carried the commit, published its head.
+        green = "7" * 40
+        self.runs_answer(
+            {
+                THIS_RUN: (BUILD_SHA, []),
+                "803": ("3" * 40, [("2026-11-28T12:10:00Z", "success")]),
+                "802": (OLD_SHA, [("2026-11-28T12:05:00Z", "success")]),
+            },
+            published={THIS_RUN: BUILD_SHA, "803": green},
+        )
+        result = self.channel([BUILD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"sha={green}\n", self.outputs())
+        self.assertEqual(self.calls("curl"), 0)
+
+    def test_channel_reads_a_named_publish_older_than_an_unnamed_one(self) -> None:
+        green = "7" * 40
+        self.runs_answer(
+            {
+                "803": ("3" * 40, [("2026-11-28T12:00:00Z", "success")]),
+                "802": (OLD_SHA, [("2026-11-28T12:05:00Z", "success")]),
+            },
+            published={"803": green},
+        )
+        result = self.channel([BUILD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"sha={OLD_SHA}\n", self.outputs())
+
+    def test_channel_is_empty_when_a_publish_job_names_no_commit(self) -> None:
+        for name in ("", "main", "1234", "G" * 40):
+            with self.subTest(name=name):
+                self.runs_answer(
+                    {"803": ("3" * 40, [("2026-11-28T12:00:00Z", "success")])},
+                    published={"803": name},
+                )
+                self.output.unlink(missing_ok=True)
+                result = self.channel([BUILD_SHA])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("sha=\n", self.outputs())
+                self.assertIn("::warning::", result.stdout)
 
     def test_channel_counts_an_earlier_attempt_of_a_rerun(self) -> None:
         # Attempt 1 of run 802 pointed the channel; its rerun failed before that step.
@@ -508,7 +595,7 @@ class DevReleaseStepTests(unittest.TestCase):
             "short deadline option": call.replace(DEV_JSON_URL, f"-m 600 {DEV_JSON_URL}"),
             "no-fail": call.replace(DEV_JSON_URL, f"--no-fail {DEV_JSON_URL}"),
         }
-        for job, step in (("plan", PLAN_STEP), ("publish", CHANNEL_STEP)):
+        for job, step in (("plan", PLAN_STEP), ("publish", CHANNEL_STEP), ("select", SELECT_CHANNEL_STEP)):
             script = step_script(self.jobs[job], step)
             self.assertIn(call, script, f"{step} must call {call}")
             for edit, wrong in edits.items():
@@ -525,6 +612,16 @@ class DevReleaseStepTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(self.calls("curl"), 0)
                     self.assertIn("no readable commit", result.stdout)
+
+    def test_the_pick_reads_dev_json_only_for_a_scheduled_run(self) -> None:
+        result = self.run_step("select", SELECT_CHANNEL_STEP, [OLD_SHA], EVENT_NAME="schedule")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"sha={OLD_SHA}\n", self.outputs())
+        self.output.unlink()
+        result = self.run_step("select", SELECT_CHANNEL_STEP, [OLD_SHA], EVENT_NAME="workflow_dispatch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sha=\n", self.outputs())
+        self.assertEqual(self.calls("curl"), 1)
 
     def test_channel_falls_back_to_dev_json_without_scheduled_runs(self) -> None:
         self.write_answers({RUNS_PATH: {"workflow_runs": []}})
