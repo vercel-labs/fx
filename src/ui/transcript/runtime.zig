@@ -168,9 +168,10 @@ const JoinedPageStore = struct {
         return self.trimmed + self.archived.len;
     }
 
-    /// The entry at `index`, or null for one let go with the trimmed ones.
+    /// The entry at `index`, or null for one let go with the trimmed ones
+    /// or past the end.
     fn entryId(self: JoinedPageStore, index: usize) ?u32 {
-        if (index < self.trimmed) return null;
+        if (index < self.trimmed or index >= self.len()) return null;
         if (index < self.heldStart()) return self.archived[index - self.trimmed].id();
         return self.held[index - self.heldStart()].id();
     }
@@ -9557,7 +9558,11 @@ pub const TranscriptRuntime = struct {
     fn pageStoreEntryId(self: *const TranscriptRuntime, anchor: full_transcript_page.Anchor, index: usize) ?u32 {
         return switch (anchor) {
             .tail, .entry_index => if (self.joinedPageStore()) |store| store.entryId(index) else null,
-            .archive => |archive| if (self.archiveFor(archive.back)) |held| held.runtime.notebook.entries.items[index].id() else null,
+            .archive => |archive| {
+                const held = self.archiveFor(archive.back) orelse return null;
+                const entries = held.runtime.notebook.entries.items;
+                return if (index < entries.len) entries[index].id() else null;
+            },
         };
     }
 
@@ -9650,7 +9655,17 @@ pub const TranscriptRuntime = struct {
             self.transcript_archive_boundary = null;
             const anchor = self.full_transcript_page_anchor;
             if (self.pageStoreArchiveBack(anchor) != back) return;
-            const entry_id = self.pageStoreEntryId(anchor, land_index) orelse return;
+            // A damaged line can end the read before the entry the page
+            // asked for: it lands on the last entry there is.
+            const total = self.pageStoreLen(anchor) orelse return;
+            if (total == 0) return;
+            const index = @min(land_index, total - 1);
+            self.full_transcript_page_anchor = switch (anchor) {
+                .tail => .tail,
+                .entry_index => .{ .entry_index = index },
+                .archive => |archive| .{ .archive = .{ .back = archive.back, .entry_index = index } },
+            };
+            const entry_id = self.pageStoreEntryId(anchor, index) orelse return;
             self.full_transcript = self.full_transcript.select_page_boundary(entry_id);
             return;
         }
@@ -9678,7 +9693,7 @@ pub const TranscriptRuntime = struct {
     pub fn failTranscriptArchive(self: *TranscriptRuntime) void {
         if (self.fullTranscriptOpenOrOpening()) {
             self.transcript_archive_failed = true;
-            self.transcript_archive_unread_back = self.transcript_archive_request;
+            self.holdUnreadCycle();
         } else {
             self.transcript_archive_prewarm_spent = self.transcript_archive_generation;
         }
@@ -9689,9 +9704,23 @@ pub const TranscriptRuntime = struct {
     /// entries it has, and its footer says older history couldn't be read.
     /// Asking again reads the same damage, so it does not offer a retry.
     pub fn damageTranscriptArchive(self: *TranscriptRuntime) void {
-        self.transcript_archive_unread_back = self.transcript_archive_request;
+        self.holdUnreadCycle();
         self.transcript_archive_damaged = true;
         self.endTranscriptArchiveRequest();
+    }
+
+    /// Notes that the requested cycle could not be read. A page above the
+    /// newest one asked for the entries a trimmed joined cycle let go, and
+    /// asking again reads the same log: the trimmed cycle goes, and the
+    /// newest pages show the held entries alone from their top.
+    fn holdUnreadCycle(self: *TranscriptRuntime) void {
+        self.transcript_archive_unread_back = self.transcript_archive_request;
+        if (self.transcript_archive_unread_back != 1) return;
+        const held = self.archiveFor(1) orelse return;
+        if (held.trimmed == 0) return;
+        debug_trace.logf("full_transcript_cache", "archive_dropped back=1 reason=trimmed_unread", .{});
+        self.discardTranscriptArchive();
+        if (self.full_transcript_page_anchor == .entry_index) self.full_transcript_page_anchor = .{ .entry_index = 0 };
     }
 
     fn endTranscriptArchiveRequest(self: *TranscriptRuntime) void {

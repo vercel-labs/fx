@@ -6011,6 +6011,66 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  test(
+    "ACP session/load of the active session with a damaged line replays each turn once and says a line is damaged",
+    async () => {
+      const reply = (text: string) => fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: text },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+      const root = createIsolatedRoot("fx-acp-damaged-active-reload-");
+      const gateway = startFakeGateway([
+        reply("First reply."),
+        reply("Second reply."),
+        reply("ACP_AFTER_DAMAGED_RELOAD"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const sessionId = await startAutoSession(client);
+        expect((await runPrompt(client, "TURN_ONE_UNIQUE", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "DAMAGE_ME turn two", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+
+        // The second prompt's line no longer matches its checksum, while
+        // the session is still active and holds both turns in memory. The
+        // same length keeps every offset the session saved.
+        const logPath = join(sessionDir(root.home, sessionId), "log.jsonl");
+        const raw = readFileSync(logPath, "utf8");
+        expect(raw).toContain("DAMAGE_ME");
+        writeFileSync(logPath, raw.replace("DAMAGE_ME", "DAMAGE_MF"));
+
+        client.send({ jsonrpc: "2.0", id: 30, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
+        const replayedUserTexts: string[] = [];
+        let loaded: any;
+        while (true) {
+          const message = await client.readLine() as any;
+          if (message.id === 30) {
+            loaded = message;
+            break;
+          }
+          const update = message.params?.update;
+          if (update?.sessionUpdate === "user_message_chunk" && update.content?.type === "text") {
+            replayedUserTexts.push(update.content.text);
+          }
+        }
+        // The replay stops at the damaged line, and the turns the session
+        // holds after it follow: each turn once.
+        expect(loaded.error).toBeUndefined();
+        expect(loaded.result._meta?.fx?.historyDamaged).toBe(true);
+        expect(replayedUserTexts).toEqual(["TURN_ONE_UNIQUE", "DAMAGE_ME turn two"]);
+
+        const next = await runPrompt(client, "After the damaged reload.", TIMEOUT);
+        expect(next.promptResult.error).toBeUndefined();
+        expect(next.promptResult.result.stopReason).toBe("end_turn");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   // AI Gateway tells the main agent's requests from a subagent's by the agent trace headers.
   test(
     "ACP /compact names the main agent in its summary request's trace headers",
