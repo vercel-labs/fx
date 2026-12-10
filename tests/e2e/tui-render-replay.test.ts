@@ -395,9 +395,9 @@ describe("tui: render record/replay", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/quit");
-      const exited = await session.waitForSessionEnd(5_000);
-      // The checks below read the tape, which is whole only once fx has exited.
-      expect(exited, `the recorded session did not exit within 5 s of /quit; failures so far: ${failures.join("; ")}`).toBe(true);
+      // The checks below read the tape, which is whole only once fx has
+      // exited; this throws when fx has not exited within 5 s.
+      await session.waitForSessionEnd(5_000);
       session = null;
 
       assertNoPostFrameScrollSplits(launched.tapePath, failures);

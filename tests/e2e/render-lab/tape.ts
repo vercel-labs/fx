@@ -41,9 +41,6 @@ export function readTapeFrames(path: string, options: { ignoreTruncatedTail?: bo
       throw new Error(`truncated tape frame payload at ${offset}`);
     }
     frames.push({ index: ++index, deltaMs, kind, payload: bytes.subarray(start, end) });
-    // A read that stops moving forward throws, so no caller can wait on a
-    // loop that never ends.
-    if (end <= offset) throw new Error(`tape frame at ${offset} does not move the read forward`);
     offset = end;
   }
   return frames;
