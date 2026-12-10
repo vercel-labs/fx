@@ -9117,6 +9117,7 @@ test "consumeSseStream ignores conflicting and late stream events without mutati
         "reason=unmatched_or_late_delta",
         "reason=unmatched_or_duplicate_end",
     }) |reason| {
+        errdefer std.debug.print("failed case: {s}\n", .{reason});
         try std.testing.expect(std.mem.find(u8, trace, reason) != null);
     }
     try std.testing.expect(std.mem.find(u8, trace, "LATE_PREFIX_SENTINEL") == null);
@@ -9490,7 +9491,7 @@ test "a provider result is not handed over early when a call sent again takes ba
         }
     };
     for (cases) |case| {
-        errdefer std.debug.print("case: {s}\n", .{case.name});
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const payload = try std.mem.concat(alloc, u8, &.{ sent_again, case.rest, test_tool_calls_finish });
         defer alloc.free(payload);
         var recorder = Recorder{};
@@ -9972,7 +9973,7 @@ test "consumeSseStream hands over no provider result after an earlier call of th
         }
     };
     for (cases) |case| {
-        errdefer std.debug.print("case: {s}\n", .{case.name});
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const payload = try std.mem.concat(std.testing.allocator, u8, &.{ case.first, valid_second });
         defer std.testing.allocator.free(payload);
         var recorder = Recorder{};
@@ -10222,6 +10223,7 @@ test "consumeSseStream unfiltered trace excludes all payload keys and values" {
         "reason=conflicting_start",
         "reason=unmatched_or_late_delta",
     }) |metadata| {
+        errdefer std.debug.print("failed case: {s}\n", .{metadata});
         try std.testing.expect(std.mem.find(u8, trace, metadata) != null);
     }
     inline for (.{
@@ -10237,6 +10239,7 @@ test "consumeSseStream unfiltered trace excludes all payload keys and values" {
         "FX_RESULT_KEY_SENTINEL",
         "FX_RESULT_VALUE_SENTINEL",
     }) |sentinel| {
+        errdefer std.debug.print("failed case: {s}\n", .{sentinel});
         try std.testing.expect(std.mem.find(u8, trace, sentinel) == null);
     }
 }
@@ -12835,6 +12838,7 @@ test "bounded stream returns a request result and joins control branches" {
 
 test "bounded stream deadline cancels and joins every blocked request stage" {
     inline for (std.meta.tags(BoundedProbeStage)) |stage| {
+        errdefer std.debug.print("failed case: {t}\n", .{stage});
         var cancel_flag = std.atomic.Value(bool).init(false);
         var probe = BoundedProbe{
             .alloc = std.testing.allocator,
@@ -12927,6 +12931,7 @@ test "bounded stream cancellation cancels and joins every blocked request stage"
     };
 
     inline for (std.meta.tags(BoundedProbeStage)) |stage| {
+        errdefer std.debug.print("failed case: {t}\n", .{stage});
         var cancel_flag = std.atomic.Value(bool).init(false);
         const thread = try std.Thread.spawn(.{}, Flip.run, .{&cancel_flag});
 

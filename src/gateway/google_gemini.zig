@@ -1231,7 +1231,7 @@ test "each Google model sends the exact thinking level for every fx effort or re
     const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hi." }};
     for (rows) |row| {
         for (efforts, row.levels) |effort, level| {
-            errdefer std.debug.print("model={s} effort={s}\n", .{ row.model, effort.label() });
+            errdefer std.debug.print("failed case: model={s} effort={s}\n", .{ row.model, effort.label() });
             const request: stream_provider.RequestData = .{
                 .model = row.model,
                 .messages = &messages,
@@ -1704,6 +1704,7 @@ test "Google Gemini refused API key 400 tells the person which key to paste" {
 test "Google Gemini error body reader bounds oversized payloads" {
     const alloc = std.testing.allocator;
     inline for (.{ max_error_body_bytes, max_error_body_bytes + 1 }) |body_len| {
+        errdefer std.debug.print("failed case: {d}\n", .{body_len});
         const run = try TestServerRun.start(alloc, .{ .error_body_splat = body_len });
         defer run.deinit();
 
@@ -2007,9 +2008,8 @@ test "after the plan's monthly allowance 429, every request fx sends on its own 
 
     const Purpose = @FieldType(stream_provider.ModelRequest, "purpose");
     for ([_]Purpose{ .agent, .title, .compaction, .permission_review, .vision, .auxiliary }) |purpose| {
-        errdefer std.debug.print("failed case: {t}\n", .{purpose});
         for ([_]?stream_provider.AgentTrace{ null, .{ .kind = .main }, .{ .kind = .subagent } }) |agent_trace| {
-            errdefer std.debug.print("failed purpose={s} agent={s}\n", .{ @tagName(purpose), if (agent_trace) |trace| @tagName(trace.kind) else "none" });
+            errdefer std.debug.print("failed case: purpose={s} agent={s}\n", .{ @tagName(purpose), if (agent_trace) |trace| @tagName(trace.kind) else "none" });
             var state: TestRequestState = .{};
             var request = state.request("ya29.plan-access-token", .google_subscription);
             request.purpose = purpose;
@@ -2071,7 +2071,7 @@ test "the plan's 503 and 504 carry Google's 2 s and 4 s waits, and every other f
         .{ .route = .api_key, .status = .gateway_timeout, .waits = null },
     };
     for (cases) |case| {
-        errdefer std.debug.print("failed route={s} status={d}\n", .{ @tagName(case.route), @backingInt(case.status) });
+        errdefer std.debug.print("failed case: route={s} status={d}\n", .{ @tagName(case.route), @backingInt(case.status) });
         const plan = try classifyHttpFailure(alloc, case.route, case.status, unavailable_body, "30", null);
         defer alloc.free(plan.message);
         try std.testing.expectEqual(case.waits == null, plan.resend_waits_ms == null);
