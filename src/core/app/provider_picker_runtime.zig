@@ -117,6 +117,13 @@ fn methodNamed(provider: model_provider.ProviderId, word: []const u8) ?provider_
     return null;
 }
 
+/// Whether `query` is the method column of `provider`. A null provider names
+/// no column.
+fn showsMethodsOf(query: Query, provider: ?model_provider.ProviderId) bool {
+    const wanted = provider orelse return false;
+    return query.stage == .method and query.provider.eql(wanted);
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
@@ -128,7 +135,9 @@ pub fn Runtime(comptime App: type) type {
         /// The `/provider` column the composer text is in, read from the text
         /// alone: a provider or method counts as picked when it names an
         /// option and a space follows it (`picker_columns.providerPlace`).
+        /// A host without the picker has no column, so the footer draws none.
         pub fn columnQuery(app: *App) ?Query {
+            if (comptime !supported(App)) return null;
             const editor = &app.input_runtime.edit_state;
             const command = app.input_runtime.picker.activeProviderCommand(editor) orelse return null;
             const text = editor.input.items;
@@ -137,17 +146,15 @@ pub fn Runtime(comptime App: type) type {
             var facts: picker_columns.ProviderWordFacts = .{};
             var provider: model_provider.ProviderId = .gateway;
             var method: ?provider_picker_catalog.Method = null;
-            if (comptime supported(App)) {
-                if (words[0].closed) {
-                    if (providerWithMethodsNamed(text[words[0].start..words[0].end])) |id| {
-                        provider = id;
-                        facts.provider_known = true;
-                        if (word_count > 1 and words[1].closed) {
-                            if (methodNamed(id, text[words[1].start..words[1].end])) |named| {
-                                method = named;
-                                facts.method_known = true;
-                                facts.next_stage = columnAfterMethod(app, id, named);
-                            }
+            if (words[0].closed) {
+                if (providerWithMethodsNamed(text[words[0].start..words[0].end])) |id| {
+                    provider = id;
+                    facts.provider_known = true;
+                    if (word_count > 1 and words[1].closed) {
+                        if (methodNamed(id, text[words[1].start..words[1].end])) |named| {
+                            method = named;
+                            facts.method_known = true;
+                            facts.next_stage = columnAfterMethod(app, id, named);
                         }
                     }
                 }
@@ -344,7 +351,6 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn hasQuery(app: *App) bool {
-            if (comptime !supported(App)) return false;
             return columnQuery(app) != null;
         }
 
@@ -488,7 +494,7 @@ pub fn Runtime(comptime App: type) type {
                     if (method == .plan) {
                         const view = app.auth.pickerView();
                         if (view.available_sources.contains(.google_subscription)) {
-                            if (try commitGooglePlanSource(app, agents.screenAgentOf(app))) return true;
+                            if (try commitGooglePlanSource(app, agents.screenAgentOf(app)) == .done) return true;
                         }
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
                         try AuthRuntime.beginGoogleSignInForProviderPicker(app, agents.screenAgentOf(app));
@@ -503,6 +509,7 @@ pub fn Runtime(comptime App: type) type {
                     // exists to list teams for. Listing talks to the network,
                     // so it may finish in `collectProviderPickerTeams`.
                     const teams = (try AuthRuntime.beginTeamsForProviderPicker(app)) orelse {
+                        app.input_runtime.picker.team_list_provider = provider;
                         app.shell.render_requests.request(.footer);
                         return true;
                     };
@@ -576,15 +583,33 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Opens `/provider google api-key` directly on the masked key field.
+        /// Opens `/provider google api-key` directly on the masked key field,
+        /// for a worker. The line borrows the composer, so the person's draft
+        /// waits aside until the prompt closes, saved or not (`closeKeyColumn`,
+        /// `app_commands.giveBackModelPickerDraft`).
         pub fn openGoogleApiKeyPrompt(app: *App) !void {
             if (comptime !supported(App)) return;
+            // First: opening the field closes the menus that set a draft
+            // aside (`auth.picker_opening`), and so would give this one back.
+            app.auth.openGoogleApiKeyPickerInline(app.alloc);
+            app.input_runtime.setDraftAsideForModelPicker(.google_api_key);
+            errdefer {
+                abandon(app);
+                _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key);
+            }
             const provider_slug = provider_catalog.find(.google).slug;
             const method_slug = provider_picker_catalog.methodSlug(.api_key);
             try setComposerText(app, "{s}{s} {s} ", .{ picker_state.provider_prefix, provider_slug, method_slug });
             app.input_runtime.picker.key_field_open = true;
-            app.auth.openGoogleApiKeyPickerInline(app.alloc);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Whether the key column's `/provider ... api-key` line still holds
+        /// the composer.
+        pub fn keyLineHoldsComposer(app: *App) bool {
+            if (comptime !supported(App)) return false;
+            const picker = &app.input_runtime.picker;
+            return picker.key_field_open and picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) == .provider;
         }
 
         /// Opens one of the api-key stages under the `api-key` argument: the
@@ -668,6 +693,12 @@ pub fn Runtime(comptime App: type) type {
             // column stays to say "saving the key..." until the result lands.
             if (app.auth.apiKeySaveInFlight()) return;
             picker.key_field_open = false;
+            // A worker's key prompt set the person's draft aside, and it
+            // comes back in place of the line.
+            if (app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key)) {
+                app.shell.render_requests.request(.footer);
+                return;
+            }
             // Text that replaced the breadcrumb while the key saved stays.
             if (picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .provider) return;
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
@@ -703,13 +734,15 @@ pub fn Runtime(comptime App: type) type {
         /// fx login session that reached this point was already judged dead by
         /// the team load, so offering it back would switch to a corpse.
         /// Resumes the Vercel account choice once its team list loads, if the
-        /// picker still shows that provider's methods.
+        /// picker still shows the method column of the provider it loaded for.
         pub fn collectProviderPickerTeams(app: *App) !void {
             if (comptime !supported(App)) return;
             if (comptime !@hasDecl(@TypeOf(app.auth), "takeTeamList")) return;
             const loaded = app.auth.takeTeamList(.provider_picker) orelse return;
+            const loaded_for = app.input_runtime.picker.team_list_provider;
+            app.input_runtime.picker.team_list_provider = null;
             const active = columnQuery(app);
-            const query = if (active) |value| if (value.stage == .method) value else null else null;
+            const query = if (active) |value| if (showsMethodsOf(value, loaded_for)) value else null else null;
             if (query == null) {
                 debug_trace.logf("provider", "team list dropped reason=picker_moved", .{});
                 var dropped = loaded;
@@ -778,18 +811,31 @@ pub fn Runtime(comptime App: type) type {
             return .vercel_oidc_token;
         }
 
-        fn commitGooglePlanSource(app: *App, agent: *AppAgent) !bool {
+        /// What the Google plan method does after the saved plan was tried:
+        /// `sign_in` when there is none to use, so the picker signs in.
+        const GooglePlanChoice = enum { done, sign_in };
+
+        fn commitGooglePlanSource(app: *App, agent: *AppAgent) !GooglePlanChoice {
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            const switched = AuthRuntime.applySourceChoice(app, agent, .google_subscription) catch |err| switch (err) {
-                error.GoogleSignInRequired => return false,
+            const choice = AuthRuntime.applySourceChoice(app, agent, .google_subscription) catch |err| switch (err) {
+                error.GoogleSignInRequired => return .sign_in,
                 else => return err,
             };
-            if (!switched) return false;
+            switch (choice) {
+                .switched => {},
+                // The refusal said why. A sign-in would change the credential
+                // just as the choice would, so none opens (R4.8).
+                .busy => {
+                    app.shell.render_requests.request(.footer);
+                    return .done;
+                },
+                .unavailable => return .sign_in,
+            }
             if (!provider_runtime.providerOf(app, agent).eql(.google)) {
                 try AuthRuntime.applyPickerChoice(app, agent, .{ .provider = .google });
             }
             app.shell.render_requests.request(.footer);
-            return true;
+            return .done;
         }
 
         /// Switching to a detected credential is a complete leaf: apply the
@@ -799,7 +845,7 @@ pub fn Runtime(comptime App: type) type {
             // The provider only follows a credential that actually applied;
             // switching after a failed selection would strand the provider
             // without the credential the user just asked it to use.
-            if (try AuthRuntime.applySourceChoice(app, agent, source)) {
+            if (try AuthRuntime.applySourceChoice(app, agent, source) == .switched) {
                 if (!provider_runtime.providerOf(app, agent).eql(provider)) {
                     try AuthRuntime.applyPickerChoice(app, agent, .{ .provider = provider });
                 }
@@ -1198,9 +1244,12 @@ const FakeAuthRuntime = struct {
         app.auth.handoffs += 1;
     }
 
-    pub fn applySourceChoice(app: *ColumnTestApp, _: *Agent, _: credentials.Source) error{ GoogleSignInRequired, OutOfMemory }!bool {
+    /// The same three answers as the real `applySourceChoice`.
+    pub const SourceChoice = enum { switched, busy, unavailable };
+
+    pub fn applySourceChoice(app: *ColumnTestApp, _: *Agent, _: credentials.Source) error{ GoogleSignInRequired, OutOfMemory }!SourceChoice {
         app.auth.handoffs += 1;
-        return true;
+        return .switched;
     }
 
     pub fn beginGoogleSignInForProviderPicker(app: *ColumnTestApp, _: *Agent) !void {
@@ -1226,9 +1275,10 @@ const FakeAuthRuntime = struct {
     }
 
     /// Adopts a list that loaded, as the real one does, or answers
-    /// `unavailable` for a list that could not load.
+    /// `needs_sign_in` for no session and `unavailable` for a list that
+    /// could not load.
     pub fn finishTeamsForProviderPicker(app: *ColumnTestApp, loaded: anyerror!login_flow.TeamSelection) !TeamColumn {
-        var selection = loaded catch return .unavailable;
+        var selection = loaded catch |err| return if (err == error.NoSession) .needs_sign_in else .unavailable;
         app.auth.releaseLoadedTeamSelection(app.alloc);
         app.auth.teams = selection.take();
         return .ready;
@@ -1758,6 +1808,38 @@ test "Tab on a highlighted connection named vercel keeps that connection highlig
     try std.testing.expectEqual(@as(usize, 1), picker.provider_column_index);
 }
 
+/// `ColumnTestApp` on the libfx terminal's host profile, where the picker is
+/// unsupported only because the host has no native sign-in.
+const WasmColumnTestApp = struct {
+    alloc: std.mem.Allocator,
+    input_runtime: core_input_runtime.Runtime = .{},
+    provider_selection: provider_runtime.Runtime,
+    auth: ColumnTestApp.TestAuth = .{},
+    main_agent: ColumnTestApp.TestAgent = .{},
+
+    pub const host_profile = runtime_profile.wasm;
+};
+
+test "a host without native sign-in shows no provider column for typed text" {
+    const alloc = std.testing.allocator;
+    comptime std.debug.assert(supported(ColumnTestApp));
+    comptime std.debug.assert(!supported(WasmColumnTestApp));
+    var native_app = ColumnTestApp.init(alloc);
+    defer native_app.deinit();
+    var wasm_app: WasmColumnTestApp = .{ .alloc = alloc, .provider_selection = .{ .alloc = alloc } };
+    defer {
+        wasm_app.input_runtime.deinit(alloc);
+        wasm_app.provider_selection.deinit();
+    }
+
+    for ([_][]const u8{ "/provider ", "/provider gat", "/provider vercel ", "/login " }) |text| {
+        try native_app.input_runtime.textReplacementState().replace(alloc, text);
+        try std.testing.expect(Runtime(ColumnTestApp).columnQuery(&native_app) != null);
+        try wasm_app.input_runtime.textReplacementState().replace(alloc, text);
+        try std.testing.expect(Runtime(WasmColumnTestApp).columnQuery(&wasm_app) == null);
+    }
+}
+
 fn expectColumnForTest(app: *ColumnTestApp, text: []const u8, stage: ProviderPickerStage, query: []const u8) !void {
     try app.input_runtime.textReplacementState().replace(app.alloc, text);
     const got = Runtime(ColumnTestApp).columnQuery(app).?;
@@ -1794,6 +1876,64 @@ test "erasing from the team column shows the method column filtered by the word"
     try std.testing.expectEqualStrings("/provider vercel ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(ProviderPickerStage.method, rt.columnQuery(&app).?.stage);
     try std.testing.expectEqualStrings("", rt.columnQuery(&app).?.query);
+}
+
+/// One way the team list can arrive: as a list, as a failure to list the
+/// teams, or as no session while an ambient OIDC token stands in for one.
+const TeamArrival = enum { ready, unavailable, needs_sign_in_with_ambient_token };
+
+/// Enter on `/provider vercel oauth` starts the team list. `moved_to` is the
+/// text the person leaves before it arrives.
+fn arriveTeamsAfterEditForTest(alloc: std.mem.Allocator, arrival: TeamArrival, moved_to: []const u8) !ColumnTestApp {
+    const rt = Runtime(ColumnTestApp);
+    var app = ColumnTestApp.init(alloc);
+    errdefer app.deinit();
+    if (arrival == .needs_sign_in_with_ambient_token) app.auth.available.insert(.vercel_oidc_token);
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel oauth");
+    app.auth.team_outcome = .loading;
+    try std.testing.expect(try rt.submit(&app));
+    try std.testing.expect(app.auth.team_list_loading);
+    try app.input_runtime.textReplacementState().replace(alloc, moved_to);
+    app.auth.team_list_loading = false;
+    app.auth.arrived_teams = switch (arrival) {
+        .ready => fakeTeamsForTest(alloc),
+        .unavailable => error.TeamRequestFailed,
+        .needs_sign_in_with_ambient_token => error.NoSession,
+    };
+    try rt.collectProviderPickerTeams(&app);
+    return app;
+}
+
+test "a team list that arrives after the text moved to another provider changes nothing" {
+    const alloc = std.testing.allocator;
+    const rt = Runtime(ColumnTestApp);
+    for (std.enums.values(TeamArrival)) |arrival| {
+        for ([_][]const u8{ "/provider google ", "/login google " }) |moved_to| {
+            var app = try arriveTeamsAfterEditForTest(alloc, arrival, moved_to);
+            defer app.deinit();
+            try std.testing.expectEqualStrings(moved_to, app.input_runtime.edit_state.input.items);
+            // No switch, sign-in, or credential reached the auth runtime.
+            try std.testing.expectEqual(@as(usize, 0), app.auth.handoffs);
+            try std.testing.expect(app.auth.teams == null);
+            try std.testing.expect(app.auth.arrived_teams == null);
+            const shown = rt.columnQuery(&app).?;
+            try std.testing.expectEqual(ProviderPickerStage.method, shown.stage);
+            try std.testing.expect(shown.provider.eql(.google));
+        }
+    }
+    // The text still on the provider the list loaded for takes it, under
+    // either prefix.
+    for (std.enums.values(TeamArrival)) |arrival| {
+        var app = try arriveTeamsAfterEditForTest(alloc, arrival, "/login vercel ");
+        defer app.deinit();
+        switch (arrival) {
+            .ready => {
+                try std.testing.expectEqualStrings("/login vercel oauth ", app.input_runtime.edit_state.input.items);
+                try std.testing.expectEqual(ProviderPickerStage.team, rt.columnQuery(&app).?.stage);
+            },
+            .unavailable, .needs_sign_in_with_ambient_token => try std.testing.expect(app.auth.handoffs > 0),
+        }
+    }
 }
 
 test "each /provider column shows only when its text and what it lists are there" {
@@ -2059,23 +2199,62 @@ test "a /provider column follows its text whatever edits and picker keys made it
     var no_key_method_column: usize = 0;
     var no_key_field: usize = 0;
     var handoffs: usize = 0;
+    // Team lists that arrived on the method column of the provider they
+    // loaded for, and on the method column of another provider.
+    var teams_on_their_provider: usize = 0;
+    var teams_on_another_provider: usize = 0;
     for (0..sequence_count) |_| {
         var edited = ColumnTestApp.init(alloc);
         defer edited.deinit();
         edited.auth.key_entry_active = false;
         edited.auth.available = randomDetectedKeysForTest(random);
+        // The provider whose oauth Enter started the team list that loads.
+        var teams_loading_for: ?model_provider.ProviderId = null;
+        // Half the walks start after Enter on oauth began a team list, so the
+        // list can arrive on whatever column the start text shows, another
+        // provider's methods included.
+        if (random.boolean()) {
+            try edited.input_runtime.edit_state.setText(alloc, "/provider vercel oauth");
+            teams_loading_for = rt.columnQuery(&edited).?.provider;
+            edited.auth.team_outcome = .loading;
+            try std.testing.expect(try rt.submit(&edited));
+        }
         try edited.input_runtime.edit_state.setText(alloc, starts[random.uintLessThan(usize, starts.len)]);
         var after_picker_key = false;
         for (0..random.intRangeAtMost(usize, 1, max_steps)) |_| {
             const before = rt.columnQuery(&edited);
+            const text_before = try alloc.dupe(u8, edited.input_runtime.edit_state.input.items);
+            defer alloc.free(text_before);
+            const handoffs_before = edited.auth.handoffs;
+            const loads_before = edited.auth.team_outcomes_seen[@backingInt(TeamOutcome.loading)];
             const step = try applyRandomStepForTest(&edited, random, &pieces);
             walk_steps[@backingInt(step)] += 1;
             switch (step) {
-                .picker_key => after_picker_key = true,
+                .picker_key => {
+                    after_picker_key = true;
+                    if (edited.auth.team_outcomes_seen[@backingInt(TeamOutcome.loading)] > loads_before) {
+                        teams_loading_for = before.?.provider;
+                    }
+                },
                 .composer_edit => if (after_picker_key) {
                     if (before) |query| edited_in[@backingInt(query.stage)] += 1;
                 },
-                .key_field_key, .teams_arrived, .save_finished => {},
+                .teams_arrived => {
+                    const loaded_for = teams_loading_for.?;
+                    teams_loading_for = null;
+                    const on_method_column = if (before) |query| query.stage == .method else false;
+                    if (on_method_column and before.?.provider.eql(loaded_for)) {
+                        teams_on_their_provider += 1;
+                    } else {
+                        // A list the text left is dropped: it writes no text,
+                        // hands nothing off, and lists no teams.
+                        if (on_method_column) teams_on_another_provider += 1;
+                        try std.testing.expectEqualStrings(text_before, edited.input_runtime.edit_state.input.items);
+                        try std.testing.expectEqual(handoffs_before, edited.auth.handoffs);
+                        try std.testing.expect(edited.auth.teams == null);
+                    }
+                },
+                .key_field_key, .save_finished => {},
             }
             var fresh = try freshAppForTest(alloc, &edited);
             defer fresh.deinit();
@@ -2107,4 +2286,6 @@ test "a /provider column follows its text whatever edits and picker keys made it
     try std.testing.expect(no_key_method_column > 0);
     try std.testing.expect(no_key_field > 0);
     try std.testing.expect(handoffs > 0);
+    try std.testing.expect(teams_on_their_provider > 0);
+    try std.testing.expect(teams_on_another_provider > 0);
 }

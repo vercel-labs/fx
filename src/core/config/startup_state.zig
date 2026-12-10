@@ -768,10 +768,10 @@ fn loadStartupStateWithKeychainRead(
 
     state.workspace_root = owned_workspace_root;
     debug_trace.configureFromEnv(alloc, state.workspace_root);
-    var detailed = if (profile_home) |home_dir|
-        try config_runtime.loadMergedSettingsDetailedFromHome(alloc, home_dir, state.workspace_root)
-    else
-        try config_runtime.loadMergedSettingsDetailed(alloc, state.workspace_root);
+    // `--provider` decides the run, so a stale default or FX_PROVIDER it
+    // overrides fails nothing, and a refusal names only the flag's provider.
+    const default_provider: config_runtime.DefaultProvider = if (provider_override != null) .chosen_by_caller else .resolve;
+    var detailed = try config_runtime.loadMergedSettingsDetailedFor(alloc, profile_home orelse io_mod.homeDir(), state.workspace_root, default_provider);
     defer detailed.deinit(alloc);
     // Read before this run's --config values join the settings: they apply
     // to the run alone. A provider that only --config defines has no such

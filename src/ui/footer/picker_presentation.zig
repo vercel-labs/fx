@@ -212,7 +212,9 @@ fn composeSetupHeaderRow(
         const projection = teamQueryProjection(view.team_query, width);
         try row_text.appendClipped(alloc, &row, projection.prefix, width);
         const remaining: u16 = width -| @as(u16, @intCast(display_width.visibleWidth(projection.prefix)));
-        try row_text.appendClipped(alloc, &row, projection.query, remaining);
+        const query = try text_utils.dupeWithoutControls(alloc, projection.query);
+        defer alloc.free(query);
+        try row_text.appendClipped(alloc, &row, query, remaining);
     } else {
         const heading = switch (view.stage) {
             .root => "Setup",
@@ -1564,6 +1566,25 @@ const picker_test_slash_specs = [_]command_specs.SlashSpec{
     .{ .kind = .settings, .command = "/settings", .help_entry = "/settings", .completion_description = "configure fx", .presentation_category = .general },
 };
 const picker_test_slash_registry = command_specs.SlashRegistry.fromSpecs(picker_test_slash_specs[0..]);
+
+test "a team search draws no control codepoint" {
+    const alloc = std.testing.allocator;
+    const view = auth_runtime.PickerView{
+        .active = true,
+        .available_sources = .empty,
+        .selected_choice = null,
+        .active_source = null,
+        .include_skip = false,
+        .stage = .change_team,
+        .team_query = "te\u{85}am\u{9b}31m",
+    };
+    var row = try composeSetupHeaderRow(alloc, view, 60);
+    defer row.deinit(alloc);
+    for ([_][]const u8{ "\u{85}", "\u{9b}" }) |control| {
+        try std.testing.expect(std.mem.find(u8, row.items, control) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, row.items, "team31m") != null);
+}
 
 test "a team search cut to its end never starts with the mark of a character it left out" {
     // Too narrow for either prefix: the query's end takes the row.

@@ -542,6 +542,8 @@ function startFakeOAuth(
     teams?: FakeTeam[];
     /** Answers the team list with this HTTP status instead of the teams. */
     teamsStatus?: number;
+    /** Holds every team list answer until it settles. */
+    teamsGate?: Promise<void>;
     /** Serves the team list in pages of this size, newest first, with
      * `pagination.next` for the `until` of the next page, as /v2/teams does. */
     teamsPageSize?: number;
@@ -651,6 +653,7 @@ function startFakeOAuth(
         }
         case "/v2/teams":
           if (options.teamsDelayMs) await Bun.sleep(options.teamsDelayMs);
+          if (options.teamsGate) await options.teamsGate;
           if (options.teamsStatus) return new Response("teams unavailable", { status: options.teamsStatus });
           if (options.teamsFor) return Response.json({ teams: await options.teamsFor(request.headers.get("authorization")) });
           if (options.teamsPageSize) {
@@ -5079,6 +5082,156 @@ tmuxTest(
   60_000,
 );
 
+// A request's sign-in opens over help, which it leaves open
+// (`composer_menu.own_draft_menus`), and the footer draws the team list on
+// top. The arrows, Enter, and Esc go to the team list, and help is still
+// there after.
+for (const key of ["Enter", "Escape"] as const) {
+  tmuxTest(
+    `${key === "Enter" ? "Down and Enter" : "Esc"} on a sign-in that opens over help go to the team list the footer draws`,
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-signin-over-help-"));
+      stderrPath = join(home, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const tracePath = join(home, "trace.log");
+      let refreshArrived!: () => void;
+      const arrived = new Promise<void>((resolve) => {
+        refreshArrived = resolve;
+      });
+      let releaseRefresh!: () => void;
+      const released = new Promise<void>((resolve) => {
+        releaseRefresh = resolve;
+      });
+      gateway = startFakeGateway([
+        () => new Response(JSON.stringify({ error: { message: "token expired" } }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+        fakeGatewayFinalText("SIGN_IN_OVER_HELP_RESPONSE"),
+      ]);
+      // The refresh waits, so the sign-in opens later, on its own, and is
+      // then rejected.
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+        rejectRefreshGrant: true,
+        beforeRefreshResponse: async () => {
+          refreshArrived();
+          await released;
+        },
+        teams: [
+          { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+          { id: "team_456", slug: "other-team", name: "Other Team" },
+        ],
+      });
+      writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+      session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+        AI_GATEWAY_API_KEY: undefined,
+        FX_TRACE_SCOPES: "input,auth",
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Answer after I sign in again.");
+      await arrived;
+      await session.sendText("/help");
+      await session.waitForText("Commands ", TIMEOUT);
+      releaseRefresh();
+      const picker = await session.waitForPane(
+        (pane) => pane.includes("Vercel team · Search:") && pane.includes("› Vercel Labs"),
+        TIMEOUT,
+      );
+      expect(picker).not.toContain("Commands ");
+
+      if (key === "Enter") {
+        await session.sendKeys("Down");
+        await session.waitForText("› Other Team", TIMEOUT);
+        await session.sendKeys("Enter");
+        await session.waitForText("SIGN_IN_OVER_HELP_RESPONSE", TIMEOUT);
+        expect(await session.captureFullScrollback()).toContain("Changed Vercel team to Other Team (other-team).");
+      } else {
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes("Vercel team · Search:"), TIMEOUT);
+      }
+      await session.waitForText("Commands ", TIMEOUT);
+      expect(readFileSync(tracePath, "utf8")).not.toContain("reason=escape menu=help");
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    60_000,
+  );
+}
+
+// Ctrl+C on that sign-in arms the exit, as on the sign-in alone, and keeps
+// the search help holds in the composer under it (R3.8).
+tmuxTest(
+  "Ctrl+C on a sign-in that opens over help arms the exit and keeps help's search",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-signin-over-help-ctrl-c-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    let refreshArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      refreshArrived = resolve;
+    });
+    let releaseRefresh!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    gateway = startFakeGateway([
+      () => new Response(JSON.stringify({ error: { message: "token expired" } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+    ]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      beforeRefreshResponse: async () => {
+        refreshArrived();
+        await released;
+      },
+      teams: [
+        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+        { id: "team_456", slug: "other-team", name: "Other Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "input,auth,shutdown",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Answer after I sign in again.");
+    await arrived;
+    await session.sendText("/help");
+    await session.waitForText("Commands ", TIMEOUT);
+    await session.sendLiteral("mod");
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ mod"), TIMEOUT);
+    releaseRefresh();
+    await session.waitForText("Vercel team · Search:", TIMEOUT);
+
+    // It also ends the request that waits for the sign-in, and the picker
+    // stays, as on the sign-in alone.
+    await session.sendKeys("C-c");
+    await waitForTrace(tracePath, "ctrl_c_exit_hint_armed");
+    const armed = await session.waitForText("press ctrl+c again to exit", TIMEOUT);
+    expect(armed).toContain("Vercel team · Search:");
+    expect(armed.split("\n").some((line) => line.trim() === "┃ mod")).toBe(true);
+
+    // Esc goes back to the picker's setup step, the next one closes it, and
+    // help is there with its search.
+    await session.sendKeys("Escape");
+    await session.waitForPane((text) => !text.includes("Vercel team · Search:") && text.includes("Credential source"), TIMEOUT);
+    await session.sendKeys("Escape");
+    const help = await session.waitForPane(
+      (text) => !text.includes("Credential source") && text.includes("/model"),
+      TIMEOUT,
+    );
+    expect(help.split("\n").some((line) => line.trim() === "┃ mod")).toBe(true);
+    expect(readFileSync(tracePath, "utf8")).not.toContain("draft cleared reason=ctrl_c");
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 tmuxTest(
   "a Codex sign-in that opens over a card's Change model gives the draft back, and the next key is kept",
   async () => {
@@ -5434,6 +5587,41 @@ async function pickModelFromCard(card: string): Promise<void> {
   await session!.sendLiteral("openai/gpt-5-mini");
   await session!.sendKeys("Enter");
 }
+
+tmuxTest(
+  "Esc on a subagent's card for a refused request ends its turn with a line that asks nothing, also after a resume",
+  async () => {
+    const { workspace, tracePath } = await startRefusedCards({}, []);
+    await session!.sendKeys("Escape");
+    await session!.waitForText("refuser was cancelled", TIMEOUT);
+
+    // The subagent's screen, opened from the agent list: Down opens it on
+    // main's row, the next Down selects the subagent, and Enter switches.
+    const openRefuser = async (shown: string): Promise<string> => {
+      await session!.sendKeys("C-u");
+      await session!.waitForPane((pane) => !pane.includes("keep my draft"), TIMEOUT);
+      await session!.sendKeys("Down");
+      await session!.waitForPane((pane) => pane.includes("esc back") && /[├└] refuser /.test(pane), TIMEOUT);
+      await session!.sendKeys("Down");
+      await session!.waitForText("enter switch", TIMEOUT);
+      await session!.sendKeys("Enter");
+      return await session!.waitForPane((text) => text.includes(shown) && !text.includes("esc back"), TIMEOUT);
+    };
+    // Live, the card's cancel draws no line on the subagent's screen.
+    expect(await openRefuser("bad request from test")).not.toContain("What can fx do differently?");
+
+    const rootId = rootSessionIds(home!)[0]!;
+    await session!.sendText("/quit");
+    await session!.waitForSessionEnd(TIMEOUT);
+    session = await startFx(home!, stderrPath!, gateway!, undefined, tracePath, {}, workspace, rootId);
+    await session.waitForComposer(TIMEOUT);
+    // The resumed screen ends the turn with the saved line, which asks nothing.
+    const resumed = await openRefuser("▪ Cancelled");
+    expect(resumed.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("▪ Cancelled"))).toEqual(["▪ Cancelled"]);
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  60_000,
+);
 
 tmuxTest(
   "a hook that checks a card's model pick keeps the card away until it decides, so Esc twice stops the check and not the subagent",
@@ -11861,6 +12049,71 @@ tmuxTest(
   },
   60_000,
 );
+
+for (const reply of ["a team list", "a failed team list"] as const) {
+  tmuxTest(
+    `${reply} that arrives after /provider vercel became /provider google leaves Google's methods and the provider alone`,
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-provider-team-list-other-provider-"));
+      stderrPath = join(home, "stderr.log");
+      const tracePath = join(home, "trace.log");
+      const settingsPath = join(home, ".fx", "settings.json");
+      writeFileSync(stderrPath, "");
+      gateway = startFakeGateway([]);
+      let release: () => void = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+        teamsGate: held,
+        ...(reply === "a team list"
+          ? { teams: [{ id: "team_123", slug: "example-internal-team", name: "Example Internal Team" }] }
+          : { teamsStatus: 500 }),
+      });
+      writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+      const teamCalls = () => oauth!.requests.filter((request) => request.path === "/v2/teams").length;
+      const providerSetting = () =>
+        existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")).provider : undefined;
+
+      try {
+        session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+          FX_TRACE_SCOPES: "auth,provider",
+        });
+        await session.waitForComposer(TIMEOUT);
+        const providerBefore = providerSetting();
+        await openProviderPicker(session);
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => teamCalls() === 1 && pane.includes("loading teams..."), TIMEOUT);
+
+        // The person names Google while the Vercel team list still loads.
+        for (let i = 0; i < "vercel ".length; i += 1) await session.sendKeys("BSpace");
+        await session.sendLiteral("google ");
+        // The loading line stands under Google's method column, after the space.
+        const googleMethodColumn = new RegExp(`^ {${"┃ /provider google ".length}}loading teams\\.\\.\\.$`, "m");
+        await session.waitForPane((pane) => googleMethodColumn.test(pane), TIMEOUT);
+
+        release();
+        await session.waitForPane(
+          (pane) =>
+            readFileSync(tracePath, "utf8").includes("team list dropped reason=picker_moved") &&
+            pane.includes("plan") &&
+            pane.includes("api-key") &&
+            !pane.includes("loading teams..."),
+          TIMEOUT,
+        );
+        const pane = await session.capturePane();
+        expect(pane).toContain("/provider google");
+        expect(pane).not.toContain("google oauth");
+        expect(pane).not.toContain("no matching sign-in methods");
+        expect(providerSetting()).toBe(providerBefore);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        release();
+      }
+    },
+    60_000,
+  );
+}
 
 tmuxTest(
   "leaving /login while its team list loads redraws the provider rows when the late list is dropped, with no key",
