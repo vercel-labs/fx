@@ -44,6 +44,10 @@ const TAPE_FRAME_WAIT_TIMEOUT_MS = 100;
 // query changes is drawn whole; the rows under it change only their digits,
 // and the count of `↓ 139 more` too.
 const SKILLS_QUERY_TAPE_MARKER = "needle-skill-002";
+// The open skills list's header. The slash menu for a typed `/skills` lists
+// the same skill names, so a name alone does not show the list is open.
+const SKILLS_LIST_MARKER = "skills   < All >";
+const CONTROL_U = 0x15;
 
 const LOCAL_MENU_ACTIONS = [
   { name: "helpOpen", command: "/help", marker: "[All]  General" },
@@ -188,13 +192,16 @@ async function measureAction(
   action: () => void,
   waitReady: () => Promise<unknown>,
   contentMarker?: string,
+  // fx writes each tape frame after handing the bytes to the terminal, so the
+  // pane can show a frame before the tape has it. A marker is the frame's own
+  // signal, so a marked action reads the tape until it holds the marker; an
+  // unmarked one has no such signal, so its re-read is bounded.
+  tapeWaitMs = contentMarker === undefined ? TAPE_FRAME_WAIT_TIMEOUT_MS : TIMEOUT,
 ): Promise<{ firstPaint: number; contentReady: number }> {
   const fromIndex = readCompleteTape(tapePath).length;
   action();
   await waitReady();
-  // fx writes each tape frame after handing the bytes to the terminal, and the
-  // default tape has no per-frame ready signal, so the re-read is bounded.
-  const deadline = Date.now() + TAPE_FRAME_WAIT_TIMEOUT_MS;
+  const deadline = Date.now() + tapeWaitMs;
   let lastError: unknown;
   while (true) {
     try {
@@ -259,6 +266,25 @@ async function waitForEscapedPaneChange(
     await Bun.sleep(2);
   }
   throw new Error(`${label} did not produce a changed escaped pane`);
+}
+
+// Clears the composer and returns once fx has read the C-u, as its stdin
+// frame on the tape shows. In an empty composer C-u changes nothing on the
+// pane, so a pane wait alone can return before fx reads the key; the next
+// measureAction would then start at that late frame, not at its own input.
+async function clearComposerReadByFx(session: TmuxSession, tapePath: string): Promise<void> {
+  const fromIndex = readCompleteTape(tapePath).length;
+  session.sendKeysImmediate(["C-u"]);
+  const deadline = Date.now() + TIMEOUT;
+  while (
+    !readCompleteTape(tapePath)
+      .slice(fromIndex)
+      .some((frame) => frame.kind === 2 && frame.payload.includes(CONTROL_U))
+  ) {
+    if (Date.now() >= deadline) throw new Error("recording did not contain the C-u stdin frame");
+    await Bun.sleep(1);
+  }
+  await session.waitForComposer(TIMEOUT);
 }
 
 async function closeSurface(
@@ -817,7 +843,10 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
         const open = await measureAction(
           fixture.tapePath,
           () => session!.sendKeysImmediate(["Enter"]),
-          () => session!.waitForText(generationName, TIMEOUT),
+          () => session!.waitForPane(
+            (pane) => pane.includes(SKILLS_LIST_MARKER) && pane.includes(generationName),
+            TIMEOUT,
+          ),
           generationName,
         );
         const query = await measureAction(
@@ -835,8 +864,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
       }
 
       for (let cycle = 0; cycle < WARMUPS + SAMPLES; cycle += 1) {
-        await session.sendKeys("C-u");
-        await session.waitForComposer(TIMEOUT);
+        await clearComposerReadByFx(session, fixture.tapePath);
         const open = await measureAction(
           fixture.tapePath,
           () => session!.sendLiteralImmediate("/login "),
@@ -850,8 +878,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
       }
 
       for (let cycle = 0; cycle < WARMUPS + SAMPLES; cycle += 1) {
-        session.sendKeysImmediate(["C-u"]);
-        await session.waitForComposer(TIMEOUT);
+        await clearComposerReadByFx(session, fixture.tapePath);
         const marker = `performance-edit-${cycle}`;
         const edit = await measureAction(
           fixture.tapePath,
@@ -1253,10 +1280,35 @@ describe("tape helpers", () => {
           },
           async () => {},
           "MARKER_THAT_NEVER_APPEARS",
+          TAPE_FRAME_WAIT_TIMEOUT_MS,
         ),
       ).rejects.toThrow("MARKER_THAT_NEVER_APPEARS");
       expect(Date.now() - started).toBeGreaterThanOrEqual(TAPE_FRAME_WAIT_TIMEOUT_MS);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("measureAction reads the tape until it holds a marker the pane showed first", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    let late: ReturnType<typeof setTimeout> | undefined;
+    try {
+      writeFileSync(tapePath, tapeHeader());
+      const latency = await measureAction(
+        tapePath,
+        () => appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help")),
+        async () => {
+          late = setTimeout(
+            () => appendFileSync(tapePath, tapeFrameBytes(1, 3, "[All]  General")),
+            TAPE_FRAME_WAIT_TIMEOUT_MS + 50,
+          );
+        },
+        "[All]  General",
+      );
+      expect(latency).toEqual({ firstPaint: 3, contentReady: 3 });
+    } finally {
+      clearTimeout(late);
       rmSync(dir, { recursive: true, force: true });
     }
   });

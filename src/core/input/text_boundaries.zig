@@ -9,10 +9,10 @@ pub fn nextCharacterEnd(text: []const u8, start: usize) usize {
 
     const first = display_width.displayUnitAt(text, end);
     end += @max(first.byte_len, 1);
-    if (isControlBoundary(text, start)) return @min(end, text.len);
+    if (isStandaloneCharacter(text, start)) return @min(end, text.len);
     while (end < text.len) {
         const continuation = display_width.displayUnitAt(text, end);
-        if (continuation.cell_width != 0 or isControlBoundary(text, end)) break;
+        if (continuation.cell_width != 0 or isStandaloneCharacter(text, end)) break;
         end += @max(continuation.byte_len, 1);
     }
     return @min(end, text.len);
@@ -34,18 +34,31 @@ pub fn previousCharacterStart(text: []const u8, end: usize) usize {
 }
 
 /// Where a forward scan to the character before `end` can start: the
-/// nearest ASCII byte before it, or the text start. An ASCII byte always
-/// starts a whole character, because none is a zero width continuation and
-/// only a keycap sequence, which an ASCII byte begins, groups one with others.
-/// The test "a character scan from the nearest ascii byte finds what a scan
-/// from the text start finds" pins this.
+/// nearest place before it that starts a whole character, or the text start.
+/// The tests "a character scan from the nearest whole character agrees with
+/// a full scan on mixed text" and the one before it pin this.
 fn characterScanStart(text: []const u8, end: usize) usize {
     var index = @min(end, text.len);
     while (index > 0) {
         index -= 1;
-        if (text[index] < 0x80) return index;
+        if (startsWholeCharacter(text, index)) return index;
     }
     return 0;
+}
+
+/// True when a scan from the text start always begins a character at `index`.
+/// An ASCII byte does, since none is a zero width continuation and only a
+/// keycap, which an ASCII byte begins, groups one with others. So does a
+/// standalone character, which nothing before it joins. Another codepoint
+/// does when it has width and no emoji sequence from before covers it, since
+/// a character takes in only zero width units and the rest of its sequence.
+fn startsWholeCharacter(text: []const u8, index: usize) bool {
+    const byte = text[index];
+    if (byte < 0x80) return true;
+    if (byte & 0xC0 == 0x80) return false;
+    if (isStandaloneCharacter(text, index)) return true;
+    if (display_width.displayUnitAt(text, index).cell_width == 0) return false;
+    return !display_width.isInsideEmojiSequence(text, index);
 }
 
 pub fn previousWordStart(text: []const u8, cursor: usize) usize {
@@ -206,9 +219,12 @@ pub fn previousWhitespaceDelimitedTokenStart(
     return pos;
 }
 
-fn isControlBoundary(text: []const u8, start: usize) bool {
+/// A C0 or C1 control, DEL, a zero width space, or a byte order mark is a
+/// character of its own: nothing joins it, and it joins nothing before it.
+fn isStandaloneCharacter(text: []const u8, start: usize) bool {
     const codepoint = display_width.decodeNextRune(text, start).codepoint;
-    return codepoint < 0x20 or codepoint == 0x7F;
+    return codepoint < 0x20 or (codepoint >= 0x7F and codepoint < 0xA0) or
+        codepoint == zero_width_space or codepoint == byte_order_mark;
 }
 
 fn isWhitespaceCharacter(text: []const u8, start: usize) bool {
@@ -351,11 +367,18 @@ test "a zero width space or a byte order mark ends a word" {
     }
 }
 
-test "the character scan starts at the nearest ascii byte before the cursor" {
+test "the character scan starts at the nearest whole character before the cursor" {
     const wide = text_utils.repeat("é", 400);
     try std.testing.expectEqual(@as(usize, wide.len + 2), characterScanStart(wide ++ "a'b", wide.len + 3));
-    try std.testing.expectEqual(@as(usize, 2), characterScanStart("abc" ++ wide, 3 + wide.len));
-    try std.testing.expectEqual(@as(usize, 0), characterScanStart(wide, wide.len));
+    try std.testing.expectEqual(@as(usize, 2), characterScanStart("abc\u{301}\u{302}", "abc\u{301}\u{302}".len));
+    try std.testing.expectEqual(@as(usize, wide.len - "é".len), characterScanStart(wide, wide.len));
+    try std.testing.expectEqual(@as(usize, "日本".len), characterScanStart("日本語", "日本語".len));
+    try std.testing.expectEqual(@as(usize, "’’".len), characterScanStart("’’’", "’’’".len));
+    try std.testing.expectEqual(@as(usize, "👨\u{200d}".len), characterScanStart("👨\u{200d}👩", "👨\u{200d}👩".len));
+    try std.testing.expectEqual(@as(usize, 0), characterScanStart("👨\u{200d}👩\u{200d}👧", "👨\u{200d}👩\u{200d}👧".len));
+    try std.testing.expectEqual(@as(usize, 0), previousCharacterStart("👨\u{200d}👩\u{200d}👧", "👨\u{200d}👩\u{200d}👧".len));
+    try std.testing.expectEqual(@as(usize, 0), characterScanStart("👍🏽", "👍🏽".len));
+    try std.testing.expectEqual(@as(usize, "é".len), characterScanStart("éé\u{301}\u{302}", "éé\u{301}\u{302}".len));
     try std.testing.expectEqual(@as(usize, 0), characterScanStart("", 0));
 }
 
@@ -373,7 +396,30 @@ fn previousCharacterStartFromTextStart(text: []const u8, end: usize) usize {
     return previous;
 }
 
-test "a character scan from the nearest ascii byte finds what a scan from the text start finds" {
+test "the character scan starts at a standalone character" {
+    for ([_][]const u8{ "\u{85}", "\u{9f}", "\u{200b}", "\u{feff}" }) |mark| {
+        const run = try std.mem.concat(std.testing.allocator, u8, &.{ "foo", mark, mark, mark });
+        defer std.testing.allocator.free(run);
+        try std.testing.expectEqual(run.len - mark.len, characterScanStart(run, run.len));
+        try std.testing.expectEqual(run.len - mark.len, previousCharacterStart(run, run.len));
+    }
+}
+
+test "the character scan starts at the character before the cursor in runs that do not join" {
+    const runs = [_][]const u8{
+        "か\u{3099}\u{3099}\u{3099}\u{3099}",
+        "가\u{1161}\u{1161}\u{1161}\u{1161}",
+        "🇺🇸🇺🇸🇺🇸🇺🇸",
+        "日\u{200d}日\u{200d}日\u{200d}日",
+    };
+    for (runs) |run| {
+        const previous = previousCharacterStartFromTextStart(run, run.len);
+        try std.testing.expect(previous > 0);
+        try std.testing.expectEqual(previous, characterScanStart(run, run.len));
+    }
+}
+
+test "a character scan from the nearest whole character finds what a scan from the text start finds" {
     const cases = [_][]const u8{
         "",                          "ascii only",               "e\u{301}\u{302}'s",
         "❤️'hi'",
@@ -389,6 +435,78 @@ test "a character scan from the nearest ascii byte finds what a scan from the te
         for (0..text.len + 2) |end| {
             try std.testing.expectEqual(previousCharacterStartFromTextStart(text, end), previousCharacterStart(text, end));
         }
+    }
+}
+
+test "a character scan from the nearest whole character agrees with a full scan on mixed text" {
+    const pieces = [_][]const u8{
+        "a",         "'",         " ",        "\n",       "\x1b",
+        "é",
+        "e",         "\u{301}",   "\u{302}",  "\u{200d}", "\u{200b}",
+        "\u{feff}",  "\u{fe0f}",  "\u{20e3}", "#",        "1",
+        "🇺",
+        "🇸",
+        "👍",
+        "🏽",
+        "👨",
+        "👩",
+        "❤",
+        "🏴",
+        "\u{e0067}", "\u{e007f}",
+        "日",
+        "’",
+        "ア",
+        "\u{3099}",
+        "ᄀ",
+        "\u{1161}",
+        "か",
+        "가",
+        "\u{309a}",
+        "👨\u{200d}👩\u{200d}👧\u{200d}👦",
+        "🏳\u{fe0f}\u{200d}🌈",
+        "\u{85}",    "\u{9f}",    "\x80",     "\xe2\x80", "\xf0\x9f",
+        "\xff",
+    };
+    var prng = std.Random.DefaultPrng.init(0x5216);
+    const random = prng.random();
+    var buffer: [96]u8 = undefined;
+    for (0..4000) |_| {
+        var len: usize = 0;
+        const count = random.intRangeAtMost(usize, 1, 14);
+        for (0..count) |_| {
+            const piece = pieces[random.uintLessThan(usize, pieces.len)];
+            if (len + piece.len > buffer.len) break;
+            @memcpy(buffer[len..][0..piece.len], piece);
+            len += piece.len;
+        }
+        const text = buffer[0..len];
+        for (0..text.len + 1) |end| {
+            try std.testing.expectEqual(previousCharacterStartFromTextStart(text, end), previousCharacterStart(text, end));
+        }
+    }
+}
+
+test "a C1 control inside a word ends it" {
+    for ([_][]const u8{ "\u{80}", "\u{85}", "\u{9f}" }) |control| {
+        const split = try std.mem.concat(std.testing.allocator, u8, &.{ "foo", control, "bar" });
+        defer std.testing.allocator.free(split);
+        try std.testing.expectEqual(@as(usize, "foo".len), nextCharacterEnd(split, "fo".len));
+        try std.testing.expectEqual(@as(usize, "foo".len + control.len), previousWordStart(split, split.len));
+        try std.testing.expectEqual(@as(usize, "foo".len), nextWordEnd(split, 0));
+    }
+}
+
+test "a zero width space or a byte order mark inside a word ends it" {
+    for ([_][]const u8{ "\u{200b}", "\u{feff}" }) |mark| {
+        const split = try std.mem.concat(std.testing.allocator, u8, &.{ "foo", mark, "bar" });
+        defer std.testing.allocator.free(split);
+        try std.testing.expectEqual(@as(usize, "foo".len), nextCharacterEnd(split, "fo".len));
+        try std.testing.expectEqual(@as(usize, "foo".len + mark.len), previousWordStart(split, split.len));
+        try std.testing.expectEqual(@as(usize, "foo".len), nextWordEnd(split, 0));
+
+        const quoted = try std.mem.concat(std.testing.allocator, u8, &.{ "a", mark, "'hi" });
+        defer std.testing.allocator.free(quoted);
+        try std.testing.expectEqual(quoted.len - "hi".len, previousWordStart(quoted, quoted.len));
     }
 }
 

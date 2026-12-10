@@ -2713,12 +2713,17 @@ pub const Runtime = struct {
     retired_catalogs: std.ArrayList(*CatalogGeneration) = .empty,
     next_refresh_generation: u64 = 0,
     fresh_through_generation: u64 = 0,
-    failed_refresh_generation: ?u64 = null,
+    /// The newest generation whose scan failed since the last adopted
+    /// catalog. Scans end in the order they were asked for, so it answers
+    /// every older generation that no later scan made current too.
+    newest_failed_generation: ?u64 = null,
     pending_refresh_action: ?PendingRefreshAction = null,
     refresh_task: ?*CatalogRefreshTask = null,
     refresh_pending: ?PendingRefresh = null,
     /// The refresh that began while the person wrote the prompt in the
-    /// composer, after every turn that could change a skill had ended. The
+    /// composer, after every turn that could change a skill had ended and
+    /// after every refresh anyone else asked for, such as a `/mods` change
+    /// (`requestRefresh` forgets it). The
     /// prompt waits on it when it is sent, in place of a scan of its own,
     /// which would hold the send for a whole scan of the skill folders.
     draft_refresh_generation: ?u64 = null,
@@ -2752,6 +2757,9 @@ pub const Runtime = struct {
         home: ?[]const u8,
         root_policy: skill_contract.RootPolicy,
     ) !u64 {
+        // First, before any step can fail: whoever asks for a refresh knows
+        // the skills may have changed since the draft refresh read them.
+        self.forgetDraftRefresh();
         const configured_home = home orelse {
             const generation = self.nextGeneration();
             self.fresh_through_generation = @max(
@@ -2795,6 +2803,7 @@ pub const Runtime = struct {
         home: ?[]const u8,
         root_policy: skill_contract.RootPolicy,
     ) !u64 {
+        self.forgetDraftRefresh();
         const configured_home = home orelse return self.requestRefresh(alloc, workspace_root, null, root_policy);
         const generation = self.nextGeneration();
         if (self.refresh_task) |task| {
@@ -2877,7 +2886,7 @@ pub const Runtime = struct {
     /// differs. On failure the task and the active catalog are unchanged.
     fn takeRefreshResult(self: *Runtime, alloc: Allocator, task: *CatalogRefreshTask) Allocator.Error!RefreshCompletion {
         if (task.failure != null) {
-            self.failed_refresh_generation = task.generation;
+            self.newest_failed_generation = @max(self.newest_failed_generation orelse 0, task.generation);
             return .failed;
         }
         if (!task.unchanged) {
@@ -2957,8 +2966,8 @@ pub const Runtime = struct {
 
     pub fn generationStatus(self: *const Runtime, generation: u64) GenerationStatus {
         if (self.fresh_through_generation >= generation) return .current;
-        if (self.failed_refresh_generation) |failed| {
-            if (failed == generation) return .failed;
+        if (self.newest_failed_generation) |failed| {
+            if (failed >= generation) return .failed;
         }
         return .pending;
     }
@@ -2979,8 +2988,8 @@ pub const Runtime = struct {
         self.draft_refresh_generation = generation;
     }
 
-    /// A turn ended, and it may have changed a skill after the draft refresh
-    /// read it.
+    /// A turn ended, or a refresh was asked for: a skill may have changed
+    /// after the draft refresh read it.
     pub fn forgetDraftRefresh(self: *Runtime) void {
         self.draft_refresh_generation = null;
     }
@@ -3179,7 +3188,7 @@ pub const Runtime = struct {
             self.fresh_through_generation,
             generation,
         );
-        self.failed_refresh_generation = null;
+        self.newest_failed_generation = null;
         // The index lists the rows for the composer text, which this runtime
         // never sees; until the next `menuTextChanged` the readers filter
         // the new catalog themselves.
@@ -4708,13 +4717,41 @@ test "a sent prompt takes the draft refresh once, unless an agent works or the r
     try std.testing.expectEqual(@as(?u64, null), runtime.draft_refresh_generation);
 
     runtime.noteDraftRefresh(6);
-    runtime.failed_refresh_generation = 6;
+    runtime.newest_failed_generation = 6;
     try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
 
     // One still running is the prompt's to wait on.
     runtime.noteDraftRefresh(8);
     try std.testing.expectEqual(Runtime.GenerationStatus.pending, runtime.generationStatus(8));
     try std.testing.expectEqual(@as(?u64, 8), runtime.takeDraftRefresh(false));
+}
+
+test "a refresh asked for after the draft refresh began makes the sent prompt ask for its own" {
+    const alloc = std.testing.allocator;
+    const policy: skill_contract.RootPolicy = .{ .managed_root_source = .global_fx };
+    var runtime = Runtime{};
+    runtime.noteDraftRefresh(try runtime.requestRefresh(alloc, "/tmp", null, policy));
+    // Such as the refresh that `/mods enable` or `/skills create` asks for once it changed a skill.
+    _ = try runtime.requestRefresh(alloc, "/tmp", null, policy);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    runtime.noteDraftRefresh(try runtime.requestRefresh(alloc, "/tmp", null, policy));
+    _ = try runtime.requestWorkspaceRefresh(alloc, "/tmp", null, policy);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+}
+
+test "a generation reads failed once any scan as new as it failed, also when a newer one failed after it" {
+    var runtime = Runtime{ .next_refresh_generation = 6, .fresh_through_generation = 4 };
+    runtime.newest_failed_generation = 6;
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(4));
+    // Its own scan failed, and a newer one failed before anyone read it.
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(5));
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(6));
+    try std.testing.expectEqual(Runtime.GenerationStatus.pending, runtime.generationStatus(7));
+
+    // So the sent prompt asks for a refresh of its own, and never waits out the limit on one that ended.
+    runtime.noteDraftRefresh(5);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
 }
 
 /// Tests only: whether the active catalog holds a skill named `name`.
