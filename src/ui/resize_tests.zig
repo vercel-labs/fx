@@ -1805,7 +1805,7 @@ test "streamed tab indented fence closes and releases the following prose" {
     const prose_row = try findRowContaining(&h, "prose after");
     try std.testing.expect(prose_row > code_row);
     const prose_cell = h.vt.cellAt(prose_row, 2) orelse return error.TestMissingCell;
-    try std.testing.expect(prose_cell.style.fg.eql(.default));
+    try std.testing.expect(prose_cell.style.eql(.{}));
     try expectGridNotContains(&h, "│ ```");
     try expectGridNotContains(&h, "│ prose");
 }
@@ -2190,8 +2190,7 @@ test "streamed link with parenthesized destination keeps the full URL" {
         h.vt.hyperlinkUrl(link_cell.style.hyperlink_id) orelse return error.TestMissingHyperlink,
     );
     const tail_cell = h.vt.cellAt(row, 13) orelse return error.TestMissingTailCell;
-    try std.testing.expectEqual(@as(u32, 0), tail_cell.style.hyperlink_id);
-    try std.testing.expect(!tail_cell.style.flags.underline);
+    try std.testing.expect(tail_cell.style.eql(.{}));
 }
 
 test "streamed double backtick span and entities render as plain characters" {
@@ -2217,7 +2216,7 @@ test "streamed double backtick span and entities render as plain characters" {
     const inner_tick = h.vt.cellAt(row, 9) orelse return error.TestMissingInlineCodeCell;
     try std.testing.expect(inner_tick.style.fg.eql(.{ .indexed = 255 }));
     const prose_cell = h.vt.cellAt(row, 17) orelse return error.TestMissingProseCell;
-    try std.testing.expect(prose_cell.style.fg.eql(.default));
+    try std.testing.expect(prose_cell.style.eql(.{}));
     try expectGridNotContains(&h, "``");
     try expectGridNotContains(&h, "&amp;");
 }
@@ -2273,7 +2272,7 @@ test "streamed unmatched emphasis markers stay literal and unstyled" {
     const code_row = try findRowContaining(&h, "zig build");
     try expectRowTrimmedEquals(&h, code_row, "  run `zig build");
     const code_cell = h.vt.cellAt(code_row, 8) orelse return error.TestMissingCell;
-    try std.testing.expect(code_cell.codepoint == 'z' and code_cell.style.fg.eql(.default));
+    try std.testing.expect(code_cell.codepoint == 'z' and code_cell.style.eql(.{}));
 }
 
 test "streamed nested and mixed emphasis pairs resolve on the grid" {
@@ -2301,7 +2300,7 @@ test "streamed nested and mixed emphasis pairs resolve on the grid" {
     const d_cell = h.vt.cellAt(under_row, 13) orelse return error.TestMissingCell;
     try std.testing.expect(d_cell.codepoint == 'd' and d_cell.style.flags.italic);
     const end_cell = h.vt.cellAt(under_row, 15) orelse return error.TestMissingCell;
-    try std.testing.expect(end_cell.codepoint == 'e' and !end_cell.style.flags.italic);
+    try std.testing.expect(end_cell.codepoint == 'e' and end_cell.style.eql(.{}));
 
     const both_row = try findRowContaining(&h, "both and");
     try expectRowTrimmedEquals(&h, both_row, "  both and **** literal x");
@@ -2317,7 +2316,7 @@ test "streamed nested and mixed emphasis pairs resolve on the grid" {
     const italic_cell = h.vt.cellAt(plain_row, 7) orelse return error.TestMissingCell;
     try std.testing.expect(italic_cell.codepoint == 'i' and italic_cell.style.flags.italic);
     const plain_cell = h.vt.cellAt(plain_row, 15) orelse return error.TestMissingCell;
-    try std.testing.expect(plain_cell.codepoint == 'p' and !plain_cell.style.flags.italic);
+    try std.testing.expect(plain_cell.codepoint == 'p' and plain_cell.style.eql(.{}));
 }
 
 test "streamed inline code color survives shrink and grow" {
@@ -2569,7 +2568,7 @@ test "a provisional tail draws an open bold run only once it closes, formatted b
     try std.testing.expect(bold_cell.codepoint == 'b' and bold_cell.style.flags.bold);
     const plain_index = std.mem.find(u8, buf.items, "Streaming") orelse return error.TestMissingPlainWord;
     const plain_cell = h.vt.cellAt(row, @intCast(plain_index + 1)) orelse return error.TestMissingCell;
-    try std.testing.expect(plain_cell.codepoint == 'S' and !plain_cell.style.flags.bold);
+    try std.testing.expect(plain_cell.codepoint == 'S' and plain_cell.style.eql(.{}));
 }
 
 test "a cancelled tail freezes into the same bold row it showed" {
