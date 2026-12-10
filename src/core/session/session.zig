@@ -2402,7 +2402,7 @@ test "the turns a provider block kept send the block model's reasoning from anot
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const elsewhere: core_types.ProviderReplay = .{ .source = .{ .provider = .codex, .model = "openai/gpt-6.1-sol" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"x\"}]" };
-    const kept = [_]HistoryTurn{
+    const named = [_]HistoryTurn{
         .{ .compacted_summary = .{
             .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\",\"provider\":{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2}}"),
             .removed_turn_count = 1,
@@ -2411,13 +2411,6 @@ test "the turns a provider block kept send the block model's reasoning from anot
         .{ .assistant = .{ .user = .{ .text = @constCast("kept one") }, .assistant = @constCast("a"), .provider_replay = elsewhere } },
         .{ .assistant = .{ .user = .{ .text = @constCast("kept two") }, .assistant = @constCast("b"), .provider_replay = elsewhere } },
     };
-    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
-    try appendHistoryChatMessages(arena, &messages, &kept);
-    try std.testing.expectEqual(@as(usize, 5), messages.items.len);
-    try std.testing.expect(messages.items[2].provider_replay == null);
-    // The newest turn goes through its own range, which starts after the block.
-    try std.testing.expect(messages.items[4].provider_replay == null);
-
     // A block whose provider fx cannot name goes as fx's text and keeps
     // nothing, so the turns after it keep their own reasoning.
     const unnamed = [_]HistoryTurn{
@@ -2426,16 +2419,29 @@ test "the turns a provider block kept send the block model's reasoning from anot
             .removed_turn_count = 1,
             .compaction_count = 1,
         } },
-        kept[1],
-        kept[2],
+        named[1],
+        named[2],
     };
-    messages = .empty;
-    try appendHistoryChatMessages(arena, &messages, &unnamed);
-    try std.testing.expectEqual(@as(usize, 5), messages.items.len);
-    try std.testing.expectEqual(core_types.ChatRole.user, messages.items[0].role);
-    try std.testing.expect(messages.items[0].provider_replay == null);
-    try std.testing.expect(messages.items[2].provider_replay != null);
-    try std.testing.expect(messages.items[4].provider_replay != null);
+    const Projection = enum { whole, steering };
+    // A closed history goes in one range from its start. A steering
+    // continuation sends the newest turn in its own range, which starts
+    // after the block, so the block's kept turns are counted from before it.
+    for ([_]Projection{ .whole, .steering }) |projection| {
+        for ([_][]const HistoryTurn{ &named, &unnamed }, [_]bool{ false, true }) |history, keeps| {
+            var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+            switch (projection) {
+                .whole => try appendHistoryChatMessages(arena, &messages, history),
+                .steering => try appendSteeringActiveContextHistoryChatMessages(arena, &messages, history, 0),
+            }
+            try std.testing.expectEqual(keeps, messages.items[0].provider_replay == null);
+            for ([_][]const u8{ "a", "b" }) |reply| {
+                const sent = for (messages.items) |item| {
+                    if (item.role == .assistant and item.content != null and std.mem.eql(u8, item.content.?, reply)) break item;
+                } else return error.TestExpectedReply;
+                try std.testing.expectEqual(keeps, sent.provider_replay != null);
+            }
+        }
+    }
 }
 
 test "active context rejects corrupt retained-tail accounting" {

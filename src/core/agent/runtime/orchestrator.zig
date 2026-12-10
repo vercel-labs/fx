@@ -9727,7 +9727,44 @@ pub const BeforeSummary = struct {
 /// The sizes compaction works with for `provider`'s `model`, including what
 /// `agent` measured of its recent requests to them: their fixed part, and how
 /// far fx's token estimate ran from the provider's count.
-pub fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
+/// The sizes a `/compact` works with. It runs outside a turn, so first it
+/// takes the calibration `history` saved for `provider`'s `model`, as a
+/// turn's first request does: after a resume, or once the conversation came
+/// back to them from another provider or model.
+pub fn manualCompactionSize(arena: Allocator, agent: *runtime_agent.Agent, history: []const types.HistoryTurn, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) Allocator.Error!compactor.Size {
+    agent.restoreRequestTokenCalibration(history, try model_provider.routeKey(arena, provider, model));
+    return compactionSize(agent, capabilities, percent, provider, model);
+}
+
+test "a /compact takes the calibration its history saved for its own provider and model" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const measured = runtime_prompt_context.RequestCost{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 };
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = runtime_prompt_context.estimateOf(measured) },
+    };
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .model_calls = &calls },
+    } }};
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    // Another provider that names the same model measured the last request.
+    agent.storeRequestTokenCalibration("codex\x00fixture/model", .{ .request = measured, .exact_input_tokens = 7 });
+
+    const size = try manualCompactionSize(arena, &agent, &history, .{}, 80, .gateway, "fixture/model");
+    const correction = size.correction orelse return error.TestExpectedCorrection;
+    try std.testing.expectEqual(@as(usize, 100), correction.estimated);
+    try std.testing.expectEqual(@as(usize, 90), correction.measured);
+
+    // A provider and model with no saved call of their own get none.
+    const elsewhere = try manualCompactionSize(arena, &agent, &history, .{}, 80, .gateway, "other/model");
+    try std.testing.expect(elsewhere.correction == null);
+}
+
+fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
     var size = compactor.Size.of(capabilities, percent);
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
