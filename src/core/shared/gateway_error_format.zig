@@ -814,6 +814,21 @@ test "formatHttpErrorMessage masks structured and fallback secrets" {
     try std.testing.expect(std.mem.find(u8, fallback, secret) == null);
 }
 
+test "formatHttpErrorMessage masks a standalone AI Gateway key and Google token that an error quotes" {
+    const alloc = std.testing.allocator;
+    const structured = try formatHttpErrorMessage(
+        alloc,
+        .unauthorized,
+        "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"key vck_Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0 is not valid\"}}",
+    );
+    defer alloc.free(structured);
+    try std.testing.expectEqualStrings("API access denied · HTTP 401 · invalid_api_key: key [redacted] is not valid", structured);
+
+    const fallback = try formatHttpErrorMessage(alloc, .unauthorized, "token ya29.a0AfB_fakeAccessToken0123456789abcdef expired");
+    defer alloc.free(fallback);
+    try std.testing.expectEqualStrings("HTTP 401: token [redacted] expired", fallback);
+}
+
 test "formatHttpErrorNotice keeps the provider message and puts Token Pass rows after it" {
     const alloc = std.testing.allocator;
     const detail =
