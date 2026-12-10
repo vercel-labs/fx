@@ -5,6 +5,7 @@ const types = @import("../../shared/types.zig");
 const checkpoint_codec = @import("checkpoint.zig");
 const session_codec = @import("../../session/session_codec.zig");
 const runtime_prompt_context = @import("prompt_context.zig");
+const request_image_budget = @import("request_image_budget.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
@@ -106,6 +107,11 @@ pub const Agent = struct {
     /// A request size limit learned from a provider rejection, kept for later
     /// requests to the same model in this conversation. Plain value state.
     request_byte_limit: ?RequestByteLimitState = null,
+    /// The images this conversation's model took and the ones a provider
+    /// refused, which later requests leave out. Kept through a compaction,
+    /// since a refused image can stay in the turns it keeps. Plain value
+    /// state.
+    image_refusals: request_image_budget.ImageRefusals = .{},
     /// `/compact` asked for a compaction the provider writes: the next
     /// request compacts first, as if it were due. Set and read it through
     /// `requestCompaction` and `compactionRequestedFor`. Plain value state.
@@ -221,6 +227,7 @@ pub const Agent = struct {
         // The new conversation's instructions and tools can differ, so its
         // first request measures its own fixed part.
         self.request_fixed_tokens = null;
+        self.image_refusals = .{};
     }
 
     /// Frees every saved turn so a compaction can put its checkpoint in their
@@ -450,6 +457,7 @@ pub const Agent = struct {
         // Replaced history no longer resembles the calibrated request.
         self.request_token_calibration = null;
         self.request_byte_limit = null;
+        self.image_refusals = .{};
         // The replaced conversation's last request measured this; the next
         // request of `history` measures its own.
         self.request_fixed_tokens = null;

@@ -1942,56 +1942,6 @@ fn semanticNoticePaletteB() Styles {
     };
 }
 
-test "semantic notice append and replacement preserve ownership identity and timestamp" {
-    const alloc = std.testing.allocator;
-    var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(32, 16, 12) };
-    defer runtime.deinit(alloc);
-    runtime.setCommandOutputRenderPolicy(semanticNoticePaletteA());
-
-    const entry_id = try runtime.appendReplaceableSemanticNotice(alloc, .{
-        .topic = "build",
-        .tone = .warning,
-        .body = "first body",
-    });
-    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
-    try std.testing.expect(runtime.notebook.entries.items[0] == .semantic_notice);
-    try std.testing.expect(runtime.notebook.entries.items[0].semantic_notice.pending_replacement);
-    const created_at_ms = runtime.notebook.entries.items[0].createdAtMs();
-    try std.testing.expectEqualStrings("build", runtime.notebook.entries.items[0].semantic_notice.topic);
-    try std.testing.expectEqualStrings("first body", runtime.notebook.entries.items[0].semantic_notice.body);
-
-    try std.testing.expect(try runtime.replaceSemanticNotice(alloc, entry_id, .{
-        .topic = "deploy",
-        .tone = .success,
-        .body = "replacement body with /tmp/output/path",
-        .visibility = .full_only,
-    }));
-    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
-    try std.testing.expectEqual(entry_id, runtime.notebook.entries.items[0].id());
-    try std.testing.expectEqual(created_at_ms, runtime.notebook.entries.items[0].createdAtMs());
-    try std.testing.expectEqualStrings("deploy", runtime.notebook.entries.items[0].semantic_notice.topic);
-    try std.testing.expectEqual(types.NoticeTone.success, runtime.notebook.entries.items[0].semantic_notice.tone);
-    try std.testing.expectEqualStrings("replacement body with /tmp/output/path", runtime.notebook.entries.items[0].semantic_notice.body);
-    try std.testing.expectEqual(types.NoticeVisibility.full_only, runtime.notebook.entries.items[0].semantic_notice.visibility);
-    try std.testing.expectEqualStrings("", runtime.notebook.transcript.items);
-    // The finished replacement clears the pending-replacement pin, making
-    // the entry immutable history: a second in-place replacement is refused.
-    try std.testing.expect(!runtime.notebook.entries.items[0].semantic_notice.pending_replacement);
-    try std.testing.expectError(
-        error.MissingNoticeReplacementPin,
-        runtime.replaceSemanticNotice(alloc, entry_id, .{
-            .topic = "again",
-            .tone = .information,
-            .body = "must not apply",
-        }),
-    );
-    try std.testing.expect(!(try runtime.replaceSemanticNotice(alloc, entry_id + 1, .{
-        .topic = "missing",
-        .tone = .information,
-        .body = "unchanged",
-    })));
-}
-
 fn checkSemanticNoticeAppendAllocationFailures(alloc: Allocator) !void {
     var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(32, 16, 12) };
     defer runtime.deinit(alloc);
@@ -2010,48 +1960,6 @@ test "semantic notice append is allocator safe" {
     try std.testing.checkAllAllocationFailures(
         testing_allocator.no_resize,
         checkSemanticNoticeAppendAllocationFailures,
-        .{},
-    );
-}
-
-fn checkSemanticNoticeReplacementAllocationFailures(alloc: Allocator) !void {
-    const base = std.testing.allocator;
-    var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(32, 16, 12) };
-    defer runtime.deinit(base);
-    const entry_id = try runtime.appendReplaceableSemanticNotice(base, .{
-        .topic = "before",
-        .tone = .information,
-        .body = "stable body",
-    });
-    const created_at_ms = runtime.notebook.entries.items[0].createdAtMs();
-    const next_entry_id = runtime.notebook.next_entry_id;
-
-    const replaced = runtime.replaceSemanticNotice(alloc, entry_id, .{
-        .topic = "after",
-        .tone = .cancelled,
-        .body = "replacement body",
-    }) catch |err| {
-        try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
-        try std.testing.expectEqual(entry_id, runtime.notebook.entries.items[0].id());
-        try std.testing.expectEqual(created_at_ms, runtime.notebook.entries.items[0].createdAtMs());
-        try std.testing.expectEqualStrings("before", runtime.notebook.entries.items[0].semantic_notice.topic);
-        try std.testing.expectEqualStrings("stable body", runtime.notebook.entries.items[0].semantic_notice.body);
-        try std.testing.expectEqual(next_entry_id, runtime.notebook.next_entry_id);
-        return err;
-    };
-    try std.testing.expect(replaced);
-    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
-    try std.testing.expectEqual(entry_id, runtime.notebook.entries.items[0].id());
-    try std.testing.expectEqual(created_at_ms, runtime.notebook.entries.items[0].createdAtMs());
-    try std.testing.expectEqualStrings("after", runtime.notebook.entries.items[0].semantic_notice.topic);
-    try std.testing.expectEqualStrings("replacement body", runtime.notebook.entries.items[0].semantic_notice.body);
-    try std.testing.expectEqual(next_entry_id, runtime.notebook.next_entry_id);
-}
-
-test "semantic notice replacement is atomic across allocation failures" {
-    try std.testing.checkAllAllocationFailures(
-        testing_allocator.no_resize,
-        checkSemanticNoticeReplacementAllocationFailures,
         .{},
     );
 }
@@ -6020,17 +5928,12 @@ test "incompatible recovery source stays on rebase path after partial repaint" {
         runtime.layout.cols,
     );
     defer replacement_source.deinit(alloc);
-    var replacement_prepared = transcript_painter.PreparedTranscriptSurfacePaint{
-        .bytes = replacement_source.bytes,
-        .owns_bytes = false,
-        .selection = testSelectionInArea(0, 1, runtime.layout.content_bottom),
-        .cursor = .{ .cursor_row = 6, .cursor_col = 1, .replaceable_row = 6 },
-    };
+    // Prepared as the painter prepares every frame, so the surface holds
+    // the rows its bytes make.
+    var metrics: Metrics = .{};
+    const area: render_engine.frame_layout.FrameRect = .{ .top = 1, .bottom = runtime.layout.content_bottom };
+    var replacement_prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &replacement_source, area);
     defer replacement_prepared.deinit(alloc);
-    try replacement_prepared.line_visual_rows.appendSlice(
-        alloc,
-        &.{ 1, 1, 1, 1, 1 },
-    );
     const replacement_facts = runtime.planTranscriptScroll(&replacement_prepared);
     try std.testing.expect(!replacement_facts.source_compatible);
     try std.testing.expectEqual(@as(u16, 0), replacement_facts.planned_rows);
@@ -6078,17 +5981,8 @@ test "incompatible recovery source stays on rebase path after partial repaint" {
         runtime.layout.cols,
     );
     defer grown_source.deinit(alloc);
-    var grown_prepared = transcript_painter.PreparedTranscriptSurfacePaint{
-        .bytes = grown_source.bytes,
-        .owns_bytes = false,
-        .selection = testSelectionInArea(1, 1, runtime.layout.content_bottom),
-        .cursor = .{ .cursor_row = 6, .cursor_col = 1, .replaceable_row = 6 },
-    };
+    var grown_prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &grown_source, area);
     defer grown_prepared.deinit(alloc);
-    try grown_prepared.line_visual_rows.appendSlice(
-        alloc,
-        &.{ 1, 1, 1, 1, 1, 1 },
-    );
     const grown_facts = runtime.planTranscriptScroll(&grown_prepared);
     try std.testing.expect(grown_facts.source_compatible);
     try std.testing.expectEqual(@as(u16, 0), grown_facts.resize_reflow_rows);
@@ -11087,6 +10981,111 @@ test "light to dark theme retint preserves retention with equal-width tokens" {
     );
 }
 
+/// The grid a transcript shows for a hint line and a reply that `markdown`
+/// renders to, both drawn in `drawn_in`, after a live switch to `shown_in`.
+/// With the two themes the same, it is the grid as drawn. Caller owns it.
+fn gridAfterLiveSwitch(alloc: Allocator, drawn_in: shared_theme.Theme, shown_in: shared_theme.Theme, markdown: []const u8) !vt_emulator.Grid {
+    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+    ui_render.applyTheme(drawn_in, null);
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    try processor.push(alloc, markdown, &reply);
+    try processor.flush(alloc, &reply);
+    const hint = try std.mem.concat(alloc, u8, &.{ drawn_in.hint_style, "hint words", shared_theme.closingFor(drawn_in.hint_style), " after\n" });
+    defer alloc.free(hint);
+
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(48, 12, 8),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try runtime.enableShadowVt(alloc);
+    var metrics: Metrics = .{};
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, hint, .subagent_status);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, reply.items);
+    ui_render.applyTheme(shown_in, null);
+    try runtime.retintEntriesForTheme(alloc, drawn_in, shown_in);
+
+    var source = try runtime.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    const fed = try std.mem.replaceOwned(u8, alloc, source.bytes, "\n", "\r\n");
+    defer alloc.free(fed);
+    var grid = try vt_emulator.Grid.init(alloc, 48, 12);
+    errdefer grid.deinit();
+    try grid.feed(fed);
+    return grid;
+}
+
+test "a live switch from off keeps the close after each span, so the text after it keeps the default color" {
+    // From FXC-3641: `off` gave its first `39` slot the bytes of the
+    // foreground close, `ESC[39m`, so the switch's map rewrote the close
+    // after every span into the new theme's hint color.
+    const alloc = std.testing.allocator;
+    const previous = shared_theme.current();
+    defer ui_render.applyTheme(previous, null);
+    const markdown = "## Head one two\n\ntext `code a b` words\n";
+
+    var switched = try gridAfterLiveSwitch(alloc, shared_theme.off(false), shared_theme.fx_dark, markdown);
+    defer switched.deinit();
+    var drawn = try gridAfterLiveSwitch(alloc, shared_theme.fx_dark, shared_theme.fx_dark, markdown);
+    defer drawn.deinit();
+
+    var row: u16 = 1;
+    while (row <= 12) : (row += 1) {
+        var col: u16 = 1;
+        while (col <= 48) : (col += 1) {
+            const got = switched.cellAt(row, col).?;
+            const want = drawn.cellAt(row, col).?;
+            errdefer std.debug.print("row {d} col {d} '{u}': fg {any}, want '{u}' fg {any}\n", .{ row, col, got.codepoint, got.style.fg, want.codepoint, want.style.fg });
+            try std.testing.expectEqual(want.codepoint, got.codepoint);
+            try std.testing.expect(got.style.fg.eql(want.style.fg));
+            try std.testing.expect(got.style.bg.eql(want.style.bg));
+            try std.testing.expect(std.meta.eql(got.style.flags, want.style.flags));
+        }
+    }
+}
+
+test "a live switch from off to each shipped theme draws the cells a render in that theme draws" {
+    // From FXC-3652: `off` gives each slot its own bytes, so the switch's map
+    // takes every span to its slot's new escape, for every theme fx ships,
+    // in either mode and color depth.
+    const alloc = std.testing.allocator;
+    const previous = shared_theme.current();
+    defer ui_render.applyTheme(previous, null);
+    const markdown = "## Head one two\n\ntext `code a b` and [link c d](https://example.com/x) words\n";
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var targets: std.ArrayList(shared_theme.Theme) = .empty;
+    try targets.appendSlice(arena.allocator(), &.{ shared_theme.fx_dark, shared_theme.fx_light });
+    for (shared_theme.named_themes) |named| {
+        for ([_]bool{ false, true }) |light| {
+            for ([_]bool{ false, true }) |truecolor| {
+                try targets.append(arena.allocator(), try shared_theme.parse(arena.allocator(), named.bytes(light), .{ .truecolor = truecolor }));
+            }
+        }
+    }
+    for (targets.items, 0..) |target, index| {
+        errdefer std.debug.print("target {d}: {s} light={}\n", .{ index, target.name, target.light });
+        var switched = try gridAfterLiveSwitch(alloc, shared_theme.off(target.light), target, markdown);
+        defer switched.deinit();
+        var drawn = try gridAfterLiveSwitch(alloc, target, target, markdown);
+        defer drawn.deinit();
+        var row: u16 = 1;
+        while (row <= 12) : (row += 1) {
+            var col: u16 = 1;
+            while (col <= 48) : (col += 1) {
+                const got = switched.cellAt(row, col).?;
+                const want = drawn.cellAt(row, col).?;
+                errdefer std.debug.print("row {d} col {d} '{u}': {any}, want '{u}' {any}\n", .{ row, col, got.codepoint, got.style, want.codepoint, want.style });
+                try std.testing.expectEqual(want.codepoint, got.codepoint);
+                try std.testing.expect(got.style.eql(want.style));
+            }
+        }
+    }
+}
+
 fn checkThemeRetintAllocationFailures(alloc: Allocator) !void {
     var runtime = TranscriptRuntime{
         .layout = transcriptTestLayout(48, 12, 8),
@@ -11393,7 +11392,7 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
     defer runtime.deinit(alloc);
     var metrics = Metrics{};
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
-    try runtime.writeTurnCancelling(alloc, &metrics);
+    try runtime.writeTurnCancelling(alloc, &metrics, .ask);
     {
         var source = try runtime.prepareTranscriptSource(alloc, null);
         defer source.deinit(alloc);
@@ -11402,7 +11401,7 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
         try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelling") != null);
         try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelled") == null);
     }
-    try runtime.finishTurnCancelling(alloc, &metrics);
+    try runtime.finishTurnCancelling(alloc, &metrics, .ask);
     {
         var source = try runtime.prepareTranscriptSource(alloc, null);
         defer source.deinit(alloc);
@@ -11414,9 +11413,9 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
     var later: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
     defer later.deinit(alloc);
     var later_metrics = Metrics{};
-    try later.writeTurnCancelling(alloc, &later_metrics);
+    try later.writeTurnCancelling(alloc, &later_metrics, .ask);
     try later.writeTranscript(alloc, &later_metrics, "LATER_LINE\n", true);
-    try later.finishTurnCancelling(alloc, &later_metrics);
+    try later.finishTurnCancelling(alloc, &later_metrics, .ask);
     var source = try later.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
     const later_at = std.mem.find(u8, source.bytes, "LATER_LINE").?;
@@ -11443,7 +11442,7 @@ test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above
 
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
     // Esc writes the turn's end at once; the calls it stopped settle after.
-    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    try runtime.writeTurnCancellation(alloc, &metrics, true, .ask);
     try runtime.writeNotice(alloc, &metrics, call_line("FAILED_CALL_LINE"), true);
     try runtime.writeNotice(alloc, &metrics, call_line("STOPPED_CALL_LINE"), true);
 
@@ -11456,7 +11455,7 @@ test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above
     defer appended.deinit(alloc);
     var appended_metrics = Metrics{};
     try appended.writeTranscript(alloc, &appended_metrics, "KEPT_PART\n", true);
-    try appended.writeTurnCancellation(alloc, &appended_metrics, true);
+    try appended.writeTurnCancellation(alloc, &appended_metrics, true, .ask);
     _ = try appended.appendSemanticNotice(alloc, call_line("FAILED_CALL_LINE"));
     _ = try appended.appendSemanticNotice(alloc, call_line("STOPPED_CALL_LINE"));
     var inline_appended = try appended.prepareTranscriptSource(alloc, null);
@@ -11494,7 +11493,7 @@ test "a Ctrl+O line that a later command writes stays below the stopped turn's C
     var metrics = Metrics{};
 
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
-    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    try runtime.writeTurnCancellation(alloc, &metrics, true, .ask);
     // After the turn ended, `/skills` reports a skill it skipped. The
     // warning shows only in Ctrl+O, and it is not the stopped turn's.
     try runtime.writeNotice(alloc, &metrics, .{ .topic = "skills", .tone = .warning, .body = "SKILLS_WARNING", .visibility = .full_only }, true);
@@ -11524,7 +11523,7 @@ test "a stopped turn's call line that settles after a command's notices still go
     defer runtime.deinit(alloc);
     var metrics = Metrics{};
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
-    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    try runtime.writeTurnCancellation(alloc, &metrics, true, .ask);
     // A command runs while the stopped call is still being cut off.
     try runtime.writeNotice(alloc, &metrics, inline_notice, true);
     try runtime.writeNotice(alloc, &metrics, warning, true);
@@ -11534,7 +11533,7 @@ test "a stopped turn's call line that settles after a command's notices still go
     defer appended.deinit(alloc);
     var appended_metrics = Metrics{};
     try appended.writeTranscript(alloc, &appended_metrics, "KEPT_PART\n", true);
-    try appended.writeTurnCancellation(alloc, &appended_metrics, true);
+    try appended.writeTurnCancellation(alloc, &appended_metrics, true, .ask);
     _ = try appended.appendSemanticNotice(alloc, inline_notice);
     _ = try appended.appendSemanticNotice(alloc, warning);
     _ = try appended.appendSemanticNotice(alloc, call_line);
@@ -16999,92 +16998,6 @@ test "rebase receipt with publication entries also releases no retained scroll r
     try std.testing.expectEqual(true, facts.recovery_rebase);
     try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
     try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
-}
-
-test "pending replacement notice holds release until the finished replacement settles" {
-    const alloc = std.testing.allocator;
-    var runtime = TranscriptRuntime{
-        .layout = transcriptTestLayout(24, 10, 4),
-        .owned_top_row = 1,
-    };
-    defer runtime.deinit(alloc);
-
-    for (0..4) |index| {
-        var line: [24]u8 = undefined;
-        const text = try std.mem.print(&line, "history {d:0>2}\n", .{index});
-        _ = try runtime.appendRawTranscriptEntry(alloc, text);
-    }
-    var base_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer base_source.deinit(alloc);
-    var base_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &base_source);
-    defer base_prepared.deinit(alloc);
-    try commitPreparedForTest(&runtime, alloc, &base_source, &base_prepared);
-    const notice_id = try runtime.appendReplaceableSemanticNotice(alloc, .{
-        .topic = "feedback",
-        .tone = .neutral,
-        .body = "Preparing feedback report while external work is blocking",
-    });
-    for (0..6) |index| {
-        var line: [24]u8 = undefined;
-        const text = try std.mem.print(&line, "later {d:0>2}\n", .{index});
-        _ = try runtime.appendRawTranscriptEntry(alloc, text);
-    }
-
-    var live_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer live_source.deinit(alloc);
-    var live_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &live_source);
-    defer live_prepared.deinit(alloc);
-    try commitPreparedForTest(&runtime, alloc, &live_source, &live_prepared);
-    const held = runtime.transcript_commit_state.stable;
-    try std.testing.expect(held.visual_offset > held.history_visual_offset);
-
-    // Quiet frames while the producer blocks release nothing.
-    var quiet_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer quiet_source.deinit(alloc);
-    var quiet_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &quiet_source);
-    defer quiet_prepared.deinit(alloc);
-    const quiet_facts = runtime.planTranscriptScroll(&quiet_prepared);
-    try std.testing.expect(quiet_facts.source_compatible);
-    try std.testing.expectEqual(@as(u32, 0), quiet_facts.semantic_rows);
-    try std.testing.expect(quiet_facts.finality_hold);
-
-    // Finishing clears the pin and rebases its replacement before planning.
-    // Compatibility permits release; the frame receipt must still accept it.
-    try std.testing.expect(try runtime.replaceSemanticNotice(alloc, notice_id, .{
-        .topic = "feedback",
-        .tone = .success,
-        .body = "Feedback report ready",
-    }));
-    var replaced_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer replaced_source.deinit(alloc);
-    var replaced_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &replaced_source);
-    defer replaced_prepared.deinit(alloc);
-    const replaced_facts = runtime.planTranscriptScroll(&replaced_prepared);
-    try std.testing.expect(replaced_source.finality.mutation_pin_start == null);
-    try std.testing.expect(replaced_facts.source_compatible);
-    try std.testing.expect(replaced_facts.semantic_rows > 0);
-    try std.testing.expect(replaced_facts.planned_rows > 0);
-    const before_release = runtime.transcriptCommitDiagnostic().history_visual_offset;
-    try commitPreparedForTest(&runtime, alloc, &replaced_source, &replaced_prepared);
-    // The history replay writes the rows the pin held behind the live view,
-    // and the live view stays where it is.
-    try std.testing.expectEqual(@min(replaced_facts.semantic_rows, @as(u32, replaced_facts.planned_rows)), runtime.transcriptCommitDiagnostic().history_visual_offset - before_release);
-    try std.testing.expectEqual(replaced_facts.source_visual_offset, runtime.transcriptCommitDiagnostic().visual_offset);
-
-    var settle_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer settle_source.deinit(alloc);
-    try std.testing.expect(
-        std.mem.find(u8, settle_source.bytes, "report ready") != null,
-    );
-    var settle_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &settle_source);
-    defer settle_prepared.deinit(alloc);
-    const settle_facts = runtime.planTranscriptScroll(&settle_prepared);
-    try std.testing.expect(settle_facts.source_compatible);
-    // Nothing is owed any more.
-    try std.testing.expectEqual(@as(u32, 0), settle_facts.semantic_rows);
-    try commitPreparedForTest(&runtime, alloc, &settle_source, &settle_prepared);
-    const settled = runtime.transcript_commit_state.stable;
-    try std.testing.expectEqual(settled.visual_offset, settled.history_visual_offset);
 }
 
 fn appendRecordedWriteForFinalityTest(

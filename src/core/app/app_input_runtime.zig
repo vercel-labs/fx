@@ -223,6 +223,14 @@ fn modelPickerStageForTest(app_ref: anytype) picker_state.ModelPickerStage {
     return query.stage;
 }
 
+/// The `/provider` column the composer text is in, or null when it holds no
+/// `/provider` command.
+fn providerPickerStageForTest(app: anytype) ?picker_state.ProviderPickerStage {
+    const AppType = @typeInfo(@TypeOf(app)).pointer.child;
+    const query = provider_picker_runtime.Runtime(AppType).columnQuery(app) orelse return null;
+    return query.stage;
+}
+
 /// The `/model` column the composer text is in, as the footer draws it.
 fn modelColumnForTest(app: *RoutingFakeApp) input_completion_runtime.CompletionRuntime(RoutingFakeApp).ModelColumn {
     const Columns = struct {
@@ -447,6 +455,7 @@ pub fn Runtime(comptime App: type) type {
             }
             switch (action) {
                 .move => |intent| {
+                    const cursor_before = app.input_runtime.edit_state.cursor;
                     switch (intent.kind) {
                         .character_left => {
                             app.input_runtime.vertical_navigation.reset();
@@ -537,6 +546,8 @@ pub fn Runtime(comptime App: type) type {
                             if (app.input_runtime.edit_state.text_revision != revision) syncCatalogMenus(app, agent);
                         },
                     }
+                    // The cursor can enter or leave a `$` word.
+                    if (app.input_runtime.edit_state.cursor != cursor_before) syncSkillsMenu(app);
                     app.shell.render_requests.request(.footer);
                 },
                 .select_all => {
@@ -3847,15 +3858,38 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.help_menu.resetForQuery();
         }
 
+        /// The skills menu follows the composer. A `$` or pasted mention list
+        /// follows its text, its cursor, and the list hidden for it, after
+        /// every edit and cursor move, as the `@` list does, so the rows on
+        /// screen are the rows Enter takes from.
         fn syncSkillsMenu(app: *App) void {
             if (comptime !@hasField(App, "skills")) return;
-            if (openSkillMentionFromText(app)) return;
-            if (!app.skills.menu.active) return;
-            if (!app.skills.menu.origin.isMention()) {
-                app.skills.menuTextChanged(app.input_runtime.edit_state.input.items);
+            const editor = &app.input_runtime.edit_state;
+            if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
+                app.skills.menuTextChanged(editor.input.items);
                 return;
             }
-            app.skills.syncMentionMenu(app.input_runtime.edit_state.input.items, app.input_runtime.edit_state.cursor);
+            if (app.input_runtime.picker.isInlinePickerHidden(editor)) {
+                app.skills.closeMenu();
+                return;
+            }
+            if (openSkillMentionFromText(app)) return;
+            app.skills.syncMentionMenu(editor.input.items, editor.cursor);
+        }
+
+        /// Another draft is in the composer: the agent's on screen after a
+        /// switch, or the one the agent list gives back. A `$` list open
+        /// for the text before it closes, because its range is in that text,
+        /// and this draft's own `$` word at the cursor opens its list, unless
+        /// Esc or a recall hid it for this draft or a menu searches with the
+        /// composer. A `/skills` list is left to its own close.
+        pub fn syncSkillListToDraft(app: *App) void {
+            if (comptime !@hasField(App, "skills")) return;
+            if (app.skills.menu.active) {
+                if (!app.skills.menu.origin.isMention()) return;
+                app.skills.closeMenu();
+            }
+            _ = openSkillMentionFromText(app);
         }
 
         /// The `$` word at the cursor shows the skill list, as an `@` path
@@ -4773,6 +4807,8 @@ const RoutingWorker = struct {
     submitted_question_count: usize = 0,
     question_submission_fails: bool = false,
     cancel_requested: bool = false,
+    /// What the last interactive cancel decided its line asks.
+    cancel_question: ?types.CancelQuestion = null,
     question_source: worker_runtime.QuestionPromptSource = .agent_question,
     admission_snapshot: worker_runtime.InteractiveAdmissionSnapshot = .open,
     queued_count: usize = 0,
@@ -4811,8 +4847,9 @@ const RoutingWorker = struct {
         self.cancel_requested = true;
     }
 
-    pub fn requestInteractiveCancel(self: *RoutingWorker) void {
+    pub fn requestInteractiveCancel(self: *RoutingWorker, question: types.CancelQuestion) void {
         self.cancel_requested = true;
+        self.cancel_question = question;
     }
 
     pub fn interactiveAdmissionSnapshot(self: *RoutingWorker) worker_runtime.InteractiveAdmissionSnapshot {
@@ -7575,6 +7612,152 @@ test "app_input_runtime a $ draft that Down brings back after Up shows its skill
     try std.testing.expectEqualStrings("$sc", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expectEqualStrings("sc", app.skills.menu.query(app.input_runtime.edit_state.input.items));
+}
+
+const cursor_mention_skills = [_]skill_runtime.Skill{
+    .{ .name = "alpha-skill", .description = "", .path = "/tmp/alpha-skill/SKILL.md", .source = .global_fx },
+    .{ .name = "zig-best-practices", .description = "", .path = "/tmp/zig-best-practices/SKILL.md", .source = .global_fx },
+};
+
+/// Types `typed` into a composer that holds `tail` with the cursor at its start.
+fn typeMentionBefore(app: *RoutingFakeApp, typed: []const u8, tail: []const u8) !void {
+    app.skills.items = @constCast(&cursor_mention_skills);
+    try app.input_runtime.textReplacementState().replace(app.alloc, tail);
+    _ = app.input_runtime.edit_state.setCursor(0);
+    try feedRoutingBytes(app, typed);
+}
+
+test "app_input_runtime a history recall shows no $ list over a $ word, even while a $ list with no rows is open" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.skills.items = @constCast(&cursor_mention_skills);
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"$zig"});
+
+    try feedRoutingBytes(&app, "$zzzz");
+    try std.testing.expect(app.skills.menu.active);
+    try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+
+    try feedRoutingBytes(&app, "\x1b[H\x1b[A");
+    try std.testing.expectEqualStrings("$zig", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.edit_state.hiddenListReason().? == .history_recall);
+    try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
+    try std.testing.expectEqualStrings("$zig", app.submitted_prompt[0..app.submitted_prompt_len]);
+}
+
+test "app_input_runtime a $ list closes once the cursor leaves its word, and Enter sends the text" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    try typeMentionBefore(&app, "$z", " fix this");
+    try std.testing.expect(app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+
+    try feedRoutingBytes(&app, "\x1b[F!");
+    try std.testing.expectEqualStrings("$z fix this!", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
+    try std.testing.expectEqualStrings("$z fix this!", app.submitted_prompt[0..app.submitted_prompt_len]);
+}
+
+test "app_input_runtime a cursor move in a $ word moves the list's query with it, so Enter takes the row the list shows" {
+    const alloc = std.testing.allocator;
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try typeMentionBefore(&app, "$zig", "s tail");
+        const text = &app.input_runtime.edit_state.input;
+        try std.testing.expectEqualStrings("zig", app.skills.menu.query(text.items));
+        try std.testing.expectEqual(@as(usize, 1), app.skills.menuItemCount(text.items));
+
+        try feedRoutingBytes(&app, "\x1b[D\x1b[D\x1b[D");
+        try std.testing.expectEqualStrings("", app.skills.menu.query(text.items));
+        try std.testing.expectEqualStrings("alpha-skill", app.skills.selectedMenuSkill(text.items).?.name);
+
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
+        try std.testing.expectEqualStrings("$alpha-skill zigs tail", text.items);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try typeMentionBefore(&app, "$zig", "x tail");
+        try std.testing.expect(app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+
+        try feedRoutingBytes(&app, "\x1b[C");
+        try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+        try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
+        try std.testing.expectEqualStrings("$zigx tail", app.submitted_prompt[0..app.submitted_prompt_len]);
+    }
+    for ([_][]const u8{ "\x1b[H", "\x1b[F" }) |key| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try typeMentionBefore(&app, "$zig", "s tail");
+
+        try feedRoutingBytes(&app, key);
+        try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+    }
+}
+
+test "app_input_runtime a $ name with UTF-8 letters keeps its list at the cursor, and Enter replaces the whole name" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "café-tools", .description = "", .path = "/tmp/cafe-tools/SKILL.md", .source = .global_fx },
+    };
+    const Case = struct { tail: []const u8, picked: []const u8 };
+    for ([_]Case{
+        .{ .tail = "", .picked = "$café-tools " },
+        .{ .tail = " tail", .picked = "$café-tools tail" },
+    }) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.skills.items = @constCast(&skills);
+        try app.input_runtime.textReplacementState().replace(alloc, case.tail);
+        _ = app.input_runtime.edit_state.setCursor(0);
+        const text = &app.input_runtime.edit_state.input;
+
+        try feedRoutingBytes(&app, "$caf");
+        try std.testing.expect(app.skills.menuVisible(text.items));
+        try feedRoutingBytes(&app, "é");
+        try std.testing.expect(app.skills.menuVisible(text.items));
+        try std.testing.expectEqualStrings("café", app.skills.menu.query(text.items));
+
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
+        try std.testing.expectEqualStrings(case.picked, text.items);
+    }
+
+    // A `$` inside an `@` path is part of the path.
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.skills.items = @constCast(&skills);
+    try feedRoutingBytes(&app, "@dir/$café");
+    try std.testing.expect(!app.skills.menu.active);
+}
+
+test "app_input_runtime a $ list Esc hid stays hidden while the cursor moves in its word" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try typeMentionBefore(&app, "$zig", "s tail");
+    try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 101);
+    try std.testing.expect(!app.skills.menu.active);
+
+    try feedRoutingBytes(&app, "\x1b[D\x1b[D\x1b[C");
+    try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 }
 
 test "app_input_runtime Tab and Right Arrow accept visible inline skill completions" {
@@ -11005,7 +11188,7 @@ test "B1829 T3a: Right arrow under /effort and other composer-borrowing menus ne
 
         try feedRoutingBytes(&app, "\x1b[C");
         try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
-        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, providerPickerStageForTest(&app));
     }
 }
 
@@ -11056,7 +11239,7 @@ test "B1829 T3c: Right arrow under open agents menu stays in search" {
 
     try feedRoutingBytes(&app, "\x1b[C");
     try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+    try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, providerPickerStageForTest(&app));
 }
 
 test "B1829 T4: Ctrl+C under /usage with search and pasted block clears pasted_blocks and keeps stashed draft" {
@@ -11088,13 +11271,13 @@ test "FXC-2023 T3: Left arrow under borrowed composer moves cursor instead of st
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.instances.agents_menu.open = true;
-        try app.input_runtime.textReplacementState().replace(alloc, "/provider codex ");
-        try app.input_runtime.picker.beginProviderPickerFlow(alloc, "codex", "", .method);
+        try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel ");
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.method, providerPickerStageForTest(&app));
 
         try feedRoutingBytes(&app, "\x1b[D");
-        try std.testing.expectEqualStrings("/provider codex ", app.input_runtime.edit_state.input.items);
-        try std.testing.expectEqual("/provider codex ".len - 1, app.input_runtime.edit_state.cursor);
-        try std.testing.expectEqual(picker_state.ProviderPickerStage.method, app.input_runtime.picker.provider_picker_stage);
+        try std.testing.expectEqualStrings("/provider vercel ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual("/provider vercel ".len - 1, app.input_runtime.edit_state.cursor);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.method, providerPickerStageForTest(&app));
     }
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -11621,12 +11804,12 @@ test "U4: Space under /usage keeps /model and /provider queries in search withou
         try feedRoutingBytes(&app, "/provider ");
         try std.testing.expectEqualStrings("/provider ", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.input_runtime.usage_menu.active);
-        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, providerPickerStageForTest(&app));
 
         try feedRoutingBytes(&app, "codex ");
         try std.testing.expectEqualStrings("/provider codex ", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.input_runtime.usage_menu.active);
-        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, providerPickerStageForTest(&app));
     }
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -17566,6 +17749,36 @@ test "app_input_runtime active Ctrl-C cancels stream and arms exit window" {
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
+test "a cancel that stops a request fx is retrying does not ask what fx can do differently" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { status: types.RouteRecoveryStatus, asks: bool }{
+        .{ .status = .{ .kind = .waiting, .attempt = 2, .failure = .rate_limited, .text = types.testRecoveryText("Rate limited · retrying in 4s (try 3)") }, .asks = false },
+        .{ .status = .{ .kind = .retrying, .attempt = 3, .failure = .rate_limited, .own_resend = true, .text = types.testRecoveryText("Rate limited · retrying (try 3)") }, .asks = false },
+        .{ .status = .{ .kind = .need_user, .attempt = 1, .need = .quota, .failure = .quota, .text = types.testRecoveryText("Out of credits") }, .asks = false },
+        // A relaunch sends the request a closed window stopped: fx's own work.
+        .{ .status = .{ .kind = .retrying, .attempt = 2, .text = types.testRecoveryText("Resuming the interrupted request (try 2)") }, .asks = true },
+        // A safety review's wait holds an action of fx's own work.
+        .{ .status = .{ .kind = .waiting, .attempt = 1, .safety_review = true, .text = types.testRecoveryText("Waiting for safety review · retrying in 3s (try 2)") }, .asks = true },
+    };
+    for (cases) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        app.shell.worker_status_state().set_route_recovery(case.status);
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 100);
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 101);
+
+        try std.testing.expect(app.agent().worker.cancel_requested);
+        var rendered = try app.shell.prepareTranscriptSource(alloc, null);
+        defer rendered.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, rendered.bytes, "Cancelled") != null);
+        try std.testing.expectEqual(case.asks, std.mem.find(u8, rendered.bytes, "What can fx do differently?") != null);
+        // The worker keeps the same decision for the turn's saved end.
+        try std.testing.expectEqual(@as(?types.CancelQuestion, if (case.asks) .ask else .none), app.agent().worker.cancel_question);
+    }
+}
+
 test "automatic compaction cancellation is silent only while compaction is active" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |settled| {
@@ -18835,7 +19048,7 @@ const FakeSubmitApp = struct {
         return self.on_subagent_screen;
     }
 
-    pub fn openSubagentTurnWork(self: *FakeSubmitApp) void {
+    pub fn openSubagentTurnWork(self: *FakeSubmitApp, _: ?u64) void {
         self.opened_turn_works += 1;
     }
 

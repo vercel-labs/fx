@@ -19,9 +19,10 @@
 //!      "decls": [[FIRST, LAST, TEST, PUB, HEX or null], ...],
 //!      "uses": [[LINE, HEX], ...],
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
-//!      "fields": [[LINE, [NAME, ...]], ...],    each @field call
-//!      "switches": [[LINE, [NAME, ...]], ...],  each switch
+//!      "fields": [[LINE, IN_TEST, [NAME, ...]], ...],    each @field call
+//!      "switches": [[LINE, IN_TEST, [NAME, ...]], ...],  each switch
 //!      "calls": [[LINE, FN, CALLEE, [ARG, ...]], ...],   only with --calls
+//!      "functions": [[FIRST, LAST, HEX], ...],          only with --calls
 //!      "code": HEX,                        only with --code
 //!      "strings": HEX}                     only with --strings
 //!
@@ -51,7 +52,8 @@
 //! the name of the innermost function it is in ("" outside one), and its
 //! callee and each argument as their tokens joined, without the spaces and
 //! comments between them, each cut to its first 256 bytes. A call that
-//! zig fmt splits over several lines is one call.
+//! zig fmt splits over several lines is one call. `functions` holds every
+//! named function, in source order: its first and last lines and its name.
 //!
 //! `starts` holds each call that starts a process (`startsProcess`): a std
 //! spawn, run, exec, or fork, named through any constants as `eql` reads
@@ -59,12 +61,13 @@
 //! whether an argument names something in std.testing, and the call's path.
 //!
 //! `fields` holds each @field call, in source order: the line of its first
-//! token, and each field name its second argument can give (`fieldNames`):
+//! token, whether that token is in a top-level test (1 or 0), and each field name its second argument can give (`fieldNames`):
 //! a string with its escapes decoded, or a constant bound to one, as `eql`
 //! reads a value, either branch of an `if` or side of an `orelse` or a
 //! `catch`, and the two sides of `++` joined, each as HEX; none for any
 //! other argument. `switches` holds each switch, in source order: the line
-//! of its first token, and each name its operand can end in
+//! of its first token, whether that token is in a top-level test, and each
+//! name its operand can end in
 //! (`operandNames`): a field's name, such as `sink` in
 //! `app.session().sink`, or a plain name, through `try`, `comptime`, `.*`,
 //! `.?`, parentheses, either branch of an `if`, and either side of an
@@ -665,6 +668,13 @@ fn writeCalls(gpa: Allocator, out: *Writer, source: *const Source) !void {
         }
         try out.writeAll("]]");
     }
+    try out.writeAll("],\"functions\":[");
+    for (functions.items, 0..) |function, n| {
+        if (n > 0) try out.writeByte(',');
+        try out.print("[{d},{d},", .{ source.line(function.first), source.line(function.last) });
+        try writeHex(out, function.name);
+        try out.writeByte(']');
+    }
     try out.writeByte(']');
 }
 
@@ -756,7 +766,7 @@ fn writeFields(gpa: Allocator, out: *Writer, source: *const Source) !void {
         const params = tree.builtinCallParams(&buffer, entry[1]).?;
         var names: std.ArrayList([]const u8) = .empty;
         if (params.len == 2) try fieldNames(source, params[1], 0, &names);
-        try out.print("[{d},", .{entry[0]});
+        try out.print("[{d},{d},", .{ entry[0], @intFromBool(source.inTest(tree.firstToken(entry[1]))) });
         try writeNames(out, names.items);
         try out.writeByte(']');
     }
@@ -779,7 +789,7 @@ fn writeSwitches(gpa: Allocator, out: *Writer, source: *const Source) !void {
         if (n > 0) try out.writeByte(',');
         var names: std.ArrayList([]const u8) = .empty;
         try operandNames(source, tree.fullSwitch(entry[1]).?.ast.condition, &names);
-        try out.print("[{d},", .{entry[0]});
+        try out.print("[{d},{d},", .{ entry[0], @intFromBool(source.inTest(tree.firstToken(entry[1]))) });
         try writeNames(out, names.items);
         try out.writeByte(']');
     }

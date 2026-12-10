@@ -7,15 +7,19 @@ const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
 const ui_render = @import("../render.zig");
 const markdown_document = @import("markdown_document.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
+const unicode_classes = @import("../../core/shared/unicode_classes.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Copies `answers` and every string in them. The caller owns the result and
-/// frees it with `freeAnswers`.
+/// Copies `answers` and every string in them, terminal-safe as streamed text
+/// is (R4.6): the block draws them, and a saved result that a resume decodes
+/// can hold any byte. The caller owns the result and frees it with
+/// `freeAnswers`.
 pub fn dupeAnswers(alloc: Allocator, answers: []const types.QuestionAnswer) ![]types.QuestionAnswer {
     const owned = try alloc.alloc(types.QuestionAnswer, answers.len);
     var copied: usize = 0;
@@ -27,9 +31,9 @@ pub fn dupeAnswers(alloc: Allocator, answers: []const types.QuestionAnswer) ![]t
         alloc.free(owned);
     }
     for (answers, owned) |answer, *slot| {
-        const question = try alloc.dupe(u8, answer.question);
+        const question = try text_utils.dupeTerminalSafeText(alloc, answer.question);
         errdefer alloc.free(question);
-        slot.* = .{ .question = question, .answer = try alloc.dupe(u8, answer.answer) };
+        slot.* = .{ .question = question, .answer = try text_utils.dupeTerminalSafeText(alloc, answer.answer) };
         copied += 1;
     }
     return owned;
@@ -76,6 +80,9 @@ pub fn compose(
         try writeQuestionAnswer(alloc, &out.writer, answer.question, answer.answer, index + 1, cols);
     }
 
+    // At one column the ordinal leaves no room, so each row goes out wider
+    // than the terminal for its wrap to break.
+    if (try transcript_blocks.markUnfitCharacters(alloc, out.written(), cols)) |marked| return marked;
     return out.toOwnedSlice();
 }
 
@@ -205,14 +212,15 @@ pub fn writeWithoutLeadingMarks(writer: *std.Io.Writer, text: []const u8) std.Io
     try writer.writeAll(text[kept..]);
 }
 
-/// The bytes of the blank that `text` starts with: a space, a no-break space
-/// (U+00A0), or an ideographic space (U+3000); 0 when it starts with
-/// anything else.
-fn blankLength(text: []const u8) usize {
-    for ([_][]const u8{ " ", "\u{00A0}", "\u{3000}" }) |blank| {
-        if (std.mem.startsWith(u8, text, blank)) return blank.len;
-    }
-    return 0;
+/// The bytes of the blank that `text` starts with: a space separator
+/// (Unicode Zs), such as a space, a no-break space, an em space, or an
+/// ideographic space; 0 when it starts with anything else, a tab too.
+pub fn blankLength(text: []const u8) usize {
+    if (text.len == 0) return 0;
+    if (text[0] == ' ') return 1;
+    if (text[0] < 0x80) return 0;
+    const rune = display_width.decodeNextRune(text, 0);
+    return if (unicode_classes.isWhitespace(rune.codepoint)) rune.len else 0;
 }
 
 pub const WrappedTextLine = struct {
@@ -269,6 +277,10 @@ test "an answered question draws no mark on the blank before its question or its
         .{ .question = "**\u{0301}Bold** question", .answer = "an answer that wraps\n\u{0301}on its own line" },
         .{ .question = " \u{0301}Spaced?", .answer = " \u{0301}a spaced answer" },
         .{ .question = "\u{00A0}\u{0301}No-break?", .answer = "\u{3000}\u{0301}an ideographic one" },
+        // From #4844's deep review: the other Unicode spaces kept the mark.
+        .{ .question = "\u{202F}\u{0301}Narrow?", .answer = "\u{2003}\u{0301}an em one" },
+        .{ .question = "\u{2000}\u{0301}En quad?", .answer = "\u{205F}\u{0301}a math one" },
+        .{ .question = "\u{1680}\u{0301}Ogham?", .answer = "\u{200A}\u{0301}a hair one" },
     };
     var cols: u16 = 10;
     while (cols <= 60) : (cols += 1) {
@@ -283,7 +295,7 @@ test "an answered question draws no mark on the blank before its question or its
             var col: u16 = 1;
             while (col <= cols) : (col += 1) {
                 const cell = grid.cellAt(1, col).?;
-                const blank = cell.codepoint == ' ' or cell.codepoint == 0 or cell.codepoint == 0x00A0 or cell.codepoint == 0x3000;
+                const blank = cell.codepoint == ' ' or cell.codepoint == 0 or (cell.codepoint >= 0x80 and unicode_classes.isWhitespace(cell.codepoint));
                 if (blank) try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
             }
         }
@@ -314,4 +326,28 @@ test "dupeAnswers frees what it copied when an allocation fails" {
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
+}
+
+test "an answered question draws the control bytes of its question and answer as text" {
+    // From FXC-3645 (R4.6): a resume decodes the saved result, whose JSON can
+    // hold any control byte, and the block drew the question and the answer
+    // as they came.
+    const alloc = std.testing.allocator;
+    const raw = "a \x1b[2J b \x1b[31mred c \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ d \xc2\x9b31m e";
+    const answers = [_]types.QuestionAnswer{.{ .question = "Pick " ++ raw, .answer = "ans " ++ raw }};
+    const owned = try dupeAnswers(alloc, &answers);
+    defer freeAnswers(alloc, owned);
+    for ([_]u16{ 8, 12, 40, 120 }) |cols| {
+        const text = try compose(alloc, owned, cols);
+        defer alloc.free(text);
+        for ([_][]const u8{ "\x1b[2J", "\x1b[31m", "\x1b]8;;https://example.com", "\xc2\x9b" }) |control| {
+            errdefer std.debug.print("cols {d}: raw {f} in {f}\n", .{ cols, std.zig.fmtString(control), std.zig.fmtString(text) });
+            try std.testing.expect(std.mem.find(u8, text, control) == null);
+        }
+        if (cols < 40) continue;
+        for ([_][]const u8{ "\\x1b[2J", "\\u{009b}31m" }) |shown| {
+            errdefer std.debug.print("cols {d}: no {s} in {f}\n", .{ cols, shown, std.zig.fmtString(text) });
+            try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, shown));
+        }
+    }
 }

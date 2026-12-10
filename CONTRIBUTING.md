@@ -37,6 +37,8 @@ fx keeps its settings and sessions in `~/.fx`, and on macOS it stores API keys a
 HOME="$(mktemp -d)" FX_DISABLE_KEYCHAIN=1 ./zig-out/bin/fx
 ```
 
+Google AI Ultra plan sign-in needs the secret of fx's Google OAuth client, which is not in the repository, so a build from a checkout can use Google only with a Gemini API key. Forks and redistributions of fx must not reuse fx's OAuth client. Register your own Desktop app client in your own Google Cloud project, put its client ID in `src/core/auth/google_oauth.zig`, and give its secret to the build with `-Dgoogle-oauth-client-secret=...`, the `FX_GOOGLE_OAUTH_CLIENT_SECRET` environment variable, or a `.google-oauth-client-secret` file in the checkout. Google gives a new client plan sign-in only after it approves that client.
+
 ## Make a change
 
 Start each change from the latest `main`, and keep each pull request to one change. Put unrelated formatting, renames, and cleanup in their own pull requests, so each one can be reviewed and reverted on its own.
@@ -321,7 +323,7 @@ Update the documentation in the same pull request as the behavior it describes:
 
 Change `README.md` only when one of its statements becomes false, or when a change adds a capability as broad as the ones in its feature list. A new option, command, or environment variable belongs in `--help` and the manual.
 
-Don't edit `CHANGELOG.md` or the version in `src/main.zig`. Maintainers write the changelog when they prepare a release.
+Don't edit `CHANGELOG.md` or the version in `src/version.zig`. Maintainers write the changelog when they prepare a release.
 
 ### Changes to the manual
 
@@ -341,7 +343,7 @@ For example:
 
 ## Releases
 
-Maintainers prepare each release in a pull request that bumps `pub const version` in `src/main.zig` and adds the new entry to `CHANGELOG.md`. When that pull request merges, the release workflow finds no tag for the new version, builds the binaries for every platform, creates the tag, and publishes the GitHub Release along with the binaries that the install script and `fx upgrade` download. Later pushes to `main` under the same version don't start a release. If a release fails and needs a fix, merge the fix, then run **Actions > Release** on `main` with `validate_only` off. Never create a version tag by hand. The [Releasing](AGENTS.md#releasing) section of AGENTS.md describes the changelog format and release markers.
+Maintainers prepare each release in a pull request that bumps `pub const version` in `src/version.zig` and adds the new entry to `CHANGELOG.md`. When that pull request merges, the release workflow finds no tag for the new version, builds the binaries for every platform, creates the tag, and publishes the GitHub Release along with the binaries that the install script and `fx upgrade` download. Later pushes to `main` under the same version don't start a release. If a release fails and needs a fix, merge the fix, then run **Actions > Release** on `main` with `validate_only` off. Never create a version tag by hand. The [Releasing](AGENTS.md#releasing) section of AGENTS.md describes the changelog format and release markers.
 
 To check release artifacts without publishing anything, run **Actions > Release** on `main` with `validate_only` enabled. The run builds every target, runs the PGSO qualification, and notarizes the macOS binaries. It creates no tag or GitHub Release, uploads nothing to the CDN, and changes no update channel.
 

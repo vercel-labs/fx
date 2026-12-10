@@ -24,6 +24,7 @@ const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const session_mod = @import("../session/session.zig");
+const input_interrupt_runtime = @import("input_interrupt_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const input_submit_runtime = @import("input_submit_runtime.zig");
 const app_process_runtime = @import("app_process_runtime.zig");
@@ -1463,15 +1464,16 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Opens the work in the parent's log for the turn `prepareOwnTurn`
-        /// admitted, once the user's text is queued for it. A submit that
-        /// queues nothing, such as an empty Enter or a refused image, opens
-        /// none, so no work waits for a turn that never comes.
-        pub fn openOwnTurnWork(app: *App) void {
+        /// admitted, once the user's text is queued for it as turn
+        /// `prompt_turn_id`. A submit that queues nothing, such as an empty
+        /// Enter or a refused image, opens none, so no work waits for a turn
+        /// that never comes.
+        pub fn openOwnTurnWork(app: *App, prompt_turn_id: ?u64) void {
             const child = app.agent_on_screen orelse return;
             const run = if (child.agent.child_run) |*value| value else return;
             if (run.inFlight() or run.turn_work_id.len > 0) return;
             const host = hostOf(app, child) orelse return;
-            if (host.beginUserWork(app.alloc, child.id, &child.agent.worker)) |work_id| run.turn_work_id = work_id;
+            if (host.beginUserWork(app.alloc, child.id, &child.agent.worker, prompt_turn_id)) |work_id| run.turn_work_id = work_id;
         }
 
         /// Installs a run admitted for a turn the user starts on `child`'s
@@ -1856,10 +1858,12 @@ pub fn Runtime(comptime App: type) type {
         /// Cancels the waiting subagent's turn with the steps its own screen
         /// takes and none of the app-level ones: `cancelActiveOperation` also
         /// clears the screen's tool rows and its provider preparation, which
-        /// belong to the view's agent (`R2.4`).
+        /// belong to the view's agent (`R2.4`). The subagent's status shows
+        /// here, so its turn's saved end keeps the line its own screen's
+        /// cancel would ask.
         fn cancelInContext(_: void, app: *App, agent: *AppAgent) anyerror!void {
             noteUserStop(app, agent);
-            agent.worker.requestInteractiveCancel();
+            agent.worker.requestInteractiveCancel(input_interrupt_runtime.InterruptRuntime(App).cancelQuestion(app));
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "wait_card_cancel");
         }
 
@@ -2823,6 +2827,7 @@ pub fn Runtime(comptime App: type) type {
             menu.close_armed = null;
             menu.edit_run = null;
             putDraftBack(app);
+            if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
             app.shell.render_requests.request(.footer);
         }
 
@@ -3569,6 +3574,9 @@ pub fn Runtime(comptime App: type) type {
             }
             app.agent_on_screen = target;
             app.screen_owner = if (target) |child| &child.agent else null;
+            // A `$` list is open for the draft that left, so it follows the
+            // one that came (`tui-host-switch.test.ts` S1c).
+            if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
         }
 
         /// Whether a turn of `child`'s is going, its paced output included. A
@@ -4201,6 +4209,11 @@ pub fn Runtime(comptime App: type) type {
             try installChildRun(app, child, post.run.?);
             post.run = null;
             const start: Start = .{ .post = post, .child = child };
+            // The slot learns the turn of the work's prompt as it is built,
+            // before the child's worker can take it, so a stop of the work
+            // stops that turn and no other (R2.4).
+            child.agent.prompt_turn_note = .{ .context = post.turn, .note_fn = notePromptNamed };
+            defer child.agent.prompt_turn_note = null;
             visit(app, child, start, startInContext) catch |err| {
                 finishRun(&child.agent.child_run.?, .failed);
                 return err;
@@ -4214,6 +4227,11 @@ pub fn Runtime(comptime App: type) type {
         }
 
         const Start = struct { post: *Post, child: *ChildAgent };
+
+        fn notePromptNamed(raw: *anyopaque, prompt_turn_id: u64) void {
+            const turn: *subagent_execution.TurnContext = @ptrCast(@alignCast(raw));
+            turn.hostedPromptNamed(prompt_turn_id);
+        }
 
         /// Opens the child's session, with the same recovery as a run's
         /// open, and attaches it to the child's agent in context, which saves
@@ -4762,7 +4780,8 @@ pub fn Runtime(comptime App: type) type {
         fn endAndFollowUserWork(alloc: std.mem.Allocator, host: *subagent_tool_host.Runtime, run: *agents.ChildRun, worker: *worker_runtime.WorkerRuntime, outcome: subagent_child_state.Outcome, reply: []const u8) void {
             const handed_off = run.handed_off;
             endUserWork(alloc, host, run, outcome, reply);
-            if (handed_off) if (host.beginUserWork(alloc, run.child_id, worker)) |work_id| {
+            const next_turn_id = worker.handOffPromptTurnId();
+            if (handed_off) if (host.beginUserWork(alloc, run.child_id, worker, if (next_turn_id != 0) next_turn_id else null)) |work_id| {
                 run.turn_work_id = work_id;
             };
         }

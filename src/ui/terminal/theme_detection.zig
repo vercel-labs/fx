@@ -44,9 +44,17 @@ pub fn detectTheme(
         return .{ .light = info.light, .rgb = info.rgb, .known = true };
     }
 
-    if (terminal_env.colorFgBgLightFromEnv()) |light| return .{ .light = light, .rgb = null, .known = true };
+    if (environmentMode()) |light| return .{ .light = light, .rgb = null, .known = true };
     // Nothing says, so fx shows dark colors, a guess it keeps to itself.
     return .{ .light = false, .rgb = null };
+}
+
+/// The terminal's mode that its environment gives when no probe answers:
+/// `COLORFGBG`'s, or null. Startup takes it after its probe (`detectTheme`),
+/// and a switch out of a pinned theme before the terminal answers
+/// (`app_render_runtime.zig` `watchTerminalMode`).
+pub fn environmentMode() ?bool {
+    return terminal_env.colorFgBgLightFromEnv();
 }
 
 /// Terminals answer queries in order, so the device attributes fence after

@@ -71,7 +71,7 @@ fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u1
     // style stay, as on a wrapped label's last row (FXC-3392).
     var ends: std.ArrayList(u8) = .empty;
     defer ends.deinit(alloc);
-    try appendStyleEnds(alloc, &ends, row[prefix.len..]);
+    try transcript_blocks.appendStyleEnds(alloc, &ends, prefix, row[prefix.len..]);
     // A link that the cut leaves open would take in the marker, so it closes
     // first, and the marker draws outside the text's blank-cell styles, as a
     // wrapped label's does.
@@ -187,39 +187,17 @@ fn appendStaticActivityLine(
 /// Ends the rows above a last row that draws no text of the label before
 /// its marker. The sequences at the end of the row above that open are for
 /// the text after its break, which the cut leaves out, so they stay out; the
-/// ones that end a style stay (`appendStyleEnds`). A link that the row above
-/// leaves open closes at its end, so the indent and the marker stay out of
-/// it.
+/// ones that end a style stay (`transcript_blocks.appendStyleEnds`). A link
+/// that the row above leaves open closes at its end, so the indent and the
+/// marker stay out of it.
 fn endRowsAboveMarker(alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
     const kept = display_width.withoutTrailingSequences(out.items).len;
     var ends: std.ArrayList(u8) = .empty;
     defer ends.deinit(alloc);
-    try appendStyleEnds(alloc, &ends, out.items[kept..]);
+    try transcript_blocks.appendStyleEnds(alloc, &ends, out.items[0..kept], out.items[kept..]);
     out.shrinkRetainingCapacity(kept);
     try out.appendSlice(alloc, ends.items);
     if (transcript_blocks.linkOpenAfter(out.items)) try out.appendSlice(alloc, transcript_blocks.link_close);
-}
-
-/// Appends the SGR sequences in `trailing`, the sequences a cut takes off a
-/// row's end, that only end styles. They end what the text before them drew,
-/// so they stay, and the indent and the marker after them draw outside that
-/// style; the others open for text the cut leaves out (FXC-3392). The
-/// zero-width marks among them go too, and the ends after a mark still stay;
-/// the first character that draws ends the scan.
-fn appendStyleEnds(alloc: std.mem.Allocator, out: *std.ArrayList(u8), trailing: []const u8) !void {
-    var index: usize = 0;
-    while (index < trailing.len) {
-        if (trailing[index] != 0x1b) {
-            const marks_end = display_width.zeroWidthMarksEnd(trailing, index);
-            if (marks_end == index) return;
-            index = marks_end;
-            continue;
-        }
-        const end = display_width.ansiSequenceEnd(trailing, index);
-        if (end <= index) return;
-        if (transcript_blocks.sgrEndsStyles(trailing[index..end])) try out.appendSlice(alloc, trailing[index..end]);
-        index = end;
-    }
 }
 
 fn wrappedStaticActivityLabel(
@@ -293,7 +271,7 @@ fn wrappedStaticActivityLabel(
                     try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first, row, drawn.len);
                 } else {
                     try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first, row, drawn.len);
-                    try appendStyleEnds(alloc, &out, cut[chunk.len..]);
+                    try transcript_blocks.appendStyleEnds(alloc, &out, chunk, cut[chunk.len..]);
                     const through_chunk = row[0 .. drawn.len + chunk.len];
                     if (transcript_blocks.linkOpenAfter(through_chunk)) {
                         try out.appendSlice(alloc, transcript_blocks.link_close);
@@ -987,8 +965,9 @@ test "a wrapped activity label draws its indent and marker outside the text's re
 }
 
 /// Feeds `bytes`, rows that end with a line feed, into a grid of `cols` and
-/// `rows`, and checks that no cell of the omission marker is bold or in
-/// reverse video. The labels that use it have no dot of their own.
+/// `rows`, and checks that every cell of the omission marker is plain: no
+/// style, both colors the default, and no link. The labels that use it have
+/// no dot of their own.
 fn expectPlainMarker(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, rows: u16) !void {
     const fed = try std.mem.replaceOwned(u8, alloc, bytes, "\n", "\r\n");
     defer alloc.free(fed);
@@ -1003,10 +982,7 @@ fn expectPlainMarker(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, row
             const cell = grid.cellAt(row, col).?;
             if (cell.codepoint != '.') continue;
             dots += 1;
-            try std.testing.expect(!cell.style.flags.reverse);
-            try std.testing.expect(!cell.style.flags.bold);
-            try std.testing.expect(!cell.style.flags.italic);
-            try std.testing.expect(cell.style.fg.eql(.default));
+            try std.testing.expect(cell.style.eql(.{}));
         }
     }
     try std.testing.expect(dots > 0);
@@ -1077,6 +1053,53 @@ test "a wrapped activity cut keeps the style ends after a zero-width mark" {
         defer preview.deinit(alloc);
         try expectPlainMarker(alloc, preview.bytes, 10, 2);
     };
+}
+
+test "an activity cut keeps no style end that comes after a tab" {
+    // From #5258's deep review (FXC-3631): the scan of the sequences that the
+    // cut takes off crossed a tab, which moves the cursor as a character
+    // does, so the 22 after it, which is for the text after the tab, ended
+    // the bold of the text before the cut, and the marker drew outside it.
+    const alloc = std.testing.allocator;
+    const Case = struct { bytes: []const u8, cols: u16, rows: u16 };
+    const one_row = try previewActivityRowLabel(alloc, "\u{25cf} \x1b[1mabcde\x1b[4m\t\x1b[22mfghij", 10);
+    defer one_row.deinit(alloc);
+    // The last row's text ends with the tab, right before the marker.
+    const last_row = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa \x1b[1mbbbb\x1b[4m\t\x1b[22m cccc dddd", 9, 2, false);
+    defer last_row.deinit(alloc);
+    // The row above ends with the tab; the last row draws the marker.
+    const row_above = try wrappedStaticActivityLabel(alloc, "\u{26a0} \x1b[1maaaa\x1b[4m\t\x1b[22m bbbb cccc dddd", 6, 2, true);
+    defer row_above.deinit(alloc);
+    for ([_]Case{
+        .{ .bytes = one_row.bytes, .cols = 10, .rows = 1 },
+        .{ .bytes = last_row.bytes, .cols = 9, .rows = 2 },
+        .{ .bytes = row_above.bytes, .cols = 6, .rows = 2 },
+    }) |case| {
+        errdefer std.debug.print("rows {any}\n", .{case.bytes});
+        const fed = try std.mem.replaceOwned(u8, alloc, case.bytes, "\n", "\r\n");
+        defer alloc.free(fed);
+        var grid = try vt_emulator.Grid.init(alloc, case.cols, case.rows);
+        defer grid.deinit();
+        try grid.feed(fed);
+        var dots: usize = 0;
+        for (1..case.rows + 1) |row| for (1..case.cols + 1) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            if (cell.codepoint != '.') continue;
+            dots += 1;
+            try std.testing.expect(cell.style.flags.bold);
+        };
+        try std.testing.expect(dots > 0);
+    }
+}
+
+test "a one-row activity cut that draws nothing keeps no style end of its label" {
+    // From #5168's deep review (FXC-3631): with no column drawn, the label
+    // opened no style for the end to end, so it ended the color the painter
+    // puts around the label, and the marker drew outside it.
+    const alloc = std.testing.allocator;
+    const preview = try previewActivityRowLabel(alloc, "\x1b[39mhello world", 3);
+    defer preview.deinit(alloc);
+    try std.testing.expectEqualStrings("...", preview.bytes);
 }
 
 test "a wrapped activity row opens no link that closes before its text" {

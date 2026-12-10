@@ -91,6 +91,13 @@ pub const Failure = struct {
     /// The server's Retry-After, for `rate_limited` and `server`. Zero counts
     /// as absent.
     retry_after_ms: ?u32 = null,
+    /// A transient failure's own waits before each resend, in order, from
+    /// the provider, such as the Google AI Ultra plan's for a 503 or 504.
+    /// They replace the backoff, the jitter, and `retry_after_ms`, and their
+    /// count caps the resends after such failures: one more ends the request
+    /// as `failed` (`tests/tla/recovery/Recovery.tla` ScheduleEnds). Borrowed
+    /// for the `step` call.
+    resend_waits_ms: ?[]const u32 = null,
     /// With `rejected`: the server refused the effort update messages this
     /// send carried, as a provider the AI Gateway falls back to that takes
     /// none does. Sending again without them is then a real option.
@@ -239,6 +246,9 @@ pub const State = struct {
     retry_budget_ms: ?u64 = null,
     /// When the first failure of this request happened, for `retry_budget_ms`.
     first_failure_ms: ?u64 = null,
+    /// Resends after failures that named their own waits
+    /// (`Failure.resend_waits_ms`). A new process counts from zero.
+    scheduled_resends: u8 = 0,
 };
 
 const Phase = enum(u8) { idle = 0, sending = 1, waiting = 2, need_user = 3 };
@@ -502,6 +512,12 @@ fn resendsOnItsOwn(label: RetryLabel) bool {
     };
 }
 
+/// Whether the request waits for the user, such as for a sign-in or past a
+/// content filter's resends, rather than for time or a send on the wire.
+pub fn waitsForUser(state: *const State) bool {
+    return state.phase == .need_user;
+}
+
 /// The try number of the request's latest send, counted across the fx
 /// processes it ran in, as the status line names it: a resumed request
 /// goes on from the try that was cut off.
@@ -587,6 +603,7 @@ fn sendPlanned(state: *State, now_ms: u64) Plan {
 /// NoHotRetry, BudgetEnds).
 fn waitAfter(state: *State, failure: Failure, now_ms: u64) Plan {
     if (state.first_failure_ms == null) state.first_failure_ms = now_ms;
+    if (failure.resend_waits_ms) |waits| return waitOnSchedule(state, failure, waits, now_ms);
     state.phase = .waiting;
     noteCause(state, failure.kind, failure.cause_text);
     state.retry_label = .after_failure;
@@ -599,22 +616,49 @@ fn waitAfter(state: *State, failure: Failure, now_ms: u64) Plan {
         if (failure.retry_after_ms) |hint| if (hint > 0) break :blk hint;
         break :blk delay_ms;
     } else delay_ms;
-    if (state.retry_budget_ms) |budget_ms| {
-        const elapsed_ms = now_ms -| state.first_failure_ms.?;
-        if (elapsed_ms +| requested_delay_ms > budget_ms) {
-            const plan: Plan = .{
-                .status = if (state.shown != 0) Status{ .kind = .clear } else null,
-                .finish = .failed,
-            };
-            state.* = .{};
-            return plan;
-        }
-    }
+    if (passesBudget(state, requested_delay_ms, now_ms)) return finishFailed(state);
     state.wait_until_ms = now_ms +| delay_ms;
     return .{
         .save = encode(state, now_ms),
         .status = show(state, waitingStatus(state, now_ms)),
     };
+}
+
+/// Waits exactly the provider's next wait, or ends the request once its waits
+/// are spent (`tests/tla/recovery/Recovery.tla` ScheduleEnds). A budgeted
+/// host's budget still ends it first.
+fn waitOnSchedule(state: *State, failure: Failure, waits_ms: []const u32, now_ms: u64) Plan {
+    if (state.scheduled_resends >= waits_ms.len) return finishFailed(state);
+    const delay_ms = waits_ms[state.scheduled_resends];
+    if (passesBudget(state, delay_ms, now_ms)) return finishFailed(state);
+    state.scheduled_resends +|= 1;
+    state.phase = .waiting;
+    state.offline_step = 0;
+    noteCause(state, failure.kind, failure.cause_text);
+    noteStreak(state, failure.kind);
+    state.retry_label = .after_failure;
+    state.wait_until_ms = now_ms +| delay_ms;
+    return .{
+        .save = encode(state, now_ms),
+        .status = show(state, waitingStatus(state, now_ms)),
+    };
+}
+
+/// Whether waiting `delay_ms` more would pass a budgeted host's retry budget
+/// (`tests/tla/recovery/Recovery.tla` BudgetEnds).
+fn passesBudget(state: *const State, delay_ms: u64, now_ms: u64) bool {
+    const budget_ms = state.retry_budget_ms orelse return false;
+    const elapsed_ms = now_ms -| (state.first_failure_ms orelse now_ms);
+    return elapsed_ms +| delay_ms > budget_ms;
+}
+
+fn finishFailed(state: *State) Plan {
+    const plan: Plan = .{
+        .status = if (state.shown != 0) Status{ .kind = .clear } else null,
+        .finish = .failed,
+    };
+    state.* = .{};
+    return plan;
 }
 
 fn offlineDelay(state: *State) u32 {
@@ -799,6 +843,11 @@ fn elapsedMs(state: *const State, now_ms: u64) u64 {
 
 /// The status line's name for a reply the content filter blocked.
 const content_filter_name = "Blocked by the content filter";
+// The Google AI Ultra plan's monthly allowance or an API key's daily quota.
+const usage_limit_name = "Usage limit reached";
+const seconds_per_minute: u64 = 60;
+const seconds_per_hour: u64 = 60 * seconds_per_minute;
+const seconds_per_day: u64 = 24 * seconds_per_hour;
 
 /// The status line's name for what failed: fx's own words for it, else its
 /// kind's. Null for a kind the status line names in its question instead,
@@ -886,19 +935,24 @@ fn dailyLimitStatus(reset_after_ms: ?u32) Status {
     const ms = reset_after_ms orelse return needStatus(.daily_limit);
     if (ms == 0) return needStatus(.daily_limit);
     const secs: u64 = @max(1, (@as(u64, ms) +| 999) / 1000);
-    const text = if (secs < 60)
-        constText("Daily limit reached · resets in under a minute")
+    const text = if (secs < seconds_per_minute)
+        constText(usage_limit_name ++ " · resets in under a minute")
     else blk: {
-        const hours = secs / 3_600;
-        const minutes = (secs % 3_600) / 60;
-        break :blk if (hours > 0 and minutes > 0)
-            textOf("Daily limit reached · resets in {d} h {d} min", .{ hours, minutes })
+        const days = secs / seconds_per_day;
+        const hours = (secs % seconds_per_day) / seconds_per_hour;
+        const minutes = (secs % seconds_per_hour) / seconds_per_minute;
+        break :blk if (days > 0 and hours > 0)
+            textOf(usage_limit_name ++ " · resets in {d} d {d} h", .{ days, hours })
+        else if (days > 0)
+            textOf(usage_limit_name ++ " · resets in {d} d", .{days})
+        else if (hours > 0 and minutes > 0)
+            textOf(usage_limit_name ++ " · resets in {d} h {d} min", .{ hours, minutes })
         else if (hours > 0)
-            textOf("Daily limit reached · resets in {d} h", .{hours})
+            textOf(usage_limit_name ++ " · resets in {d} h", .{hours})
         else
-            textOf("Daily limit reached · resets in {d} min", .{minutes});
+            textOf(usage_limit_name ++ " · resets in {d} min", .{minutes});
     };
-    const short: Text = if (text.len > 46) constText("Daily limit reached") else .{};
+    const short: Text = if (text.len > 46) constText(usage_limit_name) else .{};
     return .{ .kind = .need_user, .need = .daily_limit, .text = text, .short = short };
 }
 
@@ -907,7 +961,7 @@ fn needStatus(need: Status.Need) Status {
         // askUser routes a sign-in to signInStatus, which counts the wait.
         .sign_in => needOf(need, "Sign-in expired", ""),
         .quota => needOf(need, "Out of credits", ""),
-        .daily_limit => needOf(need, "Daily limit reached", ""),
+        .daily_limit => needOf(need, usage_limit_name, ""),
         .content_filter => needOf(
             need,
             content_filter_name ++ " · press Esc and rephrase",
@@ -1135,6 +1189,29 @@ test "recovery: a record a close saved clean reads as closed, and no other recor
     torn[1] ^= 1;
     try testing.expect(!closedCleanly(torn));
     try testing.expect(!closedCleanly(@splat(0)));
+}
+
+test "a request waits for the user only at a question, never while it waits for time or a send" {
+    var state: State = .{};
+    _ = step(&state, .{ .start = .{} }, 0);
+    try testing.expect(!waitsForUser(&state));
+    _ = step(&state, .{ .failed = .{ .kind = .rate_limited } }, 0);
+    try testing.expect(!waitsForUser(&state));
+    _ = step(&state, .{ .failed = .{ .kind = .quota } }, 0);
+    try testing.expect(!waitsForUser(&state));
+    _ = step(&state, .tick, 60_000);
+    _ = step(&state, .{ .failed = .{ .kind = .quota } }, 60_000);
+    try testing.expect(waitsForUser(&state));
+    // A sign-in wait's own resend that fails on the way waits for the
+    // sign-in again.
+    var signing: State = .{};
+    _ = step(&signing, .{ .start = .{} }, 0);
+    _ = step(&signing, .{ .failed = .{ .kind = .sign_in } }, 0);
+    try testing.expect(waitsForUser(&signing));
+    _ = step(&signing, .tick, sign_in_poll_ms);
+    try testing.expect(!waitsForUser(&signing));
+    _ = step(&signing, .{ .failed = .{ .kind = .server } }, sign_in_poll_ms);
+    try testing.expect(waitsForUser(&signing));
 }
 
 test "a failure's own words name it in the wait and the resend, and a failure without them keeps its kind's name" {
@@ -1522,7 +1599,7 @@ test "daily limit formats reset time and refuses retry" {
     try testing.expect(ask.send == null);
     try testing.expectEqual(Status.Kind.need_user, ask.status.?.kind);
     try testing.expectEqual(Status.Need.daily_limit, ask.status.?.need.?);
-    try testing.expectEqualStrings("Daily limit reached · resets in 5 h 18 min", ask.status.?.text.slice());
+    try testing.expectEqualStrings("Usage limit reached · resets in 5 h 18 min", ask.status.?.text.slice());
     try testing.expect(!usesAnswer(&state, .user_continue));
     try testing.expectEqual(Plan{}, step(&state, .user_continue, 2_000));
     try testing.expectEqual(Plan{}, step(&state, .tick, 60_000));
@@ -1532,7 +1609,21 @@ test "daily limit formats reset time and refuses retry" {
     var no_reset: State = .{};
     _ = startNew(&no_reset, 0, false);
     const ask_plain = fail(&no_reset, .daily_limit, 1_000);
-    try testing.expectEqualStrings("Daily limit reached", ask_plain.status.?.text.slice());
+    try testing.expectEqualStrings("Usage limit reached", ask_plain.status.?.text.slice());
+}
+
+test "a usage limit that resets in days counts days and hours" {
+    const cases = [_]struct { reset_s: u32, text: []const u8 }{
+        .{ .reset_s = 86_400, .text = "Usage limit reached · resets in 1 d" },
+        .{ .reset_s = 26 * 86_400 + 3 * 3_600 + 59, .text = "Usage limit reached · resets in 26 d 3 h" },
+        .{ .reset_s = 86_399, .text = "Usage limit reached · resets in 23 h 59 min" },
+    };
+    for (cases) |case| {
+        var state: State = .{};
+        _ = startNew(&state, 0, false);
+        const ask = step(&state, .{ .failed = .{ .kind = .daily_limit, .retry_after_ms = case.reset_s * 1000 } }, 1_000);
+        try testing.expectEqualStrings(case.text, ask.status.?.text.slice());
+    }
 }
 
 test "sign-in waits, then names the retry" {
@@ -2544,6 +2635,60 @@ test "with a retry budget, transient failures end once the budget passes and kee
     const fresh_wait = step(&next_state, .{ .failed = .{ .kind = .server } }, 100_000);
     try testing.expect(fresh_wait.finish == null);
     try testing.expectEqual(Phase.waiting, next_state.phase);
+}
+
+test "a failure that names its own waits waits exactly those, then ends the request" {
+    const waits = [_]u32{ 2_000, 4_000 };
+    var state: State = .{};
+    _ = step(&state, .{ .start = .{} }, 10_000);
+
+    // The Retry-After hint and the jitter never change the provider's waits.
+    const first = step(&state, .{ .failed = .{ .kind = .server, .retry_after_ms = 30_000, .resend_waits_ms = &waits } }, 10_000);
+    try testing.expect(first.finish == null);
+    try testing.expectEqual(@as(u64, 12_000), state.wait_until_ms);
+    try testing.expect(step(&state, .tick, 11_999).send == null);
+    try testing.expectEqual(Send{}, step(&state, .tick, 12_000).send.?);
+
+    const second = step(&state, .{ .failed = .{ .kind = .server, .resend_waits_ms = &waits } }, 12_500);
+    try testing.expect(second.finish == null);
+    try testing.expectEqual(@as(u64, 16_500), state.wait_until_ms);
+    try testing.expectEqual(Send{}, step(&state, .tick, 16_500).send.?);
+
+    // A third failure has no wait left: the request ends on its error, on a
+    // host that can ask the user too.
+    const third = step(&state, .{ .failed = .{ .kind = .server, .resend_waits_ms = &waits } }, 17_000);
+    try testing.expectEqual(@as(?Finish, .failed), third.finish);
+    try testing.expectEqual(Status.Kind.clear, third.status.?.kind);
+    try testing.expectEqual(Phase.idle, state.phase);
+    try testing.expect(nextAutomaticTry(&state) == null);
+}
+
+test "a new request gets the provider's waits again, and failures without them keep the backoff" {
+    const waits = [_]u32{ 2_000, 4_000 };
+    var state: State = .{};
+    _ = step(&state, .{ .start = .{} }, 0);
+    _ = step(&state, .{ .failed = .{ .kind = .server, .resend_waits_ms = &waits } }, 0);
+    var resend = tickUntilSend(&state, 0);
+    _ = step(&state, .{ .failed = .{ .kind = .server, .resend_waits_ms = &waits } }, resend.at_ms);
+    resend = tickUntilSend(&state, resend.at_ms);
+    try testing.expectEqual(@as(?Finish, .succeeded), step(&state, .succeeded, resend.at_ms).finish);
+
+    _ = step(&state, .{ .start = .{} }, 100_000);
+    const fresh = step(&state, .{ .failed = .{ .kind = .server, .resend_waits_ms = &waits } }, 100_000);
+    try testing.expect(fresh.finish == null);
+    try testing.expectEqual(@as(u64, 102_000), state.wait_until_ms);
+
+    // A plain 5xx in the same request waits on the module's backoff and never
+    // spends the provider's waits.
+    resend = tickUntilSend(&state, 100_000);
+    for (0..10) |_| {
+        const plain = step(&state, .{ .failed = .{ .kind = .server } }, resend.at_ms);
+        try testing.expect(plain.finish == null);
+        resend = tickUntilSend(&state, resend.at_ms);
+    }
+    const scheduled = step(&state, .{ .failed = .{ .kind = .server, .resend_waits_ms = &waits } }, resend.at_ms);
+    try testing.expect(scheduled.finish == null);
+    try testing.expectEqual(resend.at_ms + 4_000, state.wait_until_ms);
 }
 
 test "retryBudgetFromValue takes whole milliseconds in range" {
