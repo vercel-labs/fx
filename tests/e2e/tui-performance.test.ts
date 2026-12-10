@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { readTapeFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -1234,6 +1234,148 @@ describe("tape helpers", () => {
     head.writeUInt32LE(payload.length, 5);
     return Buffer.concat([head, payload]);
   }
+
+  // What `promise` settles to, its value or its error, or "still waiting"
+  // once `ms` pass. A read that never stops then fails its test instead of
+  // holding the run: Bun reports a timed-out test only once its body ends.
+  async function settledWithin(promise: Promise<unknown>, ms: number): Promise<unknown> {
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise.then(
+          (value) => value,
+          (error: unknown) => error,
+        ),
+        new Promise((resolve) => {
+          guard = setTimeout(() => resolve("still waiting"), ms);
+        }),
+      ]);
+    } finally {
+      clearTimeout(guard);
+    }
+  }
+
+  test("readWholeTape waits for a frame whose header is half-written", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    let late: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const paint = tapeFrameBytes(1, 4, "paint");
+      writeFileSync(tapePath, Buffer.concat([tapeHeader(), tapeFrameBytes(2, 0, "x"), paint.subarray(0, 5)]));
+      expect(() => readTapeFrames(tapePath)).toThrow("truncated tape frame header");
+      late = setTimeout(() => appendFileSync(tapePath, paint.subarray(5)), 20);
+      const frames = await readWholeTape(tapePath, TAPE_FRAME_WAIT_TIMEOUT_MS * 10);
+      expect(frames.map((frame) => [frame.kind, frame.deltaMs, frame.payload.toString()])).toEqual([
+        [2, 0, "x"],
+        [1, 4, "paint"],
+      ]);
+    } finally {
+      clearTimeout(late);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("readWholeTape throws a frame's own error when it is still half-written at the time limit", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    try {
+      const paint = tapeFrameBytes(1, 4, "paint");
+      for (const [cut, error] of [
+        [5, "truncated tape frame header"],
+        [12, "truncated tape frame payload"],
+      ] as const) {
+        const tapePath = join(dir, `cut-${cut}.fxtape`);
+        writeFileSync(tapePath, Buffer.concat([tapeHeader(), paint.subarray(0, cut)]));
+        const started = Date.now();
+        const outcome = await settledWithin(
+          readWholeTape(tapePath, TAPE_FRAME_WAIT_TIMEOUT_MS),
+          TAPE_FRAME_WAIT_TIMEOUT_MS * 20,
+        );
+        expect(outcome).toBeInstanceOf(Error);
+        expect((outcome as Error).message).toContain(error);
+        expect(Date.now() - started).toBeGreaterThanOrEqual(TAPE_FRAME_WAIT_TIMEOUT_MS);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("readWholeTape throws any other tape error at once", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const limit = TAPE_FRAME_WAIT_TIMEOUT_MS * 20;
+    try {
+      const magic = Buffer.from("FXTP\x01", "binary");
+      for (const [name, bytes, error] of [
+        ["missing", undefined, "ENOENT"],
+        ["not-a-tape", Buffer.from("not a tape at all"), "invalid tape magic"],
+        ["short-header", magic, "truncated tape header"],
+        ["short-version", Buffer.concat([magic, Buffer.alloc(2 + 2 + 8), Buffer.from([3])]), "truncated tape version"],
+      ] as const) {
+        const tapePath = join(dir, `${name}.fxtape`);
+        if (bytes !== undefined) writeFileSync(tapePath, bytes);
+        const outcome = await settledWithin(readWholeTape(tapePath, limit), limit / 2);
+        expect(outcome).toBeInstanceOf(Error);
+        expect((outcome as Error).message).toContain(error);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("readWholeStdoutFrames returns only the stdout frames once a half-written tail is whole", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    let late: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const last = tapeFrameBytes(1, 5, "second paint");
+      writeFileSync(
+        tapePath,
+        Buffer.concat([
+          tapeHeader(),
+          tapeFrameBytes(2, 0, "x"),
+          tapeFrameBytes(1, 3, "first paint"),
+          tapeFrameBytes(3, 1, "resize"),
+          last.subarray(0, 12),
+        ]),
+      );
+      late = setTimeout(() => appendFileSync(tapePath, last.subarray(12)), 20);
+      const frames = await readWholeStdoutFrames(tapePath, TAPE_FRAME_WAIT_TIMEOUT_MS * 10);
+      expect(frames.map((frame) => [frame.index, frame.kind, frame.payload.toString()])).toEqual([
+        [2, 1, "first paint"],
+        [4, 1, "second paint"],
+      ]);
+    } finally {
+      clearTimeout(late);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("measureAction gives up within tapeWaitMs when a frame before the action stays half-written", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    try {
+      writeFileSync(tapePath, Buffer.concat([tapeHeader(), tapeFrameBytes(1, 1, "earlier paint").subarray(0, 5)]));
+      let acted = false;
+      const started = Date.now();
+      const outcome = await settledWithin(
+        measureAction(
+          tapePath,
+          () => {
+            acted = true;
+          },
+          async () => {},
+          "[All]  General",
+          TAPE_FRAME_WAIT_TIMEOUT_MS,
+        ),
+        TAPE_FRAME_WAIT_TIMEOUT_MS * 20,
+      );
+      expect(outcome).toBeInstanceOf(Error);
+      expect((outcome as Error).message).toContain("truncated tape frame header");
+      expect(Date.now() - started).toBeGreaterThanOrEqual(TAPE_FRAME_WAIT_TIMEOUT_MS);
+      expect(acted).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   test("measureAction returns the latency of a marker written late, after a half-written tail", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
