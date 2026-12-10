@@ -2915,6 +2915,8 @@ test "trace tool arguments mask netrc and password fields in double and single s
         "{\"command\":\"echo 'machine h.example login alice password N3trcPassw0rd' >> ~/.netrc\"}",
         "{\"command\":\"printf \\\"password: N3trcPassw0rd\\\" | app\"}",
         "{\"command\":\"printf 'password: N3trcPassw0rd' | app\"}",
+        \\{"command":"curl -H \"Cookie: sid=\\\"N3trcPassw0rd\\\"\" https://example.com"}
+        ,
     };
     for (args) |arg| {
         const masked = try maskToolText(arena, arg);
