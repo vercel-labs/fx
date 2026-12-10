@@ -1971,6 +1971,86 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
+    "the MCP servers that connect at launch show in the status line, not on an activity row, and the footer stays on the last row of a full screen",
+    async () => {
+      const root = realpathSync(mkdtempSync(join("/tmp", "fx-activity-row-goes-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      const markers = Array.from(
+        { length: 40 },
+        (_, index) => `ACTIVITY_ROW_MARKER_${String(index).padStart(3, "0")}`,
+      );
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText(markers.map((marker) => `${marker} fills the screen above the footer.`).join("\n")),
+      ]);
+      gateways.push(gateway);
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-activity-row-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        NO_COLOR: "1",
+      };
+      session = await createResizeSession({ cmd: shellQuote(FX_BIN), cwd: workspace, env, width: 100, height: 30 });
+      await session.waitForComposer(10_000);
+      await session.sendText("render the activity row transcript");
+      await session.waitForReplyAndTurnEnd(markers.at(-1)!, 30_000);
+      await session.waitForStableComposer(10_000);
+      await session.kill();
+      session = null;
+
+      // A server that is slow to start keeps the status line's count up
+      // until it is ready. Before, an activity row above the composer said
+      // it, and its removal left the footer two rows up with blank rows under it.
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcpServers: {
+            slow: {
+              command: process.execPath,
+              args: [join(import.meta.dir, "fixtures", "mcp-modern-stdio.mjs")],
+              env: { FX_MCP_DISCOVER_DELAY_MS: "3000" },
+            },
+          },
+        }),
+      );
+      session = await createResizeSession({
+        cmd: `${shellQuote(FX_BIN)} --continue`,
+        cwd: workspace,
+        env,
+        width: 100,
+        height: 30,
+        stderrPath,
+        remainOnExit: true,
+      });
+      const lastRow = (text: string) => text.replace(/\n$/, "").split("\n").at(-1)!;
+      const connecting = await session.waitForPane((text) => text.includes("MCP: connecting 1") && text.includes(markers.at(-1)!), 15_000);
+      expect(lastRow(connecting)).toContain("MCP: connecting 1");
+      expect(connecting).not.toMatch(/Connecting \d+ MCP server/);
+      const settled = (await session.waitForPane(
+        (text) => !text.includes("MCP: connecting") && lastRow(text).trim() !== "",
+        15_000,
+      )).replace(/\n$/, "").split("\n");
+      expect(settled).toHaveLength(30);
+      expect(findFooterBlocks(settled)).toHaveLength(1);
+      expect(settled.join("\n")).toContain(markers.at(-1)!);
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    60_000,
+  );
+
+  test(
     "live command resize preserves current grouped scrollback while output is folded",
     async () => {
       const root = realpathSync(

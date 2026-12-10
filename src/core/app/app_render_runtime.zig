@@ -1005,8 +1005,6 @@ pub fn Runtime(comptime App: type) type {
                 .pending_prompt_activity = pendingPromptActivityVisible(app),
                 .shown_wait = wait.shown(&waits, now_ms),
                 .wait_pending = wait.shown(&waits, now_ms) == null and wait.oldest(&waits) != null,
-                // Only once it lasts the grace: it keeps no row of its own before.
-                .background_wait = wait.shown(&.{backgroundWait(app)}, now_ms),
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
                 // A launch credential still loading must not flash "run /login".
@@ -2525,14 +2523,6 @@ pub fn Runtime(comptime App: type) type {
             reason: render_request.Reason,
         ) void {
             activeRenderRequests(app).request(reason);
-        }
-
-        /// fx's own wait that no agent holds: the MCP servers it connects in
-        /// the background (`app_mcp_runtime.State.connectingWait`). The
-        /// activity row shows it only when nothing else takes the row.
-        pub fn backgroundWait(app: *App) ?wait.Wait {
-            if (comptime !@hasField(App, "mcp") or !@hasDecl(@FieldType(App, "mcp"), "connectingWait")) return null;
-            return app.mcp.connectingWait();
         }
 
         pub fn eventLoopCallbacks(app: *App) event_loop.EventLoopCallbacks {
@@ -5772,9 +5762,13 @@ test "CoordinatorTestApp.init gives the app an idle stdin of its own" {
     if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var app = try CoordinatorTestApp.init(.{ .alloc = std.testing.allocator, .shell = .{} });
     defer app.deinit();
-    try std.testing.expect(app.terminal.stdin_fd != std.posix.STDIN_FILENO);
     try std.testing.expectEqual(app.idle_input[0], app.terminal.stdin_fd);
     try std.testing.expect(!Runtime(CoordinatorTestApp).transcriptInputPending(&app));
+    // A byte on the fixture's own pipe is input the app sees, whatever fd the
+    // pipe got: fd 0 itself when the test binary starts with stdin closed.
+    const byte = [_]u8{'x'};
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(app.idle_input[1], &byte, 1));
+    try std.testing.expect(Runtime(CoordinatorTestApp).transcriptInputPending(&app));
 }
 
 // A worker that takes only the request it waits on, as `WorkerRuntime` does:

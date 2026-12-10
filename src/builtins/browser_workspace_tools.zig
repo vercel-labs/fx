@@ -32,6 +32,9 @@ fn buildShellSpec() tool_dispatch.Tool {
         .input_schema = browser_shell_input_schema,
     };
     spec.decode = browser_shell.decode;
+    // The native shell's rules check its decode, not this one, so intake
+    // checks a browser call with browser_shell.decode instead.
+    spec.input_rules = .{};
     spec.validate = null;
     spec.call = browser_shell.call;
     spec.reads_only_fn = browser_shell.readsOnly;
@@ -139,4 +142,21 @@ test "tool set selection preserves native and gates the browser projection" {
     const present = selectToolSet(false, true);
     try std.testing.expectEqual(@as(usize, 1), present.registry.tools.len);
     try std.testing.expectEqualStrings("shell", present.registry.tools[0].name);
+}
+
+test "intake checks a browser shell call with the browser shell's own decode" {
+    const tool_input_repair = @import("../core/tooling/tool_input_repair.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = arena };
+    // The browser shell takes only action and command, so a null cwd is
+    // dropped and the call runs.
+    const repaired = try tool_input_repair.validateThenRepair(arena, shell, ctx, "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":null}");
+    try std.testing.expect(repaired == .repaired);
+    try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\"pwd\"}", repaired.repaired.arguments_json);
+    // The native shell's rule would move the command and keep cwd, a call
+    // the browser shell refuses, so the call stays as sent.
+    try std.testing.expect(try tool_input_repair.validateThenRepair(arena, shell, ctx, "{\"action\":\"cd /w && ls\",\"cwd\":\"/tmp\"}") == .invalid);
+    try std.testing.expect(try tool_input_repair.validateThenRepair(arena, shell, ctx, "{\"action\":\"run\",\"command\":\"pwd\"}") == .valid);
 }

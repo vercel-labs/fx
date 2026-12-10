@@ -546,7 +546,7 @@ pub fn unseen(statuses: []const runtime.Status, seen: *const Seen, out: []runtim
 /// else the sign-in waiting for the browser, else what needs the user until
 /// it's handled. Empty when nothing does: `/mcp` lists every server.
 /// `notes` counts config problems, which `/mcp list` shows.
-pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]const u8, news: ?[]const u8, notes: usize) []const u8 {
+pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]const u8, news: ?[]const u8, notes: usize, connecting: u16) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     if (news) |text| {
         writeSafe(&w, text);
@@ -575,6 +575,9 @@ pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]co
         fmt_rt.print(&w, "{d} MCP need attention · /mcp", .{needs}) catch {};
     } else if (notes > 0) {
         fmt_rt.print(&w, "MCP config has {d} problem{s} · /mcp list", .{ notes, if (notes == 1) "" else "s" }) catch {};
+    } else if (connecting > 0) {
+        // A full `buf` only cuts the line, as above.
+        fmt_rt.print(&w, "MCP: connecting {d}", .{connecting}) catch {};
     }
     return whole(w.buffered());
 }
@@ -636,24 +639,46 @@ test "the status line puts news first, then what needs the user, and is quiet wh
     const ready: runtime.Status = .{ .name = "linear", .source = .profile, .transport = .http, .state = .ready };
     const off: runtime.Status = .{ .name = "old", .source = .profile, .transport = .stdio, .state = .disabled };
     const proj: runtime.Status = .{ .name = "proj", .source = .workspace, .transport = .stdio, .state = .waiting_for_approval };
-    try testing.expectEqualStrings("Signed in to plain", statusLine(&buf, &.{ plain, ready }, null, "Signed in to plain", 0));
-    try testing.expectEqualStrings("Signing in to plain · /mcp", statusLine(&buf, &.{ plain, ready }, "plain", null, 0));
-    try testing.expectEqualStrings("plain needs login · /mcp", statusLine(&buf, &.{ plain, ready, off }, null, null, 0));
-    try testing.expectEqualStrings("2 MCP need attention · /mcp", statusLine(&buf, &.{ plain, proj, ready }, null, null, 3));
+    try testing.expectEqualStrings("Signed in to plain", statusLine(&buf, &.{ plain, ready }, null, "Signed in to plain", 0, 0));
+    try testing.expectEqualStrings("Signing in to plain · /mcp", statusLine(&buf, &.{ plain, ready }, "plain", null, 0, 0));
+    try testing.expectEqualStrings("plain needs login · /mcp", statusLine(&buf, &.{ plain, ready, off }, null, null, 0, 0));
+    try testing.expectEqualStrings("2 MCP need attention · /mcp", statusLine(&buf, &.{ plain, proj, ready }, null, null, 3, 0));
     // One server says its row words (`status_words`), why it needs a login included.
-    try testing.expectEqualStrings("proj waiting for approval · /mcp", statusLine(&buf, &.{ proj, ready }, null, null, 0));
+    try testing.expectEqualStrings("proj waiting for approval · /mcp", statusLine(&buf, &.{ proj, ready }, null, null, 0, 0));
     const keyed: runtime.Status = .{ .name = "keyed", .source = .profile, .transport = .http, .state = .missing_env, .missing = "TOKEN\x1b" };
-    try testing.expectEqualStrings("keyed needs $TOKEN? · /mcp", statusLine(&buf, &.{keyed}, null, null, 0));
+    try testing.expectEqualStrings("keyed needs $TOKEN? · /mcp", statusLine(&buf, &.{keyed}, null, null, 0, 0));
     var refused = plain;
     refused.reason = .{ .kind = .login_refused, .code = "invalid_token" };
-    try testing.expectEqualStrings("plain needs login · login refused · /mcp", statusLine(&buf, &.{refused}, null, null, 0));
+    try testing.expectEqualStrings("plain needs login · login refused · /mcp", statusLine(&buf, &.{refused}, null, null, 0, 0));
     refused.reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400 };
-    try testing.expectEqualStrings("plain needs login · renewal refused · /mcp", statusLine(&buf, &.{refused}, null, null, 0));
-    try testing.expectEqualStrings("MCP config has 2 problems · /mcp list", statusLine(&buf, &.{ready}, null, null, 2));
+    try testing.expectEqualStrings("plain needs login · renewal refused · /mcp", statusLine(&buf, &.{refused}, null, null, 0, 0));
+    try testing.expectEqualStrings("MCP config has 2 problems · /mcp list", statusLine(&buf, &.{ready}, null, null, 2, 0));
     // All is well, starting included: nothing to say.
     const starting: runtime.Status = .{ .name = "web", .source = .profile, .transport = .http, .state = .connecting };
-    try testing.expectEqualStrings("", statusLine(&buf, &.{ ready, off, starting }, null, null, 0));
-    try testing.expectEqualStrings("", statusLine(&buf, &.{}, null, null, 0));
+    try testing.expectEqualStrings("", statusLine(&buf, &.{ ready, off, starting }, null, null, 0, 0));
+    try testing.expectEqualStrings("", statusLine(&buf, &.{}, null, null, 0, 0));
+}
+
+test "the status line counts the servers fx connects when nothing needs the user, and says which one keeps failing" {
+    var buf: [96]u8 = undefined;
+    const ready: runtime.Status = .{ .name = "linear", .source = .profile, .transport = .http, .state = .ready };
+    const plain: runtime.Status = .{ .name = "plain", .source = .profile, .transport = .http, .state = .idle, .needs_login = true };
+    try testing.expectEqualStrings("MCP: connecting 4", statusLine(&buf, &.{ready}, null, null, 0, 4));
+    try testing.expectEqualStrings("MCP: connecting 1", statusLine(&buf, &.{}, null, null, 0, 1));
+    // News, a sign-in, what needs the user, and config problems come first.
+    try testing.expectEqualStrings("Signed in to plain", statusLine(&buf, &.{ready}, null, "Signed in to plain", 0, 2));
+    try testing.expectEqualStrings("Signing in to plain · /mcp", statusLine(&buf, &.{ready}, "plain", null, 0, 2));
+    try testing.expectEqualStrings("plain needs login · /mcp", statusLine(&buf, &.{ plain, ready }, null, null, 0, 2));
+    try testing.expectEqualStrings("MCP config has 1 problem · /mcp list", statusLine(&buf, &.{ready}, null, null, 1, 2));
+
+    // A server that retries and never got ready since fx loaded its config needs the user too.
+    const broken: runtime.Status = .{ .name = "broken", .source = .profile, .transport = .stdio, .state = .retrying, .keeps_failing = true };
+    try testing.expectEqualStrings("broken keeps failing · /mcp", statusLine(&buf, &.{ broken, ready }, null, null, 0, 1));
+    try testing.expectEqualStrings("2 MCP need attention · /mcp", statusLine(&buf, &.{ broken, plain }, null, null, 0, 0));
+    // One that was ready and went down only reconnects.
+    var reconnecting = broken;
+    reconnecting.keeps_failing = false;
+    try testing.expectEqualStrings("", statusLine(&buf, &.{ reconnecting, ready }, null, null, 0, 0));
 }
 
 test "the status line waits for servers to finish starting, at most startup_quiet_ms" {
@@ -685,7 +710,7 @@ test "after a prompt, the status line names only servers that newly need attenti
     try testing.expectEqual(@as(usize, 1), fresh.len);
     try testing.expectEqualStrings("notion", fresh[0].name);
     var buf: [96]u8 = undefined;
-    try testing.expectEqualStrings("notion failed · /mcp", statusLine(&buf, fresh, null, null, 0));
+    try testing.expectEqualStrings("notion failed · /mcp", statusLine(&buf, fresh, null, null, 0, 0));
 }
 
 test "a dropped login stays on the status line after a prompt, until it is fixed" {
@@ -708,7 +733,7 @@ test "a dropped login stays on the status line after a prompt, until it is fixed
     try testing.expectEqualStrings("datadog", left[0].name);
     try testing.expectEqualStrings("linear", left[1].name);
     var buf: [96]u8 = undefined;
-    try testing.expectEqualStrings("datadog needs login · renewal refused · /mcp", statusLine(&buf, left[0..1], null, null, 0));
+    try testing.expectEqualStrings("datadog needs login · renewal refused · /mcp", statusLine(&buf, left[0..1], null, null, 0, 0));
     // Logged in again, it leaves the line; dropped again later, it's back.
     const fixed: runtime.Status = .{ .name = "datadog", .source = .profile, .transport = .http, .state = .ready };
     try testing.expectEqual(@as(usize, 1), unseen(&.{ fixed, refused }, &seen, &out).len);
@@ -721,9 +746,9 @@ test "a dropped login stays on the status line after a prompt, until it is fixed
 test "the status line keeps names inert and never ends inside a character" {
     var buf: [96]u8 = undefined;
     const evil: runtime.Status = .{ .name = "a\x1b[31mb\xc2\x9b", .source = .profile, .transport = .http, .state = .failed };
-    try testing.expectEqualStrings("a?[31mb? failed · /mcp", statusLine(&buf, &.{evil}, null, null, 0));
+    try testing.expectEqualStrings("a?[31mb? failed · /mcp", statusLine(&buf, &.{evil}, null, null, 0, 0));
     var small: [8]u8 = undefined;
-    try testing.expectEqualStrings("Signed ", statusLine(&small, &.{}, null, "Signed \u{00e9}", 0));
+    try testing.expectEqualStrings("Signed ", statusLine(&small, &.{}, null, "Signed \u{00e9}", 0, 0));
 }
 
 fn testRow(name: []const u8, state: runtime.State, extra: struct {
