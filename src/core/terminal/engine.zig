@@ -419,14 +419,8 @@ pub const Grid = struct {
 
     pub fn init(alloc: Allocator, cols: u16, rows: u16) !Grid {
         if (cols == 0 or rows == 0) return failGrid(error.InvalidGridSize);
-        const cell_count = std.math.mul(
-            usize,
-            @intCast(cols),
-            @intCast(rows),
-        ) catch return failGrid(error.InvalidGridSize);
-        if (cell_count > contracts.max_render_cells) {
-            return failGrid(error.InvalidGridSize);
-        }
+        if (!contracts.gridSizeFits(cols, rows)) return failGrid(error.InvalidGridSize);
+        const cell_count = @as(usize, cols) * rows;
         const cells = try alloc.alloc(Cell, cell_count);
         errdefer alloc.free(cells);
         @memset(cells, .{});
@@ -472,15 +466,7 @@ pub const Grid = struct {
     pub fn resize(self: *Grid, cols: u16, rows: u16) !void {
         if (cols == 0 or rows == 0) return error.InvalidGridSize;
         if (cols == self.cols and rows == self.rows) return;
-
-        const cell_count = std.math.mul(
-            usize,
-            @intCast(cols),
-            @intCast(rows),
-        ) catch return error.InvalidGridSize;
-        if (cell_count > contracts.max_render_cells) {
-            return error.InvalidGridSize;
-        }
+        if (!contracts.gridSizeFits(cols, rows)) return error.InvalidGridSize;
 
         const new_cells = try self.resizedCells(
             self.cells,
@@ -1361,7 +1347,7 @@ pub const Grid = struct {
 
         // Wide char that doesn't fit: wrap early (autowrap) or clamp. One
         // wider than the terminal fits on no line, so it is dropped.
-        if (self.cursor_col + width - 1 > self.cols) {
+        if (@as(usize, self.cursor_col) + width - 1 > self.cols) {
             if (width > self.cols) return consumed;
             if (self.autowrap) {
                 self.cursor_col = 1;
@@ -2317,7 +2303,7 @@ pub const Grid = struct {
             }
         }
 
-        var owned = contracts.OwnedRenderSnapshot{
+        const owned = contracts.OwnedRenderSnapshot{
             .dimensions = .{ .rows = self.rows, .columns = self.cols },
             .cursor = .{
                 .row = self.cursor_row - 1,
@@ -2342,7 +2328,6 @@ pub const Grid = struct {
             .cells = cells,
             .text_storage = text_storage,
         };
-        errdefer owned.deinit(alloc);
         try owned.view().validate();
         return owned;
     }
@@ -2587,12 +2572,12 @@ pub const Grid = struct {
 
     test "append pending wrap restore accepts maximum terminal width" {
         const alloc = std.testing.allocator;
-        var source = try Grid.init(alloc, std.math.maxInt(u16), 1);
+        var source = try Grid.init(alloc, contracts.max_grid_side, 1);
         defer source.deinit();
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         try source.writePendingWrapRestore(1, &out.writer);
-        try std.testing.expect(std.mem.startsWith(u8, out.written(), "\x1b[1;65535H"));
+        try std.testing.expect(std.mem.startsWith(u8, out.written(), "\x1b[1;65534H"));
         try std.testing.expectEqual(@as(u8, ' '), out.written()[out.written().len - 1]);
     }
 
@@ -4129,6 +4114,89 @@ test "autowrap wraps past cols; ?7l disables wrap" {
 
     try g.feed("\x1b[3;1H\x1b[?7lXXXXXYY");
     try expectRow(g, 3, "XXXY");
+}
+
+test "a grid refuses a side that its walks cannot count one past" {
+    const alloc = testing.allocator;
+    const past = contracts.max_grid_side + 1;
+    try testing.expectError(error.InvalidGridSize, Grid.init(alloc, 4, past));
+    try testing.expectError(error.InvalidGridSize, Grid.init(alloc, past, 4));
+    var grid = try Grid.init(alloc, 4, 4);
+    defer grid.deinit();
+    try testing.expectError(error.InvalidGridSize, grid.resize(4, past));
+    try testing.expectError(error.InvalidGridSize, grid.resize(past, 4));
+    try testing.expectEqual(@as(u16, 4), grid.cols);
+    try testing.expectEqual(@as(u16, 4), grid.rows);
+}
+
+test "a wide character at the last column of the widest grid wraps, or moves left without autowrap" {
+    const alloc = testing.allocator;
+    const cols = contracts.max_grid_side;
+    for ([_]bool{ true, false }) |autowrap| {
+        var grid = try Grid.init(alloc, cols, 4);
+        defer grid.deinit();
+        if (!autowrap) try grid.feed("\x1b[?7l");
+        try grid.feed("\x1b[1;65534H\u{754C}");
+        const lead = if (autowrap) grid.cellAt(2, 1).? else grid.cellAt(1, cols - 1).?;
+        try testing.expectEqual(@as(u21, 0x754C), lead.codepoint);
+        try testing.expectEqual(@as(u8, 2), lead.width);
+        try expectWideCellInvariant(grid);
+    }
+}
+
+test "a grid at its largest sides reads any bytes, and every walk of it ends" {
+    const alloc = testing.allocator;
+    const side = contracts.max_grid_side;
+    const short: u16 = @intCast(contracts.max_render_cells / side);
+    const feeds = [_][]const u8{
+        "\x1b[1;65534H\u{754C}",
+        "\x1b[?7l\x1b[1;65534H\u{754C}\x1b[?7h",
+        "\x1b[1;65534H\u{2601}\u{FE0F}",
+        "\x1b[1;65533H\u{754C}\u{754C}\x1b[65535b",
+        "\x1b[1;65534Hx\x1b[65535@\x1b[65535P\x1b[65535X\x1b[65535C\x1b[65535G\t\x1b[65535I\x1b[65535Z",
+        "\x1b[1;65534r\x1b[65534;1H\n\n\x1b[65535S\x1b[65535T\x1b[65535L\x1b[65535M\x1bM\x1b[65535;65535H\x1b[65535B\x1b[65535E\x1b[r",
+        "\x1b[?1049h\x1b[65534;65534H\u{754C}\x1b[?1049l",
+    };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var styled: std.Io.Writer.Allocating = .init(alloc);
+    defer styled.deinit();
+    for ([_][2]u16{ .{ side, short }, .{ short, side } }) |size| {
+        var grid = try Grid.init(alloc, size[0], size[1]);
+        defer grid.deinit();
+        for (feeds) |bytes| {
+            try grid.feed(bytes);
+            try expectWideCellInvariant(grid);
+            text.clearRetainingCapacity();
+            try grid.snapshot(&text);
+            styled.clearRetainingCapacity();
+            try grid.rowStyledTextTrimmed(grid.rows, &styled.writer);
+            grid.writePendingWrapRestore(1, &styled.writer) catch |err| {
+                try testing.expectEqual(error.InvalidTranscriptTransition, err);
+            };
+            var copy = try grid.duplicate(alloc);
+            defer copy.deinit();
+            try testing.expect(grid.sameVisibleState(copy));
+        }
+
+        if (grid.renderSnapshot(alloc)) |owned| {
+            var snapshot = owned;
+            snapshot.deinit(alloc);
+        } else |err| try testing.expectEqual(error.InvalidDimensions, err);
+        var screen = try Grid.init(alloc, size[0], size[1]);
+        defer screen.deinit();
+        try expectFuzzRepaint(&screen, grid);
+        const state = try grid.checkpointPayload(alloc);
+        defer alloc.free(state);
+        var restored = try Grid.restoreCheckpoint(alloc, state);
+        defer restored.deinit();
+        try testing.expect(restored.sameVisibleState(grid));
+
+        try grid.resize(size[1], size[0]);
+        try expectWideCellInvariant(grid);
+        text.clearRetainingCapacity();
+        try grid.snapshot(&text);
+    }
 }
 
 test "skipped row advances move the cursor and count scrolls as line feeds do" {
