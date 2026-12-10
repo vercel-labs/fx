@@ -49,12 +49,21 @@ pub fn outerChat(environment: ?*const std.process.Environ.Map) ?[]const u8 {
 /// The ID of the session a folder names, for `--resume <folder>`. The folder
 /// must sit directly in `sessions_v2_root` and be a folder, not a link to
 /// one. The path above its last part is resolved on the file system, `..` and
-/// links included, so a path that leaves that folder is refused. The caller
-/// owns the ID.
+/// links included, as `cd -P` would, so a path that leaves that folder is
+/// refused; a last part of `..` is resolved with the rest. The caller owns
+/// the ID.
 pub fn sessionIdFromFolder(alloc: Allocator, sessions_v2_root: []const u8, folder: []const u8) error{ NotSessionFolder, OutOfMemory }![]u8 {
     const root = io_mod.realpathAlloc(alloc, sessions_v2_root) catch |err| return mapRealpathError(err);
     defer alloc.free(root);
-    const named = withoutTrailingSelf(folder);
+    const trimmed = withoutTrailingSelf(folder);
+    // A last part of `..` names the folder above the one before it, so the
+    // whole path is resolved; the result's last part is a folder's own name.
+    const resolved: ?[]u8 = if (std.mem.eql(u8, std.Io.Dir.path.basename(trimmed), ".."))
+        io_mod.realpathAlloc(alloc, trimmed) catch |err| return mapRealpathError(err)
+    else
+        null;
+    defer if (resolved) |path| alloc.free(path);
+    const named = resolved orelse trimmed;
     const id = std.Io.Dir.path.basename(named);
     validateSessionId(id) catch return error.NotSessionFolder;
     const above = std.Io.Dir.path.dirname(named) orelse return error.NotSessionFolder;
@@ -254,7 +263,7 @@ test "a session folder named through `..` gives its id as the file system resolv
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "sessions/v2/session-123");
+    try tmp.dir.createDirPath(io, "sessions/v2/session-123/sub");
     try tmp.dir.createDirPath(io, "outside/session-123");
     try tmp.dir.writeFile(io, .{ .sub_path = "sessions/v2/index.jsonl", .data = "" });
     // Links whose `..` goes to another folder than the text says.
@@ -263,20 +272,22 @@ test "a session folder named through `..` gives its id as the file system resolv
         else => return err,
     };
     try tmp.dir.symLink(io, "sessions/v2/session-123", "into-v2", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "sessions/v2/session-123/sub", "into-sub", .{ .is_directory = true });
     const v2 = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "sessions/v2");
     defer alloc.free(v2);
     const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(top);
 
-    // `escape/..` is `outside`, `missing/..` and `index.jsonl/..` name no folder.
-    for ([_][]const u8{ "escape/../session-123", "missing/../session-123", "index.jsonl/../session-123", "session-123/.." }) |rest| {
+    // `escape/..` is `outside`, `missing/..` and `index.jsonl/..` name no
+    // folder, and `session-123/..` is `v2` itself.
+    for ([_][]const u8{ "escape/../session-123", "missing/../session-123", "index.jsonl/../session-123", "session-123/..", "missing/.." }) |rest| {
         const path = try alloc.print("{s}/{s}", .{ v2, rest });
         defer alloc.free(path);
         try std.testing.expectError(error.NotSessionFolder, sessionIdFromFolder(alloc, v2, path));
     }
     // `into-v2/..` is `v2`, so this names session-123, and so do a trailing
-    // `/.` and `//`.
-    for ([_][]const u8{ "into-v2/../session-123", "sessions/v2/session-123/.", "sessions/v2/session-123//", "sessions/v2/session-123/./" }) |rest| {
+    // `/.` and `//`, and a `..` after a folder in it, or after a link to one.
+    for ([_][]const u8{ "into-v2/../session-123", "sessions/v2/session-123/.", "sessions/v2/session-123//", "sessions/v2/session-123/./", "sessions/v2/session-123/sub/..", "sessions/v2/session-123/sub/../", "into-sub/.." }) |rest| {
         const path = try alloc.print("{s}/{s}", .{ top, rest });
         defer alloc.free(path);
         const id = try sessionIdFromFolder(alloc, v2, path);

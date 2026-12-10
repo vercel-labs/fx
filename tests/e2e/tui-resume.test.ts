@@ -6086,7 +6086,8 @@ test.skipIf(!tmuxAvailable())(
 
       const sessionId = sessionIdFromHome(home);
       const folder = sessionDir(home, sessionId);
-      const invocations = [["--resume", folder], ["session", "resume", folder]];
+      // `blobs/..` is the session's folder, as `cd -P` reads it.
+      const invocations = [["--resume", folder], ["session", "resume", folder], ["--resume", join(folder, "blobs", "..")]];
       for (const [index, args] of invocations.entries()) {
         const followUp = `folder follow-up ${index}`;
         const gateway = startFakeGateway([fakeGatewayFinalText(followUp)]);
