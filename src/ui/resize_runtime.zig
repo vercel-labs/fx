@@ -1466,6 +1466,102 @@ test "a recovery from an unreadable size at fx's own size replays the screen wit
     try std.testing.expect(lifecycleIdle(&shell));
 }
 
+/// A terminal that reports a window size, which becomes a layout as the real
+/// size read makes it (`ui_terminal.queryLayout`).
+const WindowSizeTerminal = struct {
+    cols: u16,
+    rows: u16,
+
+    fn queryLayout(self: WindowSizeTerminal, footer_rows: u16) !Layout {
+        return ui_terminal.layoutFromSize(self.rows, self.cols, footer_rows);
+    }
+
+    fn requestResizeCursorPosition(_: WindowSizeTerminal, _: cursor_probe.Protocol) !void {
+        return error.TestResizeCursorPositionUnavailable;
+    }
+};
+
+// FXC-3568: a terminal can grow past the cells fx's grids hold
+// (`contracts.max_render_cells`). The next frame builds a grid at fx's layout
+// (`terminal_diff.cloneAuthoritativeShadow`), so a layout past the cap would end
+// fx with `error.InvalidGridSize`, and a resize must never end fx (R3.1).
+test "a live resize past the render cell cap keeps a layout the frame grids can hold" {
+    if (!supports_resize_signal) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const contracts = @import("../core/terminal/contracts.zig");
+    const vt_emulator = @import("../core/terminal/engine.zig");
+    var shell = TranscriptRuntime{ .layout = launchTestLayout(), .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    var interlock = ResizeApprovalInterlock{};
+
+    // 65,535 x 5 is 327,675 cells, past the 262,144 the grids hold.
+    const oversized = WindowSizeTerminal{ .cols = std.math.maxInt(u16), .rows = 5 };
+    try std.testing.expect(@as(usize, oversized.cols) * oversized.rows > contracts.max_render_cells);
+    interlock.noteResizeSignal();
+    try collectResizeFacts(oversized, &shell, &metrics, &probe, &interlock, 4, 0, true);
+
+    // The grid the next frame builds at fx's layout, as the shadow's resize
+    // in `cloneAuthoritativeShadow` does.
+    var grid = try vt_emulator.Grid.init(alloc, shell.layout.cols, shell.layout.rows);
+    grid.deinit();
+    try std.testing.expect(@as(usize, shell.layout.cols) * shell.layout.rows <= contracts.max_render_cells);
+}
+
+// FXC-3568: 4 x 65,535 is 262,140 cells, inside the cap, but a frame at 65,535
+// rows panics with an integer overflow. After a live resize in the main view,
+// the frame's row loop overflows (`frame_surface.FrameSurface.initFromShadow`,
+// `while (row <= surface.rows) : (row += 1)`); with Ctrl+O open, and at launch,
+// the frame's layout overflows first (`frame_layout.rectFromTopHeight`,
+// `top + height_rows - 1`).
+test "a live resize to 65,535 rows keeps a layout the frame's row loops can count past" {
+    if (!supports_resize_signal) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var shell = TranscriptRuntime{ .layout = launchTestLayout(), .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    var interlock = ResizeApprovalInterlock{};
+
+    interlock.noteResizeSignal();
+    try collectResizeFacts(WindowSizeTerminal{ .cols = 4, .rows = std.math.maxInt(u16) }, &shell, &metrics, &probe, &interlock, 4, 0, true);
+
+    try std.testing.expect(shell.layout.rows < std.math.maxInt(u16));
+}
+
+test "a live resize past the render cell cap holds frames at the last layout, and a size that fits paints again" {
+    if (!supports_resize_signal) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    var shell = TranscriptRuntime{ .layout = launchTestLayout(), .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    var interlock = ResizeApprovalInterlock{};
+
+    interlock.noteResizeSignal();
+    try collectResizeFacts(WindowSizeTerminal{ .cols = std.math.maxInt(u16), .rows = 5 }, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    // As for a terminal too short: no frame until a size fits.
+    try std.testing.expect(shell.terminal_dimensions_invalid);
+    try std.testing.expectEqual(launchTestLayout(), shell.layout);
+
+    const fits = WindowSizeTerminal{ .cols = 120, .rows = 30 };
+    interlock.noteResizeSignal();
+    try collectResizeFacts(fits, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try std.testing.expect(!shell.terminal_dimensions_invalid);
+    try std.testing.expectEqual(try fits.queryLayout(4), shell.layout);
+    try std.testing.expectEqual(FrameCommit.light, pendingFrameCommit(&shell, true));
+    acknowledgeFrameCommit(&shell, .light);
+
+    // The settle queues the one reset that repaints the screen at the new size.
+    try collectResizeFacts(fits, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try std.testing.expectEqual(@as(usize, 1), QueuedResetTest.resetRequests());
+    try std.testing.expectEqual(FrameCommit.reset, pendingFrameCommit(&shell, true));
+    acknowledgeFrameCommit(&shell, .reset);
+    try std.testing.expect(lifecycleIdle(&shell));
+}
+
 /// A live resize whose light frame is applied, so the settle still reads the
 /// size, and an approval paint a busy terminal cut at the new size, as a
 /// large approval screen is.

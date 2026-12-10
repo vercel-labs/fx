@@ -152,8 +152,7 @@ function reviewerText(body: string): string {
     .join("\n");
 }
 
-// The <permission_review> instruction of a review request, wherever the
-// provider puts it.
+// The <review_data> text of a review request, wherever the provider puts it.
 function reviewInstruction(body: string): string {
   const texts: string[] = [];
   const collect = (value: unknown) => {
@@ -162,9 +161,9 @@ function reviewInstruction(body: string): string {
     else if (value && typeof value === "object") Object.values(value).forEach(collect);
   };
   collect(JSON.parse(body));
-  const instruction = texts.find((text) => text.includes("<permission_review>"));
-  expect(instruction).toBeDefined();
-  return instruction!;
+  const data = texts.find((text) => text.includes("<review_data"));
+  expect(data).toBeDefined();
+  return data!;
 }
 
 function installRecorder(root: IsolatedRoot, name: string, marker: string) {
@@ -923,14 +922,18 @@ describe("lean auto mode reliability", () => {
       const review = reviewerText(gateway.classifierRequests[0]!.body);
       expect(review).toContain("review_context_kind: contextual");
       expect(review).toContain("Inspect the local site only");
-      // No later request shares a review's prefix, so the default GPT-5.6
-      // reviewer is asked to write nothing to its prompt cache.
+      // The default GPT-5.6 reviewer uses explicit cache mode with a
+      // breakpoint on the static policy prefix only.
       expect(
         gateway.classifierRequests[0]!.headers.get("ai-language-model-id"),
       ).toBe("openai/gpt-5.6-luna");
-      expect(
-        JSON.parse(gateway.classifierRequests[0]!.body).providerOptions,
-      ).toEqual({ openai: { promptCacheOptions: { mode: "explicit" } } });
+      const parsedReview = JSON.parse(gateway.classifierRequests[0]!.body);
+      expect(parsedReview.providerOptions).toEqual({
+        openai: { promptCacheOptions: { mode: "explicit" } },
+      });
+      expect(parsedReview.prompt[0].providerOptions).toEqual({
+        openai: { promptCacheBreakpoint: { mode: "explicit" } },
+      });
       expect(existsSync(marker)).toBe(true);
       expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
     },
@@ -2079,7 +2082,10 @@ describe("lean auto mode reliability", () => {
         .join("");
       const prefix = "review_context_kind: contextual\ntrusted_root_context:\n";
       expect(rootContext.startsWith(prefix)).toBe(true);
-      const trustedRootContext = rootContext.slice(prefix.length);
+      const reviewDataMarker = '\n<review_data encoding="xml-escaped-text">';
+      const reviewDataIndex = rootContext.indexOf(reviewDataMarker);
+      expect(reviewDataIndex).toBeGreaterThan(prefix.length);
+      const trustedRootContext = rootContext.slice(prefix.length, reviewDataIndex);
       expect(Buffer.byteLength(trustedRootContext)).toBeLessThanOrEqual(1024);
       expect(trustedRootContext).toContain("current-required-marker");
       expect(trustedRootContext).toContain("first-required-marker");
@@ -3587,9 +3593,30 @@ describe("lean auto mode reliability", () => {
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(gateway.requests).toHaveLength(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+      // The person stopped fx's own work, an action under review, so the
+      // turn's end asks what fx can do differently, live and after a resume.
+      const cancelRows = (screen: string) => screen.split("\n").filter((row) => row.includes("▪ Cancelled")).map((row) => row.trim());
+      await activeSession.waitForText("▪ Cancelled", TIMEOUT);
+      // A tool row whose end comes after the cancel can add a second
+      // "Cancelled" line; each one asks.
+      const live = cancelRows(await activeSession.captureFullScrollback());
+      expect(live.length).toBeGreaterThan(0);
+      for (const row of live) expect(row).toBe("▪ Cancelled · What can fx do differently?");
 
       await activeSession.sendText("/quit");
       expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.waitForText("▪ Cancelled", TIMEOUT);
+      expect(cancelRows(await activeSession.captureFullScrollback())).toEqual(["▪ Cancelled · What can fx do differently?"]);
       await activeSession.kill();
       activeSession = null;
     },

@@ -379,6 +379,28 @@ describe("Google provider (Gemini API key)", () => {
     expect(req.body.generation_config?.max_output_tokens).toBeUndefined();
   }, TIMEOUT);
 
+  test("sends an attached image as a Gemini image part and finishes the turn", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("A small logo."));
+    const image = join(f.workspace, "logo.png");
+    const png = readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png"));
+    writeFileSync(image, png);
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--model", "gemini-4-neon", "--no-save", "--image", image, "whats this ?"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+    expect(result.stderr).not.toContain("invalid request measurement");
+    expect(result.stdout).toContain("A small logo.");
+    expect(f.requests).toHaveLength(1);
+    const user = f.requests[0]!.body.input.at(-1);
+    expect(user.type).toBe("user_input");
+    expect(user.content[0].type).toBe("text");
+    expect(user.content[0].text.endsWith("whats this ?")).toBe(true);
+    expect(user.content).toContainEqual({ type: "image", mime_type: "image/png", data: png.toString("base64") });
+  }, TIMEOUT);
+
   test("counts thought tokens in the output, so a cut reply whose tool call never arrived gets the tool-call note", async () => {
     // Google sends a function call only once it is whole, so a reply cut while
     // it wrote one shows only its preamble, and only the usage counts the call.

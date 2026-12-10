@@ -22,6 +22,7 @@ const read_file_advertised_functions = [_]model_tool_schema.FunctionSchema{built
 const FakeCompletion = test_support.FakeCompletion;
 const FakeGateway = test_support.FakeGateway;
 const FakeAgentRuntimeDeps = test_support.FakeAgentRuntimeDeps;
+const FakeExecPlan = test_support.FakeExecPlan;
 const PromptFixture = test_support.PromptFixture;
 
 const runFakePrompt = test_support.runFakePrompt;
@@ -916,6 +917,63 @@ test "processQueuedPrompt does not interrupt for an unconfirmed cancellation res
     try std.testing.expect(hooks.history_turns.items[0] == .assistant);
     try std.testing.expectEqual(types.ToolOutcomeKind.failed, hooks.lifecycle_events.items[2].terminal.outcome.kind);
     try expectBodyContains(&gateway, 1, "command cancelled");
+}
+
+/// Sets the turn's cancel flag when it runs, as the browser terminal's pulse
+/// does once it reads that `abort()` closed its input.
+const CancellingPulse = struct {
+    cancel_flag: *std.atomic.Value(bool),
+    runs: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *CancellingPulse = @ptrCast(@alignCast(raw));
+        self.runs += 1;
+        self.cancel_flag.store(true, .seq_cst);
+    }
+};
+
+test "FXC-3625: a tool the host cancelled pulses first, and a cancel the pulse learns of ends the step there" {
+    const alloc = std.testing.allocator;
+    const cancelled_result: FakeExecPlan = .{ .result = .{
+        .status = .failure,
+        .cancelled = true,
+        .model_output = "command cancelled\n",
+    } };
+    // The host ends the first call as a cancelled result or as error.Cancelled.
+    for ([_]FakeExecPlan{ cancelled_result, .{ .err = error.Cancelled } }) |first_plan| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(first_plan)});
+        const calls = [_]ToolCall{
+            toolCall("call_held", "terminal", "{\"action\":\"exec\",\"command\":\"hold-1\"}"),
+            toolCall("call_next", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-2\"}"),
+        };
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        const plans = [_]FakeExecPlan{ first_plan, .{ .result = .{ .model_output = "ok" } } };
+        hooks.exec_plans = &plans;
+        hooks.enable_recovery_checkpoint = true;
+        var pulse: CancellingPulse = .{ .cancel_flag = &fixture.cancel_flag };
+        hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = CancellingPulse.run };
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expect(pulse.runs >= 1);
+        // The second call never starts, and no request or checkpoint follows.
+        try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        for (hooks.recovery_checkpoints.items) |checkpoint| {
+            try std.testing.expectEqual(@as(usize, 0), checkpoint.execution.tool_steps.len);
+        }
+        try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+        const interrupted = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 0), interrupted.completed_tool_names.len);
+    }
 }
 
 test "processQueuedPrompt cancellation during permission persists active tool call" {

@@ -8,6 +8,7 @@ const kill_ring = @import("kill_ring.zig");
 const picker_state = @import("picker_state.zig");
 const registered_entities = @import("registered_entities.zig");
 const text_boundaries = @import("text_boundaries.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const vertical_navigation = @import("vertical_navigation.zig");
 
 const Allocator = std.mem.Allocator;
@@ -168,24 +169,10 @@ fn whitespaceWordLeftRange(
     bounds: kill_ring.LineBounds,
     entities: *const registered_entities.State,
 ) kill_ring.DeleteRange {
-    var start = bounds.cursor;
-    while (start > bounds.start) {
-        const previous = text_boundaries.previousCharacterStart(input, start);
-        const rune = display_width.decodeNextRune(input, previous);
-        if (!isWhitespaceRune(rune.codepoint)) break;
-        start = previous;
-    }
-    while (start > bounds.start) {
-        if (entities.entityEndingAt(input, start)) |entity| {
-            start = entity.span.raw_start;
-            break;
-        }
-        const previous = text_boundaries.previousCharacterStart(input, start);
-        const rune = display_width.decodeNextRune(input, previous);
-        if (isWhitespaceRune(rune.codepoint)) break;
-        start = previous;
-    }
-    return .{ .start = start, .end = bounds.cursor };
+    return .{
+        .start = entities.previousRunStart(input, bounds.cursor, bounds.start, .non_whitespace),
+        .end = bounds.cursor,
+    };
 }
 
 fn isWhitespaceRune(codepoint: u21) bool {
@@ -224,6 +211,69 @@ const Fixture = struct {
         };
     }
 };
+
+fn whitespaceWordLeftStartStepByStep(
+    input: []const u8,
+    bounds: kill_ring.LineBounds,
+    entities: *const registered_entities.State,
+) usize {
+    var start = bounds.cursor;
+    while (start > bounds.start) {
+        const previous = text_boundaries.previousCharacterStart(input, start);
+        const rune = display_width.decodeNextRune(input, previous);
+        if (!isWhitespaceRune(rune.codepoint)) break;
+        start = previous;
+    }
+    while (start > bounds.start) {
+        if (entities.entityEndingAt(input, start)) |entity| return entity.span.raw_start;
+        const previous = text_boundaries.previousCharacterStart(input, start);
+        const rune = display_width.decodeNextRune(input, previous);
+        if (isWhitespaceRune(rune.codepoint)) break;
+        start = previous;
+    }
+    return start;
+}
+
+test "Ctrl+W stops where a step by step scan stops, around registered tokens" {
+    const alloc = std.testing.allocator;
+    const image = "[Image #1]";
+    const texts = [_][]const u8{
+        "ab " ++ image ++ "cd ",
+        "ab" ++ image ++ "\u{301}cd",
+        "x\n  " ++ image ++ " 🇪🇪🇪",
+        image ++ "  ",
+        "🇪🇪" ++ image ++ "🇪🇪",
+    };
+    for (texts) |text| {
+        const token_start = std.mem.find(u8, text, image).?;
+        var entities: registered_entities.State = .{};
+        defer entities.deinit(alloc);
+        try entities.image_tokens.append(alloc, .{
+            .id = 1,
+            .span = .{ .raw_start = token_start, .raw_end = token_start + image.len },
+        });
+        for (0..text.len + 1) |cursor| {
+            const bounds = kill_ring.lineBounds(text, cursor);
+            try std.testing.expectEqual(
+                whitespaceWordLeftStartStepByStep(text, bounds, &entities),
+                whitespaceWordLeftRange(text, bounds, &entities).start,
+            );
+        }
+    }
+}
+
+test "Ctrl+W reads a run of overlapping flags about once" {
+    const alloc = std.testing.allocator;
+    const image = "[Image #1]";
+    const text = "x " ++ image ++ text_utils.repeat("🇪", 4000);
+    var entities: registered_entities.State = .{};
+    defer entities.deinit(alloc);
+    try entities.image_tokens.append(alloc, .{ .id = 1, .span = .{ .raw_start = 2, .raw_end = 2 + image.len } });
+    const steps_before = text_boundaries.characterStepsForTest();
+    const range = whitespaceWordLeftRange(text, kill_ring.lineBounds(text, text.len), &entities);
+    try std.testing.expectEqual(@as(usize, 2), range.start);
+    try std.testing.expect(text_boundaries.characterStepsForTest() - steps_before < 20 * 2002);
+}
 
 test "delete requests keep selection precedence and logical line ownership pure" {
     const alloc = std.testing.allocator;

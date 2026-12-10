@@ -113,6 +113,14 @@ runtime.write("\x0f");
 await waitFor(() => terminal.buffer.active.type === "normal", "full transcript close");
 
 await command("/login", "Vercel sign-in failed. The current credential is unchanged.");
+for (const text of ["/provider ", "/login "]) {
+  runtime.write(text);
+  await waitFor(() => grid().includes(`┃ ${text.trimEnd()}`), `${text.trimEnd()} typed`);
+  await flush();
+  assert.ok(!grid().includes("no matching providers"), `${text.trimEnd()} opened an empty provider column:\n${grid()}`);
+  runtime.write("\x7f".repeat(text.length));
+  await waitFor(() => !grid().includes(`┃ ${text.trimEnd()}`), `${text.trimEnd()} erased`);
+}
 await command("/resume", "Session resume is owned by the embedding SDK");
 await command("/mcp list", "MCP servers are unavailable in this host");
 await command("/skills list", "Skills are unavailable in this host");

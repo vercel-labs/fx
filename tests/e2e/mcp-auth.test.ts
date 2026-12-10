@@ -26,7 +26,7 @@ import { runUntilTerminalHangsUp } from "./fixtures/pty-hangup";
 import { LEGACY_REMOTE_TOOL_RESULT, startLegacyStreamableHttpFixture } from "./fixtures/mcp-legacy-remote";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { PtySession, revokeAvailable } from "./pty-session";
-import { stdoutFrames } from "./render-lab/tape";
+import { readWholeStdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
   fakeGatewayToolCall,
@@ -36,7 +36,6 @@ import {
   tmuxAvailable,
   type FakeGatewayResponse,
 } from "./tmux-helpers";
-import { zigGlobalCacheDir } from "./zig-build";
 import { bunSpawnFx } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5";
@@ -763,7 +762,6 @@ function moveAuthFixtureToWorkspace(root: ReturnType<typeof createRoot>): void {
 function baseEnv(root: ReturnType<typeof createRoot>) {
   return {
     HOME: root.home,
-    ZIG_GLOBAL_CACHE_DIR: zigGlobalCacheDir(),
     PATH: `${root.bin}${delimiter}${process.env.PATH ?? ""}`,
     AI_GATEWAY_API_KEY: "fake-mcp-auth-key",
     VERCEL_OIDC_TOKEN: undefined,
@@ -3727,7 +3725,7 @@ describe("MCP login", () => {
     const shown = (await transcript()).join("\n");
     expect(shown).toContain("Didn't open? Open the sign-in page.");
     expect(shown).not.toContain("/authorize?");
-    const written = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString("utf8");
+    const written = Buffer.concat((await readWholeStdoutFrames(tapePath, 10_000)).map((frame) => frame.payload)).toString("utf8");
     const link = /\x1b\]8;id=fx-mcp-sign-in;([^\x1b]+)\x1b\\/.exec(written);
     expect(link).not.toBeNull();
     const address = link![1];
@@ -3863,7 +3861,7 @@ describe("MCP login", () => {
     expect(address).toContain("/authorize?marks=a");
     expect(address).toContain("code_challenge_method=S256");
     expect(address).not.toContain("...");
-    const written = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString("utf8");
+    const written = Buffer.concat((await readWholeStdoutFrames(tapePath, 10_000)).map((frame) => frame.payload)).toString("utf8");
     expect(written.split("\u0301").length - 1).toBeGreaterThanOrEqual(letters * marks);
     expect(tui.isAlive()).toBe(true);
     expect(auth.tokenExchanges).toBe(0);
@@ -3899,7 +3897,7 @@ describe("MCP login", () => {
 
     // The label is one link to the whole address, which the screen doesn't spell out.
     expect(await tui.capturePane()).not.toContain("/authorize?");
-    const written = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString("utf8");
+    const written = Buffer.concat((await readWholeStdoutFrames(tapePath, 15_000)).map((frame) => frame.payload)).toString("utf8");
     const link = /\x1b\]8;id=fx-mcp-sign-in;([^\x1b]+)\x1b\\Open the sign-in page/.exec(written);
     expect(link).not.toBeNull();
     const address = link![1];

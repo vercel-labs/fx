@@ -1,6 +1,7 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
+const child_wait = @import("../shared/child_wait.zig");
 const darwin_pidinfo = @import("darwin_pidinfo.zig");
 const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -98,6 +99,8 @@ const ProcessSnapshot = struct {
     parent_pid: std.posix.pid_t,
     parent_unique_id: ?u64 = null,
     started_at_us: ?u64 = null,
+    /// The process has exited and waits for its parent, or, on Linux, its
+    /// parent is reaping it now (`linuxStateHasExited`).
     zombie: bool = false,
     cpu_time: u64 = 0,
 };
@@ -1047,6 +1050,48 @@ pub const Tracker = struct {
             if (!process.exited) count += 1;
         }
         return count;
+    }
+
+    /// Reaps each tracked process that has exited and is a child of this
+    /// process, and drops it from the list in the same pass, so no later
+    /// signal can name its pid once the kernel frees it. Never reaps the root
+    /// or `target_pid`: their exit status belongs to the caller's own wait.
+    /// Returns how many it reaped. Only a Linux child subreaper adopts such
+    /// children, so elsewhere it reaps nothing.
+    pub fn reapExitedChildren(self: *Tracker, target_pid: std.posix.pid_t) usize {
+        if (comptime builtin.target.os.tag != .linux) return 0;
+        var waiter: child_wait.SystemWaitpid = .{};
+        return self.reapExitedChildrenWith(target_pid, &waiter);
+    }
+
+    /// `waiter.waitpid(pid, status)` makes one non-blocking call, as
+    /// `child_wait.SystemWaitpid` does. Tests pass a fake waiter.
+    fn reapExitedChildrenWith(
+        self: *Tracker,
+        target_pid: std.posix.pid_t,
+        waiter: anytype,
+    ) usize {
+        const root_pid: ?std.posix.pid_t = if (self.root) |root| root.pid else null;
+        var reaped: usize = 0;
+        var write_index: usize = 0;
+        for (self.processes.items) |process| {
+            // A pid of 0 or less would ask waitpid for any child in a group,
+            // the target too.
+            const may_reap = process.pid > 0 and
+                process.pid != target_pid and
+                process.pid != root_pid;
+            if (may_reap) {
+                var status: c_int = undefined;
+                if (child_wait.pollExit(process.pid, &status, waiter) == .exited) {
+                    reaped += 1;
+                    continue;
+                }
+            }
+            self.processes.items[write_index] = process;
+            write_index += 1;
+        }
+        self.processes.items.len = write_index;
+        return reaped;
     }
 
     pub const macos_lineage_prune_interval_ms: i64 = 250;
@@ -3425,6 +3470,19 @@ fn linuxStatCpuTimeNs(parsed: ParsedLinuxStat, ticks_per_sec: u64) u64 {
     );
 }
 
+/// Whether a Linux process in `state`, the state letter of its
+/// `/proc/<pid>/stat`, has exited: `Z`, a zombie its parent has not reaped,
+/// or `X`, one its parent is reaping now (`x` on kernels 2.6.33 to 3.13).
+/// For a moment the kernel shows `X` after `Z`, so a check that took only
+/// `Z` saw the process alive again. `ps -o stat=` starts with the same
+/// letter, and on macOS with `Z` for a zombie.
+pub fn linuxStateHasExited(state: u8) bool {
+    return switch (state) {
+        'Z', 'X', 'x' => true,
+        else => false,
+    };
+}
+
 fn parseLinuxStat(stat: []const u8) error{ProcessIdentityUnavailable}!ParsedLinuxStat {
     const close_paren = std.mem.findScalarLast(u8, stat, ')') orelse
         return error.ProcessIdentityUnavailable;
@@ -3437,7 +3495,7 @@ fn parseLinuxStat(stat: []const u8) error{ProcessIdentityUnavailable}!ParsedLinu
     var cutime_ticks: u64 = 0;
     var cstime_ticks: u64 = 0;
     while (fields.next()) |field| : (field_number += 1) {
-        if (field_number == 3) zombie = field.len == 1 and field[0] == 'Z';
+        if (field_number == 3) zombie = field.len == 1 and linuxStateHasExited(field[0]);
         if (field_number == 4) {
             parent_pid = std.fmt.parseInt(std.posix.pid_t, field, 10) catch
                 return error.ProcessIdentityUnavailable;
@@ -3983,8 +4041,9 @@ fn linuxProcessIsStopped(alloc: Allocator, pid: std.posix.pid_t) !bool {
         const stat = buffer[0..read_len];
         const close_paren = std.mem.findScalarLast(u8, stat, ')') orelse return error.ProcessIdentityUnavailable;
         if (close_paren + 2 >= stat.len) return error.ProcessIdentityUnavailable;
-        // T: stopped by a signal; t: stopped by a tracer; Z and X: exited.
-        if (std.mem.findScalar(u8, "TtZX", stat[close_paren + 2]) == null) return false;
+        // T: stopped by a signal; t: stopped by a tracer; or exited.
+        const state = stat[close_paren + 2];
+        if (state != 'T' and state != 't' and !linuxStateHasExited(state)) return false;
     }
     return true;
 }
@@ -4418,6 +4477,58 @@ test "zombie snapshots are terminal process state" {
     try std.testing.expect(!snapshotIsAlive(zombie));
 }
 
+/// Answers waitpid as a kernel would for the pids it knows, and records each
+/// pid it was asked about.
+const FakeReapWaiter = struct {
+    exited_pid: std.posix.pid_t,
+    running_pid: std.posix.pid_t,
+    asked: [8]std.posix.pid_t = undefined,
+    asked_count: usize = 0,
+
+    pub fn waitpid(self: *FakeReapWaiter, pid: std.posix.pid_t, status: *c_int) child_wait.WaitpidResult {
+        self.asked[self.asked_count] = pid;
+        self.asked_count += 1;
+        status.* = 0;
+        if (pid == self.exited_pid) return .{ .waited = pid, .err = .SUCCESS };
+        if (pid == self.running_pid) return .{ .waited = 0, .err = .SUCCESS };
+        return .{ .waited = -1, .err = .CHILD };
+    }
+};
+
+test "reapExitedChildren reaps only an exited child, never the root or the target, and drops it at once" {
+    const alloc = std.testing.allocator;
+    var tracker = try Tracker.init(alloc);
+    defer tracker.deinit();
+    const identity: Identity = .{ .linux_start_ticks = 1 };
+    tracker.root = .{ .pid = 100, .identity = identity };
+    // The root and the target are listed too, so the test shows the reap
+    // skips them even when they are in the list.
+    try tracker.processes.appendSlice(alloc, &.{
+        .{ .pid = 100, .identity = identity },
+        .{ .pid = 200, .identity = identity },
+        .{ .pid = 301, .identity = identity },
+        .{ .pid = 302, .identity = identity },
+        .{ .pid = 303, .identity = identity },
+        .{ .pid = 0, .identity = identity },
+    });
+    var waiter: FakeReapWaiter = .{ .exited_pid = 301, .running_pid = 302 };
+
+    try std.testing.expectEqual(@as(usize, 1), tracker.reapExitedChildrenWith(200, &waiter));
+
+    try std.testing.expectEqualSlices(
+        std.posix.pid_t,
+        &.{ 301, 302, 303 },
+        waiter.asked[0..waiter.asked_count],
+    );
+    var left: [6]std.posix.pid_t = undefined;
+    for (tracker.processes.items, 0..) |process, index| left[index] = process.pid;
+    try std.testing.expectEqualSlices(
+        std.posix.pid_t,
+        &.{ 100, 200, 302, 303, 0 },
+        left[0..tracker.processes.items.len],
+    );
+}
+
 test "Darwin witness scan excludes processes older than command root" {
     try std.testing.expect(couldBelongByStart(null, null));
     try std.testing.expect(!couldBelongByStart(100, null));
@@ -4609,6 +4720,29 @@ test "parseLinuxStat handles process names with closing parens and spaces" {
     try std.testing.expectEqual(@as(u64, 555), zombie_parsed.start_ticks);
 }
 
+test "parseLinuxStat counts a process its parent is reaping as exited, and a stopped one as alive" {
+    // From #5297's deep review: the kernel shows X for a moment after Z while
+    // the parent reaps the zombie, and the stat read only Z as exited, so a
+    // check right after a Z saw the process alive again.
+    for ([_]struct { state: u8, exited: bool }{
+        .{ .state = 'Z', .exited = true },
+        .{ .state = 'X', .exited = true },
+        .{ .state = 'x', .exited = true },
+        // Stopped by a signal or a tracer, it can go on, so it is alive.
+        .{ .state = 'T', .exited = false },
+        .{ .state = 't', .exited = false },
+        .{ .state = 'R', .exited = false },
+        .{ .state = 'S', .exited = false },
+        .{ .state = 'D', .exited = false },
+        .{ .state = 'I', .exited = false },
+    }) |case| {
+        errdefer std.debug.print("state {c}\n", .{case.state});
+        var stat_buf: [96]u8 = undefined;
+        const stat = try std.mem.print(&stat_buf, "9 (worker) {c} 1 9 9 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 555", .{case.state});
+        try std.testing.expectEqual(case.exited, (try parseLinuxStat(stat)).zombie);
+    }
+}
+
 test "parseLinuxStat rejects short lines and missing close paren" {
     try std.testing.expectError(error.ProcessIdentityUnavailable, parseLinuxStat(""));
     try std.testing.expectError(error.ProcessIdentityUnavailable, parseLinuxStat("42 (proc S 7 42"));
@@ -4648,7 +4782,7 @@ fn fuzzLinuxProcParsers(_: void, smith: *std.testing.Smith) !void {
         var fields = std.mem.tokenizeScalar(u8, input[close_paren + 1 ..], ' ');
         const f3 = fields.next() orelse return error.TestExpectedEqual;
         const f4 = fields.next() orelse return error.TestExpectedEqual;
-        try std.testing.expectEqual(f3.len == 1 and f3[0] == 'Z', parsed.zombie);
+        try std.testing.expectEqual(f3.len == 1 and std.mem.findScalar(u8, "ZXx", f3[0]) != null, parsed.zombie);
         try std.testing.expectEqual(try std.fmt.parseInt(std.posix.pid_t, f4, 10), parsed.parent_pid);
     } else |err| {
         try std.testing.expectEqual(error.ProcessIdentityUnavailable, err);
