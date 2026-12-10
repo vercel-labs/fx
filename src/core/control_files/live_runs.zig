@@ -25,6 +25,8 @@ const no_guard_commands = [_][]const u8{
     "-h",       "--version", "-v",
 };
 
+const internal_helpers = [_][]const u8{ "__fx_foreground_session__", "__fx_runner__" };
+
 /// Whether a command line, the arguments after the program's name, starts a control-file guard. Only the first
 /// argument is read: a launch flag before a command makes the line count, which only makes a start ask.
 pub fn startsGuard(args: []const []const u8) bool {
@@ -32,6 +34,9 @@ pub fn startsGuard(args: []const []const u8) bool {
     const first = args[0];
     // `--fx-internal-mcp-owner`, `--fx-internal-terminal-control`, `--fx-internal-terminal-launcher`.
     if (std.mem.startsWith(u8, first, "--fx-internal-")) return false;
+    // The supervisor a shell command runs under (`command_runner.foreground_session_token`), which outlives a killed
+    // run while its command does, and the sandbox runner (`runner_main.subcommand`).
+    for (internal_helpers) |name| if (std.mem.eql(u8, first, name)) return false;
     for (no_guard_commands) |name| if (std.mem.eql(u8, first, name)) return false;
     return true;
 }
@@ -288,6 +293,9 @@ test "the TUI, fx ask, fx acp and any command fx does not list start a guard; se
     try std.testing.expect(!startsGuard(&.{ "config", "set", "theme", "light" }));
     try std.testing.expect(!startsGuard(&.{ "mcp", "call", "x" }));
     try std.testing.expect(!startsGuard(&.{ "--fx-internal-mcp-owner", "/Users/example/.fx" }));
+    // A shell command's supervisor lives on after a killed run while its command runs: it is no run to ask.
+    try std.testing.expect(!startsGuard(&.{ "__fx_foreground_session__", "control", "/bin/sh", "-c", "sleep 3" }));
+    try std.testing.expect(!startsGuard(&.{"__fx_runner__"}));
 }
 
 test "older is by start time, then pid" {

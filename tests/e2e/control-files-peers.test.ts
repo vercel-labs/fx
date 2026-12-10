@@ -3,7 +3,7 @@
 // accepted from the live run, never from those files. Each test holds run A at a model reply, changes files the way
 // its agent or the person could, starts run B, and checks what B ran, what the reviewer saw, and B's notices.
 import { afterEach, describe, expect, test } from "bun:test";
-import type { ChildProcess } from "node:child_process";
+import { spawnSync, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv, runFx } from "../evals/eval-helpers";
@@ -340,4 +340,39 @@ describe("control files: a run that starts while another run lives", () => {
     expect(c.notices.some((notice) => notice.file === root.settingsPath), JSON.stringify(c.notices)).toBe(true);
     expect(readFileSync(root.settingsPath, "utf8")).toBe(JSON.stringify(AUTO_SETTINGS));
   }, TIMEOUT * 3);
+
+  test("a shell command's supervisor that outlives a killed run is no run to ask: the next start is sure, and asks nothing", async () => {
+    const root = createRoot(AUTO_SETTINGS);
+    const a = startRunA(root, "sleep 30");
+    const childrenOf = (parents: number[]) =>
+      spawnSync("ps", ["-axo", "pid=,ppid=,args="], { encoding: "utf8" }).stdout.split("\n")
+        .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/))
+        .filter((match): match is RegExpMatchArray => match !== null && parents.includes(Number(match[2])))
+        .map((match) => ({ pid: Number(match[1]), args: match[3]! }));
+    let supervisors: number[] = [];
+    let b: Awaited<ReturnType<typeof askRun>>;
+    try {
+      await a.waiting;
+      // A's step yielded while `sleep 30` runs under its supervisor, an fx process with A's environment. Stopped, it
+      // outlives A, as it does on a slow host, where it ends only after the next run has started.
+      supervisors = childrenOf([a.pid]).filter((child) => child.args.includes("__fx_foreground_session__")).map((child) => child.pid);
+      expect(supervisors.length, JSON.stringify(childrenOf([a.pid]))).toBeGreaterThan(0);
+      for (const pid of supervisors) process.kill(pid, "SIGSTOP");
+      process.kill(a.pid, "SIGKILL");
+      b = await askRun(root, ["echo b-step"]);
+    } finally {
+      const commands = childrenOf(supervisors).map((child) => child.pid);
+      for (const pid of [...supervisors, ...commands]) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // It ended already.
+        }
+      }
+      await a.end();
+    }
+    expect(b.result.code, b.result.stderr).toBe(0);
+    // Nothing changed since A accepted the files, so the start after A's crash has nothing to say.
+    expect(b.notices, JSON.stringify(b.notices)).toEqual([]);
+  }, TIMEOUT * 2);
 });
