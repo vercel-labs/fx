@@ -11,6 +11,7 @@ const process_group = @import("../shared/process_group.zig");
 const closer = @import("../agent/runtime/closer.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const shared_theme = @import("../shared/theme.zig");
+const signal_disposition = @import("../shared/signal_disposition.zig");
 const themes = @import("../themes/themes.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const types = @import("../shared/types.zig");
@@ -52,10 +53,13 @@ const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
 const alternate_screen_enter = "\x1b[?1049h";
 const alternate_mouse_tracking_enter = "\x1b[?1000h\x1b[?1006h";
 
-/// Original handlers, written at bootstrap and restored at shutdown.
-/// Signal context never mutates them.
+/// Original handlers, written at bootstrap and restored at shutdown. Null
+/// for a signal the install left ignored. Signal context never mutates them.
 var old_sigterm_action: ?std.posix.Sigaction = null;
 var old_sighup_action: ?std.posix.Sigaction = null;
+/// From the install to the uninstall, which claims the end of fx even when
+/// SIGINT alone has the close handler.
+var close_handlers_installed = false;
 
 /// The tty mode fx found at startup. Written once, before the close handlers
 /// are installed, and only read by them after that.
@@ -154,7 +158,8 @@ pub fn closeOnHangup(turn_running: bool) void {
 /// fx saves the request in flight and restores the tty and the screen before
 /// dying. Raw mode turns the terminal's own Ctrl-C into a key, so a SIGINT
 /// here comes from outside. Called before raw mode turns on, with the tty
-/// mode fx found at startup.
+/// mode fx found at startup. A signal that fx's parent ignored stays ignored
+/// (`signal_disposition.zig`).
 pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
     installAbnormalExitHandlersWithProgress(tmux, false, found);
 }
@@ -183,15 +188,11 @@ fn installAbnormalExitHandlersWithProgress(
         .flags = 0,
     };
 
-    var old_term: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.TERM, &act, &old_term);
-    old_sigterm_action = old_term;
-
-    var old_hup: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.HUP, &act, &old_hup);
-    old_sighup_action = old_hup;
-
-    std.posix.sigaction(std.posix.SIG.INT, &act, null);
+    old_sigterm_action = signal_disposition.installUnlessIgnored(std.posix.SIG.TERM, &act);
+    old_sighup_action = signal_disposition.installUnlessIgnored(std.posix.SIG.HUP, &act);
+    // The uninstall never puts SIGINT's old action back.
+    _ = signal_disposition.installUnlessIgnored(std.posix.SIG.INT, &act);
+    close_handlers_installed = true;
 }
 
 /// SIGINT keeps its close handler. The shutdown guard holds SIGINT ignored
@@ -200,7 +201,7 @@ fn installAbnormalExitHandlersWithProgress(
 /// (`tests/tla/tui_close/TuiClose.tla` `ShutdownNotCut`).
 pub fn uninstallAbnormalExitHandlers() void {
     if (!shell_runtime.supports_resize_signal) return;
-    if (old_sigterm_action == null and old_sighup_action == null) return;
+    if (!close_handlers_installed) return;
     // fx ends next. A close signal that came first ends it instead, after its
     // save, and this waits for that (`closer.claimExit`).
     closer.claimExit();
@@ -213,6 +214,7 @@ pub fn uninstallAbnormalExitHandlers() void {
         std.posix.sigaction(std.posix.SIG.HUP, &old, null);
         old_sighup_action = null;
     }
+    close_handlers_installed = false;
 }
 
 pub const BootstrapConfig = struct {
@@ -1766,11 +1768,31 @@ test "abnormal exit restoration leaves the alternate screen" {
     try std.testing.expect(std.mem.find(u8, normal_exit_restore, "\x1b[?2031l") != null);
 }
 
+/// The close signals in the order of `startCloseSignalsForTest`.
+const test_close_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
+
+/// Starts each of `test_close_signals` with the handler in `starts`, so a
+/// test does not depend on what the test process inherited, and returns what
+/// each had, for `restoreCloseSignalsForTest`.
+fn startCloseSignalsForTest(starts: [test_close_signals.len]?std.posix.Sigaction.handler_fn) [test_close_signals.len]std.posix.Sigaction {
+    var saved: [test_close_signals.len]std.posix.Sigaction = undefined;
+    for (test_close_signals, starts, &saved) |sig, start, *old| {
+        const action: std.posix.Sigaction = .{ .handler = .{ .handler = start }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        std.posix.sigaction(sig, &action, old);
+    }
+    return saved;
+}
+
+fn restoreCloseSignalsForTest(saved: [test_close_signals.len]std.posix.Sigaction) void {
+    for (test_close_signals, saved) |sig, old| std.posix.sigaction(sig, &old, null);
+}
+
+const at_default_for_test: [test_close_signals.len]?std.posix.Sigaction.handler_fn = @splat(std.posix.SIG.DFL);
+
 test "installed close handlers cover SIGINT as they cover SIGTERM" {
     if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
-    var saved_int: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
-    defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
     // The install starts the closer and the uninstall claims the end of fx,
     // so a later test starts from neither.
     defer closer.resetForTest();
@@ -1785,9 +1807,8 @@ test "installed close handlers cover SIGINT as they cover SIGTERM" {
 
 test "uninstalling the close handlers keeps SIGINT's close handler" {
     if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
-    var saved_int: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
-    defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
     defer closer.resetForTest();
 
     installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
@@ -1798,16 +1819,13 @@ test "uninstalling the close handlers keeps SIGINT's close handler" {
     try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), int_action.handler.handler);
 }
 
-test "uninstalling the close handlers waits for the closer once fx took a close signal, even before its save" {
-    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
-    var saved_int: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
-    defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
+/// Takes `sig` as its close handler does before any closer thread can wake,
+/// so the save has not begun, installs the close handlers, and reports
+/// whether the uninstall then waits for the closer instead of returning.
+fn uninstallWaitsAfterCloseForTest(sig: std.posix.SIG) !bool {
     closer.resetForTest();
     defer closer.resetForTest();
-    // The handler takes SIGTERM before any closer thread can wake, so the
-    // save has not begun: the moment between the handler and the closer.
-    closer.handler(.TERM);
+    closer.handler(sig);
     installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
     const Uninstaller = struct {
         returned: std.atomic.Value(bool) = .init(false),
@@ -1826,8 +1844,43 @@ test "uninstalling the close handlers waits for the closer once fx took a close 
     // Gives the claim back, as only a test can, so the uninstall ends.
     closer.resetForTest();
     thread.join();
+    return held;
+}
+
+test "uninstalling the close handlers waits for the closer once fx took a close signal, even before its save" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
     // The shutdown neither ended fx nor gave SIGTERM and SIGHUP back.
-    try std.testing.expect(held);
+    try std.testing.expect(try uninstallWaitsAfterCloseForTest(.TERM));
+}
+
+test "the close handlers leave each close signal that fx's parent ignored, and the uninstall keeps it ignored" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const ignored: [test_close_signals.len]?std.posix.Sigaction.handler_fn = @splat(std.posix.SIG.IGN);
+    const saved = startCloseSignalsForTest(ignored);
+    defer restoreCloseSignalsForTest(saved);
+    defer closer.resetForTest();
+
+    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    var during: [test_close_signals.len]std.posix.Sigaction = undefined;
+    for (test_close_signals, &during) |sig, *now| std.posix.sigaction(sig, null, now);
+    uninstallAbnormalExitHandlers();
+    var after: [test_close_signals.len]std.posix.Sigaction = undefined;
+    for (test_close_signals, &after) |sig, *now| std.posix.sigaction(sig, null, now);
+
+    // `handler` is an untagged C union, so compare the handler pointer, the field the install sets.
+    for (during, after) |now, later| {
+        try std.testing.expect(now.handler.handler == std.posix.SIG.IGN);
+        try std.testing.expect(later.handler.handler == std.posix.SIG.IGN);
+    }
+}
+
+test "with SIGTERM and SIGHUP ignored, the uninstall still waits for the closer once fx took SIGINT" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const saved = startCloseSignalsForTest(.{ std.posix.SIG.IGN, std.posix.SIG.IGN, std.posix.SIG.DFL });
+    defer restoreCloseSignalsForTest(saved);
+    try std.testing.expect(try uninstallWaitsAfterCloseForTest(.INT));
 }
 
 test "the close path puts back the tty mode fx found at startup" {
@@ -1867,15 +1920,8 @@ test "shutdownInteractiveShell keeps TERM and HUP close handlers until after dis
     defer _ = std.c.close(pty.master);
     defer _ = std.c.close(pty.slave);
 
-    var saved_int: std.posix.Sigaction = undefined;
-    var saved_term: std.posix.Sigaction = undefined;
-    var saved_hup: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
-    std.posix.sigaction(std.posix.SIG.TERM, null, &saved_term);
-    std.posix.sigaction(std.posix.SIG.HUP, null, &saved_hup);
-    defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
-    defer std.posix.sigaction(std.posix.SIG.TERM, &saved_term, null);
-    defer std.posix.sigaction(std.posix.SIG.HUP, &saved_hup, null);
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
 
     const found = try io_mod.tcgetattr(pty.slave);
     defer closer.resetForTest();
@@ -1935,8 +1981,8 @@ test "shutdownInteractiveShell keeps TERM and HUP close handlers until after dis
     std.posix.sigaction(std.posix.SIG.TERM, null, &term_after);
     std.posix.sigaction(std.posix.SIG.HUP, null, &hup_after);
     std.posix.sigaction(std.posix.SIG.INT, null, &int_after);
-    try std.testing.expectEqual(saved_term.handler.handler, term_after.handler.handler);
-    try std.testing.expectEqual(saved_hup.handler.handler, hup_after.handler.handler);
+    try std.testing.expectEqual(std.posix.SIG.DFL, term_after.handler.handler);
+    try std.testing.expectEqual(std.posix.SIG.DFL, hup_after.handler.handler);
     try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), int_after.handler.handler);
 }
 
@@ -1947,15 +1993,8 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
     defer _ = std.c.close(pty.master);
     defer _ = std.c.close(pty.slave);
 
-    var saved_int: std.posix.Sigaction = undefined;
-    var saved_term: std.posix.Sigaction = undefined;
-    var saved_hup: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
-    std.posix.sigaction(std.posix.SIG.TERM, null, &saved_term);
-    std.posix.sigaction(std.posix.SIG.HUP, null, &saved_hup);
-    defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
-    defer std.posix.sigaction(std.posix.SIG.TERM, &saved_term, null);
-    defer std.posix.sigaction(std.posix.SIG.HUP, &saved_hup, null);
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
 
     const found = try io_mod.tcgetattr(pty.slave);
     defer closer.resetForTest();
@@ -1991,8 +2030,8 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
     var hup_end: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.TERM, null, &term_end);
     std.posix.sigaction(std.posix.SIG.HUP, null, &hup_end);
-    try std.testing.expectEqual(saved_term.handler.handler, term_end.handler.handler);
-    try std.testing.expectEqual(saved_hup.handler.handler, hup_end.handler.handler);
+    try std.testing.expectEqual(std.posix.SIG.DFL, term_end.handler.handler);
+    try std.testing.expectEqual(std.posix.SIG.DFL, hup_end.handler.handler);
 }
 
 test "every exit and suspend gives the terminal its own background back" {
