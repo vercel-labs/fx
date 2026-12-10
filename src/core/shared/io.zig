@@ -2156,7 +2156,7 @@ fn tcsetattrErrno(fd: std.posix.fd_t, action: std.posix.TCSA, term: *const std.p
 pub fn setTerminalMode(fd: std.posix.fd_t, term: std.posix.termios) std.posix.TermiosSetError!void {
     // A descriptor that cannot drop its input cannot take the mode either,
     // and `tcsetattr` reports that.
-    while (dropUnreadInputErrno(fd) == .INTR) {}
+    while (dropUnreadInput(fd) == .INTR) {}
     return tcsetattr(fd, .NOW, term);
 }
 
@@ -2164,7 +2164,11 @@ pub fn setTerminalMode(fd: std.posix.fd_t, term: std.posix.termios) std.posix.Te
 const tciflush: c_int = if (builtin.target.os.tag == .linux) 0 else 1;
 extern "c" fn tcflush(fd: c_int, queue_selector: c_int) c_int;
 
-fn dropUnreadInputErrno(fd: std.posix.fd_t) std.posix.E {
+/// Drops the input terminal `fd` received and has not read yet, and returns
+/// the errno. Async-signal-safe, so a signal handler may call it: it makes
+/// only the `TCFLSH` ioctl on Linux, or `tcflush(3)` elsewhere, and reads
+/// the errno.
+pub fn dropUnreadInput(fd: std.posix.fd_t) std.posix.E {
     if (builtin.target.os.tag == .linux) return std.os.linux.errno(std.os.linux.ioctl(fd, std.os.linux.T.CFLSH, @intCast(tciflush)));
     return std.posix.errno(tcflush(fd, tciflush));
 }

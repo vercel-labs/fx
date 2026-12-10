@@ -24,6 +24,7 @@ test {
     _ = @import("core/auth/oauth_session.zig");
     _ = @import("core/auth/login_flow.zig");
     _ = @import("core/auth/command_helper.zig");
+    _ = @import("core/cli/key_prompt.zig");
     _ = @import("core/mods/manifest.zig");
     _ = @import("core/mods/source.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");

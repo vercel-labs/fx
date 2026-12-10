@@ -35,12 +35,17 @@ fn selectBackendLabel(uses_keychain: bool) []const u8 {
     return if (uses_keychain) keychain_label else profile_label;
 }
 
+/// Whether `storeInteractive` runs the Keychain's own prompt.
+pub fn promptsItself() bool {
+    return usesKeychain();
+}
+
 /// Lets the Keychain prompt for the key in its own process, so fx never holds
 /// it. Returns false, without prompting, where `save` writes the profile file;
 /// the caller then reads the key itself.
 pub fn storeInteractive() host.SecretStoreWriteError!bool {
     if (comptime host_target.is_wasm) return false;
-    if (!usesKeychain()) return false;
+    if (!promptsItself()) return false;
     native_keychain.storeGeminiApiKeyInteractive() catch |err| return writeFailed("keychain_interactive", err);
     return true;
 }

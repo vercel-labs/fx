@@ -47,6 +47,7 @@ pub const provider: host.SecretStore = .{
     .load_fn = loadCallback,
     .store_fn = storeCallback,
     .store_interactive_fn = storeInteractiveCallback,
+    .prompts_itself_fn = promptsItselfCallback,
 };
 
 /// Returns the stored key, or null when no key is stored. An error means the store
@@ -69,16 +70,19 @@ fn store(alloc: Allocator, value: []const u8) StoreError!void {
     return storeInProfile(alloc, value);
 }
 
+/// Whether the platform credential store has a secure prompt of its own,
+/// which `storeInteractive` runs.
+fn promptsItself() bool {
+    return builtin.target.os.tag == .macos and activeBackend() == .macos_keychain;
+}
+
 /// Let the platform credential store own terminal input when it supports a
 /// secure prompt, keeping plaintext out of the fx process.
 fn storeInteractive() StoreError!bool {
-    if (activeBackend() == .macos_keychain) {
-        if (comptime builtin.target.os.tag == .macos) {
-            keychain.storeInteractive() catch |err| return writeFailed("keychain_interactive", err);
-            return true;
-        }
-    }
-    return false;
+    if (!promptsItself()) return false;
+    if (comptime builtin.target.os.tag != .macos) return false;
+    keychain.storeInteractive() catch |err| return writeFailed("keychain_interactive", err);
+    return true;
 }
 
 fn backendLabelCallback(_: ?*anyopaque) []const u8 {
@@ -130,6 +134,10 @@ fn storeCallback(
 
 fn storeInteractiveCallback(_: ?*anyopaque) StoreError!bool {
     return storeInteractive();
+}
+
+fn promptsItselfCallback(_: ?*anyopaque) bool {
+    return promptsItself();
 }
 
 fn loadFromKeychain(alloc: Allocator) LoadError!?[]u8 {

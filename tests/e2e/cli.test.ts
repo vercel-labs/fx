@@ -8079,6 +8079,292 @@ describe("cli: setup", () => {
     TIMEOUT,
   );
 
+  // Drives `fx login [google] --api-key` on a pty that is its controlling
+  // terminal. The terminal's output is stopped (`tcflow TCOOFF`), so fx's write
+  // of its prompt waits there. fx starts its key mode before that write, so
+  // the mode the helper reads while the write waits is the one the prompt shows
+  // under. No event tells a process that another changed a terminal's mode,
+  // so the helper polls the mode every 10 ms, with a 3 s deadline. At that
+  // point it acts as the case says (types the key, Ctrl+C, or a signal),
+  // starts the output again, and reads the screen until fx ends, killing fx
+  // after 8 s (4 s for `sigterm_stalled`). Every wait for fx has a limit, so
+  // the helper ends inside the test's timeout and reports even when fx does
+  // not end. It reports fx's own status (128 + the signal when a signal ended
+  // it, null when fx did not end by itself), the time from the act to fx's
+  // end, when it killed fx and when that kill or the output's restart let fx
+  // end, the mode before the prompt, and each field of the mode after fx
+  // ended that differs from the one fx found, as `expectSameMode` in
+  // `src/core/shared/test_pty.zig` compares it: on darwin and the BSDs the
+  // kernel sets PENDIN when ICANON comes back on and clears it at the next
+  // read (`ttsetattr` in `bsd/kern/tty.c`), so only that bit is left out
+  // there. Cases that type after the prompt wait for its text.
+  // `sigterm_stalled` does not start the output again, as a stalled window
+  // does not read; on darwin and the BSDs it does once fx has put the mode
+  // back, since fx cannot end there before the output drains. fx leads its own session with the
+  // slave as its controlling terminal, and when it ends darwin and the BSDs
+  // revoke every slave fd (`proc_exit` calls `VNOP_REVOKE` in
+  // `bsd/kern/kern_exit.c`), so there the helper reads and sets the mode
+  // through the master, whose ioctls reach the same `struct tty` and its one
+  // termios (`ptyioctl` in `bsd/kern/tty_dev.c`). A Linux master keeps a
+  // termios of its own, so Linux keeps the slave. After that revoke a master
+  // read on darwin gives end of file where Linux gives EIO, so the helper
+  // stops reading the screen at either.
+  const KEY_PROMPT_HELPER = [
+    "import fcntl, json, os, select, signal, subprocess, sys, termios, time",
+    "fx_bin, cwd, case, key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].encode()",
+    "master, slave = os.openpty()",
+    "found = termios.tcgetattr(slave)",
+    "termios.tcflow(slave, termios.TCOOFF)",
+    "def preexec():",
+    "    os.setsid()",
+    "    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)",
+    "    for fd in (0, 1, 2): os.dup2(slave, fd)",
+    "bsd_pty = sys.platform == 'darwin' or 'bsd' in sys.platform",
+    "term_fd, term_name = (master, 'master') if bsd_pty else (slave, 'slave')",
+    "if bsd_pty and termios.tcgetattr(master) != found:",
+    "    print(f'the pty master fd {master} and slave fd {slave} report different modes before fx starts', file=sys.stderr)",
+    "    sys.exit(3)",
+    "def term_call(what, call, *args):",
+    "    try: return call(term_fd, *args)",
+    "    except termios.error as err:",
+    "        print(f'{what} on the pty {term_name} fd {term_fd} failed: errno {err.args[0]} ({err.args[1]})', file=sys.stderr)",
+    "        raise",
+    "proc = subprocess.Popen([fx_bin] + sys.argv[5:], cwd=cwd, preexec_fn=preexec, pass_fds=(slave,))",
+    "kernel_pendin = termios.PENDIN if bsd_pty else 0",
+    "def mode_diff(before, after):",
+    "    diffs = []",
+    "    for index, name in enumerate(['iflag', 'oflag', 'cflag', 'lflag', 'ispeed', 'ospeed']):",
+    "        was, now = before[index], after[index]",
+    "        if name == 'lflag': was, now = was & ~kernel_pendin, now & ~kernel_pendin",
+    "        if was != now: diffs.append(f'{name}: before {was:#x}, after {now:#x}')",
+    "    for slot, (was, now) in enumerate(zip(before[6], after[6])):",
+    "        if was != now: diffs.append(f'cc[{slot}]: before {was!r}, after {now!r}')",
+    "    return diffs",
+    "mode = None",
+    "deadline = time.monotonic() + 3.0",
+    "while time.monotonic() < deadline and proc.poll() is None:",
+    "    lflag = term_call('tcgetattr', termios.tcgetattr)[3]",
+    "    if not lflag & termios.ECHO:",
+    "        mode = {'echo': False, 'line_input': bool(lflag & termios.ICANON), 'signal_keys': bool(lflag & termios.ISIG)}",
+    "        break",
+    "    time.sleep(0.01)",
+    "if case == 'paste': os.write(master, key + b'\\r')",
+    "elif case == 'ctrl_c': os.write(master, b'\\x03')",
+    "elif case in ('sigterm', 'sigterm_stalled'): proc.send_signal(signal.SIGTERM)",
+    "elif case == 'sighup': proc.send_signal(signal.SIGHUP)",
+    "acted = time.monotonic()",
+    "if case != 'sigterm_stalled': term_call('tcflow', termios.tcflow, termios.TCOON)",
+    "def ms_since(start): return round((time.monotonic() - start) * 1000)",
+    "def reaped_within(seconds):",
+    "    try: return proc.wait(timeout=seconds)",
+    "    except subprocess.TimeoutExpired: return None",
+    "restored_while_stalled_ms = output_on_after_ms = output_on = None",
+    "if bsd_pty and case == 'sigterm_stalled':",
+    "    while restored_while_stalled_ms is None and time.monotonic() - acted < 2.0:",
+    "        if not mode_diff(found, term_call('tcgetattr', termios.tcgetattr)): restored_while_stalled_ms = ms_since(acted)",
+    "        else: time.sleep(0.01)",
+    "    term_call('tcflow', termios.tcflow, termios.TCOON)",
+    "    output_on = time.monotonic()",
+    "    output_on_after_ms = ms_since(acted)",
+    "screen = bytearray()",
+    "deadline = time.monotonic() + (4.0 if case == 'sigterm_stalled' else 8.0)",
+    "after_prompt = {'esc': b'\\x1b', 'arrows': b'\\x1b[A' + key + b'\\x1bOB\\x1b[1;5C\\r', 'control_byte': key[:8] + b'\\x1a' + key[8:] + b'\\r'}.get(case)",
+    "while time.monotonic() < deadline:",
+    "    r, _, _ = select.select([master], [], [], 0.05)",
+    "    if r:",
+    "        try: chunk = os.read(master, 4096)",
+    "        except OSError: break",
+    "        if not chunk: break",
+    "        screen.extend(chunk)",
+    "        if after_prompt is not None and b'hidden): ' in screen:",
+    "            os.write(master, after_prompt)",
+    "            after_prompt = None",
+    "    elif proc.poll() is not None: break",
+    "status = reaped_within(max(0.0, deadline - time.monotonic()))",
+    "ended_after_ms = ms_since(acted) if status is not None else None",
+    "ended_after_output_on_ms = ms_since(output_on) if status is not None and output_on is not None else None",
+    "kill = None",
+    "if status is None:",
+    "    proc.kill()",
+    "    kill = {'sent_after_ms': ms_since(acted), 'reaped_after_ms': None, 'reaped_after_output_on_ms': None}",
+    "    if reaped_within(1.0) is not None: kill['reaped_after_ms'] = ms_since(acted)",
+    "elif status < 0: status = 128 - status",
+    "diff = mode_diff(found, term_call('tcgetattr', termios.tcgetattr))",
+    "term_call('tcflow', termios.tcflow, termios.TCOON)",
+    "if kill is not None and kill['reaped_after_ms'] is None and reaped_within(1.0) is not None: kill['reaped_after_output_on_ms'] = ms_since(acted)",
+    "print(json.dumps({'mode_before_prompt': mode, 'status': status, 'ended_after_ms': ended_after_ms, 'restored_while_stalled_ms': restored_while_stalled_ms, 'output_on_after_ms': output_on_after_ms, 'ended_after_output_on_ms': ended_after_output_on_ms, 'kill': kill, 'mode_diff': diff, 'screen': screen.decode('utf-8', 'replace')}))",
+  ].join("\n");
+
+  type KeyPromptRun = {
+    mode_before_prompt: { echo: boolean; line_input: boolean; signal_keys: boolean } | null;
+    status: number | null;
+    ended_after_ms: number | null;
+    restored_while_stalled_ms: number | null;
+    output_on_after_ms: number | null;
+    ended_after_output_on_ms: number | null;
+    kill: { sent_after_ms: number; reaped_after_ms: number | null; reaped_after_output_on_ms: number | null } | null;
+    mode_diff: string[];
+    screen: string;
+    saved: string | null;
+  };
+
+  async function driveKeyPrompt(provider: "vercel" | "google", act: string, key: string): Promise<KeyPromptRun> {
+    const home = createIsolatedTestHome();
+    try {
+      const env: Record<string, string> = {};
+      for (const [name, value] of Object.entries(
+        fxChildEnv({ ...NO_GATEWAY_AUTH, HOME: home, FX_HOME: join(home, ".fx"), FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0" }),
+      )) {
+        if (value !== undefined) env[name] = value;
+      }
+      const argv = provider === "vercel" ? ["login", "vercel", "--api-key"] : ["login", "google", "--api-key"];
+      const helper = Bun.spawn(["python3", "-c", KEY_PROMPT_HELPER, FX_BIN, home, act, key, ...argv], {
+        cwd: home,
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [out, err, helperStatus] = await Promise.all([
+        new Response(helper.stdout).text(),
+        new Response(helper.stderr).text(),
+        helper.exited,
+      ]);
+      expect(err).toBe("");
+      expect(helperStatus).toBe(0);
+      const keyFile = join(home, ".fx", provider === "vercel" ? "api-key" : "gemini-api-key");
+      return { ...JSON.parse(out), saved: existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : null };
+    } finally {
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  const KEY_PROMPT_CASES = [
+    { provider: "vercel", key: "vck_fxsentinel0d7paste0hidden01", prompt: "Paste AI Gateway API key (input hidden): ", saved: "Saved API key to" },
+    { provider: "google", key: "AIzaSyfxsentinel0d7paste0hidden0000001", prompt: "Paste Gemini API key (input hidden): ", saved: "Saved Gemini API key to" },
+  ] as const;
+
+  for (const { provider, key, prompt, saved } of KEY_PROMPT_CASES) {
+    test(
+      `fx login ${provider} --api-key hides a paste that follows its prompt at once`,
+      async () => {
+        const run = await driveKeyPrompt(provider, "paste", key);
+        expect(run.mode_before_prompt).toEqual({ echo: false, line_input: false, signal_keys: false });
+        expect(run.screen).not.toContain(key);
+        expect(run.screen).toContain(prompt);
+        expect(run.screen).toContain(saved);
+        expect(run.status).toBe(0);
+        expect(run.saved).toBe(key);
+        expect(run.mode_diff).toEqual([]);
+      },
+      TIMEOUT,
+    );
+
+    test(
+      `fx login ${provider} --api-key reads Ctrl+C at its prompt as a cancel and puts the terminal back`,
+      async () => {
+        const run = await driveKeyPrompt(provider, "ctrl_c", key);
+        expect(run.status).toBe(1);
+        expect(run.screen).toContain("API key was not saved");
+        expect(run.saved).toBeNull();
+        expect(run.mode_diff).toEqual([]);
+      },
+      TIMEOUT,
+    );
+
+    for (const [signal, status] of [["sigterm", 143], ["sighup", 129]] as const) {
+      test(
+        `fx login ${provider} --api-key puts the terminal back when ${signal.toUpperCase()} ends it at its prompt`,
+        async () => {
+          const run = await driveKeyPrompt(provider, signal, key);
+          expect(run.status).toBe(status);
+          expect(run.saved).toBeNull();
+          expect(run.mode_diff).toEqual([]);
+        },
+        TIMEOUT,
+      );
+    }
+  }
+
+  // On darwin and the BSDs a session leader's exit drains its controlling
+  // terminal before it revokes it, with no time limit (`proc_exit` calls
+  // `ttywait` in `bsd/kern/kern_exit.c`, which sleeps while `t_outq` holds
+  // bytes in `bsd/kern/tty.c`). A master read takes no bytes while the output
+  // is stopped (`ptcread` in `bsd/kern/tty_dev.c`), and an exiting process
+  // takes no signal, not even SIGKILL (`psignal_internal` drops it for
+  // `P_LEXIT` in `bsd/kern/kern_sig.c`). So there fx cannot end while the
+  // terminal reads nothing, and the output it queued stays in order, as
+  // `setTerminalMode` in `src/core/shared/io.zig` keeps it.
+  // The case checks instead that fx puts the mode back while the output is
+  // still stopped, then starts the output again, reads the screen, and checks
+  // that fx ends by the signal within 2 s. Linux does not drain at that exit,
+  // so there fx ends at once while the terminal reads nothing.
+  const BSD_PTY = platform() === "darwin" || platform().includes("bsd");
+
+  for (const { provider, key } of KEY_PROMPT_CASES) {
+    test(
+      `fx login ${provider} --api-key puts the terminal back and ends at once when SIGTERM comes while the terminal reads nothing`,
+      async () => {
+        const run = await driveKeyPrompt(provider, "sigterm_stalled", key);
+        const ended = BSD_PTY ? run.ended_after_output_on_ms : run.ended_after_ms;
+        if (run.status !== 143 || ended === null || ended >= 2_000 || (BSD_PTY && run.restored_while_stalled_ms === null)) {
+          console.error(
+            `fx login ${provider} --api-key, SIGTERM while the terminal reads nothing: fx's own status ${run.status}, ` +
+              `ended ${run.ended_after_ms} ms after the signal, mode back after ${run.restored_while_stalled_ms} ms, ` +
+              `output on after ${run.output_on_after_ms} ms, ended ${run.ended_after_output_on_ms} ms after the output came on, ` +
+              `kill ${JSON.stringify(run.kill)}, mode diff ${JSON.stringify(run.mode_diff)}`,
+          );
+        }
+        expect(run.status).toBe(143);
+        if (BSD_PTY) {
+          expect(run.restored_while_stalled_ms).not.toBeNull();
+          expect(run.ended_after_output_on_ms).not.toBeNull();
+          expect(run.ended_after_output_on_ms!).toBeLessThan(2_000);
+        } else {
+          // A restore that waited for the stalled output would hold fx until
+          // the helper's 4 s deadline.
+          expect(run.ended_after_ms).not.toBeNull();
+          expect(run.ended_after_ms!).toBeLessThan(2_000);
+        }
+        expect(run.saved).toBeNull();
+        expect(run.mode_diff).toEqual([]);
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "fx login vercel --api-key cancels on a lone Esc and keeps waiting through arrow keys",
+    async () => {
+      const key = KEY_PROMPT_CASES[0].key;
+      const esc = await driveKeyPrompt("vercel", "esc", key);
+      expect(esc.status).toBe(1);
+      expect(esc.screen).toContain("fx login: API key was not saved");
+      expect(esc.saved).toBeNull();
+      expect(esc.mode_diff).toEqual([]);
+
+      const arrows = await driveKeyPrompt("vercel", "arrows", key);
+      expect(arrows.status).toBe(0);
+      expect(arrows.saved).toBe(key);
+      expect(arrows.mode_diff).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx login vercel --api-key refuses a paste with a control byte and saves nothing",
+    async () => {
+      const key = KEY_PROMPT_CASES[0].key;
+      const run = await driveKeyPrompt("vercel", "control_byte", key);
+      expect(run.status).toBe(1);
+      expect(run.screen).toContain("fx login: API key was not saved: it holds a control character or a character outside ASCII");
+      expect(run.screen).not.toContain(key.slice(0, 8));
+      expect(run.screen).not.toContain(key.slice(8));
+      expect(run.saved).toBeNull();
+      expect(run.mode_diff).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
   test(
     "fx setup never invokes the configured Vercel CLI",
     async () => {
