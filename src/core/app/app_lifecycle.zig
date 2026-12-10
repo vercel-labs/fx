@@ -2826,6 +2826,8 @@ test "the exit's last words are claimed once, by the exit's end or by a cut, and
     exit_began.store(true, .seq_cst);
     noteExitUnsentPrompts(.{ .unsent = 1 });
     try std.testing.expectEqualStrings("1 prompt had not started, so it was not sent.\n", cut_unsent_line[0..cut_unsent_line_len.load(.seq_cst)]);
+    noteExitUnsentPrompts(.{ .unsent = 3 });
+    try std.testing.expectEqualStrings("3 prompts had not started, so they were not sent.\n", cut_unsent_line[0..cut_unsent_line_len.load(.seq_cst)]);
     noteExitUnsentPrompts(.{ .unsent = 3, .unsaved = 1, .subagent = 2 });
     try std.testing.expectEqualStrings("3 prompts had not started, so they were not sent. 1 queued prompt was not sent. It was not saved, so it cannot come back. 2 queued subagent prompts were not sent.\n", cut_unsent_line[0..cut_unsent_line_len.load(.seq_cst)]);
     keepExitResumeLine("Resume this session with:\nfx --resume session-123\n");
