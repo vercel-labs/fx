@@ -2913,6 +2913,42 @@ fn maskToolText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return text_utils.maskSecretsCutShort(arena, try text_utils.maskSecretTailsAfterBreaks(arena, text));
 }
 
+test "trace tool arguments mask netrc and password fields in double and single shell quotes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_][]const u8{
+        "{\"command\":\"echo \\\"machine h.example login alice password N3trcPassw0rd\\\" >> ~/.netrc\"}",
+        "{\"command\":\"echo 'machine h.example login alice password N3trcPassw0rd' >> ~/.netrc\"}",
+        "{\"command\":\"printf \\\"password: N3trcPassw0rd\\\" | app\"}",
+        "{\"command\":\"printf 'password: N3trcPassw0rd' | app\"}",
+        \\{"command":"curl -H \"Cookie: sid=\\\"N3trcPassw0rd\\\"\" https://example.com"}
+        ,
+    };
+    for (args) |arg| {
+        const masked = try maskToolText(arena, arg);
+        try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+    }
+}
+
+test "trace tool arguments mask an escaped password that the argument cut leaves without its closing quote" {
+    const max_args_len = @import("../workspace/tool_call_metrics.zig").max_args_len;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const secret = "N3trcPassw0rdOpaque";
+    const head = "{\"command\":\"";
+    const flag = "psql --password \\\"";
+    const filler = try arena.alloc(u8, max_args_len - head.len - flag.len - secret.len);
+    @memset(filler, ' ');
+    const args = try std.mem.concat(arena, u8, &.{ head, filler, flag, secret, "\\\" -h db\"}" });
+    var call: diagnostics.ToolCallMetric = .{};
+    call.setArgs(args);
+    try std.testing.expect(std.mem.endsWith(u8, call.args(), secret));
+    const masked = try maskToolText(arena, call.args());
+    try std.testing.expect(std.mem.find(u8, masked, secret) == null);
+}
+
 fn writeToolResultPreview(r: *Records, body: []const u8, total_bytes: u32) !void {
     if (total_bytes == 0) return;
     const masked = try maskToolText(r.arena, std.mem.trim(u8, body, " \t\r\n"));

@@ -1,5 +1,6 @@
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
+const text_boundaries = @import("../../core/input/text_boundaries.zig");
 
 pub const Direction = enum {
     up,
@@ -60,9 +61,10 @@ pub fn nextLine(buffer: []const u8, start: usize, content_width: usize) Line {
     const segment_end = if (newline) |relative| start + relative else buffer.len;
     const segment = buffer[start..segment_end];
     const prefix = display_width.prefixByWidth(segment, content_width);
-    if (prefix.len < segment.len) {
-        if (prefix.len > 0) {
-            const end = start + prefix.len;
+    const row_end = fullRowEnd(buffer, start, start + prefix.len, content_width);
+    if (row_end < segment_end) {
+        if (row_end > start) {
+            const end = row_end;
             return .{
                 .start = start,
                 .content_end = end,
@@ -88,6 +90,32 @@ pub fn nextLine(buffer: []const u8, start: usize, content_width: usize) Line {
         .next_start = if (hard_break) segment_end + 1 else segment_end,
         .hard_break = hard_break,
     };
+}
+
+/// Where a row that runs from `start` to `end` ends. A row that is full ends
+/// after its last unit with width and the zero width units that join it: a
+/// standalone character after it, such as a pasted control, starts the next
+/// row instead, so a cursor on it has a cell to show in.
+fn fullRowEnd(buffer: []const u8, start: usize, end: usize, content_width: usize) usize {
+    const row = buffer[0..end];
+    var width: usize = 0;
+    var visible_end = start;
+    var index = start;
+    while (index < end) {
+        const unit = display_width.displayUnitAt(row, index);
+        index += @max(unit.byte_len, 1);
+        if (unit.cell_width > 0) {
+            width += unit.cell_width;
+            visible_end = index;
+        }
+    }
+    if (width < content_width) return end;
+    var cut = visible_end;
+    while (cut < end) {
+        if (text_boundaries.isCharacterStart(buffer, cut)) return cut;
+        cut += @max(display_width.displayUnitAt(row, cut).byte_len, 1);
+    }
+    return end;
 }
 
 pub fn lineCount(buffer: []const u8, cursor: usize, content_width: usize) usize {
@@ -269,4 +297,21 @@ test "vertical movement is inert beyond the first and last row" {
 test "line count includes trailing and exact-width cursor rows" {
     try std.testing.expectEqual(@as(usize, 2), lineCount("one\n", 4, 20));
     try std.testing.expectEqual(@as(usize, 2), lineCount("four", 4, 4));
+}
+
+test "a full row leaves a standalone character for the next row and keeps its marks" {
+    const control = nextLine("abc\u{85}de", 0, 3);
+    try std.testing.expectEqual(@as(usize, 3), control.content_end);
+    try std.testing.expectEqual(@as(usize, 3), control.next_start);
+    try std.testing.expectEqual(@as(usize, 3), nextLine("abc\u{85}de", 3, 3).start);
+
+    const at_end = nextLine("abc\u{200b}", 0, 3);
+    try std.testing.expectEqual(@as(usize, 3), at_end.content_end);
+    try std.testing.expect(!at_end.hard_break);
+
+    const mark = nextLine("abc\u{301}de", 0, 3);
+    try std.testing.expectEqual(@as(usize, "abc\u{301}".len), mark.content_end);
+
+    const short = nextLine("ab\u{85}", 0, 3);
+    try std.testing.expectEqual(@as(usize, "ab\u{85}".len), short.content_end);
 }

@@ -763,6 +763,9 @@ test("a Keychain call stopped before its ps fails is reported, and the cleanup e
     expect(await slow.first.then(() => null, (error) => error)).toBe(failed);
     expect(() => slow.stop()).toThrow(failed);
     expect(s.paused.has(call.pid)).toBe(true);
+    // The SIGSTOP lands a moment after the kill, and under load ps can still
+    // read "R" first (the #5181 gate), so wait for it as holdStopped does.
+    waitForStop(call.pid);
     expect(processState(call.pid)).toStartWith("T");
   } finally {
     cleanupOpenScenes();

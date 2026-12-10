@@ -3,6 +3,7 @@ const editor_state = @import("editor_state.zig");
 const input_action = @import("input_action.zig");
 const registered_entities = @import("registered_entities.zig");
 const text_boundaries = @import("text_boundaries.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const vertical_navigation = @import("vertical_navigation.zig");
 
 pub fn move(
@@ -116,20 +117,7 @@ pub fn previousWordStart(
     cursor: usize,
     entities: *const registered_entities.State,
 ) usize {
-    var raw_offset = cursor;
-    while (raw_offset > 0) {
-        if (entities.entityEndingAt(input, raw_offset)) |entity| return entity.span.raw_start;
-        const previous = text_boundaries.previousCharacterStart(input, raw_offset);
-        if (text_boundaries.isWordCharacterAt(input, previous)) break;
-        raw_offset = previous;
-    }
-    while (raw_offset > 0) {
-        if (entities.entityEndingAt(input, raw_offset)) |entity| return entity.span.raw_start;
-        const previous = text_boundaries.previousCharacterStart(input, raw_offset);
-        if (!text_boundaries.isWordCharacterAt(input, previous)) break;
-        raw_offset = previous;
-    }
-    return raw_offset;
+    return entities.previousRunStart(input, cursor, 0, .word);
 }
 
 /// Where Alt+Right moves the cursor, and where Alt+Delete deletes up to:
@@ -251,6 +239,68 @@ test "horizontal word motion keeps apostrophes inside words and stops at dashes"
     try std.testing.expectEqual(@as(usize, "don't—".len), edit.cursor);
     try std.testing.expect(moveIntent(.{ .kind = .word_left }, &edit, &entities, &vertical));
     try std.testing.expectEqual(@as(usize, 0), edit.cursor);
+}
+
+fn previousWordStartStepByStep(
+    input: []const u8,
+    cursor: usize,
+    entities: *const registered_entities.State,
+) usize {
+    var raw_offset = cursor;
+    while (raw_offset > 0) {
+        if (entities.entityEndingAt(input, raw_offset)) |entity| return entity.span.raw_start;
+        const previous = text_boundaries.previousCharacterStart(input, raw_offset);
+        if (text_boundaries.isWordCharacterAt(input, previous)) break;
+        raw_offset = previous;
+    }
+    while (raw_offset > 0) {
+        if (entities.entityEndingAt(input, raw_offset)) |entity| return entity.span.raw_start;
+        const previous = text_boundaries.previousCharacterStart(input, raw_offset);
+        if (!text_boundaries.isWordCharacterAt(input, previous)) break;
+        raw_offset = previous;
+    }
+    return raw_offset;
+}
+
+test "a composer word scan stops where a step by step scan stops, around registered tokens" {
+    const alloc = std.testing.allocator;
+    const image = "[Image #1]";
+    const texts = [_][]const u8{
+        image ++ "abc",
+        "ab " ++ image ++ " cd",
+        "ab" ++ image ++ "\u{301}cd",
+        image ++ "🇪🇪🇪 x",
+        "🇪🇪" ++ image ++ "🇪🇪",
+        "a'" ++ image ++ "'b",
+        image,
+    };
+    for (texts) |text| {
+        const token_start = std.mem.find(u8, text, image).?;
+        var entities: registered_entities.State = .{};
+        defer entities.deinit(alloc);
+        try entities.image_tokens.append(alloc, .{
+            .id = 1,
+            .span = .{ .raw_start = token_start, .raw_end = token_start + image.len },
+        });
+        for (0..text.len + 1) |cursor| {
+            try std.testing.expectEqual(
+                previousWordStartStepByStep(text, cursor, &entities),
+                previousWordStart(text, cursor, &entities),
+            );
+        }
+    }
+}
+
+test "a composer word scan reads a run of overlapping flags about once" {
+    const alloc = std.testing.allocator;
+    const image = "[Image #1]";
+    const text = image ++ text_utils.repeat("🇪", 4000);
+    var entities: registered_entities.State = .{};
+    defer entities.deinit(alloc);
+    try entities.image_tokens.append(alloc, .{ .id = 1, .span = .{ .raw_start = 0, .raw_end = image.len } });
+    const steps_before = text_boundaries.characterStepsForTest();
+    try std.testing.expectEqual(@as(usize, 0), previousWordStart(text, text.len, &entities));
+    try std.testing.expect(text_boundaries.characterStepsForTest() - steps_before < 20 * 2002);
 }
 
 test "horizontal line and input motions keep distinct boundaries" {
