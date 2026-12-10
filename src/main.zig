@@ -10253,6 +10253,57 @@ test "a list's highlighted row stays with its own agent's draft through every ki
     }
 }
 
+test "a Ctrl+V image for a hidden agent goes into its own draft at its cursor and leaves the composer alone" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.main_agent.session_persistence.deinit(alloc);
+    defer app.main_agent.pending_images.deinit(alloc);
+    defer app.clearPendingImages(&app.main_agent);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    app.clipboard_read.loader = .{ .load = loadClipboardPngForTest };
+    defer app.clipboard_read.deinit(alloc);
+    const child = try addTestChildAgent(&app, "child-1");
+
+    try sendTerminalBytes(&app, "hidden draft");
+    app.input_runtime.edit_state.cursor = "hidden".len;
+    try App.AgentsAppRuntime.show(&app, child);
+    try sendTerminalBytes(&app, "visible draft");
+    app.input_runtime.edit_state.cursor = 7;
+    const visible_undo = app.input_runtime.edit_history.undo_stack.items.len;
+
+    try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &app.main_agent, .notice));
+    try waitClipboardReadDoneForTest(&app.clipboard_read);
+    try App.InputAppRuntime.collectClipboardImageFacts(&app);
+
+    // The composer belongs to the agent on screen and is untouched.
+    var visible_text: ["visible draft".len]u8 = undefined;
+    const visible_len = app.input_runtime.edit_state.input.items.len;
+    if (visible_len == visible_text.len) @memcpy(&visible_text, app.input_runtime.edit_state.input.items);
+    const visible_cursor = app.input_runtime.edit_state.cursor;
+    const visible_images = app.input_runtime.entities.image_tokens.items.len;
+    const visible_undo_after = app.input_runtime.edit_history.undo_stack.items.len;
+    // Main comes back before the checks, so a failed check never leaves the
+    // subagent on screen for the cleanup, and its draft is the composer.
+    try App.AgentsAppRuntime.show(&app, null);
+    const input = &app.input_runtime;
+    try std.testing.expectEqualStrings("hidden[Image #1] draft", input.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "hidden[Image #1]".len), input.edit_state.cursor);
+    try std.testing.expectEqual(@as(usize, 1), input.entities.image_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, "hidden".len), input.entities.image_tokens.items[0].span.raw_start);
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.pending_images.items.len);
+    try std.testing.expectEqual(visible_text.len, visible_len);
+    try std.testing.expectEqualStrings("visible draft", &visible_text);
+    try std.testing.expectEqual(@as(usize, 7), visible_cursor);
+    try std.testing.expectEqual(@as(usize, 0), visible_images);
+    try std.testing.expect(visible_undo > 0);
+    try std.testing.expectEqual(visible_undo, visible_undo_after);
+}
+
 test "a hidden agent's draft lists take a Ctrl+V image as the same edit on screen does" {
     const alloc = std.testing.allocator;
     const Kind = enum { slash, copy, model };
