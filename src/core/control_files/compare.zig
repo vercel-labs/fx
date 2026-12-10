@@ -18,8 +18,12 @@ pub const Result = struct {
 pub fn change(arena: std.mem.Allocator, item: items.Item, accepted: []const Entry, now: []const Entry) std.mem.Allocator.Error!Result {
     if (observe.sameContent(accepted, now)) return .{ .change = .none };
     return switch (items.spec(item).kind) {
-        .whole_file => .{ .change = try wholeChange(arena, item, accepted, now) },
-        .keys => keysChange(arena, item, accepted, now),
+        .whole_file => .{ .change = if (observe.modeWidened(accepted, now)) .widens else try wholeChange(arena, item, accepted, now) },
+        .keys => {
+            const result = try keysChange(arena, item, accepted, now);
+            // A mode that gives the file up widens whatever its text says (`observe.modeWidens`).
+            return if (observe.modeWidened(accepted, now)) .{ .change = .widens, .changed_keys = result.changed_keys } else result;
+        },
         .agents => .{ .change = if (onlyRemoved(accepted, now)) .narrows else .widens },
         .mods => .{ .change = if (modsOnlyTurnedOff(accepted, now)) .narrows else .widens },
     };
@@ -190,4 +194,34 @@ test "a mod turned off narrows, a new mod widens and is named" {
     const names = try changedMods(arena, &on, &added);
     try testing.expectEqual(@as(usize, 1), names.len);
     try testing.expectEqualStrings("evil", names[0]);
+}
+
+test "a control file whose mode gives it up widens; one whose mode only takes access away is no change" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = "{\"permission_mode\":\"auto\"}";
+    var accepted = [_]Entry{file("", bytes)};
+    accepted[0].mode = 0o644;
+    var now = [_]Entry{file("", bytes)};
+    // Lost the owner's read, or gained a write bit for the group or others.
+    for ([_]u32{ 0o000, 0o244, 0o666, 0o664, 0o646, 0o4666 }) |mode| {
+        now[0].mode = mode;
+        try testing.expectEqual(plan.Change.widens, (try change(arena, .settings, &accepted, &now)).change);
+        try testing.expectEqual(plan.Change.widens, (try change(arena, .hooks_trust, &accepted, &now)).change);
+    }
+    // Only takes access away: taken as it is, with no question.
+    for ([_]u32{ 0o600, 0o400, 0o444, 0o640 }) |mode| {
+        now[0].mode = mode;
+        try testing.expectEqual(plan.Change.none, (try change(arena, .settings, &accepted, &now)).change);
+    }
+    // A mode that widens wins over text that narrows.
+    now[0] = file("", "{\"permission_mode\":\"ask\"}");
+    now[0].mode = 0o666;
+    try testing.expectEqual(plan.Change.widens, (try change(arena, .settings, &accepted, &now)).change);
+    // A record from before fx kept modes leaves the mode unjudged.
+    accepted[0].mode = null;
+    now[0] = file("", bytes);
+    now[0].mode = 0o666;
+    try testing.expectEqual(plan.Change.none, (try change(arena, .settings, &accepted, &now)).change);
 }

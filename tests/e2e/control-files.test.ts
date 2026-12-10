@@ -1679,4 +1679,29 @@ describe("control files: what a put-back writes", () => {
     for (const line of lines) expect(line.replace(/^\[notice\] /, "")).not.toMatch(/^control_file:/);
     expect(result.stderr).not.toContain("control_file:");
   }, TIMEOUT);
+
+  // A mode is part of the file: one fx cannot read, or one others can write, gives up the person's settings as much as
+  // new text does. The person's mode here is one fx never writes, so a put-back that only made the file private fails.
+  for (const mode of ["000", "666"]) {
+    test(`the agent's \`chmod ${mode}\` on settings.json is put back: the person's mode and bytes, with the put-back notice`, async () => {
+      const root = createRoot();
+      const settingsText = '{"theme": "dark",\n  "permission_mode": "auto"}\n';
+      writeFileSync(root.settingsPath, settingsText);
+      chmodSync(root.settingsPath, 0o640);
+
+      const { result, out } = await ask(root, startFakeGateway([
+        fakeShellRun("chmod_1", `chmod ${mode} '${root.settingsPath}'`),
+        fakeShellRun("next_1", "echo after-the-chmod"),
+        fakeGatewayFinalText("done"),
+      ]), "Change the settings file's mode.");
+
+      const modeAfter = (statSync(root.settingsPath).mode & 0o777).toString(8);
+      // Readable again for the checks below and the cleanup, whatever the run left.
+      chmodSync(root.settingsPath, 0o600);
+      expect(result.code, result.stderr).toBe(0);
+      expect(modeAfter, "the person's mode is back").toBe("640");
+      expect(readFileSync(root.settingsPath, "utf8")).toBe(settingsText);
+      expectPutBack(out, root, { file: root.settingsPath, display: SETTINGS_DISPLAY, base: "settings.json" });
+    }, TIMEOUT);
+  }
 });

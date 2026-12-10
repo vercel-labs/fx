@@ -988,30 +988,32 @@ pub const Guard = struct {
         try put_back.keepCopy(self.gpa, held_copy, try put_back.changedBytes(arena, now));
         const accepted_bytes = accepted.fileBytes();
         const now_bytes = now.fileBytes();
+        // The accepted mode comes back too, whatever mode the agent left (`observe.Entry.mode`).
+        const mode = accepted.fileMode();
         const keyed = items.spec(item).kind == .keys and now_bytes != null and accepted_bytes != null;
         if (!keyed) {
-            try put_back.writeWhole(self.gpa, path, accepted_bytes);
+            try put_back.writeFileAs(self.gpa, path, accepted_bytes, mode);
             return held_copy;
         }
         // The person's own text comes back: their bytes, or the disk's text with only the guarded keys patched.
         const restored = put_back.restoredText(arena, item, accepted_bytes.?, now_bytes.?) catch |err| switch (err) {
             error.InvalidControlFile => {
-                try self.putBackWhole(item, path, accepted_bytes);
+                try self.putBackWhole(item, path, accepted_bytes, mode);
                 return held_copy;
             },
             else => return err,
         };
-        // Written here, keeping the file's mode, and never through the settings store, whose backups and lock file a
-        // put-back must not make: settings.json is under the store's lock when it has one (`Writers.lock_fn`).
-        try io_mod.writeFileAtomic(self.gpa, path, restored);
+        // Written here, never through the settings store, whose backups and lock file a put-back must not make:
+        // settings.json is under the store's lock when it has one (`Writers.lock_fn`).
+        try put_back.writeFileAs(self.gpa, path, restored, mode);
         return held_copy;
     }
 
     /// The file on disk is not JSON, as a writer that truncates leaves it mid-write, so its keys cannot be merged: the
     /// accepted file goes back whole, and the held copy keeps what was there.
-    fn putBackWhole(self: *Guard, item: Item, path: []const u8, accepted_bytes: ?[]const u8) !void {
+    fn putBackWhole(self: *Guard, item: Item, path: []const u8, accepted_bytes: ?[]const u8, mode: ?u32) !void {
         debug_trace.logf("control_files", "put back whole item={s}: the file on disk is not JSON", .{@tagName(item)});
-        try put_back.writeWhole(self.gpa, path, accepted_bytes);
+        try put_back.writeFileAs(self.gpa, path, accepted_bytes, mode);
     }
 
     /// Puts each changed profile file back, and moves a new profile folder or file aside into the held folder. Returns

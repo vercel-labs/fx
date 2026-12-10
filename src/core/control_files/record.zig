@@ -97,12 +97,19 @@ fn readEntries(arena: std.mem.Allocator, list: std.json.Value) std.mem.Allocator
         const size = decoder.calcSizeForSlice(encoded.string) catch return null;
         const bytes = try arena.alloc(u8, size);
         decoder.decode(bytes, encoded.string) catch return null;
+        // A record written before fx kept modes has none: the mode is then left unjudged (`observe.Entry.mode`).
+        const mode: ?u32 = if (value.object.get("mode")) |recorded| switch (recorded) {
+            .integer => |number| std.math.cast(u32, number) orelse return null,
+            else => return null,
+        } else null;
+        if (mode) |bits| if (bits > 0o7777) return null;
         entry.* = .{
             .rel = rel.string,
             .kind = std.meta.stringToEnum(observe.EntryKind, kind.string) orelse return null,
             .bytes = bytes,
             // A recorded entry has no stat: the first check always reads the file.
             .stat = .{ .inode = 0, .size = 0, .mtime = .{ .nanoseconds = 0 }, .ctime = .{ .nanoseconds = 0 }, .kind = .unknown },
+            .mode = mode,
         };
     }
     return entries;
@@ -142,7 +149,9 @@ pub fn encodeAccepted(alloc: std.mem.Allocator, accepted: []const ?[]const obser
             try std.json.Stringify.value(entry.rel, .{}, w);
             try w.print(",\"kind\":\"{s}\",\"bytes\":\"", .{@tagName(entry.kind)});
             try std.base64.standard.Encoder.encodeWriter(w, entry.bytes);
-            try w.writeAll("\"}");
+            try w.writeByte('"');
+            if (entry.mode) |mode| try w.print(",\"mode\":{d}", .{mode});
+            try w.writeByte('}');
         }
         try w.writeByte(']');
     }
@@ -304,7 +313,7 @@ test "accepted entries survive a write and a read, bytes and all" {
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
     const stat: observe.StatKey = .{ .inode = 0, .size = 0, .mtime = .{ .nanoseconds = 0 }, .ctime = .{ .nanoseconds = 0 }, .kind = .file };
-    const trust = [_]observe.Entry{.{ .rel = "", .kind = .file, .bytes = "{\"version\":1}\n\xff", .stat = stat }};
+    const trust = [_]observe.Entry{.{ .rel = "", .kind = .file, .bytes = "{\"version\":1}\n\xff", .stat = stat, .mode = 0o640 }};
     const links = [_]observe.Entry{.{ .rel = "docs", .kind = .link, .bytes = ".store/docs-0123456789abcdef", .stat = stat }};
     var accepted: [items.all.len]?[]const observe.Entry = @splat(null);
     accepted[@backingInt(items.Item.hooks_trust)] = &trust;
@@ -315,8 +324,19 @@ test "accepted entries survive a write and a read, bytes and all" {
     defer arena_state.deinit();
     const read = (try readAccepted(arena_state.allocator(), root)).?;
     try std.testing.expectEqualStrings(trust[0].bytes, read[@backingInt(items.Item.hooks_trust)].?[0].bytes);
+    try std.testing.expectEqual(@as(?u32, 0o640), read[@backingInt(items.Item.hooks_trust)].?[0].mode);
     try std.testing.expectEqual(observe.EntryKind.link, read[@backingInt(items.Item.mods)].?[0].kind);
+    try std.testing.expectEqual(@as(?u32, null), read[@backingInt(items.Item.mods)].?[0].mode);
     try std.testing.expect(read[@backingInt(items.Item.settings)] == null);
+}
+
+test "a record from before fx kept modes reads with no mode, and a mode past the permission bits is no record" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const old = (try parseAccepted(arena, "{\"version\":" ++ std.fmt.comptimePrint("{d}", .{record_version}) ++ ",\"items\":{\"settings\":[{\"rel\":\"\",\"kind\":\"file\",\"bytes\":\"e30=\"}]}}")).?;
+    try std.testing.expectEqual(@as(?u32, null), old.accepted[@backingInt(items.Item.settings)].?[0].mode);
+    try std.testing.expect(try parseAccepted(arena, "{\"version\":" ++ std.fmt.comptimePrint("{d}", .{record_version}) ++ ",\"items\":{\"settings\":[{\"rel\":\"\",\"kind\":\"file\",\"bytes\":\"e30=\",\"mode\":65536}]}}") == null);
 }
 
 test "a marker of a process that is gone means an unclean run, and its own marker never counts" {

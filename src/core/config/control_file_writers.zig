@@ -121,6 +121,37 @@ test "a settings put-back keeps the person's text: their bytes when only guarded
     try std.testing.expectEqualStrings("{\"experimental\":{ \"hooks\": false },\"theme\":\"light\"}", try home.readSettings(&buffer));
 }
 
+test "the agent's chmod of settings.json is put back: the person's mode and bytes, with the put-back notice" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // 000 leaves fx no read and no write bit (tests run without the capability that overrides them); 666 lets others
+    // write. The person's mode is one fx never writes itself.
+    for ([_]std.Io.File.Permissions{ .fromMode(0o000), .fromMode(0o666) }) |agent_mode| {
+        const accepted = "{\"theme\":\"dark\",\"permission_mode\":\"auto\"}";
+        const home = try TestHome.start(alloc, accepted);
+        defer home.finish(alloc);
+        try home.tmp.dir.setFilePermissions(io, "home/.fx/settings.json", .fromMode(0o640), .{});
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        _ = control_files.check(arena, .turn_start);
+
+        control_files.noteAgentStep();
+        try home.tmp.dir.setFilePermissions(io, "home/.fx/settings.json", agent_mode, .{});
+        control_files.noteAgentStepEnd();
+        const put = control_files.check(arena, .after_step);
+
+        const mode_after = (try home.tmp.dir.statFile(io, "home/.fx/settings.json", .{})).permissions.toMode() & 0o777;
+        try std.testing.expectEqual(@as(usize, 1), put.notices.len);
+        try std.testing.expectEqual(control_files.NoticeAction.put_back, put.notices[0].action);
+        try std.testing.expectEqual(@as(@TypeOf(mode_after), 0o640), mode_after);
+        var buffer: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(accepted, try home.readSettings(&buffer));
+        // Back as the person had it: the next check finds nothing to do.
+        try std.testing.expectEqual(@as(usize, 0), control_files.check(arena, .after_step).notices.len);
+    }
+}
+
 test "a settings put-back makes no file of the settings store's: no settings.lock and no backup" {
     const alloc = std.testing.allocator;
     const accepted = "{\"theme\":\"dark\"}";

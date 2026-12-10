@@ -25,6 +25,10 @@ pub const Entry = struct {
     /// A file's bytes or a link's target. Empty for `other`.
     bytes: []const u8,
     stat: StatKey,
+    /// The permission bits of a single control file (settings, trust, MCP, sandbox), also one fx cannot read: who can
+    /// read and write it is part of what the person accepted. Null for a tree's entries, and for a record written
+    /// before fx kept it, which leaves the mode unjudged.
+    mode: ?u32 = null,
 };
 
 /// One item as fx read it. Owns its memory; free it with deinit.
@@ -49,6 +53,12 @@ pub const Observation = struct {
     pub fn fileBytes(self: *const Observation) ?[]const u8 {
         const entry = self.single() orelse return null;
         return if (entry.kind == .file) entry.bytes else null;
+    }
+
+    /// The mode of a single control file, or null when it has none fx knows.
+    pub fn fileMode(self: *const Observation) ?u32 {
+        const entry = self.single() orelse return null;
+        return entry.mode;
     }
 };
 
@@ -83,8 +93,9 @@ pub fn readKnowing(
     var entries: std.ArrayList(Entry) = .empty;
     switch (items.spec(item).kind) {
         .whole_file, .keys => {
-            if (try readEntry(arena, item_path, "")) |found| {
-                var entry = found;
+            if (try readEntryWithStat(arena, item_path, "")) |found| {
+                var entry = found.entry;
+                if (found.stat.kind == .file) entry.mode = modeOf(found.stat.permissions);
                 // A file its loader refuses when the group or others can write it holds no bytes fx keeps: its loader
                 // reads the disk, and refuses it there (`hooks_host/trust.zig` TrustFileUnsafe).
                 if (entry.kind == .file and items.othersMayNotWrite(item) and othersCanWrite(item_path)) entry.kind = .other;
@@ -109,22 +120,59 @@ pub fn readKnowing(
 
 /// The entry at `root/rel`, or null when nothing is there.
 fn readEntry(arena: std.mem.Allocator, root: []const u8, rel: []const u8) std.mem.Allocator.Error!?Entry {
+    const found = (try readEntryWithStat(arena, root, rel)) orelse return null;
+    return found.entry;
+}
+
+/// `readEntry`, with the stat it read the entry by.
+fn readEntryWithStat(arena: std.mem.Allocator, root: []const u8, rel: []const u8) std.mem.Allocator.Error!?struct { entry: Entry, stat: std.Io.File.Stat } {
     const full = if (rel.len == 0) root else try std.Io.Dir.path.join(arena, &.{ root, rel });
-    const key = lstat(full) orelse return null;
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), full, .{ .follow_symlinks = false }) catch return null;
+    const key = statKey(stat);
     const rel_copy = try arena.dupe(u8, rel);
-    switch (key.kind) {
-        .file => {
-            if (key.size > items.max_file_bytes) return .{ .rel = rel_copy, .kind = .other, .bytes = "", .stat = key };
-            const bytes = readRegular(arena, full) orelse return .{ .rel = rel_copy, .kind = .other, .bytes = "", .stat = key };
-            return .{ .rel = rel_copy, .kind = .file, .bytes = bytes, .stat = key };
+    const other: Entry = .{ .rel = rel_copy, .kind = .other, .bytes = "", .stat = key };
+    const entry: Entry = switch (key.kind) {
+        .file => blk: {
+            if (key.size > items.max_file_bytes) break :blk other;
+            const bytes = readRegular(arena, full) orelse break :blk other;
+            break :blk .{ .rel = rel_copy, .kind = .file, .bytes = bytes, .stat = key };
         },
-        .sym_link => {
+        .sym_link => blk: {
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const target_len = std.Io.Dir.cwd().readLink(io_mod.getIo(), full, &buffer) catch return .{ .rel = rel_copy, .kind = .other, .bytes = "", .stat = key };
-            return .{ .rel = rel_copy, .kind = .link, .bytes = try arena.dupe(u8, buffer[0..target_len]), .stat = key };
+            const target_len = std.Io.Dir.cwd().readLink(io_mod.getIo(), full, &buffer) catch break :blk other;
+            break :blk .{ .rel = rel_copy, .kind = .link, .bytes = try arena.dupe(u8, buffer[0..target_len]), .stat = key };
         },
-        else => return .{ .rel = rel_copy, .kind = .other, .bytes = "", .stat = key },
+        else => other,
+    };
+    return .{ .entry = entry, .stat = stat };
+}
+
+/// The permission bits fx keeps of a mode: who may read, write, and run the file, and the set-id and sticky bits.
+pub fn modeOf(permissions: std.Io.File.Permissions) u32 {
+    return @intCast(permissions.toMode() & 0o7777);
+}
+
+/// Whether going from mode `before` to `after` gives the person's file up: the owner can no longer read it, so fx
+/// cannot read what it holds, or the group or others can now write it, so another account can change it. Other mode
+/// changes only take access away, or change nothing a loader relies on.
+pub fn modeWidens(before: u32, after: u32) bool {
+    const owner_read: u32 = 0o400;
+    const others_write: u32 = 0o022;
+    const lost_owner_read = before & owner_read != 0 and after & owner_read == 0;
+    const gained_others_write = (after & ~before) & others_write != 0;
+    return lost_owner_read or gained_others_write;
+}
+
+/// Whether an entry of `now` has a known mode that widens the known mode of its entry in `accepted` (`modeWidens`).
+pub fn modeWidened(accepted: []const Entry, now: []const Entry) bool {
+    for (now) |entry| {
+        const after = entry.mode orelse continue;
+        for (accepted) |before| {
+            if (!std.mem.eql(u8, before.rel, entry.rel)) continue;
+            if (modeWidens(before.mode orelse continue, after)) return true;
+        }
     }
+    return false;
 }
 
 /// Whether the group or others can write the file at `full`, by its own mode; a file fx cannot stat counts as one.
@@ -331,6 +379,8 @@ pub fn sameContent(a: []const Entry, b: []const Entry) bool {
         if (!std.mem.eql(u8, left.rel, right.rel)) return false;
         if (left.kind != right.kind) return false;
         if (!std.mem.eql(u8, left.bytes, right.bytes)) return false;
+        // A mode is compared where both sides know it: a record from before fx kept modes leaves it unjudged.
+        if (left.mode != null and right.mode != null and left.mode.? != right.mode.?) return false;
     }
     return true;
 }

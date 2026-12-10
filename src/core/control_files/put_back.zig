@@ -141,6 +141,33 @@ pub fn writeWhole(alloc: std.mem.Allocator, path: []const u8, bytes: ?[]const u8
     try record.writePrivateFile(alloc, path, text);
 }
 
+/// Writes `bytes` to the single control file at `path` with `mode`, the accepted one, or removes the path when `bytes`
+/// is null. The new file is a temporary one, private from its first byte, given `mode`, then renamed over the path: a
+/// crash leaves the old file or the new one, a mode the agent set on the old file (000 leaves no write bit) never stops
+/// the write, and a link put where the file belongs is replaced, never followed. A null `mode`, one fx never knew,
+/// writes the file private.
+pub fn writeFileAs(alloc: std.mem.Allocator, path: []const u8, bytes: ?[]const u8, mode: ?u32) !void {
+    const text = bytes orelse return writeWhole(alloc, path, null);
+    io_mod.e2eFailIfDurableMutationAttempted();
+    const io = io_mod.getIo();
+    if (std.Io.Dir.path.dirname(path)) |folder| try std.Io.Dir.cwd().createDirPath(io, folder);
+    const temp_path = try alloc.print("{s}.tmp.{d}", .{ path, io_mod.nanoTimestamp() });
+    defer alloc.free(temp_path);
+    var file = try std.Io.Dir.createFileAbsolute(io, temp_path, .{ .exclusive = true, .permissions = .fromMode(record.private_file_mode) });
+    var placed = false;
+    // A temporary file this call made and could not rename is removed; when the removal fails, the next put-back of
+    // the same path makes a new name, so nothing reads the old one.
+    defer if (!placed) std.Io.Dir.deleteFileAbsolute(io, temp_path) catch {};
+    {
+        defer file.close(io);
+        try file.writeStreamingAll(io, text);
+        try file.setPermissions(io, .fromMode(@intCast(mode orelse record.private_file_mode)));
+        try file.sync(io);
+    }
+    try std.Io.Dir.renameAbsolute(temp_path, path, io);
+    placed = true;
+}
+
 /// The values that put the guarded keys of `now_bytes` back to the ones in `accepted_bytes`: each guarded key of
 /// either file, with its accepted value or none. Memory belongs to `arena`.
 pub fn keyValues(arena: std.mem.Allocator, item: items.Item, accepted_bytes: ?[]const u8, now_bytes: ?[]const u8) ![]const KeyValue {
@@ -657,4 +684,30 @@ test "a write replaces a link put where the file belongs, and never touches the 
     try std.testing.expectEqual(std.Io.File.Kind.file, observe.lstat(trust).?.kind);
     var buffer: [16]u8 = undefined;
     try std.testing.expectEqualStrings("agent", try tmp.dir.readFile(io_mod.getIo(), "target.json", &buffer));
+}
+
+test "a put-back writes the accepted bytes and mode over a file the agent left with no read or write bit, or a link" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const settings = try std.Io.Dir.path.join(alloc, &.{ root, "settings.json" });
+    defer alloc.free(settings);
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "agent" });
+    try tmp.dir.setFilePermissions(io, "settings.json", .fromMode(0o000), .{});
+    try writeFileAs(alloc, settings, "{}", 0o640);
+    try std.testing.expectEqual(@as(u32, 0o640), observe.modeOf((try tmp.dir.statFile(io, "settings.json", .{})).permissions));
+    var buffer: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("{}", try tmp.dir.readFile(io, "settings.json", &buffer));
+
+    // A link where the file belongs is replaced, and its target keeps its bytes.
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.json", .data = "elsewhere" });
+    try tmp.dir.deleteFile(io, "settings.json");
+    try tmp.dir.symLink(io, "target.json", "settings.json", .{});
+    try writeFileAs(alloc, settings, "{}", null);
+    try std.testing.expectEqual(std.Io.File.Kind.file, observe.lstat(settings).?.kind);
+    try std.testing.expectEqual(@as(u32, record.private_file_mode), observe.modeOf((try tmp.dir.statFile(io, "settings.json", .{})).permissions));
+    try std.testing.expectEqualStrings("elsewhere", try tmp.dir.readFile(io, "target.json", &buffer));
 }
