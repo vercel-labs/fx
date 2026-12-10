@@ -645,6 +645,8 @@ pub const Runtime = struct {
         self.lock();
         errdefer self.unlock();
         try self.checkPendingError();
+        // `fx ask` lets one prompt at a time own the rows below (`cli_prompt_mutex`).
+        if (self.request_prompt_open) debug_trace.logf("ask", "an outside prompt began while a request prompt was open; the rows pushed since it began are dropped at its end", .{});
         if (self.finished or !self.terminal_prepared) return;
         if (self.thinking) {
             self.thinking = false;
