@@ -8483,6 +8483,36 @@ fn giveTestQueuedPrompts(agent: *agents.Agent, count: usize, recorded: bool) !vo
     }
 }
 
+test "closing the first instance stops its worker before it joins its subagents, so its queued prompt cannot start during the join" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    _ = try addTestInstanceAgent(&app, "second");
+    const subagent = try addTestChildAgent(&app, "child-1");
+    try giveTestQueuedPrompts(&app.main_agent, 1, false);
+    // The close joins this thread as the subagent's worker. It runs until the close stops that worker, then does
+    // what main's worker does when its turn ends meanwhile: it takes main's next queued prompt, which a stopped
+    // worker never does (`tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop, `mutant-join-before-stop`).
+    const Join = struct {
+        var started: ?worker_runtime.QueuedPrompt = null;
+        fn run(child: *WorkerRuntime, first: *WorkerRuntime) void {
+            _ = child.waitAndTakeNextPrompt(std.heap.c_allocator) catch null;
+            started = first.waitAndTakeNextPrompt(std.heap.c_allocator) catch null;
+        }
+    };
+    Join.started = null;
+    subagent.agent.worker_thread = try std.Thread.spawn(.{}, Join.run, .{ &subagent.agent.worker, &app.main_agent.worker });
+
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+
+    try std.testing.expect(Join.started == null);
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: 1 queued prompt was not sent.") != null);
+}
+
 test "closing an instance counts the queued prompts its session could not save" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
