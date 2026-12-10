@@ -51,12 +51,21 @@ pub const TickCallbacks = struct {
     model_call_fn: ?*const fn (*anyopaque, types.ModelCallRecord) anyerror!void = null,
     /// Reports that the tail with this id is due. The caller applies it, with `emit_ctx`.
     tail_due_fn: ?*const fn (*anyopaque, u64) anyerror!void = null,
+    /// Shows the first word pieces of the tail with this id while it reveals,
+    /// with `emit_ctx`; 0 words clears the tail.
+    tail_cut_fn: ?*const fn (*anyopaque, u64, usize) anyerror!void = null,
 };
 
+/// One word step of a model chunk. Its text ends at `released_target`, and
+/// the screen then shows the first `cut_words` word pieces of the chunk's
+/// tail, staged under `id`, or the whole tail when it is null. `chunk_words`
+/// is the whole tail's count.
 const TailSlot = struct {
     id: u64,
     released_target: u64,
     arrived_ns: ?i128 = null,
+    cut_words: ?usize = null,
+    chunk_words: usize = 0,
 };
 
 const max_tail_slots: usize = 4096;
@@ -811,6 +820,9 @@ pub const AssistantPacer = struct {
     last_tick_ns: ?i128 = null,
     rate_samples: std.ArrayList(RateSample) = .empty,
     arrived_tail_steps: usize = 0,
+    /// Word pieces of the live tail on screen. The next chunk's text starts
+    /// with them, so they show again at once, never typed twice.
+    tail_words_shown: usize = 0,
     prev_word_backlog: usize = 0,
 
     pub fn deinit(self: *AssistantPacer, alloc: Allocator) void {
@@ -926,15 +938,73 @@ pub const AssistantPacer = struct {
 
     /// The tail is due once every byte enqueued before this call has left
     /// `pending`. Appends to the bounded tail FIFO, dropping the oldest on overflow.
+    /// A test chunk that adds one word: its tail holds what the screen shows
+    /// after its text, and one word more.
     fn setTail(self: *AssistantPacer, alloc: Allocator, tail_id: u64) !void {
-        try self.appendTailSlot(alloc, tail_id, self.last_tick_ns);
+        const text_offset: usize = @intCast(@min(self.textStartOfNextChunk() - self.released_bytes, self.pending.items.len));
+        const text_words = countPendingWords(self.pending.items[text_offset..]);
+        try self.appendChunk(alloc, tail_id, self.last_tick_ns, (self.wordsOnScreenBeforeNextChunk() -| text_words) + 1);
     }
 
-    pub fn setTailAt(self: *AssistantPacer, alloc: Allocator, tail_id: u64, arrived_ns: i128) !void {
-        try self.appendTailSlot(alloc, tail_id, arrived_ns);
+    /// A model chunk's tail, with `words` word pieces
+    /// (`assistant_presentation.wordCount`), after the text enqueued with it.
+    pub fn setTailAt(self: *AssistantPacer, alloc: Allocator, tail_id: u64, arrived_ns: i128, words: usize) !void {
+        try self.appendChunk(alloc, tail_id, arrived_ns, words);
     }
 
-    fn appendTailSlot(self: *AssistantPacer, alloc: Allocator, tail_id: u64, arrived_ns: ?i128) !void {
+    /// Splits a chunk into word steps, so the screen reveals it a few words
+    /// per frame. The words the screen shows already, from the tail before
+    /// it, form the first step, so a line never types itself twice; each
+    /// other word of its text is a step that clears the tail; each new word
+    /// of its tail is a step that shows the tail cut after it; the last step
+    /// shows the whole tail (`tests/tla/assistant_stream/StreamTail.tla`
+    /// `design_chunked`).
+    fn appendChunk(self: *AssistantPacer, alloc: Allocator, tail_id: u64, arrived_ns: ?i128, words: usize) !void {
+        const text_start = self.textStartOfNextChunk();
+        const text_offset: usize = @intCast(@min(text_start - self.released_bytes, self.pending.items.len));
+        const text = self.pending.items[text_offset..];
+        var shown = self.wordsOnScreenBeforeNextChunk();
+        const step: TailSlot = .{ .id = tail_id, .released_target = self.enqueued_bytes, .arrived_ns = arrived_ns, .chunk_words = words };
+        const text_words = countPendingWords(text);
+        const instant_words = @min(shown, text_words);
+        var text_end = prefixBytesForWords(text, instant_words);
+        if (instant_words > 0) try self.appendTextStep(alloc, stepThrough(step, text_start + text_end, 0));
+        for (instant_words..text_words) |_| {
+            text_end = display_width.nextWordPieceEnd(text, text_end, true);
+            try self.appendTextStep(alloc, stepThrough(step, text_start + text_end, 0));
+        }
+        shown -|= text_words;
+        var cut = shown + 1;
+        while (cut < words) : (cut += 1) try self.appendTailSlot(alloc, stepThrough(step, self.enqueued_bytes, cut));
+        try self.appendTailSlot(alloc, step);
+    }
+
+    /// A text step that ends where the chunk ends adds nothing: the tail step
+    /// after it shows the same text and more.
+    fn appendTextStep(self: *AssistantPacer, alloc: Allocator, step: TailSlot) !void {
+        if (step.released_target >= self.enqueued_bytes) return;
+        try self.appendTailSlot(alloc, step);
+    }
+
+    fn stepThrough(step: TailSlot, released_target: u64, cut_words: usize) TailSlot {
+        var through = step;
+        through.released_target = released_target;
+        through.cut_words = cut_words;
+        return through;
+    }
+
+    fn textStartOfNextChunk(self: *const AssistantPacer) u64 {
+        if (self.tail_slots.items.len == 0) return self.released_bytes;
+        return @max(self.tail_slots.items[self.tail_slots.items.len - 1].released_target, self.released_bytes);
+    }
+
+    /// The tail words on screen once every queued step has shown.
+    fn wordsOnScreenBeforeNextChunk(self: *const AssistantPacer) usize {
+        if (self.tail_slots.items.len == 0) return self.tail_words_shown;
+        return self.tail_slots.items[self.tail_slots.items.len - 1].chunk_words;
+    }
+
+    fn appendTailSlot(self: *AssistantPacer, alloc: Allocator, slot: TailSlot) !void {
         if (self.tail_slots.items.len >= max_tail_slots) {
             const oldest = self.tail_slots.orderedRemove(0);
             debug_trace.logf(
@@ -943,13 +1013,19 @@ pub const AssistantPacer = struct {
                 .{ oldest.id, max_tail_slots },
             );
         }
-        try self.tail_slots.append(alloc, .{
-            .id = tail_id,
-            .released_target = self.enqueued_bytes,
-            .arrived_ns = arrived_ns,
-        });
+        try self.tail_slots.append(alloc, slot);
         self.arrived_tail_steps += 1;
         debug_trace.logf("pacer", "slot_queued backlog={d}", .{self.tail_slots.items.len});
+    }
+
+    /// Text with no step of its own reveals word by word too; the trace logs
+    /// each new word as a queued step, as a step's words are
+    /// (`tests/tla/drivers/assistant_stream/paced-trace.test.ts`).
+    fn traceWordsQueued(self: *const AssistantPacer, arrived: usize) void {
+        if (!debug_trace.isScopeEnabled("pacer")) return;
+        for (0..arrived) |index| {
+            debug_trace.logf("pacer", "slot_queued backlog={d}", .{self.prev_word_backlog + index + 1});
+        }
     }
 
     fn stampUnstampedTailSlots(self: *AssistantPacer, now_ns: i128) void {
@@ -980,6 +1056,12 @@ pub const AssistantPacer = struct {
             .{ self.tail_slots.items.len, last.id },
         );
         self.tail_slots.clearRetainingCapacity();
+        self.tail_words_shown = 0;
+    }
+
+    /// The screen cleared the live tail, so none of its words show.
+    pub fn tailCleared(self: *AssistantPacer) void {
+        self.tail_words_shown = 0;
     }
 
     fn tailAt(self: *const AssistantPacer, index: usize) TailSlot {
@@ -1146,6 +1228,7 @@ pub const AssistantPacer = struct {
 
         const rate_for_reveal = self.currentWindowRate(now_ns);
         try self.recordRateSample(alloc, now_ns, arrived);
+        if (tail_count == 0) self.traceWordsQueued(arrived);
 
         if (self.pending.items.len == 0 and tail_count == 0) {
             self.prev_word_backlog = 0;
@@ -1211,7 +1294,7 @@ pub const AssistantPacer = struct {
             if (due_count > 0) {
                 const due_slot = self.tailAt(due_count - 1);
                 self.popOldestTails(due_count);
-                try reportDueTailSlot(due_slot, cb);
+                try self.showDueSlot(due_slot, cb);
             }
             if (emit_len > 0 or due_count > 0) {
                 debug_trace.logf(
@@ -1270,7 +1353,9 @@ pub const AssistantPacer = struct {
             self.tail_slots.clearRetainingCapacity();
             if (last_slot.released_target <= self.released_bytes) {
                 try reportDueTailSlot(last_slot, cb);
+                self.tail_words_shown = last_slot.chunk_words;
             } else {
+                self.tail_words_shown = 0;
                 debug_trace.logf(
                     "pacer",
                     "tail slot dropped kind=tail_slot size={d} reason=boundary_unreached tail_id={d}",
@@ -1281,6 +1366,18 @@ pub const AssistantPacer = struct {
         self.writeHeldModelCalls(alloc, cb);
         self.fireDeferredFinish(now_ns, cb);
         self.resetRevealRate();
+    }
+
+    /// Shows the due step's tail: cut while its chunk still reveals, whole at
+    /// the chunk's last step.
+    fn showDueSlot(self: *AssistantPacer, slot: TailSlot, cb: TickCallbacks) !void {
+        if (slot.cut_words) |words| {
+            if (cb.tail_cut_fn) |cut| try cut(cb.emit_ctx, slot.id, words);
+            self.tail_words_shown = words;
+            return;
+        }
+        try reportDueTailSlot(slot, cb);
+        self.tail_words_shown = slot.chunk_words;
     }
 
     fn reportDueTailSlot(tail: TailSlot, cb: TickCallbacks) !void {
@@ -1529,6 +1626,7 @@ pub const AssistantPacer = struct {
             .{ self.tail_slots.items.len, reason, last.id },
         );
         self.tail_slots.clearRetainingCapacity();
+        self.tail_words_shown = 0;
     }
 
     fn consume(self: *AssistantPacer, byte_count: usize) void {
@@ -1553,6 +1651,8 @@ const TestCapture = struct {
     calls_at_finish: usize = 0,
     tail_ids: [16]u64 = undefined,
     tail_count: usize = 0,
+    cut_count: usize = 0,
+    last_cut_words: usize = 0,
 
     fn emit(ctx: *anyopaque, text: []const u8) anyerror!void {
         const self: *TestCapture = @ptrCast(@alignCast(ctx));
@@ -1584,6 +1684,12 @@ const TestCapture = struct {
         self.tail_count += 1;
     }
 
+    fn tailCut(ctx: *anyopaque, _: u64, words: usize) anyerror!void {
+        const self: *TestCapture = @ptrCast(@alignCast(ctx));
+        self.cut_count += 1;
+        self.last_cut_words = words;
+    }
+
     fn callbacks(self: *TestCapture) TickCallbacks {
         return .{
             .emit_ctx = self,
@@ -1592,6 +1698,7 @@ const TestCapture = struct {
             .finish_fn = TestCapture.finish,
             .model_call_fn = TestCapture.modelCall,
             .tail_due_fn = TestCapture.tailDue,
+            .tail_cut_fn = TestCapture.tailCut,
         };
     }
 
@@ -1601,6 +1708,74 @@ const TestCapture = struct {
         self.emit_chunks.deinit(std.testing.allocator);
     }
 };
+
+test "one chunk's tail reveals a few words per frame, never fewer than the frame before, and ends whole" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    const CutCapture = struct {
+        shown: usize = 0,
+        frames_with_new_words: usize = 0,
+        most_new_words: usize = 0,
+        whole: bool = false,
+
+        fn emit(_: *anyopaque, _: []const u8) anyerror!void {}
+        fn finish(_: *anyopaque, _: DeferredPresentation) anyerror!FinishResult {
+            return .committed;
+        }
+        fn cut(ctx: *anyopaque, _: u64, words: usize) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try std.testing.expect(words >= self.shown);
+            if (words > self.shown) {
+                self.frames_with_new_words += 1;
+                self.most_new_words = @max(self.most_new_words, words - self.shown);
+            }
+            self.shown = words;
+        }
+        fn due(ctx: *anyopaque, _: u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.whole = true;
+        }
+    };
+    var capture = CutCapture{};
+    const cb = TickCallbacks{
+        .emit_ctx = &capture,
+        .emit_fn = CutCapture.emit,
+        .finish_ctx = &capture,
+        .finish_fn = CutCapture.finish,
+        .tail_due_fn = CutCapture.due,
+        .tail_cut_fn = CutCapture.cut,
+    };
+    const chunk_words = 24;
+    try pacer.setTailAt(alloc, 1, 0, chunk_words);
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 0, cb);
+
+    try std.testing.expect(capture.whole);
+    try std.testing.expect(capture.frames_with_new_words >= 4);
+    try std.testing.expect(capture.most_new_words <= 8);
+}
+
+test "a chunk's text shows the words the tail before it showed at once, then the rest word by word" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+
+    // The first chunk's open line shows three words.
+    try pacer.setTailAt(alloc, 1, 0, 3);
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
+    try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
+
+    // The next chunk ends that line and adds two more words to it.
+    try pacer.enqueue(alloc, "one two three four five\n");
+    try pacer.setTailAt(alloc, 2, 0, 0);
+    try std.testing.expectEqual(@as(usize, 3), pacer.tail_slots.items.len);
+    try std.testing.expectEqualStrings("one two three ", pacer.pending.items[0..@intCast(pacer.tail_slots.items[0].released_target - pacer.released_bytes)]);
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_drain_window_ns, cap.callbacks());
+    try std.testing.expectEqualStrings("one two three four five\n", cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 2), cap.tail_count);
+}
 
 fn drainPacerWithFrameTicks(
     pacer: *AssistantPacer,
@@ -1685,15 +1860,15 @@ test "a boundary waits only for a step that arrived within the reveal window" {
     try pacer.enqueue(alloc, "text with no step ");
     try std.testing.expect(pacer.boundaryWaits(now_ns));
 
-    try pacer.setTailAt(alloc, 1, now_ns - reveal_drain_window_ns);
+    try pacer.setTailAt(alloc, 1, now_ns - reveal_drain_window_ns, 1);
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
     try pacer.enqueue(alloc, "\x1b[0m\n\n");
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
     try pacer.enqueue(alloc, "text after the step ");
     try std.testing.expect(pacer.boundaryWaits(now_ns));
-    try pacer.setTailAt(alloc, 2, now_ns - reveal_drain_window_ns);
+    try pacer.setTailAt(alloc, 2, now_ns - reveal_drain_window_ns, 1);
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
-    try pacer.setTailAt(alloc, 3, now_ns - reveal_drain_window_ns + 1);
+    try pacer.setTailAt(alloc, 3, now_ns - reveal_drain_window_ns + 1, 1);
     try std.testing.expect(pacer.boundaryWaits(now_ns));
 }
 

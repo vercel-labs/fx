@@ -615,7 +615,6 @@ pub fn Bindings(comptime App: type) type {
                 .code_block = agentPushCodeBlock,
                 .thematic_rule = agentPushThematicRule,
                 .assistant_tail = agentPushAssistantTail,
-                .paced_steps = true,
             };
         }
 
@@ -1794,10 +1793,12 @@ pub fn Bindings(comptime App: type) type {
             if (events.len == 0 and !app.pacer.hasPendingText() and !app.pacer.hasTail()) {
                 assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
                 app.shell.clearAssistantTail(app.alloc);
+                app.pacer.tailCleared();
                 return;
             }
+            const words = assistant_presentation.wordCount(events);
             const id = app.shell.stageAssistantTail(std.heap.c_allocator, events);
-            try app.pacer.setTailAt(app.alloc, id, queued_ns);
+            try app.pacer.setTailAt(app.alloc, id, queued_ns, words);
         }
 
         fn workerBridgeDrainAssistantText(ctx: *anyopaque) !app_worker_runtime.AssistantTextDrainResult {
@@ -2166,7 +2167,9 @@ const FakePacer = struct {
         self.tail_id = null;
     }
 
-    pub fn setTailAt(self: *FakePacer, alloc: std.mem.Allocator, id: u64, _: i128) !void {
+    pub fn tailCleared(_: *FakePacer) void {}
+
+    pub fn setTailAt(self: *FakePacer, alloc: std.mem.Allocator, id: u64, _: i128, _: usize) !void {
         _ = alloc;
         self.tail_id = id;
     }
@@ -2746,6 +2749,28 @@ test "worker credential publication adopts secret rotation on the app owner" {
     try std.testing.expectEqualStrings("team_123", app.auth.gatewayTeam().?);
 }
 
+test "a long TUI reply queues about one text event per model chunk, not one per word" {
+    const assistant_stream = @import("../agent/runtime/assistant_stream.zig");
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    const agent = (&app).agent();
+    const deps = Bindings(FakeApp).agentRuntimeDeps(&app, agent);
+    var stream_ctx = assistant_stream.StreamChunkContext{
+        .hooks = &deps,
+        .semantic_presentation = Bindings(FakeApp).semanticPresentationSink(agent),
+        .turn_id = 1,
+    };
+    defer stream_ctx.deinit();
+    const chunk_count = 200;
+    for (0..chunk_count) |_| {
+        assistant_stream.onStreamContentChunk(&stream_ctx, "alpha beta gamma delta epsilon zeta eta theta iota kappa\n");
+    }
+    // A chunk queues its committed text and its tail; the screen splits words.
+    const max_events_per_chunk = 2;
+    const events = app.agent().worker.events.items.len;
+    try std.testing.expect(events <= max_events_per_chunk * chunk_count + 2);
+}
+
 test "agent deps forward app callbacks through core types" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
@@ -3012,13 +3037,12 @@ test "app semantic presentation sink retains payload ownership only after succes
     retained.deinit(std.heap.c_allocator);
 }
 
-test "app semantic presentation sink enables paced word steps on TUI tail sink" {
+test "app semantic presentation sink gives the TUI a tail sink" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
 
     const sink = Bindings(FakeApp).semanticPresentationSink((&app).agent());
     try std.testing.expect(sink.assistant_tail != null);
-    try std.testing.expect(sink.paced_steps);
 }
 
 test "interactive stream adapter queues byte-identical rendered spans" {

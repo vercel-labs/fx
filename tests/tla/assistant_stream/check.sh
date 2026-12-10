@@ -2,7 +2,7 @@
 # Model-check how fx shows a streamed markdown reply while it arrives
 # (StreamTail.tla), and require each config's expected verdict.
 #
-# design-a and design-paced must pass every invariant and property. current-lag,
+# design-a, design-paced, and design-chunked must pass every invariant and property. current-lag,
 # current-paced, current-gate, current-repair, design-b, and each mutant must each
 # break the invariant it names. The simulate-*.cfg configs run random traces; SIM_RUNS
 # sets how many (default 20000).
@@ -22,6 +22,7 @@ StreamTail current-gate SmoothReveal
 StreamTail design-a -
 StreamTail current-repair NoUnfinalCell
 StreamTail design-paced -
+StreamTail design-chunked -
 StreamTail design-b CommittedIsPrefixOfFinal
 StreamTail mutant-no-repair NoUnfinalMark
 StreamTail mutant-tail-history HistoryOnlyCommitted
@@ -32,7 +33,9 @@ StreamTail mutant-finish-ignores-tail NoLossAtFinish
 StreamTail mutant-boundary-flush BoundaryAfterQueue
 StreamTail mutant-reject-commits NoRejectedCommit
 StreamTail mutant-no-age-cap BoundedStall
+StreamTail mutant-cut-replays RevealNeverShrinks
 StreamTail simulate-ideal simulate $sim
 StreamTail simulate-nonideal simulate $sim
 StreamTail simulate-paced simulate $sim
+StreamTail simulate-chunked simulate $sim
 EOF
