@@ -11221,7 +11221,6 @@ fn screenRowsForTest(alloc: std.mem.Allocator, app: *App) ![]u8 {
 
 fn flushFrameForTest(app: *App) !void {
     app.shell.render_requests.request(.footer);
-    app.shell.render_requests.consecutive_input_pending_aborts = @import("ui/render_request.zig").max_consecutive_input_pending_aborts;
     try app.flushRequestedFrame();
 }
 
@@ -11230,8 +11229,15 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
+    // An idle stdin of the test's own, as `CoordinatorTestApp` has: the
+    // frame's input check reads it as fx does, whatever the test process's
+    // own stdin holds (FXC-3654).
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
     const rows = 14;
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = .{
+    var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = idle_stdin[0] }, .shell = .{ .stdout_file = sink, .layout = .{
         .cols = 80,
         .rows = rows,
         .content_bottom = rows - 4,
