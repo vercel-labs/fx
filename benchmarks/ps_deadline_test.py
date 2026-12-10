@@ -77,113 +77,138 @@ TEMPLATE_STOP = re.compile(r"\\[\s\S]?|`|\$\{")
 NOT_NEWLINE = re.compile(r"[^\n]")
 
 
-def masks(text: str) -> tuple[str, str]:
-    """`text` with each // and /* */ comment turned to spaces, and the same
-    with the text inside each quoted string, template string and regex
-    literal also turned to spaces; the quotes stay, and so does the code in a
-    template's `${ }`. Newlines stay, so both line up with `text`. One pass
-    gives both, and it jumps from one place that matters to the next
-    (CODE_STOP), so plain code is not read one character at a time."""
-    size = len(text)
-    code_parts: list[str] = []
-    bare_parts: list[str] = []
+class _Lexer:
+    """The one reader of JavaScript text here: comments, quoted strings,
+    template strings with their `${ }` code, and regex literals. It builds
+    both masks (see masks) and notes where the text of each string ends
+    (`ends`), so the shell check reads a command string by the same rules.
+    It jumps from one place that matters to the next (CODE_STOP), so plain
+    code is not read one character at a time."""
 
-    def keep(start: int, end: int) -> None:
-        part = text[start:end]
-        code_parts.append(part)
-        bare_parts.append(part)
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.size = len(text)
+        self.code_parts: list[str] = []
+        self.bare_parts: list[str] = []
+        # For the quote or backtick that opens a string at i, ends[i] is the
+        # index where its text ends: its closing quote or backtick, or where
+        # a string that is not closed stops.
+        self.ends: dict[int, int] = {}
 
-    def comment(start: int, end: int) -> None:
-        blank = NOT_NEWLINE.sub(" ", text[start:end])
-        code_parts.append(blank)
-        bare_parts.append(blank)
+    def keep(self, start: int, end: int) -> None:
+        part = self.text[start:end]
+        self.code_parts.append(part)
+        self.bare_parts.append(part)
 
-    def literal(start: int, end: int) -> None:
-        part = text[start:end]
-        code_parts.append(part)
-        bare_parts.append(NOT_NEWLINE.sub(" ", part))
+    def comment(self, start: int, end: int) -> None:
+        blank = NOT_NEWLINE.sub(" ", self.text[start:end])
+        self.code_parts.append(blank)
+        self.bare_parts.append(blank)
 
-    def code(index: int, nested: bool) -> int:
-        # Reads code from `index`; inside a template's `${`, up to its `}`.
+    def literal(self, start: int, end: int) -> None:
+        part = self.text[start:end]
+        self.code_parts.append(part)
+        self.bare_parts.append(NOT_NEWLINE.sub(" ", part))
+
+    def string(self, at: int) -> int:
+        """Reads the string whose quote is at `at`; returns the index after it."""
+        if self.text[at] == "`":
+            return self.template(at)
+        end = STRING_BODY[self.text[at]].match(self.text, at + 1).end()
+        self.keep(at, at + 1)
+        self.literal(at + 1, end)
+        self.keep(end, end + 1)
+        self.ends[at] = end
+        return end + 1
+
+    def code(self, index: int, nested: bool) -> int:
+        """Reads code from `index`; inside a template's `${`, up to its `}`."""
+        text, size = self.text, self.size
         stops = NESTED_CODE_STOP if nested else CODE_STOP
         depth = 0
         last = ""
         while True:
             stop = stops.search(text, index)
             if stop is None:
-                keep(index, size)
+                self.keep(index, size)
                 return size
             at, token = stop.start(), stop.group()
             plain = text[index:at].rstrip()
             if plain:
                 last = plain[-1]
-            keep(index, at)
+            self.keep(index, at)
             if token == "//":
                 end = text.find("\n", at)
                 end = size if end < 0 else end
-                comment(at, end)
+                self.comment(at, end)
                 index = end
             elif token == "/*":
                 end = text.find("*/", at + 2)
                 end = size if end < 0 else end + 2
-                comment(at, end)
+                self.comment(at, end)
                 index = end
-            elif token in "'\"":
-                end = STRING_BODY[token].match(text, at + 1).end()
-                keep(at, at + 1)
-                literal(at + 1, end)
-                keep(end, end + 1)
-                index = end + 1
-                last = token
-            elif token == "`":
-                keep(at, at + 1)
-                index = template(at + 1)
+            elif token in "'\"`":
+                index = self.string(at)
                 last = token
             elif token == "/":
-                keep(at, at + 1)
+                self.keep(at, at + 1)
                 if last == "" or last in REGEX_BEFORE:
                     end = REGEX_BODY.match(text, at + 1).end()
-                    literal(at + 1, end)
-                    keep(end, end + 1)
+                    self.literal(at + 1, end)
+                    self.keep(end, end + 1)
                     index = end + 1
                 else:
                     index = at + 1
                 last = "/"
             elif token == "{":
-                keep(at, at + 1)
+                self.keep(at, at + 1)
                 depth += 1
                 last = token
                 index = at + 1
             else:
-                keep(at, at + 1)
+                self.keep(at, at + 1)
                 if depth == 0:
                     return at + 1
                 depth -= 1
                 last = token
                 index = at + 1
 
-    def template(index: int) -> int:
-        start = index
+    def template(self, at: int) -> int:
+        """Reads the template whose backtick is at `at`, with the code of
+        each `${ }` in it; returns the index after it."""
+        text = self.text
+        self.keep(at, at + 1)
+        index = start = at + 1
         while True:
             stop = TEMPLATE_STOP.search(text, index)
             if stop is None:
-                literal(start, size)
-                return size
-            at, token = stop.start(), stop.group()
+                self.literal(start, self.size)
+                self.ends[at] = self.size
+                return self.size
+            where, token = stop.start(), stop.group()
             if token == "`":
-                literal(start, at)
-                keep(at, at + 1)
-                return at + 1
+                self.literal(start, where)
+                self.keep(where, where + 1)
+                self.ends[at] = where
+                return where + 1
             if token == "${":
-                literal(start, at)
-                keep(at, at + 2)
-                index = code(at + 2, True)
+                self.literal(start, where)
+                self.keep(where, where + 2)
+                index = self.code(where + 2, True)
                 start = index
             else:
                 index = stop.end()
 
-    code(0, False)
-    return "".join(code_parts), "".join(bare_parts)
+
+def masks(text: str) -> tuple[str, str, dict[int, int]]:
+    """`text` with each // and /* */ comment turned to spaces, and the same
+    with the text inside each quoted string, template string and regex
+    literal also turned to spaces; the quotes stay, and so does the code in a
+    template's `${ }`. Newlines stay, so both line up with `text`. Also the
+    end of each string's text, by the index of its opening quote (_Lexer)."""
+    lexer = _Lexer(text)
+    lexer.code(0, False)
+    return "".join(lexer.code_parts), "".join(lexer.bare_parts), lexer.ends
 
 
 def call_text(code: str, start: int) -> str:
@@ -256,16 +281,22 @@ def unwrapped(value: str) -> str:
             return value[low:high]
 
 
+# Optional chaining, `a?.b` or `f?.()`: a `?.` that a digit does not follow,
+# since `a ? .5 : 0` is a choice.
+OPTIONAL_CHAIN = re.compile(r"\?\.(?!\d)")
+
+
 def has_top_level_choice(value: str) -> bool:
     """Whether `value` holds `||`, `??`, `&&` or `?` outside parentheses:
-    then `void 0 || 500` is `500`, not `void`'s undefined."""
+    then `void 0 || 500` is `500`, not `void`'s undefined. The `?.` of
+    optional chaining is no choice: `void opts?.timeout` is undefined."""
     depth = 0
     for index, char in enumerate(value):
         if char in "([{":
             depth += 1
         elif char in ")]}":
             depth -= 1
-        elif depth == 0 and (char == "?" or value.startswith(("||", "&&"), index)):
+        elif depth == 0 and (value.startswith(("||", "&&", "??"), index) or (char == "?" and not OPTIONAL_CHAIN.match(value, index))):
             return True
     return False
 
@@ -296,46 +327,17 @@ def has_deadline(call: str) -> bool:
     return any(not gives_no_deadline(value) for value in timeout_values(call))
 
 
-def string_end(text: str, start: int) -> int:
-    """The index just after the string that opens at `text[start]`. In a
-    template, each `${...}` is read through its matching `}`, with any
-    string or template inside it, so a nested backtick does not end it. A
-    string that the text ends in, also after a final backslash, ends at the
-    end of the text."""
-    quote = text[start]
-    index = start + 1
-    while index < len(text):
-        char = text[index]
-        if char == "\\":
-            index += 2
-        elif char == quote:
-            return index + 1
-        elif char == "\n" and quote != "`":
-            return index
-        elif quote == "`" and text.startswith("${", index):
-            index += 2
-            depth = 1
-            while index < len(text) and depth:
-                inner = text[index]
-                if inner in "\"'`":
-                    index = string_end(text, index)
-                    continue
-                if inner == "{":
-                    depth += 1
-                elif inner == "}":
-                    depth -= 1
-                index += 1
-        else:
-            index += 1
-    return min(index, len(text))
-
-
-def shell_command(text: str, start: int) -> str:
-    """The text of the string that opens at `text[start]`, with the text of
-    any `${...}` in a template."""
-    end = string_end(text, start)
-    closed = end > start + 1 and text[end - 1] == text[start]
-    return text[start + 1 : end - 1 if closed else end]
+def shell_command(text: str, start: int, ends: dict[int, int]) -> str:
+    """The text of the string that opens at `text[start]`, with the code of
+    any `${...}` in a template, up to where `ends` (masks) says it ends. A
+    quote that masks read as text, such as one in another string, is read
+    from there by the same lexer."""
+    end = ends.get(start)
+    if end is None:
+        lexer = _Lexer(text)
+        lexer.string(start)
+        end = lexer.ends[start]
+    return text[start + 1 : end]
 
 
 # How far before its "Sync(" each call name starts: Bun.spawnSync,
@@ -368,10 +370,10 @@ def ps_calls_without_a_deadline(text: str) -> list[str]:
     # holds no call, and it is not masked.
     if not any(name in text for name in CALL_NAMES):
         return []
-    code, bare = masks(text)
+    code, bare, ends = masks(text)
     starts = [match.start() for match in matches_at_calls(CALL_START, code)]
     for match in matches_at_calls(SHELL_START, code):
-        if SHELL_TOOL.search(shell_command(code, match.end())):
+        if SHELL_TOOL.search(shell_command(code, match.end(), ends)):
             starts.append(match.start())
     missing = []
     for start in sorted(set(starts)):
@@ -515,6 +517,35 @@ class PsDeadlineTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual([], ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n'))
 
+    def test_optional_chaining_after_void_is_no_choice(self) -> None:
+        # The deep review of #5181, BLOCKING 3: the `?` of `?.` was read as a
+        # choice, so `void opts?.timeout` passed as a deadline. Node and Bun
+        # run each of the first four with none, and each of the last three
+        # with a deadline of 500 ms.
+        for value in ("void opts?.timeout", "void fn?.()", "void opts?.a?.b", "void (opts?.timeout ?? 500)"):
+            with self.subTest(value=value):
+                self.assertEqual(1, len(ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n')))
+        for value in ("void x ?.5 : 500", "void x ? .5 : 500", "void opts?.timeout ?? 500"):
+            with self.subTest(value=value):
+                self.assertEqual([], ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n'))
+
+    def test_a_regex_in_a_shell_template_does_not_end_it(self) -> None:
+        # The deep review of #5181, BLOCKING 4: the shell check read the
+        # template with a second reader that knew no regex literals, so the
+        # `}` of /}/ ended the `${`, and the backtick after it the template.
+        # It now reads where masks() says each string ends.
+        for text in (
+            'spawnSync("sh", ["-c", `echo ${x.replace(/}/g, `a`)} | lsof -ti tcp:80`]);',
+            'spawnSync("sh", ["-c", `echo ${x.match(/`/)} | ps -p 1`]);',
+            'execSync(`echo ${a.split(/["\']/).join(`-`)} && pgrep -f fx`);',
+            'spawnSync("sh", ["-c", `echo ${/* } ` */ x} | lsof -ti tcp:80`]);',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(1, len(ps_calls_without_a_deadline(text + "\n")))
+        self.assertEqual([], ps_calls_without_a_deadline('spawnSync("sh", ["-c", `echo ${x.replace(/}/g, `a`)} | lsof -ti tcp:80`], { timeout: 10_000 });\n'))
+        # A regex in the template after the tool does not hide it either.
+        self.assertEqual(1, len(ps_calls_without_a_deadline('execSync(`ps -p ${pid.replace(/`/g, "")}`);\n')))
+
     def test_a_value_that_is_no_number_never_ends_the_scan(self) -> None:
         # The deep review of #5163: NUMBER took a radix prefix with only
         # underscores, so int("0x", 0) raised ValueError and ended the scan.
@@ -534,7 +565,7 @@ class PsDeadlineTests(unittest.TestCase):
 
     def test_file_text_never_ends_the_scan(self) -> None:
         # The #5309 gate: a string that the file ends in, after a final
-        # backslash, made string_end step past the end, and shell_command
+        # backslash, made the old string_end step past the end, and shell_command
         # raised IndexError.
         for text in ('spawnSync("sh","-c","\\', 'execSync(`\\', 'spawnSync("sh", ["-c", `${"\\', "execSync('\\", 'spawnSync("sh","-c",`a ${`b\\'):
             with self.subTest(text=text):
