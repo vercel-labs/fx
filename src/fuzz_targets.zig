@@ -139,6 +139,7 @@ test {
     _ = @import("ui/render_engine/transcript_blocks.zig");
     _ = @import("ui/resize_tests.zig");
     _ = @import("ui/terminal/clipboard_protocol.zig");
+    _ = @import("ui/terminal/owed_replies.zig");
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
     _ = @import("ui/transcript/tool_group_projection.zig");
