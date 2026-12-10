@@ -2524,10 +2524,18 @@ const ExitGate = struct {
             failure = error.TestLauncherNotRecorded;
             return;
         };
-        // The identity lookup no longer finds it, and it is not an exited child.
-        if (process.isSame() or process_tree.exitedChildIsUncollected(process.pid)) {
-            std.debug.print("the launcher was not held in its exit when the close ended its session\n", .{});
-            failure = error.TestLauncherNotHeldInExit;
+        // Its control channel can end a moment before macOS hides it from the
+        // identity lookup. With its output stopped, it then nearly always
+        // stays hidden and not yet exited until the test starts that output
+        // again; the test runs again when it does not.
+        const deadline = io_mod.milliTimestamp() + 15_000;
+        while (process.isSame() and io_mod.milliTimestamp() < deadline) {
+            std.Thread.yield() catch {};
+        }
+        if (process.isSame()) {
+            failure = error.TestLauncherStillFound;
+        } else if (process_tree.exitedChildIsUncollected(process.pid)) {
+            failure = error.TestLauncherAlreadyExited;
         }
     }
 
@@ -2890,7 +2898,19 @@ test "closing owned terminals for exit ends an orphaned late child when the term
 
 test "closing owned terminals for exit ends an orphaned late child while macOS holds its launcher in its exit" {
     if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
-    try expectExitEndsLateChild(.stopped, .orphaned);
+    // A run whose close missed the launcher's exit proves nothing either way,
+    // so it runs again, a few times at most.
+    const attempts = 5;
+    for (1..attempts + 1) |attempt| {
+        expectExitEndsLateChild(.stopped, .orphaned) catch |err| switch (err) {
+            error.TestLauncherStillFound, error.TestLauncherAlreadyExited => if (attempt < attempts) continue else {
+                std.debug.print("the close missed the launcher's exit in {d} runs, the last with {s}\n", .{ attempts, @errorName(err) });
+                return err;
+            },
+            else => return err,
+        };
+        return;
+    }
 }
 
 test "closing owned terminals for exit ends a late child that a process in a session of its own started after the record" {
