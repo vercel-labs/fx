@@ -1129,6 +1129,11 @@ const ColumnTestApp = struct {
         arrived_teams: ?anyerror!login_flow.TeamSelection = null,
         /// How often Enter on oauth got each `TeamOutcome`.
         team_outcomes_seen: [@typeInfo(TeamOutcome).@"enum".field_names.len]usize = @splat(0),
+        /// What the auth runtime answers when the person picks the Google plan (`FakeAuthRuntime`).
+        plan_answer: PlanAnswer = .switched,
+        /// How often the Google plan got each `PlanAnswer`, and how often a Google sign-in began.
+        plan_answers_seen: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0),
+        google_sign_ins: usize = 0,
         /// The choices handed to the auth runtime: switches, sign-ins, picks.
         handoffs: usize = 0,
 
@@ -1218,6 +1223,11 @@ const ColumnTestApp = struct {
 /// handles each answer. `loading` answers later, through `takeTeamList`.
 const TeamOutcome = enum { ready, loading, needs_sign_in, blocked, unavailable };
 
+/// How the auth runtime answers the Google plan (`applySourceChoice`): it
+/// switched, it refused while work runs (`busy`), the plan can't be used
+/// now, or there is no saved plan (`error.GoogleSignInRequired`).
+const PlanAnswer = enum { switched, busy, unavailable, sign_in_required };
+
 /// One team the fake Vercel login lists. Caller owns the result.
 fn fakeTeamsForTest(alloc: std.mem.Allocator) !login_flow.TeamSelection {
     var selection: login_flow.TeamSelection = .{};
@@ -1247,13 +1257,21 @@ const FakeAuthRuntime = struct {
     /// The same three answers as the real `applySourceChoice`.
     pub const SourceChoice = enum { switched, busy, unavailable };
 
-    pub fn applySourceChoice(app: *ColumnTestApp, _: *Agent, _: credentials.Source) error{ GoogleSignInRequired, OutOfMemory }!SourceChoice {
+    pub fn applySourceChoice(app: *ColumnTestApp, _: *Agent, source: credentials.Source) error{ GoogleSignInRequired, OutOfMemory }!SourceChoice {
         app.auth.handoffs += 1;
-        return .switched;
+        if (source != .google_subscription) return .switched;
+        app.auth.plan_answers_seen[@backingInt(app.auth.plan_answer)] += 1;
+        return switch (app.auth.plan_answer) {
+            .switched => .switched,
+            .busy => .busy,
+            .unavailable => .unavailable,
+            .sign_in_required => error.GoogleSignInRequired,
+        };
     }
 
     pub fn beginGoogleSignInForProviderPicker(app: *ColumnTestApp, _: *Agent) !void {
         app.auth.handoffs += 1;
+        app.auth.google_sign_ins += 1;
     }
 
     pub fn beginSignInForProviderPicker(app: *ColumnTestApp, _: *Agent) !void {
@@ -2061,13 +2079,16 @@ fn applyRandomPickerKeyForTest(app: *ColumnTestApp, random: std.Random) !void {
     const Key = enum { enter, right, left, tab, space, up, down, escape };
     switch (random.enumValue(Key)) {
         .enter => {
-            // Enter on oauth gets one of the answers the team list gives.
+            // Enter on oauth gets one of the answers the team list gives, and
+            // Enter on the Google plan one of the answers the plan gives.
             app.auth.team_outcome = random.enumValue(TeamOutcome);
+            app.auth.plan_answer = random.enumValue(PlanAnswer);
             if (rt.hasQuery(app) and try rt.submit(app)) return;
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
         },
         .right => {
             app.auth.team_outcome = random.enumValue(TeamOutcome);
+            app.auth.plan_answer = random.enumValue(PlanAnswer);
             if (editor.cursor == editor.input.items.len and rt.hasQuery(app) and try rt.submit(app)) return;
             _ = editor.setCursor(@min(editor.cursor + 1, editor.input.items.len));
         },
@@ -2078,6 +2099,7 @@ fn applyRandomPickerKeyForTest(app: *ColumnTestApp, random: std.Random) !void {
         .tab => if (rt.hasQuery(app)) try rt.autocomplete(app),
         .space => {
             app.auth.team_outcome = random.enumValue(TeamOutcome);
+            app.auth.plan_answer = random.enumValue(PlanAnswer);
             if (rt.hasQuery(app) and try rt.advanceOnSpace(app)) return;
             try app.input_runtime.insertionState().insertSlice(app.alloc, " ");
         },
@@ -2182,11 +2204,12 @@ test "a /provider column follows its text whatever edits and picker keys made it
     const rt = Runtime(ColumnTestApp);
     const pieces = [_][]const u8{ "/provider ", "/login ", "/prov", "vercel", "verc", "VERCEL", "google", "codex", "oauth", "oaut", "api-key", "plan", "new", " ", "  ", "x" };
     // Texts a walk starts from, as typed or pasted, so it reaches the later
-    // columns often.
-    const starts = [_][]const u8{ "/provider ", "/provider vercel ", "/provider vercel oauth", "/provider vercel api-key", "/provider vercel api-key ", "/login google " };
+    // columns often. The walk count grows with the start texts, so each one
+    // keeps about as many walks as before.
+    const starts = [_][]const u8{ "/provider ", "/provider vercel ", "/provider vercel oauth", "/provider vercel api-key", "/provider vercel api-key ", "/login google ", "/provider google ", "/provider google plan" };
     var prng = std.Random.DefaultPrng.init(0x7072_6f76_6964_6572);
     const random = prng.random();
-    const sequence_count = 2000;
+    const sequence_count = 2700;
     const max_steps = 32;
     const stage_count = @typeInfo(ProviderPickerStage).@"enum".field_names.len;
     // How often an edit followed a picker key into each column, so the walk
@@ -2203,11 +2226,20 @@ test "a /provider column follows its text whatever edits and picker keys made it
     // loaded for, and on the method column of another provider.
     var teams_on_their_provider: usize = 0;
     var teams_on_another_provider: usize = 0;
+    // How often the Google plan got each answer, the Google sign-ins that
+    // began, and those that began on a `busy` answer: a refusal while work
+    // runs opens no sign-in, since one would change the credential just as
+    // the choice would (#5068).
+    var plan_answers_seen: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0);
+    var google_sign_ins: usize = 0;
+    var sign_ins_on_busy: usize = 0;
     for (0..sequence_count) |_| {
         var edited = ColumnTestApp.init(alloc);
         defer edited.deinit();
         edited.auth.key_entry_active = false;
         edited.auth.available = randomDetectedKeysForTest(random);
+        // Half the walks have a saved Google plan to pick; the rest sign in.
+        if (random.boolean()) edited.auth.available.insert(.google_subscription);
         // The provider whose oauth Enter started the team list that loads.
         var teams_loading_for: ?model_provider.ProviderId = null;
         // Half the walks start after Enter on oauth began a team list, so the
@@ -2227,8 +2259,13 @@ test "a /provider column follows its text whatever edits and picker keys made it
             defer alloc.free(text_before);
             const handoffs_before = edited.auth.handoffs;
             const loads_before = edited.auth.team_outcomes_seen[@backingInt(TeamOutcome.loading)];
+            const busy_before = edited.auth.plan_answers_seen[@backingInt(PlanAnswer.busy)];
+            const sign_ins_before = edited.auth.google_sign_ins;
             const step = try applyRandomStepForTest(&edited, random, &pieces);
             walk_steps[@backingInt(step)] += 1;
+            if (edited.auth.plan_answers_seen[@backingInt(PlanAnswer.busy)] > busy_before) {
+                sign_ins_on_busy += edited.auth.google_sign_ins - sign_ins_before;
+            }
             switch (step) {
                 .picker_key => {
                     after_picker_key = true;
@@ -2267,6 +2304,8 @@ test "a /provider column follows its text whatever edits and picker keys made it
             };
         }
         for (edited.auth.team_outcomes_seen, 0..) |count, outcome| team_outcomes_seen[outcome] += count;
+        for (edited.auth.plan_answers_seen, 0..) |count, answer| plan_answers_seen[answer] += count;
+        google_sign_ins += edited.auth.google_sign_ins;
         handoffs += edited.auth.handoffs;
     }
     // An edit reaches the key column only while its key saves: the open
@@ -2288,4 +2327,11 @@ test "a /provider column follows its text whatever edits and picker keys made it
     try std.testing.expect(handoffs > 0);
     try std.testing.expect(teams_on_their_provider > 0);
     try std.testing.expect(teams_on_another_provider > 0);
+    for (plan_answers_seen, 0..) |count, answer| {
+        if (count == 0) std.debug.print("no pick of the Google plan got {t}\n", .{@as(PlanAnswer, @fromBackingInt(@intCast(answer)))});
+        try std.testing.expect(count > 0);
+    }
+    try std.testing.expect(google_sign_ins > 0);
+    if (sign_ins_on_busy > 0) std.debug.print("{d} Google sign-ins began on a busy answer, of {d} busy answers\n", .{ sign_ins_on_busy, plan_answers_seen[@backingInt(PlanAnswer.busy)] });
+    try std.testing.expectEqual(@as(usize, 0), sign_ins_on_busy);
 }
