@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { readPermissionsPanel } from "./info-panel";
 import { logLines, rootSessionIds, savedSession } from "./saved-sessions";
-import { type TraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { runTrace } from "./trace-report";
 import {
   fakeGatewayFinalText,
   fakeGatewayHeldDecision,
@@ -192,14 +192,6 @@ function startGateway(
   return gateway;
 }
 
-// Runs /trace in a TUI session whose clipboard always fails, so the trace is
-// saved under TMPDIR, and returns that trace.
-async function runTrace(session: TmuxSession, tmp: string): Promise<TraceReport> {
-  const before = new Set(traceReportNames(tmp));
-  await session.sendText("/trace");
-  await waitForEither(session, ["Clipboard copy failed", "Trace saved at"], TIMEOUT);
-  return waitForNewTraceReport(tmp, before);
-}
 
 // A failing clipboard for /trace, first on PATH.
 function failingClipboardPath(root: IsolatedRoot): string {
