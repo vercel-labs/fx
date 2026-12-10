@@ -210,6 +210,87 @@ pub fn execApplyArgv(
     });
 }
 
+/// Builds `vercel --cwd <vercel_dir> sandbox exec <box_name> -- sh <helper_path> apply-plain ...`.
+pub fn execApplyPlainArgv(
+    arena: Allocator,
+    vercel_dir: []const u8,
+    box_name: []const u8,
+    helper_path: []const u8,
+    nonce: []const u8,
+    top: []const u8,
+    digest: []const u8,
+    base_digest: []const u8,
+    payload_remote: []const u8,
+    force: bool,
+) Allocator.Error![]const []const u8 {
+    return arena.dupe([]const u8, &.{
+        vercel_bin,
+        "--cwd",
+        vercel_dir,
+        "sandbox",
+        "exec",
+        box_name,
+        "--",
+        "sh",
+        helper_path,
+        "apply-plain",
+        nonce,
+        top,
+        digest,
+        base_digest,
+        payload_remote,
+        if (force) "1" else "0",
+    });
+}
+
+pub const ExecRunPlainParams = struct {
+    vercel_dir: []const u8,
+    box_name: []const u8,
+    env_names: []const []const u8,
+    helper_path: []const u8,
+    nonce: []const u8,
+    expected_gen: u64 = 0,
+    top: []const u8,
+    remote_cwd: []const u8,
+    want_digest: []const u8 = "-",
+    command: []const u8,
+};
+
+/// Builds `vercel --cwd <vercel_dir> sandbox exec [--env NAME]... <box_name> -- setsid sh <helper_path> run-plain ...`.
+pub fn execRunPlainArgv(
+    arena: Allocator,
+    params: ExecRunPlainParams,
+) Allocator.Error![]const []const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        vercel_bin,
+        "--cwd",
+        params.vercel_dir,
+        "sandbox",
+        "exec",
+    });
+    for (params.env_names) |name| {
+        if (!isValidEnvName(name)) continue;
+        if (io_mod.getenv(name) == null) continue;
+        try argv.appendSlice(arena, &.{ "--env", name });
+    }
+    try argv.appendSlice(arena, &.{
+        params.box_name,
+        "--",
+        "setsid",
+        "sh",
+        params.helper_path,
+        "run-plain",
+        params.nonce,
+        try arena.print("{d}", .{params.expected_gen}),
+        params.top,
+        params.remote_cwd,
+        params.want_digest,
+        params.command,
+    });
+    return argv.toOwnedSlice(arena);
+}
+
 /// Builds `vercel --cwd <vercel_dir> sandbox exec <box_name> -- sh <helper_path> patch <nonce> <top>`.
 pub fn execPatchArgv(
     arena: Allocator,

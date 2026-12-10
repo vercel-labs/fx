@@ -389,7 +389,45 @@ pub fn buildCopyCommit(arena: Allocator, wt: WorktreeInfo) Allocator.Error!?[]co
     return oid;
 }
 
-/// Reads `remote.origin.url` if configured (returns `""` if none).
+/// Strips embedded credentials (`userinfo@`) from a git remote URL so host
+/// tokens or passwords never cross into the sandbox (`vercel-labs/fx/77`).
+/// Returned slice lives in `arena`.
+pub fn stripOriginCredentials(arena: Allocator, raw_url: []const u8) Allocator.Error![]const u8 {
+    const trimmed = std.mem.trim(u8, raw_url, " \t\r\n");
+    if (trimmed.len == 0) return "";
+    if (std.mem.find(u8, trimmed, "://")) |scheme_end| {
+        const auth_start = scheme_end + 3;
+        const rest_after_scheme = trimmed[auth_start..];
+        var auth_len = rest_after_scheme.len;
+        for (rest_after_scheme, 0..) |c, i| {
+            if (c == '/' or c == '?' or c == '#') {
+                auth_len = i;
+                break;
+            }
+        }
+        const authority = rest_after_scheme[0..auth_len];
+        if (std.mem.findScalarLast(u8, authority, '@')) |at_idx| {
+            const host_part = authority[at_idx + 1 ..];
+            if (host_part.len == 0) return "";
+            const tail = rest_after_scheme[auth_len..];
+            return try arena.print("{s}{s}{s}", .{ trimmed[0..auth_start], host_part, tail });
+        }
+        return try arena.dupe(u8, trimmed);
+    }
+    // SCP-like syntax (`user:pass@host:path`): drop any embedded password before `@`.
+    if (std.mem.findScalar(u8, trimmed, '@')) |at_idx| {
+        const userinfo = trimmed[0..at_idx];
+        const after_at = trimmed[at_idx + 1 ..];
+        if (std.mem.findScalar(u8, userinfo, ':')) |colon_idx| {
+            if (after_at.len == 0) return "";
+            return try arena.print("{s}@{s}", .{ userinfo[0..colon_idx], after_at });
+        }
+    }
+    return try arena.dupe(u8, trimmed);
+}
+
+/// Reads `remote.origin.url` if configured (returns `""` if none), with any
+/// embedded credentials stripped (`vercel-labs/fx/77`).
 pub fn readOriginUrl(arena: Allocator, wt: WorktreeInfo) Allocator.Error![]const u8 {
     const limits: safe_git.Limits = .{ .timeout_ms = git_op_timeout_ms };
     const run = try safe_git.runHardened(
@@ -403,7 +441,7 @@ pub fn readOriginUrl(arena: Allocator, wt: WorktreeInfo) Allocator.Error![]const
         limits,
     );
     return switch (run.result) {
-        .ok => |s| std.mem.trim(u8, s, " \t\r\n"),
+        .ok => |s| try stripOriginCredentials(arena, s),
         .failed => "",
     };
 }
@@ -1016,4 +1054,35 @@ test "readMacExcludes refuses symlinked .git/info/exclude and ignores repo core.
     try std.testing.expect(wt_res == .ok);
     const excludes = try readMacExcludes(arena, wt_res.ok, tmp_root);
     try std.testing.expect(std.mem.find(u8, excludes, "SECRET-DO-NOT-DISCLOSE") == null);
+}
+
+test "stripOriginCredentials strips embedded HTTP/SSH userinfo and preserves clean URLs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings(
+        "https://github.com/example/repo.git",
+        try stripOriginCredentials(arena, "https://user:ghp_secret123@github.com/example/repo.git"),
+    );
+    try std.testing.expectEqualStrings(
+        "https://github.com/example/repo.git",
+        try stripOriginCredentials(arena, "https://ghp_secret123@github.com/example/repo.git"),
+    );
+    try std.testing.expectEqualStrings(
+        "ssh://github.com/example/repo.git",
+        try stripOriginCredentials(arena, "ssh://git:secret@github.com/example/repo.git"),
+    );
+    try std.testing.expectEqualStrings(
+        "git@github.com:example/repo.git",
+        try stripOriginCredentials(arena, "git@github.com:example/repo.git"),
+    );
+    try std.testing.expectEqualStrings(
+        "user@github.com:example/repo.git",
+        try stripOriginCredentials(arena, "user:secret@github.com:example/repo.git"),
+    );
+    try std.testing.expectEqualStrings(
+        "https://github.com/example/repo.git",
+        try stripOriginCredentials(arena, "https://github.com/example/repo.git\n"),
+    );
 }

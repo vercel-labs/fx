@@ -161,6 +161,7 @@ pub const StreamFilter = struct {
     dirty_total: usize = 0,
     dirty_lines: std.ArrayList([]u8) = .empty,
     saw_need_copy: bool = false,
+    saw_need_full: bool = false,
     saw_busy: bool = false,
     saw_prereq: bool = false,
     saw_changed: bool = false,
@@ -303,6 +304,10 @@ pub const StreamFilter = struct {
         }
         if (self.matchExactMarker("fxchanged:", line)) {
             self.saw_changed = true;
+            return;
+        }
+        if (self.matchExactMarker("fxneedfull:", line)) {
+            self.saw_need_full = true;
             return;
         }
         if (self.matchPayloadMarker("fxneedcopy:", line) != null) {

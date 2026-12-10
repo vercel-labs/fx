@@ -13,6 +13,7 @@ const archive = @import("archive.zig");
 const git_ops = @import("git_ops.zig");
 const link = @import("link.zig");
 const markers = @import("markers.zig");
+const plain = @import("plain.zig");
 const state = @import("state.zig");
 const vercel = @import("vercel.zig");
 
@@ -107,12 +108,32 @@ pub fn findWorktreeRoot(arena: Allocator, start: []const u8) []const u8 {
     return start;
 }
 
-/// Prints M3 when the sandbox copy holds unpulled changes.
+/// Prints M3 when a git sandbox copy holds unpulled changes.
 pub fn reportDirtyBlock(
     arena: Allocator,
     cb: IoCallbacks,
     lines: []const []const u8,
     total: usize,
+) void {
+    reportDirtyBlockWithKind(arena, cb, lines, total, false);
+}
+
+/// Prints M3 when a plain-folder sandbox copy holds conflicting sandbox edits.
+pub fn reportPlainDirtyBlock(
+    arena: Allocator,
+    cb: IoCallbacks,
+    lines: []const []const u8,
+    total: usize,
+) void {
+    reportDirtyBlockWithKind(arena, cb, lines, total, true);
+}
+
+fn reportDirtyBlockWithKind(
+    arena: Allocator,
+    cb: IoCallbacks,
+    lines: []const []const u8,
+    total: usize,
+    is_plain: bool,
 ) void {
     writeErr(cb, "fx: the sandbox copy has changes that are not on this machine, so fx did not copy over them:\n");
     const shown = @min(lines.len, markers.max_dirty_lines);
@@ -123,10 +144,53 @@ pub fn reportDirtyBlock(
     if (total > shown) {
         writeErrFmt(arena, cb, "    ... and {d} more\n", .{total - shown});
     }
-    writeErr(
-        cb,
-        "fx: see them with fx sandbox diff, take them with fx sandbox pull, or copy over them with fx sandbox run --force.\n",
-    );
+    if (is_plain) {
+        writeErr(
+            cb,
+            "fx: take them with fx sandbox pull <path>, or copy over them with fx sandbox run --force.\n",
+        );
+    } else {
+        writeErr(
+            cb,
+            "fx: see them with fx sandbox diff, take them with fx sandbox pull, or copy over them with fx sandbox run --force.\n",
+        );
+    }
+}
+
+/// Prints M11/M12 or a scan diagnostic for a failed plain-folder inspection.
+pub fn reportPlainInspectFailure(
+    arena: Allocator,
+    cb: IoCallbacks,
+    folder: []const u8,
+    res: plain.InspectPlainResult,
+) void {
+    switch (res) {
+        .ok => {},
+        .refused_root => writeErrFmt(
+            arena,
+            cb,
+            "fx: fx will not copy {f} to a sandbox; run from a project folder.\n",
+            .{text_utils.terminalSafe(folder)},
+        ),
+        .too_large => writeErrFmt(
+            arena,
+            cb,
+            "fx: {f} holds more than 200 MiB without its build folders, so fx did not copy it. Make it a git repository, or run from a smaller folder.\n",
+            .{text_utils.terminalSafe(folder)},
+        ),
+        .too_many_files => writeErrFmt(
+            arena,
+            cb,
+            "fx: {f} holds too many files for a one-way copy without git; make it a git repository, or run from a smaller folder.\n",
+            .{text_utils.terminalSafe(folder)},
+        ),
+        .scan_failed => |detail| writeErrFmt(
+            arena,
+            cb,
+            "fx: could not inspect {f}: {f}\n",
+            .{ text_utils.terminalSafe(folder), text_utils.terminalSafe(detail) },
+        ),
+    }
 }
 
 fn replaceTabsWithSpace(arena: Allocator, text: []const u8) []const u8 {
@@ -270,6 +334,7 @@ pub fn prepareFreshBox(
         .helper_sha = helper_sha,
     });
     state.forgetCopiedRecord(state_dir);
+    plain.forgetSentRecord(state_dir);
     return true;
 }
 
@@ -536,6 +601,136 @@ pub fn copyWorktree(
     return .failed;
 }
 
+/// Copies a plain (non-git) folder one way to the sandbox under the caller's
+/// exclusive lock. Streams changed files into one payload tar and invokes
+/// `helper.sh apply-plain` (2 CLI calls total; retries once with a full copy if
+/// the sandbox asks for `fxneedfull`).
+pub fn copyPlainDir(
+    alloc: Allocator,
+    arena: Allocator,
+    state_dir: *io_mod.VerifiedDir,
+    vercel_dir: []const u8,
+    box_name: []const u8,
+    remote_helper_path: []const u8,
+    snapshot: plain.PlainSnapshot,
+    force: bool,
+    cb: IoCallbacks,
+) !CopyOutcome {
+    const zio = io_mod.getIo();
+    const scratch_dir = git_ops.createPrivateTempDir(arena) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not create temporary folder for copy: {s}\n", .{@errorName(err)});
+        return .failed;
+    };
+    // Best-effort cleanup of local temp payload tar.
+    defer std.Io.Dir.cwd().deleteTree(zio, scratch_dir) catch {};
+
+    var prev_sent = try plain.readSentRecord(arena, state_dir);
+    var retried_full = false;
+
+    while (true) {
+        const plan = try plain.planCopy(arena, snapshot, prev_sent, force or retried_full);
+        const nonce_arr = state.generateNonce();
+        const nonce: []const u8 = &nonce_arr;
+        const payload_local = try std.Io.Dir.path.join(arena, &.{ scratch_dir, "plain-payload.tar" });
+        // Remove previous retry's tar if present.
+        std.Io.Dir.deleteFileAbsolute(zio, payload_local) catch {};
+
+        plain.writePlainPayloadTar(arena, snapshot.root, plan, payload_local) catch |err| {
+            writeErrFmt(arena, cb, "fx: could not pack plain copy payload: {s}\n", .{@errorName(err)});
+            return .failed;
+        };
+
+        const payload_remote = try arena.print("/tmp/fx-sandbox/in/{s}.tar", .{nonce});
+        const up_argv = try vercel.copyArgv(arena, vercel_dir, payload_local, box_name, payload_remote);
+        const up_res = vercel.runCaptured(alloc, up_argv, vercel.copy_timeout_ms) catch |err| {
+            if (err == error.FileNotFound) {
+                writeErr(
+                    cb,
+                    "fx: the Vercel CLI (vercel) is not on PATH, so the command did not run. Install it, then sign in with vercel login.\n",
+                );
+            } else {
+                writeErrFmt(arena, cb, "fx: uploading copy to sandbox failed: {s}\n", .{@errorName(err)});
+            }
+            return .failed;
+        };
+        defer alloc.free(up_res.stdout);
+        defer alloc.free(up_res.stderr);
+
+        const up_ok = switch (up_res.term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        if (!up_ok) {
+            const kind = markers.classifyCliError(up_res.stderr);
+            if (kind == .not_found_or_stopped) return .not_found_or_stopped;
+            writeErrFmt(
+                arena,
+                cb,
+                "fx: uploading copy to sandbox failed: {f}\n",
+                .{text_utils.terminalSafe(firstNonEmptyLine(up_res.stderr))},
+            );
+            return .failed;
+        }
+
+        const apply_argv = try vercel.execApplyPlainArgv(
+            arena,
+            vercel_dir,
+            box_name,
+            remote_helper_path,
+            nonce,
+            snapshot.root,
+            &snapshot.digest,
+            plan.base_digest,
+            payload_remote,
+            force,
+        );
+        const apply_res = vercel.runCaptured(alloc, apply_argv, vercel.apply_timeout_ms) catch |err| {
+            writeErrFmt(arena, cb, "fx: applying copy in sandbox failed: {s}\n", .{@errorName(err)});
+            return .failed;
+        };
+        defer alloc.free(apply_res.stdout);
+        defer alloc.free(apply_res.stderr);
+
+        var filter = markers.StreamFilter.init(nonce);
+        defer filter.deinit(alloc);
+        const discard = DiscardSink{};
+        try filter.feed(alloc, apply_res.stderr, &discard);
+        try filter.finish(alloc, &discard);
+
+        if (filter.saw_need_full and !retried_full) {
+            retried_full = true;
+            prev_sent = null;
+            plain.forgetSentRecord(state_dir);
+            continue;
+        }
+        if (filter.saw_dirty) {
+            reportPlainDirtyBlock(arena, cb, filter.dirty_lines.items, filter.dirty_total);
+            return .dirty;
+        }
+        if (filter.saw_busy) {
+            writeErr(
+                cb,
+                "fx: a command from an earlier run still runs in the sandbox, so fx did not copy over it. Wait for it, or remove the sandbox with fx sandbox remove.\n",
+            );
+            return .busy;
+        }
+        if (filter.saw_applied) {
+            try plain.writeSentRecord(alloc, state_dir, snapshot, filter.applied.generation);
+            return .{ .copied = filter.applied.generation };
+        }
+        if (filter.cli_error_kind == .not_found_or_stopped) return .not_found_or_stopped;
+        if (filter.cli_error_kind == .helper_missing) return .helper_missing;
+
+        const detail = filter.firstCliError();
+        if (detail.len > 0) {
+            writeErrFmt(arena, cb, "fx: applying copy in sandbox failed: {f}\n", .{text_utils.terminalSafe(detail)});
+        } else {
+            writeErr(cb, "fx: applying copy in sandbox failed.\n");
+        }
+        return .failed;
+    }
+}
+
 /// Shared preamble for `push`, `diff`, and `pull`: checks experimental gate,
 /// deletes `.env.local`, verifies link, loads policy, and resolves paths.
 const CommandContext = struct {
@@ -607,6 +802,14 @@ fn initCommandContext(
     const probe_dir = explicit_root orelse real_cwd;
     const git_top = try git_ops.resolveGitToplevel(arena, probe_dir);
     const real_root = git_top orelse (explicit_root orelse findWorktreeRoot(arena, real_cwd));
+
+    // Refuse system / home / /tmp roots outside git before asking for copy consent (M12).
+    if (require_copy_consent and git_top == null and !state.isGitWorktree(real_root)) {
+        if (plain.isRefusedRootResolved(arena, real_root, home, io_mod.getenv("TMPDIR"))) {
+            reportPlainInspectFailure(arena, cb, real_root, .refused_root);
+            return .{ .exit = 125 };
+        }
+    }
 
     const policy = try sandbox_policy.load(alloc, fx_home, home);
     errdefer policy.destroy();
@@ -729,27 +932,6 @@ pub fn executePush(
     };
     defer ctx.policy.destroy();
 
-    const include_specs = try ctx.policy.includeFor(arena, ctx.real_root);
-    const wt_res = try git_ops.inspectWorktree(arena, ctx.real_root, include_specs);
-    const wt = switch (wt_res) {
-        .ok => |info| blk: {
-            if (!std.mem.eql(u8, info.top, ctx.real_root)) {
-                writeErrFmt(
-                    arena,
-                    cb,
-                    "fx: resolved git worktree root ({f}) does not match consented root ({f}); refusing to push.\n",
-                    .{ text_utils.terminalSafe(info.top), text_utils.terminalSafe(ctx.real_root) },
-                );
-                return 125;
-            }
-            break :blk info;
-        },
-        else => {
-            reportGitInspectFailure(arena, cb, ctx.real_root, wt_res, null);
-            return 125;
-        },
-    };
-
     var state_dir = state.openStateDir(fx_home, &ctx.key) catch |err| {
         writeErrFmt(arena, cb, "fx: could not open sandbox state directory: {s}\n", .{@errorName(err)});
         return 125;
@@ -761,6 +943,48 @@ pub fn executePush(
         return 125;
     };
     defer lock.release();
+
+    const include_specs = try ctx.policy.includeFor(arena, ctx.real_root);
+    const wt_res = try git_ops.inspectWorktree(arena, ctx.real_root, include_specs);
+    var wt_opt: ?git_ops.WorktreeInfo = null;
+    var plain_opt: ?plain.PlainSnapshot = null;
+    switch (wt_res) {
+        .ok => |info| {
+            if (!std.mem.eql(u8, info.top, ctx.real_root)) {
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: resolved git worktree root ({f}) does not match consented root ({f}); refusing to push.\n",
+                    .{ text_utils.terminalSafe(info.top), text_utils.terminalSafe(ctx.real_root) },
+                );
+                return 125;
+            }
+            wt_opt = info;
+        },
+        .not_git => {
+            if (state.isGitWorktree(ctx.real_root)) {
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: {f} has a broken or unreadable .git entry, so fx did not fall back to a plain copy.\n",
+                    .{text_utils.terminalSafe(ctx.real_root)},
+                );
+                return 125;
+            }
+            const plain_res = try plain.inspectPlainDir(alloc, arena, ctx.real_root, home, &state_dir);
+            switch (plain_res) {
+                .ok => |snap| plain_opt = snap,
+                else => {
+                    reportPlainInspectFailure(arena, cb, ctx.real_root, plain_res);
+                    return 125;
+                },
+            }
+        },
+        else => {
+            reportGitInspectFailure(arena, cb, ctx.real_root, wt_res, null);
+            return 125;
+        },
+    }
 
     const box_name: []const u8 = &ctx.box_name;
     const helper_sha: []const u8 = &ctx.helper_sha;
@@ -783,10 +1007,17 @@ pub fn executePush(
 
     var retried = false;
     while (true) {
-        const res = try copyWorktree(alloc, arena, &state_dir, ctx.vercel_dir, box_name, ctx.remote_helper_path, home, wt, force, cb);
+        const res = if (wt_opt) |wt|
+            try copyWorktree(alloc, arena, &state_dir, ctx.vercel_dir, box_name, ctx.remote_helper_path, home, wt, force, cb)
+        else
+            try copyPlainDir(alloc, arena, &state_dir, ctx.vercel_dir, box_name, ctx.remote_helper_path, plain_opt.?, force, cb);
         switch (res) {
             .copied => {
-                writeErrFmt(arena, cb, "fx: the sandbox copy of {f} matches this machine.\n", .{text_utils.terminalSafe(wt.top)});
+                if (wt_opt) |wt| {
+                    writeErrFmt(arena, cb, "fx: the sandbox copy of {f} matches this machine.\n", .{text_utils.terminalSafe(wt.top)});
+                } else {
+                    writeErrFmt(arena, cb, "fx: copied {f} to the sandbox (one way).\n", .{text_utils.terminalSafe(plain_opt.?.root)});
+                }
                 return 0;
             },
             .dirty, .busy, .failed => return 125,

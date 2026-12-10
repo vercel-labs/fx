@@ -176,6 +176,7 @@
     {"name": "sandbox_run_markers", "module": "fx", "test": "sandbox_run_markers parses markers and classifies CLI stderr safely on fuzzed bytes", "iterations": 400000},
     {"name": "sandbox_link_json", "module": "fx", "test": "sandbox_link_json parses or rejects .vercel/project.json on fuzzed bytes", "iterations": 200000},
     {"name": "sandbox_pull_archive", "module": "fx", "test": "sandbox_pull_archive decodes or rejects pull tarballs safely on fuzzed bytes", "iterations": 200000},
+    {"name": "sandbox_plain_manifest", "module": "fx", "test": "sandbox_plain_manifest parses sent.json, plain-cache.json, and helper paths safely on fuzzed bytes", "iterations": 200000},
     {"name": "gateway_json_decode", "module": "fx", "test": "gateway JSON body decode stays bounded and round-trips gzip on fuzzed bytes", "iterations": 20000},
     {"name": "next_word_piece_end", "module": "fx", "test": "nextWordPieceEnd stays within bounds and preserves UTF-8 and ANSI escape boundaries", "iterations": 620000},
     {"name": "hook_file_parse", "module": "fx", "test": "a hook file parses into owned hooks and diagnostics for fuzzed bytes", "iterations": 500000},

@@ -148,6 +148,7 @@ test {
     _ = @import("core/sandbox/archive.zig");
     _ = @import("core/sandbox/link.zig");
     _ = @import("core/sandbox/markers.zig");
+    _ = @import("core/sandbox/plain.zig");
     _ = @import("core/input/paste_framing.zig");
     _ = @import("core/shared/base64_decode.zig");
     _ = @import("core/shared/theme.zig");
