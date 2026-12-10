@@ -1,7 +1,6 @@
 #!/bin/sh
 # Model-check the sweep of stale fx mcp call socket folders
-# (SocketSweep.tla; not built yet, see its header) with TLC and require each
-# config's expected verdict.
+# (SocketSweep.tla) with TLC and require each config's expected verdict.
 #
 # socket-sweep.cfg and socket-sweep-three.cfg are the design and must pass. socket-sweep-witness.cfg must
 # fail NeverSwept, which shows a killed fx's folder does get removed. Each
@@ -11,6 +10,8 @@
 #   no-socket-check  a live file with a free lock is taken as stale    NoLiveFolderRemoved
 #   lock-ignored     a held lock does not stop the removal             NoLiveFolderRemoved
 #   follow-foreign   another user's folder, or a link, is swept        ForeignUntouched
+#   open-blocks      the open of a FIFO live file waits forever        NeverStuck
+#   follow-live      a live file that is a link is followed            HostileUntouched
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -30,4 +31,6 @@ SocketSweep socket-sweep-witness NeverSwept
 SocketSweep socket-sweep-mutation-no-socket-check NoLiveFolderRemoved
 SocketSweep socket-sweep-mutation-lock-ignored NoLiveFolderRemoved
 SocketSweep socket-sweep-mutation-follow-foreign ForeignUntouched
+SocketSweep socket-sweep-mutation-open-blocks NeverStuck
+SocketSweep socket-sweep-mutation-follow-live HostileUntouched
 VERDICTS
