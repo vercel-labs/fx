@@ -36,7 +36,6 @@ pub const BackgroundSessionPolicy = enum {
     stop_forget,
 };
 
-/// A save-failure notice in the transcript: its entry and the save's error.
 /// The id of the session whose log holds a switch's recorded input ids, kept
 /// without an allocation, so it is known whenever the ids are: a session id
 /// has at most 255 bytes (`session_layout.validateSessionId`).
@@ -62,6 +61,7 @@ pub const SwitchInputsSession = struct {
     }
 };
 
+/// A save-failure notice in the transcript: its entry and the save's error.
 pub const WrittenSaveFailure = struct {
     entry_id: u32,
     failure: anyerror,
