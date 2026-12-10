@@ -1388,7 +1388,9 @@ Settled while removing v1 (2026-10-17):
   names the session whose folder sits directly in `v2` under its own
   name: a link in `v2` is no session folder of its own, as the store
   refuses to open one, so it is refused as not a session folder rather
-  than read as the session it points to. **Why:** every write would
+  than read as the session it points to. The path above that last part is
+  resolved on the file system, `..` and links included, as `cd` would, so
+  `<link>/..` is the link's target's parent, not the folder the text names. **Why:** every write would
   fail on such a path, and the user hears why before the turn.
   **Alternative:** fail at the first write, mid-turn.
 - **D68 Decision:** the converter's tests read copies of sessions a v1
