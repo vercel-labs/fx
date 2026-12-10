@@ -240,10 +240,11 @@ jobs:
     permissions:
       actions: read
       contents: read
+    outputs:
+      updated: ${{ steps.point-dev.outputs.updated }}
     env:
       RELEASE_SHA: ${{ needs.select.outputs.sha }}
       BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
-      FX_WEB_DEPLOY_HOOK_URL: ${{ secrets.FX_WEB_DEPLOY_HOOK_URL }}
     steps:
       # The scripts come from this workflow's commit, and the version from
       # the commit it publishes.
@@ -414,8 +415,21 @@ jobs:
           fi
           echo "updated=true" >> "$GITHUB_OUTPUT"
 
+  # The site redeploys after dev.json names the new build. It is a job of its
+  # own, so a failed deploy fails the run and shows as this job, not as a
+  # failed publish, and it does not hold the publish queue.
+  deploy-web:
+    name: Deploy fx-web
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.outputs.updated == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      FX_WEB_DEPLOY_HOOK_URL: ${{ secrets.FX_WEB_DEPLOY_HOOK_URL }}
+    steps:
       - name: Deploy fx-web
-        if: steps.point-dev.outputs.updated == 'true' && env.FX_WEB_DEPLOY_HOOK_URL != ''
+        if: env.FX_WEB_DEPLOY_HOOK_URL != ''
         run: |
           curl --fail --silent --show-error \
             --retry 3 --retry-all-errors --max-time 30 \
