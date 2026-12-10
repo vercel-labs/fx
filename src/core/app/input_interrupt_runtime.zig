@@ -137,9 +137,6 @@ pub fn InterruptRuntime(comptime App: type) type {
             } else false;
             const tool_active = activeToolStatusCount(app) > 0;
             const question = cancelQuestion(app);
-            // Before the cancel, so the turn's saved end keeps what this
-            // line asks and a resume shows the same line.
-            if (comptime @hasDecl(@TypeOf(agent.worker), "noteCancelQuestion")) agent.worker.noteCancelQuestion(agent.worker.activeTurnId(), question);
             debug_trace.logf("input", "cancel active operation queued={d}", .{agent.worker.queuedPromptCount()});
             traceInterruptRequested(app, agent, "input_active_stream");
             if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
@@ -147,7 +144,9 @@ pub fn InterruptRuntime(comptime App: type) type {
             // it while this press still rewrites the transcript.
             const cancelled_turn_id: u64 = if (comptime @hasField(AppAgent, "cancel_notice")) agent.worker.activeTurnId() else 0;
             if (comptime @hasDecl(@TypeOf(agent.worker), "requestInteractiveCancel")) {
-                agent.worker.requestInteractiveCancel();
+                // The turn's saved end keeps what this line asks, so a resume
+                // shows the same line.
+                agent.worker.requestInteractiveCancel(question);
             } else {
                 agent.worker.requestCancel();
             }
@@ -202,9 +201,9 @@ pub fn InterruptRuntime(comptime App: type) type {
         /// The one decision of what the turn's "Cancelled" line asks: nothing
         /// when the cancel stops a request that failed, as the status line
         /// shows it (`types.RouteRecoveryStatus.stopsFailedRequest`).
-        fn cancelQuestion(app: *App) shell_runtime.CancelQuestion {
+        pub fn cancelQuestion(app: *App) shell_runtime.CancelQuestion {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return .ask;
-            return if (app.shell.worker_status_state().showsFailedRequest()) .none else .ask;
+            return app.shell.worker_status_state().cancelQuestion();
         }
 
         /// Whether the turn's session writes the cancel's durable mark, so
@@ -386,7 +385,7 @@ test "a steer's interrupt of the model leaves the user's cancel to stop the turn
     });
     try std.testing.expect(worker.isCancelRequested());
     try std.testing.expect(!InterruptRuntime(FakeApp).turnCancelled((&app).agent()));
-    worker.requestInteractiveCancel();
+    worker.requestInteractiveCancel(.ask);
     try std.testing.expect(InterruptRuntime(FakeApp).turnCancelled((&app).agent()));
 }
 

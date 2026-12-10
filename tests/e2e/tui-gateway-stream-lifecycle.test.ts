@@ -19,6 +19,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { solidGif } from "./fixtures/image-encoding";
 import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { FX_BIN, fxChildEnv, REPO_ROOT } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
@@ -2303,6 +2304,86 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.sendText("/quit");
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
   }, TIMEOUT);
+
+  test("a gif the provider refuses breaks no later turn of the session", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-gif-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    writeFileSync(join(workspace, "bug528.gif"), solidGif(64, 48, [0, 1, 2, 3]));
+
+    // A provider that takes no GIF refuses every request that carries one,
+    // as the one that refused an animated GIF did, turn after turn.
+    const gifsIn = (body: string) =>
+      (JSON.parse(body).prompt as Array<{ content?: unknown }>)
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+        .filter((part) => part.type === "file" && part.mediaType === "image/gif").length;
+    let refusals = 0;
+    const answers: FakeGatewayResponse[] = [
+      fakeGatewayToolCall("read_gif", "read_file", { path: "bug528.gif" }),
+      fakeGatewayFinalText("GIF_TURN_DONE"),
+      fakeGatewayFinalText("CONTINUE_TURN_DONE"),
+    ];
+    const refusingGateway = startDynamicFakeGateway(async (body) => {
+      if (gifsIn(body) > 0) {
+        refusals += 1;
+        return new Response(
+          JSON.stringify({ error: { message: "Unsupported image type: image/gif", type: "invalid_request_error" } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      const next = answers.shift();
+      if (!next) return new Response("unexpected request", { status: 500 });
+      return typeof next === "function" ? await next(body) : next;
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] }] });
+    gateway = refusingGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refused-gif-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: refusingGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: refusingGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: refusingGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${refusingGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    // A prompt that names the file would attach it too; the tool reads it.
+    await session.sendText("Look at the gif in this folder.");
+    await session.waitForReplyAndTurnEnd("GIF_TURN_DONE", TIMEOUT);
+    expect(refusals).toBe(1);
+    await session.waitForText("The provider refused a request with 1 new image, so fx sent it again without the image.", TIMEOUT);
+
+    await session.sendText("continue");
+    await session.waitForReplyAndTurnEnd("CONTINUE_TURN_DONE", TIMEOUT);
+    // The later turn leaves the refused image out, so nothing is refused again.
+    expect(refusals).toBe(1);
+    const last = refusingGateway.requests.at(-1)!.body;
+    expect(gifsIn(last)).toBe(0);
+    expect(last).toContain("not sent: the provider refused a request that carried it.");
+
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("The provider rejected this request");
+    expect(scrollback).not.toContain("Cancelled");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
 
   test("a failed model catalog retries in the background without stalling prompts", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-catalog-retry-")));

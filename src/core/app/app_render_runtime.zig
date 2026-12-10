@@ -3819,7 +3819,6 @@ test "pending prompt at an occupied band bottom preserves the summary through ad
     const summary = "  10m 31s (↑177 ↓21k)";
     _ = try app.shell.appendRawTranscriptEntryClassified(alloc, summary, .turn_summary);
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -3945,7 +3944,6 @@ test "pending prompt on a full screen is visible before adoption and keeps its r
     const summary = "  6m 25s (↑14 ↓30k)";
     _ = try app.shell.appendRawTranscriptEntryClassified(alloc, summary, .turn_summary);
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -4046,7 +4044,6 @@ fn expectPendingCardFramesAfter(
         _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  6m 25s (↑14 ↓30k)", .turn_summary);
     }
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -4208,7 +4205,6 @@ test "prompts held behind a waiting prompt show as queued rows under its card, w
     defer history.deinit(alloc);
     var offset: u64 = 0;
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -4257,7 +4253,6 @@ test "a long list of held prompts shows its newest few and a count, so the card 
     defer history.deinit(alloc);
     var offset: u64 = 0;
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -4318,7 +4313,6 @@ fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, tail: Tran
         },
     }
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
 
     app.agent().stream.active = true;
@@ -4328,7 +4322,6 @@ fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, tail: Tran
     try @import("../../ui/shell_runtime.zig").requestRedraw(&app.shell, &app.metrics, .reanchor_top);
     try std.testing.expectEqual(@as(u16, 1), app.shell.cursor_col);
     app.shell.render_requests.request(.transcript);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.shell.terminal_reset_pending);
     return rewritePublicationText(alloc, app.shell.shadow_vt.?, "");
@@ -4354,7 +4347,6 @@ fn sentMessageScreenAfter(alloc: std.mem.Allocator, comptime change: fn (*Coordi
     defer alloc.free(prompt);
     _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = prompt }, true, &.{});
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     // The turn goes on as a live one does: an answer, its summary, and a
     // notice, each painted, so the prompt's rows are committed history.
@@ -4366,7 +4358,6 @@ fn sentMessageScreenAfter(alloc: std.mem.Allocator, comptime change: fn (*Coordi
     try flushTestTranscriptFrame(&app);
 
     try change(&app);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
 
     const bytes = try alloc.alloc(u8, @intCast(try file.length(std.testing.io)));
@@ -4380,7 +4371,6 @@ fn sentMessageScreenAfter(alloc: std.mem.Allocator, comptime change: fn (*Coordi
 
 fn flushTestTranscriptFrame(app: *CoordinatorTestApp) !void {
     app.shell.render_requests.request(.transcript);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(app, app.agent());
 }
 
@@ -4557,7 +4547,6 @@ test "pending steering on a full screen paints below the summary and leaves no f
     const summary = "  6m 25s (↑14 ↓30k)";
     _ = try app.shell.appendRawTranscriptEntryClassified(alloc, summary, .turn_summary);
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -4617,7 +4606,6 @@ fn expectTallPendingPromptReachesScrollback(rows: u16, preview_tail: usize) !voi
     const banner = "BANNER_ROW · Run /help for commands";
     _ = try app.shell.appendRawTranscriptEntryClassified(alloc, banner, .unknown_raw);
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -5775,6 +5763,19 @@ const CoordinatorTestApp = struct {
     }
 };
 
+test "CoordinatorTestApp.init gives the app an idle stdin of its own" {
+    // From #5295's deep review (FXC-3669): under `zig build test` stdin is
+    // an open pipe, so no other test there would see a fixture that reads
+    // the test process's own stdin, which at end of file reads as input
+    // waiting and stops each frame before it draws (FXC-3654).
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    var app = try CoordinatorTestApp.init(.{ .alloc = std.testing.allocator, .shell = .{} });
+    defer app.deinit();
+    try std.testing.expect(app.terminal.stdin_fd != std.posix.STDIN_FILENO);
+    try std.testing.expectEqual(app.idle_input[0], app.terminal.stdin_fd);
+    try std.testing.expect(!Runtime(CoordinatorTestApp).transcriptInputPending(&app));
+}
+
 // A worker that takes only the request it waits on, as `WorkerRuntime` does:
 // an answer for any other id is `.stale`, and one with nothing waiting is
 // `.no_pending` (`permissionSubmissionBlockedLocked` in
@@ -6059,7 +6060,6 @@ test "file picker real frame receipt promotes only visible rows and preserves pr
     try app.input_runtime.textReplacementState().replace(alloc, "@txt");
     completion.prepareFilePicker(&app, (&app).agent());
     try std.testing.expect(app.input_runtime.picker.file_completion.selected(0) == null);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expectEqualStrings("b.txt", app.input_runtime.picker.file_completion.selected(0).?.path);
     var grid: std.ArrayList(u8) = .empty;
@@ -6078,13 +6078,11 @@ test "file picker real frame receipt promotes only visible rows and preserves pr
     completion.reconcileFilePicker(&app, (&app).agent());
     const prepared_revision = completion.filePickerView(&app).receipt.?.revision;
     app.shell.render_requests.request(.footer);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(picker.file_completion.prepared != null);
     try std.testing.expect(picker.file_completion.selected(picker.file_completion_index) == null);
     app.input_runtime.help_menu.active = false;
     app.shell.render_requests.request(.footer);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expectEqual(prepared_revision, completion.filePickerView(&app).receipt.?.revision);
     try std.testing.expectEqualStrings("c.txt", picker.file_completion.selected(picker.file_completion_index).?.path);
@@ -6890,7 +6888,6 @@ fn flushRebasedPublicationFrame(app: *CoordinatorTestApp, file: std.Io.File, phy
     const before = app.shell.transcriptCommitDiagnostic().history_visual_offset;
     const rows_before = std.mem.count(u8, history.items, "\n");
     app.shell.render_requests.request(.transcript);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(app, agents.screenAgentOf(app));
     const bytes = try readCoordinatorFrameBytes(app.alloc, file, offset);
     defer app.alloc.free(bytes);
@@ -7119,7 +7116,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
     var exported: std.ArrayList(u8) = .empty;
     defer exported.deinit(alloc);
     var read_offset: u64 = 0;
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     app.shell.render_requests.request(.first_frame);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &read_offset);
@@ -7158,7 +7154,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
     if (retry.viewer) {
         try std.testing.expectEqual(@as(usize, 0), app.shell.committedRetentionIdentity().?.publication_entries.len);
         try app_lifecycle.openFullTranscript(alloc, &app.terminal, &app.shell, &app.metrics);
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const opened = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(opened);
@@ -7200,7 +7195,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
             try physical.resize(cols, physical.rows);
             app.shell.layout.cols = cols;
             app.shell.render_requests.request(.resize);
-            app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
             try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         }
         try app_lifecycle.closeFullTranscript(alloc, &app.terminal, &app.shell, &app.metrics);
@@ -7228,7 +7222,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
             projection.install(&app.shell);
         }
         try std.testing.expect(app.shell.committedRetentionIdentity() == null);
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const frame = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(frame);
@@ -7257,7 +7250,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
         const exported_before_attempt = exported.items.len;
         var sink = PublicationFaultSink{ .file = file, .remaining = cut };
         app.shell.test_frame_sink = .{ .ctx = &sink, .write_frame = PublicationFaultSink.write };
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent()) catch |err| {
             if (err != error.WriteFailed) return err;
         };
@@ -7287,7 +7279,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
         app.shell.render_requests.request(.resize);
     }
     for (0..8) |_| {
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const next = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(next);
@@ -7304,7 +7295,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
             var buffer: [32]u8 = undefined;
             const line = try std.mem.print(&buffer, "N{d}\n", .{index});
             _ = try store.writeRecordedTranscriptClassifiedAtomic(&app.shell, alloc, &app.metrics, line, .unknown_raw);
-            app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
             try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
             const next = try readCoordinatorFrameBytes(alloc, file, &read_offset);
             defer alloc.free(next);
@@ -7465,8 +7455,6 @@ test "core.app_render_runtime a resumed history keeps the rows above fx's start 
         try std.testing.expect(app.shell.render_requests.hasPending());
         app.terminal_input_runtime.resetEscapeDecoder();
 
-        // A unit-test stdin can be closed; suppress that unrelated poll on retries.
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const first = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(first);
@@ -7486,7 +7474,6 @@ test "core.app_render_runtime a resumed history keeps the rows above fx's start 
         var frames: usize = 0;
         while (!resumedHistoryWritten(&app)) : (frames += 1) {
             if (frames == 10) return error.TestResumedHistoryNeverWritten;
-            app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
             try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
             const next = try readCoordinatorFrameBytes(alloc, file, &read_offset);
             defer alloc.free(next);
@@ -7495,7 +7482,6 @@ test "core.app_render_runtime a resumed history keeps the rows above fx's start 
             physical_scroll_rows += next_stats.scroll_rows;
         }
         for (0..3) |_| {
-            app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
             try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         }
         try std.testing.expectEqual(.stable, app.shell.transcriptCommitDiagnostic().state);
@@ -7514,7 +7500,6 @@ test "core.app_render_runtime a resumed history keeps the rows above fx's start 
         read_offset = try file.length(std.testing.io);
         try app.shell.writeTranscript(alloc, &app.metrics, "\nAFTER_RESUME", true);
         app.shell.render_requests.request(.transcript);
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const appended = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(appended);
@@ -7637,7 +7622,6 @@ fn publishResumedHistory(
         };
         const rows_before = std.mem.count(u8, scrollback.items, "\n");
         app.shell.render_requests.request(.transcript);
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
         defer alloc.free(bytes);
