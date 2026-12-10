@@ -95,6 +95,16 @@ and the PGSO driver tests that pull request CI runs check both, so a new
 corpus entry needs its weight in the same change. Until a PGSO run measures a
 new scenario, use its weight in `tests/e2e/ci-shard-weights.json`.
 
+The same weights limit each scenario in a training or behavior job: one run
+of a scenario fails as hung once it takes three times its weight
+(`SCENARIO_TIME_LIMIT_FACTOR`), or 120 seconds for a shorter one
+(`SCENARIO_TIME_LIMIT_FLOOR_SECONDS`), and never gets longer than its corpus
+timeout. A job as a whole so gets about three times its normal time. A
+scenario past its limit is stopped with its process group, and fails its job
+like any other failure, never as a skip or a pass; the error names the job,
+the scenario, the limit, and the weight it came from. A tmux E2E scenario
+keeps its one retry, which has the same limit.
+
 The fx candidate applies the accepted whole-program profile-use pipeline, then
 runs LLVM's IR outliner once over the whole optimized program. Generated IR
 helpers are kept in one dense linker cluster ordered by their hottest profiled

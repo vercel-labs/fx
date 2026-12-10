@@ -2086,12 +2086,23 @@ class UnreadablePathTests(unittest.TestCase):
         )
         failed = corpus.CorpusRunError("training corpus scenario failed: a: boom", corpus._result([], 0))
         failed.add_note(self.NOTED)
+        selected = corpus.Corpus(
+            repo_root=self.root,
+            manifest_path=self.root / "corpus.json",
+            manifest_sha256="c" * 64,
+            scenarios=(corpus.Scenario(
+                name="a", argv=("{binary}", "help"), cwd=".", env_set=(), env_unset=(), timeout_seconds=60.0,
+                requires_tmux=False, allow_keychain=False, test_file=None,
+            ),),
+            intentional_exclusions=(),
+        )
 
         def common():
             return (
                 mock.patch.object(distributed, "load_corpus"),
                 mock.patch.object(distributed, "_require_version", return_value=pathlib.Path("/bun")),
-                mock.patch.object(distributed, "select_corpus"),
+                mock.patch.object(distributed, "select_corpus", return_value=selected),
+                mock.patch.object(distributed, "load_shard_weights", return_value=distributed.ShardWeights(scenarios={"a": 1}, measurements={})),
             )
 
         cases = (
@@ -2111,7 +2122,7 @@ class UnreadablePathTests(unittest.TestCase):
                 output = self.root / phase
                 arguments = argparse.Namespace(
                     output_dir=output, corpus=self.root / "corpus.json", seed_dir=self.root / "seed", candidate_dir=self.root / "candidate",
-                    zig="zig", llvm_bin="/llvm", bun="bun", scenarios="a", shard_id="1",
+                    zig="zig", llvm_bin="/llvm", bun="bun", scenarios="a", shard_id="1", weights=self.root / "weights.json",
                 )
                 with contextlib.ExitStack() as stack:
                     for patch in (*common(), *patches()):
@@ -2119,7 +2130,7 @@ class UnreadablePathTests(unittest.TestCase):
                     with self.assertRaises(corpus.CorpusRunError):
                         run(arguments)
                 record = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
-                self.assertEqual(("failed", f"training corpus scenario failed: a: boom\n{self.NOTED}"), (record["status"], record["error"]))
+                self.assertEqual(("failed", f"1: training corpus scenario failed: a: boom\n{self.NOTED}"), (record["status"], record["error"]))
 
     def test_a_failed_stage_record_and_line_keep_the_notes(self) -> None:
         import io
