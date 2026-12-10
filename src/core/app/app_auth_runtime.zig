@@ -6458,6 +6458,8 @@ test "every provider, credential, team, and sign-in choice advances the provider
         }
     }
     try std.testing.expectEqual(@as(usize, 0), missed);
+    // The pick of the provider already in use is refused with a notice, and still counts.
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Already using local.") != null);
 }
 
 test "a key save that a newer choice replaced keeps the provider, credential, and preferences, and says so" {
