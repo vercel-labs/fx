@@ -1280,7 +1280,7 @@ fn pushLiveToolLifecycle(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     noteCallActivity(context, event);
-    context.turn.appendLiveEvent(.{ .tool_lifecycle = event });
+    context.turn.appendLiveEvent(.{ .tool_lifecycle = &event });
 }
 
 /// Keeps the turn's current call, with the label its own rows use, for the
@@ -1319,7 +1319,7 @@ fn pushLiveDiff(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
-    context.turn.appendLiveEvent(.{ .diff_block = payload });
+    context.turn.appendLiveEvent(.{ .diff_block = &payload });
 }
 
 fn pushLiveCommandOutputComplete(
@@ -1337,7 +1337,7 @@ fn pushLiveRouteRecoveryStatus(
     status: types.RouteRecoveryStatus,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveEvent(.{ .route_recovery_status = status });
+    context.turn.appendLiveEvent(.{ .route_recovery_status = &status });
 }
 
 fn captureHttpError(

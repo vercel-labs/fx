@@ -3556,7 +3556,8 @@ fn parsePickerModelIds(alloc: std.mem.Allocator, json_text: []const u8) !std.Arr
 
 fn isChatModelType(model_type: []const u8) bool {
     return std.ascii.eqlIgnoreCase(model_type, "language") or
-        std.ascii.eqlIgnoreCase(model_type, "router");
+        std.ascii.eqlIgnoreCase(model_type, "router") or
+        std.ascii.eqlIgnoreCase(model_type, "virtual");
 }
 
 fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?ModelCatalogEntry {
@@ -3981,12 +3982,14 @@ test "gateway catalog accepts an explicit empty data array" {
     try std.testing.expectEqual(@as(usize, 0), catalog.items.len);
 }
 
-test "gateway catalog keeps router entries and skips other non-chat types" {
+test "gateway catalog keeps router and virtual entries and skips other non-chat types" {
     const json_text =
         \\{"object":"list","data":[
         \\  {"id":"provider/chat-model","type":"language","released":20,"tags":["tool-use"]},
         \\  {"id":"vercel/auto","type":"router","tags":["reasoning","tool-use","vision"],"context_window":1000000,"max_tokens":128000},
         \\  {"id":"router/example-router","type":"Router","tags":["tool-use"]},
+        \\  {"id":"vmc/example-alias","type":"virtual","model_slug":"provider/chat-model","tags":["tool-use"],"context_window":200000,"max_tokens":64000},
+        \\  {"id":"vmc/example-mixed-case","type":"Virtual","model_slug":"provider/chat-model"},
         \\  {"id":"provider/embedding-model","type":"embedding"},
         \\  {"id":"provider/image-model","type":"image"}
         \\]}
@@ -3995,10 +3998,12 @@ test "gateway catalog keeps router entries and skips other non-chat types" {
     var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
     defer freeModelCatalog(std.testing.allocator, &catalog);
 
-    try std.testing.expectEqual(@as(usize, 3), catalog.items.len);
+    try std.testing.expectEqual(@as(usize, 5), catalog.items.len);
     var saw_chat = false;
     var saw_auto = false;
     var saw_router = false;
+    var saw_alias = false;
+    var saw_mixed_case = false;
     for (catalog.items) |entry| {
         if (std.mem.eql(u8, entry.id, "provider/chat-model")) {
             saw_chat = true;
@@ -4012,11 +4017,19 @@ test "gateway catalog keeps router entries and skips other non-chat types" {
             try std.testing.expectEqual(@as(u32, 128_000), entry.max_tokens);
         } else if (std.mem.eql(u8, entry.id, "router/example-router")) {
             saw_router = true;
+        } else if (std.mem.eql(u8, entry.id, "vmc/example-alias")) {
+            saw_alias = true;
+            try std.testing.expectEqualStrings("virtual", entry.model_type);
+            try std.testing.expect(entry.has_tool_use);
+            try std.testing.expectEqual(@as(u32, 200_000), entry.context_window);
+            try std.testing.expectEqual(@as(u32, 64_000), entry.max_tokens);
+        } else if (std.mem.eql(u8, entry.id, "vmc/example-mixed-case")) {
+            saw_mixed_case = true;
         } else {
             return error.TestUnexpectedResult;
         }
     }
-    try std.testing.expect(saw_chat and saw_auto and saw_router);
+    try std.testing.expect(saw_chat and saw_auto and saw_router and saw_alias and saw_mixed_case);
 }
 
 test "gateway catalog retains broad capability metadata" {

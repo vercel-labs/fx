@@ -204,7 +204,9 @@ const server = createServer((request, response) => {
       response.end(JSON.stringify({ error: { message: "busy for the test", type: "server_error" } }));
       return;
     }
-    if (scriptText(prompt) === "fail please") {
+    // A refused request with new images goes once more without them, a note
+    // in place of each, and the refusal stands for that request too.
+    if (scriptText(prompt).endsWith("fail please")) {
       response.writeHead(400, { "content-type": "application/json" });
       response.end(JSON.stringify({ error: { message: "refused for the test", type: "invalid_request_error" } }));
       return;
@@ -2216,6 +2218,8 @@ test("a turn that fails before it enters the history drops no image", async () =
   await run(agent, [{ type: "text", text: "look 1" }, imageBlock(pictures[1])]);
   const failed = await run(agent, [{ type: "text", text: "fail please" }, imageBlock(pictures[2])]);
   assert.notEqual(failed.result.stopReason, "end_turn");
+  // The resend left out only the refused request's new image.
+  assert.deepEqual(requestImages(requests.at(-1)), [base64Of(pictures[0]), base64Of(pictures[1])]);
   // The failed turn is not in the history, so the window still holds both.
   await run(agent, "and then?");
   assert.deepEqual(requestImages(requests.at(-1)), [base64Of(pictures[0]), base64Of(pictures[1])]);

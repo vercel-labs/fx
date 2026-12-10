@@ -1168,6 +1168,7 @@ test "Google Gemini base URL override accepts loopback HTTP only" {
         "http://localhost:9000",
         "http://[::1]:9001",
     }) |override| {
+        errdefer std.debug.print("failed case: {s}\n", .{override});
         const url = try selectInteractionsEndpoint(alloc, override);
         defer alloc.free(url);
         try std.testing.expect(std.mem.endsWith(u8, url, "/v1beta/interactions"));
@@ -1181,6 +1182,7 @@ test "Google Gemini base URL override accepts loopback HTTP only" {
         "http://127.0.0.1:8080/?key=leak",
         "http://user@127.0.0.1:8080",
     }) |bad| {
+        errdefer std.debug.print("failed case: {s}\n", .{bad});
         try std.testing.expectError(error.InvalidE2EGeminiBaseUrl, selectInteractionsEndpoint(alloc, bad));
     }
 }

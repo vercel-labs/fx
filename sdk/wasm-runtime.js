@@ -175,6 +175,9 @@ function createRuntime(options) {
   let nextHandle = 1;
   let exitedResolve;
   let exitCode = null;
+  // Once `abort()` settled `exited`, the host may start another fx on the same
+  // stores while this module still runs, so no new request, workspace call,
+  // session write, or host tool call starts; each gets an abort's status.
   let aborted = false;
   let coreOutput;
   let outputError;
@@ -324,6 +327,12 @@ function createRuntime(options) {
   function streamOpen(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen) {
     const controller = new AbortController();
     const handle = nextHandle++;
+    if (aborted) {
+      // Never sent: its status reads as the cancel an abort gives a stream.
+      controller.abort(abortReason);
+      streams.set(handle, { controller, responseError: abortReason, responseSettled: Promise.resolve(), leftover: new Uint8Array() });
+      return handle;
+    }
     const state = {
       controller,
       reader: null,
@@ -423,6 +432,7 @@ function createRuntime(options) {
   }
 
   function httpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, statusOut, responsePtr, responseCap) {
+    if (aborted) return -1;
     const controller = new AbortController();
     httpRequests.add(controller);
     let onAbort;
@@ -548,6 +558,7 @@ function createRuntime(options) {
   let pendingHostToolResult = null;
   function hostToolCall(namePtr, nameLen, argumentsPtr, argumentsLen, outputPtr, outputCap, statusPtr, callIdPtr, callIdLen) {
     pendingHostToolResult = null;
+    if (aborted) return -2;
     if (typeof options.hostToolExecutor !== "function") return -1;
     if (options.traceWasi) console.error("fx host tool call start");
     let input;
@@ -717,7 +728,7 @@ function createRuntime(options) {
   }
 
   function sessionCommit(idPtr, idLen, valuePtr, valueLen, expectedPtr, expectedLen, revisionPtr, revisionCap, revisionLenOut) {
-    if (!options.sessionStore) return -1;
+    if (aborted || !options.sessionStore) return -1;
     const id = text(idPtr, idLen);
     const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
     return Promise.resolve().then(() => options.sessionStore.commit(id, bytes(valuePtr, valueLen).slice(), expectedRevision)).then((result) => {
@@ -740,7 +751,7 @@ function createRuntime(options) {
   }
 
   function sessionRemove(idPtr, idLen) {
-    if (!options.sessionStore) return -1;
+    if (aborted || !options.sessionStore) return -1;
     return Promise.resolve().then(() => options.sessionStore.remove(text(idPtr, idLen))).then(() => 0).catch(() => -1);
   }
 
@@ -755,6 +766,7 @@ function createRuntime(options) {
   }
 
   function workspaceExec(commandPtr, commandLen, timeoutMs, outputPtr, outputCap, resultPtr) {
+    if (aborted) return Promise.resolve(-3);
     if (!workspace.present) return Promise.resolve(-2);
     if (!workspace.valid) return Promise.resolve(-4);
     const commandBytes = checkedBytes(commandPtr, commandLen);
@@ -815,6 +827,7 @@ function createRuntime(options) {
   }
 
   function workspaceReadFile(pathPtr, pathLen, outPtr, outCap, resultPtr) {
+    if (aborted) return Promise.resolve(-3);
     if (!workspace.present || (workspace.valid && typeof workspace.adapter.readFile !== "function")) {
       return Promise.resolve(-2);
     }

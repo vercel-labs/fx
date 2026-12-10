@@ -18,6 +18,8 @@ const tooling_presentation = @import("../core/tooling/tool_presentation.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
+const signal_disposition = @import("../core/shared/signal_disposition.zig");
+const job_stop = @import("../core/shared/job_stop.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -41,6 +43,10 @@ const giveback = struct {
     var resumed = std.atomic.Value(bool).init(false);
     var suspend_installed = false;
     var old_suspend_action: std.posix.Sigaction = undefined;
+    /// The forecast for the stop `suspendHandler` raises, read when the
+    /// handler is installed, before any raise: the handler cannot trace, so
+    /// `restartAfterResume` traces it after the resume.
+    var stop_forecast: ?job_stop.StopDiscard = null;
 
     const foreground_bit: u8 = 1;
     const background_bit: u8 = 2;
@@ -64,12 +70,10 @@ const giveback = struct {
         if (suspend_installed) return;
         // A parent that starts fx with SIGTSTP ignored, as `trap '' TSTP`
         // does, expects fx not to stop.
-        var inherited: std.posix.Sigaction = undefined;
-        std.posix.sigaction(std.posix.SIG.TSTP, null, &inherited);
-        if (inherited.handler.handler == std.posix.SIG.IGN) return;
         const action = actionOf(suspendHandler);
-        std.posix.sigaction(std.posix.SIG.TSTP, &action, &old_suspend_action);
+        old_suspend_action = signal_disposition.installUnlessIgnored(std.posix.SIG.TSTP, &action) orelse return;
         suspend_installed = true;
+        stop_forecast = job_stop.forecastAtDefaultStop();
     }
 
     fn uninstallSuspend() void {
@@ -434,6 +438,7 @@ pub const Runtime = struct {
         const layout = self.shell.layout;
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
+        if (giveback.stop_forecast) |reason| job_stop.trace("ask", reason);
         debug_trace.logf("ask", "presentation restarts below the shell after a suspend cursor={d},{d}", .{ cursor.row, cursor.col });
         self.restartBelow(layout, cursor, .{}) catch |err| self.rememberFailure(err);
     }
