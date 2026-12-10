@@ -2,6 +2,7 @@ const std = @import("std");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const io_mod = @import("../core/shared/io.zig");
+const json_depth = @import("../core/shared/json_depth.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const url_reader = @import("../core/shared/url_reader.zig");
@@ -7263,6 +7264,22 @@ fn isFetchTool(tool_name: []const u8) bool {
     return std.mem.eql(u8, tool_name, "web_fetch");
 }
 
+/// One `arguments:` row that shows `arguments_json` as it was written.
+fn appendArgumentsAsText(
+    writer: *std.Io.Writer,
+    alloc: Allocator,
+    styles: transcript_blocks.Styles,
+    arguments_json: []const u8,
+    cols: u16,
+    checkpoint: ?*BuildCheckpoint,
+) !void {
+    var row: std.Io.Writer.Allocating = .init(alloc);
+    defer row.deinit();
+    try row.writer.writeAll("arguments: ");
+    try row.writer.writeAll(arguments_json);
+    try appendTerminalSafeToolOutputInterruptible(writer, alloc, styles, row.written(), cols, checkpoint);
+}
+
 fn appendFullSemanticArguments(
     writer: *std.Io.Writer,
     alloc: Allocator,
@@ -7280,19 +7297,14 @@ fn appendFullSemanticArguments(
     var shown_state = std.heap.ArenaAllocator.init(alloc);
     defer shown_state.deinit();
     const arguments_json = try shownArgumentsJson(shown_state.allocator(), detail, own_arguments_json);
+    // The rows below write parsed values back with std.json.Stringify, which
+    // aborts past `json_depth.stringify_max_depth` levels in safe builds.
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) {
+        try appendArgumentsAsText(writer, alloc, styles, arguments_json, cols, checkpoint);
+        return true;
+    }
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch {
-        var fallback: std.Io.Writer.Allocating = .init(alloc);
-        defer fallback.deinit();
-        try fallback.writer.writeAll("arguments: ");
-        try fallback.writer.writeAll(arguments_json);
-        try appendTerminalSafeToolOutputInterruptible(
-            writer,
-            alloc,
-            styles,
-            fallback.written(),
-            cols,
-            checkpoint,
-        );
+        try appendArgumentsAsText(writer, alloc, styles, arguments_json, cols, checkpoint);
         return true;
     };
     defer parsed.deinit();
@@ -10207,6 +10219,76 @@ test "full projection shows a url nested in another tool's arguments as written"
     defer alloc.free(painted);
     errdefer std.debug.print("{s}\n", .{painted});
     try std.testing.expect(std.mem.find(u8, painted, "extra: {\"url\":[\"https://example.com/x\"]}") != null);
+}
+
+/// The rows Ctrl+O shows for one failed call of `tool_name` with `arguments_json`.
+fn paintFailedCallArgumentsForTest(alloc: Allocator, tool_name: []const u8, arguments_json: []const u8) ![]u8 {
+    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+    const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+        .id = 1,
+        .bytes = @constCast("⊘ Failed a.txt\n"),
+        .class = .tool_status,
+    } }};
+    var details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = try alloc.dupe(u8, tool_name),
+        .activity_kind = .read,
+        .arguments_json = try alloc.dupe(u8, arguments_json),
+        .outcome = .failed,
+    }};
+    defer details[0].deinit(alloc);
+    var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 120, null);
+    defer projection.deinit(alloc);
+    return paintProjectionRowsForTest(alloc, &projection, 120);
+}
+
+inline fn nestedObjectsForTest(comptime levels: usize) []const u8 {
+    return comptime text_utils.repeat("{\"a\":", levels) ++ "1" ++ text_utils.repeat("}", levels);
+}
+
+inline fn nestedSpacedArraysForTest(comptime levels: usize) []const u8 {
+    return comptime text_utils.repeat("[ ", levels) ++ "1" ++ text_utils.repeat(" ]", levels);
+}
+
+// A row wraps at the space after its key, so these look for the key and the
+// value apart. The text holds `"a":` and never `a:`, which only the parsed
+// form's row for key `a` shows.
+test "full projection shows a call's arguments nested past the stringify limit as text, not a crash" {
+    const alloc = std.testing.allocator;
+    const past = json_depth.stringify_max_depth + 1;
+    const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, text: []const u8, parsed: []const u8 }{
+        .{ .tool_name = "read_file", .arguments_json = nestedObjectsForTest(300), .text = "{\"a\":{\"a\":{\"a\":", .parsed = "a:" },
+        .{ .tool_name = "read_file", .arguments_json = nestedObjectsForTest(past), .text = "{\"a\":{\"a\":{\"a\":", .parsed = "a:" },
+        .{ .tool_name = "read_file", .arguments_json = nestedSpacedArraysForTest(past), .text = "[ [ [ [", .parsed = "[[[[" },
+        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"read_file\",\"arguments\":" ++ nestedObjectsForTest(300) ++ "}", .text = "{\"run\":\"read_file\",\"arguments\":{\"a\":{\"a\":", .parsed = "a:" },
+    };
+    for (cases) |case| {
+        const painted = try paintFailedCallArgumentsForTest(alloc, case.tool_name, case.arguments_json);
+        defer alloc.free(painted);
+        errdefer std.debug.print("{s} {d} bytes:\n{s}\n", .{ case.tool_name, case.arguments_json.len, painted });
+        try std.testing.expect(std.mem.find(u8, painted, "arguments:") != null);
+        try std.testing.expect(std.mem.find(u8, painted, case.text) != null);
+        try std.testing.expect(std.mem.find(u8, painted, case.parsed) == null);
+    }
+}
+
+test "full projection shows a call's arguments nested exactly to the stringify limit parsed" {
+    const alloc = std.testing.allocator;
+    const limit = json_depth.stringify_max_depth;
+    const object = try paintFailedCallArgumentsForTest(alloc, "read_file", nestedObjectsForTest(limit));
+    defer alloc.free(object);
+    errdefer std.debug.print("{s}\n", .{object});
+    try std.testing.expect(std.mem.find(u8, object, "a:") != null);
+    try std.testing.expect(std.mem.find(u8, object, "{\"a\":{\"a\":{\"a\":") != null);
+    try std.testing.expect(std.mem.find(u8, object, "arguments:") == null);
+
+    // A value that is not an object shows whole, written back compact.
+    const array = try paintFailedCallArgumentsForTest(alloc, "read_file", nestedSpacedArraysForTest(limit));
+    defer alloc.free(array);
+    errdefer std.debug.print("{s}\n", .{array});
+    try std.testing.expect(std.mem.find(u8, array, "arguments:") != null);
+    try std.testing.expect(std.mem.find(u8, array, "[[[[") != null);
+    try std.testing.expect(std.mem.find(u8, array, "[ [") == null);
 }
 
 test "full projection shows a fetch's URL, its own or a toolbox run's, without a credential's value" {
