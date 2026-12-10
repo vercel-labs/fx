@@ -5019,16 +5019,18 @@ fn readAskMcpAnswers(
         // Checked before each prompt, so a terminal that hung up writes no prompt (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
         if (ctx.deps.stdin_hung_up(ctx.deps.stdin_ctx)) return error.TerminalHungUp;
         try ctx.writeStderr("\n");
-        try ctx.writeStderr(entry.question);
+        try writeServerText(ctx, alloc, entry.question, .lines);
         try ctx.writeStderr("\n");
         for (entry.options, 0..) |option, index| {
             var number_buffer: [32]u8 = undefined;
             const prefix = try std.mem.print(&number_buffer, "  {d}. ", .{index + 1});
             try ctx.writeStderr(prefix);
-            try ctx.writeStderr(option.label);
+            // One line each, so a label cannot start a line that looks
+            // like another option.
+            try writeServerText(ctx, alloc, option.label, .one_line);
             if (option.description) |description| {
                 try ctx.writeStderr(" — ");
-                try ctx.writeStderr(description);
+                try writeServerText(ctx, alloc, description, .one_line);
             }
             try ctx.writeStderr("\n");
         }
@@ -5052,6 +5054,18 @@ fn readAskMcpAnswers(
         answered.* += 1;
     }
     return true;
+}
+
+/// Writes an MCP server's question text as the terminal shows it (R4.6),
+/// whatever the server's own checks left in it: `.one_line` shows a line
+/// break as its escape too.
+fn writeServerText(ctx: *AskContext, alloc: Allocator, raw: []const u8, shape: enum { lines, one_line }) !void {
+    const text = switch (shape) {
+        .lines => try alloc.print("{f}", .{text_utils.terminalSafeText(raw)}),
+        .one_line => try alloc.print("{f}", .{text_utils.terminalSafeTextLine(raw)}),
+    };
+    defer alloc.free(text);
+    try ctx.writeStderr(text);
 }
 
 fn mapTerminalAnswer(
@@ -12462,6 +12476,42 @@ test "an MCP question that ends before its last answer returns null and frees th
     const answers = try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null);
     try std.testing.expect(answers == null);
     try std.testing.expectEqual(@as(usize, 1), stdin.next);
+}
+
+test "an MCP question writes its text, labels, and descriptions terminal-safe, whatever the server's checks left" {
+    // From #5283's deep review: the prompt wrote them raw, safe only because
+    // the elicitation code cleans each field first.
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var stdin: ScriptedStdin = .{ .lines = &.{"1"} };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const options = [_]types.QuestionOption{
+        .{ .label = "safe\n  2. fake", .description = "red \x1b[31mtext\u{009b}2J" },
+    };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Pick\x1b]52;c;ZXZpbA==\x07 one\nof these", .options = &options },
+    };
+    const answers = (try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null)).?;
+    defer {
+        for (answers) |answer| alloc.free(answer);
+        alloc.free(answers);
+    }
+    const written = stderr_capture.bytes.items;
+    // No escape sequence and no C1 control reaches the terminal.
+    try std.testing.expect(std.mem.findScalar(u8, written, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, written, "\u{009b}") == null);
+    try std.testing.expect(std.mem.find(u8, written, "Pick\\x1b]52;c;ZXZpbA==\\x07 one\nof these\n") != null);
+    // A label is one line, so it starts no line that looks like an option.
+    try std.testing.expect(std.mem.find(u8, written, "\n  2. fake") == null);
+    try std.testing.expect(std.mem.find(u8, written, "  1. safe\\x0a  2. fake — red \\x1b[31mtext\\u{009b}2J\n") != null);
 }
 
 test "an MCP question whose input ends before its first answer returns null and frees its answer list" {
