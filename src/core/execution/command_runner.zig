@@ -646,6 +646,9 @@ fn waitForForegroundTarget(
     const target_pid = target.id orelse return error.ForegroundTargetMissing;
     var descendants = try process_tree.Tracker.init(std.heap.page_allocator);
     defer descendants.deinit();
+    // A tracked orphan can die after the last refresh, so reap once more
+    // before the supervisor exits and leaves its zombies to another parent.
+    defer _ = descendants.reapExitedChildren(target_pid);
     if (process_witness) |witness| {
         descendants.bindProcessWitness(witness);
     }
@@ -804,6 +807,14 @@ fn refreshForegroundTargetTreeWithAdditionalRoot(
     try descendants.refresh(target_pid);
     if (comptime builtin.target.os.tag == .linux) {
         try descendants.refreshAdditionalRoot(additional_root_pid);
+        // The supervisor is the child subreaper of the command's tree, so each
+        // orphan in it is now the supervisor's child, and a killed one stays a
+        // zombie, which `kill -0` counts as alive, until the supervisor reaps
+        // it. Reap before the prune below drops the zombies from the list.
+        // Only a process's own children can be reaped.
+        if (additional_root_pid == std.c.getpid()) {
+            _ = descendants.reapExitedChildren(target_pid);
+        }
     }
     if (comptime builtin.target.os.tag == .macos) {
         if (foregroundSessionTerminationRequest() != .none) {
@@ -6376,6 +6387,58 @@ test "timeout terminates foreground process group descendants" {
             return error.TestUnexpectedResult;
         }
         io_mod.sleep(10 * std.time.ns_per_ms);
+    }
+}
+
+test "a command that stops a daemon it started sees the daemon gone" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    // The inner shell exits at once, so the daemon is an orphan, and on Linux
+    // the supervisor adopts it. A killed process answers `kill -0` until its
+    // parent reaps it, so the wait ends only if the supervisor reaps what it
+    // adopts. The command names its file relative to `workspace`.
+    const command =
+        "sh -c 'sleep 30 </dev/null >/dev/null 2>&1 & echo $! > daemon.pid'; " ++
+        "pid=$(cat daemon.pid); kill \"$pid\"; " ++
+        "while kill -0 \"$pid\" 2>/dev/null; do sleep 0.01; done; echo stopped";
+
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 1024,
+        .timeout_ms = 10_000,
+    }, alloc, command, workspace);
+    defer alloc.free(result.output);
+
+    try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
+    try std.testing.expect(std.mem.find(u8, result.output, "stopped") != null);
+}
+
+test "a command's exit code stays its own while the supervisor reaps orphans that exit with it" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    // Each orphan exits with 3 as the command exits with 7, so the supervisor
+    // reaps orphans while its wait for the command runs. Only the command's
+    // own wait may take the command's exit status.
+    const command =
+        "i=0; while [ \"$i\" -lt 16 ]; do sh -c '(sleep 0.05; exit 3) &'; i=$((i+1)); done; " ++
+        "sleep 0.05; exit 7";
+
+    for (0..8) |_| {
+        const result = try executeCommand(.{
+            .max_command_output_bytes = 1024,
+            .timeout_ms = 10_000,
+        }, alloc, command, workspace);
+        defer alloc.free(result.output);
+        try std.testing.expectEqual(@as(?i64, 7), result.command_result.?.exit_code);
     }
 }
 

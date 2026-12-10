@@ -1405,6 +1405,12 @@ function hasQuestionSelection(paneEscapes: string, ordinal: number, selectedLabe
   return false;
 }
 
+function expectNoC1Drawn(grid: string[]) {
+  const drawn = grid.join("\n");
+  expect(drawn).not.toContain("\u0085");
+  expect(drawn).not.toContain("\u009b");
+}
+
 function hasApprovalSelection(pane: string, ordinal: number, selectedLabel: string) {
   return visibleText(pane).includes(visibleText(`❯ ${ordinal}. ${selectedLabel}`));
 }
@@ -3163,13 +3169,53 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await waitForQuestionPane(ctx.session, "question answer drawn without controls", (value) =>
         hasQuestionSelection(value, 3, "qpreqpost31m"),
       );
-      const grid = await ctx.session.capturePaneGrid();
-      expect(grid).not.toContain("\u0085");
-      expect(grid).not.toContain("\u009b");
+      expectNoC1Drawn(await ctx.session.capturePaneGrid());
 
       await ctx.session.sendKeys("Enter");
       await ctx.session.waitForText("question control paste handled", TIMEOUT);
       expect(requestContainsExactString(ctx.gateway.requests[1]!.body, answer)).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a typed question answer draws no C1 control and still sends it",
+    async () => {
+      const ctx = await openQuestionPrompt("question control typing");
+      await ctx.session.sendLiteralText("3");
+      const answer = "qpre\u0085qpost\u009b31m";
+      // One key at a time, as a person types, so no key reaches fx as a paste.
+      for (const key of Array.from(answer)) await ctx.session.sendLiteralText(key);
+      await waitForQuestionPane(ctx.session, "typed question answer drawn without controls", (value) =>
+        hasQuestionSelection(value, 3, "qpreqpost31m"),
+      );
+      expectNoC1Drawn(await ctx.session.capturePaneGrid());
+
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("question control typing handled", TIMEOUT);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, answer)).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a typed approval amendment draws no C1 control and still sends it",
+    async () => {
+      const ctx = await openApprovalPrompt("approval control typing");
+      const amendment = "apre\u0085apost\u009b31m";
+      await ctx.session.sendKeys("Tab");
+      // One key at a time, as a person types, so no key reaches fx as a paste.
+      for (const key of Array.from(amendment)) await ctx.session.sendLiteralText(key);
+      await waitForPaneState(ctx.session, "typed approval amendment drawn without controls", (value) =>
+        hasApprovalSelection(value, 1, "Yes, apreapost31m"),
+      );
+      expectNoC1Drawn(await ctx.session.capturePaneGrid());
+
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("approval control typing handled", TIMEOUT);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, amendment)).toBe(true);
       await assertProcessAliveAndClean(ctx);
     },
     TIMEOUT,

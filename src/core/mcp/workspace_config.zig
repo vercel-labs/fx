@@ -2,6 +2,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const mcp_contract = @import("mcp_contract.zig");
 const project_config = @import("project_config.zig");
+const config_stamp = @import("config_stamp.zig");
 
 const max_config_bytes: usize = 1024 * 1024;
 
@@ -40,7 +41,21 @@ pub fn load(
     scope: mcp_contract.ConfigScope,
     choices: project_config.ProjectMcpChoices,
 ) !project_config.WorkspaceParseResult {
-    const bytes = (readFile(alloc, workspace_root) catch |err| switch (err) {
+    var stamp: ?u64 = null;
+    return loadStamped(alloc, workspace_root, scope, choices, &stamp);
+}
+
+/// `load`, which also sets `stamp` to the stamp of the bytes it read (`config_stamp.file`), also when it fails.
+pub fn loadStamped(
+    alloc: std.mem.Allocator,
+    workspace_root: []const u8,
+    scope: mcp_contract.ConfigScope,
+    choices: project_config.ProjectMcpChoices,
+    stamp: *?u64,
+) !project_config.WorkspaceParseResult {
+    const read = readFile(alloc, workspace_root);
+    stamp.* = config_stamp.file(read);
+    const bytes = (read catch |err| switch (err) {
         error.ConfigNotRegularFile => return invalidResult(alloc, .not_regular_file),
         error.ConfigTooLarge => return invalidResult(alloc, .too_large),
         error.UnreadableConfig => return invalidResult(alloc, .unreadable),

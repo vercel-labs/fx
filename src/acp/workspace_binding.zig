@@ -120,10 +120,9 @@ test "a cwd that names nothing or a file names no folder, and one fx cannot read
 /// Saved directories come from the profile entry for the new root; command
 /// line directories and suppression apply to every session.
 fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const u8) PrepareError!workspace_access.WorkspaceAccess {
-    var detailed = (if (state.cfg.home_override) |home|
-        config_runtime.loadMergedSettingsDetailedFromHome(alloc, home, root)
-    else
-        config_runtime.loadMergedSettingsDetailed(alloc, root)) catch |err| switch (err) {
+    // Only the saved directories are read here, so the default provider is
+    // not picked, and a stale one does not refuse the workspace.
+    var detailed = config_runtime.loadMergedSettingsDetailedFor(alloc, state.cfg.home_override orelse io_mod.homeDir(), root, .chosen_by_caller) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf("acp", "session workspace settings unavailable err={s}", .{@errorName(err)});

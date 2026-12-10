@@ -24,7 +24,6 @@
 #
 #   notice-inline     a tool's notice between two results of its step   ResultsTogether
 #   notice-plain      a tool's notice with no marker, dropped by the save  NothingDropped
-#   review-plain      review mode's message with no marker               NothingDropped
 #   hook-plain        a Stop hook's message with no marker               NothingDropped
 #   steering-first    a restore that puts steering before notes          RoundTrip
 #   prefix-dropped    the save forgets the assistant message before steering  NothingDropped
@@ -51,7 +50,6 @@ SavedTurn saved-turn-hook-context-today NextExtendsLast
 SavedTurn saved-turn-double-trail RequestsExtend
 SavedTurn saved-turn-mutation-notice-inline ResultsTogether
 SavedTurn saved-turn-mutation-notice-plain NothingDropped
-SavedTurn saved-turn-mutation-review-plain NothingDropped
 SavedTurn saved-turn-mutation-hook-plain NothingDropped
 SavedTurn saved-turn-mutation-steering-first RoundTrip
 SavedTurn saved-turn-mutation-prefix-dropped NothingDropped

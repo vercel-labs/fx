@@ -698,7 +698,7 @@ const DrawnCodepoint = struct { bytes: []const u8, source_len: usize };
 fn drawnCodepoint(raw: []const u8, index: usize) DrawnCodepoint {
     const rune = display_width.decodeNextRune(raw, index);
     const bytes = raw[index .. index + rune.len];
-    if (rune.codepoint < 0x20 or (rune.codepoint >= 0x7F and rune.codepoint < 0xA0)) {
+    if (rune.codepoint < 0x20 or rune.codepoint == 0x7F or isC1Control(rune.codepoint)) {
         return .{ .bytes = "", .source_len = rune.len };
     }
     if (rune.codepoint == replacement_character and bytes.len == 1) {
@@ -2816,7 +2816,7 @@ fn escapedToken(
     };
     const escape = switch (codepoints) {
         .non_printing => isNonPrintingCodepoint(codepoint),
-        .controls => codepoint >= 0x80 and codepoint <= 0x9f,
+        .controls => isC1Control(codepoint),
     };
     if (escape) {
         return .{ .source_len = sequence_len, .bytes = writeCodepointEscape(buf, codepoint) };
@@ -2858,13 +2858,21 @@ fn writeCodepointEscape(buf: *[12]u8, codepoint: u21) []const u8 {
     return buf[0 .. digit_end + 1];
 }
 
+/// The C1 controls, U+0080 to U+009F. A terminal can read U+009B as CSI and
+/// U+009D as OSC, as it reads ESC [ and ESC ], so text never draws them: the
+/// escaped forms show them (`terminalSafeToken`), and text drawn without
+/// controls drops them (`drawnCodepoint`).
+fn isC1Control(codepoint: u21) bool {
+    return codepoint >= 0x80 and codepoint <= 0x9f;
+}
+
 /// The tags block (U+E0000 to U+E007F) and the supplementary variation
 /// selectors (U+E0100 to U+E01EF) draw nothing, so text can hide words in
 /// them, such as in an approval's command; they show as escapes too. The
 /// Arabic letter mark (U+061C) is a bidirectional control like the marks
 /// from U+200E, so it shows as an escape with them.
 fn isNonPrintingCodepoint(codepoint: u21) bool {
-    return (codepoint >= 0x80 and codepoint <= 0x9f) or
+    return isC1Control(codepoint) or
         codepoint == 0x061c or
         (codepoint >= 0x200b and codepoint <= 0x200f) or
         (codepoint >= 0x2028 and codepoint <= 0x202e) or
@@ -5226,6 +5234,35 @@ test "encodeTerminalSafe makes every byte value terminal-safe UTF-8" {
     }
     try std.testing.expect(std.mem.findScalar(u8, encoded.bytes, 0x1b) == null);
     try std.testing.expect(!encoded.truncated);
+}
+
+test "every reader of the C1 range escapes or drops U+0080 to U+009F, and nothing next to it" {
+    const alloc = std.testing.allocator;
+    const Case = struct { codepoint: u21, c1: bool };
+    for ([_]Case{
+        .{ .codepoint = 0x7e, .c1 = false },
+        .{ .codepoint = 0x80, .c1 = true },
+        .{ .codepoint = 0x9b, .c1 = true },
+        .{ .codepoint = 0x9f, .c1 = true },
+        .{ .codepoint = 0xa0, .c1 = false },
+    }) |case| {
+        errdefer std.debug.print("U+{X:0>4}\n", .{case.codepoint});
+        var utf8: [4]u8 = undefined;
+        const raw = utf8[0..try std.unicode.utf8Encode(case.codepoint, &utf8)];
+        // Text drawn as it is, and a word quoted in a message: a C1
+        // control shows as its escape.
+        const text = try alloc.print("{f}", .{terminalSafeText(raw)});
+        defer alloc.free(text);
+        const quoted = try alloc.print("{f}", .{terminalSafe(raw)});
+        defer alloc.free(quoted);
+        try std.testing.expectEqual(case.c1, !std.mem.eql(u8, text, raw));
+        try std.testing.expectEqual(case.c1, !std.mem.eql(u8, quoted, raw));
+        try std.testing.expectEqual(!case.c1, isTerminalSafeText(raw));
+        // Text drawn without controls: a C1 control draws nothing.
+        const drawn = try dupeWithoutControls(alloc, raw);
+        defer alloc.free(drawn);
+        try std.testing.expectEqualStrings(if (case.c1) "" else raw, drawn);
+    }
 }
 
 test "encodeTerminalSafe escapes UTF-8 C1 controls" {

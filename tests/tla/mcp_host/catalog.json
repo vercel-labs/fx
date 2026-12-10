@@ -117,7 +117,7 @@
         "invariant": "NoRewriteOfMisspelled"
       }
     ],
-    "repair": []
+    "repair": ["ConfigEdit.reload.cfg"]
   },
   {
     "module": "McpRules",
