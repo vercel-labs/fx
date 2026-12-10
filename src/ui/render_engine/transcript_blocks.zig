@@ -2789,16 +2789,25 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
     return .{ .end = index, .next = index };
 }
 
-fn noticeLabelStyle(styles: Styles, tone: types.NoticeTone) []const u8 {
+/// The color of a notice's label, its glyph and "topic:", from its tone's
+/// theme slot: the label slot for neutral and information notices. The glyph
+/// draws bold (`notice_glyph_bold`) and the topic without (`notice_label_weight`).
+fn noticeGlyphStyle(styles: Styles, tone: types.NoticeTone) []const u8 {
     return switch (tone) {
         .information => styles.notice_information_style,
+        .neutral => styles.system_notice_label_style,
         .success => styles.notice_success_style,
         .warning => styles.notice_warning_style,
         .@"error" => styles.notice_error_style,
         .cancelled => styles.notice_cancelled_style,
-        .neutral => styles.system_notice_text_style,
     };
 }
+
+/// Turns bold off after a label's glyph, so a theme slot that is bold, as
+/// the label slot is by default, keeps a bold glyph but draws the topic at
+/// the normal weight.
+const notice_label_weight = "\x1b[22m";
+const notice_glyph_bold = "\x1b[1m";
 
 fn noticeContinuationIndent(text: []const u8, cursor: usize, cols: u16) usize {
     if (cols <= 2 or cursor >= text.len) return 0;
@@ -2817,6 +2826,7 @@ fn appendNoticeRow(
     out: *std.ArrayList(u8),
     alloc: Allocator,
     logical: []const u8,
+    glyph_end: usize,
     label_end: usize,
     start: usize,
     end: usize,
@@ -2841,9 +2851,26 @@ fn appendNoticeRow(
         }
     }
     if (start < @min(end, label_end)) {
-        try out.appendSlice(alloc, noticeLabelStyle(styles, tone));
-        try out.appendSlice(alloc, logical[start..@min(end, label_end)]);
-        try out.appendSlice(alloc, styles.reset_style);
+        const label_row_end = @min(end, label_end);
+        const topic_start = @min(@max(start, glyph_end), label_row_end);
+        if (start < topic_start) {
+            // The glyph carries the tone in its own slot and always draws
+            // bold; unstyled output, such as plain text, gets no escape.
+            const glyph_style = noticeGlyphStyle(styles, tone);
+            try out.appendSlice(alloc, glyph_style);
+            if (glyph_style.len > 0) try out.appendSlice(alloc, notice_glyph_bold);
+            try out.appendSlice(alloc, logical[start..topic_start]);
+            try out.appendSlice(alloc, styles.reset_style);
+        }
+        if (topic_start < label_row_end) {
+            // The "topic:" draws in the glyph's color at the normal weight.
+            // Unstyled output, such as plain text, gets no escape.
+            const topic_style = noticeGlyphStyle(styles, tone);
+            try out.appendSlice(alloc, topic_style);
+            if (topic_style.len > 0) try out.appendSlice(alloc, notice_label_weight);
+            try out.appendSlice(alloc, logical[topic_start..label_row_end]);
+            try out.appendSlice(alloc, styles.reset_style);
+        }
     }
     if (end > label_end or break_escapes.len > 0) {
         try out.appendSlice(alloc, styles.system_notice_text_style);
@@ -2898,6 +2925,8 @@ pub fn renderSemanticNoticeForPresentation(
     defer logical.deinit(alloc);
     try logical.appendSlice(alloc, types.noticeGlyph(notice.tone));
     try logical.append(alloc, ' ');
+    // The glyph keeps its slot's weight; the "topic:" after it does not.
+    const glyph_end = logical.items.len;
     // An empty topic drops the "topic:" label and renders the body alone.
     if (notice.topic.len > 0) {
         try logical.appendSlice(alloc, notice.topic);
@@ -2937,6 +2966,7 @@ pub fn renderSemanticNoticeForPresentation(
             &out,
             alloc,
             logical.items,
+            glyph_end,
             label_end,
             cursor,
             line.end,
@@ -4475,6 +4505,7 @@ fn appendWithoutAsciiWhitespace(out: *std.ArrayList(u8), alloc: Allocator, text:
 test "semantic notice renders every tone and resets before following content" {
     const alloc = std.testing.allocator;
     const styles: Styles = .{
+        .system_notice_label_style = "\x1b[35m",
         .system_notice_text_style = "\x1b[37m",
         .reset_style = "\x1b[0m",
         .notice_information_style = "\x1b[36m",
@@ -4484,10 +4515,10 @@ test "semantic notice renders every tone and resets before following content" {
         .notice_cancelled_style = "\x1b[90m",
     };
     const tones = [_]types.NoticeTone{ .information, .success, .warning, .@"error", .cancelled };
-    const label_styles = [_][]const u8{ "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[90m" };
-    const glyphs = [_][]const u8{ "i", "✓", "⚠", "✗", "⊘" };
+    const glyph_styles = [_][]const u8{ "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[90m" };
+    const glyphs = [_][]const u8{ "i", "✓", "!", "✗", "⊘" };
 
-    for (tones, label_styles, glyphs) |tone, label_style, glyph| {
+    for (tones, glyph_styles, glyphs) |tone, glyph_style, glyph| {
         const rendered = try renderSemanticNotice(alloc, .{
             .topic = "topic",
             .tone = tone,
@@ -4496,8 +4527,8 @@ test "semantic notice renders every tone and resets before following content" {
         defer alloc.free(rendered);
 
         const expected = try alloc.print(
-            "{s}{s} topic:\x1b[0m\x1b[37m body\x1b[0m",
-            .{ label_style, glyph },
+            "{s}\x1b[1m{s} \x1b[0m{s}\x1b[22mtopic:\x1b[0m\x1b[37m body\x1b[0m",
+            .{ glyph_style, glyph, glyph_style },
         );
         defer alloc.free(expected);
         try std.testing.expectEqualStrings(expected, rendered);
@@ -4520,6 +4551,7 @@ test "semantic notice renders every tone and resets before following content" {
 test "semantic notice glyph grid regression locks tone markers and lowercase topic" {
     const alloc = std.testing.allocator;
     const styles: Styles = .{
+        .system_notice_label_style = "\x1b[35m",
         .system_notice_text_style = "\x1b[37m",
         .reset_style = "\x1b[0m",
         .notice_information_style = "\x1b[36m",
@@ -4533,14 +4565,14 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
         topic: []const u8,
         body: []const u8,
         row_text: []const u8,
-        label_fg: u8,
+        glyph_fg: u8,
     }{
-        .{ .tone = .neutral, .topic = "session", .body = "renamed to \"custom models\"", .row_text = "* session: renamed to \"custom models\"", .label_fg = 7 },
-        .{ .tone = .information, .topic = "background", .body = "command #7 started", .row_text = "i background: command #7 started", .label_fg = 6 },
-        .{ .tone = .success, .topic = "update", .body = "fx has been updated to v9.9.9", .row_text = "✓ update: fx has been updated to v9.9.9", .label_fg = 2 },
-        .{ .tone = .warning, .topic = "skills", .body = "1 discovery issue", .row_text = "⚠ skills: 1 discovery issue", .label_fg = 3 },
-        .{ .tone = .@"error", .topic = "session", .body = "usage: /rename <title>", .row_text = "✗ session: usage: /rename <title>", .label_fg = 1 },
-        .{ .tone = .cancelled, .topic = "system", .body = "cancelled", .row_text = "⊘ system: cancelled", .label_fg = 8 },
+        .{ .tone = .neutral, .topic = "session", .body = "renamed to \"custom models\"", .row_text = "» session: renamed to \"custom models\"", .glyph_fg = 5 },
+        .{ .tone = .information, .topic = "background", .body = "command #7 started", .row_text = "i background: command #7 started", .glyph_fg = 6 },
+        .{ .tone = .success, .topic = "update", .body = "fx has been updated to v9.9.9", .row_text = "✓ update: fx has been updated to v9.9.9", .glyph_fg = 2 },
+        .{ .tone = .warning, .topic = "skills", .body = "1 discovery issue", .row_text = "! skills: 1 discovery issue", .glyph_fg = 3 },
+        .{ .tone = .@"error", .topic = "session", .body = "usage: /rename <title>", .row_text = "✗ session: usage: /rename <title>", .glyph_fg = 1 },
+        .{ .tone = .cancelled, .topic = "system", .body = "cancelled", .row_text = "⊘ system: cancelled", .glyph_fg = 8 },
     };
 
     for (cases) |case| {
@@ -4560,7 +4592,7 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
         try grid.rowTextTrimmed(1, &row);
         try std.testing.expectEqualStrings(case.row_text, row.items);
 
-        // The glyph and lowercase topic carry the tone color; the body is grey.
+        // The glyph and its topic carry the tone color; the body is grey.
         // Columns are 1-based: glyph, space, topic cells, then the colon.
         const colon_col: u16 = @intCast(3 + case.topic.len);
         const fg_index = struct {
@@ -4571,15 +4603,49 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
                 };
             }
         }.get;
-        try std.testing.expectEqual(case.label_fg, fg_index(grid.cellAt(1, 1).?));
-        try std.testing.expectEqual(case.label_fg, fg_index(grid.cellAt(1, colon_col).?));
+        try std.testing.expectEqual(case.glyph_fg, fg_index(grid.cellAt(1, 1).?));
+        try std.testing.expectEqual(case.glyph_fg, fg_index(grid.cellAt(1, 3).?));
+        try std.testing.expectEqual(case.glyph_fg, fg_index(grid.cellAt(1, colon_col).?));
         try std.testing.expectEqual(@as(u8, 7), fg_index(grid.cellAt(1, colon_col + 2).?));
     }
+}
+
+test "a notice glyph and its topic take the tone's theme slot, the glyph bold and the topic at the normal weight" {
+    const alloc = std.testing.allocator;
+    const styles: Styles = .{
+        .system_notice_label_style = "<L>",
+        .system_notice_text_style = "<T>",
+        .reset_style = "<R>",
+        .notice_information_style = "<I>",
+        .notice_success_style = "<S>",
+        .notice_warning_style = "<W>",
+        .notice_error_style = "<E>",
+        .notice_cancelled_style = "<C>",
+    };
+    const cases = [_]struct { tone: types.NoticeTone, row: []const u8 }{
+        .{ .tone = .neutral, .row = "<L>\x1b[1m» <R><L>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .information, .row = "<I>\x1b[1mi <R><I>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .success, .row = "<S>\x1b[1m✓ <R><S>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .warning, .row = "<W>\x1b[1m! <R><W>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .@"error", .row = "<E>\x1b[1m✗ <R><E>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .cancelled, .row = "<C>\x1b[1m⊘ <R><C>\x1b[22mauth:<R><T> connected<R>" },
+    };
+    for (cases) |case| {
+        const rendered = try renderSemanticNotice(alloc, .{ .topic = "auth", .tone = case.tone, .body = "connected" }, styles, 40);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(case.row, rendered);
+    }
+
+    // With no styles, as in plain output, the label gets no escape at all.
+    const plain = try renderSemanticNotice(alloc, .{ .topic = "auth", .tone = .warning, .body = "connected" }, .{}, 40);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("! auth: connected", plain);
 }
 
 test "semantic notice detail renders dim on its own indented rows" {
     const alloc = std.testing.allocator;
     const styles: Styles = .{
+        .system_notice_label_style = "<L>",
         .system_notice_text_style = "<T>",
         .dim_style = "<D>",
         .reset_style = "<R>",
@@ -4592,7 +4658,7 @@ test "semantic notice detail renders dim on its own indented rows" {
     }, styles, 20);
     defer alloc.free(rendered);
     try std.testing.expectEqualStrings(
-        "<T>* <R><T>Using Vercel team<R>\n  <T>Acme (acme).<R>\n  <D>Get more tokens<R>\n  <D>with a pass<R>",
+        "<L>\x1b[1m» <R><T>Using Vercel team<R>\n  <T>Acme (acme).<R>\n  <D>Get more tokens<R>\n  <D>with a pass<R>",
         rendered,
     );
 
@@ -4636,7 +4702,7 @@ test "a warning notice leads with the status line's warning sign" {
         .body = "x",
     }, .{}, 80);
     defer alloc.free(rendered);
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "⚠ "));
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "! "));
 }
 
 test "semantic notice topics never render the tool-activity bullet or forced capitalization" {
@@ -4675,7 +4741,7 @@ test "semantic notice keeps an OSC 8 target hidden, clickable, and underlined" {
     var row: std.ArrayList(u8) = .empty;
     defer row.deinit(alloc);
     try grid.rowTextTrimmed(1, &row);
-    try std.testing.expectEqualStrings("* feedback: Open feedback form.", row.items);
+    try std.testing.expectEqualStrings("» feedback: Open feedback form.", row.items);
 
     const link_cell = grid.cellAt(1, 13).?;
     try std.testing.expectEqual(@as(u21, 'O'), link_cell.codepoint);
@@ -4823,7 +4889,7 @@ test "a labeled notice link shows its URL only in the full transcript" {
     try compact_grid.feed(compact);
     const compact_row = try gridFirstRowText(alloc, &compact_grid);
     defer alloc.free(compact_row);
-    try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass", compact_row);
+    try std.testing.expectEqualStrings("! Subscribe to Token Pass", compact_row);
     try expectLinkedText(alloc, &compact_grid, "Subscribe to Token Pass", "https://fx.sh/token-pass");
 
     const full = try renderSemanticNoticeForPresentation(alloc, .{
@@ -4837,7 +4903,7 @@ test "a labeled notice link shows its URL only in the full transcript" {
     try full_grid.feed(full);
     const full_row = try gridFirstRowText(alloc, &full_grid);
     defer alloc.free(full_row);
-    try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass (https://fx.sh/token-pass)", full_row);
+    try std.testing.expectEqualStrings("! Subscribe to Token Pass (https://fx.sh/token-pass)", full_row);
 }
 
 test "a notice row that breaks after a slash keeps the end right after it" {
@@ -5404,7 +5470,7 @@ test "a notice keeps a short bare URL whole and still links it" {
     try grid.feed(rendered);
     const row = try gridFirstRowText(alloc, &grid);
     defer alloc.free(row);
-    try std.testing.expectEqualStrings("⚠ Could not open https://fx.sh/feedback. Open it manually.", row);
+    try std.testing.expectEqualStrings("! Could not open https://fx.sh/feedback. Open it manually.", row);
     try expectLinkedText(alloc, &grid, url, url);
     try expectUnderlinedExactlyWhereLinked(&grid);
 }
@@ -5424,7 +5490,7 @@ test "a notice link shows the real host after userinfo" {
     try grid.feed(rendered);
     const row = try gridFirstRowText(alloc, &grid);
     defer alloc.free(row);
-    try std.testing.expectEqualStrings("⚠ Open evil.example now", row);
+    try std.testing.expectEqualStrings("! Open evil.example now", row);
     try expectLinkedText(alloc, &grid, "evil.example", url);
 }
 
@@ -5471,7 +5537,7 @@ test "a notice link stops before escaped outside bytes" {
     try grid.feed(rendered);
     const row = try gridFirstRowText(alloc, &grid);
     defer alloc.free(row);
-    try std.testing.expectEqualStrings("* Open https://evil.example\\x07fake now", row);
+    try std.testing.expectEqualStrings("» Open https://evil.example\\x07fake now", row);
     try std.testing.expectEqual(@as(u21, 'h'), grid.cellAt(1, 8).?.codepoint);
     try std.testing.expectEqualStrings("https://evil.example", grid.hyperlinkUrl(grid.cellAt(1, 8).?.style.hyperlink_id).?);
     try std.testing.expectEqual(@as(u21, 'f'), grid.cellAt(1, 32).?.codepoint);
@@ -5545,10 +5611,10 @@ test "background semantic notices render one topic for launch and failure" {
 test "semantic notice tree branches align with the header while wrapped prose stays indented" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { body: []const u8, cols: u16, expected: []const u8 }{
-        .{ .body = "2 skills loaded\n├ Loaded alpha\n└ Loaded beta", .cols = 40, .expected = "* 2 skills loaded\n├ Loaded alpha\n└ Loaded beta" },
-        .{ .body = "Ready\n└ alpha beta gamma", .cols = 12, .expected = "* Ready\n└ alpha beta\n  gamma" },
-        .{ .body = "alpha └ beta", .cols = 8, .expected = "* alpha\n  └ beta" },
-        .{ .body = "Ready\nordinary prose", .cols = 40, .expected = "* Ready\n  ordinary prose" },
+        .{ .body = "2 skills loaded\n├ Loaded alpha\n└ Loaded beta", .cols = 40, .expected = "» 2 skills loaded\n├ Loaded alpha\n└ Loaded beta" },
+        .{ .body = "Ready\n└ alpha beta gamma", .cols = 12, .expected = "» Ready\n└ alpha beta\n  gamma" },
+        .{ .body = "alpha └ beta", .cols = 8, .expected = "» alpha\n  └ beta" },
+        .{ .body = "Ready\nordinary prose", .cols = 40, .expected = "» Ready\n  ordinary prose" },
     };
     for (cases) |case| {
         const rendered = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = case.body }, .{}, case.cols);
@@ -5564,7 +5630,7 @@ test "semantic notice tree branches align with the header while wrapped prose st
     var grid = try vt_emulator.Grid.init(alloc, 40, 4);
     defer grid.deinit();
     try grid.feed(styled);
-    try std.testing.expectEqual(@as(u21, '*'), grid.cellAt(1, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '»'), grid.cellAt(1, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '├'), grid.cellAt(2, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '└'), grid.cellAt(3, 1).?.codepoint);
 }
@@ -7748,8 +7814,8 @@ test "compact presentation hides context notices while full presentation retains
     defer first_full.deinit(alloc);
     const second_full = try renderEntryToBlockForPresentation(alloc, entries.items[2], 80, .{}, .full);
     defer second_full.deinit(alloc);
-    try std.testing.expectEqualStrings("⚠ context: first warning", first_full.bytes);
-    try std.testing.expectEqualStrings("⚠ context: second warning", second_full.bytes);
+    try std.testing.expectEqualStrings("! context: first warning", first_full.bytes);
+    try std.testing.expectEqualStrings("! context: second warning", second_full.bytes);
     try std.testing.expectEqual(TranscriptEntryClass.context_notice, entryClassForEntry(entries.items[0]));
 }
 

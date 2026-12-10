@@ -2986,7 +2986,7 @@ test "session_commands handleModel reports current model for empty query" {
 
     try Commands(FakeApp).handleModel(&app, (&app).agent(), "");
 
-    try std.testing.expectEqualStrings("* model: anthropic/claude-opus-4.6\n", app.text());
+    try std.testing.expectEqualStrings("» model: anthropic/claude-opus-4.6\n", app.text());
     try std.testing.expect(app.agent().worker.synced_model == null);
     try std.testing.expectEqualStrings("", app.terminalTitleLabelText());
 }
@@ -3011,7 +3011,7 @@ test "session_commands handleModel resolves fuzzy cached model and syncs queued 
         "fx v" ++ build_options.app_version ++ " | workspace",
         app.terminalTitleLabelText(),
     );
-    try expectTranscriptContains(&app, "* Switched to anthropic/claude-sonnet-4-20250514");
+    try expectTranscriptContains(&app, "» Switched to anthropic/claude-sonnet-4-20250514");
 }
 
 test "session_commands handleModel picks the model the Models menu lists first" {
@@ -3160,19 +3160,19 @@ test "session_commands handleAllowlist adds lists and removes workspace rules" {
     app.tool_registry = .{ .tools = &.{builtin_tools.read_file} };
 
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add command \"git *\"");
-    try expectTranscriptContains(&app, "* allowlist: added command: \"git *\"");
+    try expectTranscriptContains(&app, "» allowlist: added command: \"git *\"");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add tool read_file");
-    try expectTranscriptContains(&app, "* allowlist: added tool read: \"*\"");
+    try expectTranscriptContains(&app, "» allowlist: added tool read: \"*\"");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add url \"https://example.com/*\"");
-    try expectTranscriptContains(&app, "* allowlist: added url: \"https://example.com/*\"");
+    try expectTranscriptContains(&app, "» allowlist: added url: \"https://example.com/*\"");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add command echo");
-    try expectTranscriptContains(&app, "* allowlist: added command: \"echo\"");
+    try expectTranscriptContains(&app, "» allowlist: added command: \"echo\"");
 
     _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "read", "docs/*", .allow);
 
@@ -3187,19 +3187,19 @@ test "session_commands handleAllowlist adds lists and removes workspace rules" {
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "");
-    try expectTranscriptContains(&app, "* allowlist: effective persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: effective persistent allow rules:");
     try expectTranscriptContains(&app, "  tools:\n    read: workspace, docs/*");
     try expectTranscriptContains(&app, "  commands:\n    git *, echo");
     try expectTranscriptContains(&app, "  urls:\n    https://example.com/*");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
-    try expectTranscriptContains(&app, "* allowlist: effective persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: effective persistent allow rules:");
     try expectTranscriptContains(&app, "  commands:\n    git *, echo");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove command \"git *\"");
-    try expectTranscriptContains(&app, "* allowlist: removed command: \"git *\"");
+    try expectTranscriptContains(&app, "» allowlist: removed command: \"git *\"");
 
     var after_remove = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
     defer after_remove.deinit(std.testing.allocator);
@@ -3211,11 +3211,11 @@ test "session_commands handleAllowlist adds lists and removes workspace rules" {
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset tools");
-    try expectTranscriptContains(&app, "* allowlist: reset tools: removed 2 rules");
+    try expectTranscriptContains(&app, "» allowlist: reset tools: removed 2 rules");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset all");
-    try expectTranscriptContains(&app, "* allowlist: reset all: removed 2 rules");
+    try expectTranscriptContains(&app, "» allowlist: reset all: removed 2 rules");
 
     var after_reset = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
     defer after_reset.deinit(std.testing.allocator);
@@ -3223,7 +3223,7 @@ test "session_commands handleAllowlist adds lists and removes workspace rules" {
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
-    try expectTranscriptContains(&app, "* allowlist: effective persistent allow rules: (none)");
+    try expectTranscriptContains(&app, "» allowlist: effective persistent allow rules: (none)");
 }
 
 test "allowlist scopes are global and workspace, and the older user and local still work" {
@@ -3248,10 +3248,10 @@ test "allowlist scopes are global and workspace, and the older user and local st
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "workspace add command \"workspace *\"");
     try expectTranscriptContains(&app, "command: \"workspace *\" (scope=workspace)");
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view global");
-    try expectTranscriptContains(&app, "* allowlist: global persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: global persistent allow rules:");
     try expectTranscriptContains(&app, "global *");
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view workspace");
-    try expectTranscriptContains(&app, "* allowlist: workspace persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: workspace persistent allow rules:");
     try expectTranscriptContains(&app, "workspace *");
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "nowhere add command \"x *\"");
     try expectTranscriptContains(&app, "usage: /allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]");
@@ -3283,19 +3283,19 @@ test "session_commands allowlist scopes expose and mutate hidden user rules inde
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view global");
-    try expectTranscriptContains(&app, "* allowlist: global persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: global persistent allow rules:");
     try expectTranscriptContains(&app, "user *");
     try expectTranscriptContains(&app, "global rules are shadowed by workspace settings");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view workspace");
-    try expectTranscriptContains(&app, "* allowlist: workspace persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: workspace persistent allow rules:");
     try expectTranscriptContains(&app, "local *");
     try std.testing.expect(std.mem.find(u8, app.text(), "user *") == null);
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view effective");
-    try expectTranscriptContains(&app, "* allowlist: effective persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: effective persistent allow rules:");
     try expectTranscriptContains(&app, "local *");
     try std.testing.expect(std.mem.find(u8, app.text(), "user *") == null);
 
@@ -3375,7 +3375,7 @@ test "web_fetch allowlist add remove view and reset persist exact canonical doma
     defer app.deinit();
 
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add web-fetch-domain Example.COM.");
-    try expectTranscriptContains(&app, "* allowlist: added web-fetch-domain: \"domain:example.com\"");
+    try expectTranscriptContains(&app, "» allowlist: added web-fetch-domain: \"domain:example.com\"");
 
     var settings = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
     defer settings.deinit(std.testing.allocator);
@@ -3388,13 +3388,13 @@ test "web_fetch allowlist add remove view and reset persist exact canonical doma
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove web-fetch-domain EXAMPLE.com");
-    try expectTranscriptContains(&app, "* allowlist: removed web-fetch-domain: \"domain:example.com\"");
+    try expectTranscriptContains(&app, "» allowlist: removed web-fetch-domain: \"domain:example.com\"");
 
     _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "web_fetch", "domain:example.com", .allow);
     _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "web_fetch", "domain:example.org", .allow);
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset web-fetch-domains");
-    try expectTranscriptContains(&app, "* allowlist: reset web-fetch-domains: removed 2 rules");
+    try expectTranscriptContains(&app, "» allowlist: reset web-fetch-domains: removed 2 rules");
 }
 
 test "web_fetch allowlist rejects wildcard url shaped and tool wide authorization" {
@@ -3500,7 +3500,7 @@ test "session_commands handleAllowlist recognizes tools from the active registry
     app.tool_registry = .{ .tools = &.{provider_tool} };
 
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add tool provider_custom");
-    try expectTranscriptContains(&app, "* allowlist: added tool provider_custom: \"*\"");
+    try expectTranscriptContains(&app, "» allowlist: added tool provider_custom: \"*\"");
 
     var settings = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
     defer settings.deinit(std.testing.allocator);
@@ -3528,7 +3528,7 @@ test "session_commands rejects invalid ultrafast payloads without changing the r
 
 test "session_commands /ultrafast on a model without Ultrafast says so once instead of a request state" {
     const alloc = std.testing.allocator;
-    const unavailable = "* ultrafast: This model does not come with an Ultrafast mode.";
+    const unavailable = "» ultrafast: This model does not come with an Ultrafast mode.";
     for ([_][]const u8{ "", "status", "on" }) |payload| {
         var app = try FakeApp.init(alloc, "/tmp/workspace", "google/gemini-4-neon");
         defer app.deinit();
@@ -3553,7 +3553,7 @@ test "session_commands /ultrafast status on a model with Ultrafast keeps the req
 
     try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "status");
 
-    try expectTranscriptContains(&app, "* ultrafast: requested: off");
+    try expectTranscriptContains(&app, "» ultrafast: requested: off");
     try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
 }
 
@@ -3569,7 +3569,7 @@ test "session_commands /ultrafast status never hides an active request" {
             try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
 
             try std.testing.expect(app.agent().worker.ultrafast_mode);
-            try expectTranscriptContains(&app, "* ultrafast: requested: on");
+            try expectTranscriptContains(&app, "» ultrafast: requested: on");
             try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
         }
     }
@@ -3585,7 +3585,7 @@ test "session_commands /ultrafast on with a request already on reports it instea
         try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
 
         try std.testing.expect(app.agent().worker.ultrafast_mode);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: requested on"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "» ultrafast: requested on"));
         try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
         try std.testing.expect(std.mem.find(u8, app.text(), "cannot confirm") == null);
         try std.testing.expect(std.mem.find(u8, app.text(), "still loading") == null);
@@ -3598,12 +3598,12 @@ test "session_commands /ultrafast does not say an OpenAI model lacks Ultrafast b
     var status_app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
     defer status_app.deinit();
     try Commands(FakeApp).handleUltrafast(&status_app, (&status_app).agent(), "status");
-    try expectTranscriptContains(&status_app, "* ultrafast: requested: off");
+    try expectTranscriptContains(&status_app, "» ultrafast: requested: off");
     try std.testing.expect(std.mem.find(u8, status_app.text(), "does not come with") == null);
 
     const cases = [_]struct { loading: bool, notice: []const u8 }{
-        .{ .loading = true, .notice = "* ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment." },
-        .{ .loading = false, .notice = "* ultrafast: fx cannot confirm that this model has an Ultrafast mode, so Ultrafast stays off." },
+        .{ .loading = true, .notice = "» ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment." },
+        .{ .loading = false, .notice = "» ultrafast: fx cannot confirm that this model has an Ultrafast mode, so Ultrafast stays off." },
     };
     for (cases) |case| {
         var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
@@ -3630,7 +3630,7 @@ test "session_commands /ultrafast on an OpenAI model whose loaded catalog entry 
         try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
 
         try std.testing.expect(!app.agent().worker.ultrafast_mode);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: This model does not come with an Ultrafast mode."));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "» ultrafast: This model does not come with an Ultrafast mode."));
     }
 }
 
@@ -3647,7 +3647,7 @@ test "session_commands /ultrafast on refuses a model off the Ultrafast route eve
         try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
 
         try std.testing.expect(!app.agent().worker.ultrafast_mode);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: This model does not come with an Ultrafast mode."));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "» ultrafast: This model does not come with an Ultrafast mode."));
         try std.testing.expect(std.mem.find(u8, app.text(), "requested") == null);
         try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
     }
@@ -3671,7 +3671,7 @@ test "session_commands /ultrafast on decides and explains from one read of the c
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(
         u8,
         app.text(),
-        "* ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
+        "» ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
     ));
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
 }
@@ -3714,7 +3714,7 @@ test "session_commands /ultrafast on says still loading from the read it refused
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(
         u8,
         app.text(),
-        "* ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
+        "» ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
     ));
     try std.testing.expect(std.mem.find(u8, app.text(), "cannot confirm") == null);
 }
@@ -3728,7 +3728,7 @@ test "session_commands /ultrafast off on a model without Ultrafast still turns a
     try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "off");
 
     try std.testing.expect(!app.agent().worker.ultrafast_mode);
-    try expectTranscriptContains(&app, "* ultrafast: requested off");
+    try expectTranscriptContains(&app, "» ultrafast: requested off");
     try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
 }
 
@@ -3745,7 +3745,7 @@ test "session_commands /effort says still loading from the read it refused on" {
 
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
     try std.testing.expectEqualStrings(
-        "* effort: levels for openai/gpt-6-astra are still loading; try /effort again in a moment\n",
+        "» effort: levels for openai/gpt-6-astra are still loading; try /effort again in a moment\n",
         app.text(),
     );
 }
@@ -3763,7 +3763,7 @@ test "session_commands /fast on says still loading from the read it refused on" 
 
     try std.testing.expect(!app.fast_mode);
     try std.testing.expectEqualStrings(
-        "* fast: Fast mode availability for this model is still loading; try /fast again in a moment.\n",
+        "» fast: Fast mode availability for this model is still loading; try /fast again in a moment.\n",
         app.text(),
     );
 }
@@ -3792,7 +3792,7 @@ test "session_commands applyFastChange refuses fast mode on an unlisted Gateway 
     try std.testing.expect(!app.agent().worker.ultrafast_mode);
     try std.testing.expect(app.agent().worker.synced_fast_mode == null);
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
-    try expectTranscriptContains(&app, "* fast: fx cannot confirm that this model has a fast mode, so fast mode stays off.");
+    try expectTranscriptContains(&app, "» fast: fx cannot confirm that this model has a fast mode, so fast mode stays off.");
 }
 
 test "session_commands /fast on a Token Pass model reads capabilities once" {
@@ -4013,7 +4013,7 @@ test "session_commands toggleFast reports unsupported model and redraws footer" 
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expect(app.agent().worker.synced_fast_mode == null);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.fast_sync_count);
-    try expectTranscriptContains(&app, "* fast: This model does not come with a fast mode.");
+    try expectTranscriptContains(&app, "» fast: This model does not come with a fast mode.");
 }
 
 test "session_commands toggleFast disables stale fast mode for unsupported model" {
@@ -4074,7 +4074,7 @@ test "session_commands toggleFast syncs queued fast mode for supported models" {
     try std.testing.expect(app.fast_mode);
     try std.testing.expectEqual(@as(?bool, true), app.agent().worker.synced_fast_mode);
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.fast_sync_count);
-    try expectTranscriptContains(&app, "* fast: on");
+    try expectTranscriptContains(&app, "» fast: on");
 }
 
 test "session_commands selectModelFromPicker skips effort changes for models without reasoning support" {
@@ -4143,23 +4143,23 @@ test "session_commands /effort and ctrl+t say why a model offers no levels" {
     defer app.deinit();
 
     try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
-    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+    try std.testing.expectEqualStrings("» effort: provider/plain has no levels to choose from\n", app.text());
     app.clearTranscript();
     try Commands(FakeApp).cycleEffort(&app, (&app).agent());
-    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+    try std.testing.expectEqualStrings("» effort: provider/plain has no levels to choose from\n", app.text());
 
     // Until the catalog loads, each names what to try again.
     app.model_cache_loading = true;
     app.clearTranscript();
     try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "high") == .done);
     try std.testing.expectEqualStrings(
-        "* effort: levels for provider/plain are still loading; try /effort again in a moment\n",
+        "» effort: levels for provider/plain are still loading; try /effort again in a moment\n",
         app.text(),
     );
     app.clearTranscript();
     try Commands(FakeApp).cycleEffort(&app, (&app).agent());
     try std.testing.expectEqualStrings(
-        "* effort: levels for provider/plain are still loading; try ctrl+t again in a moment\n",
+        "» effort: levels for provider/plain are still loading; try ctrl+t again in a moment\n",
         app.text(),
     );
 
@@ -4176,11 +4176,11 @@ test "session_commands model and effort notices draw escapes in the model id as 
 
     // No levels, and levels still loading.
     try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
-    try std.testing.expectEqualStrings("* effort: acme/\\x1b[31mred has no levels to choose from\n", app.text());
+    try std.testing.expectEqualStrings("» effort: acme/\\x1b[31mred has no levels to choose from\n", app.text());
     app.model_cache_loading = true;
     app.clearTranscript();
     try Commands(FakeApp).cycleEffort(&app, (&app).agent());
-    try std.testing.expectEqualStrings("* effort: levels for acme/\\x1b[31mred are still loading; try ctrl+t again in a moment\n", app.text());
+    try std.testing.expectEqualStrings("» effort: levels for acme/\\x1b[31mred are still loading; try ctrl+t again in a moment\n", app.text());
     app.model_cache_loading = false;
 
     // A level the model does not list, no level, and one it lists.
@@ -4209,10 +4209,10 @@ test "session_commands /effort and ctrl+t say a listed model has no levels while
     app.model_cache_loading = true;
 
     try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
-    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+    try std.testing.expectEqualStrings("» effort: provider/plain has no levels to choose from\n", app.text());
     app.clearTranscript();
     try Commands(FakeApp).cycleEffort(&app, (&app).agent());
-    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+    try std.testing.expectEqualStrings("» effort: provider/plain has no levels to choose from\n", app.text());
 }
 
 test "session_commands effort cycle via ctrl+t says still loading from the read it refused on" {
@@ -4226,7 +4226,7 @@ test "session_commands effort cycle via ctrl+t says still loading from the read 
 
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
     try std.testing.expectEqualStrings(
-        "* effort: levels for openai/gpt-6-astra are still loading; try ctrl+t again in a moment\n",
+        "» effort: levels for openai/gpt-6-astra are still loading; try ctrl+t again in a moment\n",
         app.text(),
     );
 }
@@ -4412,7 +4412,7 @@ test "session_commands user save notice uses one post-commit load after legacy c
     try Commands(FakeApp).handleModel(&app, (&app).agent(), "user/new");
 
     try std.testing.expectEqual(@as(usize, 1), app.post_commit_resolution_count);
-    try expectTranscriptContains(&app, "* model: saved to global settings (scope=global)");
+    try expectTranscriptContains(&app, "» model: saved to global settings (scope=global)");
     try std.testing.expect(std.mem.find(u8, app.text(), "model=project") == null);
     try expectTranscriptContains(&app, "normalized 1 legacy value across 1 workspace");
     try expectTranscriptContains(&app, "settings.json.preference-migration.model.");
@@ -4445,7 +4445,7 @@ test "session_commands durable user save survives post-commit resolver failure" 
     try Commands(FakeApp).handleModel(&app, (&app).agent(), "user/new");
 
     try std.testing.expectEqual(@as(usize, 1), app.post_commit_resolution_count);
-    try expectTranscriptContains(&app, "⚠ model: saved to global settings (scope=global)");
+    try expectTranscriptContains(&app, "! model: saved to global settings (scope=global)");
     try expectTranscriptContains(&app, "next-startup source unknown");
     try expectTranscriptContains(&app, "normalized 1 legacy value across 1 workspace");
     try expectTranscriptContains(&app, "settings.json.preference-migration.model.");
@@ -4479,7 +4479,7 @@ test "session_commands durable user save survives post-commit resolver diagnosti
     try Commands(FakeApp).handleModel(&app, (&app).agent(), "user/new");
 
     try std.testing.expectEqual(@as(usize, 1), app.post_commit_resolution_count);
-    try expectTranscriptContains(&app, "⚠ model: saved to global settings (scope=global)");
+    try expectTranscriptContains(&app, "! model: saved to global settings (scope=global)");
     try expectTranscriptContains(&app, "next-startup source unknown (DurablePathUnsafe)");
 }
 
@@ -4544,7 +4544,7 @@ test "session_commands allowlist durable save survives post-commit resolver diag
         "global add command \"git status *\"",
     );
 
-    try expectTranscriptContains(&app, "⚠ allowlist: added command");
+    try expectTranscriptContains(&app, "! allowlist: added command");
     try expectTranscriptContains(&app, "(scope=global)");
     try expectTranscriptContains(
         &app,

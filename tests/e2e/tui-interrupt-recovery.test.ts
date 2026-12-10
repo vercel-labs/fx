@@ -210,7 +210,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
         // reserved binding never runs /version.
         await pressCtrlC();
         await session.waitForText("press ctrl+c again to exit", TIMEOUT);
-        expect((await session.capturePaneGrid()).join("\n")).not.toContain("* version:");
+        expect((await session.capturePaneGrid()).join("\n")).not.toContain("» version:");
         expect(session.isPaneAlive()).toBe(true);
       }
     },

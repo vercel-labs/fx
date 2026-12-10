@@ -1732,7 +1732,7 @@ describe.skipIf(!tmuxAvailable())("tui: model command case", () => {
         await session.waitForComposer(10_000);
         await session.pasteText("/model anthropic/claude-opus-4.7 auto");
         await session.sendKeys("Enter");
-        await session.waitForText("* Switched to anthropic/claude-opus-4.7", 10_000);
+        await session.waitForText("» Switched to anthropic/claude-opus-4.7", 10_000);
         await session.waitForComposer(10_000);
         await session.pasteText(after);
         await session.sendKeys("Enter");

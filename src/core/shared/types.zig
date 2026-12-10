@@ -67,15 +67,17 @@ pub const SemanticNotice = struct {
 };
 
 /// Status glyph leading every semantic notice, keyed by tone. Tool activity owns "●",
-/// so notices use other marks; "⚠" matches the status line's warning sign, and "*" avoids the footer's middot.
+/// so notices use other marks. A neutral notice leads with "»", a quiet mark
+/// that no other part of the screen uses, and a warning with "!". The renderer
+/// draws every glyph bold.
 pub fn noticeGlyph(tone: NoticeTone) []const u8 {
     return switch (tone) {
         .information => "i",
         .success => "✓",
-        .warning => "⚠",
+        .warning => "!",
         .@"error" => "✗",
         .cancelled => "⊘",
-        .neutral => "*",
+        .neutral => "»",
     };
 }
 
