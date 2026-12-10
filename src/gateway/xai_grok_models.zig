@@ -1,5 +1,4 @@
 const std = @import("std");
-const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const grok_session = @import("../core/auth/grok_session.zig");
