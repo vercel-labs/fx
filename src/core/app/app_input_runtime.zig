@@ -3877,6 +3877,21 @@ pub fn Runtime(comptime App: type) type {
             app.skills.syncMentionMenu(editor.input.items, editor.cursor);
         }
 
+        /// Another draft is in the composer: the agent's on screen after a
+        /// switch, or the one the agent list gives back. A `$` list open
+        /// for the text before it closes, because its range is in that text,
+        /// and this draft's own `$` word at the cursor opens its list, unless
+        /// Esc or a recall hid it for this draft or a menu searches with the
+        /// composer. A `/skills` list is left to its own close.
+        pub fn syncSkillListToDraft(app: *App) void {
+            if (comptime !@hasField(App, "skills")) return;
+            if (app.skills.menu.active) {
+                if (!app.skills.menu.origin.isMention()) return;
+                app.skills.closeMenu();
+            }
+            _ = openSkillMentionFromText(app);
+        }
+
         /// The `$` word at the cursor shows the skill list, as an `@` path
         /// shows the file list: after any edit that leaves one there,
         /// and not while Esc hid it or a menu searches with the composer. An
@@ -4792,6 +4807,8 @@ const RoutingWorker = struct {
     submitted_question_count: usize = 0,
     question_submission_fails: bool = false,
     cancel_requested: bool = false,
+    /// What the last interactive cancel decided its line asks.
+    cancel_question: ?types.CancelQuestion = null,
     question_source: worker_runtime.QuestionPromptSource = .agent_question,
     admission_snapshot: worker_runtime.InteractiveAdmissionSnapshot = .open,
     queued_count: usize = 0,
@@ -4830,8 +4847,9 @@ const RoutingWorker = struct {
         self.cancel_requested = true;
     }
 
-    pub fn requestInteractiveCancel(self: *RoutingWorker) void {
+    pub fn requestInteractiveCancel(self: *RoutingWorker, question: types.CancelQuestion) void {
         self.cancel_requested = true;
+        self.cancel_question = question;
     }
 
     pub fn interactiveAdmissionSnapshot(self: *RoutingWorker) worker_runtime.InteractiveAdmissionSnapshot {
@@ -17756,6 +17774,8 @@ test "a cancel that stops a request fx is retrying does not ask what fx can do d
         defer rendered.deinit(alloc);
         try std.testing.expect(std.mem.find(u8, rendered.bytes, "Cancelled") != null);
         try std.testing.expectEqual(case.asks, std.mem.find(u8, rendered.bytes, "What can fx do differently?") != null);
+        // The worker keeps the same decision for the turn's saved end.
+        try std.testing.expectEqual(@as(?types.CancelQuestion, if (case.asks) .ask else .none), app.agent().worker.cancel_question);
     }
 }
 

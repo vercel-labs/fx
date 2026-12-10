@@ -1474,6 +1474,67 @@ test "stored Unicode result remains pageable at the minimum projection width" {
     try std.testing.expect(std.mem.find(u8, tail, "MIN_WIDTH_TAIL") != null);
 }
 
+test "a stored result and its retained preview draw a character wider than one column as ?" {
+    // From #5268's deep review: the rows wrote a character wider than the
+    // row as it is, so at one column the painter counted a row the terminal
+    // never drew, and fx ended with AnsiBandOverflow.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "results");
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "results");
+    defer alloc.free(result_dir);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
+        alloc,
+        result_dir,
+        .tool_results,
+        .writable,
+    );
+    defer capability.deinit();
+    const handle = try result_store.storeLargeResultManaged(
+        alloc,
+        &capability,
+        "one-column-wide",
+        "read_file",
+        "<path>a.txt</path>\n<content>\nab 日本\n1\u{fe0f}\u{20e3} x\u{0301}\n</content>",
+    );
+    defer alloc.free(handle);
+    // Cleanup only: `tmp.cleanup()` removes the stored result's folder
+    // anyway, so a failed delete changes nothing the test checks.
+    defer result_store.deleteManaged(&capability, handle) catch {};
+
+    var projection = Projection{ .styles = .{} };
+    defer projection.deinit(alloc);
+    try projection.segments.append(alloc, .{ .stored_result = .{
+        .kind = .tool_result,
+        .handle = handle,
+        .preview = null,
+        .line_prefix = detail_indent,
+    } });
+    try projection.segments.append(alloc, .{ .stored_result = .{
+        .handle = "missing-result.txt",
+        .preview = "kept 日本 #\u{fe0f}\u{20e3}",
+    } });
+
+    const measurement = try measureProjection(alloc, &projection, &capability, 1);
+    const source = try renderProjectionViewportSource(alloc, &projection, &capability, 1, @intCast(measurement.total_rows), 0);
+    defer alloc.free(source);
+    try std.testing.expect(std.mem.find(u8, source, "Full saved result unavailable.") != null);
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, source, "?"));
+    // Each row draws on as many rows as the painter counts for it.
+    var rows = std.mem.splitScalar(u8, source, '\n');
+    while (rows.next()) |row| {
+        const measured = transcript_blocks.visualRowsForLine(row, 1);
+        var grid = try vt_emulator.Grid.init(alloc, 1, measured + 1);
+        defer grid.deinit();
+        grid.over_limit = .drop;
+        var stats: vt_emulator.FeedStats = .{};
+        try grid.feedWithStats(row, &stats);
+        errdefer std.debug.print("row {any}: {d} measured, {d} drawn\n", .{ row, measured, stats.max_row_touched });
+        try std.testing.expectEqual(measured, @max(stats.max_row_touched, 1));
+    }
+}
+
 test "stored result projection preserves line breaks" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4335,8 +4396,10 @@ const ProjectionRowWalker = struct {
                 index += 1;
                 continue;
             }
-            const unit = display_width.displayUnitAt(bytes, index);
-            const width = unit.cell_width;
+            // A character wider than the row draws as `?`, which the
+            // terminal holds where the row count puts it (FXC-3620).
+            const drawn = transcript_blocks.unitOnRow(bytes, index, display_width.displayUnitAt(bytes, index), self.cols);
+            const width = drawn.cell_width;
             if (width > 0 and display_width.shouldWrapAt(self.col, @intCast(width), self.cols)) {
                 self.row +|= 1;
                 self.col = 1;
@@ -4351,10 +4414,10 @@ const ProjectionRowWalker = struct {
                     self.row_has_bytes = true;
                 }
             }
-            try self.emit(bytes[index .. index + unit.byte_len]);
+            try self.emit(drawn.bytes);
             self.row_has_bytes = true;
             if (width > 0) self.col +|= @intCast(width);
-            index += unit.byte_len;
+            index = drawn.end;
         }
         return !self.windowFilled();
     }

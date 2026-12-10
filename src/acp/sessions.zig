@@ -1316,7 +1316,8 @@ fn reloadActiveSession(
 /// Replays the active session's history for a load: whole, or, when the
 /// client asked for pages, its newest page and the marker after it. A
 /// resume replays nothing. Returns what a paged load's reply says is above
-/// the newest page, and null for a whole replay.
+/// the newest page; for a whole replay, that a damaged line hid saved
+/// turns, or null.
 fn sendLoadHistory(state: *server.ServerState, alloc: Allocator, session_id: []const u8, kind: RestoreKind, paged: bool) !?history_pages.LoadPages {
     if (!kind.replaysHistory()) return null;
     if (paged and state.active_session.?.sink.readsHistoryPages()) {
@@ -1325,7 +1326,7 @@ fn sendLoadHistory(state: *server.ServerState, alloc: Allocator, session_id: []c
     // One map, so a recovered read can name a call from an earlier turn.
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
-    try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
+    if (try sendActiveHistoryUpdates(state, alloc, session_id, &sources)) return .{ .damaged = true };
     return null;
 }
 
@@ -1383,7 +1384,8 @@ fn writeLoadSessionResponse(
     msg: *jsonrpc.Message,
     model: []const u8,
     observer_hooks: ?libfx_hooks.Config,
-    /// What a paged load says is above its newest page; null for any other.
+    /// What a paged load says is above its newest page, or that a damaged
+    /// line hid turns of a whole replay; null for any other.
     pages: ?history_pages.LoadPages,
 ) !void {
     try takeCatalogForSetupReply(state);
@@ -1894,12 +1896,14 @@ fn parseListCursor(raw: []const u8) !session_store.ResumableSessionContinuation 
     return .{ .updated_at_ms = updated_at_ms, .id = id };
 }
 
+/// Sends the active session's whole history as updates. Returns whether a
+/// damaged line hid saved turns.
 fn sendActiveHistoryUpdates(
     state: *server.ServerState,
     alloc: Allocator,
     session_id: []const u8,
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
-) !void {
+) !bool {
     const active = &state.active_session.?;
     // Every saved turn, not only those in memory. A journal folds its events
     // into memory when it opens, so memory holds its whole history.
@@ -1915,11 +1919,15 @@ fn sendActiveHistoryUpdates(
             }
         };
         var visitor = Visitor{ .state = state, .alloc = alloc, .session_id = session_id, .sources = sources };
-        return active.sink.visitHistory(alloc, &visitor);
+        // The session is already active, so a damaged line must not fail
+        // the load (D41). The replay stops at it, and the restore read only
+        // lines after it, so the turns the session holds follow (D39).
+        if (!try active.sink.visitHistoryRange(alloc, null, null, &visitor)) return false;
     }
     for (active.session_rt.agent.history.items) |turn| {
         try sendHistoryTurnAsUpdates(.{ .state = state }, alloc, session_id, sources, turn);
     }
+    return active.sink.keeps(.saved_history);
 }
 
 /// Where replayed history goes: to the client as each update is made, or
