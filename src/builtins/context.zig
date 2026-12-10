@@ -285,12 +285,15 @@ const SelectionScratch = struct {
 };
 
 fn gatherProjectContext(alloc: Allocator, input: InitialContextInput) context_contract.ProviderError!ProviderContext {
-    const home: ?[]const u8 = switch (input.instruction_files) {
+    return gatherProjectContextWithHome(alloc, input, instructionHome(input.instruction_files));
+}
+
+fn instructionHome(files: context_contract.InstructionFiles) ?[]const u8 {
+    return switch (files) {
         .filesystem => io_mod.homeDir(),
         .host => |host_files| host_files.home,
         .host_unreadable, .none => null,
     };
-    return gatherProjectContextWithHome(alloc, input, home);
 }
 
 fn gatherProjectContextWithHome(
@@ -311,6 +314,14 @@ fn gatherProjectContextWithHome(
 }
 
 fn selectApplicableProjectContext(alloc: Allocator, input: LaterContextInput) context_contract.ProviderError!ProviderContext {
+    return selectApplicableProjectContextWithHome(alloc, input, instructionHome(input.instruction_files));
+}
+
+fn selectApplicableProjectContextWithHome(
+    alloc: Allocator,
+    input: LaterContextInput,
+    home: ?[]const u8,
+) context_contract.ProviderError!ProviderContext {
     return selectProjectContext(alloc, .{
         .workspace_root = input.workspace_root,
         .targets = input.targets,
@@ -319,6 +330,7 @@ fn selectApplicableProjectContext(alloc: Allocator, input: LaterContextInput) co
         .remind_sources = input.remind_sources,
         .attached_omissions = input.omissions,
         .attached_omission_summary = input.omission_summary,
+        .home = home,
         .initial = false,
         .instruction_files = input.instruction_files,
         .instruction_filter = input.instruction_filter,
@@ -367,29 +379,17 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
 
     var usable: std.ArrayList(*RuleCandidate) = .empty;
     if (rule_files) |files| {
+        const home = try canonicalHome(arena, &scratch, options, files);
         if (options.initial) {
-            if (options.home) |home| {
-                const canonical_home: ?[]const u8 = switch (files) {
-                    .filesystem => io_mod.realpathAlloc(arena, home) catch |err| blk: {
-                        if (err == error.OutOfMemory) return error.OutOfMemory;
-                        try scratch.addOmission(home, .home_unavailable);
-                        break :blk null;
-                    },
-                    // Host homes are validated, normalized absolute host paths.
-                    .host => home,
-                };
-                if (canonical_home) |home_root| {
-                    global_source_path = try profile_paths.rootPath(arena, home_root, &.{"AGENTS.md"});
-                    // The profile rule may link to instructions shared elsewhere in home.
-                    global_rule = try loadRuleForSelection(arena, &scratch, options, .session_start, files, global_source_path.?, options.context_limits.project_instruction_file_bytes, home_root);
-                    if (pathing.pathInside(home_root, options.workspace_root)) {
-                        try collectLaunchAncestorCandidates(arena, &scratch, home_root, options.workspace_root, options.delivered_sources);
-                    } else {
-                        try scratch.addOmission(options.workspace_root, .home_outside_workspace);
-                    }
+            if (home) |home_root| {
+                global_source_path = try profile_paths.rootPath(arena, home_root, &.{"AGENTS.md"});
+                // The profile rule may link to instructions shared elsewhere in home.
+                global_rule = try loadRuleForSelection(arena, &scratch, options, .session_start, files, global_source_path.?, options.context_limits.project_instruction_file_bytes, home_root);
+                if (pathing.pathInside(home_root, options.workspace_root)) {
+                    try collectLaunchAncestorCandidates(arena, &scratch, home_root, options.workspace_root, options.delivered_sources);
+                } else {
+                    try scratch.addOmission(options.workspace_root, .home_outside_workspace);
                 }
-            } else {
-                try scratch.addOmission("HOME", .home_unavailable);
             }
 
             if (std.Io.Dir.path.isAbsolute(options.workspace_root)) {
@@ -405,7 +405,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
         }
 
         for (options.targets) |target| {
-            try collectTargetCandidates(arena, &scratch, options, target);
+            try collectTargetCandidates(arena, &scratch, options, files, home, target);
         }
 
         for (scratch.candidates.items) |*candidate| {
@@ -595,10 +595,67 @@ fn collectLaunchAncestorCandidates(
     }
 }
 
+/// The home folder as `files` names it, or null when it is unknown. Only the
+/// session-start selection reports an unknown home, so it is reported once.
+fn canonicalHome(
+    arena: Allocator,
+    scratch: *SelectionScratch,
+    options: SelectionOptions,
+    files: RuleFiles,
+) !?[]const u8 {
+    const home = options.home orelse {
+        if (options.initial) try scratch.addOmission("HOME", .home_unavailable);
+        return null;
+    };
+    return switch (files) {
+        .filesystem => io_mod.realpathAlloc(arena, home) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (options.initial) try scratch.addOmission(home, .home_unavailable);
+            return null;
+        },
+        // Host homes are validated, normalized absolute host paths.
+        .host => home,
+    };
+}
+
+/// The last folder a target's walk for rules reaches.
+const WalkTop = struct {
+    folder: []const u8,
+    /// False for the workspace root, whose rules the instructions already hold.
+    loads_own_rules: bool,
+};
+
+/// A target inside the workspace walks up to the workspace root. A target
+/// outside it walks up to the root of its own git repository, so work in
+/// another checkout follows that repository's rules. The walk never reaches
+/// the home folder, as launch ancestors stop before it, so a dotfiles
+/// repository there gives no rules. A host reads only `AGENTS.md` files and
+/// cannot see a repository root, so its outside targets get none.
+fn targetWalkTop(
+    arena: Allocator,
+    options: SelectionOptions,
+    files: RuleFiles,
+    home: ?[]const u8,
+    endpoint: []const u8,
+) !?WalkTop {
+    if (pathing.pathInside(options.workspace_root, endpoint)) {
+        return .{ .folder = options.workspace_root, .loads_own_rules = false };
+    }
+    if (files != .filesystem) return null;
+    const repository = try pathing.repositoryRoot(arena, endpoint) orelse return null;
+    if (home) |home_root| {
+        const below_home = pathing.pathInside(home_root, repository) and !std.mem.eql(u8, repository, home_root);
+        if (pathing.pathInside(home_root, endpoint) and !below_home) return null;
+    }
+    return .{ .folder = repository, .loads_own_rules = true };
+}
+
 fn collectTargetCandidates(
     arena: Allocator,
     scratch: *SelectionScratch,
     options: SelectionOptions,
+    files: RuleFiles,
+    home: ?[]const u8,
     target: context_contract.ApplicableTarget,
 ) !void {
     const raw_endpoint = switch (target.kind) {
@@ -614,14 +671,16 @@ fn collectTargetCandidates(
         try scratch.addOmission(if (target.path.len > 0) target.path else "(empty target)", .unsafe_target);
         return;
     }
-    if (!pathing.pathInside(options.workspace_root, endpoint)) return;
+    const top = try targetWalkTop(arena, options, files, home, endpoint) orelse return;
 
     try scratch.addRankingEndpoint(endpoint);
     var current: ?[]const u8 = endpoint;
     while (current) |scope| : (current = std.Io.Dir.path.dirname(scope)) {
-        if (std.mem.eql(u8, scope, options.workspace_root)) break;
-        if (!pathing.pathInside(options.workspace_root, scope)) break;
+        const at_top = std.mem.eql(u8, scope, top.folder);
+        if (at_top and !top.loads_own_rules) break;
+        if (!pathing.pathInside(top.folder, scope)) break;
         if (!try appendRuleCandidate(arena, scratch, scope, .target, options.delivered_sources)) break;
+        if (at_top) break;
     }
 }
 
@@ -1967,7 +2026,7 @@ test "equal-depth disjoint target scopes render by canonical source path" {
     try std.testing.expect(a_index < z_index);
 }
 
-test "later external targets are evaluated without context or non-workspace rules" {
+test "a later target outside the workspace and outside any repository gets no rules" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1975,17 +2034,19 @@ test "later external targets are evaluated without context or non-workspace rule
     try writeTestFile(tmp.dir, "work/AGENTS.md", "RULE_WORKSPACE");
     try writeTestFile(tmp.dir, "external/AGENTS.md", "RULE_MUST_NOT_ATTACH");
     try writeTestFile(tmp.dir, "external/file.txt", "external");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
     defer alloc.free(workspace);
     const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external/file.txt");
     defer alloc.free(target);
 
-    var context = try selectApplicableProjectContext(alloc, .{
+    var context = try selectApplicableProjectContextWithHome(alloc, .{
         .workspace_root = workspace,
         .targets = &.{.{ .path = target, .kind = .file }},
         .delivered_sources = &.{},
         .evaluated_endpoints = &.{},
-    });
+    }, home);
     defer context.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 0), context.modelVisibleBytes().len);
@@ -1999,7 +2060,7 @@ test "later external targets are evaluated without context or non-workspace rule
     try std.testing.expectEqual(@as(usize, 0), context.notices.len);
 }
 
-test "later added-root targets are evaluated without loading added instructions" {
+test "a later added-root target outside any repository gets no rules" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2007,6 +2068,8 @@ test "later added-root targets are evaluated without loading added instructions"
     try writeTestFile(tmp.dir, "work/AGENTS.md", "RULE_WORKSPACE");
     try writeTestFile(tmp.dir, "shared/AGENTS.md", "ADDED_ROOT_SENTINEL");
     try writeTestFile(tmp.dir, "shared/nested/file.txt", "shared");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
     const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
     defer alloc.free(primary);
     const shared = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "shared");
@@ -2021,7 +2084,7 @@ test "later added-root targets are evaluated without loading added instructions"
         .active = true,
     }};
 
-    var context = try selectApplicableProjectContext(alloc, .{
+    var context = try selectApplicableProjectContextWithHome(alloc, .{
         .workspace_root = primary,
         .access_scope = .{
             .primary_directory = primary,
@@ -2030,7 +2093,7 @@ test "later added-root targets are evaluated without loading added instructions"
         .targets = &.{.{ .path = target, .kind = .file }},
         .delivered_sources = &.{},
         .evaluated_endpoints = &.{},
-    });
+    }, home);
     defer context.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 0), context.modelVisibleBytes().len);
@@ -2039,6 +2102,79 @@ test "later added-root targets are evaluated without loading added instructions"
     try std.testing.expectEqual(@as(usize, 0), context.notices.len);
     try std.testing.expect(std.mem.find(u8, context.modelVisibleBytes(), "ADDED_ROOT_SENTINEL") == null);
     try std.testing.expect(std.mem.find(u8, context.modelVisibleBytes(), "target outside workspace") == null);
+}
+
+test "a later target in another repository gets its rules from the repository root down to its folder" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTestFile(tmp.dir, "code/api/AGENTS.md", "RULE_API");
+    // A linked worktree marks its root with a `.git` file.
+    try writeTestFile(tmp.dir, "code/front/.git", "gitdir: /elsewhere/.git/worktrees/front\n");
+    try writeTestFile(tmp.dir, "code/front/AGENTS.md", "RULE_FRONT_ROOT");
+    try writeTestFile(tmp.dir, "code/front/site/AGENTS.md", "RULE_FRONT_SITE");
+    try writeTestFile(tmp.dir, "code/front/site/app.ts", "");
+    try writeTestFile(tmp.dir, "code/front/lib/AGENTS.md", "RULE_FRONT_LIB_MUST_NOT_ATTACH");
+    try writeTestFile(tmp.dir, "code/AGENTS.md", "RULE_ABOVE_REPOSITORY_MUST_NOT_ATTACH");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/api");
+    defer alloc.free(workspace);
+    const front = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/front");
+    defer alloc.free(front);
+    const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/front/site/app.ts");
+    defer alloc.free(target);
+
+    var context = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+        .targets = &.{.{ .path = target, .kind = .file }},
+        .delivered_sources = &.{},
+        .evaluated_endpoints = &.{},
+    }, home);
+    defer context.deinit(alloc);
+
+    const visible = context.modelVisibleBytes();
+    const root_block = try alloc.print("<" ++ scoped_rules_tag ++ " from=\"{s}/AGENTS.md\" scope=\"{s}\">\nRULE_FRONT_ROOT\n", .{ front, front });
+    defer alloc.free(root_block);
+    const site_block = try alloc.print("<" ++ scoped_rules_tag ++ " from=\"{s}/site/AGENTS.md\" scope=\"{s}/site\">\nRULE_FRONT_SITE\n", .{ front, front });
+    defer alloc.free(site_block);
+    const root_index = std.mem.find(u8, visible, root_block) orelse return error.TestExpectedEqual;
+    const site_index = std.mem.find(u8, visible, site_block) orelse return error.TestExpectedEqual;
+    try std.testing.expect(root_index < site_index);
+    try std.testing.expect(std.mem.find(u8, visible, "RULE_FRONT_LIB_MUST_NOT_ATTACH") == null);
+    try std.testing.expect(std.mem.find(u8, visible, "RULE_ABOVE_REPOSITORY_MUST_NOT_ATTACH") == null);
+    try std.testing.expect(std.mem.find(u8, visible, "RULE_API") == null);
+    try std.testing.expectEqual(@as(usize, 2), context.delivered_sources.len);
+}
+
+test "a repository at the home folder itself gives no rules to a later target below it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTestFile(tmp.dir, "work/AGENTS.md", "RULE_WORKSPACE");
+    try writeTestFile(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try writeTestFile(tmp.dir, "AGENTS.md", "RULE_HOME_MUST_NOT_ATTACH");
+    try writeTestFile(tmp.dir, "notes/AGENTS.md", "RULE_NOTES_MUST_NOT_ATTACH");
+    try writeTestFile(tmp.dir, "notes/todo.md", "");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
+    defer alloc.free(workspace);
+    const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "notes/todo.md");
+    defer alloc.free(target);
+
+    var context = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+        .targets = &.{.{ .path = target, .kind = .file }},
+        .delivered_sources = &.{},
+        .evaluated_endpoints = &.{},
+    }, home);
+    defer context.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 0), context.modelVisibleBytes().len);
+    try std.testing.expectEqual(@as(usize, 0), context.delivered_sources.len);
 }
 
 const FakeInstructionHost = struct {

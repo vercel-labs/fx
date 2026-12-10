@@ -4464,6 +4464,80 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
+  test("a write in another repository waits until that repository's rules are visible", async () => {
+    const root = createFixtureRoot("other-repo-rules");
+    const tracePath = join(root.root, "trace.log");
+    // fx starts in one checkout and works in a sibling one, both under home.
+    const workspace = join(root.home, "code", "api");
+    const front = join(root.home, "code", "front");
+    const siteDir = join(front, "site");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(join(front, ".git"), { recursive: true });
+    mkdirSync(siteDir, { recursive: true });
+    mkdirSync(join(front, "lib"), { recursive: true });
+    const workspaceRule = "OTHER_REPO_WORKSPACE_RULE";
+    const frontRule = "OTHER_REPO_FRONT_ROOT_RULE";
+    const siteRule = "OTHER_REPO_FRONT_SITE_RULE";
+    const libRule = "OTHER_REPO_FRONT_LIB_RULE_MUST_BE_ABSENT";
+    writeFileSync(join(workspace, "AGENTS.md"), `${workspaceRule}\n`);
+    writeFileSync(join(front, ".git", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(front, "AGENTS.md"), `${frontRule}\n`);
+    writeFileSync(join(siteDir, "AGENTS.md"), `${siteRule}\n`);
+    writeFileSync(join(front, "lib", "AGENTS.md"), `${libRule}\n`);
+    const targetPath = join(siteDir, "proof.txt");
+    const writtenContent = "written in the other repository";
+
+    const firstCallId = "other_repo_write_a";
+    const secondCallId = "other_repo_write_b";
+    const fileExistsAtRequest: boolean[] = [];
+    let responseIndex = 0;
+    const gateway = startGateway(() => {
+      fileExistsAtRequest.push(existsSync(targetPath));
+      switch (responseIndex++) {
+        case 0:
+          return fakeGatewayToolCall(firstCallId, "write_file", { path: targetPath, content: writtenContent });
+        case 1:
+          return fakeGatewayToolCall(secondCallId, "write_file", { path: targetPath, content: writtenContent });
+        case 2:
+          return fakeGatewayFinalText("other repository write complete");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--full-access", "--no-save", "Write the proof file in the front checkout."],
+        { cwd: workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 15_000 },
+      );
+
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout).output).toBe("other repository write complete");
+      expect(gateway.requests).toHaveLength(3);
+      expect(fileExistsAtRequest).toEqual([false, false, true]);
+
+      const initialBody = gateway.requests[0]!.body;
+      expect(initialBody).toContain(workspaceRule);
+      expect(initialBody).not.toContain(frontRule);
+      expect(initialBody).not.toContain(siteRule);
+
+      const deferredResult = toolResultOutput(gateway.requests[1]!.body, firstCallId);
+      expect(deferredResult.startsWith(
+        "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.\n\n",
+      )).toBe(true);
+      expect(deferredResult).toContain(`<scoped-rules from="${front}/AGENTS.md" scope="${front}">\n${frontRule}\n</scoped-rules>`);
+      expect(deferredResult).toContain(`<scoped-rules from="${siteDir}/AGENTS.md" scope="${siteDir}">\n${siteRule}\n</scoped-rules>`);
+      expect(deferredResult.indexOf(frontRule)).toBeLessThan(deferredResult.indexOf(siteRule));
+      expect(gateway.requests[1]!.body).not.toContain(libRule);
+
+      expect(toolResultOutput(gateway.requests[2]!.body, secondCallId)).not.toContain("Not executed");
+      expect(readFileSync(targetPath, "utf8")).toBe(writtenContent);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("late scoped instructions defer a same-batch read until it is reissued", async () => {
     const root = createFixtureRoot("late-scoped-read");
     const tracePath = join(root.root, "trace.log");

@@ -751,7 +751,7 @@ fn appendWorkspaceRoots(
     const last_dir: ?[]const u8 = if (home_above)
         null
     else
-        (try repositoryRoot(alloc, workspace_root)) orelse workspace_root;
+        (try pathing.repositoryRoot(alloc, workspace_root)) orelse workspace_root;
 
     var current: ?[]const u8 = workspace_root;
     while (current) |dir| : (current = std.Io.Dir.path.dirname(dir)) {
@@ -766,21 +766,6 @@ fn appendWorkspaceRoots(
             if (std.mem.eql(u8, dir, last)) break;
         }
     }
-}
-
-/// The nearest folder at or above `start` that holds a `.git` entry (the
-/// directory, or the file a linked worktree has), as a prefix of `start`, or
-/// null outside a repository. An entry that cannot be inspected counts as
-/// absent, so discovery keeps its out-of-memory-only error set.
-fn repositoryRoot(alloc: Allocator, start: []const u8) Allocator.Error!?[]const u8 {
-    var current: ?[]const u8 = start;
-    while (current) |dir| : (current = std.Io.Dir.path.dirname(dir)) {
-        const marker = try std.Io.Dir.path.join(alloc, &.{ dir, ".git" });
-        defer alloc.free(marker);
-        _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), marker, .{ .follow_symlinks = false }) catch continue;
-        return dir;
-    }
-    return null;
 }
 
 fn appendSpecRoot(alloc: Allocator, roots: *std.ArrayList(SkillRoot), base: []const u8, spec: skill_contract.RootSpec) !void {
