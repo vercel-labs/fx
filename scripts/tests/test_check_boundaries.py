@@ -1242,6 +1242,7 @@ class SessionStoreTests(unittest.TestCase):
         # them behind the sink: no site of src/acp may reach a store now.
         for check in check_boundaries.RULES["session-store"]:
             self.assertEqual((), getattr(check, "allowed_in", ()))
+            self.assertEqual((), getattr(check, "allowed_decls", ()))
 
     def test_a_store_import_or_a_reach_into_the_session_log_in_src_acp_is_found(self) -> None:
         repo = Repo(self)
