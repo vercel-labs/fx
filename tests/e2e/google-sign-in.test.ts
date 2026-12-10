@@ -1178,7 +1178,11 @@ for (const { close, draft, image: withImage } of [
         (value) => /^┃ \/provider google api-key\s*$/m.test(value) && value.includes("enter save"),
         TIMEOUT,
       );
-      expect(keyPane).not.toContain(draft);
+      if (withImage) {
+        expect(keyPane).not.toContain("KEY_PROMPT_DRAFT");
+      } else {
+        expect(keyPane).not.toContain(draft);
+      }
       expect(keyPane).not.toContain("[Image 1]");
 
       if (close === "Esc") {
@@ -1195,11 +1199,15 @@ for (const { close, draft, image: withImage } of [
           !value.includes("enter save") && (withImage ? composerRow(value).includes(draft) : composerRow(value) === `┃ ${draft}`),
         TIMEOUT,
       );
-      if (withImage) expect(after).toContain("[Image 1]");
       expect(after).not.toContain("/provider google api-key");
-      // The wait above starts once the save's notice shows, and the save's
-      // end retires the key column in that tick, so the draft outlived it.
-      expect(after.split(draft)).toHaveLength(2);
+      if (withImage) {
+        expect(after).toContain("[Image 1]");
+        expect(after.match(/KEY_PROMPT_DRAFT/g) ?? []).toHaveLength(1);
+      } else {
+        // The wait above starts once the save's notice shows, and the save's
+        // end retires the key column in that tick, so the draft outlived it.
+        expect(after.split(draft)).toHaveLength(2);
+      }
       expect(childRequests).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
