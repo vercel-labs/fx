@@ -43,6 +43,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
+import { processRuns } from "../../../e2e/tmux-helpers";
 import { TLA_ROOT, runTlc, writeJson } from "../lib/tlc";
 import { artifacts, binary, shellQuote, targetHelpers, targetModule } from "../lib/context";
 
@@ -275,11 +276,9 @@ function alive(pid: number): boolean {
       return false;
     }
   }
-  try {
-    return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim().startsWith("Z");
-  } catch {
-    return false;
-  }
+  // No /proc, as on macOS: ask ps, with a deadline. A ps that does not
+  // answer says nothing about the process, so it throws.
+  return processRuns(pid);
 }
 
 async function gone(pid: number, ms: number): Promise<boolean> {

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx, runTeardown, runTeardownSync } from "../evals/eval-helpers";
 import { processAlive, processGroupAlive } from "./process-alive";
 import {
+  answeredToolRun,
   type FakeGatewayResponse,
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -1464,7 +1465,9 @@ async function exitedAt(pid: number, ms: number): Promise<number | null> {
 
 // The only child of `parent`, or null when it has none yet.
 function onlyChild(parent: number): number | null {
-  const listed = spawnSync("pgrep", ["-P", String(parent)], { encoding: "utf8" }).stdout.trim();
+  // pgrep exits 1 for no child; any other failure, such as a pgrep that did
+  // not answer, says nothing about the children, so it throws.
+  const listed = answeredToolRun(spawnSync("pgrep", ["-P", String(parent)], { encoding: "utf8", timeout: 10_000 }), `pgrep -P ${parent}`).stdout.trim();
   if (!listed) return null;
   const pids = listed.split(/\s+/).map(Number);
   if (pids.length !== 1) throw new Error(`process ${parent} has ${pids.length} children: ${listed}`);

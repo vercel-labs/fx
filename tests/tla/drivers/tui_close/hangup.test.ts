@@ -30,6 +30,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { processRuns } from "../../../e2e/tmux-helpers";
 import { TLA_ROOT, runTlc } from "../lib/tlc";
 import { artifacts, binary, shellQuote, targetHelpers, targetModule } from "../lib/context";
 
@@ -75,11 +76,9 @@ function alive(pid: number): boolean {
       return false;
     }
   }
-  try {
-    return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim().startsWith("Z");
-  } catch {
-    return false;
-  }
+  // No /proc, as on macOS: ask ps, with a deadline. A ps that does not
+  // answer says nothing about the process, so it throws.
+  return processRuns(pid);
 }
 
 // Resolves once `pid` has ended, with the time it was first seen ended.
