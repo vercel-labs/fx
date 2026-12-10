@@ -1617,19 +1617,22 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// agent's model, not the one on screen (`app.model_choice_target`).
         /// `reason` names the opener in the traces of what it closes.
         pub fn openModelPickerForAgent(app: *App, agent: *AppAgent, reason: []const u8) !void {
-            // The picker borrows the composer as its query box. The person's
-            // draft goes back when the pick or the close is done, so a choice
-            // made for a subagent never costs them what they typed.
-            if (comptime @hasField(App, "input_runtime")) {
-                // A model picker already open gives its draft back as the
-                // menus close, so the draft set aside below is the person's
-                // and not a picker's query.
-                closeComposerMenusForPicker(app, reason);
-                app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
-            }
-            // After the close, which lets go of an earlier picker's agent.
+            // A model picker already open gives its draft back as the menus
+            // close, so the draft the picker sets aside is the person's and
+            // not a picker's query.
+            closeComposerMenusForPicker(app, reason);
+            // After the close, which lets go of an earlier picker's agent. A
+            // picker that fails to open lets go of this one.
             if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
-            try openCurrentModelPicker(app);
+            try openAgentChoicePicker(app);
+        }
+
+        /// Opens the `/model` picker for one agent's model, which borrows the
+        /// composer as its query box. The person's draft goes back when the
+        /// pick or the close is done, so a choice made for a subagent never
+        /// costs them what they typed (`app_commands.openModelPickerOverDraft`).
+        pub fn openAgentChoicePicker(app: *App) !void {
+            try app_commands.Handlers(App).openModelPickerOverDraft(app, .agent_choice, openCurrentModelPicker, .{});
         }
 
         /// A model picker or key prompt that a worker or a card opens takes
