@@ -1096,7 +1096,6 @@ test "OpenAI Codex bounds every streamed argument representation and cleans stag
         prefix ++ "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"arguments\":\"four\"}}\n\n",
     };
     for (cases) |sse_text| {
-        errdefer std.debug.print("failed case: {s}\n", .{sse_text});
         // Only the event after the shared prefix tells the cases apart, and it
         // fits one line of the test runner's output.
         errdefer std.debug.print("failed case: {s}\n", .{std.mem.trimEnd(u8, sse_text[prefix.len..], "\n")});

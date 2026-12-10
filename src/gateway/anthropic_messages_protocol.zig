@@ -1587,7 +1587,7 @@ test "anthropic messages refuses options, replay, and history it cannot send" {
 test "anthropic messages tool choice controls" {
     const alloc = std.testing.allocator;
     for ([_]types.ToolChoice{ .auto, .none, .required }) |choice| for ([_]configured_provider.ToolChoiceMode{ .omit, .send }) |mode| {
-        errdefer std.debug.print("failed case: {t}\n", .{mode});
+        errdefer std.debug.print("failed case: {t}, mode: {t}\n", .{ choice, mode });
         var request = test_tool_request();
         request.tool_choice = choice;
         request.max_output_tokens = 73;
