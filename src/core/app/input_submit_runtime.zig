@@ -3375,7 +3375,7 @@ test "a prompt that waited its limit for its skill refresh does not wait for the
     try std.testing.expectEqualStrings(mcp_reload_skipped_notice, app.lastNotice());
 }
 
-test "Esc while a prompt waits for an MCP reload withdraws the prompt and leaves the reload to land" {
+test "Ctrl+C while a prompt waits for an MCP reload withdraws the prompt and leaves the reload to land" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try pendingLifecycleFake(std.testing.allocator, 506);
     defer app.deinit();
@@ -3385,7 +3385,7 @@ test "Esc while a prompt waits for an MCP reload withdraws the prompt and leaves
     try std.testing.expectEqual(wait.Name.loading_mcp_config, app.agent().submission.wait().?.name);
     const checks = app.mcp_reload_checks;
 
-    // Esc and Ctrl+C cancel a waiting prompt this way, as during Loading skills.
+    // Ctrl+C cancels a waiting prompt this way, as during Loading skills. Esc does not, there as here.
     try std.testing.expect(Runtime.cancelPendingSubmission(&app, (&app).agent()));
     try std.testing.expect(app.agent().submission.pending == null);
     try std.testing.expect(!app.agent().worker.held);

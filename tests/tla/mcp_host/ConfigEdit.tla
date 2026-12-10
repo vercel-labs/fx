@@ -501,7 +501,7 @@ PromptGoes ==
     /\ waiting' = FALSE /\ late' = FALSE /\ turn' = TRUE
     /\ UNCHANGED <<host, stamp, job, snap, taken, now, closing, missed, changedInTurn, changedAtExit>>
 
-\* Esc or Ctrl+C withdraws the waiting prompt (`cancelPendingSubmission`); the reload goes on.
+\* Ctrl+C withdraws the waiting prompt (`cancelPendingSubmission`); the reload goes on.
 Withdraw ==
     /\ Reload /\ waiting
     /\ waiting' = FALSE /\ late' = FALSE
